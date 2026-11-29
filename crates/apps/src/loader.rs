@@ -1,5 +1,6 @@
 //! App-only preparation over shared component primitives. No vendor discovery.
 use super::{AppManifest, ManifestError, SelectionPlan, manifest::path};
+use pioneer_observability::app_startup::measure;
 use pioneer_packages::package_mcp::{PackageRootKind, load_mcp, validate_snapshot_paths_for};
 use pioneer_packages::{Boundary, ComponentPlan, Diagnostic, Entry, Snapshot};
 use serde_json::Value;
@@ -26,11 +27,13 @@ pub fn capture_release(
     manifest_limits.entry_bytes = manifest_limits.entry_bytes.min(1024 * 1024);
     let manifest_entry =
         BTreeMap::from([("app.json".to_owned(), pioneer_packages::SelectionKind::File)]);
-    let first = Snapshot::capture_selected(root, manifest_limits, &manifest_entry, &cancelled)?;
+    let first = measure("app.read_manifest", || {
+        Snapshot::capture_selected(root, manifest_limits, &manifest_entry, &cancelled)
+    })?;
     let manifest_bytes = first
         .file("app.json")
         .ok_or_else(|| ManifestError::new("missing_manifest", "app.json"))?;
-    let manifest = AppManifest::parse(manifest_bytes)?;
+    let manifest = measure("app.parse_manifest", || AppManifest::parse(manifest_bytes))?;
     let document = manifest.document();
     let mut retain = std::collections::BTreeSet::from(["app.json".to_owned()]);
     retain.extend(manifest.locales().values().cloned());
@@ -112,9 +115,12 @@ pub fn load_for_architecture_cancellable(
     architecture: &str,
     cancelled: impl Fn() -> bool,
 ) -> Result<LoadedAppPackage, ManifestError> {
-    let manifest =
-        SelectionPlan::validate_for_architecture_cancellable(snapshot, architecture, &cancelled)?;
-    load_validated(snapshot, manifest, cancelled)
+    let manifest = measure("app.validate_selection", || {
+        SelectionPlan::validate_for_architecture_cancellable(snapshot, architecture, &cancelled)
+    })?;
+    measure("app.load_metadata_and_components", || {
+        load_validated(snapshot, manifest, cancelled)
+    })
 }
 
 /// Select and validate the published tree in one operation.
@@ -133,7 +139,9 @@ fn load_validated(
     manifest: AppManifest,
     cancelled: impl Fn() -> bool,
 ) -> Result<LoadedAppPackage, ManifestError> {
-    let localizations = manifest.load_localizations(|p| snapshot.file(p))?;
+    let localizations = measure("app.parse_localizations", || {
+        manifest.load_localizations(|p| snapshot.file(p))
+    })?;
     let mut components = Vec::new();
     let mut diagnostics = Vec::new();
     let mut images = BTreeMap::new();
@@ -151,8 +159,10 @@ fn load_validated(
                     let bytes = snapshot
                         .file(&key)
                         .ok_or_else(|| ManifestError::new("missing_image", &field))?;
-                    let image = pioneer_packages::images::prepare_package_image(bytes)
-                        .map_err(|_| ManifestError::new("invalid_image", &field))?;
+                    let image = measure("app.prepare_image", || {
+                        pioneer_packages::images::prepare_package_image(bytes)
+                    })
+                    .map_err(|_| ManifestError::new("invalid_image", &field))?;
                     images.insert(
                         key.clone(),
                         pioneer_protocol::ImageReference {
@@ -187,7 +197,11 @@ fn load_validated(
             if snapshot
                 .file(&skill_file)
                 .and_then(|b| std::str::from_utf8(b).ok())
-                .is_some_and(|text| pioneer_packages::valid_skill_at(text, name, key))
+                .is_some_and(|text| {
+                    measure("app.parse_skill", || {
+                        pioneer_packages::valid_skill_at(text, name, key)
+                    })
+                })
             {
                 components.push(ComponentPlan::Skill {
                     member_key: name.into(),
@@ -215,7 +229,10 @@ fn load_validated(
         let bytes = snapshot
             .file(&config)
             .ok_or_else(|| ManifestError::new("missing_mcp_config", "app.json/mcp/config"))?;
-        let servers = load_mcp(bytes, limit.saturating_sub(examined)).map_err(|d| {
+        let servers = measure("app.parse_mcp", || {
+            load_mcp(bytes, limit.saturating_sub(examined))
+        })
+        .map_err(|d| {
             let code = if d.code == "component_limit" {
                 "component_limit"
             } else {
@@ -250,9 +267,10 @@ fn load_validated(
             }
         }
     }
-    let tree_digest = snapshot
-        .checked_tree_digest_cancellable(cancelled)
-        .map_err(|_| ManifestError::new("source_changed", "app.json"))?;
+    let tree_digest = measure("app.digest_package_tree", || {
+        snapshot.checked_tree_digest_cancellable(cancelled)
+    })
+    .map_err(|_| ManifestError::new("source_changed", "app.json"))?;
     Ok(LoadedAppPackage {
         manifest,
         localizations,

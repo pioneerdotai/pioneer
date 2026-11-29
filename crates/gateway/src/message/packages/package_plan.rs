@@ -117,11 +117,25 @@ pub(super) fn prepare_package_plan(
     cancelled: impl Fn() -> bool,
 ) -> anyhow::Result<(Snapshot, PackagePlan)> {
     if kind == PackageKind::App {
-        let (snapshot, app) = pioneer_apps::select_release(
-            &snapshot,
-            super::super::apps::architecture().unwrap_or("unsupported"),
-            cancelled,
-        )?;
+        let architecture = super::super::apps::architecture().unwrap_or("unsupported");
+        let portable = snapshot
+            .file("app.json")
+            .and_then(|bytes| pioneer_apps::AppManifest::parse(bytes).ok())
+            .is_none_or(|manifest| {
+                manifest
+                    .runtime()
+                    .is_none_or(|runtime| runtime.artifacts.is_empty())
+            });
+        let (snapshot, app) = if portable {
+            let app = pioneer_apps::load_for_architecture_cancellable(
+                &snapshot,
+                architecture,
+                cancelled,
+            )?;
+            (snapshot, app)
+        } else {
+            pioneer_apps::select_release(&snapshot, architecture, cancelled)?
+        };
         return Ok((snapshot, source_app_plan(app)?));
     }
     let plan = pioneer_plugins::load(&snapshot)

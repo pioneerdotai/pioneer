@@ -95,6 +95,7 @@ tokio-tungstenite.workspace = true
 
 [target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
 microsandbox.workspace = true
+microsandbox-image = "=0.7.15"
 microsandbox-metrics.workspace = true
 
 [target.'cfg(windows)'.dependencies]

@@ -1,11 +1,15 @@
 //! Autonomous App executions. Desired state is the existing package enabled/state/revision.
 use super::super::*;
 use super::host_capacity::{
-    HostCapacity, MEMORY_HIERARCHY_UNAVAILABLE, MemoryCharge, SandboxLimits,
+    MEMORY_HIERARCHY_UNAVAILABLE, MemoryCharge, SandboxLimits, admit_for_memory,
 };
 use super::provision;
 use super::storage::{AppInstallAdmission, DiskReservation, MIB, ROOT_DISK_MIB};
 use anyhow::{Context, Result, bail};
+use pioneer_observability::{
+    app_startup::AppTrace,
+    scenario::{Correlation, Outcome},
+};
 use sha2::Digest;
 use std::{collections::BTreeMap, path::Path};
 use tokio_util::sync::CancellationToken;
@@ -27,6 +31,7 @@ struct Execution {
     creation: Arc<Mutex<Option<SdkCreation>>>,
     logs: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
     revision: i64,
+    startup: Correlation,
     cancel: CancellationToken,
     task: Arc<Mutex<Option<JoinHandle<()>>>>,
     status: Arc<RwLock<RuntimeStatus>>,
@@ -51,11 +56,24 @@ pub(crate) struct AppRuntime {
     worker: Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
     launch: Mutex<()>,
     package_preparation: Arc<Mutex<()>>,
-    host: Arc<std::sync::Mutex<HostCapacity>>,
     backend: tokio::sync::OnceCell<Arc<microsandbox::LocalBackend>>,
     bootstrap_failure: RwLock<Option<String>>,
+    recovered: AtomicBool,
 }
 impl AppRuntime {
+    pub(super) async fn startup_correlation(
+        &self,
+        app: &str,
+        revision: i64,
+    ) -> Option<Correlation> {
+        self.executions
+            .lock()
+            .await
+            .get(app)
+            .filter(|execution| execution.revision == revision && !execution.cancel.is_cancelled())
+            .map(|execution| execution.startup.clone())
+    }
+
     pub(crate) async fn status(&self, app: &str) -> RuntimeStatus {
         let status = self
             .executions
@@ -140,13 +158,18 @@ impl MessageProcessor {
         cancel.cancel();
         // Independent callers share the same stop barrier; none can publish
         // removal or replacement while another caller still awaits this VM.
+        let mut join = AppTrace::start("stop.join_execution");
         let mut joining = task.lock().await;
         if let Some(handle) = joining.as_mut() {
             let _ = handle.await;
             joining.take();
         }
+        join.finish(Outcome::Returned);
         if pending.load(Ordering::Acquire) {
-            if self.cleanup_app_vm(app).await.is_err() {
+            let trace = AppTrace::start("stop.cleanup_pending_vm");
+            let cleanup = self.cleanup_app_vm(app).await;
+            trace.result(&cleanup);
+            if cleanup.is_err() {
                 *status.write().await = RuntimeStatus {
                     state: "failed".into(),
                     failure: Some("apps.runtime_cleanup_not_confirmed".into()),
@@ -257,6 +280,7 @@ impl MessageProcessor {
                 }
             }
             *owner.app_runtime.bootstrap_failure.write().await = None;
+            owner.app_runtime.recovered.store(true, Ordering::Release);
             let database = owner.crud_store.database_connection();
             let mut changes = database.work_signal("apps.lifecycle").subscribe();
             loop {
@@ -342,10 +366,12 @@ impl MessageProcessor {
         *worker = Some((cancel, task));
     }
     pub(crate) async fn shutdown_app_runtimes(&self) {
-        if let Some((cancel, task)) = self.app_runtime.worker.lock().await.take() {
+        let worker = self.app_runtime.worker.lock().await.take();
+        if let Some((cancel, task)) = worker {
             cancel.cancel();
             let _ = task.await;
         }
+        self.app_runtime.recovered.store(false, Ordering::Release);
         let ids: Vec<_> = self
             .app_runtime
             .executions
@@ -370,17 +396,62 @@ impl MessageProcessor {
         }
         let mutation = self.plugin_mutation_lock(&parent.id).await;
         let _guard = tokio::select! { _ = shutdown.cancelled() => return Ok(()), guard = mutation.lock_owned() => guard };
-        let parent = match self
+        let current = self
             .crud_store
             .find_package_installation(&parent.id)
-            .await?
+            .await?;
+        if let Some(current) =
+            current.filter(|record| record.kind == pioneer_protocol::PackageKind::App)
         {
-            Some(current) if current.kind == pioneer_protocol::PackageKind::App => current,
-            _ => {
-                let _ = self.stop_app_runtime(&parent.id).await;
-                return Ok(());
-            }
-        };
+            self.reconcile_app_with_parent_guard(current, shutdown)
+                .await
+        } else {
+            let _ = self.stop_app_runtime(&parent.id).await;
+            Ok(())
+        }
+    }
+
+    pub(in crate::message) async fn start_committed_app(
+        &self,
+        guard: &super::super::packages::PluginMutationGuard,
+    ) {
+        let parent = guard.parent();
+        if parent.kind != pioneer_protocol::PackageKind::App
+            || !parent.enabled
+            || parent.state != "installed"
+            || super::dev::is_dev(parent)
+            || !self.app_runtime.recovered.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let token = self
+            .app_runtime
+            .worker
+            .lock()
+            .await
+            .as_ref()
+            .map(|(token, _)| token.clone());
+        if let Some(token) = token {
+            // The request still owns parent admission. Reuse reconciliation
+            // so package verification can start alongside the RPC projection.
+            let launch = AppTrace::start("startup.committed_handoff");
+            let runtime = self.scoped_with_database_class(PostgresWriteClass::Maintenance);
+            let result = launch
+                .correlation()
+                .scope(runtime.reconcile_app_with_parent_guard(parent.clone(), &token))
+                .await;
+            launch.result(&result);
+        }
+    }
+
+    async fn reconcile_app_with_parent_guard(
+        &self,
+        parent: pioneer_crud::PackageRecord,
+        shutdown: &CancellationToken,
+    ) -> Result<()> {
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
         let workspace = pioneer_crud::resolve_workspace_authorization_scope(
             &self.crud_store.database_connection(),
             &parent.workspace_id,
@@ -407,6 +478,9 @@ impl MessageProcessor {
             return Ok(());
         }
         let active = active && manifest.as_ref().is_some_and(|m| m.runtime().is_some());
+        let trigger = self
+            .app_storage
+            .take_startup_trace(&parent.id, parent.revision);
         let same = self
             .app_runtime
             .executions
@@ -423,6 +497,13 @@ impl MessageProcessor {
         if !active {
             return Ok(());
         }
+        let mut startup = if let Some(mut trigger) = trigger {
+            trigger.finish(Outcome::Confirmed);
+            trigger.stage("startup")
+        } else {
+            AppTrace::start("startup")
+        };
+        let startup_correlation = startup.correlation();
         let reservation = Arc::new(Mutex::new(None));
         let vm_pending = Arc::new(AtomicBool::new(false));
         let sandbox = Arc::new(RwLock::new(None));
@@ -447,6 +528,9 @@ impl MessageProcessor {
         // Publish the execution before its spawned owner can inspect the
         // catalog or run cleanup after a failed creation.
         let mut executions = self.app_runtime.executions.lock().await;
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
         let task = tokio::spawn(async move {
             let app_id = record.id.clone();
             let workspace_id = record.workspace_id.clone();
@@ -460,9 +544,15 @@ impl MessageProcessor {
                 &creation_handle,
                 &vm_reservation,
                 &output,
+                &mut startup,
             ))
             .catch_unwind()
             .await;
+            startup.finish(if token.is_cancelled() {
+                Outcome::CancelledWaiter
+            } else {
+                Outcome::Failed
+            });
             let cleanup = if pending.load(Ordering::Acquire) {
                 owner.cleanup_app_vm(&app_id).await
             } else {
@@ -534,6 +624,7 @@ impl MessageProcessor {
                 creation,
                 logs,
                 revision: parent.revision,
+                startup: startup_correlation,
                 cancel,
                 task: Arc::new(Mutex::new(Some(task))),
                 status,
@@ -613,8 +704,11 @@ impl MessageProcessor {
         data: &Path,
         cancel: &CancellationToken,
         status: &RwLock<RuntimeStatus>,
+        trace: &AppTrace,
     ) -> Result<(tokio::sync::MutexGuard<'_, ()>, LaunchAdmission)> {
         let mut reason = "apps.waiting_for_launch";
+        let mut wait = trace.stage("startup.admission_wait");
+        wait.detail(reason);
         loop {
             let changed = {
                 let mut status = status.write().await;
@@ -644,17 +738,37 @@ impl MessageProcessor {
                 result = check => result?,
             };
             match admission {
-                Ok(admission) => return Ok((launch, admission)),
-                Err(MEMORY_HIERARCHY_UNAVAILABLE) => bail!(MEMORY_HIERARCHY_UNAVAILABLE),
-                Err(waiting) => reason = waiting,
+                Ok(admission) => {
+                    wait.finish(Outcome::Confirmed);
+                    return Ok((launch, admission));
+                }
+                Err(MEMORY_HIERARCHY_UNAVAILABLE) => {
+                    wait.detail(MEMORY_HIERARCHY_UNAVAILABLE);
+                    wait.finish(Outcome::Failed);
+                    bail!(MEMORY_HIERARCHY_UNAVAILABLE);
+                }
+                Err(waiting) if waiting != reason => {
+                    wait.finish(Outcome::Returned);
+                    reason = waiting;
+                    wait = trace.stage("startup.admission_wait");
+                    wait.detail(reason);
+                }
+                Err(_) => {}
             }
             drop(launch);
-            // Keep retries local to the Apps that are waiting on capacity.
-            // No package discovery or crash attempt is involved.
+            // The installer has a local wakeup. Memory and disk capacity
+            // may change outside this process, so keep their timed retry.
+            let retry = async {
+                if reason == "apps.waiting_for_install" {
+                    self.app_storage.wait_for_install_slot().await;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            };
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => bail!("apps.cancelled"),
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                _ = retry => {},
             }
         }
     }
@@ -689,7 +803,6 @@ impl MessageProcessor {
             };
             charges.push(MemoryCharge { bytes, ready });
         }
-        let host = self.app_runtime.host.clone();
         let storage = self.app_storage.clone();
         let registry = backend.config().metrics_registry_shm_name();
         let sandboxes = backend.sandboxes_dir();
@@ -697,10 +810,7 @@ impl MessageProcessor {
         let bootstrap = self.artifact_runtime_home.join("app-executions");
         let data = data.to_owned();
         super::super::package_delivery::prepare(move || {
-            let limits = host
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .admit(&registry, &charges)?;
+            let limits = admit_for_memory(&registry, &charges)?;
             // Serialize cold SDK setup and image pulls with App package
             // writes. A running VM retains its own allowances separately.
             let sdk_writes = storage
@@ -743,6 +853,52 @@ impl MessageProcessor {
         .await
     }
 
+    async fn verify_app_package(
+        &self,
+        parent: &pioneer_crud::PackageRecord,
+        cancel: &CancellationToken,
+        trace: &AppTrace,
+    ) -> Result<pioneer_apps::AppManifest> {
+        let root = PathBuf::from(&parent.package_path);
+        let expected = parent.package_fingerprint.clone();
+        let limits = self
+            .package_delivery_context()
+            .limits_for_package(parent.kind);
+        let preparing = async {
+            let mut queue = trace.stage("startup.package_validation_queue");
+            let preparation = self
+                .app_runtime
+                .package_preparation
+                .clone()
+                .lock_owned()
+                .await;
+            queue.finish(Outcome::Confirmed);
+            let validation = trace.stage("startup.package_validation");
+            let validation_parent = validation.correlation();
+            let result = super::super::package_delivery::prepare_cancellable(move |cancellation| {
+                let _preparation = preparation;
+                validation_parent.run(|| {
+                    pioneer_observability::app_startup::profile("startup.verification_work", || {
+                        let snapshot = pioneer_apps::capture_release(&root, limits, || {
+                            cancellation.is_cancelled()
+                        })?;
+                        let package = pioneer_apps::load_for_architecture_cancellable(
+                            &snapshot,
+                            super::architecture()?,
+                            || cancellation.is_cancelled(),
+                        )?;
+                        anyhow::ensure!(package.tree_digest == expected, "apps.package_changed");
+                        Ok(package.manifest)
+                    })
+                })
+            })
+            .await;
+            validation.result(&result);
+            result
+        };
+        tokio::select! { _ = cancel.cancelled() => bail!("apps.cancelled"), result = preparing => result }
+    }
+
     async fn run_app(
         &self,
         parent: pioneer_crud::PackageRecord,
@@ -754,34 +910,24 @@ impl MessageProcessor {
         creation_slot: &Arc<Mutex<Option<SdkCreation>>>,
         reservation: &Mutex<Option<VmReservation>>,
         logs: &Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+        trace: &mut AppTrace,
     ) -> Result<()> {
-        let root = PathBuf::from(&parent.package_path);
-        let expected = parent.package_fingerprint.clone();
-        let limits = self
-            .package_delivery_context()
-            .limits_for_package(parent.kind);
-        let preparing = async {
-            let preparation = self
-                .app_runtime
-                .package_preparation
-                .clone()
-                .lock_owned()
-                .await;
-            super::super::package_delivery::prepare_cancellable(move |cancellation| {
-                let _preparation = preparation;
-                let snapshot =
-                    pioneer_apps::capture_release(&root, limits, || cancellation.is_cancelled())?;
-                let package = pioneer_apps::load_for_architecture_cancellable(
-                    &snapshot,
-                    super::architecture()?,
-                    || cancellation.is_cancelled(),
-                )?;
-                anyhow::ensure!(package.tree_digest == expected, "apps.package_changed");
-                Ok(package.manifest)
-            })
-            .await
+        let stored = parent.clone();
+        let release = super::super::package_delivery::prepare(move || {
+            super::release::PublishedRelease::read(&stored).is_some()
+        })
+        .await?;
+        let package = if release {
+            pioneer_apps::AppManifest::parse(
+                parent
+                    .app_manifest_json
+                    .as_deref()
+                    .context("apps.invalid_manifest")?
+                    .as_bytes(),
+            )?
+        } else {
+            self.verify_app_package(&parent, cancel, trace).await?
         };
-        let package = tokio::select! { _ = cancel.cancelled() => bail!("apps.cancelled"), result = preparing => result? };
         let runtime = package.runtime().context("apps.runtime_missing")?;
         let architecture = super::architecture()?;
         let artifact = runtime.artifact(architecture)?;
@@ -802,20 +948,27 @@ impl MessageProcessor {
         let mut attempts = 0u32;
         while attempts < 5 && !cancel.is_cancelled() {
             let (mut launch, mut admission) = self
-                .wait_for_launch(&parent, &backend, &data_root, cancel, status)
+                .wait_for_launch(&parent, &backend, &data_root, cancel, status, trace)
                 .await?;
-            if attempts == 0 {
-                let (_, preparation_failures) =
-                    prepare_with_recovery(cancel, status, || provision::prepare(&backend, cancel))
-                        .await?;
+            if attempts == 0 && !microsandbox::setup::is_runtime_installed(backend.config()) {
+                let (_, preparation_failures) = prepare_with_recovery(cancel, status, || async {
+                    let setup = trace.stage("startup.runtime_setup");
+                    let result = provision::prepare(&backend, cancel).await;
+                    setup.result(&result);
+                    result
+                })
+                .await?;
                 attempts += preparation_failures;
-                // Setup can download runtime components. Reassess current load
-                // and capacity immediately before attempting VM creation.
+                // Setup can download runtime components. Recheck available
+                // memory and storage immediately before creating the VM.
                 drop(admission);
                 drop(launch);
                 (launch, admission) = self
-                    .wait_for_launch(&parent, &backend, &data_root, cancel, status)
+                    .wait_for_launch(&parent, &backend, &data_root, cancel, status, trace)
                     .await?;
+            }
+            if cancel.is_cancelled() {
+                return Ok(());
             }
             let LaunchAdmission {
                 sdk_writes,
@@ -826,6 +979,9 @@ impl MessageProcessor {
             *reservation.lock().await = Some(vm);
             let attempt = attempts;
             attempts += 1;
+            let mut attempt_trace = trace.stage("startup.attempt");
+            attempt_trace.count("app.attempt", attempt + 1);
+            let mut bootstrap_trace = attempt_trace.stage("startup.bootstrap");
             let execution_id = pioneer_protocol::generate_id(21);
             *status.write().await = RuntimeStatus {
                 state: "starting".into(),
@@ -905,9 +1061,6 @@ impl MessageProcessor {
                 .workdir(format!("/app/{cwd}"))
                 .entrypoint(runtime.command.clone())
                 .cmd(Vec::<String>::new())
-                .volume("/app", |m| {
-                    m.bind(&package_root).readonly().owner(65532, 65532)
-                })
                 .volume("/data", |m| {
                     m.bind(&data_root).quota(data_quota_mib).owner(65532, 65532)
                 })
@@ -923,6 +1076,9 @@ impl MessageProcessor {
                     address.port(),
                     runtime.port,
                 );
+            builder = builder.volume("/app", |m| {
+                m.bind(&package_root).readonly().owner(65532, 65532)
+            });
             if let Some(artifact) = artifact {
                 let path = pioneer_packages::containment::resolve_contained(
                     &package_root,
@@ -931,16 +1087,125 @@ impl MessageProcessor {
                 builder =
                     builder.volume("/payload", |m| m.bind(path).readonly().owner(65532, 65532));
             }
+            bootstrap_trace.finish(Outcome::Confirmed);
+            let mut creation_trace = attempt_trace.stage("startup.sandbox_create");
             // The SDK's public creation job supports cancellation by abort.
             // Retain that SDK handle in the existing execution owner and await
             // settlement before attempting catalog cleanup or replacement.
             pending.store(true, Ordering::Release);
             let mut creating = creation_slot.lock().await;
             let scoped: Arc<dyn microsandbox::Backend> = backend.clone();
-            let (progress, task) =
+            let (mut progress, task) =
                 microsandbox::with_backend(scoped, async { builder.create_with_progress() })
                     .await?;
-            drop(progress);
+            let progress_trace = creation_trace.correlation();
+            let record_progress = creation_trace.is_recording();
+            let progress_task = tokio::spawn(async move {
+                if !record_progress {
+                    while progress.recv().await.is_some() {}
+                    return None;
+                }
+                let mut image = Some(AppTrace::linked(
+                    "startup.image_prepare",
+                    &progress_trace,
+                    &[],
+                ));
+                let mut sdk = AppTrace::linked("startup.sdk_progress", &progress_trace, &[]);
+                let mut downloading = std::collections::BTreeSet::new();
+                let mut activation: Option<AppTrace> = None;
+                let mut phase = None;
+                while let Some(event) = progress.recv().await {
+                    if let microsandbox::CreationProgress::Pull(pull) = &event {
+                        use microsandbox_image::PullProgress::*;
+                        let mark = match pull {
+                            Resolving { .. } => Some(("resolve_start", None, None)),
+                            Resolved {
+                                layer_count,
+                                total_download_bytes,
+                                ..
+                            } => Some(("resolve_end", Some(*layer_count), *total_download_bytes)),
+                            LayerDownloadVerifying { layer_index, .. } => {
+                                Some(("layer_verify_start", Some(*layer_index), None))
+                            }
+                            LayerDownloadComplete {
+                                layer_index,
+                                downloaded_bytes,
+                                ..
+                            } => Some((
+                                "layer_download_end",
+                                Some(*layer_index),
+                                Some(*downloaded_bytes),
+                            )),
+                            LayerMaterializeStarted { layer_index, .. } => {
+                                Some(("layer_unpack_start", Some(*layer_index), None))
+                            }
+                            LayerMaterializeWriting { layer_index } => {
+                                Some(("layer_write_start", Some(*layer_index), None))
+                            }
+                            LayerMaterializeComplete { layer_index, .. } => {
+                                Some(("layer_write_end", Some(*layer_index), None))
+                            }
+                            StitchMergingTrees { layer_count } => {
+                                Some(("merge_trees_start", Some(*layer_count), None))
+                            }
+                            StitchWritingFsmeta => Some(("write_fsmeta_start", None, None)),
+                            StitchWritingVmdk => Some(("write_vmdk_start", None, None)),
+                            StitchComplete => Some(("stitch_end", None, None)),
+                            Complete { .. } => Some(("image_ready", None, None)),
+                            LayerDownloadProgress {
+                                layer_index,
+                                downloaded_bytes,
+                                ..
+                            } if downloading.insert(*layer_index) => Some((
+                                "layer_download_first_progress",
+                                Some(*layer_index),
+                                Some(*downloaded_bytes),
+                            )),
+                            LayerDownloadProgress { .. } | LayerMaterializeProgress { .. } => None,
+                        };
+                        if let Some((name, layer, bytes)) = mark {
+                            sdk.checkpoint("microsandbox", name, layer.map(|n| n as u64), bytes);
+                        }
+                    }
+                    match event {
+                        microsandbox::CreationProgress::Pull(
+                            microsandbox_image::PullProgress::Complete { .. },
+                        ) => {
+                            if let Some(mut stage) = image.take() {
+                                stage.finish(Outcome::Confirmed);
+                            }
+                        }
+                        microsandbox::CreationProgress::Pull(
+                            microsandbox_image::PullProgress::LayerDownloadComplete { .. },
+                        ) => {
+                            if let Some(stage) = image.as_mut() {
+                                stage.detail("downloaded_layers");
+                            }
+                        }
+                        microsandbox::CreationProgress::Startup(progress)
+                            if phase != Some(progress.phase) =>
+                        {
+                            if let Some(mut stage) = activation.take() {
+                                stage.finish(Outcome::Returned);
+                            }
+                            phase = Some(progress.phase);
+                            sdk.checkpoint(
+                                "microsandbox",
+                                progress.phase.as_str(),
+                                None,
+                                progress.total_bytes,
+                            );
+                            let mut stage =
+                                AppTrace::linked("startup.vm_phase", &progress_trace, &[]);
+                            stage.detail(progress.phase.as_str());
+                            activation = Some(stage);
+                        }
+                        _ => {}
+                    }
+                }
+                sdk.finish(Outcome::Returned);
+                activation
+            });
             *creating = Some((task, sdk_writes));
             let (task, _) = creating.as_mut().expect("owned SDK creation job");
             let (settled, interrupted) = tokio::select! {
@@ -951,6 +1216,7 @@ impl MessageProcessor {
             };
             creating.take();
             drop(creating);
+            let activation = progress_task.await.ok().flatten();
             let created: Result<microsandbox::Sandbox> = match settled {
                 Ok(result) => result.map_err(Into::into),
                 Err(error) if error.is_cancelled() => Err(anyhow::anyhow!(
@@ -958,6 +1224,15 @@ impl MessageProcessor {
                 )),
                 Err(error) => Err(error.into()),
             };
+            if let Some(reason) = interrupted {
+                creation_trace.detail(reason);
+            } else if let Err(error) = &created {
+                creation_trace.detail(provision::failure_detail(error));
+            }
+            if let Some(trace) = activation {
+                trace.result(&created);
+            }
+            creation_trace.result(&created);
             let sandbox = match created {
                 Ok(sandbox) => Arc::new(sandbox),
                 Err(error) => {
@@ -968,8 +1243,12 @@ impl MessageProcessor {
                         return Ok(());
                     }
                     let error: anyhow::Error = error.into();
+                    attempt_trace.detail("sandbox_create_failed");
+                    attempt_trace.finish(Outcome::Failed);
                     if provision::retryable(&error) && attempt < 4 {
+                        let mut backoff = trace.stage("startup.retry_backoff");
                         tokio::select! { _ = cancel.cancelled() => return Ok(()), _ = tokio::time::sleep(Duration::from_secs(1u64 << attempt)) => {} }
+                        backoff.finish(Outcome::Confirmed);
                         continue;
                     }
                     return Err(error);
@@ -984,6 +1263,7 @@ impl MessageProcessor {
                 }
                 bail!("apps.startup_timeout");
             }
+            let mut launch = Some(launch);
             let client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(2))
@@ -994,16 +1274,20 @@ impl MessageProcessor {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
             let opening =
                 sandbox.exec_default_stream_with(|options| options.stdin_null().tty(false));
-            let mut process = tokio::select! {
+            let exec_trace = attempt_trace.stage("startup.process_open");
+            let process = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Ok(()),
                 result = tokio::time::timeout_at(deadline, opening) => {
-                    result.context("apps.startup_timeout")??
+                    result.context("apps.startup_timeout").and_then(|result| result.map_err(Into::into))
                 }
             };
+            exec_trace.result(&process);
+            let mut process = process?;
             let secrets = vec![secret, proxy_credential.expose_secret().to_owned()];
             let output_logs = logs.clone();
             let (exited_tx, mut exited) = tokio::sync::oneshot::channel();
+            let mut started = Some(attempt_trace.stage("startup.process_started"));
             let output = tokio::spawn(async move {
                 let mut stdout = (Vec::new(), false);
                 let mut stderr = (Vec::new(), false);
@@ -1015,6 +1299,11 @@ impl MessageProcessor {
                         microsandbox::ExecEvent::Stderr(bytes) => {
                             log_chunk(&bytes, &mut stderr, &output_logs, &secrets)
                         }
+                        microsandbox::ExecEvent::Started { .. } => {
+                            if let Some(mut trace) = started.take() {
+                                trace.finish(Outcome::Confirmed);
+                            }
+                        }
                         microsandbox::ExecEvent::Exited { .. }
                         | microsandbox::ExecEvent::Failed(_) => break,
                         _ => {}
@@ -1022,9 +1311,16 @@ impl MessageProcessor {
                 }
                 let _ = exited_tx.send(());
             });
+            let mut readiness = attempt_trace.stage("startup.http_readiness");
+            let mut probes = 0u32;
+            let mut poll_delay = Duration::from_millis(25);
+            let max_poll_delay = Duration::from_millis(250);
+            let mut last_failure = "no_response";
             let ready = async {
                 loop {
-                    if client
+                    probes += 1;
+                    let request_started = std::time::Instant::now();
+                    match client
                         .get(format!("http://{address}{}", runtime.readiness.path))
                         .header(
                             "pioneer-app-execution-credential",
@@ -1032,36 +1328,98 @@ impl MessageProcessor {
                         )
                         .send()
                         .await
-                        .is_ok_and(|r| r.status().is_success())
                     {
-                        let unauthenticated = client
-                            .get(format!("http://{address}{}", runtime.readiness.path))
-                            .send()
-                            .await?;
-                        anyhow::ensure!(
-                            matches!(
+                        Ok(response) if response.status().is_success() => {
+                            readiness.probe(
+                                probes,
+                                "authenticated_success",
+                                Some(response.status().as_u16()),
+                                request_started.elapsed(),
+                            );
+                            let unauthorized_started = std::time::Instant::now();
+                            let unauthenticated = client
+                                .get(format!("http://{address}{}", runtime.readiness.path))
+                                .send()
+                                .await
+                                .map_err(|_| {
+                                    readiness.probe(
+                                        probes,
+                                        "unauthenticated_probe_transport",
+                                        None,
+                                        unauthorized_started.elapsed(),
+                                    );
+                                    "unauthenticated_probe_transport"
+                                })?;
+                            readiness.probe(
+                                probes,
+                                "unauthenticated_status",
+                                Some(unauthenticated.status().as_u16()),
+                                unauthorized_started.elapsed(),
+                            );
+                            if !matches!(
                                 unauthenticated.status(),
                                 reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-                            ),
-                            "apps.ui_proxy_authentication_required"
-                        );
-                        return Ok::<_, anyhow::Error>(());
+                            ) {
+                                return Err("unauthenticated_probe_status");
+                            }
+                            return Ok(());
+                        }
+                        Ok(response) => {
+                            last_failure = if response.status().is_server_error() {
+                                "authenticated_probe_5xx"
+                            } else {
+                                "authenticated_probe_non_success"
+                            };
+                            readiness.probe(
+                                probes,
+                                last_failure,
+                                Some(response.status().as_u16()),
+                                request_started.elapsed(),
+                            );
+                        }
+                        Err(error) => {
+                            last_failure = if error.is_timeout() {
+                                "authenticated_probe_timeout"
+                            } else if error.is_connect() {
+                                "authenticated_probe_connect"
+                            } else {
+                                "authenticated_probe_transport"
+                            };
+                            readiness.probe(probes, last_failure, None, request_started.elapsed());
+                        }
                     }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(poll_delay).await;
+                    poll_delay = (poll_delay * 2).min(max_poll_delay);
                 }
             };
-            let ready = tokio::select! {
+            let result = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => false,
-                _ = &mut exited => false,
+                _ = cancel.cancelled() => Err("cancelled"),
+                _ = &mut exited => Err("process_exited"),
                 result = tokio::time::timeout_at(deadline, ready) => {
-                    result.is_ok_and(|result| result.is_ok())
+                    result.unwrap_or(Err("deadline"))
                 }
             };
-            let mut launch = Some(launch);
+            readiness.count("app.readiness.probes", probes);
+            if let Err(reason) = result {
+                readiness.detail(if reason == "deadline" {
+                    last_failure
+                } else {
+                    reason
+                });
+            }
+            readiness.finish(match result {
+                Ok(()) => Outcome::Confirmed,
+                Err("cancelled") => Outcome::CancelledWaiter,
+                Err("deadline") => Outcome::DeadlineExceeded,
+                Err(_) => Outcome::Failed,
+            });
+            let ready = result.is_ok();
             if ready {
                 *upstream.write().await = Some((address, proxy_credential.clone()));
                 status.write().await.state = "ready".into();
+                attempt_trace.finish(Outcome::Confirmed);
+                trace.finish(Outcome::Confirmed);
                 drop(launch.take());
                 self.publish_app_runtime_changed(&parent, Some(execution_id.clone()))
                     .await;
@@ -1072,7 +1430,9 @@ impl MessageProcessor {
             if let Some(views) = self.view_grant_service() {
                 views.invalidate_app_views(&parent.workspace_id, Some(&parent.id), None);
             }
+            let cleanup_trace = attempt_trace.stage("stop.sandbox_destroy");
             let cleanup = self.cleanup_app_vm(&parent.id).await;
+            cleanup_trace.result(&cleanup);
             output.abort();
             let _ = output.await;
             cleanup?;
@@ -1082,8 +1442,11 @@ impl MessageProcessor {
             if cancel.is_cancelled() {
                 return Ok(());
             }
+            attempt_trace.finish(Outcome::Failed);
             status.write().await.state = "backoff".into();
+            let mut backoff = trace.stage("startup.retry_backoff");
             tokio::select! { _ = cancel.cancelled() => return Ok(()), _ = tokio::time::sleep(Duration::from_secs(1u64 << attempt)) => {} }
+            backoff.finish(Outcome::Confirmed);
         }
         bail!("apps.crash_budget_exhausted")
     }
@@ -1384,6 +1747,7 @@ mod backend_execution_access_tests {
                 sandbox: Arc::new(RwLock::new(None)),
                 creation: Arc::new(Mutex::new(None)),
                 logs: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+                startup: Correlation::default(),
                 revision: installed.revision,
                 cancel: cancel.clone(),
                 task: Arc::new(Mutex::new(None)),

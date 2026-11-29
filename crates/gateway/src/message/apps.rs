@@ -5,6 +5,7 @@ pub(super) mod dev;
 mod host_capacity;
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 pub(super) mod provision;
+pub(super) mod release;
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 pub(crate) mod runtime;
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
