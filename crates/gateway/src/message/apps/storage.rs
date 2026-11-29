@@ -767,11 +767,11 @@ mod install_slot_tests {
         let admission = storage.admit_continuation().unwrap();
         let writer = admission.clone();
         let mut waiting = pin!(storage.wait_for_install_slot());
-        assert_eq!(futures::poll!(waiting.as_mut()), Poll::Pending);
+        assert_eq!(futures_util::poll!(waiting.as_mut()), Poll::Pending);
         drop(admission);
-        assert_eq!(futures::poll!(waiting.as_mut()), Poll::Pending);
+        assert_eq!(futures_util::poll!(waiting.as_mut()), Poll::Pending);
         drop(writer);
-        assert_eq!(futures::poll!(waiting.as_mut()), Poll::Ready(()));
+        assert_eq!(futures_util::poll!(waiting.as_mut()), Poll::Ready(()));
         assert!(storage.admit_continuation().is_ok());
     }
 }
