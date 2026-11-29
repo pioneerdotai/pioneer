@@ -3,6 +3,7 @@ use super::super::*;
 use super::host_capacity::{
     MEMORY_HIERARCHY_UNAVAILABLE, MemoryCharge, SandboxLimits, admit_for_memory,
 };
+use super::prefetch::ImagePrefetch;
 use super::provision;
 use super::storage::{AppInstallAdmission, DiskReservation, MIB, ROOT_DISK_MIB};
 use anyhow::{Context, Result, bail};
@@ -55,6 +56,7 @@ pub(crate) struct AppRuntime {
     failures: Mutex<BTreeMap<String, RuntimeStatus>>,
     worker: Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
     launch: Mutex<()>,
+    image_prefetch: ImagePrefetch,
     package_preparation: Arc<Mutex<()>>,
     backend: tokio::sync::OnceCell<Arc<microsandbox::LocalBackend>>,
     bootstrap_failure: RwLock<Option<String>>,
@@ -283,6 +285,8 @@ impl MessageProcessor {
             owner.app_runtime.recovered.store(true, Ordering::Release);
             let database = owner.crud_store.database_connection();
             let mut changes = database.work_signal("apps.lifecycle").subscribe();
+            let mut prefetch = tokio::task::JoinSet::new();
+            let mut prefetch_started = false;
             loop {
                 if child.is_cancelled() {
                     break;
@@ -302,6 +306,7 @@ impl MessageProcessor {
                 let mut after = String::new();
                 let mut seen = HashSet::new();
                 let mut complete = true;
+                let mut preferred = Vec::new();
                 loop {
                     let page = match owner.crud_store.app_runtime_page(&after, &through).await {
                         Ok(p) => p,
@@ -321,6 +326,22 @@ impl MessageProcessor {
                             break;
                         }
                         if let Some(parent) = parent {
+                            if !prefetch_started
+                                && parent.state == "installed"
+                                && !super::dev::is_dev(&parent)
+                                && let Some(environment) = parent
+                                    .app_manifest_json
+                                    .as_deref()
+                                    .and_then(|json| {
+                                        pioneer_apps::AppManifest::parse(json.as_bytes()).ok()
+                                    })
+                                    .and_then(|manifest| {
+                                        manifest.runtime().map(|runtime| runtime.environment)
+                                    })
+                                && !preferred.contains(&environment)
+                            {
+                                preferred.push(environment);
+                            }
                             if owner.reconcile_app(parent, &child).await.is_err() {
                                 complete = false;
                                 break;
@@ -334,6 +355,19 @@ impl MessageProcessor {
                 if !complete {
                     tokio::select! { _ = child.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(1)) => {} }
                     continue;
+                }
+                if !prefetch_started && let Some(backend) = owner.app_runtime.backend.get().cloned()
+                {
+                    prefetch_started = true;
+                    let runtime = owner.app_runtime.clone();
+                    let storage = owner.app_storage.clone();
+                    let cancel = child.clone();
+                    prefetch.spawn(async move {
+                        runtime
+                            .image_prefetch
+                            .run(backend, storage, preferred, cancel)
+                            .await;
+                    });
                 }
                 let absent: Vec<_> = owner
                     .app_runtime
@@ -362,6 +396,7 @@ impl MessageProcessor {
                     _ = tokio::time::sleep(Duration::from_secs(10)), if has_pending_stop => {}
                 }
             }
+            prefetch.shutdown().await;
         });
         *worker = Some((cancel, task));
     }
@@ -947,6 +982,14 @@ impl MessageProcessor {
         let cwd = pioneer_apps::canonical_package_path(&runtime.cwd, "runtime/cwd")?;
         let mut attempts = 0u32;
         while attempts < 5 && !cancel.is_cancelled() {
+            let image_wait = trace.stage("startup.wait_for_image_prefetch");
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(anyhow::anyhow!("apps.cancelled")),
+                guard = self.app_runtime.image_prefetch.for_launch(runtime.environment) => Ok(guard),
+            };
+            image_wait.result(&result);
+            let (foreground, image_guard) = result?;
             let (mut launch, mut admission) = self
                 .wait_for_launch(&parent, &backend, &data_root, cancel, status, trace)
                 .await?;
@@ -1233,12 +1276,14 @@ impl MessageProcessor {
                 trace.result(&created);
             }
             creation_trace.result(&created);
+            drop(image_guard);
             let sandbox = match created {
                 Ok(sandbox) => Arc::new(sandbox),
                 Err(error) => {
                     self.cleanup_app_vm(&parent.id).await?;
                     pending.store(false, Ordering::Release);
                     drop(launch);
+                    drop(foreground);
                     if cancel.is_cancelled() {
                         return Ok(());
                     }
@@ -1414,6 +1459,7 @@ impl MessageProcessor {
                 Err("deadline") => Outcome::DeadlineExceeded,
                 Err(_) => Outcome::Failed,
             });
+            drop(foreground);
             let ready = result.is_ok();
             if ready {
                 *upstream.write().await = Some((address, proxy_credential.clone()));
