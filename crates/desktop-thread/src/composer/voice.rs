@@ -215,14 +215,14 @@ impl VoiceInputView {
             release_requested: false,
         };
         cx.emit(VoiceInputEvent::UploadError(None));
-        let thread_id = self.thread_id.clone();
+        let composer_key = self.composer_key.clone();
         let client = self.client.clone();
-        let Some(input) = client.composer_snapshot(&thread_id) else {
+        let Some(input) = client.composer_snapshot(&composer_key) else {
             return;
         };
         if client
             .composer_intent(ComposerIntent::BeginOperation {
-                thread_id: thread_id.clone(),
+                thread_id: composer_key.clone(),
                 draft_id: input.draft_id(),
                 operation: ComposerOperationKind::Voice,
             })
@@ -234,7 +234,7 @@ impl VoiceInputView {
             return;
         }
         let operation = client
-            .composer_snapshot(&thread_id)
+            .composer_snapshot(&composer_key)
             .unwrap()
             .operation()
             .unwrap()
@@ -253,7 +253,11 @@ impl VoiceInputView {
             .checked_add(1)
             .expect("native operation generation exhausted");
         let request = ThreadAudioRequest::new(
-            ThreadPresentationOperation::new(thread_id, self.mount, self.native_generation),
+            ThreadPresentationOperation::new(
+                self.thread_id.clone(),
+                self.mount,
+                self.native_generation,
+            ),
             plan,
         );
         self.desktop_voice_operation = Some(operation.clone());
@@ -377,7 +381,7 @@ impl VoiceInputView {
             return;
         }
         self.desktop_voice_composer = DesktopVoiceComposerState::Finalizing {
-            thread_id: operation.thread_id.clone(),
+            thread_id: operation.target_thread_id().to_owned(),
         };
         match self.audio.stop_recording(&request) {
             Ok(ThreadAudioCompletion::RecordingStopped) => {}
@@ -463,7 +467,7 @@ impl VoiceInputView {
             Ok(ThreadAudioCompletion::Cancelled) => {
                 // Client may have failed before the binding delivered that publication.
                 // Present that exact outcome before discarding its local capture owner.
-                self.composer_input = self.client.composer_snapshot(&self.thread_id);
+                self.composer_input = self.client.composer_snapshot(&self.composer_key);
                 self.present_desktop_voice_publication(cx);
                 if self.desktop_voice_operation.as_ref() == Some(operation) {
                     self.cancel_desktop_voice_operation("native_finalize_cancelled");
@@ -489,12 +493,12 @@ impl VoiceInputView {
         identity: &pioneer_client::composer::store::ComposerOperationIdentity,
     ) -> bool {
         self.window_active
-            && self.thread_id == identity.thread_id
+            && self.composer_key == identity.thread_id
             && self.desktop_voice_operation.as_ref() == Some(identity)
             && self.desktop_voice_request.as_ref().is_some_and(|request| {
                 request.presentation().mount() == self.mount && request.plan().identity == *identity
             })
-            && self.client.composer_snapshot(&self.thread_id).is_some_and(|input| {
+            && self.client.composer_snapshot(&self.composer_key).is_some_and(|input| {
                 input.operation().is_some_and(|operation| operation.identity == *identity
                     && operation.voice_result.is_none()
                     && !matches!(operation.status, pioneer_client::composer::store::ComposerOperationStatus::Completed | pioneer_client::composer::store::ComposerOperationStatus::Cancelled))

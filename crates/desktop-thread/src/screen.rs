@@ -53,6 +53,7 @@ pub(crate) struct TimelineView {
     pub(crate) thread_capability_input: Option<Arc<ThreadCapabilityPublication>>,
     pub(crate) artifact_input: Option<Arc<ArtifactPublication>>,
     pub(crate) navigation_input: Arc<ClientNavigationState>,
+    task_lineage: Option<TaskThreadLineage>,
     pub(crate) identity_input: Option<
         Arc<pioneer_client::gateway::identity_authorization::IdentityAuthorizationPublication>,
     >,
@@ -188,12 +189,29 @@ impl TimelineView {
     pub(crate) fn current_active_thread_id(&self) -> Option<&str> {
         Some(&self.thread_id)
     }
+    pub(crate) fn follows_global_navigation(&self) -> bool {
+        self.thread_bindings.composer_key(&self.thread_id) == self.thread_id
+    }
+
     pub(crate) fn active_task_thread_navigation(&self) -> Option<&TaskThreadLineage> {
+        if !self.follows_global_navigation() {
+            return self.task_lineage.as_ref();
+        }
         self.navigation_input
             .lineage()
             .last()
             .filter(|entry| entry.child_thread_id() == self.thread_id)
     }
+    pub(crate) fn set_task_lineage(
+        &mut self,
+        lineage: TaskThreadLineage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.task_lineage = Some(lineage);
+        self.synchronize_inputs(window, cx);
+    }
+
     pub(crate) fn thread_workspace_id(&self, thread_id: &str) -> Option<String> {
         (thread_id == self.thread_id)
             .then(|| self.workspace_input.clone())
@@ -447,7 +465,7 @@ impl TimelineView {
             MessageDeletionIntent, MessageDeletionState,
         };
         if self.thread_id != presentation.thread_id
-            || self.client.composer_snapshot(&self.thread_id).is_some_and(|input| {
+            || self.client.composer_snapshot(self.thread_bindings.composer_key(&self.thread_id)).is_some_and(|input| {
                 input.operation().is_some_and(|operation| operation.pending()
                     && operation.kind == pioneer_client::composer::store::ComposerOperationKind::EditMessage)
             })
@@ -509,7 +527,7 @@ impl TimelineView {
                                 // The timeline can advance before the editor binding.
                                 // Capture its current Composer input before notifying;
                                 // render only consumes the retained presentation.
-                                let next = view.client.composer_snapshot(&view.thread_id);
+                                let next = view.client.composer_snapshot(view.thread_bindings.composer_key(&view.thread_id));
                                 let preparing_changed = view.composer_input.as_ref()
                                     .and_then(|input| input.preparing_send())
                                     != next.as_ref().and_then(|input| input.preparing_send());
@@ -528,7 +546,7 @@ impl TimelineView {
                                 )
                             });
                             if only_composer_text {
-                                let next = view.client.composer_snapshot(&view.thread_id);
+                                let next = view.client.composer_snapshot(view.thread_bindings.composer_key(&view.thread_id));
                                 let preparing_changed = view.composer_input.as_ref()
                                     .and_then(|input| input.preparing_send())
                                     != next.as_ref().and_then(|input| input.preparing_send());
@@ -563,6 +581,7 @@ impl TimelineView {
                 artifact_input: None,
                 identity_input: None,
                 navigation_input: Arc::default(),
+                task_lineage: None,
                 connection_state: GatewayConnectionState::Disconnected,
                 subscribed_workspace: None,
                 workspace_input: None,
@@ -618,9 +637,14 @@ impl TimelineView {
         let payload = |scope: ClientScope| bindings.publication(&scope);
         // Mixed batches can also carry a timeline newer than the retained
         // Composer binding. Capture the current owner during synchronization.
-        self.composer_input = self.client.composer_snapshot(&self.thread_id);
+        self.composer_input = self
+            .client
+            .composer_snapshot(self.thread_bindings.composer_key(&self.thread_id));
         self.catalog_input = payload(ClientScope::ComposerCatalog {
-            thread_id: self.thread_id.clone(),
+            thread_id: self
+                .thread_bindings
+                .composer_key(&self.thread_id)
+                .to_owned(),
         })
         .and_then(|p| p.typed::<pioneer_client::composer::catalog::ComposerCatalogPublication>())
         .map(|p| p.payload());
@@ -707,12 +731,13 @@ impl TimelineView {
         }
         // The new-thread surface uses the reserved creation identity immediately.
         // It is not yet a server thread to subscribe to or paginate.
-        let awaiting_creation = self
-            .client
-            .thread_start_snapshot()
-            .pending_thread_id
-            .as_deref()
-            == Some(self.thread_id.as_str());
+        let awaiting_creation = self.client.surface_thread_creation_pending(&self.thread_id)
+            || self
+                .client
+                .thread_start_snapshot()
+                .pending_thread_id
+                .as_deref()
+                == Some(self.thread_id.as_str());
         if authorized
             && !awaiting_creation
             && self.connection_state == GatewayConnectionState::Connected
@@ -771,7 +796,7 @@ impl TimelineView {
             if let Some(input) = &self.composer_input {
                 self.client.composer_intent(
                     pioneer_client::composer::store::ComposerIntent::SyncModelSelection {
-                        thread_id: self.thread_id.clone(),
+                        thread_id: input.thread_id().to_owned(),
                         draft_id: input.draft_id(),
                         reset: false,
                     },

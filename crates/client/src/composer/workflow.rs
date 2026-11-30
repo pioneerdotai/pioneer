@@ -540,7 +540,7 @@ impl ClientCore {
             .composer_operation_plan(&operation)
             .filter(|plan| plan.kind == ComposerOperationKind::Send)
             .ok_or_else(|| anyhow::anyhow!("Composer send cancelled"))?;
-        let thread_id = Some(operation.thread_id.clone());
+        let thread_id = Some(operation.target_thread_id().to_owned());
         let text = plan.draft.text;
         let domain = plan.draft.domain;
         let selected_model = domain.selected_model;
@@ -709,6 +709,13 @@ impl ClientCore {
             connection.is_current(),
             "Thread subscription transport retired"
         );
+        // Once the first turn crosses the admission gate, closing its editor
+        // must not cancel the response needed to distinguish acceptance from abandonment.
+        let transport = if self.surface_draft_admission(&thread_id).is_some() {
+            crate::rpc::RequestBudget::new(budget.deadline()).bind(connection)
+        } else {
+            transport
+        };
         let semantic_timeline_patch = self.send_prepared_composer_turn_using(
             operation,
             workspace_id,
@@ -739,19 +746,27 @@ impl ClientCore {
             .commit_composer_send(&identity, &workspace_id, &reduction)
             .ok_or_else(|| anyhow::anyhow!("Composer send cancelled or already submitted"))?;
         let token = self
-            .thread_operation_token(&identity.thread_id)
+            .thread_operation_token(identity.target_thread_id())
             .ok_or_else(|| anyhow::anyhow!("Thread send cancelled"))?;
         let weak = std::sync::Arc::downgrade(self);
         let failed_identity = identity.clone();
         let failed_message = failure_message.clone();
         let failed_context = reduction.send_context.clone();
-        let failed_token = self.thread_operation_token(&identity.thread_id);
+        let failed_token = self.thread_operation_token(identity.target_thread_id());
         let task = std::thread::Builder::new()
             .name("client-composer-send".into())
             .spawn(move || {
+                let admission = weak
+                    .upgrade()
+                    .and_then(|core| core.surface_draft_admission(identity.target_thread_id()));
+                let _admission = admission
+                    .as_ref()
+                    .map(|admission| admission.lock().expect("surface draft admission poisoned"));
                 let current = || {
-                    weak.upgrade()
-                        .is_some_and(|core| core.composer_operation_plan(&identity).is_some())
+                    weak.upgrade().is_some_and(|core| {
+                        !core.surface_draft_abandoned(identity.target_thread_id())
+                            && core.composer_operation_plan(&identity).is_some()
+                    })
                 };
                 let result = (|| -> anyhow::Result<_> {
                     anyhow::ensure!(current(), "Composer send cancelled");
@@ -894,14 +909,16 @@ impl ClientCore {
                 "Voice draft policy changed"
             );
             anyhow::ensure!(
-                self.thread_coordinator_snapshot(&identity.thread_id)
-                    .is_some_and(|thread| thread.workspace_id == context.workspace_id),
+                self.thread_coordinator_snapshot(super::store::composer_target_thread(
+                    &identity.thread_id
+                ))
+                .is_some_and(|thread| thread.workspace_id == context.workspace_id),
                 "Voice thread scope changed"
             );
             let domain = plan.draft.domain;
             let selection = resolve_voice_turn_selection(
                 self,
-                &identity.thread_id,
+                identity.target_thread_id(),
                 domain.selected_provider,
                 domain.selected_model,
                 Some(domain.selected_mode),
@@ -1035,7 +1052,7 @@ impl ClientCore {
             file_system,
             PrepareComposerTurnRequest {
                 workspace_id: context.workspace_id,
-                thread_id: identity.thread_id.clone(),
+                thread_id: identity.target_thread_id().to_owned(),
                 turn_id: context.turn_id,
                 endpoint_kind: context.endpoint_kind,
                 text: plan.draft.text,

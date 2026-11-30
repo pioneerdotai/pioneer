@@ -227,6 +227,8 @@ impl TimelineView {
                 });
             }),
         ))));
+        // The measurement canvas runs only when this view draws again.
+        cx.notify();
     }
 
     fn commit_timeline_layout(&mut self, mut prepared: PreparedTimeline, cx: &mut Context<Self>) {

@@ -1771,3 +1771,9 @@ title = "プラグイン"
 
 [apps]
 title = "アプリ"
+
+[floating_chat]
+title = "フローティングチャット"
+threads = "スレッド"
+back = "戻る"
+retry = "スレッドの作成を再試行"

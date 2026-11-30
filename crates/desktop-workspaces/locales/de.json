@@ -13,6 +13,7 @@
   "sidebar.contextmenu.folder.edit_agents_doc": "AGENTS.md bearbeiten",
   "sidebar.contextmenu.folder.remove_agents_doc_override": "AGENTS.md entfernen",
   "sidebar.contextmenu.folder.rename": "Umbenennen",
+  "sidebar.contextmenu.thread.open_in_window": "In neuem Fenster öffnen",
   "sidebar.contextmenu.thread.edit": "Umbenennen",
   "sidebar.folder.new": "Neuer Ordner",
   "sidebar.thread.untitled": "Neuer Thread",

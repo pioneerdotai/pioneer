@@ -48,9 +48,8 @@ impl ComposerView {
         )
     }
     fn is_draft(&self) -> bool {
-        self.active_workspace_id().is_some_and(|workspace| {
-            self.client.thread_workspace_draft(&workspace).as_deref() == Some(&self.thread_id)
-        })
+        self.active_workspace_id()
+            .is_some_and(|workspace| self.client.is_thread_draft(&workspace, &self.thread_id))
     }
     fn authorization(
         &self,

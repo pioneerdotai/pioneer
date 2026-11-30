@@ -462,12 +462,23 @@ impl ThreadDomainStore {
 }
 
 /// One owner for thread lifecycle, navigation mappings, and per-thread stores.
+pub(crate) struct SurfaceDraft {
+    pub(crate) workspace: String,
+    created: bool,
+    start_unsettled: bool,
+    abandoned: bool,
+    // Serialize creation, first text admission and abandonment for this ID only.
+    admission: Arc<std::sync::Mutex<()>>,
+    socket: Option<crate::transport::ws::runtime::ConnectionRequestTransport>,
+}
+
 #[derive(Default)]
 pub struct ThreadRegistry {
     pub(crate) opening: Option<opening::Selection>,
     pub(crate) timeline: crate::timeline::controller::ThreadTimelineController,
     current_principal_id: Option<String>,
     stores: HashMap<String, ThreadDomainStore>,
+    selection_removals: HashMap<(String, String), Arc<tokio::sync::watch::Sender<bool>>>,
     pub(crate) directory: crate::workspaces::directory::ThreadDirectoryStore,
     revisions: HashMap<String, (u64, u64, u64)>,
     retired: HashSet<String>,
@@ -497,6 +508,41 @@ pub struct ThreadRegistry {
 }
 
 impl ThreadRegistry {
+    fn invalidate_thread_selections(&mut self, id: &str) {
+        self.selection_removals.retain(|(_, thread), sender| {
+            if thread == id {
+                sender.send_replace(true);
+                return false;
+            }
+            sender.receiver_count() != 0
+        });
+    }
+
+    fn surface_thread_creation_pending(&self, id: &str) -> bool {
+        self.directory
+            .surface_drafts
+            .get(id)
+            .is_some_and(|draft| !draft.created)
+    }
+
+    fn surface_draft_abandoned(&self, id: &str) -> bool {
+        self.directory
+            .surface_drafts
+            .get(id)
+            .is_some_and(|draft| draft.abandoned)
+    }
+
+    pub(crate) fn promote_thread_draft(&mut self, id: &str) -> bool {
+        let surface = self.directory.forget_surface_draft(id);
+        let main = self
+            .navigation
+            .apply(crate::navigation::NavigationIntent::PromoteThread {
+                thread_id: id.to_owned(),
+            })
+            == crate::core::ClientTransitionOutcome::Changed;
+        surface || main
+    }
+
     pub(crate) fn next_timeline_request_deadline(&self) -> Option<u64> {
         [
             self.timeline.next_read_deadline(),
@@ -589,6 +635,7 @@ impl ThreadRegistry {
     fn require(&mut self, id: &str, workspace: &str) -> bool {
         if id.is_empty()
             || workspace.is_empty()
+            || self.surface_draft_abandoned(id)
             || self
                 .stores
                 .get(id)
@@ -680,6 +727,7 @@ impl ThreadRegistry {
             {
                 continue;
             }
+            self.directory.confirm_surface_turn(summary);
             self.directory.upsert_thread_summary(summary.clone());
             let Some(store) = self.stores.get_mut(&summary.id) else {
                 continue;
@@ -745,8 +793,13 @@ impl ThreadRegistry {
                     && p.cli_binding == store.cli_binding
                     && p.placement.as_ref() == placement
                     && p.subscription_failed == store.subscription_failed
-                    && p.draft_thread_id.as_ref()
-                        == self.navigation.drafts.get(&store.coordinator.workspace_id)
+                    && p.draft_thread_id.as_deref()
+                        == self
+                            .directory
+                            .surface_drafts
+                            .get(id)
+                            .map(|_| id)
+                            .or_else(|| self.navigation.draft(&store.coordinator.workspace_id))
             })
         {
             return Vec::new();
@@ -788,10 +841,12 @@ impl ThreadRegistry {
             update,
             thread_id: id.to_owned(),
             draft_thread_id: self
-                .navigation
-                .drafts
-                .get(&store.coordinator.workspace_id)
-                .cloned(),
+                .directory
+                .surface_drafts
+                .get(id)
+                .map(|_| id)
+                .or_else(|| self.navigation.draft(&store.coordinator.workspace_id))
+                .map(str::to_owned),
             current_principal_id: self.current_principal_id.clone(),
             coordinator: match previous.filter(|_| !coordinator_changed) {
                 Some(p) => p.coordinator.clone(),
@@ -979,6 +1034,7 @@ impl ClientCore {
             ComposerModelSelection, ComposerModelSelectionCandidate,
             resolve_composer_model_selection,
         };
+        let thread_id = crate::composer::store::composer_target_thread(thread_id);
         let registry = self
             .thread_registry
             .lock()
@@ -1524,6 +1580,38 @@ impl ClientCore {
         registry.ready_resume.clear();
         registry.ready_resume_set.clear();
     }
+    /// Signals confirmed removal only. Temporary cache fences never invalidate a selection.
+    pub fn watch_thread_selection(
+        &self,
+        workspace: &str,
+        id: &str,
+    ) -> tokio::sync::watch::Receiver<bool> {
+        let mut registry = self
+            .thread_registry
+            .lock()
+            .expect("thread registry poisoned");
+        registry
+            .selection_removals
+            .retain(|_, sender| sender.receiver_count() != 0);
+        registry
+            .selection_removals
+            .entry((workspace.to_owned(), id.to_owned()))
+            .or_insert_with(|| Arc::new(tokio::sync::watch::channel(false).0))
+            .subscribe()
+    }
+
+    pub(crate) fn confirm_thread_selection_removal(&self, workspace: &str, id: &str) {
+        if let Some(sender) = self
+            .thread_registry
+            .lock()
+            .expect("thread registry poisoned")
+            .selection_removals
+            .remove(&(workspace.to_owned(), id.to_owned()))
+        {
+            sender.send_replace(true);
+        }
+    }
+
     pub fn remove_thread_store(&self, id: &str) {
         self.evict_thread_store(id, true);
     }
@@ -1604,6 +1692,8 @@ impl ClientCore {
         }
         registry.directory.remove_thread(id);
         if remove_navigation {
+            registry.invalidate_thread_selections(id);
+            registry.directory.forget_surface_draft(id);
             registry.navigation.remove_thread(id);
         }
         registry.ready_resume.retain(|value| value != id);
@@ -1670,6 +1760,9 @@ impl ClientCore {
             .into_iter()
             .filter(|(_, store)| store.retirement.is_some())
             .collect();
+        for (_, sender) in registry.selection_removals.drain() {
+            sender.send_replace(true);
+        }
         *registry = ThreadRegistry {
             stores,
             current_principal_id,
@@ -2022,7 +2115,7 @@ impl ClientCore {
             Vec::new(),
         );
         drop(registry);
-        self.observe_composer_runtime(id, None, false);
+        self.observe_thread_composers(id);
     }
 }
 
@@ -2062,6 +2155,19 @@ impl ClientCore {
             .filter(|id| registry.stores.contains_key(*id))
             .cloned()
     }
+    pub fn is_thread_draft(&self, workspace: &str, thread: &str) -> bool {
+        let registry = self
+            .thread_registry
+            .lock()
+            .expect("thread registry poisoned");
+        registry
+            .directory
+            .surface_drafts
+            .get(thread)
+            .is_some_and(|draft| draft.workspace == workspace && !draft.abandoned)
+            || registry.navigation.draft(workspace) == Some(thread)
+    }
+
     pub fn thread_workspace_last_active(&self, workspace: &str) -> Option<String> {
         self.navigation_snapshot()
             .last_active(workspace)
@@ -2077,15 +2183,25 @@ impl ClientCore {
         );
     }
     pub fn promote_thread(&self, id: &str) -> bool {
-        let promoted = self
-            .navigate(
-                crate::navigation::NavigationIntent::PromoteThread {
-                    thread_id: id.to_owned(),
-                },
-                None,
-            )
-            .outcome()
-            == crate::core::ClientTransitionOutcome::Changed;
+        let mut registry = self
+            .thread_registry
+            .lock()
+            .expect("thread registry poisoned");
+        if self.is_stopped() {
+            return false;
+        }
+        let promoted = registry.promote_thread_draft(id);
+        if promoted {
+            let mut drafts = registry.publish(id);
+            drafts.extend(registry.navigation_change());
+            self.transition_directory(
+                &mut registry,
+                &ClientMutationAuthority { _private: () },
+                drafts,
+                vec![],
+            );
+        }
+        drop(registry);
         if promoted {
             self.refresh_thread_capabilities_after_promotion(id);
         }
@@ -2164,6 +2280,21 @@ impl ClientCore {
         event: crate::conversation::ConversationEvent,
         execution: pioneer_protocol::ThreadComposerExecutionMode,
     ) -> crate::timeline::semantic::SemanticTimelineCachePatch {
+        self.commit_prepared_thread_turn_for_surface(
+            id, workspace, mode, update, event, execution, true,
+        )
+    }
+
+    pub(crate) fn commit_prepared_thread_turn_for_surface(
+        &self,
+        id: &str,
+        workspace: &str,
+        mode: pioneer_protocol::ThreadMode,
+        update: &crate::composer::turn_prepare::PreparedComposerThreadSnapshotUpdate,
+        event: crate::conversation::ConversationEvent,
+        execution: pioneer_protocol::ThreadComposerExecutionMode,
+        follow_navigation: bool,
+    ) -> crate::timeline::semantic::SemanticTimelineCachePatch {
         if self
             .thread_coordinator_snapshot(id)
             .is_none_or(|c| c.workspace_id != workspace)
@@ -2172,14 +2303,16 @@ impl ClientCore {
             return Default::default();
         }
         // Submission continuation is not a new selection intent.
-        self.navigate_observed(
-            crate::navigation::NavigationIntent::SelectThread {
-                workspace_id: Some(workspace.to_owned()),
-                thread_id: Some(id.to_owned()),
-            },
-            None,
-            None,
-        );
+        if follow_navigation {
+            self.navigate_observed(
+                crate::navigation::NavigationIntent::SelectThread {
+                    workspace_id: Some(workspace.to_owned()),
+                    thread_id: Some(id.to_owned()),
+                },
+                None,
+                None,
+            );
+        }
         // The optimistic send can render immediately, but only Gateway's
         // turn notification or accepted response proves the draft exists.
         {
@@ -2233,19 +2366,34 @@ impl ClientCore {
                 registry.invalidation_revision,
             )
         };
-        let scopes = self
-            .thread_registry
-            .lock()
-            .expect("thread registry poisoned")
-            .stores
-            .iter()
-            .map(
-                |(id, store)| crate::authorization::ThreadAuthorizationScope {
-                    thread_id: id.clone(),
-                    workspace_id: store.coordinator.workspace_id.clone(),
-                },
-            )
-            .collect::<Vec<_>>();
+        let scopes = {
+            let registry = self
+                .thread_registry
+                .lock()
+                .expect("thread registry poisoned");
+            registry
+                .stores
+                .iter()
+                .map(
+                    |(id, store)| crate::authorization::ThreadAuthorizationScope {
+                        thread_id: id.clone(),
+                        workspace_id: store.coordinator.workspace_id.clone(),
+                    },
+                )
+                .chain(
+                    registry
+                        .selection_removals
+                        .iter()
+                        .filter(|(_, sender)| sender.receiver_count() != 0)
+                        .map(|((workspace, id), _)| {
+                            crate::authorization::ThreadAuthorizationScope {
+                                thread_id: id.clone(),
+                                workspace_id: workspace.clone(),
+                            }
+                        }),
+                )
+                .collect::<Vec<_>>()
+        };
         let plan = crate::authorization::plan_access_changed(
             notification,
             // A policy event and its concrete access-loss event can share one revision.
@@ -2609,6 +2757,33 @@ impl ClientCore {
         use crate::runtime::ClientRuntimeNotification::*;
         match crate::runtime::reduce_gateway_notification(notification, context) {
             Some(ThreadStarted(r)) => {
+                // A locally timed-out start can still arrive after the close worker
+                // found no runtime draft. Its late notification gets one cleanup.
+                let late_cleanup = {
+                    let mut registry = self
+                        .thread_registry
+                        .lock()
+                        .expect("thread registry poisoned");
+                    registry.directory.confirm_surface_turn(&r.thread);
+                    registry
+                        .directory
+                        .surface_drafts
+                        .get_mut(&r.thread_id)
+                        .filter(|draft| draft.workspace == r.workspace_id)
+                        .and_then(|draft| {
+                            let late = draft.abandoned && draft.start_unsettled;
+                            draft.created = true;
+                            draft.start_unsettled = false;
+                            late.then(|| draft.admission.clone())
+                        })
+                };
+                if let Some(admission) = late_cleanup {
+                    schedule_surface_draft_release(
+                        self.thread_registry.clone(),
+                        r.thread_id.clone(),
+                        admission,
+                    );
+                }
                 if let Some(mut mutation) = self.thread_mutation(&r.thread_id, &r.workspace_id) {
                     mutation
                         .registry
@@ -2642,6 +2817,11 @@ impl ClientCore {
             Some(ThreadUpdated(r)) => {
                 let id = r.thread.id.clone();
                 let workspace = r.thread.workspace_id.clone();
+                self.thread_registry
+                    .lock()
+                    .expect("thread registry poisoned")
+                    .directory
+                    .confirm_surface_turn(&r.thread);
                 if let Some(mut mutation) = self.thread_mutation(&id, &workspace) {
                     if mutation
                         .thread()
@@ -2668,11 +2848,23 @@ impl ClientCore {
                 }
             }
             Some(ThreadClosed(r)) => {
+                self.confirm_thread_selection_removal(&r.workspace_id, &r.thread_id);
                 if let Some(pending) = r.pending_requests {
                     self.apply_pending_requests(pending);
                 }
-                if r.remove_thread_conversation {
+                let closed_surface_draft = self
+                    .thread_registry
+                    .lock()
+                    .expect("thread registry poisoned")
+                    .directory
+                    .surface_drafts
+                    .get(&r.thread_id)
+                    .is_some_and(|draft| draft.workspace == r.workspace_id);
+                if r.remove_thread_conversation || closed_surface_draft {
                     self.remove_thread_store(&r.thread_id);
+                    if closed_surface_draft {
+                        self.forget_revoked_composer(&r.thread_id);
+                    }
                 } else if r.clear_active_thread_if_matches
                     && self.active_thread_id().as_deref() == Some(&r.thread_id)
                 {
@@ -2822,6 +3014,11 @@ impl ThreadRegistry {
                 store.retirement.is_none()
                     && self.navigation.active_thread_id.as_ref() != Some(id)
                     && !self.navigation.drafts.values().any(|draft| draft == *id)
+                    && !self
+                        .directory
+                        .surface_drafts
+                        .get(*id)
+                        .is_some_and(|draft| !draft.abandoned)
                     && self.start.pending_thread_id.as_ref() != Some(id)
                     && !self.ready_resume_set.contains(*id)
                     && store.subscriptions == 0
@@ -3042,6 +3239,145 @@ impl ClientCore {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn scoped_subscription_denial_retires_only_the_admitted_selection() {
+        let core = crate::catalog_test_support::settings_client();
+        connect_subscription_test(&core);
+        let id = "hidden-child";
+        core.upsert_thread(thread(id, "ws"));
+        // Access was revoked while only the parent was visible.
+        core.remove_thread_store(id);
+        let denial = || -> anyhow::Error {
+            crate::rpc::JsonRpcResponseError::server(
+                Some(pioneer_protocol::NOT_FOUND_CODE),
+                "not found",
+                None,
+            )
+            .into()
+        };
+        let old_selection = core.watch_thread_selection("ws", id);
+        let (old, ready) = core
+            .admit_thread_subscription(id, "ws", None, false, None)
+            .unwrap();
+        assert!(!ready);
+        drop(old_selection);
+        let selection = core.watch_thread_selection("ws", id);
+        let (joined, ready) = core
+            .admit_thread_subscription(id, "ws", None, false, None)
+            .unwrap();
+        assert!(!ready);
+        assert_eq!(joined, old);
+        let (worker, requests) = super::super::history_scheduler::channel();
+        *core.thread_request_sender.lock().unwrap() = Some(worker);
+        core.finish_thread_subscription_request(&old, Err(denial()));
+        assert!(!*selection.borrow());
+
+        let super::ThreadControllerRequest::Subscribe(current) = requests.try_recv().unwrap().value
+        else {
+            panic!("expected a fresh subscription for the current selection");
+        };
+        assert_ne!(current, old);
+        core.finish_thread_subscription_request(&current, Err(denial()));
+        assert!(*selection.borrow());
+
+        let reopened = core.watch_thread_selection("ws", id);
+        let (request, ready) = core
+            .admit_thread_subscription(id, "ws", None, false, None)
+            .unwrap();
+        assert!(!ready);
+        core.execute_thread_subscription_request_using(
+            &request,
+            &SubscriptionAck(thread(id, "ws")),
+        );
+        assert!(!*reopened.borrow());
+        assert!(*selection.borrow());
+    }
+
+    #[test]
+    fn selection_handles_survive_policy_fences_and_observe_confirmed_removal() {
+        let core = core();
+        let parent = core.watch_thread_selection("ws", "parent");
+        let child = core.watch_thread_selection("ws", "hidden-child");
+
+        core.evict_thread_store("parent", false);
+        core.thread_registry
+            .lock()
+            .unwrap()
+            .fence_presentations(None, false);
+        assert!(!*parent.borrow());
+        assert!(!*child.borrow());
+
+        core.confirm_thread_selection_removal("other", "hidden-child");
+        assert!(!*child.borrow());
+        core.confirm_thread_selection_removal("ws", "hidden-child");
+        assert!(*child.borrow());
+        assert!(!*parent.borrow());
+
+        core.remove_thread_store("parent");
+        assert!(*parent.borrow());
+    }
+
+    #[test]
+    fn release_before_dispatch_retires_surface_draft_reservation() {
+        let core = core();
+        let id = "undispatched-surface-draft";
+        {
+            let mut registry = core.thread_registry.lock().unwrap();
+            assert!(registry.require(id, "ws"));
+            registry.directory.surface_drafts.insert(
+                id.into(),
+                super::SurfaceDraft {
+                    workspace: "ws".into(),
+                    created: false,
+                    start_unsettled: false,
+                    abandoned: false,
+                    admission: Arc::default(),
+                    socket: None,
+                },
+            );
+        }
+        core.release_surface_thread_draft(id);
+        assert!(core.surface_draft_admission(id).is_none());
+        assert!(core.thread_operation_token(id).is_none());
+    }
+
+    #[test]
+    fn policy_revalidation_preserves_surface_draft_owner_until_revocation() {
+        let core = core();
+        let id = "surface-draft";
+        let admission = Arc::new(std::sync::Mutex::new(()));
+        {
+            let mut registry = core.thread_registry.lock().unwrap();
+            assert!(registry.require(id, "ws"));
+            registry.directory.surface_drafts.insert(
+                id.into(),
+                super::SurfaceDraft {
+                    workspace: "ws".into(),
+                    created: true,
+                    start_unsettled: false,
+                    abandoned: false,
+                    admission: admission.clone(),
+                    socket: None,
+                },
+            );
+        }
+
+        core.evict_thread_store(id, false);
+        core.thread_registry
+            .lock()
+            .unwrap()
+            .fence_presentations(None, false);
+        assert!(core.is_thread_draft("ws", id));
+        assert!(!core.surface_thread_creation_pending(id));
+        assert!(Arc::ptr_eq(
+            &admission,
+            &core.surface_draft_admission(id).unwrap()
+        ));
+
+        core.remove_thread_store(id);
+        assert!(!core.is_thread_draft("ws", id));
+    }
 
     #[test]
     fn applied_timeline_publication_and_subscription_preserve_the_snapshot_source_sidecar() {
@@ -16137,6 +16473,37 @@ mod tests {
     }
 
     #[test]
+    fn selection_joins_in_flight_subscription_without_retiring_main_waiter() {
+        let (core, transport, responses, _requests) = shared_subscription_core();
+        let (main, ready) = core
+            .admit_thread_subscription("a", "ws", None, false, None)
+            .unwrap();
+        assert!(!ready);
+        core.execute_thread_subscription_request(main.clone());
+        let response = responses.recv_timeout(Duration::from_secs(2)).unwrap();
+        let waiter = spawn_admitted_subscription_waiter(
+            &core,
+            main.clone(),
+            crate::rpc::RequestBudget::new(Instant::now() + Duration::from_secs(2)),
+        );
+
+        let selection = core.watch_thread_selection("ws", "a");
+        core.schedule_thread_subscription("a", "ws");
+        assert_eq!(
+            core.thread_registry.lock().unwrap().stores["a"]
+                .subscription_request
+                .as_ref(),
+            Some(&main)
+        );
+        assert!(response.is_active());
+        subscription_reply(&response);
+        assert!(waiter.join().unwrap().unwrap().is_current());
+        assert!(!*selection.borrow());
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        core.shutdown();
+    }
+
+    #[test]
     fn fresh_waiter_can_join_a_flight_retired_only_for_observation() {
         crate::scenario_test_support::isolated(
             "threads::registry::tests::fresh_waiter_can_join_a_flight_retired_only_for_observation",
@@ -18441,7 +18808,14 @@ impl ThreadSubscriptionReceipt {
         *self.live.lock().expect("subscription receipt poisoned") = false;
     }
 }
+#[derive(Clone)]
+struct ThreadSubscriptionSelection {
+    workspace: String,
+    observer: std::sync::Weak<tokio::sync::watch::Sender<bool>>,
+}
+
 struct ThreadSubscriptionFlight {
+    selection: Option<ThreadSubscriptionSelection>,
     observation: Option<OpeningMeasure>,
     queued: bool,
     completing: bool,
@@ -19385,7 +19759,393 @@ impl ClientCore {
     }
 }
 
+fn schedule_surface_draft_release(
+    registry: Arc<std::sync::Mutex<ThreadRegistry>>,
+    id: String,
+    admission: Arc<std::sync::Mutex<()>>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("client-surface-draft-release".into())
+        .spawn(move || {
+            let _admission = admission.lock().expect("surface draft admission poisoned");
+            let (socket, unsettled) =
+                {
+                    let registry = registry.lock().expect("thread registry poisoned");
+                    let Some(draft) = registry.directory.surface_drafts.get(&id).filter(|draft| {
+                        draft.abandoned && Arc::ptr_eq(&draft.admission, &admission)
+                    }) else {
+                        return;
+                    };
+                    (draft.socket.clone(), draft.start_unsettled)
+                };
+            let outcome = socket
+                .as_ref()
+                .map_or(SurfaceDraftRelease::Released, |socket| {
+                    surface_draft_release_outcome(socket, &id, unsettled)
+                });
+            if outcome != SurfaceDraftRelease::Pending {
+                let mut registry = registry.lock().expect("thread registry poisoned");
+                if registry
+                    .directory
+                    .surface_drafts
+                    .get(&id)
+                    .is_some_and(|draft| {
+                        draft.abandoned && Arc::ptr_eq(&draft.admission, &admission)
+                    })
+                {
+                    registry.directory.remove_thread(&id);
+                    registry.directory.forget_surface_draft(&id);
+                    // A missing Closed notification must not keep a local receipt alive.
+                    if outcome == SurfaceDraftRelease::Released
+                        && let Some(store) = registry.stores.get(&id)
+                    {
+                        store.retire_subscription();
+                    }
+                }
+            }
+        });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceDraftRelease {
+    Released,
+    Preserved,
+    Pending,
+}
+
+fn surface_draft_release_outcome(
+    socket: &crate::transport::ws::runtime::ConnectionRequestTransport,
+    id: &str,
+    start_unsettled: bool,
+) -> SurfaceDraftRelease {
+    use crate::{
+        rpc::JsonRpcResponseError, transport::ws::command_sender::thread_unsubscribe_runtime_draft,
+    };
+    use pioneer_protocol::ThreadUnsubscribeStatus::*;
+    if !socket.is_current() {
+        return SurfaceDraftRelease::Released;
+    }
+    let mut result = thread_unsubscribe_runtime_draft(socket, id.to_owned());
+    if result.as_ref().err().is_some_and(|error| {
+        matches!(
+            crate::rpc::json_rpc_response_error(error),
+            Some(JsonRpcResponseError::DeadlineExceeded | JsonRpcResponseError::Transport { .. })
+        )
+    }) && socket.is_current()
+    {
+        result = thread_unsubscribe_runtime_draft(socket, id.to_owned());
+    }
+    if !socket.is_current() {
+        return SurfaceDraftRelease::Released;
+    }
+    match result {
+        Ok(response) => match response.status {
+            Unsubscribed => SurfaceDraftRelease::Released,
+            NotSubscribed => SurfaceDraftRelease::Preserved,
+            NotLoaded if !start_unsettled => SurfaceDraftRelease::Released,
+            NotLoaded => SurfaceDraftRelease::Pending,
+        },
+        Err(error)
+            if !start_unsettled
+                && matches!(
+                    crate::rpc::json_rpc_response_error(&error),
+                    Some(JsonRpcResponseError::Server {
+                        code: Some(pioneer_protocol::NOT_FOUND_CODE),
+                        ..
+                    })
+                ) =>
+        {
+            SurfaceDraftRelease::Released
+        }
+        Err(error)
+            if matches!(
+                crate::rpc::json_rpc_response_error(&error),
+                Some(JsonRpcResponseError::Server {
+                    code: Some(pioneer_protocol::METHOD_NOT_FOUND_CODE),
+                    ..
+                })
+            ) =>
+        {
+            SurfaceDraftRelease::Pending
+        }
+        // A lost or denied release can leave the runtime draft on this socket.
+        Err(_) => SurfaceDraftRelease::Pending,
+    }
+}
+
 impl ClientCore {
+    /// Creates a workspace draft owned by another composition surface. The caller
+    /// keeps the reserved ID for retries and releases it when retiring the surface.
+    pub fn create_surface_thread_draft(&self, workspace: &str, id: &str) -> anyhow::Result<()> {
+        let admission = self
+            .surface_draft_admission(id)
+            .ok_or_else(|| anyhow::anyhow!("Thread creation cancelled"))?;
+        let _admission = admission.lock().expect("surface draft admission poisoned");
+        let (auth_ticket, connection) = self.current_auth_ticket();
+        let authorization = self.authorization_operation_epoch();
+        let workspace_generation = self.workspace_operation_generation(workspace);
+        let transport = self
+            .transport_runtime()
+            .ws_command_sender()
+            .requests_for_connection(
+                connection.ok_or_else(|| anyhow::anyhow!("Thread creation unavailable"))?,
+            );
+        let capabilities = self
+            .authorization_snapshot(Some(workspace), None)
+            .and_then(|snapshot| snapshot.workspace.map(|workspace| workspace.capabilities));
+        let visibility = super::scope::thread_create_visibility_plan(
+            capabilities.as_ref(),
+            pioneer_protocol::ThreadOriginKind::Collaborative,
+        )
+        .default_visibility
+        .ok_or_else(|| anyhow::anyhow!("Thread creation unavailable"))?;
+        let current = || {
+            transport.is_current()
+                && self.current_auth_ticket() == (auth_ticket, connection)
+                && self.authorization_operation_epoch() == authorization
+                && self.workspace_operation_generation(workspace) == workspace_generation
+                && !self.is_stopped()
+        };
+        anyhow::ensure!(current(), "Thread creation cancelled");
+        let previous_unsettled = {
+            let mut registry = self
+                .thread_registry
+                .lock()
+                .expect("thread registry poisoned");
+            let draft = registry
+                .directory
+                .surface_drafts
+                .get_mut(id)
+                .filter(|draft| draft.workspace == workspace && !draft.abandoned)
+                .ok_or_else(|| anyhow::anyhow!("Thread creation cancelled"))?;
+            let same_socket = draft
+                .socket
+                .as_ref()
+                .is_some_and(|socket| socket.scope() == transport.scope());
+            let previous_unsettled = draft.start_unsettled && same_socket;
+            draft.created &= same_socket;
+            draft.socket = Some(transport.clone());
+            draft.start_unsettled = true;
+            previous_unsettled
+        };
+        let response = match crate::transport::ws::command_sender::thread_start(
+            &transport,
+            super::start::thread_create_params(id.to_owned(), workspace.to_owned(), visibility),
+        ) {
+            Ok(response) => response,
+            Err(error) => {
+                // An explicit RPC error settles this attempt. Keep its socket
+                // for cleanup because replay admission can fail after creation.
+                if matches!(
+                    crate::rpc::json_rpc_response_error(&error),
+                    Some(crate::rpc::JsonRpcResponseError::Server { .. })
+                ) && let Some(draft) = self
+                    .thread_registry
+                    .lock()
+                    .expect("thread registry poisoned")
+                    .directory
+                    .surface_drafts
+                    .get_mut(id)
+                {
+                    draft.start_unsettled = previous_unsettled && !draft.created;
+                    // A definitive pre-creation rejection has no lease to release.
+                    let no_lease = match crate::rpc::json_rpc_response_error(&error) {
+                        Some(crate::rpc::JsonRpcResponseError::Server {
+                            code, message, ..
+                        }) => match *code {
+                            Some(
+                                pioneer_protocol::INVALID_PARAMS_CODE
+                                | pioneer_protocol::NOT_FOUND_CODE
+                                | pioneer_protocol::FORBIDDEN_CODE
+                                | pioneer_protocol::AUTHENTICATION_TERMINAL_CODE
+                                | pioneer_protocol::METHOD_NOT_FOUND_CODE,
+                            ) => true,
+                            // Legacy Gateway uses INVALID_REQUEST for both kinds of
+                            // failure. Only these paths precede replay admission.
+                            Some(pioneer_protocol::INVALID_REQUEST_CODE) => {
+                                message.starts_with("failed to prepare thread: ")
+                                    || message
+                                        .starts_with("failed to publish runtime thread draft: ")
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if !draft.created && !draft.start_unsettled && no_lease {
+                        draft.socket = None;
+                    }
+                }
+                return Err(error);
+            }
+        };
+        anyhow::ensure!(
+            response.thread.id == id && response.thread.workspace_id == workspace,
+            "Thread creation response scope mismatch"
+        );
+        // The runtime draft exists on this socket even if policy was revalidated
+        // during the RPC. Record only the lease fact before checking publication authority.
+        if let Some(draft) = self
+            .thread_registry
+            .lock()
+            .expect("thread registry poisoned")
+            .directory
+            .surface_drafts
+            .get_mut(id)
+        {
+            draft.created = true;
+            draft.start_unsettled = false;
+        }
+        anyhow::ensure!(current(), "Thread creation cancelled");
+        let identity = self
+            .identity_authorization
+            .lock()
+            .expect("identity owner poisoned");
+        let mut registry = self
+            .thread_registry
+            .lock()
+            .expect("thread registry poisoned");
+        let (transport_guard, transport_current) = transport.history_apply_fence(connection);
+        anyhow::ensure!(
+            identity.authorization_epoch() == authorization
+                && identity.history_ticket_matches(auth_ticket)
+                && transport_current
+                && !self.is_stopped()
+                && registry
+                    .directory
+                    .surface_drafts
+                    .get(id)
+                    .is_some_and(|draft| draft.workspace == workspace && !draft.abandoned)
+                && registry.require(id, workspace),
+            "Thread creation cancelled"
+        );
+        let has_conversation = response
+            .thread
+            .turns
+            .iter()
+            .any(|turn| turn.turn_kind == pioneer_protocol::TurnKind::Conversation);
+        let store = registry.stores.get_mut(id).expect("retained draft");
+        if store.coordinator.thread().is_none() {
+            let reduction = super::start::reduce_thread_start_bootstrap_success(
+                workspace.to_owned(),
+                response,
+                None,
+            );
+            store.set_snapshot(reduction.thread);
+        }
+        drop(transport_guard);
+        drop(identity);
+        if has_conversation {
+            registry.directory.forget_surface_draft(id);
+        }
+        let drafts = registry.publish(id);
+        self.transition_directory(
+            &mut registry,
+            &ClientMutationAuthority { _private: () },
+            drafts,
+            vec![],
+        );
+        drop(registry);
+        self.resume_created_thread_delivery(id, workspace);
+        Ok(())
+    }
+
+    pub fn reserve_surface_thread_draft(&self, workspace: &str) -> Option<String> {
+        let authorization = self.authorization_snapshot(Some(workspace), None)?;
+        let capabilities = authorization.workspace?.capabilities;
+        super::scope::thread_create_visibility_plan(
+            Some(&capabilities),
+            pioneer_protocol::ThreadOriginKind::Collaborative,
+        )
+        .default_visibility?;
+        let id = super::start::generate_thread_start_id();
+        let mut registry = self
+            .thread_registry
+            .lock()
+            .expect("thread registry poisoned");
+        if self.is_stopped() || !registry.require(&id, workspace) {
+            return None;
+        }
+        registry.directory.surface_drafts.insert(
+            id.clone(),
+            SurfaceDraft {
+                workspace: workspace.to_owned(),
+                created: false,
+                start_unsettled: false,
+                abandoned: false,
+                admission: Arc::default(),
+                socket: None,
+            },
+        );
+        let drafts = registry.publish(&id);
+        self.transition_directory(
+            &mut registry,
+            &ClientMutationAuthority { _private: () },
+            drafts,
+            vec![],
+        );
+        Some(id)
+    }
+
+    pub fn surface_thread_creation_pending(&self, id: &str) -> bool {
+        self.thread_registry
+            .lock()
+            .expect("thread registry poisoned")
+            .surface_thread_creation_pending(id)
+    }
+
+    pub(crate) fn surface_draft_admission(&self, id: &str) -> Option<Arc<std::sync::Mutex<()>>> {
+        self.thread_registry
+            .lock()
+            .expect("thread registry poisoned")
+            .directory
+            .surface_drafts
+            .get(id)
+            .map(|draft| draft.admission.clone())
+    }
+
+    pub(crate) fn surface_draft_abandoned(&self, id: &str) -> bool {
+        self.thread_registry
+            .lock()
+            .expect("thread registry poisoned")
+            .surface_draft_abandoned(id)
+    }
+
+    pub fn release_surface_thread_draft(self: &Arc<Self>, id: &str) {
+        let admission = {
+            let mut registry = self
+                .thread_registry
+                .lock()
+                .expect("thread registry poisoned");
+            let Some(draft) = registry.directory.surface_drafts.get_mut(id) else {
+                return;
+            };
+            if draft.abandoned {
+                return;
+            }
+            draft.abandoned = true;
+            let admission = draft.admission.clone();
+            let dispatched = draft.socket.is_some();
+            let publications = if dispatched {
+                registry.directory.remove_thread(id);
+                Vec::new()
+            } else {
+                self.retire_thread_state_locked(&mut registry, id, true)
+            };
+            self.transition_directory(
+                &mut registry,
+                &ClientMutationAuthority { _private: () },
+                publications,
+                vec![],
+            );
+            if !dispatched {
+                return;
+            }
+            admission
+        };
+
+        schedule_surface_draft_release(self.thread_registry.clone(), id.to_owned(), admission);
+    }
+
     pub fn create_workspace_thread_draft(
         &self,
         transport: &impl crate::rpc::JsonRpcRequestTransport,
@@ -19713,10 +20473,27 @@ impl ClientCore {
 
     pub(crate) fn resume_visible_thread_delivery(&self) {
         let visible = {
-            let registry = self
+            let mut registry = self
                 .thread_registry
                 .lock()
                 .expect("thread registry poisoned");
+            let retired = registry
+                .directory
+                .surface_drafts
+                .iter()
+                .filter_map(|(id, draft)| {
+                    (draft.abandoned
+                        && draft
+                            .socket
+                            .as_ref()
+                            .is_some_and(|socket| !socket.is_current()))
+                    .then_some(id.clone())
+                })
+                .collect::<Vec<_>>();
+            for id in retired {
+                registry.directory.remove_thread(&id);
+                registry.directory.forget_surface_draft(&id);
+            }
             registry
                 .stores
                 .iter()
@@ -19855,6 +20632,8 @@ impl ClientCore {
         anyhow::ensure!(
             !self.is_stopped()
                 && !id.is_empty()
+                && !registry.surface_thread_creation_pending(id)
+                && !registry.surface_draft_abandoned(id)
                 && registry.start.pending_thread_id.as_deref() != Some(id)
                 && expected_navigation_revision.is_none_or(|(revision, intent)| registry
                     .navigation_revision
@@ -19927,6 +20706,14 @@ impl ClientCore {
                 && (open_existing || pending_open || registry.require(id, &workspace)),
             "Thread subscription cancelled"
         );
+        let mut selection = registry
+            .selection_removals
+            .get(&(workspace.clone(), id.to_owned()))
+            .filter(|sender| sender.receiver_count() != 0)
+            .map(|sender| ThreadSubscriptionSelection {
+                workspace: workspace.clone(),
+                observer: Arc::downgrade(sender),
+            });
         let store = registry.stores.get_mut(id).expect("retained thread");
         anyhow::ensure!(
             expected.is_none_or(|generation| generation == store.generation),
@@ -19943,27 +20730,26 @@ impl ClientCore {
         let ready = store.subscription_receipt.as_ref().is_some_and(|receipt| {
             receipt.scope == scope && *receipt.live.lock().expect("subscription receipt poisoned")
         });
-        if let Some(request) = store.subscription_request.as_ref().filter(|request| {
-            request.scope().is_some_and(|mut current| {
-                if request.open_existing {
-                    current.workspace = scope.workspace.clone();
-                }
-                current == scope
-                    && request
-                        .flight
-                        .lock()
-                        .expect("subscription flight poisoned")
-                        .result
-                        .as_ref()
-                        .is_none_or(|result| result.is_ok())
-            })
+        if let Some(request) = store.subscription_request.as_ref().and_then(|request| {
+            let mut current = request.scope()?;
+            if request.open_existing {
+                current.workspace = scope.workspace.clone();
+            }
+            if current != scope {
+                return None;
+            }
+            let mut flight = request.flight.lock().expect("subscription flight poisoned");
+            if flight.result.as_ref().is_some_and(Result::is_err) {
+                return None;
+            }
+            flight.hydrate |= hydrate;
+            // Attach under the result lock so completion cannot miss a joining
+            // observer. An already bound observer owns this flight's denial.
+            if flight.selection.is_none() && flight.result.is_none() {
+                flight.selection = selection.take();
+            }
+            Some(request.clone())
         }) {
-            request
-                .flight
-                .lock()
-                .expect("subscription flight poisoned")
-                .hydrate |= hydrate;
-            let request = request.clone();
             consent.fact(if ready {
                 OpeningFact::ReadyReceipt
             } else {
@@ -20024,6 +20810,7 @@ impl ClientCore {
             transport,
             live,
             flight: Arc::new(std::sync::Mutex::new(ThreadSubscriptionFlight {
+                selection,
                 observation,
                 queued: false,
                 completing: false,
@@ -20286,6 +21073,14 @@ impl ClientCore {
                 .thread_registry
                 .lock()
                 .expect("thread registry poisoned");
+            if registry.surface_draft_abandoned(&request.id) {
+                drop(registry);
+                self.finish_thread_subscription_request(
+                    request,
+                    Err(anyhow::anyhow!("Thread subscription retired")),
+                );
+                return;
+            }
             registry
                 .stores
                 .get_mut(&request.id)
@@ -20516,14 +21311,7 @@ impl ClientCore {
             drop(flight);
             let mut pending_reductions = vec![];
             let mut staged_drafts = vec![];
-            if has_conversation_turn
-                && registry
-                    .navigation
-                    .apply(crate::navigation::NavigationIntent::PromoteThread {
-                        thread_id: request.id.clone(),
-                    })
-                    == crate::core::ClientTransitionOutcome::Changed
-            {
+            if has_conversation_turn && registry.promote_thread_draft(&request.id) {
                 promoted_draft = true;
                 staged_drafts.extend(registry.navigation_change());
             }
@@ -20626,7 +21414,7 @@ impl ClientCore {
             crate::rpc::json_rpc_response_error(error)
                 .is_none_or(|error| error.authorization_failure().is_none())
         });
-        let (response, hydrate) = {
+        let (response, hydrate, selection) = {
             let mut flight = request.flight.lock().expect("subscription flight poisoned");
             if flight.result.is_some()
                 || (only_if_dormant
@@ -20663,7 +21451,11 @@ impl ClientCore {
                     .map(|_| ())
                     .map_err(ThreadSubscriptionFailure::from_error),
             );
-            (flight.response.take(), flight.hydrate)
+            (
+                flight.response.take(),
+                flight.hydrate,
+                flight.selection.take(),
+            )
         };
         if result.is_err() {
             *request.live.lock().expect("subscription receipt poisoned") = false;
@@ -20678,6 +21470,19 @@ impl ClientCore {
                 hook();
             }
         });
+        let recheck_selection = if current
+            && let Some(selection) = selection.as_ref()
+            && result.as_ref().err().is_some_and(|error| {
+                use crate::rpc::JsonRpcAuthorizationFailure::{Forbidden, InaccessibleResource};
+                matches!(
+                    crate::rpc::json_rpc_authorization_failure(error),
+                    Some(Forbidden | InaccessibleResource)
+                )
+            }) {
+            self.reject_thread_selection_for_subscription(request, selection)
+        } else {
+            false
+        };
         let mut registry = self
             .thread_registry
             .lock()
@@ -20721,6 +21526,7 @@ impl ClientCore {
                 );
                 next.correlation = observation.correlation();
                 next.flight = Arc::new(std::sync::Mutex::new(ThreadSubscriptionFlight {
+                    selection: selection.clone(),
                     observation: Some(observation),
                     queued: false,
                     completing: false,
@@ -20791,6 +21597,69 @@ impl ClientCore {
         if current && result.is_ok() && hydrate {
             self.hydrate_thread_subscription_once(request);
         }
+        if recheck_selection && let Some(selection) = selection {
+            self.schedule_thread_subscription(&request.id, &selection.workspace);
+        }
+    }
+
+    // A newer observer needs a fresh response after this flight completes.
+    fn reject_thread_selection_for_subscription(
+        &self,
+        request: &ThreadSubscriptionRequest,
+        selection: &ThreadSubscriptionSelection,
+    ) -> bool {
+        if request.workspace != selection.workspace
+            && !(request.open_existing && request.workspace.is_empty())
+        {
+            return false;
+        }
+        let session = self.gateway_session();
+        if !session.startup.transport_ready
+            || session.startup.identity_pending
+            || session.startup.transport_revision != request.transport_revision
+        {
+            return false;
+        }
+        // Recheck the same authority, socket and store incarnation used to
+        // apply successful responses. The request's own live flag is already
+        // retired on denial, so use the underlying socket fence.
+        let identity = self
+            .identity_authorization
+            .lock()
+            .expect("identity owner poisoned");
+        if identity.authorization_epoch() != request.authority
+            || !identity.history_ticket_matches(request.auth.0)
+        {
+            return false;
+        }
+        let mut registry = self
+            .thread_registry
+            .lock()
+            .expect("thread registry poisoned");
+        let (_transport_guard, transport_current) =
+            request.transport.history_apply_fence(request.auth.1);
+        if !transport_current
+            || self.is_stopped()
+            || !registry.stores.get(&request.id).is_some_and(|store| {
+                store.retirement.is_none()
+                    && store.generation == request.generation
+                    && store.coordinator.workspace_id == request.workspace
+                    && store.subscription_request.as_ref() == Some(request)
+            })
+        {
+            return false;
+        }
+        let key = (selection.workspace.clone(), request.id.clone());
+        let Some(sender) = registry.selection_removals.get(&key) else {
+            return false;
+        };
+        if !selection.observer.ptr_eq(&Arc::downgrade(sender)) {
+            return sender.receiver_count() != 0;
+        }
+        if let Some(sender) = registry.selection_removals.remove(&key) {
+            sender.send_replace(true);
+        }
+        false
     }
 
     fn hydrate_thread_subscription_once(&self, request: &ThreadSubscriptionRequest) {
@@ -20990,7 +21859,7 @@ impl ClientCore {
                     vec![],
                 );
                 drop(registry);
-                core.observe_composer_runtime(id, None, false);
+                core.observe_thread_composers(id);
                 None
             }),
         })
@@ -21067,13 +21936,7 @@ impl ClientCore {
                 crate::timeline::labels::now_unix_ms(),
             );
         }
-        let promoted_draft = accepted
-            && registry
-                .navigation
-                .apply(crate::navigation::NavigationIntent::PromoteThread {
-                    thread_id: token.id.clone(),
-                })
-                == crate::core::ClientTransitionOutcome::Changed;
+        let promoted_draft = accepted && registry.promote_thread_draft(&token.id);
         let mut drafts = registry.publish(&token.id);
         if promoted_draft {
             drafts.extend(registry.navigation_change());
@@ -21621,7 +22484,7 @@ impl ClientCore {
 }
 
 impl ThreadRegistry {
-    pub(crate) fn fence_presentations(&mut self, principal: Option<String>) {
+    pub(crate) fn fence_presentations(&mut self, principal: Option<String>, reset_session: bool) {
         self.retire_opening(OpeningResult::Superseded);
         super::start::finish_thread_start_attempt(&mut self.start);
         self.start.next_attempt_at = None;
@@ -21629,7 +22492,15 @@ impl ThreadRegistry {
         self.current_principal_id = principal;
         self.pending_requests
             .apply(PendingRequestsReduction::ClearAll);
+        let surface_drafts = std::mem::take(&mut self.directory.surface_drafts);
         self.directory.invalidate();
+        if !reset_session {
+            self.directory.surface_drafts = surface_drafts;
+        } else {
+            for (_, sender) in self.selection_removals.drain() {
+                sender.send_replace(true);
+            }
+        }
         self.ready_resume.clear();
         self.ready_resume_set.clear();
         for (id, store) in &mut self.stores {

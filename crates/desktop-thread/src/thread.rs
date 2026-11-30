@@ -30,6 +30,9 @@ pub struct ThreadViewConfig {
     client: Arc<ClientCore>,
     thread_id: String,
     initial: Vec<ClientPublicationReference>,
+    composer_surface: Option<pioneer_client::composer::store::ComposerSurface>,
+    task_lineage: Option<pioneer_client::navigation::TaskThreadLineage>,
+    footer_start: Option<AnyView>,
     api_provider_title: Option<fn(&str) -> Option<String>>,
     registrar: Arc<dyn ClientBindingRegistrar>,
     files: Arc<dyn ThreadFilePort>,
@@ -53,11 +56,35 @@ impl ThreadViewConfig {
             audio,
             external,
             initial: Vec::new(),
+            composer_surface: None,
+            task_lineage: None,
+            footer_start: None,
             api_provider_title: None,
         }
     }
+    pub fn with_composer_surface(
+        mut self,
+        surface: pioneer_client::composer::store::ComposerSurface,
+    ) -> Self {
+        self.composer_surface = Some(surface);
+        self
+    }
+
+    pub fn with_task_lineage(
+        mut self,
+        entry: Option<pioneer_client::navigation::TaskThreadLineage>,
+    ) -> Self {
+        self.task_lineage = entry;
+        self
+    }
+
     pub fn with_initial_publications(mut self, initial: Vec<ClientPublicationReference>) -> Self {
         self.initial = initial;
+        self
+    }
+
+    pub fn with_footer_start(mut self, start: AnyView) -> Self {
+        self.footer_start = Some(start);
         self
     }
 
@@ -122,6 +149,11 @@ impl ThreadView {
             .flatten()
     }
 
+    pub fn focus_composer(&self, window: &mut Window, cx: &mut App) {
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
     pub fn is_visible(&self) -> bool {
         self.visible
     }
@@ -159,25 +191,30 @@ impl ThreadView {
                 mount.checked_add(3)
             })
             .expect("thread mount identity exhausted");
+        let composer_key = config.composer_surface.map_or_else(
+            || config.thread_id.clone(),
+            |surface| surface.key(&config.thread_id),
+        );
         config
             .client
             .composer_intent(pioneer_client::composer::store::ComposerIntent::Activate {
-                thread_id: config.thread_id.clone(),
+                thread_id: composer_key.clone(),
             });
         let layout = ThreadPanelLayoutStore::for_window(window, cx);
-        let screen_bindings = ThreadBindings::new(
+        let screen_bindings = ThreadBindings::for_composer(
             config.registrar.clone(),
             &config.thread_id,
+            &composer_key,
             config.initial.clone(),
         );
         let composer_bindings = ThreadBindings::scoped(
             config.registrar.clone(),
             vec![
                 pioneer_client::core::ClientScope::Composer {
-                    thread_id: config.thread_id.clone(),
+                    thread_id: composer_key.clone(),
                 },
                 pioneer_client::core::ClientScope::ComposerCatalog {
-                    thread_id: config.thread_id.clone(),
+                    thread_id: composer_key.clone(),
                 },
                 pioneer_client::core::ClientScope::Thread {
                     thread_id: config.thread_id.clone(),
@@ -206,6 +243,9 @@ impl ThreadView {
             window,
             cx,
         );
+        if let Some(entry) = config.task_lineage.clone() {
+            screen.update(cx, |screen, cx| screen.set_task_lineage(entry, window, cx));
+        }
         let composer = ComposerView::new(
             config.client.clone(),
             config.thread_id.clone(),
@@ -223,6 +263,8 @@ impl ThreadView {
         let header = ThreadHeaderView::new(
             config.client.clone(),
             config.thread_id.clone(),
+            config.composer_surface.is_none(),
+            config.task_lineage,
             config.registrar.clone(),
             layout.clone(),
             config.files.clone(),
@@ -241,6 +283,7 @@ impl ThreadView {
         let artifacts = ThreadArtifactsView::new(
             config.client.clone(),
             config.thread_id.clone(),
+            composer_key,
             config.registrar.clone(),
             config.files.clone(),
             config.external.clone(),
@@ -249,7 +292,7 @@ impl ThreadView {
         );
         let panels =
             cx.new(|cx| ThreadSidePanelHostView::new(layout.clone(), artifacts, members, cx));
-        let footer = cx.new(|cx| ThreadFooterView::new(layout.clone(), cx));
+        let footer = cx.new(|cx| ThreadFooterView::new(layout.clone(), config.footer_start, cx));
         cx.new(|cx: &mut Context<Self>| {
             let subscriptions = vec![
                 cx.observe_in(&layout, window, |view, _, window, cx| {

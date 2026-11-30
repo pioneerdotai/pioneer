@@ -2366,6 +2366,7 @@ impl MessageProcessor {
         authorization: ThreadAccessAuthorization<'_>,
         request_id: RequestId,
         params: ThreadUnsubscribeParams,
+        only_runtime_draft: bool,
     ) {
         let connection_id = request_context.connection_id();
         if authorization.thread_id() != params.thread_id.trim() {
@@ -2380,10 +2381,26 @@ impl MessageProcessor {
             ThreadAccessAuthorization::RuntimeDraft(access) => Some((*access).clone()),
             ThreadAccessAuthorization::Persisted(_) => None,
         };
-        let outcome = self
-            .thread_manager
-            .thread_unsubscribe(connection_id, &params.thread_id)
-            .await;
+        let outcome = if only_runtime_draft {
+            match runtime_draft_access.as_ref() {
+                Some(access) => {
+                    self.thread_manager
+                        .release_runtime_draft_subscription(access)
+                        .await
+                }
+                None => crate::thread::ThreadUnsubscribeOutcome {
+                    response: pioneer_protocol::ThreadUnsubscribeResponse {
+                        status: pioneer_protocol::ThreadUnsubscribeStatus::NotSubscribed,
+                    },
+                    closed_notification: None,
+                    closed_notification_subscribers: Vec::new(),
+                },
+            }
+        } else {
+            self.thread_manager
+                .thread_unsubscribe(connection_id, &params.thread_id)
+                .await
+        };
         if let Some(closed_notification) = outcome.closed_notification.as_ref() {
             self.teardown_agent_thread(closed_notification.thread_id.as_str())
                 .await;

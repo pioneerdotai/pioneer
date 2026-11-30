@@ -1771,3 +1771,9 @@ title = "Plugins"
 
 [apps]
 title = "Applications"
+
+[floating_chat]
+title = "Fenêtre de discussion flottante"
+threads = "Fils"
+back = "Retour"
+retry = "Réessayer de créer le fil"

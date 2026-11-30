@@ -18,15 +18,25 @@ use std::{collections::HashMap, rc::Rc, sync::Arc};
 type DialogBuilder = Rc<dyn Fn(Dialog, &mut Window, &mut App) -> Dialog>;
 type DialogPresenter = Rc<dyn Fn(DialogBuilder, &mut Window, &mut App)>;
 
+#[derive(Clone)]
 pub enum WorkspaceNavigationEvent {
-    OpenThread { thread_id: Option<String> },
-    OpenAgentsDocument { scope: AgentsDocEditorScope },
+    OpenThread {
+        thread_id: Option<String>,
+    },
+    OpenThreadInWindow {
+        workspace_id: String,
+        thread_id: String,
+    },
+    OpenAgentsDocument {
+        scope: AgentsDocEditorScope,
+    },
 }
 pub struct WorkspaceNavigationConfig {
+    independent_selection: bool,
     client: Arc<ClientCore>,
     registrar: Arc<dyn ClientBindingRegistrar>,
     load_expansion: Rc<dyn Fn(&str, &mut App) -> HashMap<String, bool>>,
-    save_expansion: Rc<dyn Fn(&str, HashMap<String, bool>, &mut App)>,
+    save_expansion: Rc<dyn Fn(&str, &str, bool, &mut App)>,
     rename_thread_dialog: DialogPresenter,
     rename_folder_dialog: DialogPresenter,
     rename_workspace_dialog: DialogPresenter,
@@ -37,13 +47,14 @@ impl WorkspaceNavigationConfig {
         client: Arc<ClientCore>,
         registrar: Arc<dyn ClientBindingRegistrar>,
         load_expansion: impl Fn(&str, &mut App) -> HashMap<String, bool> + 'static,
-        save_expansion: impl Fn(&str, HashMap<String, bool>, &mut App) + 'static,
+        save_expansion: impl Fn(&str, &str, bool, &mut App) + 'static,
         rename_thread_dialog: impl Fn(DialogBuilder, &mut Window, &mut App) + 'static,
         rename_folder_dialog: impl Fn(DialogBuilder, &mut Window, &mut App) + 'static,
         rename_workspace_dialog: impl Fn(DialogBuilder, &mut Window, &mut App) + 'static,
         create_workspace_dialog: impl Fn(DialogBuilder, &mut Window, &mut App) + 'static,
     ) -> Self {
         Self {
+            independent_selection: false,
             client,
             registrar,
             load_expansion: Rc::new(load_expansion),
@@ -54,6 +65,10 @@ impl WorkspaceNavigationConfig {
             create_workspace_dialog: Rc::new(create_workspace_dialog),
         }
     }
+    pub fn with_independent_selection(mut self) -> Self {
+        self.independent_selection = true;
+        self
+    }
 }
 pub struct WorkspaceNavigationView {
     sidebar: Entity<sidebar::ThreadSidebarView>,
@@ -63,26 +78,26 @@ impl EventEmitter<WorkspaceNavigationEvent> for WorkspaceNavigationView {}
 impl WorkspaceNavigationView {
     pub fn new(config: WorkspaceNavigationConfig, cx: &mut Context<Self>) -> Self {
         let sidebar = cx.new(|cx| sidebar::ThreadSidebarView::new(config, cx));
-        let events = cx.subscribe(
-            &sidebar,
-            |_, _, event: &WorkspaceNavigationEvent, cx| match event {
-                WorkspaceNavigationEvent::OpenThread { thread_id } => {
-                    cx.emit(WorkspaceNavigationEvent::OpenThread {
-                        thread_id: thread_id.clone(),
-                    })
-                }
-                WorkspaceNavigationEvent::OpenAgentsDocument { scope } => {
-                    cx.emit(WorkspaceNavigationEvent::OpenAgentsDocument {
-                        scope: scope.clone(),
-                    })
-                }
-            },
-        );
+        let events = cx.subscribe(&sidebar, |_, _, event: &WorkspaceNavigationEvent, cx| {
+            cx.emit(event.clone())
+        });
         Self {
             sidebar,
             _events: events,
         }
     }
+    pub fn set_thread_selection(
+        &mut self,
+        thread_id: Option<String>,
+        draft: Option<String>,
+        document: Option<AgentsDocEditorScope>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_thread_selection(thread_id, draft, document, cx)
+        });
+    }
+
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.sidebar.update(cx, |view, cx| view.close(cx));
     }

@@ -19,6 +19,7 @@ pub use view::format_local_timestamp;
 pub(crate) struct ThreadArtifactsView {
     client: Arc<ClientCore>,
     thread_id: String,
+    composer_key: String,
     binding: Arc<ThreadBindings>,
     input: Option<Arc<ArtifactPublication>>,
     connection_state: GatewayConnectionState,
@@ -36,6 +37,7 @@ impl ThreadArtifactsView {
     pub(crate) fn new(
         client: Arc<ClientCore>,
         thread_id: String,
+        composer_key: String,
         registrar: Arc<dyn ClientBindingRegistrar>,
         files: Arc<dyn ThreadFilePort>,
         external: Arc<dyn ThreadExternalNavigationPort>,
@@ -72,6 +74,7 @@ impl ThreadArtifactsView {
             let mut view = Self {
                 client,
                 thread_id,
+                composer_key,
                 binding,
                 input: None,
                 connection_state: GatewayConnectionState::Disconnected,
@@ -419,9 +422,9 @@ impl ThreadArtifactsView {
         }
     }
     fn attach_artifact_to_composer(&mut self, artifact: ArtifactRef, _: &mut Context<Self>) {
-        if let Some(draft) = self.client.composer_snapshot(&self.thread_id) {
+        if let Some(draft) = self.client.composer_snapshot(&self.composer_key) {
             self.client.composer_intent(ComposerIntent::Domain {
-                thread_id: self.thread_id.clone(),
+                thread_id: self.composer_key.clone(),
                 draft_id: draft.draft_id(),
                 action: ComposerDomainAction::AddArtifactAttachment { artifact },
             });

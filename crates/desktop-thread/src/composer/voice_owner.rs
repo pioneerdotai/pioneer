@@ -26,6 +26,7 @@ struct VoicePresentation {
 pub(super) struct VoiceInputView {
     pub(super) client: Arc<ClientCore>,
     pub(super) thread_id: String,
+    pub(super) composer_key: String,
     binding: Arc<ThreadBindings>,
     pub(super) composer_input: Option<Arc<ComposerPublication>>,
     pub(super) identity_input: Option<
@@ -58,6 +59,7 @@ impl VoiceInputView {
     pub(super) fn new(
         client: Arc<ClientCore>,
         thread_id: String,
+        composer_key: String,
         registrar: Arc<dyn ClientBindingRegistrar>,
         files: Arc<dyn ThreadFilePort>,
         audio: Arc<dyn ThreadAudioPort>,
@@ -67,7 +69,7 @@ impl VoiceInputView {
     ) -> Entity<Self> {
         let scopes = vec![
             ClientScope::Composer {
-                thread_id: thread_id.clone(),
+                thread_id: composer_key.clone(),
             },
             ClientScope::Thread {
                 thread_id: thread_id.clone(),
@@ -100,6 +102,7 @@ impl VoiceInputView {
             let mut view = Self {
                 client,
                 thread_id,
+                composer_key,
                 binding,
                 files,
                 audio,
@@ -123,7 +126,7 @@ impl VoiceInputView {
         })
     }
     fn synchronize(&mut self, cx: &mut Context<Self>) {
-        self.composer_input = self.client.composer_snapshot(&self.thread_id);
+        self.composer_input = self.client.composer_snapshot(&self.composer_key);
         self.thread_capability_input = self.client.thread_capability_snapshot(&self.thread_id);
         self.identity_input = self
             .binding
@@ -205,9 +208,8 @@ impl VoiceInputView {
             .map(|thread| thread.workspace_id.clone())
     }
     fn is_draft(&self) -> bool {
-        self.active_workspace_id().is_some_and(|workspace| {
-            self.client.thread_workspace_draft(&workspace).as_deref() == Some(&self.thread_id)
-        })
+        self.active_workspace_id()
+            .is_some_and(|workspace| self.client.is_thread_draft(&workspace, &self.thread_id))
     }
     fn authorization(
         &self,

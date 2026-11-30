@@ -36,7 +36,7 @@ struct SidebarOwner {
 pub(super) struct ThreadSidebarView {
     pub client: Arc<ClientCore>,
     load_expansion: Rc<dyn Fn(&str, &mut App) -> HashMap<String, bool>>,
-    save_expansion: Rc<dyn Fn(&str, HashMap<String, bool>, &mut App)>,
+    save_expansion: Rc<dyn Fn(&str, &str, bool, &mut App)>,
     bootstrap_connection: Option<u64>,
     bootstrap_authorization: Option<(u64, u64)>,
     pub rename_thread_dialog: crate::DialogPresenter,
@@ -73,6 +73,10 @@ pub(super) struct ThreadSidebarView {
     last_workspace_unavailable: bool,
     presented_workspace: Option<String>,
     pending_new_thread: bool,
+    pub(super) independent_selection: bool,
+    local_thread: Option<String>,
+    local_draft: Option<String>,
+    local_document: Option<ThreadAgentsDocEditorScope>,
 }
 impl EventEmitter<WorkspaceNavigationEvent> for ThreadSidebarView {}
 impl ThreadSidebarView {
@@ -98,6 +102,11 @@ impl ThreadSidebarView {
             }
         });
         let navigation = config.client.navigation_snapshot();
+        let navigation = if config.independent_selection {
+            Arc::new(navigation.with_thread_selection(None, None, None))
+        } else {
+            navigation
+        };
         let catalog = config.client.workspace_catalog();
         let thread_tree_state = cx.new(|cx| TreeState::new(cx));
         let tree_events = cx.subscribe(
@@ -121,7 +130,7 @@ impl ThreadSidebarView {
                         *retained_expansion = expanded;
                     }
                     if let Some(workspace) = view.active_workspace_id() {
-                        (view.save_expansion)(workspace, view.thread_folder_expanded.clone(), cx);
+                        (view.save_expansion)(workspace, folder, expanded, cx);
                     }
                     view.update_visible_node_count();
                     cx.notify();
@@ -169,6 +178,10 @@ impl ThreadSidebarView {
             last_workspace_unavailable: true,
             presented_workspace: None,
             pending_new_thread: false,
+            independent_selection: config.independent_selection,
+            local_thread: None,
+            local_draft: None,
+            local_document: None,
         };
         view.sync(cx);
         view
@@ -200,7 +213,8 @@ impl ThreadSidebarView {
         let session = self.client.gateway_session();
         let authorization = self.client.authorization_permissions_epoch();
         let catalog = self.client.workspace_catalog();
-        if session.startup.transport_ready
+        if !self.independent_selection
+            && session.startup.transport_ready
             && !session.startup.identity_pending
             && self.client.current_auth().is_some()
             && !catalog.is_loading()
@@ -220,6 +234,20 @@ impl ThreadSidebarView {
             authorization_connection: self.client.authorization_connection_generation(),
         };
         let owner_changed = self.owner != owner;
+        let navigation = if self.independent_selection {
+            if owner_changed || self.navigation.workspace_id() != navigation.workspace_id() {
+                self.local_thread = None;
+                self.local_draft = None;
+                self.local_document = None;
+            }
+            Arc::new(navigation.with_thread_selection(
+                self.local_thread.clone(),
+                self.local_draft.clone(),
+                self.local_document.clone(),
+            ))
+        } else {
+            navigation
+        };
         let navigation_changed = self.navigation.workspace_id() != navigation.workspace_id()
             || self.navigation.active_thread_id() != navigation.active_thread_id()
             || self.navigation.destination() != navigation.destination()
@@ -276,9 +304,11 @@ impl ThreadSidebarView {
                 ));
             }
         }
-        if owner_changed
-            || self.navigation.active_thread_id() != navigation.active_thread_id()
-            || (navigation.active_thread_id().is_some() && self.composer_registration.is_none())
+        if !self.independent_selection
+            && (owner_changed
+                || self.navigation.active_thread_id() != navigation.active_thread_id()
+                || (navigation.active_thread_id().is_some()
+                    && self.composer_registration.is_none()))
         {
             self.composer_registration.take();
             self.binding
@@ -295,7 +325,9 @@ impl ThreadSidebarView {
                 ));
             }
         }
-        if self.navigation.workspace_id() != navigation.workspace_id() {
+        if !self.independent_selection
+            && self.navigation.workspace_id() != navigation.workspace_id()
+        {
             if let (Some(workspace), Some(endpoint)) = (
                 navigation.workspace_id(),
                 self.client.active_gateway_endpoint(),
@@ -378,7 +410,8 @@ impl ThreadSidebarView {
         let thread = self.navigation.active_thread_id();
         let pending_draft = self.pending_new_thread
             && workspace.is_some_and(|workspace| self.navigation.draft(workspace) == thread);
-        if thread.is_some()
+        if !self.independent_selection
+            && thread.is_some()
             && (self.presented_workspace.as_deref() != workspace || pending_draft)
             && self
                 .input
@@ -415,6 +448,22 @@ impl ThreadSidebarView {
                 _ => false,
             })
     }
+    pub(super) fn set_thread_selection(
+        &mut self,
+        thread: Option<String>,
+        draft: Option<String>,
+        document: Option<ThreadAgentsDocEditorScope>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.independent_selection {
+            self.sync(cx);
+            self.local_thread = thread;
+            self.local_draft = draft;
+            self.local_document = document;
+            self.sync(cx);
+        }
+    }
+
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.release_bindings();
         // The retained tree owns its last renderer, including snapshot handles.
@@ -558,7 +607,7 @@ impl ThreadSidebarView {
         self.catalog.error()
     }
     fn command(&mut self, intent: WorkspaceIntent, _: &mut Context<Self>) -> bool {
-        if self.context_locked
+        if (self.context_locked || self.independent_selection)
             && matches!(
                 &intent,
                 WorkspaceIntent::SelectWorkspace { .. }
@@ -583,6 +632,14 @@ impl ThreadSidebarView {
             self.client.observe_unavailable_thread_selection();
             return;
         };
+        if self.independent_selection {
+            if self.sidebar_row_owner_is_current() {
+                cx.emit(WorkspaceNavigationEvent::OpenThread {
+                    thread_id: Some(thread_id),
+                });
+            }
+            return;
+        }
         if self.command(
             WorkspaceIntent::SelectThread {
                 workspace_id: workspace_id.clone(),
@@ -605,6 +662,12 @@ impl ThreadSidebarView {
         let Some(workspace_id) = self.active_workspace_id().map(str::to_owned) else {
             return;
         };
+        if self.independent_selection {
+            if self.sidebar_row_owner_is_current() {
+                cx.emit(WorkspaceNavigationEvent::OpenThread { thread_id: None });
+            }
+            return;
+        }
         if self.command(
             WorkspaceIntent::NewThread {
                 workspace_id: workspace_id.clone(),

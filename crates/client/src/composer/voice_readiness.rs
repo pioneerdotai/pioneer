@@ -78,7 +78,9 @@ impl ClientCore {
                 .unwrap_or_else(unchanged);
         }
         let auth = self.current_auth_ticket();
-        let Some(coordinator) = self.thread_coordinator_snapshot(thread) else {
+        let Some(coordinator) =
+            self.thread_coordinator_snapshot(super::store::composer_target_thread(thread))
+        else {
             return self.reject_intent();
         };
         let workspace = coordinator.workspace_id.clone();
@@ -97,7 +99,8 @@ impl ClientCore {
     ) -> ClientTransition {
         let unchanged =
             || self.transition(&ClientMutationAuthority { _private: () }, vec![], vec![]);
-        let Some(token) = self.thread_operation_token(thread) else {
+        let Some(token) = self.thread_operation_token(super::store::composer_target_thread(thread))
+        else {
             return self.reject_intent();
         };
         let mut store = self.composer_store.lock().expect("composer store poisoned");
@@ -173,8 +176,9 @@ impl ClientCore {
     ) -> bool {
         !self.is_stopped()
             && self.current_auth_ticket() == request.auth
-            && self.thread_operation_token(&request.identity.thread_id)
-                == Some(request.token.clone())
+            && self.thread_operation_token(super::store::composer_target_thread(
+                &request.identity.thread_id,
+            )) == Some(request.token.clone())
             && !store.suspended.contains(&request.identity.thread_id)
             && store
                 .voice_readiness
@@ -185,7 +189,9 @@ impl ClientCore {
                 .get(&request.identity.thread_id)
                 .is_some_and(|draft| draft.draft_id() == request.identity.draft_id)
             && self
-                .thread_coordinator_snapshot(&request.identity.thread_id)
+                .thread_coordinator_snapshot(super::store::composer_target_thread(
+                    &request.identity.thread_id,
+                ))
                 .is_some_and(|thread| thread.workspace_id == request.workspace)
     }
     fn begin_voice_readiness_poll(&self, request: &mut VoiceReadinessRequest) -> bool {

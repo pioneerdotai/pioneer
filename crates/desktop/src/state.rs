@@ -132,21 +132,20 @@ pub(crate) fn thread_folders_expanded_for_workspace(
         .unwrap_or_default()
 }
 
-pub(crate) fn set_thread_folders_expanded_for_workspace(
+pub(crate) fn set_thread_folder_expanded_for_workspace(
     cx: &mut App,
     workspace_id: &str,
-    expanded: HashMap<String, bool>,
+    folder_id: &str,
+    expanded: bool,
 ) -> Result<()> {
     ensure_loaded(cx)?;
 
     let (path, serialized) = {
         let state = cx.global_mut::<DesktopStateStore>();
         state.state.version = DESKTOP_STATE_VERSION;
-        set_thread_folders_expanded_for_workspace_in_state(
-            &mut state.state,
-            workspace_id,
-            expanded,
-        );
+        let mut folders = thread_folders_expanded_from_state(&state.state, Some(workspace_id));
+        folders.insert(folder_id.to_owned(), expanded);
+        set_thread_folders_expanded_for_workspace_in_state(&mut state.state, workspace_id, folders);
         (state.path.clone(), serialize_state(&state.state)?)
     };
 

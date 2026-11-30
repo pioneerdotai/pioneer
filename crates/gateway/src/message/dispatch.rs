@@ -1995,6 +1995,7 @@ impl MessageProcessor {
                         | methods::THREAD_FILE_VIEW_GRANT_CREATE
                         | methods::THREAD_READ
                         | methods::THREAD_UNSUBSCRIBE
+                        | methods::THREAD_DRAFT_RELEASE
                         | methods::TURN_START
                         | methods::ARTIFACT_LIST_FOR_THREAD
                         | methods::ARTIFACT_LIST_FOR_MESSAGE
@@ -2090,6 +2091,7 @@ impl MessageProcessor {
                             methods::THREAD_OPEN
                                 | methods::THREAD_GET
                                 | methods::THREAD_UNSUBSCRIBE
+                                | methods::THREAD_DRAFT_RELEASE
                                 | methods::TURN_START
                         ) && matches!(
                             decision,
@@ -5487,7 +5489,7 @@ impl MessageProcessor {
                         }
                     }
                 }
-                methods::THREAD_UNSUBSCRIBE => {
+                methods::THREAD_UNSUBSCRIBE | methods::THREAD_DRAFT_RELEASE => {
                     let params_value = request.params.unwrap_or_else(empty_object_value);
                     match serde_json::from_value::<ThreadUnsubscribeParams>(params_value) {
                         Ok(params) => {
@@ -5501,7 +5503,7 @@ impl MessageProcessor {
                                 )
                             };
                             debug_assert_eq!(authorization.thread_id(), params.thread_id.trim());
-                            self.thread_unsubscribe(&context, authorization, request.id, params)
+                            self.thread_unsubscribe(&context, authorization, request.id, params, method == methods::THREAD_DRAFT_RELEASE)
                                 .await;
                         }
                         Err(error) => {
@@ -5512,7 +5514,7 @@ impl MessageProcessor {
                                     INVALID_PARAMS_CODE,
                                     format!(
                                         "invalid params for `{}`: {error}",
-                                        methods::THREAD_UNSUBSCRIBE
+                                        method
                                     ),
                                 ),
                             )

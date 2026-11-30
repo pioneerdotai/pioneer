@@ -25,6 +25,7 @@ impl RowActions {
 pub(crate) struct RowPresentation {
     pub(super) actions: RowActions,
     pub(super) thread_id: String,
+    pub(super) follows_global_navigation: bool,
     pub(super) principal_id: Option<PrincipalId>,
     pub(super) terminal_height: Pixels,
     pub(super) reasoning_body: SharedString,
@@ -186,6 +187,7 @@ impl RowPresentation {
             workspace_id: screen.thread_workspace_id(&screen.thread_id),
             author: screen.current_timeline_author_presentation(exact_author),
             catalog_input: screen.catalog_input.clone(),
+            follows_global_navigation: screen.follows_global_navigation(),
             plugin_images,
             principal_capabilities: screen.principal_presentation_capabilities(),
             thread_capabilities: screen.thread_presentation_capabilities(&screen.thread_id),

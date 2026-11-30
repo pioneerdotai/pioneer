@@ -1771,3 +1771,9 @@ title = "Plugins"
 
 [apps]
 title = "Apps"
+
+[floating_chat]
+title = "Schwebendes Chatfenster"
+threads = "Threads"
+back = "Zurück"
+retry = "Thread erneut erstellen"

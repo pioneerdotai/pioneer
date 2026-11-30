@@ -7,6 +7,29 @@ use crate::desktop_navigation::{
 use gpui_kit::component::{Icon, button::*, separator::Separator, theme::ActiveTheme, *};
 use gpui_kit::{prelude::*, *};
 
+pub(crate) fn bottom_bar_frame(cx: &App) -> Div {
+    h_flex()
+        .justify_between()
+        .items_center()
+        .px_2()
+        .h_8()
+        .border_t_1()
+        .border_color(cx.theme().border)
+}
+
+pub(crate) fn threads_button(active: bool, cx: &App) -> Button {
+    Button::new("bottom-bar-open-threads")
+        .ghost()
+        .small()
+        .compact()
+        .child(
+            Icon::new(PioneerIconName::FolderTree)
+                .size_3p5()
+                .opacity(0.6)
+                .when(active, |icon| icon.opacity(1.0).text_color(cx.theme().blue)),
+        )
+}
+
 pub(crate) fn bottom_bar(
     route: MainRoute,
     can_manage_capabilities: bool,
@@ -23,35 +46,15 @@ pub(crate) fn bottom_bar(
     let is_plugins_view_active = route == MainRoute::Plugins;
     let is_mcp_view_active = matches!(route, MainRoute::Mcp | MainRoute::McpDetails);
     let is_skills_view_active = matches!(route, MainRoute::Skills | MainRoute::SkillDetails);
-    h_flex()
-        .justify_between()
-        .items_center()
-        .px_2()
-        .h_8()
-        .border_t_1()
-        .border_color(cx.theme().border)
+    bottom_bar_frame(cx)
         .child(
             h_flex()
                 .items_center()
                 .gap_1()
-                .child(
-                    Button::new("bottom-bar-open-threads")
-                        .ghost()
-                        .small()
-                        .compact()
-                        .child(
-                            Icon::new(PioneerIconName::FolderTree)
-                                .size_3p5()
-                                .opacity(0.6)
-                                .when(is_threads_view_active, |this| {
-                                    this.opacity(1.0).text_color(cx.theme().blue)
-                                }),
-                        )
-                        .on_click({
-                            let target = action_region.clone();
-                            move |_, window, cx| target.dispatch_action(&OpenThreads, window, cx)
-                        }),
-                )
+                .child(threads_button(is_threads_view_active, cx).on_click({
+                    let target = action_region.clone();
+                    move |_, window, cx| target.dispatch_action(&OpenThreads, window, cx)
+                }))
                 .child(Separator::vertical().h_4().mx_0p5())
                 .child(
                     Button::new("bottom-bar-open-providers")

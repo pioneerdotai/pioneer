@@ -302,9 +302,9 @@ impl RowPresentation {
             ));
         }
 
-        if let Some(server_id) =
-            open_mcp_server_id.filter(|_| self.principal_presentation_capabilities().can_use_mcp)
-        {
+        if let Some(server_id) = open_mcp_server_id.filter(|_| {
+            self.follows_global_navigation && self.principal_presentation_capabilities().can_use_mcp
+        }) {
             details = details.child(
                 h_flex().w_full().child(
                     Button::new("dynamic-tool-open-mcp-server")

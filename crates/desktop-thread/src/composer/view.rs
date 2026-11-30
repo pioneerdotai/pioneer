@@ -822,7 +822,7 @@ impl ComposerView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let label = self.client.composer_capability_label(
-            self.current_active_thread_id().unwrap_or_default(),
+            &self.composer_key,
             &capability,
             &rust_i18n::locale(),
         );

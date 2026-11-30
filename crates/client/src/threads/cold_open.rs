@@ -93,6 +93,11 @@ impl ClientCore {
                 .thread_registry
                 .lock()
                 .expect("thread registry poisoned");
+            // A surface draft already has a scoped owner and its normal ingress
+            // also settles late creation/abandonment.
+            if registry.directory.surface_drafts.contains_key(id) {
+                return None;
+            }
             let request = registry.stores.get(id)?.subscription_request.as_ref()?;
             if request
                 .flight
@@ -333,12 +338,8 @@ impl ClientCore {
                 if r.tick_conversation {
                     store.coordinator.conversation.tick();
                 }
-                let promoted_draft = r.promote_thread_from_draft
-                    && registry.navigation.apply(
-                        crate::navigation::NavigationIntent::PromoteThread {
-                            thread_id: id.to_owned(),
-                        },
-                    ) == crate::core::ClientTransitionOutcome::Changed;
+                let promoted_draft =
+                    r.promote_thread_from_draft && registry.promote_thread_draft(id);
                 let drafts = registry.navigation_change().into_iter().collect();
                 return ColdApplyEffects {
                     pending: r.pending_requests.into_iter().collect(),

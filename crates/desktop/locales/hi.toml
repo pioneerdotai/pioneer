@@ -1771,3 +1771,9 @@ title = "प्लगइन"
 
 [apps]
 title = "ऐप्स"
+
+[floating_chat]
+title = "फ़्लोटिंग चैट"
+threads = "थ्रेड"
+back = "वापस"
+retry = "थ्रेड बनाने की फिर से कोशिश करें"

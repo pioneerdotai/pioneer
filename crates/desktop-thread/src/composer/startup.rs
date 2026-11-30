@@ -95,7 +95,7 @@ impl ComposerView {
         {
             return None;
         }
-        let current = self.client.composer_snapshot(&self.thread_id)?;
+        let current = self.client.composer_snapshot(&self.composer_key)?;
         if self
             .composer_input
             .as_ref()

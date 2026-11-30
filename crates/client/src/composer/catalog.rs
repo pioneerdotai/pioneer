@@ -380,7 +380,7 @@ impl ClientCore {
         )
     }
     fn catalog_allowed(&self, thread: &str, workspace: &str, kind: &ComposerCatalogKind) -> bool {
-        self.thread_capability_snapshot(thread)
+        self.thread_capability_snapshot(super::store::composer_target_thread(thread))
             .filter(|p| {
                 p.workspace_id == workspace
                     && p.request
@@ -407,7 +407,7 @@ impl ClientCore {
         retry: bool,
     ) -> ClientTransition {
         let Some(workspace) = self
-            .thread_coordinator_snapshot(thread)
+            .thread_coordinator_snapshot(super::store::composer_target_thread(thread))
             .map(|p| p.workspace_id.clone())
         else {
             return self.reject_intent();
@@ -577,7 +577,7 @@ impl ClientCore {
                     ComposerPickerKind::Mcp => ComposerCatalogKind::McpServers,
                 };
                 let Some(workspace) = self
-                    .thread_coordinator_snapshot(&thread_id)
+                    .thread_coordinator_snapshot(super::store::composer_target_thread(&thread_id))
                     .map(|p| p.workspace_id.clone())
                 else {
                     return self.reject_intent();
@@ -698,7 +698,9 @@ impl ClientCore {
                     })
                 });
             let workspace = self
-                .thread_coordinator_snapshot(&identity.thread_id)
+                .thread_coordinator_snapshot(super::store::composer_target_thread(
+                    &identity.thread_id,
+                ))
                 .map(|p| p.workspace_id.clone());
             if let (Some(catalog), Some(workspace)) = (catalog, workspace) {
                 if !self.catalog_allowed(&identity.thread_id, &workspace, &catalog) {
@@ -1141,6 +1143,9 @@ impl ClientCore {
             return;
         };
         let mut store = self.composer_store.lock().expect("composer store poisoned");
+        if !self.composer_surface_is_open(super::store::ComposerSurface::for_scope(scope)) {
+            return;
+        }
         let count = store
             .catalog_subscriptions
             .entry(thread_id.clone())
@@ -1166,6 +1171,9 @@ impl ClientCore {
             return;
         };
         let mut store = self.composer_store.lock().expect("composer store poisoned");
+        if !self.composer_surface_is_open(super::store::ComposerSurface::for_scope(scope)) {
+            return;
+        }
         if demand != ClientDemand::Suspended {
             store.catalog_suspended.remove(thread_id);
             return;
@@ -1193,7 +1201,7 @@ impl ClientCore {
         };
         for (thread, draft, kind) in targets {
             if self
-                .thread_coordinator_snapshot(&thread)
+                .thread_coordinator_snapshot(super::store::composer_target_thread(&thread))
                 .is_some_and(|p| p.workspace_id == workspace)
             {
                 self.request_composer_catalog(&thread, draft, kind, true);

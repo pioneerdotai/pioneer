@@ -1,16 +1,22 @@
 use crate::panel_layout::{ThreadPanelControlsView, ThreadPanelLayoutStore};
 use gpui_kit::{
-    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window,
+    AnyView, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window,
     component::{ActiveTheme, h_flex},
+    prelude::FluentBuilder,
 };
 
 pub(crate) struct ThreadFooterView {
     controls: Entity<ThreadPanelControlsView>,
+    start: Option<AnyView>,
 }
 impl ThreadFooterView {
-    pub(crate) fn new(layout: Entity<ThreadPanelLayoutStore>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        layout: Entity<ThreadPanelLayoutStore>,
+        start: Option<AnyView>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let controls = cx.new(|cx| ThreadPanelControlsView::new(layout, cx));
-        Self { controls }
+        Self { controls, start }
     }
 }
 impl Render for ThreadFooterView {
@@ -23,7 +29,10 @@ impl Render for ThreadFooterView {
             .border_t_1()
             .border_color(cx.theme().border)
             .items_center()
-            .justify_end()
+            .map(|bar| match &self.start {
+                Some(start) => bar.justify_between().child(start.clone()),
+                None => bar.justify_end(),
+            })
             .gap_1()
             .child(self.controls.clone())
     }

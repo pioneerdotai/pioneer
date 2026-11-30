@@ -30,7 +30,7 @@ pub(super) fn config(
         core,
         Arc::new(Registrar(registrations)),
         |_, _| HashMap::new(),
-        |_, _, _| {},
+        |_, _, _, _| {},
         |builder, window, cx| {
             window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx))
         },
@@ -58,7 +58,11 @@ fn folder_pointer_and_keyboard_expansion_survives_reconciliation(cx: &mut TestAp
     let saves = Rc::new(RefCell::new(Vec::new()));
     let saved = saves.clone();
     let mut config = config(core.clone(), Rc::new(RefCell::new(HashSet::new())));
-    config.save_expansion = Rc::new(move |_, state, _| saved.borrow_mut().push(state));
+    config.save_expansion = Rc::new(move |_, folder, expanded, _| {
+        saved
+            .borrow_mut()
+            .push(HashMap::from([(folder.to_owned(), expanded)]))
+    });
     let folders = vec![
         serde_json::from_value(serde_json::json!({"id":"parent","workspace_id":"w","name":"Parent","created_at":1,"updated_at":1})).unwrap(),
         serde_json::from_value(serde_json::json!({"id":"child","workspace_id":"w","parent_folder_id":"parent","name":"Child","created_at":1,"updated_at":1})).unwrap(),

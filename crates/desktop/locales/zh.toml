@@ -1771,3 +1771,9 @@ title = "插件"
 
 [apps]
 title = "应用"
+
+[floating_chat]
+title = "浮动聊天窗口"
+threads = "会话"
+back = "返回"
+retry = "重试创建会话"

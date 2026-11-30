@@ -23,6 +23,8 @@ pub(crate) struct HeaderBack;
 pub(crate) struct ThreadHeaderView {
     client: Arc<ClientCore>,
     thread_id: String,
+    follow_navigation: bool,
+    task_lineage: Option<pioneer_client::navigation::TaskThreadLineage>,
     binding: Arc<ThreadBindings>,
     layout: Entity<ThreadPanelLayoutStore>,
     files: Arc<dyn ThreadFilePort>,
@@ -43,6 +45,8 @@ impl ThreadHeaderView {
     pub(crate) fn new(
         client: Arc<ClientCore>,
         thread_id: String,
+        follow_navigation: bool,
+        task_lineage: Option<pioneer_client::navigation::TaskThreadLineage>,
         registrar: Arc<dyn ClientBindingRegistrar>,
         layout: Entity<ThreadPanelLayoutStore>,
         files: Arc<dyn ThreadFilePort>,
@@ -102,6 +106,8 @@ impl ThreadHeaderView {
                 operation: ThreadPresentationOperation::new(thread_id.clone(), mount, 0),
                 client,
                 thread_id,
+                follow_navigation,
+                task_lineage,
                 binding,
                 layout,
                 files,
@@ -245,13 +251,18 @@ impl Render for ThreadHeaderView {
                     .payload::<pioneer_client::navigation::ClientNavigationState>()
             })
             .unwrap_or_default();
-        let lineage = navigation
-            .lineage()
-            .iter()
-            .rev()
-            .find(|entry| entry.child_thread_id() == self.thread_id);
+        let lineage = if self.follow_navigation {
+            navigation
+                .lineage()
+                .iter()
+                .rev()
+                .find(|entry| entry.child_thread_id() == self.thread_id)
+        } else {
+            self.task_lineage.as_ref()
+        };
         let draft = coordinator.as_ref().is_some_and(|coordinator| {
-            navigation.draft(&coordinator.workspace_id) == Some(&self.thread_id)
+            self.client
+                .is_thread_draft(&coordinator.workspace_id, &self.thread_id)
         });
         let title = lineage
             .map(|entry| entry.title().to_owned())

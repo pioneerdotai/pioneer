@@ -320,6 +320,7 @@ fn merge_directory_rows<K, V>(
 
 #[derive(Default)]
 pub struct ThreadDirectoryStore {
+    pub(crate) surface_drafts: HashMap<String, crate::threads::registry::SurfaceDraft>,
     pub(crate) push_revisions: HashMap<String, (String, u64)>,
     pub(super) initial_restore: Option<InitialDirectoryRestore>,
     pub(crate) dirty_workspaces: std::collections::BTreeSet<String>,
@@ -383,6 +384,28 @@ impl ThreadDirectoryStore {
         }
     }
 
+    pub(crate) fn confirm_surface_turn(&mut self, thread: &Thread) {
+        if self
+            .surface_drafts
+            .get(&thread.id)
+            .is_some_and(|draft| draft.workspace == thread.workspace_id)
+            && thread
+                .turns
+                .iter()
+                .any(|turn| turn.turn_kind == pioneer_protocol::TurnKind::Conversation)
+        {
+            self.forget_surface_draft(&thread.id);
+        }
+    }
+
+    pub(crate) fn forget_surface_draft(&mut self, id: &str) -> bool {
+        if let Some(draft) = self.surface_drafts.remove(id) {
+            self.dirty_workspaces.insert(draft.workspace);
+            return true;
+        }
+        false
+    }
+
     // Semantic removal only. Coordinator LRU eviction retains directory rows
     // and must not mark a request-local deletion.
     pub(crate) fn remove_thread(&mut self, id: &str) {
@@ -392,6 +415,7 @@ impl ThreadDirectoryStore {
             .iter()
             .map(|t| &t.workspace_id)
             .chain(placement.iter().map(|p| &p.workspace_id))
+            .chain(self.surface_drafts.get(id).map(|draft| &draft.workspace))
         {
             if let Some(request) = self.request_baselines.get_mut(workspace) {
                 request.touched_threads.insert(id.to_owned());
@@ -493,6 +517,7 @@ impl ThreadDirectoryStore {
                 .values()
                 .filter(|t| {
                     t.workspace_id == workspace
+                        && !self.surface_drafts.contains_key(&t.id)
                         && crate::threads::tree::thread_should_appear_in_sidebar(t, draft)
                 })
                 .cloned()
@@ -648,6 +673,9 @@ impl ThreadDirectoryStore {
         // Request/connection/access fences remain authoritative. Compare rows
         // against the request baseline so unrelated local metadata does not
         // suppress fresh indicators, including changes to unprojected drafts.
+        for thread in &response.threads {
+            self.confirm_surface_turn(thread);
+        }
         let mut response = response.into_directory_summary();
         // A valid old snapshot can still contain IDs moved to another workspace
         // locally. Keep those row fences without discarding independent fresh
@@ -1150,6 +1178,7 @@ impl ClientCore {
             .values()
             .filter(|thread| {
                 thread.workspace_id == workspace
+                    && !registry.directory.surface_drafts.contains_key(&thread.id)
                     && crate::threads::tree::thread_should_appear_in_sidebar(thread, draft)
             })
             .collect::<Vec<_>>();

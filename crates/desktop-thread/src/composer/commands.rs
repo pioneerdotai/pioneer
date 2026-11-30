@@ -10,11 +10,11 @@ impl ComposerView {
             return false;
         };
         let transition = self.client.composer_intent(ComposerIntent::Domain {
-            thread_id: self.thread_id.clone(),
+            thread_id: self.composer_key.clone(),
             draft_id: input.draft_id(),
             action,
         });
-        self.composer_input = self.client.composer_snapshot(&self.thread_id);
+        self.composer_input = self.client.composer_snapshot(&self.composer_key);
         transition.outcome() == ClientTransitionOutcome::Changed
     }
     pub(super) fn composer_text_intent(&mut self, text: String) -> bool {
@@ -25,11 +25,11 @@ impl ComposerView {
             return false;
         }
         let transition = self.client.composer_intent(ComposerIntent::EditText {
-            thread_id: self.thread_id.clone(),
+            thread_id: self.composer_key.clone(),
             draft_id: input.draft_id(),
             text,
         });
-        self.composer_input = self.client.composer_snapshot(&self.thread_id);
+        self.composer_input = self.client.composer_snapshot(&self.composer_key);
         transition.outcome() == ClientTransitionOutcome::Changed
     }
     pub(super) fn present_composer_authorization_notice(&mut self) {
@@ -93,7 +93,7 @@ impl ComposerView {
             let completion = selection.await;
             if client.complete_composer_operation(plan.identity, completion) {
                 let _ = view.update(cx, |view, cx| {
-                    view.composer_input = client.composer_snapshot(&view.thread_id);
+                    view.composer_input = client.composer_snapshot(&view.composer_key);
                     cx.notify();
                 });
             }
@@ -107,7 +107,7 @@ impl ComposerView {
         if self
             .client
             .composer_intent(ComposerIntent::BeginOperation {
-                thread_id: self.thread_id.clone(),
+                thread_id: self.composer_key.clone(),
                 draft_id: input.draft_id(),
                 operation,
             })
@@ -116,7 +116,7 @@ impl ComposerView {
         {
             return None;
         }
-        self.composer_input = self.client.composer_snapshot(&self.thread_id);
+        self.composer_input = self.client.composer_snapshot(&self.composer_key);
         let plan = self.composer_input.as_ref()?.operation()?.plan.clone()?;
         match plan.kind {
             ComposerOperationKind::PickFiles => self.file_operation = Some(plan.identity.clone()),
@@ -150,12 +150,12 @@ impl ComposerView {
             let result = send.await;
             let _ = view.update(cx, |view, cx| {
                 if view.mount != mount
-                    || view.thread_id != identity.thread_id
+                    || view.composer_key != identity.thread_id
                     || view.send_operation.as_ref() != Some(&identity)
                 {
                     return;
                 }
-                let input = view.client.composer_snapshot(&view.thread_id);
+                let input = view.client.composer_snapshot(&view.composer_key);
                 if input.as_ref().is_none_or(|input| {
                     input
                         .operation()
@@ -189,7 +189,7 @@ impl ComposerView {
             .as_ref()
             .and_then(|input| input.operation())
             .filter(|operation| {
-                operation.identity == *identity && identity.thread_id == self.thread_id
+                operation.identity == *identity && identity.thread_id == self.composer_key
             })
         else {
             return;
@@ -207,7 +207,7 @@ impl ComposerView {
     pub(super) fn steer_active_cli_runtime_turn(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(input) = &self.composer_input {
             self.client.composer_intent(ComposerIntent::SubmitSteer {
-                thread_id: self.thread_id.clone(),
+                thread_id: self.composer_key.clone(),
                 draft_id: input.draft_id(),
             });
         }
@@ -240,14 +240,14 @@ impl ComposerView {
         if self
             .client
             .composer_intent(ComposerIntent::StartMessageEdit {
-                thread_id: self.thread_id.clone(),
+                thread_id: self.composer_key.clone(),
                 draft_id: input.draft_id(),
                 turn_id: presentation.turn_id,
             })
             .outcome()
             == ClientTransitionOutcome::Changed
         {
-            self.composer_input = self.client.composer_snapshot(&self.thread_id);
+            self.composer_input = self.client.composer_snapshot(&self.composer_key);
             self.controlled_text(window, cx);
             self.focus(window, cx);
             cx.notify();
@@ -263,10 +263,10 @@ impl ComposerView {
         }
         if let Some(input) = &self.composer_input {
             self.client.composer_intent(ComposerIntent::Clear {
-                thread_id: self.thread_id.clone(),
+                thread_id: self.composer_key.clone(),
                 draft_id: input.draft_id(),
             });
-            self.composer_input = self.client.composer_snapshot(&self.thread_id);
+            self.composer_input = self.client.composer_snapshot(&self.composer_key);
             self.controlled_text(window, cx);
             cx.notify();
         }
@@ -278,7 +278,7 @@ impl ComposerView {
         if let Some(input) = &self.composer_input {
             self.client
                 .composer_intent(ComposerIntent::SubmitMessageEdit {
-                    thread_id: self.thread_id.clone(),
+                    thread_id: self.composer_key.clone(),
                     draft_id: input.draft_id(),
                 });
         }
