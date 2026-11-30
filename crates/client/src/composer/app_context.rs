@@ -200,9 +200,11 @@ impl AppContextSend {
         prepared.user_attachments.retain(|item| {
             !matches!(item, UserMessageAttachment::App { capability } if &capability.app_id == app_id)
         });
-        prepared.user_attachments.push(UserMessageAttachment::AppContext {
-            attachment: attachment.clone(),
-        });
+        prepared
+            .user_attachments
+            .push(UserMessageAttachment::AppContext {
+                attachment: attachment.clone(),
+            });
         Ok(())
     }
 

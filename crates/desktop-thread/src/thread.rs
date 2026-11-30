@@ -164,8 +164,9 @@ impl ThreadView {
     }
 
     pub fn set_pending_app_context(&self, context: Option<PendingAppContext>, cx: &mut App) {
-        self.composer
-            .update(cx, |composer, cx| composer.set_pending_app_context(context, cx));
+        self.composer.update(cx, |composer, cx| {
+            composer.set_pending_app_context(context, cx)
+        });
     }
 
     pub fn is_visible(&self) -> bool {

@@ -783,7 +783,8 @@ impl DesktopShellView {
         let Some(config) = thread_view_config(client, registrar, thread_id.clone()) else {
             return;
         };
-        let config = config.with_pending_app_context(self.main_app_contexts.get(&thread_id).cloned());
+        let config =
+            config.with_pending_app_context(self.main_app_contexts.get(&thread_id).cloned());
         let thread = pioneer_desktop_thread::ThreadView::new(config, window, cx);
         self.thread_events = Some(cx.subscribe_in(
             &thread,
@@ -857,7 +858,10 @@ impl DesktopShellView {
             return Err("host.app_view_unavailable");
         }
         if request.thread_id.is_none()
-            && matches!(request.placement, AppPlacement::Right | AppPlacement::Bottom)
+            && matches!(
+                request.placement,
+                AppPlacement::Right | AppPlacement::Bottom
+            )
         {
             crate::client_runtime::DesktopRuntimeCoordinator::deliver_pending(cx);
             if self.navigation.is_visible(MainRoute::Threads) {
@@ -977,7 +981,9 @@ impl DesktopShellView {
         let shell = cx.weak_entity();
         let open_thread = Box::new(move |request, window: &mut Window, cx: &mut App| {
             shell
-                .update(cx, |view, cx| view.open_thread_from_app(request, window, cx))
+                .update(cx, |view, cx| {
+                    view.open_thread_from_app(request, window, cx)
+                })
                 .unwrap_or(Err("host.app_view_unavailable"))
         });
         let Ok(view) =
@@ -1153,7 +1159,9 @@ impl DesktopShellView {
     pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_task.take();
         for chat in self.floating_chats.drain(..) {
-            let _ = chat.handle.update(cx, |_, window, _| window.remove_window());
+            let _ = chat
+                .handle
+                .update(cx, |_, window, _| window.remove_window());
         }
         window.close_all_dialogs(cx);
         window.close_sheet(cx);
