@@ -100,7 +100,7 @@ path = "desktop-apps"
 root = "AppView"
 constructor = "AppView::new"
 public_modules = []
-edges = ["pioneer-client"]
+edges = ["pioneer-client", "pioneer-observability"]
 [[features]]
 package = "pioneer-desktop-settings"
 path = "desktop-settings"

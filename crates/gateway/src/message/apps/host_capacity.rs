@@ -1,23 +1,8 @@
 //! Host-side capacity measurements used to admit a new installed App VM.
 use super::storage::MIB;
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
-
-const CPU_WINDOW: Duration = Duration::from_secs(10);
-const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_SAMPLE_GAP: Duration = Duration::from_secs(3);
 const BOOT_OVERHEAD: u64 = 128 * MIB;
 const MEMORY_CAPACITY_UNAVAILABLE: &str = "apps.waiting_for_memory_capacity";
 pub(super) const MEMORY_HIERARCHY_UNAVAILABLE: &str = "apps.memory_cgroup_hierarchy_unavailable";
-
-#[derive(Default)]
-pub(super) struct HostCapacity {
-    cpu: sysinfo::System,
-    samples: VecDeque<(Instant, Instant, f32)>,
-    last_sample: Option<Instant>,
-}
 
 pub(super) struct MemoryCharge {
     pub bytes: u64,
@@ -35,83 +20,30 @@ impl SandboxLimits {
     }
 }
 
-impl HostCapacity {
-    pub(super) fn admit(
-        &mut self,
-        registry: &str,
-        charges: &[MemoryCharge],
-    ) -> Result<SandboxLimits, &'static str> {
-        let cpu = self.cpu_usage();
-        let mut system = sysinfo::System::new();
-        system.refresh_memory();
-        let memory = system.total_memory();
-        if memory == 0 {
-            return Err(MEMORY_CAPACITY_UNAVAILABLE);
-        }
-        #[cfg(target_os = "linux")]
-        let memory = linux_memory_limit()?.map_or(memory, |limit| memory.min(limit));
-        if cpu.ok_or("apps.waiting_for_cpu_sample")? >= 75.0 {
-            return Err("apps.waiting_for_cpu");
-        }
-        let budget = memory / 2;
-        let cpu_count = std::thread::available_parallelism().map_or(1, |count| count.get());
-        // msb_krun_vmm rejects boot geometry above MAX_SUPPORTED_VCPUS.
-        let limits = SandboxLimits {
-            memory_mib: u32::try_from(budget / 2 / MIB).unwrap_or(u32::MAX),
-            cpus: (cpu_count / 4).clamp(1, 64) as u8,
-        };
-        let used = vm_memory(registry, charges);
-        if limits.memory_mib == 0 || used.saturating_add(limits.launch_memory()) > budget {
-            return Err("apps.waiting_for_memory");
-        }
-        Ok(limits)
+pub(super) fn admit_for_memory(
+    registry: &str,
+    charges: &[MemoryCharge],
+) -> Result<SandboxLimits, &'static str> {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    let memory = system.total_memory();
+    if memory == 0 {
+        return Err(MEMORY_CAPACITY_UNAVAILABLE);
     }
-
-    fn cpu_usage(&mut self) -> Option<f32> {
-        let now = Instant::now();
-        if self
-            .last_sample
-            .is_none_or(|last| now.duration_since(last) >= SAMPLE_INTERVAL)
-        {
-            self.cpu.refresh_cpu_usage();
-            let previous = self.last_sample.replace(now);
-            match previous {
-                Some(last) if now.duration_since(last) <= MAX_SAMPLE_GAP => {
-                    let usage = self.cpu.global_cpu_usage();
-                    if usage.is_finite() {
-                        self.samples.push_back((last, now, usage));
-                    } else {
-                        self.samples.clear();
-                    }
-                }
-                _ => self.samples.clear(),
-            }
-        }
-        let end = self.last_sample?;
-        let start = end.checked_sub(CPU_WINDOW)?;
-        while self
-            .samples
-            .front()
-            .is_some_and(|&(_, until, _)| until <= start)
-        {
-            self.samples.pop_front();
-        }
-        if self
-            .samples
-            .front()
-            .is_none_or(|&(from, _, _)| from > start)
-        {
-            return None;
-        }
-        let usage: f32 = self
-            .samples
-            .iter()
-            .map(|&(from, until, usage)| {
-                usage * until.duration_since(from.max(start)).as_secs_f32()
-            })
-            .sum();
-        Some(usage / CPU_WINDOW.as_secs_f32())
+    #[cfg(target_os = "linux")]
+    let memory = linux_memory_limit()?.map_or(memory, |limit| memory.min(limit));
+    let budget = memory / 2;
+    let cpu_count = std::thread::available_parallelism().map_or(1, |count| count.get());
+    // msb_krun_vmm rejects boot geometry above MAX_SUPPORTED_VCPUS.
+    let limits = SandboxLimits {
+        memory_mib: u32::try_from(budget / 2 / MIB).unwrap_or(u32::MAX),
+        cpus: (cpu_count / 4).clamp(1, 64) as u8,
+    };
+    let used = vm_memory(registry, charges);
+    if limits.memory_mib == 0 || used.saturating_add(limits.launch_memory()) > budget {
+        return Err("apps.waiting_for_memory");
     }
+    Ok(limits)
 }
 
 #[cfg(target_os = "linux")]

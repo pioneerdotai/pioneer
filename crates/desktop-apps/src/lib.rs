@@ -6,6 +6,7 @@ use gpui_kit::component::{theme::ActiveTheme, *};
 use gpui_kit::{prelude::*, *};
 use gpui_webview::WebView;
 use pioneer_client::core::ClientCore;
+use pioneer_observability::{app_startup::AppTrace, scenario::Outcome};
 use std::{sync::Arc, time::Duration};
 mod view_bridge;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,10 +37,22 @@ pub struct AppView {
     host_requests: Option<Task<()>>,
     _poll: Option<Task<()>>,
     failed: bool,
+    opening: Option<AppTrace>,
+    publication_wait: Option<AppTrace>,
+    render_wait: Option<AppTrace>,
 }
 impl EventEmitter<AppViewEvent> for AppView {}
 impl Drop for AppView {
     fn drop(&mut self) {
+        for mut wait in [self.publication_wait.take(), self.render_wait.take()]
+            .into_iter()
+            .flatten()
+        {
+            wait.finish(Outcome::CancelledWaiter);
+        }
+        if let Some(mut trace) = self.opening.take() {
+            trace.finish(Outcome::CancelledWaiter);
+        }
         self.client.close_app_view(self.ticket);
     }
 }
@@ -51,13 +64,35 @@ impl AppView {
         window: &mut Window,
         cx: &mut App,
     ) -> anyhow::Result<Entity<Self>> {
-        let storage = tempfile::tempdir()?;
-        let ticket = client.begin_app_view(workspace, app)?;
+        let mut opening = AppTrace::start("desktop.open_app");
+        let setup = opening.stage("desktop.open_app_setup");
+        let result = setup.correlation().run(|| {
+            let storage = tempfile::tempdir()?;
+            let ticket = client.begin_app_view(workspace, app)?;
+            Ok::<_, anyhow::Error>((storage, ticket))
+        });
+        setup.result(&result);
+        if result.is_err() {
+            opening.finish(Outcome::Failed);
+        }
+        let (storage, ticket) = result?;
+        let mut updates = client.app_view_updates(ticket);
         Ok(cx.new(|cx: &mut Context<Self>| {
             let poll = cx.spawn_in(window, async move |owner, cx| {
                 loop {
                     let timer = cx.background_executor().timer(Duration::from_millis(500));
-                    timer.await;
+                    if let Some(receiver) = &mut updates {
+                        tokio::select! {
+                            _ = timer => {},
+                            result = receiver.changed() => {
+                                if result.is_err() {
+                                    updates = None;
+                                }
+                            }
+                        }
+                    } else {
+                        timer.await;
+                    }
                     if owner
                         .update_in(cx, |view, window, cx| view.refresh(window, cx))
                         .is_err()
@@ -90,6 +125,9 @@ impl AppView {
                 host_requests: None,
                 _poll: Some(poll),
                 failed: false,
+                publication_wait: Some(opening.stage("desktop.wait_for_publication")),
+                render_wait: None,
+                opening: Some(opening),
             }
         }))
     }
@@ -199,10 +237,23 @@ impl AppView {
                 .as_ref()
                 .map(|p| (&p.state, &p.title, &p.url, &p.base_url));
         self.publication = next;
+        if let Some(publication) = &self.publication
+            && publication.state != "loading"
+            && let Some(mut wait) = self.publication_wait.take()
+        {
+            wait.finish(if publication.state == "ready" {
+                Outcome::Confirmed
+            } else {
+                Outcome::Failed
+            });
+        }
         if self.publication.as_ref().is_none_or(|p| p.state != "ready") {
             self.hide(cx);
             self.webview.take();
             self.page_ready = false;
+            if let Some(mut wait) = self.render_wait.take() {
+                wait.finish(Outcome::Failed);
+            }
             self.host_requests.take();
             if changed {
                 cx.notify();
@@ -214,6 +265,7 @@ impl AppView {
         if locale_changed {
             self.locale_lang = lang.to_string();
         }
+        let mut mounted = false;
         if self.webview.is_none() && !self.failed {
             let url = self
                 .publication
@@ -224,6 +276,13 @@ impl AppView {
                 self.document_loaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.theme_snapshot = theme_snapshot(cx);
                 let publication = self.publication.as_ref().expect("ready publication");
+                let build = self
+                    .opening
+                    .as_ref()
+                    .map(|trace| trace.stage("desktop.webview_build"));
+                let page_trace = build
+                    .as_ref()
+                    .map(|trace| trace.stage("desktop.prepare_document"));
                 let page = app_page(
                     &url,
                     publication.base_url.as_ref().map(|u| u.expose_secret()),
@@ -231,10 +290,19 @@ impl AppView {
                     &t!("apps.view_title").to_string(),
                     &self.theme_snapshot,
                 );
+                if let Some(trace) = page_trace {
+                    trace.result(&page);
+                }
                 let result = page.and_then(|page| {
+                    let mut context_trace = build
+                        .as_ref()
+                        .map(|trace| trace.stage("desktop.web_context"));
                     let context = self
                         .context
                         .insert(wry::WebContext::new(Some(self._storage.path().to_owned())));
+                    if let Some(trace) = &mut context_trace {
+                        trace.finish(Outcome::Confirmed);
+                    }
                     let document_loaded = self.document_loaded.clone();
                     let builder = page
                         .configure(
@@ -247,12 +315,36 @@ impl AppView {
                                 document_loaded.store(true, std::sync::atomic::Ordering::Release);
                             }
                         });
-                    let (builder, requests) =
-                        view_bridge::install(builder, publication.development, &url)?;
-                    Ok((WebView::build(builder, window, cx), requests))
+                    let bridge_trace = build
+                        .as_ref()
+                        .map(|trace| trace.stage("desktop.webview_bridge"));
+                    let bridge = view_bridge::install(builder, publication.development, &url);
+                    if let Some(trace) = bridge_trace {
+                        trace.result(&bridge);
+                    }
+                    let (builder, requests) = bridge?;
+                    let native_trace = build
+                        .as_ref()
+                        .map(|trace| trace.stage("desktop.webview_native_create"));
+                    let native = WebView::build(builder, window, cx);
+                    if let Some(trace) = native_trace {
+                        trace.result(&native);
+                    }
+                    Ok((native, requests))
                 });
+                if let Some(mut trace) = build {
+                    trace.finish(if matches!(&result, Ok((Ok(_), _))) {
+                        Outcome::Confirmed
+                    } else {
+                        Outcome::Failed
+                    });
+                }
                 match result {
                     Ok((Ok(view), mut host_requests)) => {
+                        let mut mount = self
+                            .opening
+                            .as_ref()
+                            .map(|trace| trace.stage("desktop.mount_webview"));
                         apply_native_theme(&view, cx);
                         self.webview = Some(cx.new(|_| view));
                         self.host_requests = Some(cx.spawn_in(window, async move |owner, cx| {
@@ -270,6 +362,14 @@ impl AppView {
                                 }
                             }
                         }));
+                        if let Some(trace) = &mut mount {
+                            trace.finish(Outcome::Confirmed);
+                        }
+                        self.render_wait = self
+                            .opening
+                            .as_ref()
+                            .map(|trace| trace.stage("desktop.wait_for_webview_render"));
+                        mounted = true;
                     }
                     _ => self.failed = true,
                 }
@@ -286,13 +386,38 @@ impl AppView {
             self.apply_locale(cx);
         }
         self.sync_webview_visibility(cx);
-        if changed || loaded || self.failed {
+        if changed || mounted || loaded || self.failed {
             cx.notify();
         }
     }
 }
 impl Render for AppView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(opening) = self.opening.as_mut() {
+            if self.webview.is_some() && self.page_ready {
+                if let Some(mut wait) = self.render_wait.take() {
+                    wait.finish(Outcome::Confirmed);
+                }
+                opening.finish(Outcome::Confirmed);
+                self.opening.take();
+            } else if self.failed
+                || self
+                    .publication
+                    .as_ref()
+                    .is_some_and(|p| !matches!(p.state.as_str(), "loading" | "ready"))
+            {
+                let reason = match self.publication.as_ref().map(|view| view.state.as_str()) {
+                    Some("offline") => "offline",
+                    Some("denied") => "denied",
+                    Some("unavailable") => "unavailable",
+                    _ if self.failed => "webview_failed",
+                    _ => "client_open_failed",
+                };
+                opening.detail(reason);
+                opening.finish(Outcome::Failed);
+                self.opening.take();
+            }
+        }
         let expanded = self.placement == AppPlacement::Expanded;
         let content = if let Some(view) = &self.webview
             && self.page_ready

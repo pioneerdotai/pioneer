@@ -166,7 +166,10 @@ impl MessageProcessor {
             ..Default::default()
         };
         let next = Path::new(&parent.package_path).with_file_name("package-next");
-        let writes = self.app_storage.admit_install(None, &next).await?;
+        let writes = self
+            .app_storage
+            .admit_install(None, &next, pioneer_apps::SOURCE_LIMITS)
+            .await?;
         let admission = writes.admission;
         let publication_space = writes.publication;
         let stage_admission = admission.clone();
@@ -272,9 +275,13 @@ impl MessageProcessor {
                 Some(&Path::new(&guard.parent.package_path).with_file_name("package-next")),
             )
             .await?;
-        let (_source, candidate, plan) = load_uploaded_plugin(guard.parent.kind, source)
-            .await
-            .map_err(|error| package_parse_error(request, error))?;
+        let (_source, candidate, plan) = load_uploaded_plugin(
+            guard.parent.kind,
+            "update_preview.verification_work",
+            source,
+        )
+        .await
+        .map_err(|error| package_parse_error(request, error))?;
         let (mut removed, mut authorization_changes, current_content) = self
             .plugin_update_changes(&guard, &plan)
             .await
@@ -579,9 +586,10 @@ impl MessageProcessor {
                         Some(&Path::new(&guard.parent.package_path).with_file_name("package-next")),
                     )
                     .await?;
-                let (mut source, snapshot, plan) = load_uploaded_plugin(guard.parent.kind, source)
-                    .await
-                    .map_err(|error| package_parse_error(request, error))?;
+                let (mut source, snapshot, plan) =
+                    load_uploaded_plugin(guard.parent.kind, "update.verification_work", source)
+                        .await
+                        .map_err(|error| package_parse_error(request, error))?;
                 if plan.tree_digest != expected_fingerprint {
                     return Err(plugin_error(request, "plugins.fingerprint_changed"));
                 }

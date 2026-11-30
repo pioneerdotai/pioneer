@@ -22,6 +22,7 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 
 pub use telemetry::stop_local_observers;
+pub mod app_startup;
 pub mod closing;
 mod database_workload;
 mod desktop_gateway;

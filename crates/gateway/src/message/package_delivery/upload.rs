@@ -3,13 +3,14 @@ use crate::message::skills::*;
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::GzDecoder;
 use pioneer_crud::SkillUploadSessionRecord;
+use pioneer_observability::app_startup::{TimedIo, measure, measure_bytes, profile};
 use pioneer_protocol::{
     SkillArchiveFormat, SkillUploadPurpose, SkillsUploadAbortParams, SkillsUploadAbortResponse,
     SkillsUploadChunkAckNotification, SkillsUploadChunkHeader, SkillsUploadFinishParams,
     SkillsUploadFinishResponse, SkillsUploadStartParams, SkillsUploadStartResponse,
 };
+use ring::digest::{self, Context as Sha256};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -24,9 +25,12 @@ const UPLOAD_STATUS_CONSUMED: &str = "consumed";
 const UPLOAD_STATUS_ABORTED: &str = "aborted";
 const UPLOAD_STATUS_EXPIRED: &str = "expired";
 
+type AppPreviewSlot = Arc<tokio::sync::Mutex<Option<crate::message::packages::PreparedAppUpload>>>;
+
 pub(in crate::message) struct SkillUploadOwner {
     pub(in crate::message) owner: AuthenticatedTransferOwner,
     archive_space: Option<Arc<crate::message::apps::storage::DiskReservation>>,
+    app_preview: AppPreviewSlot,
 }
 
 #[cfg(test)]
@@ -35,6 +39,7 @@ impl From<AuthenticatedTransferOwner> for SkillUploadOwner {
         Self {
             owner,
             archive_space: None,
+            app_preview: Default::default(),
         }
     }
 }
@@ -44,6 +49,9 @@ pub(crate) struct MaterializedSkillSource {
     pub cleanup_root: PathBuf,
     pub upload: SkillUploadSessionRecord,
     pub(in crate::message) package_limits: pioneer_packages::Limits,
+    pub(in crate::message) archive_snapshot: Option<pioneer_packages::Snapshot>,
+    pub(in crate::message) indexed_archive: bool,
+    _index_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     pub(in crate::message) cleanup: Arc<super::TemporaryDirectory>,
     pub(in crate::message) publication_space:
         Option<crate::message::apps::storage::DiskReservation>,
@@ -277,6 +285,7 @@ impl MessageProcessor {
             SkillUploadOwner {
                 owner: authenticated_owner,
                 archive_space,
+                app_preview: Default::default(),
             },
         );
 
@@ -388,9 +397,16 @@ impl MessageProcessor {
         let hold = std::sync::Arc::new(_guard);
         let worker_hold = hold.clone();
         let payload = PathBuf::from(&upload.payload_path);
+        let app_upload = upload.purpose == "app";
+        let parent = pioneer_observability::scenario::Correlation::capture();
         let digest = super::prepare_cancellable(move |cancellation| {
             let _hold = worker_hold;
-            sha256_file_cancellable(&payload, cancellation)
+            let verify = || sha256_file_cancellable(&payload, cancellation);
+            if app_upload {
+                parent.run(|| profile("upload.final_digest", verify))
+            } else {
+                verify()
+            }
         })
         .await;
         match digest {
@@ -753,13 +769,21 @@ impl MessageProcessor {
         let offset = header.offset;
         let hold = std::sync::Arc::new(_guard);
         let worker_hold = hold.clone();
+        let app_upload = upload.purpose == "app";
         let written = super::prepare(move || {
             let _hold = worker_hold;
             let _archive_space = archive_space;
-            if let Some(parent) = payload_path.parent() {
-                fs::create_dir_all(parent)?;
+            let write = || {
+                if let Some(parent) = payload_path.parent() {
+                    measure("upload.mkdir", || fs::create_dir_all(parent))?;
+                }
+                append_chunk(&payload_path, &bytes, offset)
+            };
+            if app_upload {
+                profile("upload.persist_chunk", write)
+            } else {
+                write()
             }
-            append_chunk(&payload_path, &bytes, offset)
         })
         .await
         .and_then(|result| result);
@@ -922,6 +946,7 @@ impl MessageProcessor {
                 .admit_install(
                     Some((Path::new(&upload.payload_path), &cleanup_root)),
                     publication,
+                    package_limits,
                 )
                 .await
                 .map_err(|error| {
@@ -940,34 +965,64 @@ impl MessageProcessor {
         };
         let cleanup = super::TemporaryDirectory::new()
             .map_err(|error| invalid_materialized_archive_error(request_id, error))?;
+        let extraction_parent = pioneer_observability::scenario::Correlation::capture();
         let prepared = crate::message::package_delivery::prepare_cancellable(move |cancellation| {
             let mut source = MaterializedSkillSource {
                 source_dir: cleanup_root.clone(),
                 cleanup_root,
                 upload,
                 package_limits,
+                archive_snapshot: None,
+                indexed_archive: false,
+                _index_permit: None,
                 cleanup: Arc::new(cleanup),
                 publication_space,
                 app_install,
             };
             let result = fs::create_dir_all(source.cleanup_root.parent().expect("scratch parent"))
-                .and_then(|()| fs::create_dir(&source.cleanup_root))
+                .and_then(|()| {
+                    let mut directory = fs::DirBuilder::new();
+                    #[cfg(unix)]
+                    if source.upload.purpose == "app" {
+                        use std::os::unix::fs::DirBuilderExt;
+                        directory.mode(0o700);
+                    }
+                    directory.create(&source.cleanup_root)
+                })
                 .map_err(anyhow::Error::from)
                 .and_then(|()| {
                     Arc::get_mut(&mut source.cleanup)
                         .expect("unpublished materialized directory")
                         .remove_on_drop(source.cleanup_root.clone());
                     let archive = PathBuf::from(&source.upload.payload_path);
-                    extract_archive_with_purpose_cancellable(
-                        &archive,
-                        &source.cleanup_root,
-                        limits.max_upload_uncompressed_bytes,
-                        limits.max_upload_archive_entries,
-                        limits.max_file_bytes,
-                        matches!(source.upload.purpose.as_str(), "plugin" | "app"),
-                        (source.upload.purpose == "app").then_some(package_limits.depth),
-                        cancellation,
-                    )
+                    let mut index = (source.upload.purpose == "app" && cfg!(unix))
+                        .then(ArchiveIndex::try_acquire)
+                        .flatten();
+                    let path = extraction_parent.run(|| {
+                        extract_archive_with_purpose_cancellable(
+                            &archive,
+                            &source.cleanup_root,
+                            limits.max_upload_uncompressed_bytes,
+                            limits.max_upload_archive_entries,
+                            limits.max_file_bytes,
+                            matches!(source.upload.purpose.as_str(), "plugin" | "app"),
+                            (source.upload.purpose == "app").then_some(package_limits.depth),
+                            cancellation,
+                            &mut index,
+                        )
+                    })?;
+                    if let Some(mut index) = index {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            index.root_mode = path.metadata()?.permissions().mode() & 0o777;
+                        }
+                        let (snapshot, permit) = index.finish(package_limits)?;
+                        source.archive_snapshot = Some(snapshot);
+                        source._index_permit = Some(permit);
+                        source.indexed_archive = true;
+                    }
+                    Ok(path)
                 });
             drop(extraction_space);
             match result {
@@ -1443,6 +1498,23 @@ impl MessageProcessor {
         }
     }
 
+    pub(in crate::message) async fn app_upload_preview_slot(
+        &self,
+        upload_id: &str,
+        owner: &AuthenticatedTransferOwner,
+    ) -> Option<tokio::sync::OwnedMutexGuard<Option<crate::message::packages::PreparedAppUpload>>>
+    {
+        let slot = self
+            .skill_upload_owners
+            .lock()
+            .await
+            .get(upload_id)
+            .filter(|entry| &entry.owner == owner)?
+            .app_preview
+            .clone();
+        Some(slot.lock_owned().await)
+    }
+
     async fn skill_upload_owner_matches(
         &self,
         upload_id: &str,
@@ -1608,14 +1680,15 @@ fn parse_upload_chunk_frame(frame: &[u8]) -> Result<(SkillsUploadChunkHeader, &[
 fn append_chunk(path: &std::path::Path, chunk: &[u8], offset: u64) -> Result<()> {
     use std::io::{Seek, SeekFrom, Write};
 
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .read(true)
-        .open(path)
-        .with_context(|| format!("failed to open upload payload `{}`", path.display()))?;
-    let metadata = file
-        .metadata()
+    let mut file = measure("upload.open_file", || {
+        fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .read(true)
+            .open(path)
+    })
+    .with_context(|| format!("failed to open upload payload `{}`", path.display()))?;
+    let metadata = measure("upload.stat_file", || file.metadata())
         .with_context(|| format!("failed to stat upload payload `{}`", path.display()))?;
     if metadata.len() < offset {
         bail!(
@@ -1632,19 +1705,17 @@ fn append_chunk(path: &std::path::Path, chunk: &[u8], offset: u64) -> Result<()>
             )
         })?;
     }
-    file.seek(SeekFrom::Start(offset))
+    measure("upload.seek", || file.seek(SeekFrom::Start(offset)))
         .context("failed to seek upload payload")?;
-    file.write_all(chunk)
+    measure_bytes("upload.write", chunk.len(), || file.write_all(chunk))
         .context("failed to write upload payload chunk")?;
-    file.sync_data()
+    measure("upload.sync_data", || file.sync_data())
         .context("failed to flush upload payload chunk")?;
     Ok(())
 }
 
 fn sha256_bytes(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
+    hex::encode(digest::digest(&digest::SHA256, bytes).as_ref())
 }
 
 fn sha256_file_cancellable(
@@ -1655,8 +1726,11 @@ fn sha256_file_cancellable(
 
     let file =
         fs::File::open(path).with_context(|| format!("failed to open `{}`", path.display()))?;
-    let mut file = super::preparation_reader(file, cancellation);
-    let mut hasher = Sha256::new();
+    let mut file = TimedIo(
+        super::preparation_reader(file, cancellation),
+        "upload.read_for_digest",
+    );
+    let mut hasher = Sha256::new(&digest::SHA256);
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let read = file
@@ -1665,9 +1739,9 @@ fn sha256_file_cancellable(
         if read == 0 {
             break;
         }
-        hasher.update(&buffer[..read]);
+        measure_bytes("upload.sha256", read, || hasher.update(&buffer[..read]));
     }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(hex::encode(hasher.finish().as_ref()))
 }
 
 fn is_lower_hex_sha256(value: &str) -> bool {
@@ -1804,6 +1878,7 @@ fn extract_archive_with_purpose(
         plugin,
         None,
         &tokio_util::sync::CancellationToken::new(),
+        &mut None,
     )
 }
 // A hard decoded-stream limit includes hidden GNU/PAX extension bodies,
@@ -1843,6 +1918,78 @@ impl<R: io::Read> io::Read for DecodedBudget<'_, R> {
         Ok(read)
     }
 }
+// Keep at most one materialized archive in memory across paused previews.
+const ARCHIVE_INDEX_BYTES: usize = 192 * 1024 * 1024;
+
+struct ArchiveIndex {
+    entries: std::collections::BTreeMap<String, pioneer_packages::Entry>,
+    bytes: usize,
+    root_mode: u32,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    #[cfg(unix)]
+    directories: std::collections::HashMap<(u64, u64), PathBuf>,
+}
+
+impl ArchiveIndex {
+    fn try_acquire() -> Option<Self> {
+        static SLOT: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+        let permit = SLOT
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+            .clone()
+            .try_acquire_owned()
+            .ok()?;
+        Some(Self {
+            entries: Default::default(),
+            bytes: 0,
+            root_mode: 0o755,
+            permit,
+            #[cfg(unix)]
+            directories: Default::default(),
+        })
+    }
+
+    fn directory(&mut self, path: &Path, relative: &Path, mode: Option<u32>) -> Result<()> {
+        use pioneer_packages::Entry;
+        let key = relative.to_str().context("invalid_path")?;
+        if mode.is_none() && (key.is_empty() || self.entries.contains_key(key)) {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = path.metadata()?;
+            let previous = self
+                .directories
+                .entry((metadata.dev(), metadata.ino()))
+                .or_insert_with(|| relative.to_owned());
+            anyhow::ensure!(previous == relative, "ambiguous App archive directory");
+            mode.unwrap_or(metadata.mode() & 0o777)
+        };
+        #[cfg(not(unix))]
+        let mode = mode.unwrap_or(0o755);
+        if key.is_empty() {
+            self.root_mode = mode;
+        } else {
+            self.entries
+                .insert(key.to_owned(), Entry::Directory { mode });
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        limits: pioneer_packages::Limits,
+    ) -> Result<(
+        pioneer_packages::Snapshot,
+        tokio::sync::OwnedSemaphorePermit,
+    )> {
+        Ok((
+            pioneer_packages::Snapshot::from_archive_entries(self.entries, limits, self.root_mode)?,
+            self.permit,
+        ))
+    }
+}
+
 fn extract_archive_with_purpose_cancellable(
     archive_path: &Path,
     cleanup_root: &Path,
@@ -1852,200 +1999,306 @@ fn extract_archive_with_purpose_cancellable(
     plugin: bool,
     app_depth: Option<usize>,
     cancellation: &tokio_util::sync::CancellationToken,
+    index: &mut Option<ArchiveIndex>,
 ) -> Result<PathBuf> {
-    super::check_preparation(cancellation)?;
-    let mut directory_modes = Vec::new();
-    let file = fs::File::open(archive_path)
-        .with_context(|| format!("failed to open skill archive `{}`", archive_path.display()))?;
-    let decoder = GzDecoder::new(super::preparation_reader(file, cancellation));
-    // Payload budget + 512-byte header/padding per admitted logical entry +
-    // 1 MiB shared metadata/trailer allowance. Ordinary archives retain their
-    // payload limits; pathological hidden extension bodies are bounded too.
-    let decoded_budget = max_entries
-        .checked_mul(1024)
-        .and_then(|overhead| max_uncompressed_bytes.checked_add(overhead))
-        .and_then(|bytes| bytes.checked_add(1024 * 1024))
-        .context("archive decoded budget overflow")?;
-    // tar reads and buffers GNU/PAX extension bodies while advancing its
-    // iterator. Bound that read separately from the streamed file payloads.
-    let header_budget = std::cell::Cell::new(None);
-    let mut archive = Archive::new(super::preparation_reader(
-        DecodedBudget {
-            inner: decoder,
-            remaining: decoded_budget,
-            header: &header_budget,
-        },
-        cancellation,
-    ));
-    let mut root_name: Option<std::ffi::OsString> = None;
-    let mut seen_paths = HashSet::new();
-    let mut app_paths = HashSet::new();
-    let mut total_uncompressed = 0usize;
-    let mut entry_count = 0usize;
-    let cleanup_root = fs::canonicalize(cleanup_root).with_context(|| {
-        format!(
-            "failed to canonicalize materialization root `{}`",
-            cleanup_root.display()
-        )
-    })?;
-
-    let mut entries = archive.entries().context("failed to read skill archive")?;
-    loop {
+    let mut extract = || {
         super::check_preparation(cancellation)?;
-        header_budget.set(app_depth.map(|_| 1024 * 1024));
-        let next = entries.next();
-        header_budget.set(None);
-        let Some(entry) = next else {
-            break;
-        };
-        let mut entry = entry.context("failed to read archive entry")?;
-        entry_count = entry_count.saturating_add(1);
-        if entry_count > max_entries {
-            bail!("archive has more than {max_entries} entries");
-        }
+        let mut directory_modes = Vec::new();
+        let mut created_directories = HashSet::new();
+        let file = fs::File::open(archive_path).with_context(|| {
+            format!("failed to open skill archive `{}`", archive_path.display())
+        })?;
+        let decoder = GzDecoder::new(super::preparation_reader(
+            TimedIo(file, "archive.read_compressed"),
+            cancellation,
+        ));
+        // Payload budget + 512-byte header/padding per admitted logical entry +
+        // 1 MiB shared metadata/trailer allowance. Ordinary archives retain their
+        // payload limits; pathological hidden extension bodies are bounded too.
+        let decoded_budget = max_entries
+            .checked_mul(1024)
+            .and_then(|overhead| max_uncompressed_bytes.checked_add(overhead))
+            .and_then(|bytes| bytes.checked_add(1024 * 1024))
+            .context("archive decoded budget overflow")?;
+        // tar reads and buffers GNU/PAX extension bodies while advancing its
+        // iterator. Bound that read separately from the streamed file payloads.
+        let header_budget = std::cell::Cell::new(None);
+        let mut archive = Archive::new(super::preparation_reader(
+            DecodedBudget {
+                // TAR performs many small header and padding reads. Buffer
+                // decoded bytes below the logical limits to batch inflater work.
+                inner: io::BufReader::with_capacity(128 * 1024, TimedIo(decoder, "archive.gzip")),
+                remaining: decoded_budget,
+                header: &header_budget,
+            },
+            cancellation,
+        ));
+        let mut root_name: Option<std::ffi::OsString> = None;
+        let mut seen_paths = HashSet::new();
+        let mut app_paths = HashSet::new();
+        let mut total_uncompressed = 0usize;
+        let mut entry_count = 0usize;
+        let cleanup_root = fs::canonicalize(cleanup_root).with_context(|| {
+            format!(
+                "failed to canonicalize materialization root `{}`",
+                cleanup_root.display()
+            )
+        })?;
 
-        let raw_path = entry.path().context("failed to read archive entry path")?;
-        let normalized = normalize_archive_path(raw_path.as_ref())?;
-        if normalized.as_os_str().is_empty() {
-            if app_depth.is_some() {
-                io::copy(&mut entry, &mut io::sink())?;
+        let mut entries = archive.entries().context("failed to read skill archive")?;
+        loop {
+            super::check_preparation(cancellation)?;
+            header_budget.set(app_depth.map(|_| 1024 * 1024));
+            let next = measure("archive.tar_header", || entries.next());
+            header_budget.set(None);
+            let Some(entry) = next else {
+                break;
+            };
+            let mut entry = entry.context("failed to read archive entry")?;
+            entry_count = entry_count.saturating_add(1);
+            if entry_count > max_entries {
+                bail!("archive has more than {max_entries} entries");
             }
-            continue;
-        }
-        let Some(first_component) = normalized.components().next() else {
-            continue;
-        };
-        if let Some(depth) = app_depth {
-            anyhow::ensure!(
-                normalized.components().count() <= depth + 1
-                    && normalized
-                        .strip_prefix(Path::new(first_component.as_os_str()))?
-                        .as_os_str()
-                        .as_encoded_bytes()
-                        .len()
-                        <= 4096,
-                "App archive path exceeds the package limit"
-            );
-            for path in normalized
-                .ancestors()
-                .filter(|path| !path.as_os_str().is_empty())
-            {
-                if !app_paths.insert(path.to_owned()) {
-                    break;
+
+            let raw_path = entry.path().context("failed to read archive entry path")?;
+            let normalized = measure("archive.normalize_path", || {
+                normalize_archive_path(raw_path.as_ref())
+            })?;
+            if normalized.as_os_str().is_empty() {
+                if app_depth.is_some() {
+                    io::copy(&mut entry, &mut io::sink())?;
                 }
-                // The wrapper directory is not one of the package entries.
-                anyhow::ensure!(
-                    app_paths.len() <= max_entries + 1,
-                    "App archive path count exceeds the package limit"
+                continue;
+            }
+            let Some(first_component) = normalized.components().next() else {
+                continue;
+            };
+            measure("archive.check_entry", || -> Result<()> {
+                if let Some(depth) = app_depth {
+                    anyhow::ensure!(
+                        normalized.components().count() <= depth + 1
+                            && normalized
+                                .strip_prefix(Path::new(first_component.as_os_str()))?
+                                .as_os_str()
+                                .as_encoded_bytes()
+                                .len()
+                                <= 4096,
+                        "App archive path exceeds the package limit"
+                    );
+                    for path in normalized
+                        .ancestors()
+                        .filter(|path| !path.as_os_str().is_empty())
+                    {
+                        if !app_paths.insert(path.to_owned()) {
+                            break;
+                        }
+                        // The wrapper directory is not one of the package entries.
+                        anyhow::ensure!(
+                            app_paths.len() <= max_entries + 1,
+                            "App archive path count exceeds the package limit"
+                        );
+                    }
+                }
+                let root_component = first_component.as_os_str().to_os_string();
+                match root_name.as_ref() {
+                    Some(existing) if existing != &root_component => {
+                        bail!("archive contains multiple top-level roots");
+                    }
+                    None => root_name = Some(root_component),
+                    _ => {}
+                }
+
+                if !seen_paths.insert(normalized.clone()) {
+                    bail!("archive contains duplicate path `{}`", normalized.display());
+                }
+
+                let target_path = cleanup_root.join(normalized.as_path());
+                if !target_path.starts_with(cleanup_root.as_path()) {
+                    bail!("archive entry escapes materialization root");
+                }
+
+                Ok(())
+            })?;
+            let entry_type = entry.header().entry_type();
+            let relative = normalized.strip_prefix(Path::new(first_component.as_os_str()))?;
+            let target_path = cleanup_root.join(normalized.as_path());
+            if entry_type.is_dir() {
+                if app_depth.is_some() {
+                    io::copy(&mut entry, &mut io::sink())?;
+                }
+                if plugin {
+                    directory_modes.push((
+                        target_path.clone(),
+                        entry.header().mode().unwrap_or(0o755) & 0o777,
+                    ));
+                }
+                create_archive_directory(&target_path, &cleanup_root, &mut created_directories)?;
+                if let Some(index) = index {
+                    for parent in relative
+                        .ancestors()
+                        .skip(1)
+                        .filter(|p| !p.as_os_str().is_empty())
+                    {
+                        index.directory(
+                            &cleanup_root.join(first_component.as_os_str()).join(parent),
+                            parent,
+                            None,
+                        )?;
+                    }
+                    index.directory(
+                        &target_path,
+                        relative,
+                        Some(entry.header().mode().unwrap_or(0o755) & 0o777),
+                    )?;
+                }
+                continue;
+            }
+
+            if !entry_type.is_file() {
+                bail!(
+                    "archive contains unsupported entry `{}`",
+                    normalized.display()
                 );
             }
-        }
-        let root_component = first_component.as_os_str().to_os_string();
-        match root_name.as_ref() {
-            Some(existing) if existing != &root_component => {
-                bail!("archive contains multiple top-level roots");
+
+            let file_size = usize::try_from(entry.size()).unwrap_or(usize::MAX);
+            if file_size > max_file_bytes {
+                bail!(
+                    "archive file `{}` exceeds per-file limit",
+                    normalized.display()
+                );
             }
-            None => root_name = Some(root_component),
-            _ => {}
-        }
-
-        if !seen_paths.insert(normalized.clone()) {
-            bail!("archive contains duplicate path `{}`", normalized.display());
-        }
-
-        let entry_type = entry.header().entry_type();
-        let target_path = cleanup_root.join(normalized.as_path());
-        if !target_path.starts_with(cleanup_root.as_path()) {
-            bail!("archive entry escapes materialization root");
-        }
-
-        if entry_type.is_dir() {
-            if app_depth.is_some() {
-                io::copy(&mut entry, &mut io::sink())?;
+            total_uncompressed = total_uncompressed.saturating_add(file_size);
+            if total_uncompressed > max_uncompressed_bytes {
+                bail!("archive uncompressed size exceeds configured limit");
             }
-            if plugin {
-                directory_modes.push((
-                    target_path.clone(),
-                    entry.header().mode().unwrap_or(0o755) & 0o777,
-                ));
+
+            if let Some(parent) = target_path.parent() {
+                create_archive_directory(parent, &cleanup_root, &mut created_directories)?;
             }
-            fs::create_dir_all(target_path.as_path()).with_context(|| {
-                format!(
-                    "failed to create archive directory `{}`",
-                    target_path.display()
-                )
-            })?;
-            ensure_materialized_path_contained(cleanup_root.as_path(), target_path.as_path())?;
-            continue;
-        }
-
-        if !entry_type.is_file() {
-            bail!(
-                "archive contains unsupported entry `{}`",
-                normalized.display()
-            );
-        }
-
-        let file_size = usize::try_from(entry.size()).unwrap_or(usize::MAX);
-        if file_size > max_file_bytes {
-            bail!(
-                "archive file `{}` exceeds per-file limit",
-                normalized.display()
-            );
-        }
-        total_uncompressed = total_uncompressed.saturating_add(file_size);
-        if total_uncompressed > max_uncompressed_bytes {
-            bail!("archive uncompressed size exceeds configured limit");
-        }
-
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create `{}`", parent.display()))?;
-        }
-        let mut output = fs::File::create(target_path.as_path())
+            if index
+                .as_ref()
+                .is_some_and(|stage| stage.bytes.saturating_add(file_size) > ARCHIVE_INDEX_BYTES)
+            {
+                *index = None;
+            }
+            let output = measure("archive.create_file", || {
+                if app_depth.is_some() {
+                    fs::File::options()
+                        .write(true)
+                        .create_new(true)
+                        .open(&target_path)
+                } else {
+                    fs::File::create(&target_path)
+                }
+            })
             .with_context(|| format!("failed to create `{}`", target_path.display()))?;
-        io::copy(
-            &mut super::preparation_reader(&mut entry, cancellation),
-            &mut output,
-        )
-        .with_context(|| format!("failed to extract `{}`", target_path.display()))?;
+            let mut output = TimedIo(output, "archive.write_payload");
+            let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
+            measure("archive.copy_payload", || -> Result<u64> {
+                let reader = super::preparation_reader(&mut entry, cancellation);
+                if let Some(index) = index.as_mut() {
+                    use io::{Read, Write};
+                    anyhow::ensure!(
+                        !relative.as_os_str().is_empty(),
+                        "App archive root must be a directory"
+                    );
+                    for parent in relative
+                        .ancestors()
+                        .skip(1)
+                        .filter(|p| !p.as_os_str().is_empty())
+                    {
+                        index.directory(
+                            &cleanup_root.join(first_component.as_os_str()).join(parent),
+                            parent,
+                            None,
+                        )?;
+                    }
+                    let mut bytes = Vec::with_capacity(file_size);
+                    reader.take(file_size as u64).read_to_end(&mut bytes)?;
+                    anyhow::ensure!(bytes.len() == file_size, "truncated archive entry");
+                    output.write_all(&bytes)?;
+                    index.bytes += file_size;
+                    index.entries.insert(
+                        relative.to_str().context("invalid_path")?.to_owned(),
+                        pioneer_packages::Entry::File { mode, bytes },
+                    );
+                    Ok(file_size as u64)
+                } else {
+                    Ok(io::copy(&mut { reader }, &mut output)?)
+                }
+            })
+            .with_context(|| format!("failed to extract `{}`", target_path.display()))?;
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = entry.header().mode().unwrap_or(0o644);
+                let permissions = if plugin {
+                    mode & 0o777
+                } else if mode & 0o111 != 0 {
+                    0o755
+                } else {
+                    0o644
+                };
+                let _ = measure("archive.file_permissions", || {
+                    output
+                        .0
+                        .set_permissions(fs::Permissions::from_mode(permissions))
+                });
+            }
+            // App files are created exclusively inside verified directories in
+            // the private staging tree. Other upload kinds still open by path.
+            if app_depth.is_none() {
+                measure("archive.check_containment", || {
+                    ensure_materialized_path_contained(&cleanup_root, &target_path)
+                })?;
+            }
+        }
+
+        drop(entries);
+        // TAR's zero terminator is not a successful artificial EOF at the budget.
+        // Drain decoded padding/trailer through the same hard bound and checkpoint.
+        measure("archive.tar_trailer", || {
+            io::copy(&mut archive.into_inner(), &mut io::sink())
+        })?;
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = entry.header().mode().unwrap_or(0o644);
-            let permissions = if plugin {
-                mode & 0o777
-            } else if mode & 0o111 != 0 {
-                0o755
-            } else {
-                0o644
-            };
-            let _ = fs::set_permissions(
-                target_path.as_path(),
-                fs::Permissions::from_mode(permissions),
-            );
+            for (path, mode) in directory_modes.into_iter().rev() {
+                super::check_preparation(cancellation)?;
+                measure("archive.directory_permissions", || {
+                    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                })?;
+            }
         }
-        ensure_materialized_path_contained(cleanup_root.as_path(), target_path.as_path())?;
+        let root = root_name.ok_or_else(|| anyhow!("archive is empty"))?;
+        let source_dir = cleanup_root.join(root);
+        ensure_materialized_path_contained(cleanup_root.as_path(), source_dir.as_path())?;
+        Ok(source_dir)
+    };
+    if app_depth.is_some() {
+        profile("archive.extraction_work", extract)
+    } else {
+        extract()
     }
+}
 
-    drop(entries);
-    // TAR's zero terminator is not a successful artificial EOF at the budget.
-    // Drain decoded padding/trailer through the same hard bound and checkpoint.
-    io::copy(&mut archive.into_inner(), &mut io::sink())?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for (path, mode) in directory_modes.into_iter().rev() {
-            super::check_preparation(cancellation)?;
-            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-        }
+fn create_archive_directory(
+    path: &Path,
+    root: &Path,
+    created: &mut HashSet<PathBuf>,
+) -> Result<()> {
+    if !created.contains(path) {
+        measure("archive.mkdir", || fs::create_dir_all(path))
+            .with_context(|| format!("failed to create archive directory `{}`", path.display()))?;
+        measure("archive.check_containment", || {
+            ensure_materialized_path_contained(root, path)
+        })?;
+        created.insert(path.to_owned());
     }
-    let root = root_name.ok_or_else(|| anyhow!("archive is empty"))?;
-    let source_dir = cleanup_root.join(root);
-    ensure_materialized_path_contained(cleanup_root.as_path(), source_dir.as_path())?;
-    Ok(source_dir)
+    Ok(())
 }
 
 pub(in crate::message) fn validate_single_skill_root(source_dir: PathBuf) -> Result<PathBuf> {

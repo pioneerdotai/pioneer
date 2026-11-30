@@ -6,10 +6,12 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+pioneer-observability.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+ring = "0.17.14"
 hex.workspace = true
 libc.workspace = true
 image.workspace = true

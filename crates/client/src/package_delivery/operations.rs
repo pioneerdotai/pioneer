@@ -110,6 +110,7 @@ struct Upload {
     source_kind: Option<SkillUploadSourceKind>,
     connection_bound: bool,
     confirming: bool,
+    app_trace: Option<pioneer_observability::scenario::Correlation>,
 }
 enum Work {
     Action(Action),
@@ -117,6 +118,7 @@ enum Work {
         workspace: String,
         operation: u64,
         path: PathBuf,
+        trace: Option<pioneer_observability::app_startup::AppTrace>,
     },
     Abort {
         workspace: String,
@@ -550,6 +552,9 @@ impl ClientCore {
             .expect("Skills operation identity exhausted");
         let operation = owner.next;
         anyhow::ensure!(owner.sender.is_some(), "client_stopped");
+        let trace = (target.package_kind() == Some(pioneer_protocol::PackageKind::App))
+            .then(|| pioneer_observability::app_startup::AppTrace::start("client.app_upload"));
+        let app_trace = trace.as_ref().map(|trace| trace.correlation());
         send_skill_work(
             &owner,
             pioneer_observability::work::WorkItem::new(
@@ -557,6 +562,7 @@ impl ClientCore {
                     workspace: workspace.into(),
                     operation,
                     path,
+                    trace,
                 },
                 pioneer_observability::work::Boundary::StdThread,
                 pioneer_observability::work::WorkKind::ClientCommand,
@@ -580,6 +586,7 @@ impl ClientCore {
             epoch,
             target,
             source_kind: None,
+            app_trace,
         };
         upload.flow.publication.target = upload.target.clone();
         self.publish_skill_upload(workspace, &mut upload);
@@ -590,6 +597,20 @@ impl ClientCore {
             id: operation,
         })
     }
+    pub(crate) fn app_upload_correlation(
+        &self,
+        workspace: &str,
+        operation: u64,
+    ) -> Option<pioneer_observability::scenario::Correlation> {
+        self.capability_operations
+            .lock()
+            .expect("Skills controller poisoned")
+            .uploads
+            .get(&(workspace.into(), operation))?
+            .app_trace
+            .clone()
+    }
+
     fn skill_upload_connection(&self, workspace: &str, operation: u64) -> Option<u64> {
         self.capability_operations
             .lock()
@@ -1005,16 +1026,34 @@ impl ClientCore {
                 Work::Abort{workspace,upload,epoch}=>{
                     let Some(core)=weak.upgrade() else{return;};if core.is_stopped()||core.provider_runtime_epoch()!=epoch||!core.capability_management_allowed(&workspace){continue;}let sender=core.transport_runtime().ws_command_sender();drop(core);if let Some(connection)=epoch.2 {if crate::transport::ws::command_sender::skills_upload_abort(&sender.requests_for_connection(connection),super::upload::skills_upload_abort_params(workspace,upload)).is_err(){outcome=pioneer_observability::work::Outcome::Failed;}}
                 }
-                Work::Prepare{workspace,operation,path}=>{
+                Work::Prepare{workspace,operation,path,trace}=>{
                     let Some(core)=weak.upgrade() else{return;};let target=core.skill_preparation_target(&workspace,operation);drop(core);let Some(target)=target else{continue;};
-                    let prepared=prepare_archive_effect(target,path,|| weak.upgrade().is_none_or(|core| core.skill_preparation_target(&workspace,operation).is_none()));
+                    let preparation = trace.as_ref().map(|trace| trace.stage("client.app_upload_prepare"));
+                    let prepare = || prepare_archive_effect(target, path, || {
+                        weak.upgrade().is_none_or(|core| core.skill_preparation_target(&workspace, operation).is_none())
+                    });
+                    let prepared = match preparation {
+                        Some(stage) => {
+                            let result = stage.correlation().run(|| {
+                                pioneer_observability::app_startup::profile("client.app_archive_work", prepare)
+                            });
+                            stage.result(&result);
+                            result
+                        }
+                        None => prepare(),
+                    };
                     if prepared.is_err(){outcome=pioneer_observability::work::Outcome::Failed;}
                     if let Some(core)=weak.upgrade(){core.complete_skill_preparation(&workspace,operation,prepared);}else{return;}
 
+                    let mut transfer = trace.as_ref().map(|trace| trace.stage("client.app_upload_transfer"));
+                    let mut preview_done = false;
                     loop {
                         let Some(core)=weak.upgrade() else{return;};let effect=core.next_skill_upload_effect(&workspace,operation);let connection=core.skill_upload_connection(&workspace,operation);let sender=core.transport_runtime().ws_command_sender();drop(core);let Some((effect,target,kind,effect_generation,connection_bound))=effect else{break;};
                         let bound = connection.map(|id| sender.requests_for_connection(id));
-                        let result=match effect {
+                        let finishes_transfer = matches!(&effect, UploadEffect::Finish(_));
+                        let preview = trace.as_ref().filter(|_| matches!(&effect, UploadEffect::Apply { .. }))
+                            .map(|trace| trace.stage("client.app_upload_preview"));
+                        let perform = || match effect {
                             UploadEffect::Start(mut params)=>{
                                 if let Some(kind)=target.package_kind(){params.purpose=match kind {pioneer_protocol::PackageKind::Plugin=>pioneer_protocol::SkillUploadPurpose::Plugin,pioneer_protocol::PackageKind::App=>pioneer_protocol::SkillUploadPurpose::App};}
                                 if connection_bound {match &bound {Some(bound)=>crate::transport::ws::command_sender::skills_upload_start(bound,params),None=>Err(anyhow::anyhow!("gateway_not_connected"))}} else {sender.skills_upload_start(params)}
@@ -1050,7 +1089,23 @@ impl ClientCore {
                                 },
                                 SkillUploadTarget::UpdatePack{pack_id}=>sender.skills_pack_update(crate::skills::actions::skills_pack_update_uploaded_archive_params(&workspace,pack_id,upload_id)).map(|_|()),
                             }.map(|_|UploadCompletion::Applied),
-                        };if result.is_err(){outcome=pioneer_observability::work::Outcome::Failed;} if let Some(core)=weak.upgrade(){core.complete_skill_upload_effect(&workspace,operation,effect_generation,result);}
+                        };
+                        let result = match &preview {
+                            Some(stage) => stage.correlation().run(perform),
+                            None => perform(),
+                        };
+                        if let Some(stage) = preview {
+                            preview_done = result.is_ok();
+                            stage.result(&result);
+                        }
+                        if (finishes_transfer || result.is_err()) && let Some(stage) = transfer.take() {
+                            stage.result(&result);
+                        }
+                        if result.is_err(){outcome=pioneer_observability::work::Outcome::Failed;} if let Some(core)=weak.upgrade(){core.complete_skill_upload_effect(&workspace,operation,effect_generation,result);}
+                    }
+                    if let Some(mut trace) = trace {
+                        use pioneer_observability::scenario::Outcome;
+                        trace.finish(if preview_done { Outcome::Confirmed } else if matches!(outcome, pioneer_observability::work::Outcome::Failed) { Outcome::Failed } else { Outcome::Unconfirmed });
                     }
                 }
             }

@@ -26,6 +26,7 @@ pub enum Scenario {
     Closing,
     Update,
     Tool,
+    App,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Boundary {
@@ -38,6 +39,11 @@ pub enum Boundary {
     ExecutionResult,
     Delivery,
     Presentation,
+    AppStage,
+    AppPreviewRpc,
+    AppInstallRpc,
+    AppSetEnabledRpc,
+    AppOpenViewRpc,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Outcome {
@@ -174,6 +180,20 @@ pub struct Observation {
     boundary: Boundary,
 }
 impl Observation {
+    pub fn start_client_rpc(method: &str) -> Option<Self> {
+        let boundary = rpc_boundary(method)?;
+        let scenario = match boundary {
+            Boundary::RpcOpen | Boundary::RpcTimelinePage => Scenario::Opening,
+            _ => Scenario::App,
+        };
+        Some(Self::start(
+            scenario,
+            boundary,
+            &Correlation::capture(),
+            &[],
+        ))
+    }
+
     pub fn start(
         scenario: Scenario,
         boundary: Boundary,
@@ -262,9 +282,10 @@ impl Observation {
         result
     }
     pub fn accept_rpc(method: &str, parent: &Correlation, ingress: Ingress) -> Option<Self> {
-        let boundary = match rpc_boundary(method)? {
-            Boundary::RpcOpen => Boundary::GatewayRpcOpen,
-            _ => Boundary::GatewayRpcTimelinePage,
+        let (scenario, boundary) = match rpc_boundary(method)? {
+            Boundary::RpcOpen => (Scenario::Opening, Boundary::GatewayRpcOpen),
+            Boundary::RpcTimelinePage => (Scenario::Opening, Boundary::GatewayRpcTimelinePage),
+            boundary => (Scenario::App, boundary),
         };
         if crate::telemetry_enabled() {
             if let Some(metric) = INGRESS.get() {
@@ -277,7 +298,7 @@ impl Observation {
                 );
             }
         }
-        let observation = Self::start(Scenario::Opening, boundary, parent, &[]);
+        let observation = Self::start(scenario, boundary, parent, &[]);
         if let Some(span) = &observation.span {
             span.span()
                 .set_attribute(KeyValue::new("rpc.ingress", format!("{ingress:?}")));
@@ -288,6 +309,20 @@ impl Observation {
         if crate::telemetry_sample_allowed(self.correlation.epoch) {
             if let Some(span) = &self.span {
                 span.span().set_attribute(KeyValue::new(key, value));
+            }
+        }
+    }
+    pub(crate) fn is_recording(&self) -> bool {
+        crate::telemetry_sample_allowed(self.correlation.epoch)
+            && self
+                .span
+                .as_ref()
+                .is_some_and(|span| span.span().is_recording())
+    }
+    pub(crate) fn event(&self, name: &'static str, attributes: Vec<KeyValue>) {
+        if crate::telemetry_sample_allowed(self.correlation.epoch) {
+            if let Some(span) = &self.span {
+                span.span().add_event(name, attributes);
             }
         }
     }
@@ -349,6 +384,10 @@ pub fn rpc_boundary(method: &str) -> Option<Boundary> {
     match method {
         "thread/open" => Some(Boundary::RpcOpen),
         "thread/timeline/page" => Some(Boundary::RpcTimelinePage),
+        "apps/preview" => Some(Boundary::AppPreviewRpc),
+        "apps/install" => Some(Boundary::AppInstallRpc),
+        "apps/set_enabled" => Some(Boundary::AppSetEnabledRpc),
+        "apps/open_view" => Some(Boundary::AppOpenViewRpc),
         _ => None,
     }
 }

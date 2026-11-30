@@ -459,6 +459,9 @@ where
     AbortOnDropMessageTask::new(tokio::spawn(future))
 }
 
+// Bound the scratch trees and in-memory plans retained by paused App previews.
+const APP_UPLOAD_PREVIEW_SLOTS: usize = 4;
+
 const RESILIENCE_WORKER_POLL_INTERVAL_SECONDS: u64 = 2;
 pub(super) const TURN_EXECUTION_OWNER_LEASE_SECONDS: i64 = 15;
 const RESILIENCE_WORKER_TRANSIENT_STORAGE_BACKOFF_SECONDS: u64 = 60;
@@ -783,6 +786,7 @@ pub struct MessageProcessor {
     cli_mcp_readiness_overrides: [Option<pioneer_protocol::CliMcpAdapterReadiness>; 3],
     skill_upload_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     skill_upload_owners: Arc<Mutex<HashMap<String, package_delivery::upload::SkillUploadOwner>>>,
+    app_upload_preview_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) task_agent_executor: Arc<task_agent_executor::TaskAgentExecutor>,
     pub(crate) task_runtime: Arc<TaskRuntime>,
     memory_runtime: Arc<GatewayMemoryRuntime>,
@@ -1469,6 +1473,9 @@ impl MessageProcessor {
             cli_mcp_readiness_overrides: [None, None, None],
             skill_upload_locks: Arc::new(Mutex::new(HashMap::new())),
             skill_upload_owners: Arc::new(Mutex::new(HashMap::new())),
+            app_upload_preview_slots: Arc::new(tokio::sync::Semaphore::new(
+                APP_UPLOAD_PREVIEW_SLOTS,
+            )),
             task_agent_executor,
             task_runtime,
             memory_runtime,
@@ -6011,6 +6018,9 @@ impl MessageProcessor {
             cli_mcp_readiness_overrides: [None, None, None],
             skill_upload_locks: Arc::new(Mutex::new(HashMap::new())),
             skill_upload_owners: Arc::new(Mutex::new(HashMap::new())),
+            app_upload_preview_slots: Arc::new(tokio::sync::Semaphore::new(
+                APP_UPLOAD_PREVIEW_SLOTS,
+            )),
             task_agent_executor,
             task_runtime,
             memory_runtime,

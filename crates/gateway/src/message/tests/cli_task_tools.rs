@@ -6763,8 +6763,38 @@ fn ordinary_cli_delegated_root_dispatch_uses_cli_attempt_and_replays_without_nat
                         Set(Some(pioneer_crud::utc_now() - chrono::Duration::seconds(1)));
                     retry.update(&db).await.unwrap();
                 }
-                process_cli_fixture_outbox(&processor).await.unwrap();
-                wait_for_recorded_cli_runtime_turn_count(&harness.cli_session, 2).await;
+                // This fixture drives the outbox itself. A deferred dispatch
+                // needs another pass once its durable retry becomes due.
+                let mut last_delivery = None;
+                timeout(Duration::from_secs(30), async {
+                    loop {
+                        let batch = process_cli_fixture_outbox(&processor).await.unwrap();
+                        assert!(batch.errors.is_empty(), "{:#?}", batch.errors);
+                        let delivery =
+                            pioneer_entity::agent_action_outbox::Entity::find_by_id(&outbox.id)
+                                .one(&db)
+                                .await
+                                .unwrap()
+                                .unwrap();
+                        if delivery.status == "delivered" {
+                            break;
+                        }
+                        let can_retry =
+                            delivery.status == "pending" || delivery.next_attempt_at.is_some();
+                        last_delivery =
+                            Some((delivery.status, delivery.last_error, delivery.attempts));
+                        assert!(
+                            can_retry,
+                            "{kind:?}/{proof_fault}: outbox delivery stopped: {last_delivery:?}"
+                        );
+                        sleep(Duration::from_millis(100)).await;
+                    }
+                    wait_for_recorded_cli_runtime_turn_count(&harness.cli_session, 2).await;
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{kind:?}/{proof_fault}: outbox delivery timed out: {last_delivery:?}")
+                });
                 wait_for_task_cli_activation(&processor, &params.turn_id).await;
                 assert!(
                     processor

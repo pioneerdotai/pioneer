@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
-use sha2::{Digest, Sha256};
+use pioneer_observability::app_startup::{measure, measure_bytes};
+use ring::digest::{self, Context as Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -50,29 +51,32 @@ impl CapturedFile {
         mut write: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         anyhow::ensure!(!cancelled(), "cancelled");
-        let mut file = open_backing_file(&self.path)?;
-        let opened = file.metadata()?;
+        let mut file = measure("verification.open_file", || open_backing_file(&self.path))?;
+        let opened = measure("verification.file_stat", || file.metadata())?;
         anyhow::ensure!(
             opened.is_file() && same_file(&self.metadata, &opened),
             "source_changed"
         );
         let mut limited = (&mut file).take(self.metadata.len());
-        let mut hash = Sha256::new();
+        let mut hash = Sha256::new(&digest::SHA256);
         let mut chunk = [0; 64 * 1024];
         loop {
             anyhow::ensure!(!cancelled(), "cancelled");
-            let count = limited.read(&mut chunk)?;
+            let count = measure("verification.read_file", || limited.read(&mut chunk))?;
             if count == 0 {
                 break;
             }
             let bytes = &chunk[..count];
-            hash.update(bytes);
+            measure_bytes("verification.file_sha256", count, || hash.update(bytes));
             write(bytes)?;
         }
         anyhow::ensure!(
             limited.limit() == 0
-                && <[u8; 32]>::from(hash.finalize()) == self.sha256
-                && same_file(&self.metadata, &file.metadata()?),
+                && measure("verification.file_sha256", || hash.finish()).as_ref() == self.sha256
+                && same_file(
+                    &self.metadata,
+                    &measure("verification.file_stat", || file.metadata())?
+                ),
             "source_changed"
         );
         Ok(())
@@ -160,6 +164,17 @@ impl Snapshot {
             file_backing: BTreeMap::new(),
         })
     }
+    /// Construct an index from regular entries in a privately extracted archive.
+    pub fn from_archive_entries(
+        entries: BTreeMap<String, Entry>,
+        limits: Limits,
+        root_mode: u32,
+    ) -> Result<Self> {
+        let mut snapshot = Self::from_entries(entries, limits)?;
+        snapshot.root_mode = root_mode;
+        Ok(snapshot)
+    }
+
     /// Remove unneeded payload subtrees without changing captured bytes, modes or limits.
     pub fn excluding_subtrees(&self, excluded: &[String]) -> Result<Self> {
         let mut entries: BTreeMap<String, Entry> = self
@@ -220,7 +235,14 @@ impl Snapshot {
         self.file_backing
             .get(key)
             .map(|file| file.sha256)
-            .or_else(|| self.file(key).map(|bytes| Sha256::digest(bytes).into()))
+            .or_else(|| {
+                self.file(key).map(|bytes| {
+                    digest::digest(&digest::SHA256, bytes)
+                        .as_ref()
+                        .try_into()
+                        .expect("SHA-256 digest")
+                })
+            })
     }
 
     pub fn write_file(
@@ -314,34 +336,36 @@ impl Snapshot {
         entries: impl Iterator<Item = (&'a str, &'a str, &'a Entry)>,
         cancelled: &impl Fn() -> bool,
     ) -> Result<String> {
-        let mut hash = Sha256::new();
+        let mut hash = Sha256::new(&digest::SHA256);
         hash.update(b"pioneer-plugin-tree-v1\0");
         for (name, key, entry) in entries {
             anyhow::ensure!(!cancelled(), "cancelled");
-            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(&(name.len() as u64).to_le_bytes());
             hash.update(name.as_bytes());
             match entry {
                 Entry::Directory { mode } => {
                     hash.update(b"d");
-                    hash.update(mode.to_le_bytes());
+                    hash.update(&mode.to_le_bytes());
                 }
                 Entry::File { bytes, mode } => {
                     hash.update(b"f");
-                    hash.update(mode.to_le_bytes());
+                    hash.update(&mode.to_le_bytes());
                     let len = self
                         .file_backing
                         .get(key)
                         .map_or(bytes.len() as u64, |file| file.metadata.len());
-                    hash.update(len.to_le_bytes());
+                    hash.update(&len.to_le_bytes());
                     self.stream_file(key, cancelled, |chunk| {
-                        hash.update(chunk);
+                        measure_bytes("digest.tree_sha256", chunk.len(), || hash.update(chunk));
                         Ok(())
                     })?;
                 }
                 Entry::Denied => hash.update(b"x"),
             }
         }
-        Ok(hex::encode(hash.finalize()))
+        Ok(measure("digest.tree_sha256", || {
+            hex::encode(hash.finish().as_ref())
+        }))
     }
 }
 
@@ -410,7 +434,7 @@ fn visit(
             bail!("entry_limit");
         }
     }
-    let resolved = match path.canonicalize() {
+    let resolved = match measure("capture.resolve_path", || path.canonicalize()) {
         Ok(p) if p.starts_with(root) => p,
         _ => {
             if !key.is_empty() {
@@ -419,7 +443,7 @@ fn visit(
             return Ok(());
         }
     };
-    let metadata = fs::metadata(&resolved)?;
+    let metadata = measure("capture.path_stat", || fs::metadata(&resolved))?;
     if metadata.is_dir() {
         if !active.insert(resolved.clone()) {
             entries.insert(key.into(), Entry::Denied);
@@ -433,13 +457,17 @@ fn visit(
                 },
             );
         }
-        let mut children: Vec<_> = fs::read_dir(&resolved)?
-            .take(limits.entries.saturating_sub(entries.len()) + 1)
-            .collect::<std::io::Result<_>>()?;
+        let mut children: Vec<_> = measure("capture.enumerate_directory", || {
+            fs::read_dir(&resolved)?
+                .take(limits.entries.saturating_sub(entries.len()) + 1)
+                .collect::<std::io::Result<_>>()
+        })?;
         if children.len() > limits.entries.saturating_sub(entries.len()) {
             bail!("entry_limit");
         }
-        children.sort_by_key(|entry| entry.file_name());
+        measure("capture.sort_directory", || {
+            children.sort_by_key(|entry| entry.file_name())
+        });
         for child in children {
             let name = child
                 .file_name()
@@ -483,7 +511,7 @@ fn visit(
                 }
             }
         }
-        if path.canonicalize()? != resolved {
+        if measure("capture.resolve_path", || path.canonicalize())? != resolved {
             bail!("source_changed");
         }
         active.remove(&resolved);
@@ -492,24 +520,24 @@ fn visit(
             bail!("entry_size_limit");
         }
         let mut file = if backing.is_some() {
-            open_backing_file(&resolved)?
+            measure("capture.open_file", || open_backing_file(&resolved))?
         } else {
             File::open(&resolved)?
         };
-        let before = file.metadata()?;
+        let before = measure("capture.file_stat", || file.metadata())?;
         if !same_file(&metadata, &before) {
             bail!("source_changed");
         }
         let retain = backing.as_ref().is_none_or(|backing| (backing.retain)(key));
         let mut bytes = Vec::new();
-        let mut hash = Sha256::new();
+        let mut hash = Sha256::new(&digest::SHA256);
         let mut size = 0usize;
         let mut chunk = [0u8; 64 * 1024];
         loop {
             if cancelled() {
                 bail!("cancelled");
             }
-            let read = file.read(&mut chunk)?;
+            let read = measure("capture.read_file", || file.read(&mut chunk))?;
             if read == 0 {
                 break;
             }
@@ -533,13 +561,16 @@ fn visit(
                 }
                 bytes.extend_from_slice(&chunk[..read]);
             } else {
-                hash.update(&chunk[..read]);
+                measure_bytes("capture.file_sha256", read, || hash.update(&chunk[..read]));
             }
         }
         if size as u64 != before.len()
-            || !same_file(&before, &file.metadata()?)
-            || path.canonicalize()? != resolved
-            || !same_file(&before, &fs::metadata(&resolved)?)
+            || !same_file(&before, &measure("capture.file_stat", || file.metadata())?)
+            || measure("capture.resolve_path", || path.canonicalize())? != resolved
+            || !same_file(
+                &before,
+                &measure("capture.path_stat", || fs::metadata(&resolved))?,
+            )
         {
             bail!("source_changed");
         }
@@ -553,7 +584,9 @@ fn visit(
                     CapturedFile {
                         path: resolved,
                         metadata: before.clone(),
-                        sha256: hash.finalize().into(),
+                        sha256: measure("capture.file_sha256", || {
+                            hash.finish().as_ref().try_into().expect("SHA-256 digest")
+                        }),
                     },
                 );
             }

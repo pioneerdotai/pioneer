@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::{Compression, GzBuilder};
+use pioneer_observability::app_startup::{TimedIo, measure, measure_bytes};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs;
@@ -44,7 +45,7 @@ pub fn build_app_upload_archive(
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let file = options.open(source)?;
+        let file = measure("client.archive_open", || options.open(source))?;
         let opened = file.metadata()?;
         anyhow::ensure!(
             opened.is_file()
@@ -53,7 +54,7 @@ pub fn build_app_upload_archive(
             "source_changed"
         );
         let mut bytes = Vec::new();
-        let mut reader = (&file).take((MAX_BYTES + 1) as u64);
+        let mut reader = TimedIo((&file).take((MAX_BYTES + 1) as u64), "client.archive_read");
         let mut chunk = [0u8; 65536];
         loop {
             anyhow::ensure!(!cancelled(), "cancelled");
@@ -93,14 +94,15 @@ pub fn build_app_upload_archive(
                 .and_then(|s| s.to_str())
                 .unwrap_or("app.tar.gz")
                 .into(),
-            sha256: hex::encode(Sha256::digest(&bytes)),
+            sha256: app_archive_digest(&bytes),
             bytes,
             uncompressed_size_bytes: 0,
         });
     }
     anyhow::ensure!(metadata.is_dir(), "source_kind");
-    let (_, snapshot) =
-        pioneer_apps::SelectionPlan::capture(source, pioneer_apps::PACKAGE_LIMITS, &cancelled)?;
+    let (_, snapshot) = measure("client.folder_capture", || {
+        pioneer_apps::SelectionPlan::capture(source, pioneer_apps::PACKAGE_LIMITS, &cancelled)
+    })?;
     build_app_snapshot_archive(&snapshot, cancelled)
 }
 
@@ -279,14 +281,49 @@ pub fn build_app_snapshot_archive(
     snapshot: &pioneer_packages::Snapshot,
     cancelled: impl Fn() -> bool,
 ) -> Result<SkillUploadArchive> {
-    use pioneer_apps::SelectionPlan;
-    use pioneer_packages::Entry;
-    let manifest = SelectionPlan::validate_package(snapshot)?;
-    let encoder = GzBuilder::new()
-        .mtime(0)
-        .write(Vec::new(), Compression::default());
-    let mut builder = Builder::new(encoder);
+    let manifest = measure("client.archive_validate_selection", || {
+        pioneer_apps::SelectionPlan::validate_package(snapshot)
+    })?;
     let root = manifest.slug();
+    // Level 3 keeps transfer size close to the default while reducing
+    // compression work on App directories with large runtime payloads.
+    let (mut bytes, total) = measure("client.archive_encode", || {
+        encode_app_archive(snapshot, root, Compression::new(3), &cancelled)
+    })?;
+    if bytes.len() > pioneer_apps::MAX_UPLOAD_ARCHIVE_BYTES {
+        drop(bytes);
+        bytes = measure("client.archive_encode_fallback", || {
+            encode_app_archive(snapshot, root, Compression::default(), &cancelled)
+        })?
+        .0;
+    }
+    anyhow::ensure!(
+        bytes.len() <= pioneer_apps::MAX_UPLOAD_ARCHIVE_BYTES,
+        "archive_input_limit"
+    );
+    Ok(SkillUploadArchive {
+        file_name: format!("{root}.tar.gz"),
+        sha256: app_archive_digest(&bytes),
+        bytes,
+        uncompressed_size_bytes: total,
+    })
+}
+
+fn app_archive_digest(bytes: &[u8]) -> String {
+    measure_bytes("client.archive_sha256", bytes.len(), || {
+        hex::encode(Sha256::digest(bytes))
+    })
+}
+
+fn encode_app_archive(
+    snapshot: &pioneer_packages::Snapshot,
+    root: &str,
+    compression: Compression,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(Vec<u8>, u64)> {
+    use pioneer_packages::Entry;
+    let encoder = GzBuilder::new().mtime(0).write(Vec::new(), compression);
+    let mut builder = Builder::new(TimedIo(encoder, "client.archive_compress"));
     let mut root_header = Header::new_gnu();
     root_header.set_entry_type(tar::EntryType::Directory);
     root_header.set_mode(snapshot.root_mode());
@@ -337,26 +374,17 @@ pub fn build_app_snapshot_archive(
         builder.append_data(
             &mut header,
             format!("{root}/{path}"),
-            CancellableBytes {
-                bytes,
-                cancelled: &cancelled,
-            },
+            CancellableBytes { bytes, cancelled },
         )?;
     }
     if cancelled() {
         bail!("cancelled");
     }
-    let bytes = builder.into_inner()?.finish()?;
-    anyhow::ensure!(
-        bytes.len() <= pioneer_apps::MAX_UPLOAD_ARCHIVE_BYTES,
-        "archive_input_limit"
-    );
-    Ok(SkillUploadArchive {
-        file_name: format!("{root}.tar.gz"),
-        sha256: hex::encode(Sha256::digest(&bytes)),
-        bytes,
-        uncompressed_size_bytes: total,
-    })
+    let encoder = builder.into_inner()?.0;
+    Ok((
+        measure("client.archive_finish_compression", || encoder.finish())?,
+        total,
+    ))
 }
 
 fn collect_archive_entries(

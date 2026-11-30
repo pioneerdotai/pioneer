@@ -84,6 +84,23 @@ pub(super) fn retryable(error: &anyhow::Error) -> bool {
         _ => false,
     }
 }
+
+pub(super) fn failure_detail(error: &anyhow::Error) -> &'static str {
+    match error.downcast_ref::<MicrosandboxError>() {
+        Some(MicrosandboxError::BootStart { .. }) => "sandbox_boot",
+        Some(MicrosandboxError::Image(_) | MicrosandboxError::ImageNotFound(_)) => "image",
+        Some(
+            MicrosandboxError::RuntimeNotInstalled(_) | MicrosandboxError::RuntimeIncomplete(_),
+        ) => "runtime_installation",
+        Some(MicrosandboxError::Io(_)) => "io",
+        Some(MicrosandboxError::Http(_)) => "http",
+        Some(MicrosandboxError::InvalidConfig(_)) => "invalid_config",
+        Some(MicrosandboxError::ControlClient(_) | MicrosandboxError::AgentClient(_)) => {
+            "runtime_control"
+        }
+        _ => "sdk_error",
+    }
+}
 pub(super) fn image(environment: pioneer_apps::runtime::Environment) -> Result<String> {
     let value: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../packaging/app-runtimes/runtime-catalog.candidate.json"

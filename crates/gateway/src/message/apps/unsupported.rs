@@ -14,6 +14,14 @@ pub(crate) struct RuntimeStatus {
 pub(crate) struct AppRuntime;
 
 impl AppRuntime {
+    pub(super) async fn startup_correlation(
+        &self,
+        _: &str,
+        _: i64,
+    ) -> Option<pioneer_observability::scenario::Correlation> {
+        None
+    }
+
     pub(crate) async fn status(&self, _: &str) -> RuntimeStatus {
         RuntimeStatus {
             state: "unavailable".into(),
@@ -37,6 +45,11 @@ impl AppRuntime {
 impl MessageProcessor {
     pub(crate) async fn start_app_runtimes(&self) {}
     pub(crate) async fn shutdown_app_runtimes(&self) {}
+    pub(in crate::message) async fn start_committed_app(
+        &self,
+        _: &super::super::packages::PluginMutationGuard,
+    ) {
+    }
 
     pub(in crate::message) async fn stop_app_runtime(&self, app: &str) -> anyhow::Result<()> {
         self.stop_dev_view(app).await;
