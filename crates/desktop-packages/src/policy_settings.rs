@@ -38,6 +38,24 @@ impl PackageCatalogView {
                             move |view, _, _, cx| view.set_enabled(plugin.clone(), cx)
                         })),
                 ))
+                .when_some(plugin.auto_unload, |group, auto_unload| {
+                    group.child(settings_divider(cx)).child(settings_row(
+                        t!("apps.details_settings.auto_unload").to_string(),
+                        t!("apps.details_settings.auto_unload_description").to_string(),
+                        Switch::new("app-settings-auto-unload")
+                            .accessibility_label(
+                                t!("apps.details_settings.auto_unload").to_string(),
+                            )
+                            .checked(auto_unload)
+                            .disabled(disabled)
+                            .on_click(cx.listener({
+                                let plugin = plugin.clone();
+                                move |view, _, _, cx| {
+                                    view.set_auto_unload(plugin.clone(), !auto_unload, cx)
+                                }
+                            })),
+                    ))
+                })
                 .child(settings_divider(cx))
                 .child(settings_row(
                     t!("plugins.implicit").to_string(),

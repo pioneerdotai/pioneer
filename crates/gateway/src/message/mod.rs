@@ -3,6 +3,7 @@ pub(crate) mod agent_action_tools;
 mod agent_route_handlers;
 mod agent_runtime;
 mod apps;
+pub(crate) use apps::idle::{AppActivityHold, AppIdleSettings};
 mod artifact_finalization_diagnostics;
 mod artifact_registration;
 mod artifact_tools;
@@ -776,6 +777,7 @@ pub struct MessageProcessor {
     skills_write_lock: Arc<tokio::sync::Mutex<()>>,
     plugin_mutation_locks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     app_runtime: Arc<apps::runtime::AppRuntime>,
+    app_idle_settings: Arc<tokio::sync::watch::Sender<AppIdleSettings>>,
     app_storage: Arc<apps::storage::AppStorage>,
     dev_apps: Arc<apps::dev::DevApps>,
     host_api: Arc<crate::host_api::HostApi>,
@@ -1463,6 +1465,9 @@ impl MessageProcessor {
             skills_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             plugin_mutation_locks,
             app_runtime: Arc::new(apps::runtime::AppRuntime::default()),
+            app_idle_settings: Arc::new(
+                tokio::sync::watch::Sender::new(AppIdleSettings::default()),
+            ),
             app_storage: Arc::new(apps::storage::AppStorage::default()),
             dev_apps: Arc::new(apps::dev::DevApps::default()),
             host_api: Arc::new(crate::host_api::HostApi::default()),
@@ -6008,6 +6013,9 @@ impl MessageProcessor {
             skills_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             plugin_mutation_locks,
             app_runtime: Arc::new(apps::runtime::AppRuntime::default()),
+            app_idle_settings: Arc::new(
+                tokio::sync::watch::Sender::new(AppIdleSettings::default()),
+            ),
             app_storage: Arc::new(apps::storage::AppStorage::default()),
             dev_apps: Arc::new(apps::dev::DevApps::default()),
             host_api: Arc::new(crate::host_api::HostApi::default()),

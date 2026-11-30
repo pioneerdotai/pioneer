@@ -4549,9 +4549,11 @@ pub fn packages_set_enabled<T: JsonRpcRequestTransport>(
     transport: &T,
     kind: pioneer_protocol::PackageKind,
     params: pioneer_protocol::PluginsSetEnabledParams,
+    auto_unload: Option<bool>,
 ) -> Result<pioneer_protocol::PluginItem> {
     use pioneer_protocol::*;
     if kind == PackageKind::Plugin {
+        anyhow::ensure!(auto_unload.is_none(), "apps.invalid_request");
         return plugins_set_enabled(transport, params);
     }
     let response: AppItem = send_json_rpc_request_typed(
@@ -4563,6 +4565,7 @@ pub fn packages_set_enabled<T: JsonRpcRequestTransport>(
             expected_revision: params.expected_revision,
             enabled: params.enabled,
             allow_implicit_invocation: params.allow_implicit_invocation,
+            auto_unload,
         },
         RPC_REQUEST_TIMEOUT,
     )?;

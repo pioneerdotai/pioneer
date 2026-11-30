@@ -1,8 +1,9 @@
-//! Autonomous App executions. Desired state is the existing package enabled/state/revision.
+//! App execution ownership, reconciliation and VM admission.
 use super::super::*;
 use super::host_capacity::{
     MEMORY_HIERARCHY_UNAVAILABLE, MemoryCharge, SandboxLimits, admit_for_memory,
 };
+use super::idle::{AppActivity, AppActivityHold};
 use super::prefetch::ImagePrefetch;
 use super::provision;
 use super::storage::{AppInstallAdmission, DiskReservation, MIB, ROOT_DISK_MIB};
@@ -25,7 +26,16 @@ type SdkCreation = (
     JoinHandle<microsandbox::MicrosandboxResult<microsandbox::Sandbox>>,
     Arc<AppInstallAdmission>,
 );
+#[derive(Clone)]
+struct AppUpstream {
+    execution_id: String,
+    address: std::net::SocketAddr,
+    credential: pioneer_protocol::AuthSecretString,
+    cancellation: CancellationToken,
+}
+
 struct Execution {
+    activity: Arc<AppActivity>,
     reservation: Arc<Mutex<Option<VmReservation>>>,
     vm_pending: Arc<AtomicBool>,
     sandbox: Arc<RwLock<Option<Arc<microsandbox::Sandbox>>>>,
@@ -36,7 +46,7 @@ struct Execution {
     cancel: CancellationToken,
     task: Arc<Mutex<Option<JoinHandle<()>>>>,
     status: Arc<RwLock<RuntimeStatus>>,
-    upstream: Arc<RwLock<Option<(std::net::SocketAddr, pioneer_protocol::AuthSecretString)>>>,
+    upstream: Arc<RwLock<Option<AppUpstream>>>,
 }
 struct VmReservation {
     bytes: u64,
@@ -54,6 +64,10 @@ struct LaunchAdmission {
 pub(crate) struct AppRuntime {
     executions: Mutex<BTreeMap<String, Execution>>,
     failures: Mutex<BTreeMap<String, RuntimeStatus>>,
+    // Keep the suspended revision until a package transition. During wake its
+    // last verified MCP catalogue remains usable while the session reconnects.
+    suspended: Mutex<BTreeMap<String, i64>>,
+    changed: tokio::sync::watch::Sender<()>,
     worker: Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
     launch: Mutex<()>,
     image_prefetch: ImagePrefetch,
@@ -74,6 +88,14 @@ impl AppRuntime {
             .get(app)
             .filter(|execution| execution.revision == revision && !execution.cancel.is_cancelled())
             .map(|execution| execution.startup.clone())
+    }
+
+    pub(super) async fn is_stopping(&self, app: &str) -> bool {
+        self.executions
+            .lock()
+            .await
+            .get(app)
+            .is_some_and(|execution| execution.cancel.is_cancelled())
     }
 
     pub(crate) async fn status(&self, app: &str) -> RuntimeStatus {
@@ -120,28 +142,161 @@ impl AppRuntime {
     pub(crate) async fn upstream(
         &self,
         app: &str,
+        execution_id: Option<&str>,
     ) -> Option<(
         std::net::SocketAddr,
         pioneer_protocol::AuthSecretString,
         CancellationToken,
     )> {
-        let value = self
+        let (upstream, cancel) = self
             .executions
             .lock()
             .await
             .get(app)
-            .map(|e| (e.upstream.clone(), e.cancel.clone()));
-        match value {
-            Some((upstream, cancel)) if !cancel.is_cancelled() => upstream
-                .read()
-                .await
-                .clone()
-                .map(|(address, credential)| (address, credential, cancel)),
-            _ => None,
-        }
+            .map(|e| (e.upstream.clone(), e.cancel.clone()))?;
+        let upstream = upstream.read().await.clone()?;
+        (!cancel.is_cancelled()
+            && !upstream.cancellation.is_cancelled()
+            && execution_id.is_none_or(|id| upstream.execution_id == id))
+        .then_some((upstream.address, upstream.credential, upstream.cancellation))
+    }
+
+    async fn hold(&self, parent: &pioneer_crud::PackageRecord) -> Option<AppActivityHold> {
+        self.executions
+            .lock()
+            .await
+            .get(&parent.id)
+            .filter(|execution| {
+                execution.revision == parent.revision && !execution.cancel.is_cancelled()
+            })
+            .map(|execution| execution.activity.hold())
     }
 }
 impl MessageProcessor {
+    pub(crate) fn app_runtime_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.app_runtime.changed.subscribe()
+    }
+
+    pub(in crate::message) async fn app_has_suspended_revision(
+        &self,
+        parent: &pioneer_crud::PackageRecord,
+    ) -> bool {
+        self.app_runtime.suspended.lock().await.get(&parent.id) == Some(&parent.revision)
+    }
+
+    // The package lock is shared with idle expiry and all foreground mutation.
+    // Only this admission point can add new holds to a hosted execution.
+    pub(super) async fn admit_app_use_locked(
+        &self,
+        parent: &pioneer_crud::PackageRecord,
+    ) -> Result<Option<AppActivityHold>> {
+        anyhow::ensure!(parent.pending_json.is_none(), "apps.unavailable");
+        if super::dev::is_dev(parent) {
+            return Ok(None);
+        }
+        super::architecture()?;
+        if let Some(hold) = self.app_runtime.hold(parent).await {
+            return Ok(Some(hold));
+        }
+        if self.app_runtime.recovered.load(Ordering::Acquire) {
+            let token = self
+                .app_runtime
+                .worker
+                .lock()
+                .await
+                .as_ref()
+                .map(|(token, _)| token.clone());
+            if let Some(token) = token {
+                self.scoped_with_database_class(PostgresWriteClass::Maintenance)
+                    .reconcile_app_with_parent_guard(parent.clone(), &token, true)
+                    .await?;
+            }
+        }
+        Ok(self.app_runtime.hold(parent).await)
+    }
+
+    async fn wait_until_app_idle(
+        &self,
+        parent: &pioneer_crud::PackageRecord,
+        cancel: &CancellationToken,
+        activity: &AppActivity,
+    ) {
+        let mut policy = self.app_idle_settings.subscribe();
+        let mut catalogs = self.mcp_service.subscribe_catalog_publication();
+        // Short idle policies still give the hosted MCP actor two minutes
+        // after VM readiness to collect and durably publish its first catalogue.
+        let catalog_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let deadline = |policy: &super::idle::AppIdleSettings| {
+            policy
+                .timeout(&parent.workspace_id, &parent.id)
+                .zip(activity.idle_since())
+                .map(|(timeout, since)| since + timeout)
+        };
+        loop {
+            let due = deadline(&policy.borrow_and_update());
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = policy.changed() => continue,
+                _ = activity.changed.notified() => continue,
+                _ = async {
+                    match due {
+                        Some(due) => tokio::time::sleep_until(due).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+            }
+
+            let mutation = self.plugin_mutation_lock(&parent.id).await;
+            let _guard = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                guard = mutation.lock_owned() => guard,
+            };
+            // A use or settings change may have landed while this task waited.
+            let due = deadline(&policy.borrow());
+            if due.is_some_and(|due| due <= tokio::time::Instant::now()) {
+                // Subscribe before reading so publication between the read
+                // and the wait cannot leave an eligible App running forever.
+                if tokio::time::Instant::now() < catalog_deadline {
+                    drop(catalogs.borrow_and_update());
+                    let available = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep_until(catalog_deadline) => Ok(true),
+                        result = self.mcp_service.app_initial_catalogs_available(&self.crud_store, parent) => result,
+                    };
+                    if !matches!(available, Ok(true)) {
+                        drop(_guard);
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return,
+                            _ = policy.changed() => {},
+                            _ = activity.changed.notified() => {},
+                            _ = catalogs.changed() => {},
+                            _ = tokio::time::sleep_until(catalog_deadline) => {},
+                            _ = tokio::time::sleep(Duration::from_secs(1)), if available.is_err() => {},
+                        }
+                        continue;
+                    }
+                }
+                // An activity release or policy update can move the deadline
+                // while the catalogue check is in flight.
+                if !deadline(&policy.borrow()).is_some_and(|due| due <= tokio::time::Instant::now())
+                {
+                    continue;
+                }
+                self.app_runtime
+                    .suspended
+                    .lock()
+                    .await
+                    .insert(parent.id.clone(), parent.revision);
+                cancel.cancel();
+                return;
+            }
+        }
+    }
+
     pub(in crate::message) async fn stop_app_runtime(&self, app: &str) -> Result<()> {
         self.stop_dev_view(app).await;
         self.host_api.fence_app(app);
@@ -381,6 +536,12 @@ impl MessageProcessor {
                 for id in absent {
                     let _ = owner.stop_app_runtime(&id).await;
                 }
+                owner
+                    .app_runtime
+                    .suspended
+                    .lock()
+                    .await
+                    .retain(|id, _| seen.contains(id));
                 let has_pending_stop = owner
                     .app_runtime
                     .executions
@@ -438,7 +599,7 @@ impl MessageProcessor {
         if let Some(current) =
             current.filter(|record| record.kind == pioneer_protocol::PackageKind::App)
         {
-            self.reconcile_app_with_parent_guard(current, shutdown)
+            self.reconcile_app_with_parent_guard(current, shutdown, false)
                 .await
         } else {
             let _ = self.stop_app_runtime(&parent.id).await;
@@ -473,7 +634,7 @@ impl MessageProcessor {
             let runtime = self.scoped_with_database_class(PostgresWriteClass::Maintenance);
             let result = launch
                 .correlation()
-                .scope(runtime.reconcile_app_with_parent_guard(parent.clone(), &token))
+                .scope(runtime.reconcile_app_with_parent_guard(parent.clone(), &token, true))
                 .await;
             launch.result(&result);
         }
@@ -483,6 +644,7 @@ impl MessageProcessor {
         &self,
         parent: pioneer_crud::PackageRecord,
         shutdown: &CancellationToken,
+        demand: bool,
     ) -> Result<()> {
         if shutdown.is_cancelled() {
             return Ok(());
@@ -529,7 +691,20 @@ impl MessageProcessor {
         if self.stop_app_runtime(&parent.id).await.is_err() {
             return Ok(());
         }
-        if !active {
+        let suspended = {
+            let mut suspended = self.app_runtime.suspended.lock().await;
+            if !active || suspended.get(&parent.id) != Some(&parent.revision) {
+                suspended.remove(&parent.id);
+                false
+            } else {
+                true
+            }
+        };
+        if !active
+            || (suspended
+                && !demand
+                && self.app_auto_unload_enabled(&parent.workspace_id, &parent.id))
+        {
             return Ok(());
         }
         let mut startup = if let Some(mut trigger) = trigger {
@@ -550,6 +725,8 @@ impl MessageProcessor {
             ..Default::default()
         }));
         let upstream = Arc::new(RwLock::new(None));
+        let activity = Arc::new(AppActivity::default());
+        let execution_activity = activity.clone();
         let owner = self.clone();
         let record = parent.clone();
         let token = cancel.clone();
@@ -574,6 +751,7 @@ impl MessageProcessor {
                 &token,
                 &progress,
                 &endpoint,
+                &execution_activity,
                 &pending,
                 &sandbox_handle,
                 &creation_handle,
@@ -598,6 +776,7 @@ impl MessageProcessor {
                 pending.store(false, Ordering::Release);
             }
             *endpoint.write().await = None;
+            owner.app_runtime.changed.send_replace(());
             if let Some(views) = owner.view_grant_service() {
                 views.invalidate_app_views(&workspace_id, Some(&app_id), None);
             }
@@ -629,6 +808,7 @@ impl MessageProcessor {
             let hierarchy_unavailable =
                 state.failure.as_deref() == Some(MEMORY_HIERARCHY_UNAVAILABLE);
             drop(state);
+            owner.app_runtime.changed.send_replace(());
             if hierarchy_unavailable {
                 owner.publish_app_runtime_changed(&record, None).await;
             }
@@ -653,6 +833,7 @@ impl MessageProcessor {
         executions.insert(
             parent.id,
             Execution {
+                activity,
                 reservation,
                 vm_pending,
                 sandbox,
@@ -939,7 +1120,8 @@ impl MessageProcessor {
         parent: pioneer_crud::PackageRecord,
         cancel: &CancellationToken,
         status: &Arc<RwLock<RuntimeStatus>>,
-        upstream: &Arc<RwLock<Option<(std::net::SocketAddr, pioneer_protocol::AuthSecretString)>>>,
+        upstream: &Arc<RwLock<Option<AppUpstream>>>,
+        activity: &AppActivity,
         pending: &Arc<AtomicBool>,
         sandbox_slot: &Arc<RwLock<Option<Arc<microsandbox::Sandbox>>>>,
         creation_slot: &Arc<Mutex<Option<SdkCreation>>>,
@@ -1461,17 +1643,32 @@ impl MessageProcessor {
             });
             drop(foreground);
             let ready = result.is_ok();
+            let attempt_token = cancel.child_token();
+            let _cancel_attempt = attempt_token.clone().drop_guard();
             if ready {
-                *upstream.write().await = Some((address, proxy_credential.clone()));
+                activity.became_ready();
+                *upstream.write().await = Some(AppUpstream {
+                    execution_id: execution_id.clone(),
+                    address,
+                    credential: proxy_credential.clone(),
+                    cancellation: attempt_token.clone(),
+                });
                 status.write().await.state = "ready".into();
+                self.app_runtime.changed.send_replace(());
                 attempt_trace.finish(Outcome::Confirmed);
                 trace.finish(Outcome::Confirmed);
                 drop(launch.take());
                 self.publish_app_runtime_changed(&parent, Some(execution_id.clone()))
                     .await;
-                tokio::select! { _ = cancel.cancelled() => {}, _ = &mut exited => {}, _ = sandbox.wait() => {} }
+                tokio::select! {
+                    _ = self.wait_until_app_idle(&parent, cancel, activity) => {},
+                    _ = &mut exited => {},
+                    _ = sandbox.wait() => {},
+                }
             }
+            attempt_token.cancel();
             *upstream.write().await = None;
+            self.app_runtime.changed.send_replace(());
             drop(lease);
             if let Some(views) = self.view_grant_service() {
                 views.invalidate_app_views(&parent.workspace_id, Some(&parent.id), None);
@@ -1788,6 +1985,7 @@ mod backend_execution_access_tests {
         processor.app_runtime.executions.lock().await.insert(
             id.clone(),
             Execution {
+                activity: Arc::new(AppActivity::default()),
                 reservation: Arc::new(Mutex::new(None)),
                 vm_pending: Arc::new(AtomicBool::new(false)),
                 sandbox: Arc::new(RwLock::new(None)),

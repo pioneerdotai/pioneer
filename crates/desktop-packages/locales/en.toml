@@ -159,6 +159,8 @@ enabled_description = "Enable this plugin and its capabilities in the current wo
 implicit_description = "Allow agents to use this plugin automatically even when it is not explicitly named in a request."
 
 [apps.details_settings]
+auto_unload = "Auto unload"
+auto_unload_description = "Stop the app after inactivity and restart it when needed."
 title = "Settings"
 enabled_description = "Make this app available in the current workspace."
 implicit_description = "Allow agents to use this app automatically even when it is not explicitly named in a request."

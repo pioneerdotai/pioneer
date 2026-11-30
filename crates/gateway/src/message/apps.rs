@@ -3,6 +3,7 @@ mod authority;
 pub(super) mod dev;
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 mod host_capacity;
+pub(super) mod idle;
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 mod prefetch;
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
@@ -76,6 +77,14 @@ impl MessageProcessor {
         }
         let id = request.id.clone();
         let params = request.params.unwrap_or_else(|| json!({}));
+        if request.method == methods::APPS_SET_ENABLED
+            && params
+                .get("auto_unload")
+                .is_some_and(|value| !value.is_null())
+        {
+            self.app_set_auto_unload(context, id, params).await;
+            return;
+        }
         let decode = || -> anyhow::Result<(&'static str, serde_json::Value)> {
             macro_rules! typed {
                 ($method:expr, $ty:ty) => {
@@ -169,26 +178,16 @@ pub(super) fn app_response(
 }
 
 impl MessageProcessor {
-    /// Resolve the declaring App's current backend. The existing MCP actor owns
-    /// connection lifecycle; this adapter only supplies runtime routing/authority.
-    pub(crate) async fn resolve_pioneer_mcp_target(
+    async fn pioneer_mcp_app_parent(
         &self,
         installation_id: &str,
         installation: &pioneer_mcp::McpServerInstallation,
-        is_invocation: bool,
-    ) -> anyhow::Result<pioneer_mcp::McpHttpTarget> {
+    ) -> anyhow::Result<pioneer_crud::PackageRecord> {
         anyhow::ensure!(installation.is_pioneer(), "apps.invalid_mcp_target");
-        // Metadata/session reconciliation is maintenance; tool routing blocks
-        // its invocation owner. Reuse the existing database-scoped processor.
-        let processor = self.scoped_with_database_class(if is_invocation {
-            pioneer_postgres_pools::PostgresWriteClass::Interactive
-        } else {
-            pioneer_postgres_pools::PostgresWriteClass::Maintenance
-        });
         let app_id = installation.source_ref["app_id"]
             .as_str()
             .context("apps.mcp_owner_missing")?;
-        let owner = processor
+        let owner = self
             .crud_store
             .find_mcp_plugin_owner(installation_id)
             .await?
@@ -199,18 +198,101 @@ impl MessageProcessor {
             "apps.mcp_owner_mismatch"
         );
         anyhow::ensure!(
-            processor
-                .crud_store
+            self.crud_store
                 .plugin_child_runtime_available(installation_id, &installation.scope_key)
                 .await?,
             "apps.mcp_unavailable"
         );
-        let parent = processor
+        let parent = self
             .crud_store
             .find_package_installation(app_id)
             .await?
             .context("apps.not_found")?;
-        anyhow::ensure!(parent.kind == PackageKind::App, "apps.mcp_owner_not_app");
+        anyhow::ensure!(
+            parent.kind == PackageKind::App
+                && parent.workspace_id == installation.scope_key
+                && parent.enabled
+                && parent.state == "installed",
+            "apps.mcp_unavailable"
+        );
+        Ok(parent)
+    }
+
+    pub(crate) async fn app_mcp_has_suspended_revision(
+        &self,
+        id: &str,
+        installation: &pioneer_mcp::McpServerInstallation,
+    ) -> bool {
+        match self.pioneer_mcp_app_parent(id, installation).await {
+            Ok(parent) if !dev::is_dev(&parent) => {
+                self.app_has_suspended_revision(&parent).await
+                    && self.app_runtime.status(&parent.id).await.state != "failed"
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) async fn admit_app_mcp_use(
+        &self,
+        id: &str,
+        installation: &pioneer_mcp::McpServerInstallation,
+    ) -> anyhow::Result<Option<idle::AppActivityHold>> {
+        let app_id = installation.source_ref["app_id"]
+            .as_str()
+            .context("apps.mcp_owner_missing")?;
+        self.pioneer_mcp_app_parent(id, installation).await?;
+        let _guard = self.plugin_mutation_lock(app_id).await.lock_owned().await;
+        let parent = self.pioneer_mcp_app_parent(id, installation).await?;
+        if dev::is_dev(&parent) {
+            return Ok(None);
+        }
+        self.admit_app_use_locked(&parent)
+            .await?
+            .map(Some)
+            .context("apps.not_ready")
+    }
+
+    /// A session may connect to a running app, and passively waits while it
+    /// is unloaded. The tool dispatch path is the only MCP wake source.
+    pub(crate) async fn wait_for_app_mcp_execution(
+        &self,
+        id: &str,
+        installation: &pioneer_mcp::McpServerInstallation,
+    ) -> anyhow::Result<Option<tokio_util::sync::CancellationToken>> {
+        let processor = self.scoped_with_database_class(PostgresWriteClass::Maintenance);
+        let parent = processor.pioneer_mcp_app_parent(id, installation).await?;
+        if dev::is_dev(&parent) {
+            return Ok(None);
+        }
+        architecture()?;
+        let mut changes = self.app_runtime_changes();
+        loop {
+            if let Some((_, _, cancellation)) = self.app_runtime.upstream(&parent.id, None).await {
+                return Ok(Some(cancellation));
+            }
+            changes.changed().await?;
+        }
+    }
+
+    /// Resolve the declaring App's current backend. The existing MCP actor owns
+    /// connection lifecycle; this adapter only supplies runtime routing/authority.
+    pub(crate) async fn resolve_pioneer_mcp_target(
+        &self,
+        installation_id: &str,
+        installation: &pioneer_mcp::McpServerInstallation,
+        is_invocation: bool,
+    ) -> anyhow::Result<pioneer_mcp::McpHttpTarget> {
+        // Tool routing is interactive. Discovery and session setup inherit
+        // maintenance database admission.
+        let processor = self.scoped_with_database_class(if is_invocation {
+            pioneer_postgres_pools::PostgresWriteClass::Interactive
+        } else {
+            pioneer_postgres_pools::PostgresWriteClass::Maintenance
+        });
+        let parent = processor
+            .pioneer_mcp_app_parent(installation_id, installation)
+            .await?;
+        let app_id = parent.id.as_str();
         let pioneer_mcp::McpTransportConfig::StreamableHttp { url, .. } = &installation.transport
         else {
             anyhow::bail!("apps.invalid_mcp_transport")
@@ -225,7 +307,7 @@ impl MessageProcessor {
         } else {
             let upstream = self
                 .app_runtime
-                .upstream(app_id)
+                .upstream(app_id, None)
                 .await
                 .context("apps.not_ready")?;
             anyhow::ensure!(

@@ -154,6 +154,8 @@ enabled_description = "Activa este complemento y sus funciones en el espacio de 
 implicit_description = "Permite a los agentes usar este complemento automáticamente aunque no se mencione explícitamente en la solicitud."
 
 [apps.details_settings]
+auto_unload = "Descarga automática"
+auto_unload_description = "Detiene la aplicación tras un periodo de inactividad y la reinicia cuando se necesita."
 title = "Ajustes"
 enabled_description = "Hace que esta aplicación esté disponible en el espacio de trabajo actual."
 implicit_description = "Permite a los agentes usar esta aplicación automáticamente aunque no se mencione explícitamente en la solicitud."

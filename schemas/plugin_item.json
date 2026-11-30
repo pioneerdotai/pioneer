@@ -7,6 +7,12 @@
       "type": "boolean",
       "default": false
     },
+    "auto_unload": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "components": {
       "type": "array",
       "items": {

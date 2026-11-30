@@ -185,6 +185,7 @@ impl McpRuntimeConnector for RmcpRuntimeConnector {
                     id: installation_id.clone(),
                     installation: installation.clone(),
                     resolver: self.http_resolver.clone(),
+                    app_execution: Default::default(),
                 };
                 let transport = build_streamable_http_transport(&transport, http)?;
                 let (event_tx, event_rx) = mpsc::unbounded_channel();

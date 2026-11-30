@@ -20,6 +20,8 @@ pub enum PluginIntent {
         enabled: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allow_implicit_invocation: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_unload: Option<bool>,
     },
     Mutate {
         plugin_id: String,
@@ -1481,7 +1483,7 @@ impl PackageClient<'_> {
                                 .into_iter().collect::<Vec<_>>(),
                         ),
                     ),
-                    PluginIntent::SetEnabled { enabled, .. } => Some(
+                    PluginIntent::SetEnabled { enabled, auto_unload: None, .. } => Some(
                         pioneer_observability::app_startup::AppTrace::start(if *enabled { "client.enable" } else { "client.disable" }),
                     ),
                     _ => None,
@@ -1493,7 +1495,31 @@ impl PackageClient<'_> {
                 let mut id=core.plugin_work_parent(&work).ok_or_else(||anyhow::anyhow!("plugin_catalog_stale"))?;
                 let mut mutation_result = None;
                 match &work.intent {
-                    PluginIntent::SetEnabled{plugin_id,expected_revision,enabled,allow_implicit_invocation}=>{mutation_dispatched=true;let item=crate::transport::ws::command_sender::packages_set_enabled(&bound,kind,PluginsSetEnabledParams{workspace_id:work.workspace.clone(),plugin_id:plugin_id.clone(),expected_revision:*expected_revision,enabled:*enabled,allow_implicit_invocation:*allow_implicit_invocation})?;mutation_result=Some(PluginsMutationResponse{plugin:Some(item),removed:false});},
+                    PluginIntent::SetEnabled {
+                        plugin_id,
+                        expected_revision,
+                        enabled,
+                        allow_implicit_invocation,
+                        auto_unload,
+                    } => {
+                        mutation_dispatched = true;
+                        let item = crate::transport::ws::command_sender::packages_set_enabled(
+                            &bound,
+                            kind,
+                            PluginsSetEnabledParams {
+                                workspace_id: work.workspace.clone(),
+                                plugin_id: plugin_id.clone(),
+                                expected_revision: *expected_revision,
+                                enabled: *enabled,
+                                allow_implicit_invocation: *allow_implicit_invocation,
+                            },
+                            *auto_unload,
+                        )?;
+                        mutation_result = Some(PluginsMutationResponse {
+                            plugin: Some(item),
+                            removed: false,
+                        });
+                    }
                     PluginIntent::Mutate{plugin_id,expected_revision,intent}=>{mutation_dispatched=true;mutation_result=Some(crate::transport::ws::command_sender::packages_mutate(&bound,kind,PluginsMutateParams{workspace_id:work.workspace.clone(),plugin_id:plugin_id.clone(),expected_revision:*expected_revision,intent:intent.clone()})?);},
                     PluginIntent::Install{upload_operation}=>{
                         anyhow::ensure!(preview_target(&core,&work.workspace,*upload_operation)?.package_kind()==Some(kind) && matches!(preview_target(&core,&work.workspace,*upload_operation)?,crate::package_delivery::operations::SkillUploadTarget::PluginPreview|crate::package_delivery::operations::SkillUploadTarget::PluginInstall|crate::package_delivery::operations::SkillUploadTarget::AppPreview),"plugin_install_preview_required");
@@ -1718,6 +1744,7 @@ pub(crate) mod tests {
                         metadata: Default::default(),
                         enabled: true,
                         allow_implicit_invocation: false,
+                        auto_unload: None,
                         state: "installed".into(),
                         revision: 1,
                         status: "installed".into(),
@@ -1787,6 +1814,7 @@ pub(crate) mod tests {
                     metadata: Default::default(),
                     enabled: true,
                     allow_implicit_invocation: false,
+                    auto_unload: None,
                     state: "installed".into(),
                     revision: 1,
                     status: "installed".into(),
@@ -1809,6 +1837,7 @@ pub(crate) mod tests {
             expected_revision: 7,
             enabled: false,
             allow_implicit_invocation: None,
+            auto_unload: None,
         };
         assert_eq!(
             core.plugin_intent("workspace", params.clone()).outcome(),
@@ -1962,6 +1991,7 @@ pub(crate) mod tests {
             metadata: Default::default(),
             enabled: true,
             allow_implicit_invocation: false,
+            auto_unload: None,
             state: "installed".into(),
             revision: 3,
             status: "installed".into(),
@@ -2129,6 +2159,7 @@ pub(crate) mod tests {
                         expected_revision: parent.revision,
                         enabled: false,
                         allow_implicit_invocation: None,
+                        auto_unload: None,
                     },
                     &origin,
                 )
@@ -2386,6 +2417,7 @@ pub(crate) mod tests {
             metadata: Default::default(),
             enabled: true,
             allow_implicit_invocation: false,
+            auto_unload: None,
             state: "installed".into(),
             revision: 7,
             status: "installed".into(),
@@ -2424,6 +2456,7 @@ pub(crate) mod tests {
                     expected_revision: 7,
                     enabled: false,
                     allow_implicit_invocation: None,
+                    auto_unload: None,
                 },
                 &foreign
             )
@@ -2479,6 +2512,7 @@ pub(crate) mod tests {
                     expected_revision: 7,
                     enabled: false,
                     allow_implicit_invocation: None,
+                    auto_unload: None,
                 },
                 &origin,
             )
@@ -2694,6 +2728,7 @@ pub(crate) mod tests {
             expected_revision: revision,
             enabled: false,
             allow_implicit_invocation: None,
+            auto_unload: None,
         };
         assert!(!core.plugin_parent_recovery_available("workspace", &a.id));
         rejected_without_replacement(set_enabled(7));
@@ -2835,6 +2870,7 @@ pub(crate) mod tests {
                     expected_revision: 7,
                     enabled: false,
                     allow_implicit_invocation: None,
+                    auto_unload: None,
                 },
                 &origin,
             )

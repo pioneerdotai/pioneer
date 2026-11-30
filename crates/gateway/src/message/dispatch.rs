@@ -8054,6 +8054,7 @@ impl MessageProcessor {
         }
 
         self.apply_workspace_compaction_settings(&settings)?;
+        self.apply_app_idle_settings(&config.gateway, &settings);
 
         if let Some(telemetry_enabled) = changes.general.telemetry_enabled {
             pioneer_observability::set_telemetry_enabled(telemetry_enabled);
@@ -8538,6 +8539,9 @@ impl MessageProcessor {
     }
 
     pub async fn connection_closed(&self, connection_id: ConnectionId) {
+        if let Some(views) = self.view_grant_service() {
+            views.invalidate_app_connection(connection_id);
+        }
         let removed_voice_sessions = self.voice_sessions.cleanup_connection(connection_id);
         for session in &removed_voice_sessions {
             let _ = self

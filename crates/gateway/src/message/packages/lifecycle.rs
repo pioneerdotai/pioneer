@@ -759,6 +759,27 @@ impl MessageProcessor {
                         })
                         .collect();
                     if components.is_empty() {
+                        let parent = guard.parent();
+                        if parent.kind == PackageKind::App
+                            && parent.enabled
+                            && parent.state == "installed"
+                            && self.app_has_suspended_revision(parent).await
+                            && !self
+                                .mcp_service
+                                .app_initial_catalogs_available(&self.crud_store, parent)
+                                .await
+                                .map_err(|_| plugin_error(request, "plugins.inventory_failed"))?
+                        {
+                            // Explicit recovery for an App whose MCP catalogue
+                            // never became available before its idle unload.
+                            self.start_committed_app(&guard).await;
+                            return Ok(PluginsMutationResponse {
+                                plugin: Some(self.plugin_item(context, parent).await.map_err(
+                                    |_| plugin_error(request, "plugins.inventory_failed"),
+                                )?),
+                                removed: false,
+                            });
+                        }
                         return Err(plugin_error(request, "plugins.no_failed_components"));
                     }
                 }
@@ -980,6 +1001,20 @@ impl MessageProcessor {
                     self.crud_store
                         .delete_plugin_parent(&guard.parent.id, guard.parent.revision)
                         .await?;
+                    if guard.parent.kind == PackageKind::App
+                        && !self
+                            .app_auto_unload_enabled(&guard.parent.workspace_id, &guard.parent.id)
+                        && self
+                            .persist_app_auto_unload(
+                                &guard.parent.workspace_id,
+                                &guard.parent.id,
+                                true,
+                            )
+                            .await
+                            .is_err()
+                    {
+                        tracing::warn!("Failed to remove a deleted App's idle policy");
+                    }
                 } else {
                     // Keep an addressable, execution-fenced owner for data. A
                     // fresh package update on this exact ID restores it; Remove

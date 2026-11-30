@@ -48,6 +48,8 @@ pub struct AppsSetEnabledParams {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_implicit_invocation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_unload: Option<bool>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -124,6 +126,8 @@ pub struct AppItem {
     pub enabled: bool,
     #[serde(default)]
     pub allow_implicit_invocation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_unload: Option<bool>,
     pub state: String,
     pub revision: i64,
     pub status: String,
@@ -146,6 +150,7 @@ impl AppItem {
             metadata: summary.metadata,
             enabled: summary.enabled,
             allow_implicit_invocation: summary.allow_implicit_invocation,
+            auto_unload: summary.auto_unload,
             state: summary.state,
             revision: summary.revision,
             status: summary.status,
@@ -162,6 +167,7 @@ impl AppItem {
             metadata: self.metadata,
             enabled: self.enabled,
             allow_implicit_invocation: self.allow_implicit_invocation,
+            auto_unload: self.auto_unload,
             state: self.state,
             revision: self.revision,
             status: self.status,
@@ -305,6 +311,9 @@ pub fn canonical_app_locale(value: &str) -> Result<String, &'static str> {
 pub struct AppViewParams {
     pub workspace_id: String,
     pub app_id: String,
+    /// Connection-local identity for retries of a single AppView opening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_id: Option<u64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct AppViewBootstrap {

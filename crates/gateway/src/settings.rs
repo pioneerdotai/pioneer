@@ -360,6 +360,10 @@ struct GatewayThreadEpisodicSettingsOverride {
 #[serde(deny_unknown_fields)]
 struct GatewayWorkspaceSettingsOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_idle_timeout_secs: Option<std::num::NonZeroU32>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    apps_with_auto_unload_disabled: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     compaction_model: Option<pioneer_protocol::GatewayModelSelection>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     cli_compaction_models: BTreeMap<String, pioneer_protocol::GatewayModelSelection>,
@@ -1044,6 +1048,47 @@ impl GatewaySettings {
             );
         }
         settings
+    }
+
+    pub(crate) fn app_idle_settings(
+        &self,
+        config: &GatewayConfig,
+    ) -> crate::message::AppIdleSettings {
+        crate::message::AppIdleSettings {
+            default_timeout: config.app_idle_timeout_secs,
+            workspace_timeouts: self
+                .workspaces
+                .iter()
+                .filter_map(|(id, settings)| {
+                    settings
+                        .app_idle_timeout_secs
+                        .map(|timeout| (id.clone(), timeout))
+                })
+                .collect(),
+            opted_out: self
+                .workspaces
+                .iter()
+                .filter(|(_, settings)| !settings.apps_with_auto_unload_disabled.is_empty())
+                .map(|(id, settings)| (id.clone(), settings.apps_with_auto_unload_disabled.clone()))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn set_app_auto_unload(&mut self, workspace: &str, app: &str, enabled: bool) {
+        if enabled {
+            if let Some(settings) = self.workspaces.get_mut(workspace) {
+                settings.apps_with_auto_unload_disabled.remove(app);
+                if *settings == GatewayWorkspaceSettingsOverride::default() {
+                    self.workspaces.remove(workspace);
+                }
+            }
+        } else {
+            self.workspaces
+                .entry(workspace.to_owned())
+                .or_default()
+                .apps_with_auto_unload_disabled
+                .insert(app.to_owned());
+        }
     }
 
     pub(crate) fn workspace_compaction_settings(
@@ -5178,6 +5223,7 @@ stderr_ring_lines = 73
 
     fn gateway_config_with_keepawake(keepawake: bool) -> GatewayConfig {
         GatewayConfig {
+            app_idle_timeout_secs: pioneer_config::DEFAULT_APP_IDLE_TIMEOUT_SECS,
             settings_version: 1,
             settings_file_name: "gateway-settings.toml".to_owned(),
             service_name: "com.pioneer.gateway".to_owned(),

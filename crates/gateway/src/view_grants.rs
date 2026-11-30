@@ -269,7 +269,13 @@ impl ViewGrantLease {
     }
 }
 
+struct AppGrantActivity {
+    connection: crate::session::ConnectionId,
+    _hold: crate::message::AppActivityHold,
+}
+
 struct StoredViewGrant {
+    app_activity: Option<AppGrantActivity>,
     scope: ViewGrantScope,
     protocol_version: u16,
     issued_at_unix: u64,
@@ -294,7 +300,18 @@ impl fmt::Debug for StoredViewGrant {
     }
 }
 
+// A pending open still needs an execution after its first RPC has returned.
+const APP_OPEN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
+type PendingAppKey = (crate::session::ConnectionId, String, Option<u64>);
+
+struct PendingAppOpen {
+    session: AuthSessionId,
+    _hold: crate::message::AppActivityHold,
+    _cancel_expiry: tokio_util::sync::DropGuard,
+}
+
 struct ViewGrantState {
+    pending_apps: HashMap<PendingAppKey, PendingAppOpen>,
     accepting: bool,
     grants: HashMap<ViewGrantHash, StoredViewGrant>,
     by_session: HashMap<AuthSessionId, HashSet<ViewGrantHash>>,
@@ -304,6 +321,7 @@ impl Default for ViewGrantState {
     fn default() -> Self {
         Self {
             accepting: true,
+            pending_apps: HashMap::new(),
             grants: HashMap::new(),
             by_session: HashMap::new(),
         }
@@ -401,6 +419,135 @@ impl ViewGrantService {
     }
 
     pub(crate) fn mint(&self, scope: ViewGrantScope) -> Result<IssuedViewGrant, ViewGrantError> {
+        self.mint_with_activity(scope, None)
+            .map(|(issued, _, _)| issued)
+    }
+
+    pub(crate) fn retain_pending_app(
+        self: &Arc<Self>,
+        connection: crate::session::ConnectionId,
+        app: &str,
+        opening_id: Option<u64>,
+        session: &AuthSessionId,
+        hold: crate::message::AppActivityHold,
+    ) -> Result<(), ViewGrantError> {
+        let key = (connection, app.to_owned(), opening_id);
+        let mut state = self.lock_state();
+        if !state.accepting {
+            return Err(ViewGrantError::ShuttingDown);
+        }
+        if let Some(pending) = state.pending_apps.get_mut(&key) {
+            // A retry can acquire the replacement execution while releasing
+            // the old one. Keep the original deadline for this opening.
+            if &pending.session != session {
+                return Err(ViewGrantError::InvalidScope);
+            }
+            pending._hold = hold;
+            return Ok(());
+        }
+        if state.pending_apps.len() >= self.limits.global
+            || state
+                .pending_apps
+                .values()
+                .filter(|open| &open.session == session)
+                .count()
+                >= self.limits.per_session
+        {
+            return Err(ViewGrantError::Capacity);
+        }
+        let cancellation = CancellationToken::new();
+        state.pending_apps.insert(
+            key.clone(),
+            PendingAppOpen {
+                session: session.clone(),
+                _hold: hold,
+                _cancel_expiry: cancellation.clone().drop_guard(),
+            },
+        );
+        let expiry = tokio::time::Instant::now() + APP_OPEN_DEADLINE;
+        let owner = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancellation.cancelled() => {},
+                _ = tokio::time::sleep_until(expiry) => {
+                    if let Some(owner) = owner.upgrade() {
+                        let mut state = owner.lock_state();
+                        if !cancellation.is_cancelled() {
+                            state.pending_apps.remove(&key);
+                        }
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    pub(crate) fn finish_pending_app(
+        &self,
+        connection: crate::session::ConnectionId,
+        app: &str,
+        opening_id: Option<u64>,
+    ) {
+        self.lock_state()
+            .pending_apps
+            .remove(&(connection, app.to_owned(), opening_id));
+    }
+
+    pub(crate) fn mint_app(
+        self: &Arc<Self>,
+        scope: ViewGrantScope,
+        connection: crate::session::ConnectionId,
+        hold: crate::message::AppActivityHold,
+        attempt: &CancellationToken,
+    ) -> Result<IssuedViewGrant, ViewGrantError> {
+        let (issued, hash, cancellation) = self.mint_with_activity(
+            scope,
+            Some((
+                AppGrantActivity {
+                    connection,
+                    _hold: hold,
+                },
+                attempt,
+            )),
+        )?;
+        let owner = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let delay = {
+                    let Some(owner) = owner.upgrade() else {
+                        return;
+                    };
+                    let mut state = owner.lock_state();
+                    let Some(grant) = state.grants.get(&hash) else {
+                        return;
+                    };
+                    match owner.clock.now_unix() {
+                        Ok(now) if grant.expires_at_unix > now => {
+                            std::time::Duration::from_secs(grant.expires_at_unix - now)
+                        }
+                        now => {
+                            if now.is_ok() {
+                                record_view_grant_event("expired", "ttl_elapsed");
+                            }
+                            Self::remove_grant_locked(&mut state, &hash);
+                            return;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = cancellation.cancelled() => return,
+                    _ = tokio::time::sleep(delay) => {},
+                }
+            }
+        });
+        Ok(issued)
+    }
+
+    fn mint_with_activity(
+        &self,
+        scope: ViewGrantScope,
+        app_activity: Option<(AppGrantActivity, &CancellationToken)>,
+    ) -> Result<(IssuedViewGrant, ViewGrantHash, CancellationToken), ViewGrantError> {
         if let Err(error) = scope.validate() {
             record_view_grant_event("rejected", "invalid_scope");
             return Err(error);
@@ -416,6 +563,14 @@ impl ViewGrantService {
                 ViewGrantError::Clock
             })?;
         let mut state = self.lock_state();
+        // Runtime cleanup cancels the attempt before taking this same grant
+        // lock to invalidate its grants. A late mint cannot escape that fence.
+        if app_activity
+            .as_ref()
+            .is_some_and(|(_, attempt)| attempt.is_cancelled())
+        {
+            return Err(ViewGrantError::UnknownOrExpired);
+        }
         if !state.accepting {
             record_view_grant_event("rejected", "shutting_down");
             return Err(ViewGrantError::ShuttingDown);
@@ -444,25 +599,31 @@ impl ViewGrantService {
             .entry(scope.auth_session_id.clone())
             .or_default()
             .insert(hash);
+        let cancellation = CancellationToken::new();
         state.grants.insert(
             hash,
             StoredViewGrant {
+                app_activity: app_activity.map(|(activity, _)| activity),
                 scope,
                 protocol_version: pioneer_protocol::PIONEER_PROTOCOL_VERSION_NUMBER,
                 issued_at_unix,
                 expires_at_unix,
                 concurrency: Arc::new(Semaphore::new(self.limits.streams_per_grant)),
-                cancellation: CancellationToken::new(),
+                cancellation: cancellation.clone(),
             },
         );
         record_view_grant_event("minted", "created");
 
-        Ok(IssuedViewGrant {
-            secret: OpaqueViewGrantSecret {
-                value: Some(secret),
+        Ok((
+            IssuedViewGrant {
+                secret: OpaqueViewGrantSecret {
+                    value: Some(secret),
+                },
+                expires_at_unix,
             },
-            expires_at_unix,
-        })
+            hash,
+            cancellation,
+        ))
     }
 
     fn resolve_entry(
@@ -598,15 +759,7 @@ impl ViewGrantService {
         if &grant.scope != scope || !matches!(&scope.subject, ViewGrantSubject::App(_)) {
             return Err(ViewGrantError::InvalidScope);
         }
-        let grant = state
-            .grants
-            .remove(&hash)
-            .ok_or(ViewGrantError::UnknownOrExpired)?;
-        grant.cancellation.cancel();
-        if let Some(hashes) = state.by_session.get_mut(&scope.auth_session_id) {
-            hashes.remove(&hash);
-        }
-        state.by_session.retain(|_, hashes| !hashes.is_empty());
+        Self::remove_grant_locked(&mut state, &hash);
         Ok(())
     }
     pub(crate) async fn wait_app_expiry(&self, presented: &str) {
@@ -629,6 +782,9 @@ impl ViewGrantService {
     }
     pub(crate) fn invalidate_session(&self, session_id: &AuthSessionId) -> usize {
         let mut state = self.lock_state();
+        state
+            .pending_apps
+            .retain(|_, pending| &pending.session != session_id);
         let Some(hashes) = state.by_session.remove(session_id) else {
             return 0;
         };
@@ -675,6 +831,7 @@ impl ViewGrantService {
     pub(crate) fn begin_shutdown(&self) -> usize {
         let mut state = self.lock_state();
         state.accepting = false;
+        state.pending_apps.clear();
         let grants = std::mem::take(&mut state.grants);
         state.by_session.clear();
         let count = grants.len();
@@ -684,6 +841,39 @@ impl ViewGrantService {
         count
     }
 
+    pub(crate) fn invalidate_app_connection(&self, connection: crate::session::ConnectionId) {
+        let mut state = self.lock_state();
+        state
+            .pending_apps
+            .retain(|(owner, _, _), _| *owner != connection);
+        let closed: Vec<_> = state
+            .grants
+            .iter()
+            .filter_map(|(hash, grant)| {
+                grant
+                    .app_activity
+                    .as_ref()
+                    .is_some_and(|activity| activity.connection == connection)
+                    .then_some(*hash)
+            })
+            .collect();
+        for hash in closed {
+            Self::remove_grant_locked(&mut state, &hash);
+        }
+    }
+
+    fn remove_grant_locked(state: &mut ViewGrantState, hash: &ViewGrantHash) {
+        if let Some(grant) = state.grants.remove(hash) {
+            grant.cancellation.cancel();
+            if let Some(session_grants) = state.by_session.get_mut(&grant.scope.auth_session_id) {
+                session_grants.remove(hash);
+                if session_grants.is_empty() {
+                    state.by_session.remove(&grant.scope.auth_session_id);
+                }
+            }
+        }
+    }
+
     fn prune_expired_locked(&self, state: &mut ViewGrantState, now_unix: u64) {
         let expired = state
             .grants
@@ -691,17 +881,8 @@ impl ViewGrantService {
             .filter_map(|(hash, grant)| (grant.expires_at_unix <= now_unix).then_some(*hash))
             .collect::<Vec<_>>();
         for hash in expired {
-            if let Some(grant) = state.grants.remove(&hash) {
-                record_view_grant_event("expired", "ttl_elapsed");
-                grant.cancellation.cancel();
-                if let Some(session_grants) = state.by_session.get_mut(&grant.scope.auth_session_id)
-                {
-                    session_grants.remove(&hash);
-                    if session_grants.is_empty() {
-                        state.by_session.remove(&grant.scope.auth_session_id);
-                    }
-                }
-            }
+            record_view_grant_event("expired", "ttl_elapsed");
+            Self::remove_grant_locked(state, &hash);
         }
     }
 
