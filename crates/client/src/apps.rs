@@ -398,12 +398,20 @@ impl crate::core::ClientCore {
         let params = pioneer_protocol::AppViewParams {
             workspace_id: workspace.into(),
             app_id: app.into(),
+            opening_id: None,
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         let mut wait = trace.stage("client.open_view_wait");
         let mut last_state = None;
         let mut polls = 0;
-        loop {
+        let open_params = pioneer_protocol::AppViewParams {
+            opening_id: Some(ticket),
+            ..params.clone()
+        };
+        let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+        let rpc_timeout = || crate::rpc::RPC_REQUEST_TIMEOUT.min(remaining());
+        let mut open = true;
+        let bootstrap: pioneer_protocol::AppViewBootstrap = loop {
             anyhow::ensure!(
                 self.provider_runtime_epoch() == epoch
                     && self
@@ -415,19 +423,49 @@ impl crate::core::ClientCore {
                         .is_some_and(|e| !e.closed),
                 "app_view_retired"
             );
+            if remaining().is_zero() {
+                wait.count("app.open_view.polls", polls);
+                wait.finish(Outcome::DeadlineExceeded);
+                anyhow::bail!("app_not_ready");
+            }
+            if open {
+                let request = trace.stage("client.open_view_rpc");
+                let result = request.correlation().run(|| {
+                    crate::rpc::send_json_rpc_request_typed(
+                        &bound,
+                        pioneer_protocol::constants::methods::APPS_OPEN_VIEW,
+                        &open_params,
+                        rpc_timeout(),
+                    )
+                });
+                request.result(&result);
+                match result {
+                    Ok(view) => {
+                        wait.count("app.open_view.polls", polls);
+                        wait.finish(Outcome::Confirmed);
+                        break view;
+                    }
+                    Err(error)
+                        if crate::rpc::json_rpc_response_error(&error)
+                            .and_then(|response| response.machine_code())
+                            == Some("apps.not_ready") => {}
+                    Err(error) => return Err(error),
+                }
+            }
             let info: pioneer_protocol::AppRuntimeInfo = crate::rpc::send_json_rpc_request_typed(
                 &bound,
                 pioneer_protocol::constants::methods::APPS_RUNTIME_INFO,
                 &params,
-                crate::rpc::RPC_REQUEST_TIMEOUT,
+                rpc_timeout(),
             )?;
             polls += 1;
-            if info.state == "ready" {
-                wait.count("app.open_view.polls", polls);
-                wait.finish(Outcome::Confirmed);
-                break;
-            }
+            // Try again when ready, or when recovery/idle cleanup left the
+            // owner stopped between admission and the passive observation.
+            let cleanup_pending =
+                info.diagnostic.as_deref() == Some("apps.runtime_cleanup_not_confirmed");
+            open = cleanup_pending || matches!(info.state.as_str(), "ready" | "stopped");
             let state = match info.state.as_str() {
+                "ready" => "ready",
                 "stopped" => "stopped",
                 "preparing" => "preparing",
                 "waiting" => "waiting",
@@ -439,10 +477,12 @@ impl crate::core::ClientCore {
                 last_state = Some(state);
                 wait.detail(state);
             }
-            if !matches!(
-                info.state.as_str(),
-                "stopped" | "preparing" | "waiting" | "starting" | "backoff"
-            ) || std::time::Instant::now() >= deadline
+            if (!cleanup_pending
+                && !matches!(
+                    info.state.as_str(),
+                    "ready" | "stopped" | "preparing" | "waiting" | "starting" | "backoff"
+                ))
+                || std::time::Instant::now() >= deadline
             {
                 wait.count("app.open_view.polls", polls);
                 wait.finish(if std::time::Instant::now() >= deadline {
@@ -466,22 +506,8 @@ impl crate::core::ClientCore {
                 }
                 anyhow::bail!("app_not_ready");
             }
-            std::thread::park_timeout(std::time::Duration::from_millis(500));
-        }
-        let request = trace.stage("client.open_view_rpc");
-        let result = request.correlation().run(|| {
-            crate::rpc::send_json_rpc_request_typed(
-                &bound,
-                pioneer_protocol::constants::methods::APPS_OPEN_VIEW,
-                &pioneer_protocol::AppViewParams {
-                    workspace_id: workspace.into(),
-                    app_id: app.into(),
-                },
-                crate::rpc::RPC_REQUEST_TIMEOUT,
-            )
-        });
-        request.result(&result);
-        let bootstrap: pioneer_protocol::AppViewBootstrap = result?;
+            std::thread::park_timeout(std::time::Duration::from_millis(500).min(remaining()));
+        };
         let presentation = trace.stage("client.open_view_prepare_publication");
         let publication = (|| {
             let access = sender

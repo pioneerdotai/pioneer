@@ -154,6 +154,8 @@ enabled_description = "Aktiviert dieses Plugin und seine Funktionen im aktuellen
 implicit_description = "Erlaubt Agenten, dieses Plugin automatisch zu verwenden, auch wenn es in der Anfrage nicht ausdrücklich genannt wird."
 
 [apps.details_settings]
+auto_unload = "Automatisch beenden"
+auto_unload_description = "Beendet die App bei Inaktivität und startet sie bei Bedarf erneut."
 title = "Einstellungen"
 enabled_description = "Stellt diese App im aktuellen Arbeitsbereich bereit."
 implicit_description = "Erlaubt Agenten, diese App automatisch zu verwenden, auch wenn sie in der Anfrage nicht ausdrücklich genannt wird."

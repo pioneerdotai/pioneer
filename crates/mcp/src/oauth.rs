@@ -147,6 +147,8 @@ pub(crate) struct ManagedHttpClient {
     pub id: String,
     pub installation: McpServerInstallation,
     pub resolver: Option<Arc<dyn crate::McpHttpResolver>>,
+    // RMCP session IDs are scoped to the VM that initialized them.
+    pub app_execution: Arc<std::sync::OnceLock<tokio_util::sync::CancellationToken>>,
 }
 impl ManagedHttpClient {
     async fn route(
@@ -174,6 +176,14 @@ impl ManagedHttpClient {
             .resolve(&self.id, &self.installation, caller)
             .await
             .map_err(|error| StreamableHttpError::Client(ManagedHttpError::Routing(error)))?;
+        if let Some(attempt) = &target.cancellation {
+            let pinned = self.app_execution.get_or_init(|| attempt.clone());
+            if pinned.is_cancelled() {
+                return Err(StreamableHttpError::Client(ManagedHttpError::Routing(
+                    McpRuntimeError::failed("Pioneer App execution changed"),
+                )));
+            }
+        }
         // Gateway owns all authority headers, including absence during discovery.
         for name in [
             "pioneer-app-user-id",
@@ -385,6 +395,14 @@ impl StreamableHttpClient for ManagedHttpClient {
         auth_token: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), StreamableHttpError<Self::Error>> {
+        if self
+            .app_execution
+            .get()
+            .is_some_and(|attempt| attempt.is_cancelled())
+        {
+            // The fenced VM owns the remote session and destroys it on stop.
+            return Ok(());
+        }
         let custom_headers = self.request_headers(auth_token.as_deref(), custom_headers);
         let (uri, custom_headers, cancellation) = self.route(uri, custom_headers, None).await?;
         let result = runtime_request(cancellation.as_ref(), async {
@@ -555,6 +573,7 @@ mod tests {
             id: "http".into(),
             installation,
             resolver: None,
+            app_execution: Default::default(),
         };
         let headers = HashMap::from([
             (
@@ -637,6 +656,7 @@ mod tests {
             id: "installation".into(),
             installation,
             resolver: None,
+            app_execution: Default::default(),
         };
         let task = tokio::spawn(async move {
             client

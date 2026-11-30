@@ -981,6 +981,12 @@
         "allow_implicit_invocation": {
           "type": "boolean",
           "default": false
+        },
+        "auto_unload": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [

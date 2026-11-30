@@ -70,8 +70,17 @@ pub struct InstallConfig {
     pub macos_associated_bundle_identifier: String,
 }
 
+pub const DEFAULT_APP_IDLE_TIMEOUT_SECS: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(30 * 60).unwrap();
+
+fn default_app_idle_timeout_secs() -> std::num::NonZeroU32 {
+    DEFAULT_APP_IDLE_TIMEOUT_SECS
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct GatewayConfig {
+    #[serde(default = "default_app_idle_timeout_secs")]
+    pub app_idle_timeout_secs: std::num::NonZeroU32,
     pub settings_version: u32,
     pub settings_file_name: String,
     pub service_name: String,

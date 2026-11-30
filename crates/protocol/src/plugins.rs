@@ -155,6 +155,8 @@ pub struct PluginItem {
     pub enabled: bool,
     #[serde(default)]
     pub allow_implicit_invocation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_unload: Option<bool>,
     pub state: String,
     pub revision: i64,
     pub status: String,

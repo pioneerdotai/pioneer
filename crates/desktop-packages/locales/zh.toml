@@ -154,6 +154,8 @@ enabled_description = "在当前工作区中启用此插件及其功能。"
 implicit_description = "允许智能体自动使用此插件，即使请求中未明确提及它。"
 
 [apps.details_settings]
+auto_unload = "自动卸载运行环境"
+auto_unload_description = "应用闲置后停止运行，并在需要时重新启动。"
 title = "设置"
 enabled_description = "使此应用可在当前工作区中使用。"
 implicit_description = "允许智能体自动使用此应用，即使请求中未明确提及它。"

@@ -1,4 +1,4 @@
-//! App UI admission. Opening a view observes an execution; it never starts one.
+//! App UI admission and execution-scoped view grants.
 use super::super::*;
 use crate::view_grants::{
     AppViewGrantScope, ViewGrantDisposition, ViewGrantScope, ViewGrantSubject,
@@ -54,7 +54,7 @@ impl MessageProcessor {
             "apps.execution_unavailable"
         );
         self.app_runtime
-            .upstream(&scope.app_id)
+            .upstream(&scope.app_id, Some(&scope.execution_id))
             .await
             .map(|(address, credential, cancel)| (address, credential, cancel, None))
             .context("apps.execution_unavailable")
@@ -65,18 +65,30 @@ impl MessageProcessor {
         let result: Result<pioneer_protocol::AppViewBootstrap> = async {
             let params: pioneer_protocol::AppViewParams =
                 serde_json::from_value(request.params.context("apps.invalid_request")?)?;
-            let parent = self
-                .crud_store
-                .find_package_installation(&params.app_id)
-                .await?
-                .context("apps.not_found")?;
-            anyhow::ensure!(
-                parent.kind == pioneer_protocol::PackageKind::App
-                    && parent.workspace_id == params.workspace_id
-                    && parent.enabled
-                    && parent.state == "installed",
-                "apps.unavailable"
-            );
+            let find_parent = || async {
+                self.crud_store
+                    .find_package_installation(&params.app_id)
+                    .await?
+                    .filter(|parent| {
+                        parent.kind == pioneer_protocol::PackageKind::App
+                            && parent.workspace_id == params.workspace_id
+                            && parent.enabled
+                            && parent.state == "installed"
+                    })
+                    .context("apps.unavailable")
+            };
+            let parent = find_parent().await?;
+            let development = super::dev::is_dev(&parent);
+            let (_guard, parent) = if development {
+                (None, parent)
+            } else {
+                let guard = self
+                    .plugin_mutation_lock(&params.app_id)
+                    .await
+                    .try_lock_owned()
+                    .map_err(|_| anyhow::anyhow!("apps.not_ready"))?;
+                (Some(guard), find_parent().await?)
+            };
             let manifest = pioneer_apps::AppManifest::parse(
                 parent
                     .app_manifest_json
@@ -85,15 +97,55 @@ impl MessageProcessor {
                     .as_bytes(),
             )?;
             let ui = manifest.ui().context("apps.no_ui")?;
+            let service = self.view_grant_service().context("apps.view_unavailable")?;
+            let principal = context.principal();
+            let connection = context.connection_id();
+            let hold = if development {
+                None
+            } else {
+                // A stopped execution still owns the barrier until the lifecycle
+                // worker finishes cleanup. Let this opening retry on its ticket.
+                anyhow::ensure!(
+                    !self.app_runtime.is_stopping(&parent.id).await,
+                    "apps.not_ready"
+                );
+                self.admit_app_use_locked(&parent).await?
+            };
             let mut status_trace = trace.stage("gateway.open_view_status");
-            let status = self.app_view_status(&params.app_id).await;
-            if status.state != "ready" {
+            let status = if development {
+                self.app_view_status(&params.app_id).await
+            } else {
+                self.app_runtime.status(&params.app_id).await
+            };
+            let execution_id = status.execution_id.filter(|_| status.state == "ready");
+            let attempt = match (development, execution_id.as_deref()) {
+                (false, Some(id)) => self
+                    .app_runtime
+                    .upstream(&params.app_id, Some(id))
+                    .await
+                    .map(|(_, _, attempt)| attempt),
+                _ => None,
+            };
+            if execution_id.is_none() || (!development && attempt.is_none()) {
+                if matches!(status.state.as_str(), "failed" | "unavailable") {
+                    service.finish_pending_app(connection, &params.app_id, params.opening_id);
+                } else if let Some(hold) = hold {
+                    service
+                        .retain_pending_app(
+                            connection,
+                            &params.app_id,
+                            params.opening_id,
+                            &principal.session_id,
+                            hold,
+                        )
+                        .map_err(|_| anyhow::anyhow!("apps.view_unavailable"))?;
+                }
                 status_trace.detail("not_ready");
                 status_trace.finish(Outcome::Failed);
                 anyhow::bail!("apps.not_ready");
             }
             status_trace.finish(Outcome::Confirmed);
-            let execution_id = status.execution_id.context("apps.not_ready")?;
+            let execution_id = execution_id.context("apps.not_ready")?;
             let links: Vec<Correlation> = self
                 .app_runtime
                 .startup_correlation(&params.app_id, parent.revision)
@@ -102,27 +154,35 @@ impl MessageProcessor {
                 .collect();
             let mut grant =
                 AppTrace::linked("gateway.open_view_grant", &trace.correlation(), &links);
-            let service = self.view_grant_service().context("apps.view_unavailable")?;
-            let principal = context.principal();
-            let development = super::dev::is_dev(&parent);
             let dev_url = if development {
                 Some(super::dev::view_url(&parent)?)
             } else {
                 None
             };
-            let issued = service
-                .mint(ViewGrantScope {
-                    gateway_id: principal.gateway_id.clone(),
-                    principal_id: principal.principal_id.clone(),
-                    auth_session_id: principal.session_id.clone(),
-                    disposition: ViewGrantDisposition::Inline,
-                    subject: ViewGrantSubject::App(AppViewGrantScope {
-                        workspace_id: parent.workspace_id,
-                        app_id: parent.id,
-                        execution_id: execution_id.clone(),
-                    }),
-                })
-                .map_err(|_| anyhow::anyhow!("apps.view_unavailable"))?;
+            let scope = ViewGrantScope {
+                gateway_id: principal.gateway_id.clone(),
+                principal_id: principal.principal_id.clone(),
+                auth_session_id: principal.session_id.clone(),
+                disposition: ViewGrantDisposition::Inline,
+                subject: ViewGrantSubject::App(AppViewGrantScope {
+                    workspace_id: parent.workspace_id,
+                    app_id: parent.id,
+                    execution_id: execution_id.clone(),
+                }),
+            };
+            let issued = if development {
+                service.mint(scope)
+            } else {
+                let issued = service.mint_app(
+                    scope,
+                    connection,
+                    hold.context("apps.not_ready")?,
+                    &attempt.context("apps.not_ready")?,
+                );
+                service.finish_pending_app(connection, &params.app_id, params.opening_id);
+                issued
+            }
+            .map_err(|_| anyhow::anyhow!("apps.view_unavailable"))?;
             let base = issued.secret.into_relative_url().replacen(
                 "/storage/views/",
                 "/storage/app-views/",
@@ -148,6 +208,18 @@ impl MessageProcessor {
                 {
                     let _ = self.send_json(context.connection_id(), &response).await;
                 }
+            }
+            Err(error) if error.to_string() == pioneer_protocol::APPS_UNSUPPORTED_HOST_PLATFORM => {
+                let code = pioneer_protocol::APPS_UNSUPPORTED_HOST_PLATFORM;
+                let mut response = super::super::packages::plugin_error(&id, code);
+                response.error.data = Some(serde_json::json!({"code": code}));
+                self.send_error(context.connection_id(), response).await;
+            }
+            Err(error) if error.to_string() == "apps.not_ready" => {
+                let mut response =
+                    super::super::packages::plugin_error(&id, "apps.view_unavailable");
+                response.error.data = Some(serde_json::json!({"code": "apps.not_ready"}));
+                self.send_error(context.connection_id(), response).await;
             }
             Err(error) if error.to_string() == "apps.view_denied" => {
                 self.send_error(

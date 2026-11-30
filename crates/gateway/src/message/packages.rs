@@ -1732,6 +1732,12 @@ impl MessageProcessor {
             metadata,
             enabled: parent.enabled,
             allow_implicit_invocation: parent.allow_implicit_invocation,
+            auto_unload: (super::apps::architecture().is_ok()
+                && !super::apps::dev::is_dev(parent)
+                && app_manifest
+                    .as_ref()
+                    .is_some_and(|manifest| manifest.runtime().is_some()))
+            .then(|| self.app_auto_unload_enabled(&parent.workspace_id, &parent.id)),
             state: if parent.last_error.as_deref() == Some("plugins.data_retained") {
                 "retained".into()
             } else if parent.pending_json.is_some() && parent.state == "installed" {
@@ -2170,6 +2176,91 @@ impl MessageProcessor {
             parent.kind,
         )
         .await;
+    }
+
+    pub(super) async fn app_set_auto_unload(
+        &self,
+        context: &RequestContext,
+        id: RequestId,
+        params: serde_json::Value,
+    ) {
+        let invalid = || plugin_error(&id, "apps.invalid_request");
+        let result: Result<AppItem, JsonRpcErrorResponse> = async {
+            let params: AppsSetEnabledParams =
+                serde_json::from_value(params).map_err(|_| invalid())?;
+            self.plugin_admit(context, &id, &params.workspace_id, true)
+                .await?;
+            let workspace = self
+                .workspace_manager
+                .validate_workspace_id(&params.workspace_id)
+                .await
+                .map_err(|_| invalid())?;
+            let update = async {
+                let enabled = params.auto_unload.context("apps.invalid_request")?;
+                anyhow::ensure!(
+                    params.allow_implicit_invocation.is_none(),
+                    "apps.invalid_request"
+                );
+                let guard = self
+                    .acquire_plugin_mutation(&workspace, &params.app_id, params.expected_revision)
+                    .await?;
+                let parent = guard.parent();
+                anyhow::ensure!(
+                    parent.kind == PackageKind::App
+                        && parent.state == "installed"
+                        && parent.pending_json.is_none()
+                        && parent.enabled == params.enabled
+                        && !super::apps::dev::is_dev(parent)
+                        && parent
+                            .app_manifest_json
+                            .as_deref()
+                            .and_then(|json| pioneer_apps::AppManifest::parse(json.as_bytes()).ok())
+                            .is_some_and(|manifest| manifest.runtime().is_some()),
+                    "apps.unavailable"
+                );
+                let before = self.app_auto_unload_enabled(&workspace, &params.app_id);
+                let save = if before != enabled {
+                    self.persist_app_auto_unload(&workspace, &params.app_id, enabled)
+                        .await
+                } else {
+                    Ok(())
+                };
+                let actual = self.app_auto_unload_enabled(&workspace, &params.app_id);
+                if !actual && (save.is_ok() || before != actual) {
+                    self.start_committed_app(&guard).await;
+                }
+                if before != actual {
+                    self.publish_plugin_changed(parent).await;
+                }
+                if let Err(error) = save {
+                    tracing::warn!(error = %format!("{error:#}"), "failed to save App idle policy");
+                    return Err(error);
+                }
+                Ok::<_, anyhow::Error>(AppItem::from_package(
+                    self.plugin_item(context, parent).await?,
+                ))
+            }
+            .await;
+            update.map_err(|error| {
+                plugin_error(
+                    &id,
+                    match error.to_string().as_str() {
+                        "plugins.busy" => "plugins.busy",
+                        "plugins.stale" => "plugins.stale",
+                        _ => "apps.unavailable",
+                    },
+                )
+            })
+        }
+        .await;
+        match result {
+            Ok(app) => {
+                if let Ok(response) = JsonRpcResponse::from_result(id.clone(), &app) {
+                    let _ = self.send_json(context.connection_id(), &response).await;
+                }
+            }
+            Err(error) => self.send_error(context.connection_id(), error).await,
+        }
     }
 
     pub(super) async fn set_plugin_enabled(

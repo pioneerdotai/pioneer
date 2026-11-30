@@ -315,6 +315,7 @@ pub(crate) fn test_config() -> AppConfig {
             macos_associated_bundle_identifier: "ai.pioneer.test".to_owned(),
         },
         gateway: GatewayConfig {
+            app_idle_timeout_secs: pioneer_config::DEFAULT_APP_IDLE_TIMEOUT_SECS,
             settings_version: 1,
             settings_file_name: "gateway-settings.toml".to_owned(),
             service_name: "com.pioneer.gateway".to_owned(),

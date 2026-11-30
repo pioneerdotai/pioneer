@@ -7214,6 +7214,18 @@
         {
           "type": "object",
           "properties": {
+            "allow_implicit_invocation": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "auto_unload": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "enabled": {
               "type": "boolean"
             },

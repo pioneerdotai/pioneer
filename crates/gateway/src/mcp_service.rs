@@ -104,6 +104,7 @@ pub(crate) struct McpServiceInner {
     snapshot_version: Arc<AtomicU64>,
     runtime_generation_counter: AtomicU64,
     runtime_generations: Mutex<HashMap<String, u64>>,
+    catalog_publication: tokio::sync::watch::Sender<()>,
     cli_task_mutation_caches:
         Mutex<HashMap<String, std::sync::Weak<crate::task_tools::TaskToolMutationCache>>>,
     active_invocation_counter: AtomicU64,
@@ -223,7 +224,13 @@ impl Drop for OAuthRecoveryWait {
             .take();
     }
 }
+struct AppMcpInvocation {
+    hold: std::sync::Weak<crate::message::AppActivityHold>,
+    admitted_catalog: String,
+}
+
 struct McpServerCallCommand {
+    app: Option<AppMcpInvocation>,
     request: pioneer_tools::McpToolCallRequest,
     cancellation: tokio_util::sync::CancellationToken,
     response_tx: oneshot::Sender<Result<McpToolCallResult, McpRuntimeError>>,
@@ -503,6 +510,7 @@ impl McpService {
                 snapshot_version,
                 runtime_generation_counter: AtomicU64::new(runtime_generation_seed()),
                 runtime_generations: Mutex::new(HashMap::new()),
+                catalog_publication: tokio::sync::watch::Sender::new(()),
                 cli_task_mutation_caches: Mutex::new(HashMap::new()),
                 active_invocation_counter: AtomicU64::new(0),
                 active_invocations: std::sync::Mutex::new(HashMap::new()),
@@ -1516,7 +1524,10 @@ impl McpService {
                 continue;
             }
 
-            let Some(snapshot) = runtime.get(installation_id.as_str()) else {
+            let snapshot = runtime.get(installation_id.as_str()).filter(|snapshot| {
+                snapshot.runtime_generation != 0 && snapshot.fingerprint == row.fingerprint
+            });
+            let Some(snapshot) = snapshot else {
                 state.blocked_mcp.push(row.name.clone());
                 if resolution_relevant {
                     state.projected_blocked_mcp.push(row.name.clone());
@@ -1539,7 +1550,11 @@ impl McpService {
                 continue;
             };
 
-            if !snapshot.state.live() {
+            if !snapshot.state.live()
+                && !self
+                    .has_admitted_suspended_catalog(&installation_id, &row, snapshot)
+                    .await
+            {
                 state.blocked_mcp.push(row.name.clone());
                 if resolution_relevant {
                     state.projected_blocked_mcp.push(row.name.clone());
@@ -1839,6 +1854,88 @@ impl McpService {
         self.inner.tasks.lock().await.contains_key(installation_id)
     }
 
+    fn app_processor(&self) -> Option<Arc<crate::message::MessageProcessor>> {
+        self.inner
+            .native_tool_processor
+            .read()
+            .expect("native processor lock")
+            .upgrade()
+    }
+
+    pub(crate) fn subscribe_catalog_publication(&self) -> tokio::sync::watch::Receiver<()> {
+        self.inner.catalog_publication.subscribe()
+    }
+
+    /// A hosted MCP child needs a durable catalogue before passive discovery
+    /// can expose a tool that can wake its unloaded parent.
+    pub(crate) async fn app_initial_catalogs_available(
+        &self,
+        store: &CrudStore,
+        parent: &pioneer_crud::PackageRecord,
+    ) -> anyhow::Result<bool> {
+        for child in store.list_plugin_components(&parent.id).await? {
+            let Some(id) = child
+                .mcp_installation_id
+                .filter(|_| child.status == "installed")
+            else {
+                continue;
+            };
+            let Some(row) = store
+                .find_mcp_server_installation_by_id("workspace", &parent.workspace_id, &id)
+                .await?
+            else {
+                continue;
+            };
+            if row.enabled
+                && installation_from_record(&row)?.is_pioneer()
+                && store.find_mcp_server_catalog_snapshot(&id).await?.is_none()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn has_admitted_suspended_catalog(
+        &self,
+        id: &str,
+        row: &McpServerInstallationRecord,
+        snapshot: &McpServerRuntimeSnapshot,
+    ) -> bool {
+        if snapshot.runtime_generation == 0
+            || snapshot.fingerprint != row.fingerprint
+            || !self.has_suspended_app_catalog(id, row).await
+        {
+            return false;
+        }
+        let tasks = self.inner.tasks.lock().await;
+        tasks.get(id).is_some_and(|task| {
+            task.shutdown_tx.is_some()
+                && !task.join.is_finished()
+                && task.fingerprint == row.fingerprint
+                && task.scope_key == row.scope_key
+                && task.scope_kind == row.scope_kind
+        }) && self.inner.runtime_generations.lock().await.get(id)
+            == Some(&snapshot.runtime_generation)
+    }
+
+    async fn has_suspended_app_catalog(&self, id: &str, row: &McpServerInstallationRecord) -> bool {
+        let Ok(installation) = installation_from_record(row) else {
+            return false;
+        };
+        if !installation.is_pioneer() {
+            return false;
+        }
+        match self.app_processor() {
+            Some(processor) => {
+                processor
+                    .app_mcp_has_suspended_revision(id, &installation)
+                    .await
+            }
+            None => false,
+        }
+    }
+
     /// Read the already admitted execution; never select or manufacture an Agent identity.
     async fn pioneer_mcp_caller(
         &self,
@@ -1941,10 +2038,17 @@ impl McpService {
             .await
             .get(request.server_id.as_str())
             .cloned();
-        if !snapshot
+        let native_live = snapshot
             .as_ref()
-            .is_some_and(|snapshot| snapshot.state.live())
-        {
+            .is_some_and(|snapshot| snapshot.state.live());
+        let use_cached = match snapshot.as_ref() {
+            Some(snapshot) if !native_live => {
+                self.has_admitted_suspended_catalog(&request.server_id, &row, snapshot)
+                    .await
+            }
+            _ => false,
+        };
+        if !native_live && !use_cached {
             self.audit_tool_call(
                 &row,
                 &request,
@@ -2005,20 +2109,66 @@ impl McpService {
             )));
         }
 
-        let call_tx = self
-            .inner
-            .tasks
-            .lock()
-            .await
-            .get(request.server_id.as_str())
-            .filter(|handle| handle.shutdown_tx.is_some())
-            .map(|handle| handle.call_tx.clone())
-            .ok_or_else(|| {
-                pioneer_tools::ToolError::NotFound(format!(
-                    "MCP server `{}` task is not running",
-                    row.name
-                ))
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(request.timeout_ms.max(1));
+        let installation = installation_from_record(&row).map_err(|_| {
+            pioneer_tools::ToolError::Rejected("MCP installation configuration unavailable".into())
+        })?;
+        let app_hold = if installation.is_pioneer() {
+            let processor = self.app_processor().ok_or_else(|| {
+                pioneer_tools::ToolError::execution_failed("App runtime owner unavailable")
             })?;
+            let admission = async {
+                self.pioneer_mcp_caller(&request)
+                    .await
+                    .map_err(|error| pioneer_tools::ToolError::Rejected(error.message))?;
+                processor
+                    .admit_app_mcp_use(&request.server_id, &installation)
+                    .await
+                    .map_err(|_| {
+                        pioneer_tools::ToolError::execution_failed(
+                            "App runtime admission unavailable",
+                        )
+                    })
+            };
+            let hold = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(pioneer_tools::ToolError::cancelled("MCP App wake cancelled")),
+                _ = tokio::time::sleep_until(deadline) => return Err(pioneer_tools::ToolError::execution_failed("MCP App admission timed out")),
+                result = admission => result?,
+            };
+            hold.map(Arc::new)
+        } else {
+            None
+        };
+
+        let call_tx = {
+            let tasks = self.inner.tasks.lock().await;
+            if app_hold.is_some() {
+                let generation = self.inner.runtime_generations.lock().await;
+                let admitted = snapshot
+                    .as_ref()
+                    .filter(|snapshot| {
+                        snapshot.runtime_generation != 0 && snapshot.fingerprint == row.fingerprint
+                    })
+                    .map(|snapshot| snapshot.runtime_generation);
+                if admitted.is_none() || generation.get(&request.server_id).copied() != admitted {
+                    return Err(pioneer_tools::ToolError::Rejected(
+                        "App MCP actor changed during admission".into(),
+                    ));
+                }
+            }
+            tasks
+                .get(&request.server_id)
+                .filter(|handle| handle.shutdown_tx.is_some())
+                .map(|handle| handle.call_tx.clone())
+        }
+        .ok_or_else(|| {
+            pioneer_tools::ToolError::NotFound(format!(
+                "MCP server `{}` task is not running",
+                row.name
+            ))
+        })?;
 
         self.audit_tool_call(
             &row,
@@ -2044,10 +2194,12 @@ impl McpService {
         let _upstream_cancellation_guard = McpUpstreamCancellationGuard {
             cancellation: upstream_cancellation.clone(),
         };
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(request.timeout_ms.max(1));
         let (response_tx, response_rx) = oneshot::channel();
         let command = McpServerCallCommand {
+            app: app_hold.as_ref().map(|hold| AppMcpInvocation {
+                hold: Arc::downgrade(hold),
+                admitted_catalog: request.catalog_version.clone(),
+            }),
             request: request.clone(),
             cancellation: upstream_cancellation.clone(),
             response_tx,
@@ -2424,6 +2576,29 @@ impl McpService {
         let mut retry_attempt = 0_u32;
 
         'connection: loop {
+            let attempt = if installation.is_pioneer() {
+                let wait = async {
+                    let processor = self
+                        .app_processor()
+                        .context("App runtime owner unavailable")?;
+                    processor
+                        .wait_for_app_mcp_execution(&installation_id, &installation)
+                        .await
+                };
+                tokio::select! {
+                    biased;
+                    state = &mut shutdown_rx => {
+                        if let Ok(state) = state {
+                            self.publish_scoped_shutdown(&row, state).await;
+                        }
+                        return Ok(());
+                    }
+                    attempt = wait => attempt,
+                }
+                .map_err(|_| McpRuntimeError::failed("Pioneer App runtime unavailable"))
+            } else {
+                Ok(None)
+            };
             let now = now_timestamp_secs();
             self.audit(&row, "start", None, json!({"retry_attempt": retry_attempt}))
                 .await;
@@ -2445,14 +2620,20 @@ impl McpService {
                 self.publish_scoped_shutdown(&row, final_state).await;
                 return Ok(());
             }
-            let connect = connector
-                .connect(
-                    installation.clone(),
-                    installation_id.clone(),
-                    resolver.clone(),
-                    now,
-                )
-                .await;
+            let (app_execution, connect) = match attempt {
+                Ok(attempt) => {
+                    let connect = connector
+                        .connect(
+                            installation.clone(),
+                            installation_id.clone(),
+                            resolver.clone(),
+                            now,
+                        )
+                        .await;
+                    (attempt, connect)
+                }
+                Err(error) => (None, Err(error)),
+            };
 
             // Startup retains the connector until its real owner completes.
             // If stop arrived meanwhile, clean that owner and use the stop
@@ -2553,7 +2734,32 @@ impl McpService {
                 anyhow::bail!("MCP startup cleanup previously failed; native stop outcome unknown");
             }
             let catalog = session.initial_catalog().clone();
-            self.persist_catalog_and_notify(&row, &catalog).await;
+            if let Some(attempt) = &app_execution {
+                let publish = async {
+                    let mut delay = Duration::from_secs(1);
+                    while !self.persist_catalog_and_notify(&row, &catalog, true).await {
+                        sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_secs(10));
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    state = &mut shutdown_rx => {
+                        session.shutdown_result().await.map_err(|_| anyhow::anyhow!("MCP session cleanup failed"))?;
+                        if let Ok(state) = state {
+                            self.publish_scoped_shutdown(&row, state).await;
+                        }
+                        return Ok(());
+                    }
+                    _ = attempt.cancelled() => {
+                        session.shutdown_result().await.map_err(|_| anyhow::anyhow!("MCP session cleanup failed"))?;
+                        continue 'connection;
+                    }
+                    _ = publish => {},
+                }
+            } else {
+                self.persist_catalog_and_notify(&row, &catalog, false).await;
+            }
             let ready_state = if session.degraded_reason().is_some() {
                 DomainRuntimeState::Degraded
             } else {
@@ -2607,6 +2813,19 @@ impl McpService {
                         shutdown_service.audit(&row, "stopped", Some(catalog.catalog_version.as_str()), json!({})).await;
                         return Ok(());
                     }
+                    _ = async {
+                        match &app_execution {
+                            Some(execution) => execution.cancelled().await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        session.shutdown_result().await.map_err(|_| anyhow::anyhow!("MCP session cleanup failed"))?;
+                        self.publish_status(
+                            &row, DomainRuntimeState::Stopped, Some("App execution stopped".into()),
+                            None, 0, None, Some(catalog.catalog_version.clone()),
+                        ).await;
+                        continue 'connection;
+                    }
                     event = session.wait_for_event() => {
                         match event {
                             pioneer_mcp::McpSessionEvent::CatalogChanged => {
@@ -2627,7 +2846,7 @@ impl McpService {
                                                 "MCP catalog refreshed".to_owned(),
                                             )
                                         };
-                                        self.persist_catalog_and_notify(&row, &catalog).await;
+                                        self.persist_catalog_and_notify(&row, &catalog, app_execution.is_some()).await;
                                         self.publish_status(
                                             &row,
                                             state,
@@ -2671,6 +2890,9 @@ impl McpService {
                                 )
                                 .await;
                                 session.shutdown_result().await.map_err(|_| anyhow::anyhow!("MCP session cleanup failed"))?;
+                                if app_execution.as_ref().is_some_and(|execution| execution.is_cancelled()) {
+                                    continue 'connection;
+                                }
                                 let delay=self.inner.retry_policy.delay_secs(retry_attempt);
                                 retry_attempt=retry_attempt.saturating_add(1);
                                 tokio::select!{final_state=&mut shutdown_rx=>{if let Ok(state)=final_state{self.publish_scoped_shutdown(&row, state).await;}return Ok(());},_=sleep(Duration::from_secs(delay))=>{}}
@@ -2728,9 +2950,38 @@ impl McpService {
                                 continue;
                             }
                         };
+                        if command.cancellation.is_cancelled() {
+                            continue;
+                        }
+                        let _app_hold = match command.app.as_ref() {
+                            Some(app) => match app.hold.upgrade() {
+                                Some(hold) => Some(hold),
+                                None => continue,
+                            },
+                            None => None,
+                        };
+                        if app_execution.as_ref().is_some_and(|execution| execution.is_cancelled()) {
+                            let _ = command.response_tx.send(Err(McpRuntimeError::failed("App execution changed during dispatch")));
+                            continue;
+                        }
+                        // Frozen identity includes the catalogue version. Check the
+                        // connected session even if the host looked ready at admission.
+                        if command.app.as_ref().is_some_and(|app| {
+                            app.admitted_catalog != session.initial_catalog().catalog_version
+                        })
+                        {
+                            let _ = command.response_tx.send(Err(McpRuntimeError::failed("App MCP catalog changed during wake")));
+                            continue;
+                        }
                         let raw_tool_name = command.request.raw_tool_name.clone();
                         let arguments = command.request.arguments.clone();
                         let caller = if installation.is_pioneer() {
+                            if !self.inner.crud_store.plugin_turn_child_available(
+                                &command.request.turn_id, "mcp", &installation_id, &command.request.workspace_id,
+                            ).await.unwrap_or(false) {
+                                let _ = command.response_tx.send(Err(McpRuntimeError::failed("App MCP selection is no longer available")));
+                                continue;
+                            }
                             match self.pioneer_mcp_caller(&command.request).await {
                                 Ok(caller) => Some(caller),
                                 Err(error) => { let _ = command.response_tx.send(Err(error)); continue; }
@@ -2896,7 +3147,8 @@ impl McpService {
         &self,
         row: &McpServerInstallationRecord,
         catalog: &McpCatalogSnapshot,
-    ) {
+        notify_idle_gate: bool,
+    ) -> bool {
         let existing = self
             .runtime_store()
             .find_mcp_server_catalog_snapshot(catalog.server_installation_id.as_str())
@@ -2929,7 +3181,12 @@ impl McpService {
                 error = %format!("{error:#}"),
                 "failed to persist MCP catalog snapshot"
             );
-            return;
+            return false;
+        }
+        // A previous write could have committed before returning an error.
+        // Notify the idle gate after a confirmed write even on that replay.
+        if notify_idle_gate {
+            self.inner.catalog_publication.send_replace(());
         }
         self.audit(
             row,
@@ -2945,7 +3202,7 @@ impl McpService {
         .await;
 
         if !changed {
-            return;
+            return true;
         }
 
         let notification = McpServerCatalogChangedNotification {
@@ -2961,6 +3218,7 @@ impl McpService {
         };
         self.send_management_notification(events::MCP_SERVER_CATALOG_CHANGED, &notification)
             .await;
+        true
     }
 
     async fn audit(
@@ -3318,6 +3576,8 @@ impl TurnMcpRuntimeView for McpService {
             .filter(|snapshot| {
                 snapshot.scope_kind == DomainScopeKind::Workspace
                     && snapshot.scope_key == workspace_id
+                    && snapshot.runtime_generation != 0
+                    && snapshot.fingerprint == row.fingerprint
             })
             .ok_or_else(|| {
                 TurnMcpInvocationError::new(
@@ -3325,7 +3585,11 @@ impl TurnMcpRuntimeView for McpService {
                     "frozen MCP runtime is unavailable",
                 )
             })?;
-        if !snapshot.state.live() {
+        if !snapshot.state.live()
+            && !self
+                .has_admitted_suspended_catalog(&binding.server_installation_id, &row, &snapshot)
+                .await
+        {
             return Err(TurnMcpInvocationError::new(
                 TurnMcpInvocationErrorCode::RuntimeNotLive,
                 "frozen MCP runtime is not live",
@@ -8802,6 +9066,7 @@ mod tests {
             assert!(revision > 0);
             let (response_tx, response_rx) = oneshot::channel();
             tx.send(McpServerCommand::Tool(McpServerCallCommand {
+                app: None,
                 request: pioneer_tools::McpToolCallRequest {
                     workspace_id: workspace.clone(),
                     turn_id: "test-turn".into(),
@@ -9177,6 +9442,7 @@ mod tests {
                 };
                 let (response_tx, response) = oneshot::channel();
                 tx.send(McpServerCommand::Tool(McpServerCallCommand {
+                    app: None,
                     request: pioneer_tools::McpToolCallRequest {
                         workspace_id: workspace.clone(),
                         turn_id: "test-turn".into(),
@@ -9567,6 +9833,7 @@ mod tests {
             };
             let (response_tx, response) = oneshot::channel();
             tx.send(McpServerCommand::Tool(McpServerCallCommand {
+                app: None,
                 request: pioneer_tools::McpToolCallRequest {
                     workspace_id: workspace.clone(),
                     turn_id: "test-turn".into(),

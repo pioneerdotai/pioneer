@@ -12,6 +12,12 @@
     "app_id": {
       "type": "string"
     },
+    "auto_unload": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "enabled": {
       "type": "boolean"
     },

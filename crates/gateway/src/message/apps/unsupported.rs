@@ -22,6 +22,10 @@ impl AppRuntime {
         None
     }
 
+    pub(super) async fn is_stopping(&self, _: &str) -> bool {
+        false
+    }
+
     pub(crate) async fn status(&self, _: &str) -> RuntimeStatus {
         RuntimeStatus {
             state: "unavailable".into(),
@@ -37,12 +41,29 @@ impl AppRuntime {
     pub(crate) async fn upstream(
         &self,
         _: &str,
+        _: Option<&str>,
     ) -> Option<(std::net::SocketAddr, AuthSecretString, CancellationToken)> {
         None
     }
 }
 
 impl MessageProcessor {
+    pub(crate) fn app_runtime_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        tokio::sync::watch::channel(()).1
+    }
+    pub(in crate::message) async fn app_has_suspended_revision(
+        &self,
+        _: &pioneer_crud::PackageRecord,
+    ) -> bool {
+        false
+    }
+    pub(super) async fn admit_app_use_locked(
+        &self,
+        _: &pioneer_crud::PackageRecord,
+    ) -> anyhow::Result<Option<super::idle::AppActivityHold>> {
+        anyhow::bail!(APPS_UNSUPPORTED_HOST_PLATFORM)
+    }
+
     pub(crate) async fn start_app_runtimes(&self) {}
     pub(crate) async fn shutdown_app_runtimes(&self) {}
     pub(in crate::message) async fn start_committed_app(

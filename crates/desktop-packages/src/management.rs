@@ -44,6 +44,7 @@ mod restore_tests {
             metadata: Default::default(),
             enabled: true,
             allow_implicit_invocation: false,
+            auto_unload: None,
             state: "installed".into(),
             revision: 4,
             status: "partial".into(),
@@ -185,6 +186,7 @@ impl PackageCatalogView {
                 expected_revision: plugin.revision,
                 enabled: !plugin.enabled,
                 allow_implicit_invocation: None,
+                auto_unload: None,
             },
             cx,
         );
@@ -199,10 +201,32 @@ impl PackageCatalogView {
                 expected_revision: plugin.revision,
                 enabled: plugin.enabled,
                 allow_implicit_invocation: Some(!plugin.allow_implicit_invocation),
+                auto_unload: None,
             },
             cx,
         );
     }
+    pub(super) fn set_auto_unload(
+        &mut self,
+        plugin: PluginItem,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy(cx) {
+            return;
+        }
+        self.send_intent(
+            PluginIntent::SetEnabled {
+                plugin_id: plugin.id,
+                expected_revision: plugin.revision,
+                enabled: plugin.enabled,
+                allow_implicit_invocation: None,
+                auto_unload: Some(enabled),
+            },
+            cx,
+        );
+    }
+
     pub(super) fn open_component(
         &mut self,
         plugin: &PluginItem,

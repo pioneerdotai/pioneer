@@ -67,7 +67,7 @@ impl MessageProcessor {
             (upstream.address, upstream.credential, upstream.cancellation)
         } else {
             self.app_runtime
-                .upstream(&scope.app_id)
+                .upstream(&scope.app_id, Some(&scope.execution_id))
                 .await
                 .context("host.revoked")?
         };
