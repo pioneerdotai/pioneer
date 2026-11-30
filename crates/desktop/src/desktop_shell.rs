@@ -1,4 +1,5 @@
 //! Window composition through retained capability roots.
+use crate::app_context::MainAppContexts;
 use crate::desktop_navigation::*;
 use crate::{desktop_navigation::DesktopNavigationStore, shell_state::ShellStateStore};
 use crate::{settings::WindowThemePreference, window};
@@ -16,9 +17,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use pioneer_client::composer::{app_context::PendingAppContext, store::ComposerOperationKind};
 use pioneer_desktop_apps::{AppPlacement, AppThreadRequest};
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 struct DesktopUpdateApplyFailedNotification;
 
@@ -46,8 +46,7 @@ fn thread_view_target(
 pub(crate) struct DesktopShellView {
     thread: Option<(String, Entity<pioneer_desktop_thread::ThreadView>)>,
     thread_events: Option<Subscription>,
-    // Keep the attachment while the same composer draft is between mounts.
-    main_app_contexts: HashMap<String, PendingAppContext>,
+    main_app_contexts: MainAppContexts,
     floating_chats: Vec<crate::floating_chat::FloatingChatWindow>,
     workspaces: Option<Entity<pioneer_desktop_workspaces::WorkspaceNavigationView>>,
     _workspace_events: Subscription,
@@ -685,7 +684,7 @@ impl DesktopShellView {
         let mut view = Self {
             thread: None,
             thread_events: None,
-            main_app_contexts: HashMap::new(),
+            main_app_contexts: MainAppContexts::default(),
             floating_chats: Vec::new(),
             workspaces: Some(workspaces),
             _workspace_events: workspace_events,
@@ -764,9 +763,7 @@ impl DesktopShellView {
             let runtime = cx.global::<crate::client_runtime::DesktopRuntimeCoordinator>();
             (runtime.core(), runtime.registrar())
         };
-        self.main_app_contexts.retain(|key, context| {
-            context.is_current_for(&client, key) && context.state().attachment().is_some()
-        });
+        self.main_app_contexts.retain_current(&client);
         let target = thread_view_target(&self.navigation, &client, window.is_window_active());
         if self.thread.as_ref().map(|(id, _)| id) == target.as_ref() {
             if let Some((_, thread)) = &self.thread
@@ -783,8 +780,7 @@ impl DesktopShellView {
         let Some(config) = thread_view_config(client, registrar, thread_id.clone()) else {
             return;
         };
-        let config =
-            config.with_pending_app_context(self.main_app_contexts.get(&thread_id).cloned());
+        let config = config.with_pending_app_context(self.main_app_contexts.for_mount(&thread_id));
         let thread = pioneer_desktop_thread::ThreadView::new(config, window, cx);
         self.thread_events = Some(cx.subscribe_in(
             &thread,
@@ -921,42 +917,17 @@ impl DesktopShellView {
         {
             return Err("host.thread_unavailable");
         }
-        let draft = client
-            .composer_snapshot(thread_id)
-            .filter(|draft| {
-                // A pending operation can replace this draft before the new
-                // context can be used. File and media selection preserve it.
-                draft.message_edit().is_none()
-                    && !draft.operation().is_some_and(|operation| {
-                        operation.pending()
-                            && !matches!(
-                                operation.kind,
-                                ComposerOperationKind::PickFiles | ComposerOperationKind::PickMedia
-                            )
-                    })
-            })
-            .ok_or("host.thread_unavailable")?;
-        if let Some(previous) = self.main_app_contexts.get(thread_id) {
-            previous.reconcile(&client);
-            if previous.state().blocks_send() {
-                return Err("host.thread_unavailable");
-            }
-        }
-        let context = PendingAppContext::for_draft(
-            request.source,
+        let context = self.main_app_contexts.attach(
+            &client,
             thread_id,
-            draft.draft_id(),
+            request.source,
             request.authorization,
             auth.principal.id,
-        );
-        if !context.is_current_for(&client, thread_id) {
-            return Err("host.app_view_unavailable");
-        }
+        )?;
         thread.update(cx, |thread, cx| {
-            thread.set_pending_app_context(Some(context.clone()), cx);
+            thread.set_pending_app_context(Some(context), cx);
             thread.focus_composer(window, cx);
         });
-        self.main_app_contexts.insert(thread_id.clone(), context);
         cx.notify();
         Ok(())
     }
@@ -1498,10 +1469,6 @@ impl RenderOnce for DesktopBody {
     }
 }
 
-#[cfg(test)]
-#[path = "shell_context_tests.rs"]
-mod context_tests;
-
 pub(crate) fn workspace_navigation_config(
     client: Arc<pioneer_client::core::ClientCore>,
     registrar: Arc<dyn pioneer_desktop_foundation::ClientBindingRegistrar>,
@@ -1553,3 +1520,7 @@ pub(crate) fn thread_view_config(
         .with_api_provider_title(pioneer_desktop_providers::api_provider_title),
     )
 }
+
+#[cfg(test)]
+#[path = "shell_context_tests.rs"]
+mod context_tests;

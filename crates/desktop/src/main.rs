@@ -4,6 +4,7 @@ extern crate rust_i18n;
 
 i18n!("locales", fallback = "en");
 
+mod app_context;
 #[cfg(test)]
 #[path = "../tests/desktop_architecture.rs"]
 mod architecture_tests;

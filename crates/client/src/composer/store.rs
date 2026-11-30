@@ -2741,18 +2741,24 @@ mod tests {
                 &ClientMutationAuthority { _private: () },
                 scope,
                 ClientRevisions::new(
-                    DomainRevision::new(10),
-                    PresentationRevision::new(10),
+                    DomainRevision::new(1),
+                    PresentationRevision::new(1),
                     ContentRevision::ZERO,
-                    ScopedRevision::new(10),
+                    ScopedRevision::new(1),
                 ),
                 Arc::new(serde_json::Value::Null),
                 vec![],
             )
         };
         for scope in &scopes[1..] {
-            publish(scope.clone());
-            assert!(core.snapshot(scope).is_some());
+            assert_eq!(
+                publish(scope.clone()).outcome(),
+                ClientTransitionOutcome::Changed
+            );
+            assert!(
+                core.snapshot(scope).is_some(),
+                "missing publication for {scope:?}"
+            );
         }
         core.release_composer_surface(surface);
         for scope in &scopes {

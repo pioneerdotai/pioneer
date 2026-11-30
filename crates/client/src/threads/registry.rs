@@ -14184,9 +14184,12 @@ mod tests {
             core.thread_workspace_draft("ws").as_deref(),
             Some(id.as_str())
         );
-        let snapshot = core.thread_snapshot(&id).unwrap();
+        let before = core.thread_snapshot(&id).unwrap();
         assert!(core.promote_thread(&id));
-        assert!(Arc::ptr_eq(&snapshot, &core.thread_snapshot(&id).unwrap()));
+        let after = core.thread_snapshot(&id).unwrap();
+        assert_eq!(after.draft_thread_id, None);
+        assert_eq!(after.timeline_revision(), before.timeline_revision());
+        assert!(Arc::ptr_eq(&before.coordinator(), &after.coordinator()));
         assert!(core.thread_workspace_draft("ws").is_none());
         assert!(!core.thread_start_snapshot().in_progress);
     }
@@ -17003,11 +17006,13 @@ mod tests {
         core.enqueue_thread_resume("draft".into()).unwrap();
         let before = core.thread_snapshot("draft").unwrap();
         assert!(core.promote_thread("draft"));
+        let after = core.thread_snapshot("draft").unwrap();
+        assert_eq!(after.draft_thread_id, None);
+        assert_eq!(after.timeline_revision(), before.timeline_revision());
+        assert!(Arc::ptr_eq(&before.coordinator(), &after.coordinator()));
+
         assert!(!core.promote_thread("draft"));
-        assert!(Arc::ptr_eq(
-            &before,
-            &core.thread_snapshot("draft").unwrap()
-        ));
+        assert!(Arc::ptr_eq(&after, &core.thread_snapshot("draft").unwrap()));
         assert!(core.thread_workspace_draft("ws").is_none());
         assert_eq!(core.take_thread_resume().as_deref(), Some("draft"));
         assert!(core.take_thread_resume().is_none());
