@@ -5,6 +5,7 @@
 //! snapshot handles. Shell adapters may retain those handles, but cannot mint
 //! revisions or feed publications back as commands.
 
+use crate::composer::store::ComposerSurface;
 use std::{
     any::Any,
     collections::{HashMap, VecDeque},
@@ -1036,6 +1037,8 @@ struct ClientPartitions {
     change_sequence: ClientChangeSequence,
     latest_change_sequence: Option<ClientChangeSequence>,
     publications: HashMap<ClientScope, Arc<ClientSnapshot>>,
+    // A closing surface can publish cancellations until its scopes are removed.
+    composer_surfaces: HashMap<ComposerSurface, bool>,
     demands: HashMap<ClientScope, DemandState>,
     operations: HashMap<ClientOperationId, OperationState>,
     journal_observer: Option<pioneer_observability::queues::QueueObserver>,
@@ -1150,7 +1153,7 @@ pub struct ClientCore {
     >,
     pub(crate) presentation_observer: pioneer_observability::queues::QueueObserver,
     presentation_task: Mutex<Option<std::thread::JoinHandle<()>>>,
-    pub(crate) thread_registry: Mutex<crate::threads::registry::ThreadRegistry>,
+    pub(crate) thread_registry: Arc<Mutex<crate::threads::registry::ThreadRegistry>>,
     pub(crate) timeline_started: std::time::Instant,
     pub(crate) identity_authorization:
         Mutex<crate::gateway::identity_authorization::IdentityAuthorizationStore>,
@@ -1438,7 +1441,7 @@ impl ClientCore {
             workspace_controller: Mutex::default(),
             task_notifications: Mutex::default(),
             transport_runtime: ClientRuntime::new(),
-            thread_registry: Mutex::default(),
+            thread_registry: Arc::default(),
             timeline_started: std::time::Instant::now(),
             thread_request_sender: Mutex::default(),
             thread_request_task: Mutex::default(),
@@ -2893,6 +2896,44 @@ impl ClientCore {
         }
     }
 
+    pub fn create_composer_surface(&self) -> ComposerSurface {
+        let surface = ComposerSurface::new();
+        self.partitions
+            .lock()
+            .expect("client partitions poisoned")
+            .composer_surfaces
+            .insert(surface, true);
+        surface
+    }
+
+    pub(crate) fn composer_surface_is_open(&self, surface: Option<ComposerSurface>) -> bool {
+        surface.is_none_or(|surface| {
+            self.partitions
+                .lock()
+                .expect("client partitions poisoned")
+                .composer_surfaces
+                .get(&surface)
+                == Some(&true)
+        })
+    }
+
+    pub(crate) fn begin_composer_surface_release(&self, surface: ComposerSurface) -> bool {
+        let mut partitions = self.partitions.lock().expect("client partitions poisoned");
+        partitions
+            .composer_surfaces
+            .get_mut(&surface)
+            .is_some_and(|open| std::mem::replace(open, false))
+    }
+
+    pub(crate) fn finish_composer_surface_release(&self, surface: ComposerSurface) {
+        let mut partitions = self.partitions.lock().expect("client partitions poisoned");
+        let owns = |scope: &ClientScope| ComposerSurface::for_scope(scope) == Some(surface);
+        partitions.composer_surfaces.remove(&surface);
+        partitions.publications.retain(|scope, _| !owns(scope));
+        partitions.demands.retain(|scope, _| !owns(scope));
+        partitions.prune_change_journal();
+    }
+
     pub fn snapshot(&self, scope: &ClientScope) -> Option<ClientPublicationReference> {
         self.partitions
             .lock()
@@ -3102,6 +3143,12 @@ impl ClientCore {
                 demand,
                 generation,
             } => match partitions.demands.get(&scope) {
+                _ if ComposerSurface::for_scope(&scope).is_some_and(|surface| {
+                    partitions.composer_surfaces.get(&surface) != Some(&true)
+                }) =>
+                {
+                    ClientTransitionOutcome::Rejected
+                }
                 Some(current) if current.generation > generation => ClientTransitionOutcome::Stale,
                 Some(current) if current.generation == generation && current.demand == demand => {
                     ClientTransitionOutcome::Noop
@@ -3381,6 +3428,11 @@ impl ClientCore {
 
             let mut changed_drafts = Vec::new();
             for draft in drafts {
+                if ComposerSurface::for_scope(&draft.scope)
+                    .is_some_and(|surface| !partitions.composer_surfaces.contains_key(&surface))
+                {
+                    continue;
+                }
                 match partitions.publications.get(&draft.scope) {
                     Some(current) => {
                         let current_revisions = current.revisions();
@@ -3689,7 +3741,7 @@ impl ClientCore {
                 .thread_registry
                 .lock()
                 .expect("thread registry poisoned");
-            registry.fence_presentations(principal.clone());
+            registry.fence_presentations(principal.clone(), reset_session);
             registry.restrict_settings_navigation(
                 projections
                     .capabilities

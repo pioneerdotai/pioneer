@@ -148,7 +148,7 @@ impl ThreadFilePort for DesktopThreadFilePort {
         plan: ComposerOperationPlan,
         cx: &mut App,
     ) -> Task<ComposerOperationCompletion> {
-        if presentation.thread_id() != plan.identity.thread_id
+        if presentation.thread_id() != plan.identity.target_thread_id()
             || self.client.composer_operation_plan(&plan.identity).as_ref() != Some(&plan)
         {
             return Task::ready(ComposerOperationCompletion::Cancelled);

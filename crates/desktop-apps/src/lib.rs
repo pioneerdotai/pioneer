@@ -5,7 +5,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 use gpui_kit::component::{theme::ActiveTheme, *};
 use gpui_kit::{prelude::*, *};
 use gpui_webview::WebView;
-use pioneer_client::core::ClientCore;
+use pioneer_client::{apps::AppViewContextSource, core::ClientCore};
 use pioneer_observability::{app_startup::AppTrace, scenario::Outcome};
 use std::{sync::Arc, time::Duration};
 mod view_bridge;
@@ -19,7 +19,21 @@ pub enum AppViewEvent {
     Placement,
     Close,
 }
+/// A validated WebView request and the source view's current placement.
+pub struct AppThreadRequest {
+    pub source: AppViewContextSource,
+    pub thread_id: Option<String>,
+    pub authorization: u64,
+    pub exact_read: bool,
+    pub view_id: EntityId,
+    pub placement: AppPlacement,
+}
+
+type AppThreadOpener =
+    Box<dyn Fn(AppThreadRequest, &mut Window, &mut App) -> Result<(), &'static str>>;
+
 pub struct AppView {
+    open_thread: AppThreadOpener,
     client: Arc<ClientCore>,
     ticket: u64,
     placement: AppPlacement,
@@ -35,6 +49,7 @@ pub struct AppView {
     document_loaded: Arc<std::sync::atomic::AtomicBool>,
     page_ready: bool,
     host_requests: Option<Task<()>>,
+    pending_thread_lookups: usize,
     _poll: Option<Task<()>>,
     failed: bool,
     opening: Option<AppTrace>,
@@ -61,6 +76,7 @@ impl AppView {
         client: Arc<ClientCore>,
         workspace: String,
         app: String,
+        open_thread: AppThreadOpener,
         window: &mut Window,
         cx: &mut App,
     ) -> anyhow::Result<Entity<Self>> {
@@ -108,6 +124,7 @@ impl AppView {
                     cx.notify();
                 });
             Self {
+                open_thread,
                 client,
                 ticket,
                 placement: AppPlacement::Expanded,
@@ -123,6 +140,7 @@ impl AppView {
                 document_loaded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 page_ready: false,
                 host_requests: None,
+                pending_thread_lookups: 0,
                 _poll: Some(poll),
                 failed: false,
                 publication_wait: Some(opening.stage("desktop.wait_for_publication")),
@@ -161,6 +179,7 @@ impl AppView {
     }
     fn close(&mut self, cx: &mut Context<Self>) {
         self.hide(cx);
+        self.visible = false;
         self.host_requests.take();
         cx.emit(AppViewEvent::Close);
     }
@@ -178,9 +197,115 @@ impl AppView {
     }
     // Native IPC wakes this task immediately; view commands never wait for
     // the publication/theme refresh timer. Dropping the view cancels reception.
-    fn handle_view_request(&mut self, request: view_bridge::Request, cx: &mut Context<Self>) {
+    fn lookup_floating_thread(
+        &self,
+        request: &view_bridge::Request,
+        cx: &App,
+    ) -> Option<(u64, Result<Task<Result<(), &'static str>>, &'static str>)> {
+        let view_bridge::Command::OpenFloatingThread(Ok((Some(thread), _))) = request.command()
+        else {
+            return None;
+        };
+        let authorization = self.client.authorization_connection_generation();
+        let workspace = self
+            .client
+            .app_view_context_source(self.ticket)
+            .filter(|_| self.visible)?
+            .workspace_id;
+        if self
+            .client
+            .workspace_tree(&workspace)
+            .is_some_and(|tree| tree.snapshot().threads_by_id.contains_key(thread))
+        {
+            return None;
+        }
+        if self.pending_thread_lookups >= 16 {
+            return Some((authorization, Err("host.floating_thread_unavailable")));
+        }
+        let client = self.client.clone();
+        let thread = thread.clone();
+        let ticket = self.ticket;
+        let lookup =
+            cx.background_spawn(
+                async move { client.read_app_view_thread(ticket, &workspace, &thread) },
+            );
+        Some((authorization, Ok(lookup)))
+    }
+
+    fn handle_view_request(
+        &mut self,
+        request: view_bridge::Request,
+        lookup: Option<(u64, Result<(), &'static str>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lookup = if lookup.is_none()
+            && let Some((authorization, task)) = self.lookup_floating_thread(&request, cx)
+        {
+            match task {
+                Ok(task) => {
+                    self.pending_thread_lookups += 1;
+                    cx.spawn_in(window, async move |owner, cx| {
+                        let result = task.await;
+                        let _ = owner.update_in(cx, |view, window, cx| {
+                            view.pending_thread_lookups -= 1;
+                            view.handle_view_request(
+                                request,
+                                Some((authorization, result)),
+                                window,
+                                cx,
+                            );
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+                Err(error) => Some((authorization, Err(error))),
+            }
+        } else {
+            lookup
+        };
         match request.command() {
-            view_bridge::Command::SetPlacement(placement) => self.place(placement, cx),
+            view_bridge::Command::OpenFloatingThread(options) => {
+                let result = (|| {
+                    let (thread, context) = options.as_ref().map_err(|_| "host.invalid_context")?;
+                    let authorization = self.client.authorization_connection_generation();
+                    if let Some((expected, result)) = lookup {
+                        if expected != authorization {
+                            return Err("host.app_view_unavailable");
+                        }
+                        result?;
+                    }
+                    let mut source = self
+                        .client
+                        .app_view_context_source(self.ticket)
+                        .filter(|_| self.visible)
+                        .ok_or("host.app_view_unavailable")?;
+                    source.attachment.context = context.clone();
+                    if !source.attachment.is_valid() {
+                        return Err("host.invalid_context");
+                    }
+                    (self.open_thread)(
+                        AppThreadRequest {
+                            source,
+                            thread_id: thread.clone(),
+                            authorization,
+                            exact_read: lookup.is_some(),
+                            view_id: cx.entity_id(),
+                            placement: self.placement,
+                        },
+                        window,
+                        cx,
+                    )
+                })();
+                if let (Some(view), Some(publication)) = (&self.webview, &self.publication) {
+                    let response =
+                        request.floating_thread_response(publication.development, result);
+                    let _ = view.read(cx).evaluate_script(&response);
+                }
+                return;
+            }
+            view_bridge::Command::SetPlacement(placement) => self.place(*placement, cx),
             view_bridge::Command::Close => {
                 self.close(cx);
                 return;
@@ -352,8 +477,8 @@ impl AppView {
                                 let closing =
                                     matches!(request.command(), view_bridge::Command::Close);
                                 if owner
-                                    .update_in(cx, |view, _, cx| {
-                                        view.handle_view_request(request, cx);
+                                    .update_in(cx, |view, window, cx| {
+                                        view.handle_view_request(request, None, window, cx);
                                     })
                                     .is_err()
                                     || closing

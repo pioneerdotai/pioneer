@@ -2,6 +2,7 @@
 use crate::composer::capabilities::{ComposerCapability, ComposerCapabilityKind};
 use pioneer_observability::{app_startup::AppTrace, scenario::Outcome};
 use pioneer_protocol::PluginsListResponse;
+pub use pioneer_protocol::{AppContextAttachment, AppContextData};
 
 impl crate::core::ClientCore {
     pub fn read_apps(&self, workspace: &str) -> anyhow::Result<PluginsListResponse> {
@@ -66,6 +67,13 @@ pub struct AppViewPublication {
     pub title: String,
     pub expires_at: Option<u64>,
 }
+
+pub struct AppViewContextSource {
+    pub workspace_id: String,
+    pub package_revision: i64,
+    pub attachment: AppContextAttachment,
+}
+
 struct ViewEntry {
     stop: Option<std::sync::mpsc::SyncSender<()>>,
     updates: tokio::sync::watch::Sender<()>,
@@ -250,6 +258,93 @@ impl crate::core::ClientCore {
         }
         Some(entry.publication.clone())
     }
+    pub fn app_view_context_source(&self, ticket: u64) -> Option<AppViewContextSource> {
+        let epoch = self.provider_runtime_epoch();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        let views = self.app_views.lock().unwrap();
+        let entry = views.entries.get(&ticket)?;
+        if entry.closed
+            || entry.epoch != epoch
+            || entry.publication.state != "ready"
+            || entry
+                .publication
+                .expires_at
+                .is_none_or(|expiry| expiry <= now)
+        {
+            return None;
+        }
+        let mut app_name: String = entry
+            .publication
+            .title
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(160)
+            .collect();
+        if app_name.is_empty() {
+            app_name.clone_from(&entry.app);
+        }
+        Some(AppViewContextSource {
+            workspace_id: entry.workspace.clone(),
+            package_revision: entry.package_revision?,
+            attachment: AppContextAttachment {
+                app_id: entry.app.clone(),
+                app_name,
+                context: None,
+            },
+        })
+    }
+
+    /// Read an explicit app target independently of the bounded navigation tree.
+    pub fn read_app_view_thread(
+        &self,
+        ticket: u64,
+        workspace: &str,
+        thread: &str,
+    ) -> Result<(), &'static str> {
+        let epoch = self.provider_runtime_epoch();
+        let Some(connection) = epoch.2 else {
+            return Err("host.app_view_unavailable");
+        };
+        if !self
+            .app_view_context_source(ticket)
+            .is_some_and(|source| source.workspace_id == workspace)
+        {
+            return Err("host.app_view_unavailable");
+        }
+        let sender = self
+            .transport_runtime()
+            .ws_command_sender()
+            .requests_for_connection(connection);
+        let budget = crate::rpc::RequestBudget::new(
+            std::time::Instant::now() + std::time::Duration::from_secs(4),
+        );
+        let result = crate::transport::ws::command_sender::thread_get(
+            &budget.bind(sender),
+            pioneer_protocol::ThreadGetParams {
+                thread_id: thread.into(),
+            },
+        );
+        if self.provider_runtime_epoch() != epoch
+            || !self
+                .app_view_context_source(ticket)
+                .is_some_and(|source| source.workspace_id == workspace)
+        {
+            return Err("host.app_view_unavailable");
+        }
+        match result {
+            Ok(response)
+                if response.thread.id == thread && response.thread.workspace_id == workspace =>
+            {
+                Ok(())
+            }
+            _ => Err("host.thread_unavailable"),
+        }
+    }
+
     pub fn app_view_updates(&self, ticket: u64) -> Option<tokio::sync::watch::Receiver<()>> {
         let views = self.app_views.lock().unwrap();
         let mut updates = views.entries.get(&ticket)?.updates.subscribe();

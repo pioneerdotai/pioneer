@@ -131,6 +131,8 @@
 "chat.composer.placeholder" = "Nachricht schreiben"
 "chat.composer.reply.cancel" = "Antwort abbrechen"
 "chat.composer.send_failed" = "Beim Senden ist ein Fehler aufgetreten. Prüfen Sie den Chat vor einem erneuten Versuch."
+"chat.composer.remove_app_context" = "App-Kontext entfernen"
+"chat.composer.app_context_unconfirmed" = "Der Versand wurde nicht bestätigt. Prüfe den Thread, bevor du erneut sendest."
 "chat.composer.steer_cli_runtime" = "An laufenden CLI-Turn senden"
 "chat.composer.stop_reason" = "Turn vom Benutzer abgebrochen"
 "chat.composer.voice.desktop_hold_prompt" = "Außerhalb des Kreises loslassen, um abzubrechen"

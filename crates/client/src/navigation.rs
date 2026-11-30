@@ -129,6 +129,28 @@ impl ClientNavigationState {
         projected.apply(NavigationIntent::Navigate { destination });
         projected
     }
+    /// Projects a thread surface with its own selection in the current workspace.
+    pub fn with_thread_selection(
+        &self,
+        thread_id: Option<String>,
+        draft: Option<String>,
+        document: Option<crate::agents_doc::scope::AgentsDocEditorScope>,
+    ) -> Self {
+        let Some(workspace) = self.workspace_id.clone() else {
+            return Self::default();
+        };
+        let mut projected = Self::default();
+        projected.workspace_id = Some(workspace.clone());
+        projected.active_thread_id = thread_id;
+        if let Some(scope) = document.filter(|scope| scope.workspace_id() == workspace) {
+            projected.apply(NavigationIntent::OpenAgentsDocument { scope });
+        }
+        if let Some(draft) = draft {
+            projected.drafts.insert(workspace, draft);
+        }
+        projected
+    }
+
     pub fn destination(&self) -> &SemanticDestination {
         &self.destination
     }

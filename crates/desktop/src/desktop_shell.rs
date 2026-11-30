@@ -1,4 +1,5 @@
 //! Window composition through retained capability roots.
+use crate::app_context::MainAppContexts;
 use crate::desktop_navigation::*;
 use crate::{desktop_navigation::DesktopNavigationStore, shell_state::ShellStateStore};
 use crate::{settings::WindowThemePreference, window};
@@ -16,6 +17,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
+use pioneer_desktop_apps::{AppPlacement, AppThreadRequest};
 use std::sync::Arc;
 
 struct DesktopUpdateApplyFailedNotification;
@@ -44,6 +46,8 @@ fn thread_view_target(
 pub(crate) struct DesktopShellView {
     thread: Option<(String, Entity<pioneer_desktop_thread::ThreadView>)>,
     thread_events: Option<Subscription>,
+    main_app_contexts: MainAppContexts,
+    floating_chats: Vec<crate::floating_chat::FloatingChatWindow>,
     workspaces: Option<Entity<pioneer_desktop_workspaces::WorkspaceNavigationView>>,
     _workspace_events: Subscription,
     _task_notification_events: Subscription,
@@ -249,7 +253,35 @@ impl DesktopShellView {
                 },
             );
     }
-    fn title_bar(&self, cx: &mut App) -> AnyElement {
+    fn open_floating_chat(
+        &mut self,
+        workspace_id: String,
+        thread_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let shell = cx.weak_entity();
+        let client = cx
+            .global::<crate::client_runtime::DesktopRuntimeCoordinator>()
+            .core();
+        let generation = client.authorization_connection_generation();
+        cx.defer(move |cx| {
+            let _ = shell.update(cx, |view, cx| {
+                if view.close_task.is_some()
+                    || client.authorization_connection_generation() != generation
+                {
+                    return;
+                }
+                let windows = cx.windows();
+                view.floating_chats
+                    .retain(|chat| windows.contains(&chat.handle));
+                if let Some(chat) = crate::floating_chat::open(workspace_id, thread_id, cx) {
+                    view.floating_chats.push(chat);
+                }
+            });
+        });
+    }
+
+    fn title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let invitation_active = self.navigation.snapshot().window_route()
             == crate::desktop_navigation::WindowRoute::InvitationJoin;
 
@@ -544,30 +576,7 @@ impl DesktopShellView {
             let view = cx.new(|cx| pioneer_desktop_update::DesktopUpdateView::new(config, cx));
             view
         });
-        let workspace_config = pioneer_desktop_workspaces::WorkspaceNavigationConfig::new(
-            client.clone(),
-            registrar.clone(),
-            |workspace, cx| {
-                crate::state::thread_folders_expanded_for_workspace(cx, Some(workspace))
-            },
-            |workspace, expansion, cx| {
-                let _ = crate::state::set_thread_folders_expanded_for_workspace(
-                    cx, workspace, expansion,
-                );
-            },
-            |builder, window, cx| {
-                window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx))
-            },
-            |builder, window, cx| {
-                window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx))
-            },
-            |builder, window, cx| {
-                window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx))
-            },
-            |builder, window, cx| {
-                window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx))
-            },
-        );
+        let workspace_config = workspace_navigation_config(client.clone(), registrar.clone());
         let workspaces = cx.new(|cx| {
             pioneer_desktop_workspaces::WorkspaceNavigationView::new(workspace_config, cx)
         });
@@ -578,6 +587,10 @@ impl DesktopShellView {
                 pioneer_desktop_workspaces::WorkspaceNavigationEvent::OpenThread { .. } => {
                     view.mount_thread(window, cx)
                 }
+                pioneer_desktop_workspaces::WorkspaceNavigationEvent::OpenThreadInWindow {
+                    workspace_id,
+                    thread_id,
+                } => view.open_floating_chat(workspace_id.clone(), thread_id.clone(), cx),
                 pioneer_desktop_workspaces::WorkspaceNavigationEvent::OpenAgentsDocument {
                     scope,
                 } => view.open_agents_document(scope.clone(), window, cx),
@@ -671,6 +684,8 @@ impl DesktopShellView {
         let mut view = Self {
             thread: None,
             thread_events: None,
+            main_app_contexts: MainAppContexts::default(),
+            floating_chats: Vec::new(),
             workspaces: Some(workspaces),
             _workspace_events: workspace_events,
             _task_notification_events: task_notification_events,
@@ -740,10 +755,15 @@ impl DesktopShellView {
                 )
             });
         }
+        self.mount_thread_view(visible, window, cx);
+    }
+
+    fn mount_thread_view(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (client, registrar) = {
             let runtime = cx.global::<crate::client_runtime::DesktopRuntimeCoordinator>();
             (runtime.core(), runtime.registrar())
         };
+        self.main_app_contexts.retain_current(&client);
         let target = thread_view_target(&self.navigation, &client, window.is_window_active());
         if self.thread.as_ref().map(|(id, _)| id) == target.as_ref() {
             if let Some((_, thread)) = &self.thread
@@ -757,23 +777,10 @@ impl DesktopShellView {
         let Some(thread_id) = target.filter(|_| visible) else {
             return;
         };
-        let Ok(runtime_root) = crate::state::runtime_home_dir() else {
+        let Some(config) = thread_view_config(client, registrar, thread_id.clone()) else {
             return;
         };
-        let config = pioneer_desktop_thread::ThreadViewConfig::new(
-            client.clone(),
-            thread_id.to_owned(),
-            registrar,
-            Arc::new(crate::thread_platform::DesktopThreadFilePort::new(
-                client.clone(),
-                pioneer_client::platform::ClientPath::new(runtime_root),
-            )),
-            Arc::new(crate::audio::thread_port::DesktopThreadAudioPort::new(
-                client,
-            )),
-            Arc::new(crate::thread_platform::DesktopThreadExternalNavigationPort),
-        )
-        .with_api_provider_title(pioneer_desktop_providers::api_provider_title);
+        let config = config.with_pending_app_context(self.main_app_contexts.for_mount(&thread_id));
         let thread = pioneer_desktop_thread::ThreadView::new(config, window, cx);
         self.thread_events = Some(cx.subscribe_in(
             &thread,
@@ -835,6 +842,96 @@ impl DesktopShellView {
             update.update(cx, |view, cx| view.check(window, cx));
         }
     }
+    fn open_thread_from_app(
+        &mut self,
+        request: AppThreadRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if self.close_task.is_some()
+            || self.app_view.as_ref().map(Entity::entity_id) != Some(request.view_id)
+        {
+            return Err("host.app_view_unavailable");
+        }
+        if request.thread_id.is_none()
+            && matches!(
+                request.placement,
+                AppPlacement::Right | AppPlacement::Bottom
+            )
+        {
+            crate::client_runtime::DesktopRuntimeCoordinator::deliver_pending(cx);
+            if self.navigation.is_visible(MainRoute::Threads) {
+                return self.attach_to_main_thread(request, window, cx);
+            }
+        }
+
+        let windows = cx.windows();
+        self.floating_chats
+            .retain(|chat| windows.contains(&chat.handle));
+        crate::floating_chat::open_from_app(
+            request.source,
+            request.thread_id,
+            request.authorization,
+            request.exact_read,
+            &mut self.floating_chats,
+            cx,
+        )
+    }
+
+    fn attach_to_main_thread(
+        &mut self,
+        request: AppThreadRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let client = cx
+            .global::<crate::client_runtime::DesktopRuntimeCoordinator>()
+            .core();
+        let route = self.navigation.snapshot();
+        let current = client.navigation_snapshot();
+        let workspace = request.source.workspace_id.as_str();
+        let auth = client.current_auth().ok_or("host.app_view_unavailable")?;
+        if client.authorization_connection_generation() != request.authorization
+            || route.navigation().workspace_id() != Some(workspace)
+            || current.workspace_id() != Some(workspace)
+            || current.active_thread_id() != route.navigation().active_thread_id()
+            || current.destination() != route.navigation().destination()
+            || (request.placement == AppPlacement::Right
+                && !pioneer_desktop_thread::ThreadView::window_app_panel_visible(window, cx))
+        {
+            return Err("host.app_view_unavailable");
+        }
+
+        // The requesting AppView is being updated. Mount the normal target
+        // without reading or updating that AppView again.
+        self.mount_thread_view(true, window, cx);
+        let (thread_id, thread) = self.thread.as_ref().ok_or("host.thread_unavailable")?;
+        let current = client.navigation_snapshot();
+        let current_target = current
+            .active_thread_id()
+            .or_else(|| current.draft(workspace))
+            .map(str::to_owned)
+            .or_else(|| client.thread_start_snapshot().pending_thread_id);
+        if current.destination() != route.navigation().destination()
+            || current_target.as_ref() != Some(thread_id)
+        {
+            return Err("host.thread_unavailable");
+        }
+        let context = self.main_app_contexts.attach(
+            &client,
+            thread_id,
+            request.source,
+            request.authorization,
+            auth.principal.id,
+        )?;
+        thread.update(cx, |thread, cx| {
+            thread.set_pending_app_context(Some(context), cx);
+            thread.focus_composer(window, cx);
+        });
+        cx.notify();
+        Ok(())
+    }
+
     fn open_app_view(
         &mut self,
         workspace: String,
@@ -852,7 +949,16 @@ impl DesktopShellView {
         let client = cx
             .global::<crate::client_runtime::DesktopRuntimeCoordinator>()
             .core();
-        let Ok(view) = pioneer_desktop_apps::AppView::new(client, workspace, app, window, cx)
+        let shell = cx.weak_entity();
+        let open_thread = Box::new(move |request, window: &mut Window, cx: &mut App| {
+            shell
+                .update(cx, |view, cx| {
+                    view.open_thread_from_app(request, window, cx)
+                })
+                .unwrap_or(Err("host.app_view_unavailable"))
+        });
+        let Ok(view) =
+            pioneer_desktop_apps::AppView::new(client, workspace, app, open_thread, window, cx)
         else {
             return;
         };
@@ -890,14 +996,7 @@ impl DesktopShellView {
                         window, bottom, height, cx,
                     );
                 }
-                let expanded = shell.app_view.as_ref().is_some_and(|view| {
-                    view.read(cx).placement() == pioneer_desktop_apps::AppPlacement::Expanded
-                });
-                if let Some((_, thread)) = &shell.thread {
-                    let visible =
-                        !expanded && shell.navigation.snapshot().route() == MainRoute::Threads;
-                    thread.update(cx, |thread, cx| thread.set_visible(visible, window, cx));
-                }
+                shell.mount_thread(window, cx);
                 cx.notify();
             },
         ));
@@ -968,15 +1067,20 @@ impl DesktopShellView {
         if self.close_task.is_some() {
             return false;
         }
-        let last_window = cx.windows().len() == 1;
-        let scope = (!last_window)
+        let windows = cx.windows();
+        let closes_floating_chat = self
+            .floating_chats
+            .iter()
+            .any(|chat| windows.contains(&chat.handle));
+        let last_window = windows.len() == 1;
+        let scope = (!last_window && !closes_floating_chat)
             .then(|| {
                 self.agents_document
                     .as_ref()
                     .map(|editor| editor.read(cx).scope().clone())
             })
             .flatten();
-        if scope.is_none() && !last_window {
+        if scope.is_none() && !last_window && !closes_floating_chat {
             self.close(window, cx);
             return true;
         }
@@ -997,7 +1101,9 @@ impl DesktopShellView {
                             window.remove_window();
                         }
                         Ok(false) => {
-                            shell.request_close(window, cx);
+                            if shell.request_close(window, cx) {
+                                window.remove_window();
+                            }
                         }
                         Err(error) => shell.present_document_close_error(&error, window, cx),
                     }
@@ -1023,12 +1129,18 @@ impl DesktopShellView {
 
     pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_task.take();
+        for chat in self.floating_chats.drain(..) {
+            let _ = chat
+                .handle
+                .update(cx, |_, window, _| window.remove_window());
+        }
         window.close_all_dialogs(cx);
         window.close_sheet(cx);
         self.layout
             .update(cx, |layout, cx| layout.persist(window, cx));
         self.route_task.take();
         self.retire_thread(window, cx);
+        self.main_app_contexts.clear();
         self.identity_task.take();
         self.identity.take();
         self.gateway_switcher.take();
@@ -1355,6 +1467,58 @@ impl RenderOnce for DesktopBody {
                     .child(self.bottom),
             )
     }
+}
+
+pub(crate) fn workspace_navigation_config(
+    client: Arc<pioneer_client::core::ClientCore>,
+    registrar: Arc<dyn pioneer_desktop_foundation::ClientBindingRegistrar>,
+) -> pioneer_desktop_workspaces::WorkspaceNavigationConfig {
+    pioneer_desktop_workspaces::WorkspaceNavigationConfig::new(
+        client,
+        registrar,
+        |workspace, cx| crate::state::thread_folders_expanded_for_workspace(cx, Some(workspace)),
+        |workspace, folder, expanded, cx| {
+            let _ = crate::state::set_thread_folder_expanded_for_workspace(
+                cx, workspace, folder, expanded,
+            );
+        },
+        |builder, window, cx| {
+            window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx))
+        },
+        |builder, window, cx| {
+            window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx))
+        },
+        |builder, window, cx| {
+            window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx))
+        },
+        |builder, window, cx| {
+            window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx))
+        },
+    )
+}
+
+pub(crate) fn thread_view_config(
+    client: Arc<pioneer_client::core::ClientCore>,
+    registrar: Arc<dyn pioneer_desktop_foundation::ClientBindingRegistrar>,
+    thread_id: String,
+) -> Option<pioneer_desktop_thread::ThreadViewConfig> {
+    let runtime_root = crate::state::runtime_home_dir().ok()?;
+    Some(
+        pioneer_desktop_thread::ThreadViewConfig::new(
+            client.clone(),
+            thread_id,
+            registrar,
+            Arc::new(crate::thread_platform::DesktopThreadFilePort::new(
+                client.clone(),
+                pioneer_client::platform::ClientPath::new(runtime_root),
+            )),
+            Arc::new(crate::audio::thread_port::DesktopThreadAudioPort::new(
+                client,
+            )),
+            Arc::new(crate::thread_platform::DesktopThreadExternalNavigationPort),
+        )
+        .with_api_provider_title(pioneer_desktop_providers::api_provider_title),
+    )
 }
 
 #[cfg(test)]

@@ -31,6 +31,52 @@ pub enum ComposerOperationKind {
     PickMedia,
 }
 
+/// Identifies a retained composition surface. The default surface uses the thread ID
+/// directly for compatibility with existing callers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ComposerSurface(u64);
+
+impl ComposerSurface {
+    pub(crate) fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(
+            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("composer surface identity exhausted"),
+        )
+    }
+
+    pub fn key(self, thread_id: &str) -> String {
+        format!("{}\0{thread_id}", self.0)
+    }
+
+    pub(crate) fn for_scope(scope: &ClientScope) -> Option<Self> {
+        match scope {
+            ClientScope::Composer { thread_id }
+            | ClientScope::ComposerCatalog { thread_id }
+            | ClientScope::ComposerModelPicker { thread_id } => {
+                composer_surface_id(thread_id).map(Self)
+            }
+            _ => None,
+        }
+    }
+
+    fn owns(self, key: &str) -> bool {
+        composer_surface_id(key) == Some(self.0)
+    }
+}
+
+fn composer_surface_id(key: &str) -> Option<u64> {
+    key.split_once('\0')?.0.parse().ok()
+}
+
+/// Resolve a composer key before accessing the thread registry or the Gateway.
+pub(crate) fn composer_target_thread(key: &str) -> &str {
+    key.split_once('\0')
+        .filter(|(surface, _)| surface.parse::<u64>().is_ok())
+        .map_or(key, |(_, thread)| thread)
+}
+
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ComposerOperationIdentity {
@@ -40,6 +86,10 @@ pub struct ComposerOperationIdentity {
 }
 
 impl ComposerOperationIdentity {
+    pub fn target_thread_id(&self) -> &str {
+        composer_target_thread(&self.thread_id)
+    }
+
     /// Local correlation only; this identifier is never exported.
     pub fn startup_observation_key(&self) -> String {
         format!(
@@ -435,7 +485,7 @@ pub(crate) struct ComposerStore {
     pub(super) catalog_suspended: BTreeSet<String>,
     pub(super) catalog_subscriptions: BTreeMap<String, usize>,
     pub(super) drafts: BTreeMap<String, Arc<ComposerPublication>>,
-    last_opened_thread: Option<String>,
+    last_opened_threads: BTreeMap<Option<u64>, String>,
     subscriptions: BTreeMap<String, usize>,
     pub(super) suspended: BTreeSet<String>,
     policies: BTreeMap<String, pioneer_protocol::AuthorizationExecutionDraftPolicyProjection>,
@@ -486,7 +536,7 @@ impl ComposerStore {
 
     pub(crate) fn clear(&mut self) {
         self.drafts.clear();
-        self.last_opened_thread = None;
+        self.last_opened_threads.clear();
         self.runtimes.clear();
         self.voice_readiness.clear();
         self.voice_sessions.clear();
@@ -507,14 +557,36 @@ impl ComposerStore {
 
 impl ClientCore {
     pub(crate) fn forget_revoked_composer(&self, thread: &str) {
+        for key in self.composer_keys_for_thread(thread) {
+            self.forget_composer_key(&key);
+        }
+    }
+
+    fn composer_keys_for_thread(&self, thread: &str) -> Vec<String> {
+        self.composer_store
+            .lock()
+            .expect("composer store poisoned")
+            .drafts
+            .keys()
+            .filter(|key| composer_target_thread(key) == thread)
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn observe_thread_composers(&self, thread: &str) {
+        for key in self.composer_keys_for_thread(thread) {
+            self.observe_composer_runtime(&key, None, false);
+        }
+    }
+
+    fn forget_composer_key(&self, thread: &str) {
         let mut store = self.composer_store.lock().expect("composer store poisoned");
         let Some(draft) = store.drafts.remove(thread) else {
             return;
         };
         store.policies.remove(thread);
-        if store.last_opened_thread.as_deref() == Some(thread) {
-            store.last_opened_thread = None;
-        }
+        store.suspended.remove(thread);
+        store.last_opened_threads.retain(|_, key| key != thread);
         let revision = draft
             .revision()
             .checked_add(1)
@@ -541,11 +613,11 @@ impl ClientCore {
         draft: DraftId,
     ) -> Option<(ClientTransition, bool)> {
         let workspace = self
-            .thread_coordinator_snapshot(thread)?
+            .thread_coordinator_snapshot(composer_target_thread(thread))?
             .workspace_id
             .clone();
         let snapshot = self
-            .thread_capability_snapshot(thread)
+            .thread_capability_snapshot(composer_target_thread(thread))
             .and_then(|p| p.snapshot.clone())
             .or_else(|| self.authorization_snapshot(Some(&workspace), None))?;
         let workspace = snapshot
@@ -690,6 +762,9 @@ impl ClientCore {
         };
         let identity = {
             let mut owner = self.composer_store.lock().expect("composer store poisoned");
+            if !self.composer_surface_is_open(ComposerSurface::for_scope(scope)) {
+                return;
+            }
             let count = owner.subscriptions.entry(thread_id.clone()).or_default();
             if added {
                 *count += 1;
@@ -704,6 +779,9 @@ impl ClientCore {
                 return;
             }
             owner.subscriptions.remove(thread_id);
+            if composer_surface_id(thread_id).is_some() && !owner.drafts.contains_key(thread_id) {
+                return;
+            }
             owner.suspended.insert(thread_id.clone());
             owner.drafts.get(thread_id).and_then(|input| {
                 input
@@ -732,6 +810,9 @@ impl ClientCore {
         };
         let identity = {
             let mut owner = self.composer_store.lock().expect("composer store poisoned");
+            if !self.composer_surface_is_open(ComposerSurface::for_scope(scope)) {
+                return;
+            }
             if demand != crate::core::ClientDemand::Suspended {
                 owner.suspended.remove(thread_id);
                 drop(owner);
@@ -758,6 +839,12 @@ impl ClientCore {
     }
 
     pub(crate) fn cancel_composer_requests_for_thread(&self, thread_id: &str) {
+        for key in self.composer_keys_for_thread(thread_id) {
+            self.cancel_composer_requests_for_key(&key);
+        }
+    }
+
+    fn cancel_composer_requests_for_key(&self, thread_id: &str) {
         self.cancel_composer_voice_readiness(thread_id, None);
         self.cancel_composer_runtime(thread_id);
         self.cancel_composer_model_display(thread_id);
@@ -783,7 +870,7 @@ impl ClientCore {
             .cloned()
             .collect::<Vec<_>>();
         for thread in threads {
-            self.cancel_composer_requests_for_thread(&thread);
+            self.cancel_composer_requests_for_key(&thread);
         }
     }
 
@@ -801,10 +888,14 @@ impl ClientCore {
             || operation.identity != *identity
             || operation.kind != ComposerOperationKind::Send
             || operation.status != ComposerOperationStatus::Prepared
-            || reduction.send_context.thread_id != identity.thread_id
+            || reduction.send_context.thread_id != identity.target_thread_id()
             || self
-                .thread_coordinator_snapshot(&identity.thread_id)
-                .is_none_or(|thread| thread.workspace_id != workspace_id)
+                .thread_coordinator_snapshot(identity.target_thread_id())
+                .is_none_or(|thread| {
+                    thread.workspace_id != workspace_id
+                        || (reduction.send_context.mode != pioneer_protocol::ThreadMode::Message
+                            && !thread.conversation.can_submit_message())
+                })
         {
             return None;
         }
@@ -839,15 +930,51 @@ impl ClientCore {
             vec![],
         );
         // Draft cancellation and optimistic thread commit share this mutation boundary.
-        let patch = self.commit_prepared_thread_turn(
-            &identity.thread_id,
+        let patch = self.commit_prepared_thread_turn_for_surface(
+            identity.target_thread_id(),
             workspace_id,
             mode,
             &reduction.thread_snapshot_update,
             reduction.local_turn_start_requested_event.clone(),
             reduction.composer_execution_mode,
+            identity.target_thread_id() == identity.thread_id,
         );
         Some(patch)
+    }
+
+    pub fn release_composer_surface(&self, surface: ComposerSurface) {
+        if !self.begin_composer_surface_release(surface) {
+            return;
+        }
+        let keys = self
+            .composer_store
+            .lock()
+            .expect("composer store poisoned")
+            .drafts
+            .keys()
+            .filter(|key| surface.owns(key))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in keys {
+            self.cancel_composer_requests_for_key(&key);
+            self.forget_composer_key(&key);
+        }
+        let mut store = self.composer_store.lock().expect("composer store poisoned");
+        store.subscriptions.retain(|key, _| !surface.owns(key));
+        store.suspended.retain(|key| !surface.owns(key));
+        store
+            .catalog_subscriptions
+            .retain(|key, _| !surface.owns(key));
+        store.catalog_suspended.retain(|key| !surface.owns(key));
+        store.catalogs.retain(|key, _| !surface.owns(key));
+        store
+            .model_picker_subscriptions
+            .retain(|key, _| !surface.owns(key));
+        store
+            .model_picker_suspended
+            .retain(|key| !surface.owns(key));
+        store.model_pickers.retain(|key, _| !surface.owns(key));
+        self.finish_composer_surface_release(surface);
     }
 
     pub fn clear_composer_drafts(&self) -> ClientTransition {
@@ -1004,8 +1131,8 @@ impl ClientCore {
             ComposerIntent::Activate { thread_id } => {
                 let store = self.composer_store.lock().expect("composer store poisoned");
                 let defaults = store
-                    .last_opened_thread
-                    .as_ref()
+                    .last_opened_threads
+                    .get(&composer_surface_id(&thread_id))
                     .and_then(|id| store.drafts.get(id))
                     .map(|publication| publication.domain().clone())
                     .unwrap_or_default();
@@ -1053,7 +1180,10 @@ impl ClientCore {
             reset,
         } = intent
         {
-            if self.thread_coordinator_snapshot(&thread_id).is_none() {
+            if self
+                .thread_coordinator_snapshot(composer_target_thread(&thread_id))
+                .is_none()
+            {
                 return self.transition(&ClientMutationAuthority { _private: () }, vec![], vec![]);
             }
             let selection = self.resolved_composer_model_selection(&thread_id);
@@ -1230,13 +1360,12 @@ impl ClientCore {
             ..
         } = &intent
         {
-            self.thread_coordinator_snapshot(thread_id).map(|thread| {
-                pioneer_protocol::VoiceSessionStartContext {
-                    thread_id: thread_id.clone(),
+            self.thread_coordinator_snapshot(composer_target_thread(thread_id))
+                .map(|thread| pioneer_protocol::VoiceSessionStartContext {
+                    thread_id: composer_target_thread(thread_id).to_owned(),
                     workspace_id: thread.workspace_id.clone(),
                     turn_id: crate::turns::start::plan_turn_start_ids().turn_id,
-                }
-            })
+                })
         } else {
             None
         };
@@ -1248,7 +1377,7 @@ impl ClientCore {
                     ComposerDomainAction::SetModeFromUser { .. } | ComposerDomainAction::Reset { .. },
                 ..
             } => self
-                .thread_coordinator_snapshot(thread_id)
+                .thread_coordinator_snapshot(composer_target_thread(thread_id))
                 .map(|_| self.resolved_composer_model_selection(thread_id)),
             _ => None,
         };
@@ -1262,10 +1391,16 @@ impl ClientCore {
                 thread_id,
                 defaults,
             } => {
-                if thread_id.is_empty() {
+                if thread_id.is_empty()
+                    || !self.composer_surface_is_open(
+                        composer_surface_id(&thread_id).map(ComposerSurface),
+                    )
+                {
                     return self.reject_intent();
                 }
-                store.last_opened_thread = Some(thread_id.clone());
+                store
+                    .last_opened_threads
+                    .insert(composer_surface_id(&thread_id), thread_id.clone());
                 if store.drafts.contains_key(&thread_id) {
                     return self.transition(&authority, vec![], vec![]);
                 }
@@ -2546,6 +2681,102 @@ mod tests {
             .payload();
         assert!(Arc::ptr_eq(&a, &delivered));
     }
+    #[test]
+    fn composer_surface_isolates_text_attachments_and_release_for_the_same_thread() {
+        let core = ClientCore::new();
+        let surface = core.create_composer_surface();
+        let key = surface.key("thread");
+        let main = open(&core, "thread");
+        let floating = open(&core, &key);
+        edit(&core, &main, "main");
+        edit(&core, &floating, "floating");
+
+        let pick = begin(&core, &floating, ComposerOperationKind::PickFiles);
+        assert_eq!(pick.identity.target_thread_id(), "thread");
+        assert_eq!(
+            complete(
+                &core,
+                &pick,
+                ComposerOperationCompletion::FilesSelected {
+                    attachments: vec![attachment("floating.txt")],
+                }
+            ),
+            ClientTransitionOutcome::Changed,
+        );
+        let floating = core.composer_snapshot(&key).unwrap();
+        assert_eq!(floating.draft().text, "floating");
+        assert_eq!(floating.domain().attachments[0].path, "floating.txt");
+        let main = core.composer_snapshot("thread").unwrap();
+        assert_eq!(main.draft().text, "main");
+        assert!(main.domain().attachments.is_empty());
+
+        core.release_composer_surface(surface);
+        assert!(core.composer_snapshot(&key).is_none());
+        assert!(Arc::ptr_eq(
+            &main,
+            &core.composer_snapshot("thread").unwrap()
+        ));
+    }
+
+    #[test]
+    fn surface_release_forgets_all_scoped_publications_and_fences_late_results() {
+        let core = ClientCore::new();
+        let surface = core.create_composer_surface();
+        let key = surface.key("thread");
+        let main = open(&core, "thread");
+        open(&core, &key);
+        let scopes = [
+            ClientScope::Composer {
+                thread_id: key.clone(),
+            },
+            ClientScope::ComposerCatalog {
+                thread_id: key.clone(),
+            },
+            ClientScope::ComposerModelPicker {
+                thread_id: key.clone(),
+            },
+        ];
+        let publish = |scope| {
+            core.publish(
+                &ClientMutationAuthority { _private: () },
+                scope,
+                ClientRevisions::new(
+                    DomainRevision::new(1),
+                    PresentationRevision::new(1),
+                    ContentRevision::ZERO,
+                    ScopedRevision::new(1),
+                ),
+                Arc::new(serde_json::Value::Null),
+                vec![],
+            )
+        };
+        for scope in &scopes[1..] {
+            assert_eq!(
+                publish(scope.clone()).outcome(),
+                ClientTransitionOutcome::Changed
+            );
+            assert!(
+                core.snapshot(scope).is_some(),
+                "missing publication for {scope:?}"
+            );
+        }
+        core.release_composer_surface(surface);
+        for scope in &scopes {
+            assert!(core.snapshot(scope).is_none());
+            publish(scope.clone());
+            assert!(core.snapshot(scope).is_none());
+        }
+        assert_eq!(
+            core.composer_intent(ComposerIntent::Activate { thread_id: key })
+                .outcome(),
+            ClientTransitionOutcome::Rejected,
+        );
+        assert!(Arc::ptr_eq(
+            &main,
+            &core.composer_snapshot("thread").unwrap()
+        ));
+    }
+
     #[test]
     fn stale_and_wrong_draft_edits_cannot_mutate_replacement() {
         let core = ClientCore::new();

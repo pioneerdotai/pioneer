@@ -55,7 +55,7 @@ fn edit_params(plan: &ComposerOperationPlan) -> Option<TurnMessageEditParams> {
     let target = plan.message_edit.as_ref()?;
     if plan.kind != ComposerOperationKind::EditMessage
         || target.conflicted
-        || target.presentation.thread_id != plan.identity.thread_id
+        || target.presentation.thread_id != plan.identity.target_thread_id()
     {
         return None;
     }
@@ -101,7 +101,7 @@ fn edit_params(plan: &ComposerOperationPlan) -> Option<TurnMessageEditParams> {
         }
     }
     Some(TurnMessageEditParams {
-        thread_id: plan.identity.thread_id.clone(),
+        thread_id: plan.identity.target_thread_id().to_owned(),
         turn_id: target.presentation.turn_id.clone(),
         expected_revision: target.presentation.revision,
         input,
@@ -115,6 +115,7 @@ impl ClientCore {
         thread_id: &str,
         turn_id: &str,
     ) -> Option<ComposerMessageEditTarget> {
+        let thread_id = super::store::composer_target_thread(thread_id);
         let source = self.thread_snapshot(thread_id)?;
         let principal = pioneer_protocol::PrincipalId::new(source.current_principal_id()?).ok()?;
         let publication = self
@@ -254,7 +255,7 @@ impl ClientCore {
         if self.complete_composer_operation(request.identity.clone(), completion)
             && (succeeded || conflict)
         {
-            self.refresh_thread_timeline(&request.identity.thread_id);
+            self.refresh_thread_timeline(request.identity.target_thread_id());
             self.request_workspace_tree_refresh(&request.workspace_id);
         }
     }

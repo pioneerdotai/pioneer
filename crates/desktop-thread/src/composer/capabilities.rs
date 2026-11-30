@@ -378,7 +378,7 @@ impl ComposerView {
             old.update(cx, |state, cx| state.close(window, cx));
         }
         let input = self.composer_input.as_ref()?;
-        if self.current_active_thread_id() != Some(input.thread_id()) {
+        if input.thread_id() != self.composer_key {
             return None;
         }
         let client = self.client.clone();

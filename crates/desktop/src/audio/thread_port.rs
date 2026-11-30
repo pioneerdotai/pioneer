@@ -100,7 +100,7 @@ impl DesktopThreadAudioPort {
         )
     }
     fn matches(&self, request: &ThreadAudioRequest) -> bool {
-        request.presentation().thread_id() == request.plan().identity.thread_id
+        request.presentation().thread_id() == request.plan().identity.target_thread_id()
             && self
                 .client
                 .composer_operation_plan(&request.plan().identity)

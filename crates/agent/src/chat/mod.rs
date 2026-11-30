@@ -8593,6 +8593,9 @@ fn build_user_message(
                         .push(content_part_for_resolved_artifact(resolved));
                 }
             }
+            UserInput::AppContext { attachment } => message
+                .content_parts
+                .push(MessageContentPart::text(attachment.user_content())),
             UserInput::Text { .. } | UserInput::Mention { .. } => {}
         }
     }
@@ -8711,7 +8714,9 @@ fn retain_chat_mode_attachment_messages(messages: &mut [ChatMessage]) {
         }
         let keep = keep_index == Some(index) && message.role == pioneer_provider::Role::User;
         if !keep {
-            message.content_parts.clear();
+            message
+                .content_parts
+                .retain(|part| matches!(part, MessageContentPart::Text { .. }));
         }
     }
 }

@@ -2177,6 +2177,28 @@ impl ThreadManager {
         connection_id: ConnectionId,
         thread_id: &str,
     ) -> ThreadUnsubscribeOutcome {
+        self.release_thread_subscription(connection_id, thread_id, None)
+            .await
+    }
+
+    pub(crate) async fn release_runtime_draft_subscription(
+        &self,
+        access: &RuntimeDraftAccess,
+    ) -> ThreadUnsubscribeOutcome {
+        self.release_thread_subscription(
+            access.owner().connection_id,
+            access.thread_id(),
+            Some(access),
+        )
+        .await
+    }
+
+    async fn release_thread_subscription(
+        &self,
+        connection_id: ConnectionId,
+        thread_id: &str,
+        draft: Option<&RuntimeDraftAccess>,
+    ) -> ThreadUnsubscribeOutcome {
         let mut state = self.state.write().await;
 
         let Some(entry) = state.threads.get_mut(thread_id) else {
@@ -2188,6 +2210,24 @@ impl ThreadManager {
                 closed_notification_subscribers: Vec::new(),
             };
         };
+
+        if let Some(access) = draft
+            && (entry.thread.workspace_id != access.workspace_id()
+                || !matches!(&entry.lifecycle, ThreadEntryLifecycle::RuntimeDraft { owner } if owner == access.owner())
+                || entry
+                    .thread
+                    .turns
+                    .iter()
+                    .any(|turn| turn.turn_kind == TurnKind::Conversation))
+        {
+            return ThreadUnsubscribeOutcome {
+                response: ThreadUnsubscribeResponse {
+                    status: ThreadUnsubscribeStatus::NotSubscribed,
+                },
+                closed_notification: None,
+                closed_notification_subscribers: Vec::new(),
+            };
+        }
 
         if let Some(token) = entry.subscription_incarnations.remove(&connection_id) {
             token.retire();

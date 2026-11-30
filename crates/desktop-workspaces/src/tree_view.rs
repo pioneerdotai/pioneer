@@ -83,7 +83,10 @@ actions!(
     sidebar_root_menu,
     [SidebarRootEditAgentsDoc, SidebarRootRemoveAgentsDoc]
 );
-actions!(sidebar_thread_menu, [SidebarThreadRename]);
+actions!(
+    sidebar_thread_menu,
+    [SidebarThreadRename, SidebarThreadOpenInWindow]
+);
 
 /// Effective row inputs only: publication identity and unused summary fields are
 /// deliberately absent. Tree interaction state is never stored here.
@@ -313,6 +316,7 @@ impl Render for SidebarRowView {
                 let can_manage_thread = self.inputs.can_manage_thread;
                 let thread_id_for_menu = row.thread_id.clone();
                 let thread_id_for_click = row.thread_id.clone();
+                let thread_id_for_window = row.thread_id.clone();
                 let thread_id_for_context_menu_rename = row.thread_id.clone();
                 let thread_payload = SidebarTreeDragPayload {
                     label: title.clone(),
@@ -339,12 +343,26 @@ impl Render for SidebarRowView {
                             );
                             cx.notify();
                         });
+                let open_in_window_listener = self.owner.listener(
+                    false,
+                    move |view, _: &SidebarThreadOpenInWindow, _, cx| {
+                        if !view.independent_selection
+                            && let Some(workspace_id) = view.active_workspace_id()
+                        {
+                            cx.emit(crate::WorkspaceNavigationEvent::OpenThreadInWindow {
+                                workspace_id: workspace_id.to_owned(),
+                                thread_id: thread_id_for_window.clone(),
+                            });
+                        }
+                    },
+                );
 
                 div()
                     .id(format!("thread-tree-thread-drag-{item_id}"))
                     .w_full()
                     .h(px(TREE_ROW_HEIGHT_PX))
                     .on_click(open_listener)
+                    .on_action(open_in_window_listener)
                     .when(can_manage_thread, |this| {
                         this.on_action(thread_rename_action_listener)
                     })
@@ -356,14 +374,25 @@ impl Render for SidebarRowView {
                     .context_menu({
                         let owner = self.owner.clone();
                         move |menu, _, cx| {
-                            let can_manage_thread = owner
+                            let (open_in_window, can_manage_thread) = owner
                                 .read(cx, |view, _| {
-                                    sidebar_thread_management_allowed(
-                                        view,
-                                        thread_id_for_menu.as_str(),
+                                    (
+                                        !view.independent_selection,
+                                        sidebar_thread_management_allowed(
+                                            view,
+                                            &thread_id_for_menu,
+                                        ),
                                     )
                                 })
-                                .unwrap_or(false);
+                                .unwrap_or_default();
+                            let menu = if open_in_window {
+                                menu.menu(
+                                    t!("sidebar.contextmenu.thread.open_in_window"),
+                                    Box::new(SidebarThreadOpenInWindow),
+                                )
+                            } else {
+                                menu
+                            };
                             if can_manage_thread {
                                 menu.menu(
                                     t!("sidebar.contextmenu.thread.edit"),
@@ -1084,11 +1113,9 @@ impl ThreadSidebarView {
             .p_0()
             .gap_5()
             .child(
-                v_flex().pt_4().px_2().gap_5().child(
-                    div()
-                        .w_full()
-                        .child(self.render_workspaces_popover(cx)),
-                ).child(
+                v_flex().pt_4().px_2().gap_5().when(!self.independent_selection, |header| {
+                    header.child(div().w_full().child(self.render_workspaces_popover(cx)))
+                }).child(
                     v_flex()
                         .gap_2()
                         .child(

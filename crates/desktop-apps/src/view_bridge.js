@@ -18,6 +18,15 @@
       window.ipc.postMessage(JSON.stringify({
         type: data.type, id: data.id, placement: data.placement, token,
       }));
+    } else if (data.type === 'pioneer.view.openFloatingThread') {
+      let options = null;
+      try {
+        const encoded = JSON.stringify(data.options);
+        if (encoded && new TextEncoder().encode(encoded).length <= 12288) options = encoded;
+      } catch {
+        // Send a bounded invalid request for a correlated host error.
+      }
+      window.ipc.postMessage(JSON.stringify({ type: data.type, id: data.id, options, token }));
     } else if (data.type === 'pioneer.view.close') {
       window.ipc.postMessage(JSON.stringify({ type: data.type, id: data.id, token }));
     }

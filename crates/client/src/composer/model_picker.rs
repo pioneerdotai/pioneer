@@ -186,7 +186,7 @@ impl ClientCore {
         self.transition(&ClientMutationAuthority { _private: () }, vec![], vec![])
     }
     fn model_picker_allowed(&self, thread: &str, workspace: &str) -> bool {
-        self.thread_capability_snapshot(thread)
+        self.thread_capability_snapshot(super::store::composer_target_thread(thread))
             .and_then(|p| p.snapshot.clone())
             .or_else(|| self.authorization_snapshot(Some(workspace), None))
             .is_some_and(|snapshot| {
@@ -336,7 +336,7 @@ impl ClientCore {
         } = intent
         {
             let Some(workspace) = self
-                .thread_coordinator_snapshot(&thread_id)
+                .thread_coordinator_snapshot(super::store::composer_target_thread(&thread_id))
                 .map(|p| p.workspace_id.clone())
             else {
                 return self.reject_intent();
@@ -429,7 +429,7 @@ impl ClientCore {
             );
         }
         let Some(workspace) = self
-            .thread_coordinator_snapshot(&identity.thread_id)
+            .thread_coordinator_snapshot(super::store::composer_target_thread(&identity.thread_id))
             .map(|p| p.workspace_id.clone())
         else {
             return self.model_picker_noop();
@@ -599,7 +599,7 @@ impl ClientCore {
         refresh: bool,
     ) -> ClientTransition {
         let Some(workspace) = self
-            .thread_coordinator_snapshot(&identity.thread_id)
+            .thread_coordinator_snapshot(super::store::composer_target_thread(&identity.thread_id))
             .map(|p| p.workspace_id.clone())
         else {
             return self.model_picker_noop();
@@ -809,6 +809,9 @@ impl ClientCore {
             return;
         };
         let mut store = self.composer_store.lock().expect("composer store poisoned");
+        if !self.composer_surface_is_open(super::store::ComposerSurface::for_scope(scope)) {
+            return;
+        }
         let count = store
             .model_picker_subscriptions
             .entry(thread_id.clone())
@@ -834,6 +837,9 @@ impl ClientCore {
             return;
         };
         let mut store = self.composer_store.lock().expect("composer store poisoned");
+        if !self.composer_surface_is_open(super::store::ComposerSurface::for_scope(scope)) {
+            return;
+        }
         if demand != ClientDemand::Suspended {
             store.model_picker_suspended.remove(thread_id);
             return;

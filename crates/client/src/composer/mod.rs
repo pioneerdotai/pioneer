@@ -1,5 +1,6 @@
 //! Composer drafts, attachments, and turn preparation.
 
+pub mod app_context;
 pub mod attachments;
 pub mod capabilities;
 pub mod catalog;

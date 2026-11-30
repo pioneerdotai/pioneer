@@ -43,7 +43,8 @@ impl Drop for ComposerSteerController {
 
 impl ClientCore {
     pub(super) fn composer_steer_target(&self, thread_id: &str) -> Option<ComposerSteerTarget> {
-        let capability = self.thread_capability_snapshot(thread_id)?;
+        let capability =
+            self.thread_capability_snapshot(super::store::composer_target_thread(thread_id))?;
         if capability.request != crate::threads::capabilities::ThreadCapabilityRequestState::Ready
             || !capability
                 .snapshot
@@ -55,7 +56,7 @@ impl ClientCore {
         {
             return None;
         }
-        let source = self.thread_snapshot(thread_id)?;
+        let source = self.thread_snapshot(super::store::composer_target_thread(thread_id))?;
         let thread = source.coordinator();
         Some(ComposerSteerTarget {
             workspace_id: thread.workspace_id.clone(),
@@ -170,7 +171,7 @@ impl ClientCore {
                     let params = crate::turns::steer::plan_cli_runtime_turn_steer(
                         &target.workspace_id,
                         &target.runtime_id,
-                        &request.plan.identity.thread_id,
+                        request.plan.identity.target_thread_id(),
                         &target.turn_id,
                         &request.plan.draft.text,
                     );

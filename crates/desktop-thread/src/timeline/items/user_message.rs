@@ -457,7 +457,14 @@ impl RowPresentation {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(self.plugin_images.element(plugin_icon).size_3())
+                .child(match plugin_icon {
+                    Some(icon) => self
+                        .plugin_images
+                        .element(Some(icon))
+                        .size_3()
+                        .into_any_element(),
+                    None => attachment_capability_icon(kind, cx).into_any_element(),
+                })
                 .into_any_element();
         }
         if matches!(

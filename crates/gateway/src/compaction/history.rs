@@ -814,6 +814,9 @@ pub(crate) fn input_message(inputs: &[pioneer_protocol::UserInput]) -> Result<Ch
             ),
             // Exact artifact kind and version are captured by the durable
             // UserMessage attachment event, not inferred from this launch ID.
+            pioneer_protocol::UserInput::AppContext { attachment } => {
+                parts.push(MessageContentPart::text(attachment.user_content()));
+            }
             reference @ (pioneer_protocol::UserInput::Artifact { .. }
             | pioneer_protocol::UserInput::Mention { .. }) => text.push(format!(
                 "Historical input reference: {}",
@@ -902,6 +905,9 @@ fn historical_user_attachment_part(
             MessageContentPart::video(historical_path_attachment(path.as_str(), "video/*"))
         }
         Attachment::Artifact { artifact } => historical_artifact_part(artifact),
+        Attachment::AppContext { attachment } => {
+            MessageContentPart::text(attachment.user_content())
+        }
         Attachment::App { .. }
         | Attachment::Plugin { .. }
         | Attachment::Skill { .. }
@@ -3279,10 +3285,11 @@ fn event_message_with_input_copy_policy(
                                 | pioneer_protocol::UserMessageAttachment::LocalAudio { .. }
                                 | pioneer_protocol::UserMessageAttachment::Video { .. }
                                 | pioneer_protocol::UserMessageAttachment::LocalVideo { .. }
+                                | pioneer_protocol::UserMessageAttachment::AppContext { .. }
                         )
                     {
-                        // The canonical input row is the authoritative copy of
-                        // ordinary media. The linked input_copy event remains
+                        // Canonical input is authoritative for ordinary media
+                        // and installed-app context. The linked input_copy event remains
                         // authoritative for ArtifactRef versions and capability
                         // metadata, but must not duplicate the same persisted
                         // UserInput in provider history.

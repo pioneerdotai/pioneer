@@ -74,6 +74,7 @@ impl AgentAuthoredInput {
                 | UserInput::LocalAudio { .. }
                 | UserInput::Video { .. }
                 | UserInput::LocalVideo { .. }
+                | UserInput::AppContext { .. }
                 | UserInput::Mention { .. } => {
                     return Err(AgentAuthoredInputError::RuntimeOrUnresolvedInput);
                 }

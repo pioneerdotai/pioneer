@@ -60,6 +60,7 @@ pub mod methods {
     pub const THREAD_FILE_PATCH_HISTORY_PAGE: &str = "thread/file_patch_history/page";
     pub const THREAD_FILE_VIEW_GRANT_CREATE: &str = "thread/file/view_grant/create";
     pub const THREAD_READ: &str = "thread/read";
+    pub const THREAD_DRAFT_RELEASE: &str = "thread/draft/release";
     pub const THREAD_UNSUBSCRIBE: &str = "thread/unsubscribe";
     pub const TURN_START: &str = "turn/start";
     pub const TURN_MESSAGE_EDIT: &str = "turn/message/edit";
@@ -264,6 +265,7 @@ pub mod methods {
         THREAD_FILE_PATCH_HISTORY_PAGE,
         THREAD_READ,
         THREAD_UNSUBSCRIBE,
+        THREAD_DRAFT_RELEASE,
         TURN_START,
         TURN_MESSAGE_EDIT,
         TURN_MESSAGE_DELETE,

@@ -16,6 +16,33 @@ mod cli_runtime;
 mod compaction_background;
 mod control_work;
 mod dispatch;
+
+tokio::task_local! {
+    static APP_CONTEXT_SEND: (ConnectionId, RequestId, Arc<std::sync::atomic::AtomicBool>);
+}
+
+/// Mark the point after which a writer may commit, even if its reply is lost.
+fn mark_app_context_send_write_possible() -> Option<bool> {
+    APP_CONTEXT_SEND
+        .try_with(|(_, _, write_possible)| {
+            write_possible.swap(true, std::sync::atomic::Ordering::Relaxed)
+        })
+        .ok()
+}
+
+fn apply_app_context_send_write_result<T>(previous: Option<bool>, result: &anyhow::Result<T>) {
+    if previous == Some(false)
+        && result.as_ref().err().is_some_and(|error| {
+            error
+                .downcast_ref::<pioneer_crud::CanonicalTurnWriteNotCommitted>()
+                .is_some()
+        })
+    {
+        let _ = APP_CONTEXT_SEND.try_with(|(_, _, write_possible)| {
+            write_possible.store(false, std::sync::atomic::Ordering::Relaxed)
+        });
+    }
+}
 mod execution_observability;
 pub(crate) mod html_tools;
 mod invitation_handlers;
@@ -5536,6 +5563,11 @@ impl MessageProcessor {
                 pioneer_protocol::UserInput::LocalVideo { path } => {
                     attachments.push(pioneer_protocol::UserMessageAttachment::LocalVideo {
                         path: path.clone(),
+                    });
+                }
+                pioneer_protocol::UserInput::AppContext { attachment } => {
+                    attachments.push(pioneer_protocol::UserMessageAttachment::AppContext {
+                        attachment: attachment.clone(),
                     });
                 }
                 pioneer_protocol::UserInput::Mention { name, .. } => {

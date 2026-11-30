@@ -13,6 +13,7 @@
   "sidebar.contextmenu.folder.edit_agents_doc": "Редактировать AGENTS.md",
   "sidebar.contextmenu.folder.remove_agents_doc_override": "Удалить AGENTS.md",
   "sidebar.contextmenu.folder.rename": "Переименовать",
+  "sidebar.contextmenu.thread.open_in_window": "Открыть в новом окне",
   "sidebar.contextmenu.thread.edit": "Переименовать",
   "sidebar.folder.new": "Новая папка",
   "sidebar.thread.untitled": "Новый тред",

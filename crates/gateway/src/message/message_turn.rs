@@ -410,6 +410,7 @@ async fn persist_completed_message_turn(
     audit_event: pioneer_protocol::TurnPermissionAuditEvent,
     runtime_draft: Option<&RuntimeDraftMaterialization>,
 ) -> anyhow::Result<()> {
+    let previous = super::mark_app_context_send_write_possible();
     let mut closing = Closing::current(Phase::MessageCommit);
     let write = || pioneer_crud::CompletedMessageTurnWrite {
         thread: &outcome.materialization.thread,
@@ -420,40 +421,39 @@ async fn persist_completed_message_turn(
         completed: outcome.completed_notification.clone(),
         audit_event: audit_event.clone(),
     };
-    let result = closing
-        .correlation()
-        .scope(async {
-            match runtime_draft.map(RuntimeDraftMaterialization::creator) {
-                Some(RuntimeDraftCreator::ScopedPrincipal {
-                    gateway_id,
-                    principal_id,
-                    access_class,
-                }) => {
-                    crud_store
-                        .materialize_new_member_completed_message_turn_with_permission_audit(
-                            write(),
-                            gateway_id,
-                            principal_id,
-                            *access_class,
-                        )
-                        .await
-                }
-                Some(RuntimeDraftCreator::Absolute { access_class }) => {
-                    crud_store
-                        .materialize_new_superuser_completed_message_turn_with_permission_audit(
-                            write(),
-                            *access_class,
-                        )
-                        .await
-                }
-                None => {
-                    crud_store
-                        .materialize_completed_message_turn_with_permission_audit(write())
-                        .await
-                }
+    let result = pioneer_crud::observe_canonical_turn_write(closing.correlation().scope(async {
+        match runtime_draft.map(RuntimeDraftMaterialization::creator) {
+            Some(RuntimeDraftCreator::ScopedPrincipal {
+                gateway_id,
+                principal_id,
+                access_class,
+            }) => {
+                crud_store
+                    .materialize_new_member_completed_message_turn_with_permission_audit(
+                        write(),
+                        gateway_id,
+                        principal_id,
+                        *access_class,
+                    )
+                    .await
             }
-        })
-        .await;
+            Some(RuntimeDraftCreator::Absolute { access_class }) => {
+                crud_store
+                    .materialize_new_superuser_completed_message_turn_with_permission_audit(
+                        write(),
+                        *access_class,
+                    )
+                    .await
+            }
+            None => {
+                crud_store
+                    .materialize_completed_message_turn_with_permission_audit(write())
+                    .await
+            }
+        }
+    }))
+    .await;
+    super::apply_app_context_send_write_result(previous, &result);
     closing.finish(if result.is_ok() {
         Fact::Confirmed
     } else {

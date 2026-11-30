@@ -101,6 +101,9 @@ impl ClientCore {
             "Thread update completion is stale or has a different scope"
         );
         self.upsert_thread(response.thread.clone());
+        if params.archived == Some(true) {
+            self.confirm_thread_selection_removal(&params.workspace_id, &params.thread_id);
+        }
         Ok(response)
     }
     pub fn execute_workspace_intent(&self, intent: WorkspaceIntent) -> anyhow::Result<()> {

@@ -1771,3 +1771,9 @@ title = "Plugins"
 
 [apps]
 title = "Aplicaciones"
+
+[floating_chat]
+title = "Chat flotante"
+threads = "Hilos"
+back = "Atrás"
+retry = "Reintentar la creación del hilo"

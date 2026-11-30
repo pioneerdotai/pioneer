@@ -201,6 +201,9 @@ artifact_preview = { owner = "Client ArtifactRegistry", source = "client/src/art
 "desktop-workspaces:WorkspaceNavigationView" = ["Render", "WorkspaceNavigationView", "TUI-10"]
 "desktop:SidebarHostView" = ["Render", "DesktopShellView", "TUI-04"]
 "desktop:DesktopBody" = ["RenderOnce", "DesktopShellView", "TUI-04"]
+# The floating window mounts the same retained thread root and shares the bottom bar.
+"desktop:FloatingChat" = ["Render", "FloatingChat", "TUI-01"]
+"desktop:FloatingChatFooterStart" = ["Render", "FloatingChat", "TUI-05"]
 "desktop-workspaces:ThreadSidebarView" = ["Render", "WorkspaceNavigationView", "TUI-10"]
 # ThreadSidebarView owns node-keyed row views and reconciles their inputs outside Render.
 "desktop-workspaces:SidebarRowView" = ["Render", "ThreadSidebarView", "TUI-10"]

@@ -4,6 +4,7 @@ extern crate rust_i18n;
 
 i18n!("locales", fallback = "en");
 
+mod app_context;
 #[cfg(test)]
 #[path = "../tests/desktop_architecture.rs"]
 mod architecture_tests;
@@ -14,6 +15,7 @@ mod desktop_chrome;
 mod desktop_navigation;
 mod desktop_shell;
 mod file_opener;
+mod floating_chat;
 mod gateway;
 mod menu;
 mod platform;

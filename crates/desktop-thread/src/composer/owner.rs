@@ -33,9 +33,15 @@ struct ComposerThreadInputs {
     catalog_revision: u64,
 }
 
+use pioneer_client::composer::app_context::{AppContextState, PendingAppContext};
+
 pub(crate) struct ComposerView {
+    pending_app_context: Option<PendingAppContext>,
+    pub(super) send_carries_app_context: bool,
+    app_context_updates: Option<Task<()>>,
     pub(super) client: Arc<ClientCore>,
     pub(super) thread_id: String,
+    pub(super) composer_key: String,
     pub(super) thread_bindings: Arc<ThreadBindings>,
     pub(super) screen: WeakEntity<TimelineView>,
     pub(super) composer_input: Option<Arc<ComposerPublication>>,
@@ -89,9 +95,11 @@ impl ComposerView {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<Self> {
+        let composer_key = thread_bindings.composer_key(&thread_id).to_owned();
         let voice = VoiceInputView::new(
             client.clone(),
             thread_id.clone(),
+            composer_key.clone(),
             thread_bindings.registrar(),
             files.clone(),
             audio,
@@ -232,8 +240,12 @@ impl ComposerView {
                 let _ = window.focused_input(cx);
             });
             let mut view = Self {
+                pending_app_context: None,
+                send_carries_app_context: false,
+                app_context_updates: None,
                 client,
                 thread_id,
+                composer_key,
                 thread_bindings,
                 screen,
                 files,
@@ -271,28 +283,74 @@ impl ComposerView {
             view
         })
     }
+    pub(crate) fn set_pending_app_context(
+        &mut self,
+        context: Option<PendingAppContext>,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_context_updates = context.as_ref().map(|context| {
+            let mut updates = context.watch();
+            cx.spawn(async move |view, cx| {
+                while updates.changed().await.is_ok() {
+                    if view.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        self.pending_app_context = context;
+        cx.notify();
+    }
+
+    pub(super) fn active_pending_app_context(&self) -> Option<&PendingAppContext> {
+        self.pending_app_context
+            .as_ref()
+            .filter(|context| context.is_current_for(&self.client, &self.composer_key))
+    }
+
+    pub(super) fn app_context_state(&self) -> AppContextState {
+        self.active_pending_app_context()
+            .map_or(AppContextState::Empty, |context| {
+                context.reconcile(&self.client);
+                context.state()
+            })
+    }
+
+    fn release_send_observer(&mut self) -> Option<ComposerOperationIdentity> {
+        let identity = self.send_operation.take();
+        if self.send_carries_app_context {
+            // A thread switch unmounts this composer. The exact Send still owns
+            // the window attachment until the shared client settles admission.
+            if let Some(task) = self.send_task.take() {
+                task.detach();
+            }
+            self.send_carries_app_context = false;
+            None
+        } else {
+            identity
+        }
+    }
+
     fn thread_inputs(&self) -> Option<ComposerThreadInputs> {
         let thread = self.client.thread_snapshot(&self.thread_id)?;
         let coordinator = thread.coordinator();
         let input = self.composer_input.as_ref()?;
-        let catalog = self.client.composer_catalog_snapshot(&self.thread_id)?;
+        let catalog = self.client.composer_catalog_snapshot(&self.composer_key)?;
         // Pending creation, missing authorization and stale draft/catalog owners
         // do not provide a safe baseline for suppressing a notification.
         coordinator.thread()?;
         self.identity_input.as_ref()?.current_auth.as_ref()?;
         input.authorization_fingerprint()?;
         if coordinator.workspace_id.is_empty()
-            || input.thread_id() != self.thread_id
-            || catalog.thread_id != self.thread_id
+            || input.thread_id() != self.composer_key
+            || catalog.thread_id != self.composer_key
             || catalog.draft_id != input.draft_id()
         {
             return None;
         }
         let is_draft = self
             .client
-            .thread_workspace_draft(&coordinator.workspace_id)
-            .as_deref()
-            == Some(self.thread_id.as_str());
+            .is_thread_draft(&coordinator.workspace_id, &self.thread_id);
         let active = pioneer_client::state::snapshot::ActiveThreadSnapshot::from_coordinator(
             Some(&self.thread_id),
             Some(coordinator.as_ref()),
@@ -328,7 +386,7 @@ impl ComposerView {
         // Native input commits to the client synchronously, while binding
         // publications arrive asynchronously. An older echo must not replace
         // newer typing and reset the textarea's selection via set_value.
-        self.composer_input = self.client.composer_snapshot(&self.thread_id);
+        self.composer_input = self.client.composer_snapshot(&self.composer_key);
         self.thread_member_input = payload(ClientScope::ThreadMember {
             thread_id: self.thread_id.clone(),
         })
@@ -358,7 +416,7 @@ impl ComposerView {
         // A session fence clears its publication, but the reserved creation ID
         // still belongs to this composer. Reopen an empty draft in the new epoch.
         if self.composer_input.is_none()
-            && self.client.composer_snapshot(&self.thread_id).is_none()
+            && self.client.composer_snapshot(&self.composer_key).is_none()
             && self
                 .client
                 .thread_start_snapshot()
@@ -367,14 +425,14 @@ impl ComposerView {
                 == Some(self.thread_id.as_str())
         {
             self.client.composer_intent(ComposerIntent::Activate {
-                thread_id: self.thread_id.clone(),
+                thread_id: self.composer_key.clone(),
             });
-            self.composer_input = self.client.composer_snapshot(&self.thread_id);
+            self.composer_input = self.client.composer_snapshot(&self.composer_key);
         }
         if let Some(input) = &self.composer_input {
             self.client.composer_catalog_intent(
                 pioneer_client::composer::catalog::ComposerCatalogIntent::Observe {
-                    thread_id: self.thread_id.clone(),
+                    thread_id: self.composer_key.clone(),
                     draft_id: input.draft_id(),
                     catalog: pioneer_client::composer::catalog::ComposerCatalogKind::Skills,
                 },
@@ -491,7 +549,7 @@ impl ComposerView {
             voice.set_visible(visible, window.is_window_active(), cx)
         });
         if !visible {
-            for identity in [self.file_operation.take(), self.send_operation.take()]
+            for identity in [self.file_operation.take(), self.release_send_observer()]
                 .into_iter()
                 .flatten()
             {
@@ -521,7 +579,7 @@ impl ComposerView {
 }
 impl Drop for ComposerView {
     fn drop(&mut self) {
-        for identity in [self.file_operation.take(), self.send_operation.take()]
+        for identity in [self.file_operation.take(), self.release_send_observer()]
             .into_iter()
             .flatten()
         {

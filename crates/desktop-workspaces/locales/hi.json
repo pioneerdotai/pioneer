@@ -13,6 +13,7 @@
   "sidebar.contextmenu.folder.edit_agents_doc": "AGENTS.md संपादित करें",
   "sidebar.contextmenu.folder.remove_agents_doc_override": "AGENTS.md हटाएँ",
   "sidebar.contextmenu.folder.rename": "नाम बदलें",
+  "sidebar.contextmenu.thread.open_in_window": "नई विंडो में खोलें",
   "sidebar.contextmenu.thread.edit": "नाम बदलें",
   "sidebar.folder.new": "नया फ़ोल्डर",
   "sidebar.thread.untitled": "नया थ्रेड",

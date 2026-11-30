@@ -13,6 +13,7 @@
   "sidebar.contextmenu.folder.edit_agents_doc": "AGENTS.mdを編集",
   "sidebar.contextmenu.folder.remove_agents_doc_override": "AGENTS.mdを削除",
   "sidebar.contextmenu.folder.rename": "名前を変更",
+  "sidebar.contextmenu.thread.open_in_window": "新しいウィンドウで開く",
   "sidebar.contextmenu.thread.edit": "名前を変更",
   "sidebar.folder.new": "新しいフォルダ",
   "sidebar.thread.untitled": "新しいスレッド",

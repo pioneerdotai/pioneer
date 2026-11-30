@@ -453,6 +453,7 @@ pub(crate) static NORMAL_METHOD_REGISTRY: &[MethodAuthorizationEntry] = &[
     ),
     method_entry(THREAD_READ, ThreadRead, Thread, NotFound, Mutation),
     method_entry(THREAD_UNSUBSCRIBE, ThreadRead, Thread, NotFound, Mutation),
+    method_entry(THREAD_DRAFT_RELEASE, ThreadRead, Thread, NotFound, Mutation),
     dynamic_method_entry(
         TURN_START,
         AgentTurnStart,

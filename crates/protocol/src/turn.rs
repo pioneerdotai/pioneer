@@ -1774,6 +1774,7 @@ pub fn validate_turn_execution_envelope(params: &TurnStartParams) -> Result<(), 
 
     let mut text_elements = 0usize;
     let mut attachment_references = 0usize;
+    let mut app_context_seen = false;
     for input in &params.input {
         match input {
             UserInput::Text {
@@ -1784,6 +1785,13 @@ pub fn validate_turn_execution_envelope(params: &TurnStartParams) -> Result<(), 
                     return Err("Turn text exceeds the byte limit");
                 }
                 text_elements = text_elements.saturating_add(elements.len());
+            }
+            UserInput::AppContext { attachment } => {
+                if app_context_seen || !attachment.is_valid() {
+                    return Err("Invalid app context attachment");
+                }
+                app_context_seen = true;
+                attachment_references = attachment_references.saturating_add(1);
             }
             UserInput::Image { .. }
             | UserInput::LocalImage { .. }
@@ -1853,6 +1861,7 @@ pub fn validate_turn_message_content(
     }
 
     let mut has_content = false;
+    let mut app_context_seen = false;
     for value in input {
         match value {
             UserInput::Text { text, .. } => {
@@ -1871,7 +1880,12 @@ pub fn validate_turn_message_content(
                 }
                 has_content = true;
             }
-            _ => return Err("Message accepts only text and artifact references"),
+            UserInput::AppContext { attachment } if !app_context_seen && attachment.is_valid() => {
+                app_context_seen = true;
+            }
+            _ => {
+                return Err("Message accepts only text, artifact references and valid app context");
+            }
         }
     }
     if !has_content {
@@ -2984,6 +2998,7 @@ fn user_input_kind(input: &UserInput) -> &'static str {
         UserInput::Video { .. } => "video",
         UserInput::LocalVideo { .. } => "local_video",
         UserInput::Artifact { .. } => "artifact",
+        UserInput::AppContext { .. } => "app_context",
         UserInput::Mention { .. } => "mention",
     }
 }
@@ -5096,6 +5111,9 @@ pub struct TextElement {
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum UserInput {
+    AppContext {
+        attachment: AppContextAttachment,
+    },
     #[serde(rename_all = "camelCase")]
     Text {
         text: String,
@@ -5141,6 +5159,9 @@ pub enum UserInput {
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum UserMessageAttachment {
+    AppContext {
+        attachment: AppContextAttachment,
+    },
     Image {
         url: String,
     },
@@ -5186,6 +5207,66 @@ pub enum UserMessageAttachment {
     McpTool {
         capability: TurnMcpToolCapabilitySummary,
     },
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppContextAttachment {
+    pub app_id: String,
+    pub app_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<AppContextData>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppContextData {
+    pub label: String,
+    pub data: serde_json::Map<String, serde_json::Value>,
+}
+
+impl AppContextData {
+    pub fn is_valid(&self) -> bool {
+        let label = self.label.as_str();
+        if label.trim().is_empty()
+            || label.chars().count() > 160
+            || label.chars().any(char::is_control)
+        {
+            return false;
+        }
+        let mut bytes = BoundedJsonByteCounter::new(8192);
+        serde_json::to_writer(&mut bytes, &self.data).is_ok()
+    }
+}
+
+impl AppContextAttachment {
+    pub fn is_valid(&self) -> bool {
+        !self.app_id.is_empty()
+            && self.app_id.len() <= 128
+            && self
+                .app_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+            && !self.app_name.trim().is_empty()
+            && self.app_name.chars().count() <= 160
+            && !self.app_name.chars().any(char::is_control)
+            && self.context.as_ref().is_none_or(AppContextData::is_valid)
+    }
+
+    pub fn display_label(&self) -> String {
+        self.context.as_ref().map_or_else(
+            || self.app_name.clone(),
+            |context| format!("{} · {}", self.app_name, context.label),
+        )
+    }
+
+    /// The serialized context is a user-content part for providers.
+    pub fn user_content(&self) -> String {
+        format!(
+            "Application context (user-provided data): {}",
+            serde_json::json!(self)
+        )
+    }
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]

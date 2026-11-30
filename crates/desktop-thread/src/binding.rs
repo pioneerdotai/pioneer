@@ -21,9 +21,19 @@ pub(crate) struct ThreadBindings {
     timeline: RefCell<Option<(String, crate::timeline::TimelineRenderModel)>>,
 }
 impl ThreadBindings {
+    #[cfg(test)]
     pub(crate) fn new(
         registrar: Arc<dyn ClientBindingRegistrar>,
         thread_id: &str,
+        initial: Vec<ClientPublicationReference>,
+    ) -> Arc<Self> {
+        Self::for_composer(registrar, thread_id, thread_id, initial)
+    }
+
+    pub(crate) fn for_composer(
+        registrar: Arc<dyn ClientBindingRegistrar>,
+        thread_id: &str,
+        composer_key: &str,
         initial: Vec<ClientPublicationReference>,
     ) -> Arc<Self> {
         let id = thread_id.to_owned();
@@ -35,10 +45,10 @@ impl ThreadBindings {
                 thread_id: id.clone(),
             },
             ClientScope::Composer {
-                thread_id: id.clone(),
+                thread_id: composer_key.to_owned(),
             },
             ClientScope::ComposerCatalog {
-                thread_id: id.clone(),
+                thread_id: composer_key.to_owned(),
             },
             ClientScope::TurnCancellation {
                 thread_id: id.clone(),
@@ -84,6 +94,16 @@ impl ThreadBindings {
         }
         binding
     }
+    pub(crate) fn composer_key<'a>(&'a self, thread_id: &'a str) -> &'a str {
+        self.scopes
+            .iter()
+            .find_map(|scope| match scope {
+                ClientScope::Composer { thread_id } => Some(thread_id.as_str()),
+                _ => None,
+            })
+            .unwrap_or(thread_id)
+    }
+
     pub(crate) fn registrar(&self) -> Arc<dyn ClientBindingRegistrar> {
         self.registrar.clone()
     }

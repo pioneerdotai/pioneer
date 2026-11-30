@@ -60,6 +60,7 @@ fn collect_touched_paths(input: &[UserInput]) -> Vec<String> {
             | UserInput::File { .. }
             | UserInput::Audio { .. }
             | UserInput::Video { .. }
+            | UserInput::AppContext { .. }
             | UserInput::Artifact { .. } => {}
         }
     }

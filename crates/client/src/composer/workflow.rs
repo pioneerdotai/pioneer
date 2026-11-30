@@ -1,6 +1,7 @@
 //! Composer preparation always consumes the draft captured by the operation.
 
 use super::{
+    app_context::AppContextSend,
     capabilities::plan_composer_submission,
     skill_selection::ComposerSkillPickerProjection,
     store::{
@@ -60,6 +61,26 @@ use crate::{
 use pioneer_protocol::{
     AgentExecutionBackend, RuntimeSummary, ThreadComposerExecutionMode, ThreadMode,
 };
+
+struct ObservedSend<'a, T> {
+    transport: &'a T,
+    claimed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<T: crate::rpc::JsonRpcRequestTransport> crate::rpc::JsonRpcRequestTransport
+    for ObservedSend<'_, T>
+{
+    fn send_json_rpc_request(
+        &self,
+        request_id: String,
+        payload: String,
+        response: crate::rpc::JsonRpcResponseSender,
+    ) -> Result<(), String> {
+        response.track_write_claim(self.claimed.clone());
+        self.transport
+            .send_json_rpc_request(request_id, payload, response)
+    }
+}
 
 pub struct ComposerSendContext {
     pub workspace_id: Option<String>,
@@ -477,6 +498,16 @@ impl ClientCore {
         file_system: &F,
         context: ComposerSendContext,
     ) -> anyhow::Result<ComposerSendResult> {
+        self.submit_composer_send_with_app_context(identity, file_system, context, None)
+    }
+
+    pub fn submit_composer_send_with_app_context<F: ClientFileSystem + ?Sized>(
+        self: &std::sync::Arc<Self>,
+        identity: ComposerOperationIdentity,
+        file_system: &F,
+        context: ComposerSendContext,
+        app_context: Option<AppContextSend>,
+    ) -> anyhow::Result<ComposerSendResult> {
         anyhow::ensure!(
             self.composer_intent(ComposerIntent::PrepareOperation {
                 identity: identity.clone()
@@ -503,7 +534,13 @@ impl ClientCore {
                 let budget = crate::rpc::RequestBudget::new(deadline);
                 self.register_composer_send_budget(&identity, budget.clone())?;
                 self.wait_composer_session_refresh(&identity, &budget)?;
-                self.prepare_and_send_composer(identity.clone(), file_system, context, &budget)
+                self.prepare_and_send_composer(
+                    identity.clone(),
+                    file_system,
+                    context,
+                    &budget,
+                    app_context,
+                )
             },
         );
         if let Err(error) = &result {
@@ -528,6 +565,7 @@ impl ClientCore {
         file_system: &F,
         context: ComposerSendContext,
         budget: &crate::rpc::RequestBudget,
+        app_context: Option<AppContextSend>,
     ) -> anyhow::Result<ComposerSendResult> {
         let ComposerSendContext {
             workspace_id: requested_workspace_id,
@@ -540,7 +578,7 @@ impl ClientCore {
             .composer_operation_plan(&operation)
             .filter(|plan| plan.kind == ComposerOperationKind::Send)
             .ok_or_else(|| anyhow::anyhow!("Composer send cancelled"))?;
-        let thread_id = Some(operation.thread_id.clone());
+        let thread_id = Some(operation.target_thread_id().to_owned());
         let text = plan.draft.text;
         let domain = plan.draft.domain;
         let selected_model = domain.selected_model;
@@ -665,7 +703,7 @@ impl ClientCore {
                 "message content is required before starting turn"
             ));
         }
-        let prepared = self.prepare_composer_send(
+        let mut prepared = self.prepare_composer_send(
             &operation,
             &transport,
             file_system,
@@ -676,6 +714,14 @@ impl ClientCore {
                 skill_picker,
             },
         )?;
+        if let Some(app_context) = &app_context {
+            app_context.attach_to_turn(
+                &operation,
+                &workspace_id,
+                selection.selected_mode,
+                &mut prepared,
+            )?;
+        }
         let turn_model_provider = if is_message || cli_runtime_selected {
             None
         } else {
@@ -709,12 +755,20 @@ impl ClientCore {
             connection.is_current(),
             "Thread subscription transport retired"
         );
+        // Once the first turn crosses the admission gate, closing its editor
+        // must not cancel the response needed to distinguish acceptance from abandonment.
+        let transport = if self.surface_draft_admission(&thread_id).is_some() {
+            crate::rpc::RequestBudget::new(budget.deadline()).bind(connection)
+        } else {
+            transport
+        };
         let semantic_timeline_patch = self.send_prepared_composer_turn_using(
             operation,
             workspace_id,
             submit_reduction,
             failure_message,
             transport,
+            app_context,
         )?;
 
         Ok(ComposerSendResult {
@@ -734,33 +788,97 @@ impl ClientCore {
         reduction: super::turn_prepare::PreparedComposerTurnSubmitReduction,
         failure_message: String,
         sender: T,
+        app_context: Option<AppContextSend>,
     ) -> anyhow::Result<crate::timeline::semantic::SemanticTimelineCachePatch> {
         let patch = self
             .commit_composer_send(&identity, &workspace_id, &reduction)
             .ok_or_else(|| anyhow::anyhow!("Composer send cancelled or already submitted"))?;
         let token = self
-            .thread_operation_token(&identity.thread_id)
+            .thread_operation_token(identity.target_thread_id())
             .ok_or_else(|| anyhow::anyhow!("Thread send cancelled"))?;
         let weak = std::sync::Arc::downgrade(self);
+        let attempt_epoch = self.provider_runtime_epoch();
         let failed_identity = identity.clone();
         let failed_message = failure_message.clone();
         let failed_context = reduction.send_context.clone();
-        let failed_token = self.thread_operation_token(&identity.thread_id);
+        let failed_token = self.thread_operation_token(identity.target_thread_id());
         let task = std::thread::Builder::new()
             .name("client-composer-send".into())
             .spawn(move || {
+                let admission = weak
+                    .upgrade()
+                    .and_then(|core| core.surface_draft_admission(identity.target_thread_id()));
+                let _admission = admission
+                    .as_ref()
+                    .map(|admission| admission.lock().expect("surface draft admission poisoned"));
                 let current = || {
-                    weak.upgrade()
-                        .is_some_and(|core| core.composer_operation_plan(&identity).is_some())
+                    weak.upgrade().is_some_and(|core| {
+                        !core.surface_draft_abandoned(identity.target_thread_id())
+                            && core.composer_operation_plan(&identity).is_some()
+                    })
                 };
-                let result = (|| -> anyhow::Result<_> {
-                    anyhow::ensure!(current(), "Composer send cancelled");
-                    ws_commands::turn_start(
-                        &sender,
-                        crate::turns::start::turn_start_params_from_plan(
-                            reduction.turn_start_params_plan,
-                        ),
-                    )
+                let result = (|| {
+                    if !current() {
+                        return Err(anyhow::anyhow!("Composer send cancelled"));
+                    }
+                    let turn_id = reduction.send_context.turn_id.clone();
+                    let params = crate::turns::start::turn_start_params_from_plan(
+                        reduction.turn_start_params_plan,
+                    );
+                    if let Some(app_context) = app_context {
+                        let observed = ObservedSend {
+                            transport: &sender,
+                            claimed: Default::default(),
+                        };
+                        let result = ws_commands::turn_start(&observed, params);
+                        let result = result.and_then(|response| {
+                            anyhow::ensure!(
+                                response.turn.id == turn_id,
+                                "Mismatched turn acknowledgement"
+                            );
+                            Ok(response)
+                        });
+                        match &result {
+                            Ok(_) => app_context.accepted(),
+                            Err(error) => {
+                                let error = crate::rpc::json_rpc_response_error(error);
+                                let not_committed = !observed
+                                    .claimed
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                    || error
+                                        .and_then(crate::rpc::JsonRpcResponseError::machine_code)
+                                        .is_some_and(|code| {
+                                            matches!(
+                                                code,
+                                                "turn_start_not_dispatched"
+                                                    | "turn_start_not_committed"
+                                            )
+                                        });
+                                if !not_committed {
+                                    // Exact read outlives the composer and uses the same request
+                                    // connection. A missing row after a lost reply is inconclusive.
+                                    let evidence = weak.upgrade().and_then(|core| {
+                                        core.app_context_turn_receipt(
+                                            &workspace_id,
+                                            identity.target_thread_id(),
+                                            &turn_id,
+                                            attempt_epoch,
+                                        )
+                                    });
+                                    match evidence {
+                                        Some(response) => {
+                                            app_context.accepted();
+                                            return Ok(response);
+                                        }
+                                        _ => app_context.unconfirmed(turn_id),
+                                    }
+                                }
+                            }
+                        }
+                        result
+                    } else {
+                        ws_commands::turn_start(&sender, params)
+                    }
                 })();
                 let Some(core) = weak.upgrade() else {
                     return;
@@ -894,14 +1012,16 @@ impl ClientCore {
                 "Voice draft policy changed"
             );
             anyhow::ensure!(
-                self.thread_coordinator_snapshot(&identity.thread_id)
-                    .is_some_and(|thread| thread.workspace_id == context.workspace_id),
+                self.thread_coordinator_snapshot(super::store::composer_target_thread(
+                    &identity.thread_id
+                ))
+                .is_some_and(|thread| thread.workspace_id == context.workspace_id),
                 "Voice thread scope changed"
             );
             let domain = plan.draft.domain;
             let selection = resolve_voice_turn_selection(
                 self,
-                &identity.thread_id,
+                identity.target_thread_id(),
                 domain.selected_provider,
                 domain.selected_model,
                 Some(domain.selected_mode),
@@ -1035,7 +1155,7 @@ impl ClientCore {
             file_system,
             PrepareComposerTurnRequest {
                 workspace_id: context.workspace_id,
-                thread_id: identity.thread_id.clone(),
+                thread_id: identity.target_thread_id().to_owned(),
                 turn_id: context.turn_id,
                 endpoint_kind: context.endpoint_kind,
                 text: plan.draft.text,
@@ -1746,6 +1866,7 @@ mod tests {
                 reduction,
                 "send failed".into(),
                 budget.bind(DeferredSendTransport { admitted }),
+                None,
             )
             .unwrap();
             let response = admitted_rx
@@ -2090,6 +2211,7 @@ mod tests {
                 started: started.clone(),
                 reply: finish,
             },
+            None,
         )
         .unwrap();
         receive
@@ -2105,7 +2227,8 @@ mod tests {
                 SendTransport {
                     started,
                     reply: never
-                }
+                },
+                None,
             )
             .is_err()
         );
@@ -2250,6 +2373,7 @@ mod tests {
                     started,
                     reply: finish,
                 },
+                None,
             )
             .unwrap();
             receive
@@ -2321,6 +2445,7 @@ mod tests {
                     started,
                     reply: finish,
                 },
+                None,
             )
             .unwrap();
             receive

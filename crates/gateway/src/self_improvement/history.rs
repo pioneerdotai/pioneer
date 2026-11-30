@@ -1063,6 +1063,9 @@ fn map_user_input(input: &UserInput) -> Result<Option<SelfImprovementHistoryCont
             "artifact",
             json!({"artifactId": artifact_id, "versionId": version_id}),
         ),
+        UserInput::AppContext {
+            attachment: context,
+        } => attachment("app_context", serde_json::to_value(context)?),
         UserInput::Mention { name, path } => {
             attachment("mention", json!({"name": name, "path": path}))
         }

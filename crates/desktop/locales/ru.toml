@@ -1771,3 +1771,9 @@ title = "Плагины"
 
 [apps]
 title = "Приложения"
+
+[floating_chat]
+title = "Плавающий чат"
+threads = "Треды"
+back = "Назад"
+retry = "Повторить создание треда"

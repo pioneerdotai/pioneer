@@ -820,6 +820,18 @@ where
     )
 }
 
+pub(crate) fn thread_unsubscribe_runtime_draft(
+    transport: &impl JsonRpcRequestTransport,
+    thread_id: String,
+) -> Result<ThreadUnsubscribeResponse> {
+    send_json_rpc_request_typed(
+        transport,
+        methods::THREAD_DRAFT_RELEASE,
+        &ThreadUnsubscribeParams { thread_id },
+        RPC_UNSUBSCRIBE_TIMEOUT,
+    )
+}
+
 pub fn workspace_default<TTransport>(transport: &TTransport) -> Result<WorkspaceDefaultResponse>
 where
     TTransport: JsonRpcRequestTransport + ?Sized,

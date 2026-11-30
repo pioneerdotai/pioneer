@@ -76,7 +76,7 @@ impl ClientCore {
             return None;
         }
         let workspace = self
-            .thread_coordinator_snapshot(thread_id)
+            .thread_coordinator_snapshot(super::store::composer_target_thread(thread_id))
             .map(|t| t.workspace_id.clone());
         self.enqueue_composer_model_display(thread_id, workspace.as_deref(), ticket, retry)
     }

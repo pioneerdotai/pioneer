@@ -4946,7 +4946,7 @@ pub(crate) fn restore_legacy_task_result_catalog(spec: &mut ToolSpec) {
 }
 
 fn task_create_schema() -> JsonValue {
-    tool_input_schema::<TaskCreateToolInput>()
+    task_metadata_tool_input_schema::<TaskCreateToolInput>()
 }
 
 fn task_wait_schema() -> JsonValue {
@@ -4974,7 +4974,7 @@ fn task_finish_schema() -> JsonValue {
 }
 
 fn task_update_schema() -> JsonValue {
-    tool_input_schema::<TaskUpdateToolInput>()
+    task_metadata_tool_input_schema::<TaskUpdateToolInput>()
 }
 
 fn task_id_schema() -> JsonValue {
@@ -4995,6 +4995,24 @@ fn task_pause_schema() -> JsonValue {
 
 fn task_resume_schema() -> JsonValue {
     tool_input_schema::<TaskResumeToolInput>()
+}
+
+fn task_metadata_tool_input_schema<T: JsonSchema>() -> JsonValue {
+    let mut schema = tool_input_schema::<T>();
+    let definitions = schema["$defs"]
+        .as_object_mut()
+        .expect("Task input definitions");
+    // The model-facing metadata schema reaches UserInput through composerWork.
+    // App context is attached by the user's composer. Keep it out of Task tool
+    // arguments so persisted Task bindings retain their canonical fingerprints.
+    definitions
+        .get_mut("UserInput")
+        .and_then(|input| input["oneOf"].as_array_mut())
+        .expect("Task composer input variants")
+        .retain(|variant| variant["properties"]["type"]["const"] != "appContext");
+    definitions.remove("AppContextAttachment");
+    definitions.remove("AppContextData");
+    schema
 }
 
 fn tool_input_schema<T>() -> JsonValue

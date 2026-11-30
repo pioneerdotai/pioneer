@@ -45,10 +45,11 @@ impl ClientCore {
         if self.is_stopped() {
             return None;
         }
-        let coordinator = self.thread_coordinator_snapshot(thread)?;
+        let coordinator =
+            self.thread_coordinator_snapshot(super::store::composer_target_thread(thread))?;
         let workspace = coordinator.workspace_id.clone();
         let allowed = self
-            .thread_capability_snapshot(thread)
+            .thread_capability_snapshot(super::store::composer_target_thread(thread))
             .and_then(|p| p.snapshot.clone())
             .or_else(|| self.authorization_snapshot(Some(&workspace), None))
             .is_some_and(|p| {
@@ -71,7 +72,7 @@ impl ClientCore {
         if !picker
             && !selected_cli
             && self
-                .thread_snapshot(thread)
+                .thread_snapshot(super::store::composer_target_thread(thread))
                 .is_none_or(|s| s.cli_binding().is_none())
         {
             return None;
@@ -224,7 +225,7 @@ impl ClientCore {
             publication.selected_provider_ready =
                 list::provider_ready_for_model_selector(provider.as_deref(), &runtimes);
             publication.active_runtime_supports_steer = self
-                .thread_snapshot(thread)
+                .thread_snapshot(super::store::composer_target_thread(thread))
                 .and_then(|p| p.cli_binding().map(|b| b.runtime_id.clone()))
                 .and_then(|id| {
                     runtimes
