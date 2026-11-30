@@ -9,6 +9,7 @@ use gpui_kit::{prelude::*, *};
 
 pub(crate) fn bottom_bar(
     route: MainRoute,
+    sidebar_visible: bool,
     can_manage_capabilities: bool,
     action_region: &FocusHandle,
     cx: &mut App,
@@ -16,7 +17,8 @@ pub(crate) fn bottom_bar(
     pioneer_observability::record_qualification_diagnostic!(record_render(
         pioneer_observability::RenderRegion::BottomBar
     ));
-    let is_threads_view_active = matches!(route, MainRoute::Threads | MainRoute::AgentsDoc);
+    let is_threads_sidebar_visible =
+        sidebar_visible && matches!(route, MainRoute::Threads | MainRoute::AgentsDoc);
     let is_providers_view_active = route == MainRoute::Providers;
     let is_administration_view_active = route == MainRoute::Administration;
     let is_settings_view_active = route == MainRoute::Settings;
@@ -43,7 +45,7 @@ pub(crate) fn bottom_bar(
                             Icon::new(PioneerIconName::FolderTree)
                                 .size_3p5()
                                 .opacity(0.6)
-                                .when(is_threads_view_active, |this| {
+                                .when(is_threads_sidebar_visible, |this| {
                                     this.opacity(1.0).text_color(cx.theme().blue)
                                 }),
                         )

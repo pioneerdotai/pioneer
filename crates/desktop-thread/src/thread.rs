@@ -336,14 +336,13 @@ impl ThreadView {
     }
 }
 impl Render for ThreadView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let layout = self.layout.read(cx);
         let open = layout.is_open();
         let width = layout.width();
         let bottom_app = layout.bottom_app();
         let bottom_visible = bottom_app.is_some();
         let app_height = layout.app_height();
-        let max_height = (window.viewport_size().height * 0.65).max(px(180.));
         let bottom_layout = self.layout.downgrade();
         let layout = self.layout.downgrade();
         let body = v_flex()
@@ -376,9 +375,9 @@ impl Render for ThreadView {
             .child(
                 resizable_panel()
                     .visible(bottom_visible)
-                    .size(app_height.min(max_height))
+                    .size(app_height)
                     .fixed()
-                    .size_range(px(180.)..max_height)
+                    .size_range(px(180.)..Pixels::MAX)
                     .child(
                         bottom_app
                             .map(|view| view.into_any_element())
@@ -391,17 +390,13 @@ impl Render for ThreadView {
                     let _ = layout.update(cx, |layout, cx| layout.resize(width, cx));
                 }
             })
-            .child(
-                resizable_panel()
-                    .size_range(px(360.)..Pixels::MAX)
-                    .child(body),
-            )
+            .child(resizable_panel().child(body))
             .child(
                 resizable_panel()
                     .visible(open)
                     .size(width)
                     .fixed()
-                    .size_range(px(320.)..px(640.))
+                    .size_range(px(320.)..Pixels::MAX)
                     .child(self.panels.clone()),
             );
         v_flex()
