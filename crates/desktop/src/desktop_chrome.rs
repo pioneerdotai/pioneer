@@ -32,6 +32,7 @@ pub(crate) fn threads_button(active: bool, cx: &App) -> Button {
 
 pub(crate) fn bottom_bar(
     route: MainRoute,
+    sidebar_visible: bool,
     can_manage_capabilities: bool,
     action_region: &FocusHandle,
     cx: &mut App,
@@ -39,7 +40,8 @@ pub(crate) fn bottom_bar(
     pioneer_observability::record_qualification_diagnostic!(record_render(
         pioneer_observability::RenderRegion::BottomBar
     ));
-    let is_threads_view_active = matches!(route, MainRoute::Threads | MainRoute::AgentsDoc);
+    let is_threads_sidebar_visible =
+        sidebar_visible && matches!(route, MainRoute::Threads | MainRoute::AgentsDoc);
     let is_providers_view_active = route == MainRoute::Providers;
     let is_administration_view_active = route == MainRoute::Administration;
     let is_settings_view_active = route == MainRoute::Settings;
@@ -51,7 +53,7 @@ pub(crate) fn bottom_bar(
             h_flex()
                 .items_center()
                 .gap_1()
-                .child(threads_button(is_threads_view_active, cx).on_click({
+                .child(threads_button(is_threads_sidebar_visible, cx).on_click({
                     let target = action_region.clone();
                     move |_, window, cx| target.dispatch_action(&OpenThreads, window, cx)
                 }))

@@ -26,7 +26,7 @@ impl ShellStateStore {
         if !f32::from(height).is_finite() {
             return;
         }
-        self.app_height = height.clamp(px(180.), px(1200.));
+        self.app_height = height.max(px(180.));
         let _ = crate::state::set_app_panel_height(cx, f32::from(self.app_height));
         cx.notify();
     }

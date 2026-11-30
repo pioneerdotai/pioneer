@@ -93,11 +93,11 @@ impl ThreadPanelLayoutStore {
         cx: &mut Context<Self>,
     ) {
         self.bottom_app = app;
-        self.app_height = height.clamp(px(180.), px(1200.));
+        self.app_height = height.max(px(180.));
         cx.notify();
     }
     pub(crate) fn resize_app(&mut self, height: Pixels, cx: &mut Context<Self>) {
-        let height = height.clamp(px(180.), px(1200.));
+        let height = height.max(px(180.));
         if self.app_height != height {
             self.app_height = height;
             cx.notify();

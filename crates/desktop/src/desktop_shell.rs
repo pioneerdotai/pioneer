@@ -1237,11 +1237,11 @@ impl Render for DesktopShellView {
                     })
                     .map(|view| view.clone().into()),
                 right_width: pioneer_desktop_thread::ThreadView::window_app_panel_width(window, cx),
-                max_app_height: (window.viewport_size().height * 0.65).max(px(180.)),
                 screen: screen.into_any_element(),
                 bottom: BottomBarSurface {
                     content: crate::desktop_chrome::bottom_bar(
                         route.route(),
+                        self.layout.read(cx).sidebar_visible() && !expanded,
                         self.can_manage,
                         &self.action_region,
                         cx,
@@ -1387,7 +1387,6 @@ struct DesktopBody {
     bottom_app: Option<AnyView>,
     right_app: Option<AnyView>,
     right_width: Pixels,
-    max_app_height: Pixels,
     bottom: AnyElement,
     layout: Entity<ShellStateStore>,
 }
@@ -1397,7 +1396,7 @@ impl RenderOnce for DesktopBody {
         let right_visible = self.right_app.is_some();
         let bottom_visible = self.bottom_app.is_some();
         let width = self.layout.read(cx).sidebar_width();
-        let height = self.layout.read(cx).app_height().min(self.max_app_height);
+        let height = self.layout.read(cx).app_height();
         let layout = self.layout.downgrade();
         let screen = div().relative().size_full().child(
             div()
@@ -1432,7 +1431,7 @@ impl RenderOnce for DesktopBody {
                     .visible(bottom_visible)
                     .size(height)
                     .fixed()
-                    .size_range(px(180.)..self.max_app_height)
+                    .size_range(px(180.)..Pixels::MAX)
                     .child(
                         self.bottom_app
                             .map(|view| view.into_any_element())
@@ -1468,7 +1467,7 @@ impl RenderOnce for DesktopBody {
                     .visible(self.right_app.is_some())
                     .size(self.right_width)
                     .fixed()
-                    .size_range(px(320.)..px(640.))
+                    .size_range(px(320.)..Pixels::MAX)
                     .child(
                         self.right_app
                             .map(|view| view.into_any_element())
