@@ -143,8 +143,7 @@ impl ComposerView {
         self.composer_upload_error = None;
         let identity = plan.identity.clone();
         let app_context = self
-            .pending_app_context
-            .as_ref()
+            .active_pending_app_context()
             .and_then(|context| context.reserve(identity.clone()));
         self.send_carries_app_context = app_context.is_some();
         let mount = self.mount;

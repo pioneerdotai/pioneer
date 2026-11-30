@@ -36,7 +36,7 @@ struct ComposerThreadInputs {
 use pioneer_client::composer::app_context::{AppContextState, PendingAppContext};
 
 pub(crate) struct ComposerView {
-    pub(super) pending_app_context: Option<PendingAppContext>,
+    pending_app_context: Option<PendingAppContext>,
     pub(super) send_carries_app_context: bool,
     app_context_updates: Option<Task<()>>,
     pub(super) client: Arc<ClientCore>,
@@ -302,9 +302,14 @@ impl ComposerView {
         cx.notify();
     }
 
-    pub(super) fn app_context_state(&self) -> AppContextState {
+    pub(super) fn active_pending_app_context(&self) -> Option<&PendingAppContext> {
         self.pending_app_context
             .as_ref()
+            .filter(|context| context.is_current_for(&self.client, &self.composer_key))
+    }
+
+    pub(super) fn app_context_state(&self) -> AppContextState {
+        self.active_pending_app_context()
             .map_or(AppContextState::Empty, |context| {
                 context.reconcile(&self.client);
                 context.state()

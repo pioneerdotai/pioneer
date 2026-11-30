@@ -1,9 +1,9 @@
-//! One installed-app attachment belongs to a composer surface, across drafts.
-use super::store::ComposerOperationIdentity;
+//! One installed-app attachment belongs to a composer surface or a particular draft.
+use super::store::{ComposerOperationIdentity, DraftId};
 use super::turn_prepare::PreparedComposerTurn;
-use crate::apps::AppViewContextSource;
+use crate::{apps::AppViewContextSource, core::ClientCore};
 use pioneer_protocol::{
-    AppContextAttachment, PackageKind, ThreadMode, TurnCapabilityKind, UserInput,
+    AppContextAttachment, PackageKind, PrincipalId, ThreadMode, TurnCapabilityKind, UserInput,
     UserMessageAttachment, package_capability,
 };
 use std::sync::Arc;
@@ -14,6 +14,15 @@ pub struct PendingAppContext {
     state: Arc<watch::Sender<AppContextState>>,
     workspace_id: Arc<str>,
     package_revision: i64,
+    draft: Option<DraftScope>,
+}
+
+#[derive(Clone)]
+struct DraftScope {
+    composer_key: Arc<str>,
+    draft_id: DraftId,
+    authorization: u64,
+    principal_id: PrincipalId,
 }
 
 #[derive(Clone)]
@@ -47,7 +56,39 @@ impl PendingAppContext {
             )))),
             workspace_id: source.workspace_id.into(),
             package_revision: source.package_revision,
+            draft: None,
         }
+    }
+
+    pub fn for_draft(
+        source: AppViewContextSource,
+        composer_key: &str,
+        draft_id: DraftId,
+        authorization: u64,
+        principal_id: PrincipalId,
+    ) -> Self {
+        let mut context = Self::new(source);
+        context.draft = Some(DraftScope {
+            composer_key: composer_key.into(),
+            draft_id,
+            authorization,
+            principal_id,
+        });
+        context
+    }
+
+    pub fn is_current_for(&self, client: &ClientCore, composer_key: &str) -> bool {
+        self.draft.as_ref().is_none_or(|draft| {
+            draft.composer_key.as_ref() == composer_key
+                && client.authorization_connection_generation() == draft.authorization
+                && client
+                    .current_auth()
+                    .is_some_and(|auth| auth.principal.id == draft.principal_id)
+                && client.navigation_snapshot().workspace_id() == Some(self.workspace_id.as_ref())
+                && client
+                    .composer_snapshot(composer_key)
+                    .is_some_and(|current| current.draft_id() == draft.draft_id)
+        })
     }
 
     pub fn state(&self) -> AppContextState {
@@ -72,7 +113,7 @@ impl PendingAppContext {
         });
     }
 
-    pub fn reconcile(&self, client: &crate::core::ClientCore) {
+    pub fn reconcile(&self, client: &ClientCore) {
         let AppContextState::Unconfirmed(_, identity, turn_id) = self.state() else {
             return;
         };
@@ -96,6 +137,12 @@ impl PendingAppContext {
     }
 
     pub fn reserve(&self, identity: ComposerOperationIdentity) -> Option<AppContextSend> {
+        if self.draft.as_ref().is_some_and(|draft| {
+            draft.composer_key.as_ref() != identity.thread_id.as_str()
+                || draft.draft_id != identity.draft_id
+        }) {
+            return None;
+        }
         let mut lease = None;
         self.state.send_if_modified(|state| {
             let AppContextState::Ready(attachment) = state else {

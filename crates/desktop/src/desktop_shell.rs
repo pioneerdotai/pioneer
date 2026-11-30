@@ -16,7 +16,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use std::sync::Arc;
+use pioneer_client::composer::{app_context::PendingAppContext, store::ComposerOperationKind};
+use pioneer_desktop_apps::{AppPlacement, AppThreadRequest};
+use std::{collections::HashMap, sync::Arc};
 
 struct DesktopUpdateApplyFailedNotification;
 
@@ -44,6 +46,8 @@ fn thread_view_target(
 pub(crate) struct DesktopShellView {
     thread: Option<(String, Entity<pioneer_desktop_thread::ThreadView>)>,
     thread_events: Option<Subscription>,
+    // Keep the attachment while the same composer draft is between mounts.
+    main_app_contexts: HashMap<String, PendingAppContext>,
     floating_chats: Vec<crate::floating_chat::FloatingChatWindow>,
     workspaces: Option<Entity<pioneer_desktop_workspaces::WorkspaceNavigationView>>,
     _workspace_events: Subscription,
@@ -681,6 +685,7 @@ impl DesktopShellView {
         let mut view = Self {
             thread: None,
             thread_events: None,
+            main_app_contexts: HashMap::new(),
             floating_chats: Vec::new(),
             workspaces: Some(workspaces),
             _workspace_events: workspace_events,
@@ -751,10 +756,17 @@ impl DesktopShellView {
                 )
             });
         }
+        self.mount_thread_view(visible, window, cx);
+    }
+
+    fn mount_thread_view(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (client, registrar) = {
             let runtime = cx.global::<crate::client_runtime::DesktopRuntimeCoordinator>();
             (runtime.core(), runtime.registrar())
         };
+        self.main_app_contexts.retain(|key, context| {
+            context.is_current_for(&client, key) && context.state().attachment().is_some()
+        });
         let target = thread_view_target(&self.navigation, &client, window.is_window_active());
         if self.thread.as_ref().map(|(id, _)| id) == target.as_ref() {
             if let Some((_, thread)) = &self.thread
@@ -771,6 +783,7 @@ impl DesktopShellView {
         let Some(config) = thread_view_config(client, registrar, thread_id.clone()) else {
             return;
         };
+        let config = config.with_pending_app_context(self.main_app_contexts.get(&thread_id).cloned());
         let thread = pioneer_desktop_thread::ThreadView::new(config, window, cx);
         self.thread_events = Some(cx.subscribe_in(
             &thread,
@@ -832,6 +845,118 @@ impl DesktopShellView {
             update.update(cx, |view, cx| view.check(window, cx));
         }
     }
+    fn open_thread_from_app(
+        &mut self,
+        request: AppThreadRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if self.close_task.is_some()
+            || self.app_view.as_ref().map(Entity::entity_id) != Some(request.view_id)
+        {
+            return Err("host.app_view_unavailable");
+        }
+        if request.thread_id.is_none()
+            && matches!(request.placement, AppPlacement::Right | AppPlacement::Bottom)
+        {
+            crate::client_runtime::DesktopRuntimeCoordinator::deliver_pending(cx);
+            if self.navigation.is_visible(MainRoute::Threads) {
+                return self.attach_to_main_thread(request, window, cx);
+            }
+        }
+
+        let windows = cx.windows();
+        self.floating_chats
+            .retain(|chat| windows.contains(&chat.handle));
+        crate::floating_chat::open_from_app(
+            request.source,
+            request.thread_id,
+            request.authorization,
+            request.exact_read,
+            &mut self.floating_chats,
+            cx,
+        )
+    }
+
+    fn attach_to_main_thread(
+        &mut self,
+        request: AppThreadRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let client = cx
+            .global::<crate::client_runtime::DesktopRuntimeCoordinator>()
+            .core();
+        let route = self.navigation.snapshot();
+        let current = client.navigation_snapshot();
+        let workspace = request.source.workspace_id.as_str();
+        let auth = client.current_auth().ok_or("host.app_view_unavailable")?;
+        if client.authorization_connection_generation() != request.authorization
+            || route.navigation().workspace_id() != Some(workspace)
+            || current.workspace_id() != Some(workspace)
+            || current.active_thread_id() != route.navigation().active_thread_id()
+            || current.destination() != route.navigation().destination()
+            || (request.placement == AppPlacement::Right
+                && !pioneer_desktop_thread::ThreadView::window_app_panel_visible(window, cx))
+        {
+            return Err("host.app_view_unavailable");
+        }
+
+        // The requesting AppView is being updated. Mount the normal target
+        // without reading or updating that AppView again.
+        self.mount_thread_view(true, window, cx);
+        let (thread_id, thread) = self.thread.as_ref().ok_or("host.thread_unavailable")?;
+        let current = client.navigation_snapshot();
+        let current_target = current
+            .active_thread_id()
+            .or_else(|| current.draft(workspace))
+            .map(str::to_owned)
+            .or_else(|| client.thread_start_snapshot().pending_thread_id);
+        if current.destination() != route.navigation().destination()
+            || current_target.as_ref() != Some(thread_id)
+        {
+            return Err("host.thread_unavailable");
+        }
+        let draft = client
+            .composer_snapshot(thread_id)
+            .filter(|draft| {
+                // A pending operation can replace this draft before the new
+                // context can be used. File and media selection preserve it.
+                draft.message_edit().is_none()
+                    && !draft.operation().is_some_and(|operation| {
+                        operation.pending()
+                            && !matches!(
+                                operation.kind,
+                                ComposerOperationKind::PickFiles | ComposerOperationKind::PickMedia
+                            )
+                    })
+            })
+            .ok_or("host.thread_unavailable")?;
+        if let Some(previous) = self.main_app_contexts.get(thread_id) {
+            previous.reconcile(&client);
+            if previous.state().blocks_send() {
+                return Err("host.thread_unavailable");
+            }
+        }
+        let context = PendingAppContext::for_draft(
+            request.source,
+            thread_id,
+            draft.draft_id(),
+            request.authorization,
+            auth.principal.id,
+        );
+        if !context.is_current_for(&client, thread_id) {
+            return Err("host.app_view_unavailable");
+        }
+        thread.update(cx, |thread, cx| {
+            thread.set_pending_app_context(Some(context.clone()), cx);
+            thread.focus_composer(window, cx);
+        });
+        self.main_app_contexts.insert(thread_id.clone(), context);
+        cx.notify();
+        Ok(())
+    }
+
     fn open_app_view(
         &mut self,
         workspace: String,
@@ -850,36 +975,14 @@ impl DesktopShellView {
             .global::<crate::client_runtime::DesktopRuntimeCoordinator>()
             .core();
         let shell = cx.weak_entity();
-        let open_floating_thread = Box::new(
-            move |source, thread, authorization, exact_read, cx: &mut App| {
-                shell
-                    .update(cx, |view, cx| {
-                        if view.close_task.is_some() {
-                            return Err("host.app_view_unavailable");
-                        }
-                        let windows = cx.windows();
-                        view.floating_chats
-                            .retain(|chat| windows.contains(&chat.handle));
-                        crate::floating_chat::open_from_app(
-                            source,
-                            thread,
-                            authorization,
-                            exact_read,
-                            &mut view.floating_chats,
-                            cx,
-                        )
-                    })
-                    .unwrap_or(Err("host.app_view_unavailable"))
-            },
-        );
-        let Ok(view) = pioneer_desktop_apps::AppView::new(
-            client,
-            workspace,
-            app,
-            open_floating_thread,
-            window,
-            cx,
-        ) else {
+        let open_thread = Box::new(move |request, window: &mut Window, cx: &mut App| {
+            shell
+                .update(cx, |view, cx| view.open_thread_from_app(request, window, cx))
+                .unwrap_or(Err("host.app_view_unavailable"))
+        });
+        let Ok(view) =
+            pioneer_desktop_apps::AppView::new(client, workspace, app, open_thread, window, cx)
+        else {
             return;
         };
         self.app_events = Some(cx.subscribe_in(
@@ -916,14 +1019,7 @@ impl DesktopShellView {
                         window, bottom, height, cx,
                     );
                 }
-                let expanded = shell.app_view.as_ref().is_some_and(|view| {
-                    view.read(cx).placement() == pioneer_desktop_apps::AppPlacement::Expanded
-                });
-                if let Some((_, thread)) = &shell.thread {
-                    let visible =
-                        !expanded && shell.navigation.snapshot().route() == MainRoute::Threads;
-                    thread.update(cx, |thread, cx| thread.set_visible(visible, window, cx));
-                }
+                shell.mount_thread(window, cx);
                 cx.notify();
             },
         ));
@@ -1065,6 +1161,7 @@ impl DesktopShellView {
             .update(cx, |layout, cx| layout.persist(window, cx));
         self.route_task.take();
         self.retire_thread(window, cx);
+        self.main_app_contexts.clear();
         self.identity_task.take();
         self.identity.take();
         self.gateway_switcher.take();

@@ -716,7 +716,7 @@ impl ComposerView {
                 .disabled(matches!(state, AppContextState::Sending(..)))
                 .rounded_full()
                 .on_click(cx.listener(|view, _, _, cx| {
-                    if let Some(context) = &view.pending_app_context {
+                    if let Some(context) = view.active_pending_app_context() {
                         context.remove();
                         cx.notify();
                     }

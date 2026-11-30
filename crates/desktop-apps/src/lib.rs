@@ -19,18 +19,21 @@ pub enum AppViewEvent {
     Placement,
     Close,
 }
-type FloatingThreadOpener = Box<
-    dyn Fn(
-        AppViewContextSource,
-        Option<String>,
-        u64,
-        bool,
-        &mut App,
-    ) -> Result<(), &'static str>,
->;
+/// A validated WebView request and the source view's current placement.
+pub struct AppThreadRequest {
+    pub source: AppViewContextSource,
+    pub thread_id: Option<String>,
+    pub authorization: u64,
+    pub exact_read: bool,
+    pub view_id: EntityId,
+    pub placement: AppPlacement,
+}
+
+type AppThreadOpener =
+    Box<dyn Fn(AppThreadRequest, &mut Window, &mut App) -> Result<(), &'static str>>;
 
 pub struct AppView {
-    open_floating_thread: FloatingThreadOpener,
+    open_thread: AppThreadOpener,
     client: Arc<ClientCore>,
     ticket: u64,
     placement: AppPlacement,
@@ -71,7 +74,7 @@ impl AppView {
         client: Arc<ClientCore>,
         workspace: String,
         app: String,
-        open_floating_thread: FloatingThreadOpener,
+        open_thread: AppThreadOpener,
         window: &mut Window,
         cx: &mut App,
     ) -> anyhow::Result<Entity<Self>> {
@@ -119,7 +122,7 @@ impl AppView {
                     cx.notify();
                 });
             Self {
-                open_floating_thread,
+                open_thread,
                 client,
                 ticket,
                 placement: AppPlacement::Expanded,
@@ -228,6 +231,7 @@ impl AppView {
         &mut self,
         request: view_bridge::Request,
         lookup: Option<(u64, Result<(), &'static str>)>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let lookup = if lookup.is_none()
@@ -236,11 +240,16 @@ impl AppView {
             match task {
                 Ok(task) => {
                     self.pending_thread_lookups += 1;
-                    cx.spawn(async move |owner, cx| {
+                    cx.spawn_in(window, async move |owner, cx| {
                         let result = task.await;
-                        let _ = owner.update(cx, |view, cx| {
+                        let _ = owner.update_in(cx, |view, window, cx| {
                             view.pending_thread_lookups -= 1;
-                            view.handle_view_request(request, Some((authorization, result)), cx);
+                            view.handle_view_request(
+                                request,
+                                Some((authorization, result)),
+                                window,
+                                cx,
+                            );
                         });
                     })
                     .detach();
@@ -271,11 +280,16 @@ impl AppView {
                     if !source.attachment.is_valid() {
                         return Err("host.invalid_context");
                     }
-                    (self.open_floating_thread)(
-                        source,
-                        thread.clone(),
-                        authorization,
-                        lookup.is_some(),
+                    (self.open_thread)(
+                        AppThreadRequest {
+                            source,
+                            thread_id: thread.clone(),
+                            authorization,
+                            exact_read: lookup.is_some(),
+                            view_id: cx.entity_id(),
+                            placement: self.placement,
+                        },
+                        window,
                         cx,
                     )
                 })();
@@ -437,8 +451,8 @@ impl AppView {
                                 let closing =
                                     matches!(request.command(), view_bridge::Command::Close);
                                 if owner
-                                    .update_in(cx, |view, _, cx| {
-                                        view.handle_view_request(request, None, cx);
+                                    .update_in(cx, |view, window, cx| {
+                                        view.handle_view_request(request, None, window, cx);
                                     })
                                     .is_err()
                                     || closing
