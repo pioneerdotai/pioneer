@@ -1210,14 +1210,29 @@ async fn replacement_before_initial_activation_prevents_stale_provider_work() {
     );
     let task = f.start(f.params(TURN)).await;
     f.reached().await;
-    let original = f.store.get_turn_execution(TURN).await.unwrap().unwrap();
+    // The actor is paused before registration, but dispatch can still mark
+    // the execution Running and renew its lease. Claim from that saved state.
+    let database = f.store.database_connection();
+    let mut changes = database.work_signal("gateway.control").subscribe();
+    let original = timeout(Duration::from_secs(10), async {
+        loop {
+            changes.begin_pass(&database).await.unwrap();
+            let execution = f.store.get_turn_execution(TURN).await.unwrap().unwrap();
+            if execution.status == TurnExecutionStatus::Running {
+                return execution;
+            }
+            changes.changed().await;
+        }
+    })
+    .await
+    .expect("dispatch must persist Running while initial registration is paused");
     let at = original.lease_until.timestamp() + 1;
     let replacement = f
         .store
         .claim_expired_turn_execution(&original, &original.owner_id, at, at + 60)
         .await
         .unwrap()
-        .unwrap();
+        .expect("replacement must claim the running execution before registration");
     f.processor.release_completed_history_preparation_barrier();
     assert!(
         timeout(Duration::from_secs(10), task)
