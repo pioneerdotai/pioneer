@@ -53,6 +53,26 @@ pub async fn post_turn_user_text<C: ConnectionTrait>(
 }
 
 const DB_ID_LEN: usize = 21;
+const APP_CONTEXT_INPUT_TYPE: &str = "app_context";
+
+pub(crate) async fn find_app_context<C: ConnectionTrait>(
+    db: &C,
+    turn_id: &str,
+) -> Result<Option<UserInput>> {
+    use turn_input::Column as Field;
+    turn_input::Entity::find()
+        .select_only()
+        .column(Field::Payload)
+        .filter(Field::TurnId.eq(turn_id))
+        .filter(Field::InputType.eq(APP_CONTEXT_INPUT_TYPE))
+        .order_by_asc(Field::InputIndex)
+        .limit(1)
+        .into_tuple::<String>()
+        .one(db)
+        .await?
+        .map(|payload| serde_json::from_str(&payload).context("invalid persisted app context"))
+        .transpose()
+}
 
 #[derive(Clone, Debug)]
 pub struct PreparedTurnInput {
@@ -117,6 +137,7 @@ pub fn input_type_and_text(item: &UserInput) -> (&'static str, Option<String>) {
         UserInput::Video { .. } => ("video", None),
         UserInput::LocalVideo { .. } => ("local_video", None),
         UserInput::Artifact { .. } => ("artifact", None),
+        UserInput::AppContext { .. } => (APP_CONTEXT_INPUT_TYPE, None),
         UserInput::Mention { .. } => ("mention", None),
     }
 }

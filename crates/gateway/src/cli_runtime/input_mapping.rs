@@ -89,6 +89,9 @@ fn cli_runtime_input_source_from_pioneer(
                 size_bytes: None,
                 sha256: None,
             }),
+        UserInput::AppContext { attachment } => CLIRuntimeInputSource::Text {
+            text: attachment.user_content(),
+        },
         UserInput::Mention { .. } => {
             unreachable!("CLI runtime mentions must be rejected before input mapping")
         }

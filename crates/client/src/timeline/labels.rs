@@ -198,7 +198,9 @@ pub fn parse_user_attachments(attachments: &[UserMessageAttachment]) -> Vec<Pars
 
 pub fn attachment_kind(attachment: &UserMessageAttachment) -> ParsedUserAttachmentKind {
     match attachment {
-        UserMessageAttachment::App { .. } => ParsedUserAttachmentKind::App,
+        UserMessageAttachment::App { .. } | UserMessageAttachment::AppContext { .. } => {
+            ParsedUserAttachmentKind::App
+        }
         UserMessageAttachment::Plugin { .. } => ParsedUserAttachmentKind::Plugin,
         UserMessageAttachment::Skill { .. } | UserMessageAttachment::SkillPack { .. } => {
             ParsedUserAttachmentKind::Skill
@@ -228,6 +230,7 @@ pub fn display_name_from_attachment(attachment: &UserMessageAttachment) -> Strin
             );
         }
         UserMessageAttachment::App { capability } => return capability.label.clone(),
+        UserMessageAttachment::AppContext { attachment } => return attachment.display_label(),
         UserMessageAttachment::Plugin { capability } => return capability.label.clone(),
         UserMessageAttachment::SkillPack { capability } => return capability.label.clone(),
         UserMessageAttachment::McpServer { capability } => return capability.label.clone(),

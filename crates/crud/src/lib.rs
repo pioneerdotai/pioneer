@@ -15,6 +15,9 @@ use pioneer_crud_conversations::message_commands::message_mutation_actor_current
 #[cfg(test)]
 use pioneer_crud_execution::turn_execution;
 use pioneer_crud_execution::{terminal_cleanup, turn_item_terminal};
+pub use store::events::event_batches::{
+    CanonicalTurnWriteNotCommitted, observe_canonical_turn_write,
+};
 pub(crate) const DB_ID_LEN: usize = 21;
 
 #[cfg(test)]

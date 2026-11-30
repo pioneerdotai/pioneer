@@ -2360,8 +2360,27 @@ impl MessageProcessor {
     pub(super) async fn send_error(
         &self,
         connection_id: ConnectionId,
-        response: JsonRpcErrorResponse,
+        mut response: JsonRpcErrorResponse,
     ) {
+        if super::APP_CONTEXT_SEND
+            .try_with(|(connection, request, write_possible)| {
+                *connection == connection_id
+                    && response.id.as_ref() == Some(request)
+                    && !write_possible.load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap_or(false)
+        {
+            let data = response
+                .error
+                .data
+                .get_or_insert_with(|| serde_json::json!({}));
+            if let Some(fields) = data.as_object_mut() {
+                fields.insert("turn_start_not_committed".into(), true.into());
+            } else {
+                *data =
+                    serde_json::json!({"turn_start_not_committed": true, "detail": data.take()});
+            }
+        }
         if let Some(key) = pioneer_observability::turn_startup::current_key() {
             pioneer_observability::turn_startup::finish(
                 &key,

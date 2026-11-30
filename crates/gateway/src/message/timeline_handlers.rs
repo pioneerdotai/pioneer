@@ -2695,6 +2695,11 @@ fn user_message_text_and_attachments(input: &[UserInput]) -> (String, Vec<UserMe
                 attachments.push(UserMessageAttachment::LocalVideo { path: path.clone() });
             }
             UserInput::Artifact { .. } => {}
+            UserInput::AppContext { attachment } => {
+                attachments.push(UserMessageAttachment::AppContext {
+                    attachment: attachment.clone(),
+                });
+            }
             UserInput::Mention { name, .. } => {
                 text_parts.push(format!("mention: {name}"));
             }

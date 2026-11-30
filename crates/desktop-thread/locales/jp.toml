@@ -131,6 +131,8 @@
 "chat.composer.placeholder" = "メッセージを書く"
 "chat.composer.reply.cancel" = "返信をキャンセル"
 "chat.composer.send_failed" = "送信中にエラーが発生しました。再試行する前に会話を確認してください。"
+"chat.composer.remove_app_context" = "アプリのコンテキストを削除"
+"chat.composer.app_context_unconfirmed" = "送信を確認できませんでした。再送信する前にスレッドを確認してください。"
 "chat.composer.steer_cli_runtime" = "実行中の CLI ターンへ送信"
 "chat.composer.stop_reason" = "ユーザーがターンをキャンセルしました"
 "chat.composer.voice.desktop_hold_prompt" = "キャンセルするには円の外で離します"

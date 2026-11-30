@@ -142,9 +142,19 @@ impl ComposerView {
         };
         self.composer_upload_error = None;
         let identity = plan.identity.clone();
+        let app_context = self
+            .pending_app_context
+            .as_ref()
+            .and_then(|context| context.reserve(identity.clone()));
+        self.send_carries_app_context = app_context.is_some();
         let mount = self.mount;
         let send = cx.background_spawn(async move {
-            client.submit_composer_send(plan.identity, files.as_ref(), context)
+            client.submit_composer_send_with_app_context(
+                plan.identity,
+                files.as_ref(),
+                context,
+                app_context,
+            )
         });
         self.send_task = Some(cx.spawn(async move |view, cx| {
             let result = send.await;
@@ -202,6 +212,7 @@ impl ComposerView {
             _ => return,
         }
         self.send_operation = None;
+        self.send_carries_app_context = false;
         self.send_task.take();
     }
     pub(super) fn steer_active_cli_runtime_turn(&mut self, _: &mut Window, cx: &mut Context<Self>) {

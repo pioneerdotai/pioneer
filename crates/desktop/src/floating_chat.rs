@@ -8,7 +8,11 @@ use gpui_kit::{
     *,
 };
 use pioneer_client::{
-    composer::store::ComposerSurface,
+    apps::AppViewContextSource,
+    composer::{
+        app_context::{AppContextState, PendingAppContext},
+        store::ComposerSurface,
+    },
     core::{ClientCore, ClientPublicationReference, ClientScope},
     navigation::TaskThreadLineage,
 };
@@ -19,53 +23,131 @@ use pioneer_desktop_foundation::{
 use pioneer_desktop_thread::{ThreadNavigationEvent, ThreadView};
 use pioneer_desktop_workspaces::{WorkspaceNavigationEvent, WorkspaceNavigationView};
 use std::sync::Arc;
+use std::time::Instant;
+
+pub(crate) struct FloatingChatWindow {
+    pub(crate) handle: AnyWindowHandle,
+    view: WeakEntity<FloatingChat>,
+}
 
 pub(crate) fn open(
     workspace_id: String,
     thread_id: String,
     cx: &mut App,
-) -> Option<AnyWindowHandle> {
+) -> Option<FloatingChatWindow> {
+    open_window(workspace_id, Some(thread_id), None, None, false, cx).ok()
+}
+
+pub(crate) fn open_from_app(
+    source: AppViewContextSource,
+    thread_id: Option<String>,
+    authorization: u64,
+    exact_read: bool,
+    windows: &mut Vec<FloatingChatWindow>,
+    cx: &mut App,
+) -> Result<(), &'static str> {
+    if thread_id.is_none()
+        && let Some((chat, entity)) = windows
+            .iter()
+            .filter_map(|chat| chat.view.upgrade().map(|entity| (chat, entity)))
+            .max_by_key(|(_, entity)| {
+                let view = entity.read(cx);
+                (view.close_task.is_none(), view.last_active)
+            })
+    {
+        return chat
+            .handle
+            .update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.apply_app_context(source, authorization, window, cx)
+                })?;
+                window.activate_window();
+                Ok(())
+            })
+            .map_err(|_| "host.floating_thread_unavailable")?;
+    }
+
+    windows.push(open_window(
+        source.workspace_id.clone(),
+        thread_id,
+        Some(PendingAppContext::new(source)),
+        Some(authorization),
+        exact_read,
+        cx,
+    )?);
+    Ok(())
+}
+
+fn open_window(
+    workspace_id: String,
+    thread_id: Option<String>,
+    pending_app_context: Option<PendingAppContext>,
+    expected_authorization: Option<u64>,
+    exact_read: bool,
+    cx: &mut App,
+) -> Result<FloatingChatWindow, &'static str> {
     let runtime = cx.global::<crate::client_runtime::DesktopRuntimeCoordinator>();
     let client = runtime.core();
     let registrar = runtime.registrar();
+    let authorization = client.authorization_connection_generation();
     if client.current_auth().is_none()
+        || expected_authorization.is_some_and(|expected| expected != authorization)
         || client.navigation_snapshot().workspace_id() != Some(workspace_id.as_str())
-        || !client
-            .workspace_tree(&workspace_id)
-            .is_some_and(|tree| tree.snapshot().threads_by_id.contains_key(&thread_id))
     {
-        return None;
+        return Err("host.app_view_unavailable");
+    }
+    if !exact_read
+        && thread_id.as_deref().is_some_and(|thread_id| {
+            !client
+                .workspace_tree(&workspace_id)
+                .is_some_and(|tree| tree.snapshot().threads_by_id.contains_key(thread_id))
+        })
+    {
+        return Err("host.thread_unavailable");
     }
     let bounds = Bounds::centered(None, size(px(740.), px(640.)), cx);
-    let (handle, _) = gpui_kit::open_window(
+    let (handle, view) = gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(420.), px(380.))),
             ..TitleBar::window_options()
         },
         cx,
-        |window, cx| {
-            let view = cx.new(|cx| FloatingChat::new(client, registrar, window, cx));
-            let authorization = view.read(cx).authorization;
-            let owner = view.downgrade();
-            window.defer(cx, move |window, cx| {
-                let _ = owner.update(cx, |view, cx| {
-                    view.synchronize(window, cx);
-                    if view.workspace.as_deref() == Some(workspace_id.as_str())
-                        && view.authorization == authorization
-                    {
+        |window, cx| cx.new(|cx| FloatingChat::new(client, registrar, window, cx)),
+    )
+    .map_err(|_| "host.floating_thread_unavailable")?;
+    handle
+        .update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.synchronize(window, cx);
+                if view.workspace.as_deref() != Some(workspace_id.as_str())
+                    || view.authorization != authorization
+                {
+                    window.remove_window();
+                    return Err("host.app_view_unavailable");
+                }
+                view.set_app_context(pending_app_context, window, cx);
+                if let Some(thread_id) = thread_id {
+                    if exact_read {
+                        view.select_thread(thread_id, window, cx);
+                    } else {
                         view.open_listed_thread(&thread_id, window, cx);
                     }
                     if view.thread.is_none() {
                         window.remove_window();
+                        return Err("host.thread_unavailable");
                     }
-                });
-            });
-            view
-        },
-    )
-    .ok()?;
-    Some(handle)
+                } else {
+                    view.show_sidebar(window, cx);
+                }
+                Ok(())
+            })
+        })
+        .map_err(|_| "host.floating_thread_unavailable")??;
+    Ok(FloatingChatWindow {
+        handle,
+        view: view.downgrade(),
+    })
 }
 
 fn tree_is_ready(tree: &pioneer_client::workspaces::directory::ThreadTreePublication) -> bool {
@@ -105,6 +187,9 @@ struct FloatingChat {
     authorization: u64,
     endpoint: Option<String>,
     surface: ComposerSurface,
+    pending_app_context: Option<PendingAppContext>,
+    app_context_updates: Option<Task<()>>,
+    app_context_receipt_binding: Option<(String, ClientBindingRegistration)>,
     draft: Option<String>,
     draft_task: Option<Task<()>>,
     draft_failed: bool,
@@ -114,6 +199,7 @@ struct FloatingChat {
     _watch: Task<()>,
     _sidebar_events: Subscription,
     _activation: Subscription,
+    last_active: Instant,
     close_task: Option<Task<()>>,
 }
 
@@ -147,6 +233,9 @@ impl FloatingChat {
             }
         });
         let activation = cx.observe_window_activation(window, |view, window, cx| {
+            if window.is_window_active() {
+                view.last_active = Instant::now();
+            }
             if let Some((_, thread)) = &view.thread {
                 thread.update(cx, |view, cx| {
                     view.set_window_active(window.is_window_active(), cx)
@@ -183,6 +272,9 @@ impl FloatingChat {
             workspace_binding: None,
             selected_in_tree: false,
             surface,
+            pending_app_context: None,
+            app_context_updates: None,
+            app_context_receipt_binding: None,
             draft: None,
             draft_task: None,
             draft_failed: false,
@@ -192,7 +284,101 @@ impl FloatingChat {
             _watch: watch,
             _sidebar_events: sidebar_events,
             _activation: activation,
+            last_active: Instant::now(),
             close_task: None,
+        }
+    }
+
+    fn apply_app_context(
+        &mut self,
+        source: AppViewContextSource,
+        authorization: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if self.close_task.is_some() {
+            return Err("host.floating_thread_unavailable");
+        }
+        self.synchronize(window, cx);
+        if self.workspace.as_deref() != Some(source.workspace_id.as_str())
+            || self.authorization != authorization
+        {
+            return Err("host.app_view_unavailable");
+        }
+        // Keep tracking the original send until its context can be safely replaced.
+        if self
+            .pending_app_context
+            .as_ref()
+            .is_some_and(|context| context.state().blocks_send())
+        {
+            return Err("host.floating_thread_unavailable");
+        }
+        self.set_app_context(Some(PendingAppContext::new(source)), window, cx);
+        let sidebar_open = window.has_active_sheet(cx);
+        if let Some((_, thread)) = &self.thread {
+            if sidebar_open {
+                window.close_sheet(cx);
+            }
+            thread.update(cx, |thread, cx| thread.focus_composer(window, cx));
+        } else if !sidebar_open {
+            self.show_sidebar(window, cx);
+        }
+        Ok(())
+    }
+
+    fn set_app_context(
+        &mut self,
+        context: Option<PendingAppContext>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_context_receipt_binding = None;
+        self.app_context_updates = context.as_ref().map(|context| {
+            let mut updates = context.watch();
+            cx.spawn_in(window, async move |owner, cx| {
+                while updates.changed().await.is_ok() {
+                    if owner
+                        .update_in(cx, |view, _, _| view.reconcile_app_context())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
+        if let Some((_, thread)) = &self.thread {
+            thread.update(cx, |thread, cx| {
+                thread.set_pending_app_context(context.clone(), cx)
+            });
+        }
+        self.pending_app_context = context;
+    }
+
+    fn reconcile_app_context(&mut self) {
+        let source = self.pending_app_context.as_ref().and_then(|context| {
+            context.reconcile(&self.client);
+            match context.state() {
+                AppContextState::Unconfirmed(_, identity, _) => {
+                    Some(identity.target_thread_id().to_owned())
+                }
+                _ => None,
+            }
+        });
+        if self
+            .app_context_receipt_binding
+            .as_ref()
+            .map(|(thread, _)| thread)
+            != source.as_ref()
+        {
+            self.app_context_receipt_binding = source.map(|thread_id| {
+                let binding = self.registrar.register(
+                    ClientScope::Thread {
+                        thread_id: thread_id.clone(),
+                    },
+                    Arc::downgrade(&self.changes),
+                );
+                (thread_id, binding)
+            });
         }
     }
 
@@ -217,6 +403,7 @@ impl FloatingChat {
                 )
             });
             self.workspace = workspace;
+            self.set_app_context(None, window, cx);
             self.lineage.clear();
             self.release_draft();
             self.clear_selection(window, cx);
@@ -245,6 +432,7 @@ impl FloatingChat {
             self.sync_sidebar(cx);
             cx.notify();
         }
+        self.reconcile_app_context();
         if self
             .selection
             .as_ref()
@@ -452,6 +640,7 @@ impl FloatingChat {
         self.selected_in_tree = previously_listed || selected_in_tree;
         let config = config
             .with_composer_surface(self.surface)
+            .with_pending_app_context(self.pending_app_context.clone())
             .with_footer_start(self.footer_start.clone().into())
             .with_task_lineage(self.lineage.last().map(|parent| parent.entry.clone()));
         let thread = ThreadView::new(config, window, cx);

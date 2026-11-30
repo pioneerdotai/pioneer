@@ -15,6 +15,7 @@ use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::*;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use pioneer_client::composer::app_context::AppContextState;
 use pioneer_client::composer::skill_selection::ComposerSkillChip;
 use pioneer_client::composer::skill_selection::ComposerSkillChipKind;
 use pioneer_client::composer::skill_selection::ComposerSkillSelection;
@@ -139,6 +140,8 @@ impl ComposerView {
             active_turn_state.can_stop && self.can_cancel_active_thread_agent_presentation();
         let has_in_flight_turn = active_turn_state.has_in_flight_turn;
         let composer_text = composer_state.read(cx).value().trim().to_owned();
+        let app_context = self.app_context_state();
+        let show_app_context = !editing_message && app_context.attachment().is_some();
         let can_send = if let Some(target) = self.composer_edit_target() {
             gateway_connected
                 && !self.message_mutation_pending()
@@ -158,7 +161,8 @@ impl ComposerView {
                 .and_then(|p| p.runtime_selection())
                 .and_then(|p| p.active_runtime_supports_steer)
                 .unwrap_or(false);
-        let can_steer_cli_runtime_turn = has_cli_runtime_steer_target
+        let can_steer_cli_runtime_turn = !show_app_context
+            && has_cli_runtime_steer_target
             && gateway_connected
             && active_thread_snapshot
                 .thread_id
@@ -176,11 +180,12 @@ impl ComposerView {
         let desktop_voice_context_locked = self.desktop_voice_context_locked();
         let desktop_voice_hold_ui_active = self.voice.read(cx).desktop_voice_hold_ui_active();
         let desktop_voice_send_processing = self.voice.read(cx).desktop_voice_send_processing();
-        let voice_entry_availability = if editing_message || (has_in_flight_turn && !message_mode) {
-            DesktopVoiceEntryAvailability::Hidden
-        } else {
-            self.voice.read(cx).desktop_voice_entry_availability()
-        };
+        let voice_entry_availability =
+            if show_app_context || editing_message || (has_in_flight_turn && !message_mode) {
+                DesktopVoiceEntryAvailability::Hidden
+            } else {
+                self.voice.read(cx).desktop_voice_entry_availability()
+            };
         let composer_busy = self.composer_upload_in_progress() || self.message_mutation_pending();
         let composer_primary_action =
             resolve_desktop_composer_primary_action(DesktopComposerPrimaryActionInput {
@@ -255,9 +260,17 @@ impl ComposerView {
                                     .when(
                                         !attachments.is_empty()
                                             || !capabilities.is_empty()
-                                            || !skill_chips.is_empty(),
-                                        |this| this.child(self.render_composer_chip_badges(cx)),
+                                            || !skill_chips.is_empty()
+                                            || show_app_context,
+                                        |this| this.child(self.render_composer_chip_badges(
+                                            show_app_context.then_some(&app_context), cx,
+                                        )),
                                     )
+                                    .when(matches!(app_context, AppContextState::Unconfirmed(..)) && show_app_context, |this| {
+                                        this.child(div().mx_2().mt_1().text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(t!("chat.composer.app_context_unconfirmed").to_string()))
+                                    })
                                     .when_some(composer_error, |this, error| {
                                         this.child(
                                             h_flex()
@@ -684,8 +697,42 @@ impl ComposerView {
         .on_click(move |_, window, cx| action(window, cx))
     }
 
-    fn render_composer_chip_badges(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_composer_chip_badges(
+        &self,
+        app_context: Option<&AppContextState>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut chips = Vec::new();
+        if let Some(state) = app_context
+            && let Some(attachment) = state.attachment()
+        {
+            let remove = Button::new("composer-app-context-remove")
+                .flex_none()
+                .ghost()
+                .xsmall()
+                .compact()
+                .icon(IconName::Close)
+                .tooltip(t!("chat.composer.remove_app_context").to_string())
+                .disabled(matches!(state, AppContextState::Sending(..)))
+                .rounded_full()
+                .on_click(cx.listener(|view, _, _, cx| {
+                    if let Some(context) = &view.pending_app_context {
+                        context.remove();
+                        cx.notify();
+                    }
+                }));
+            chips.push(Self::render_capability_style_chip(
+                "composer-app-context-chip".into(),
+                attachment.display_label(),
+                Icon::new(PioneerIconName::Plugin)
+                    .size_3()
+                    .opacity(0.8)
+                    .text_color(cx.theme().foreground)
+                    .into_any_element(),
+                remove,
+                cx,
+            ));
+        }
         for attachment in self.composer_domain().attachments.iter().cloned() {
             chips.push(self.render_composer_attachment_badge(attachment, cx));
         }
@@ -849,8 +896,45 @@ impl ComposerView {
             }
         };
 
+        let glyph = match plugin_icon {
+            Some(icon) => self
+                .plugin_images
+                .element(icon.as_ref())
+                .size_3()
+                .into_any_element(),
+            None => Icon::new(icon)
+                .size_3()
+                .opacity(0.8)
+                .text_color(cx.theme().foreground)
+                .into_any_element(),
+        };
+        let remove = Button::new(SharedString::from(format!(
+            "composer-capability-remove-{identity}"
+        )))
+        .flex_none()
+        .ghost()
+        .xsmall()
+        .compact()
+        .icon(IconName::Close)
+        .disabled(self.composer_upload_in_progress() || self.desktop_voice_context_locked())
+        .rounded_full()
+        .on_click(cx.listener(move |view, _, _, cx| {
+            if view.remove_composer_capability(identity.clone()) {
+                cx.notify();
+            }
+        }));
+        Self::render_capability_style_chip(group_id.into(), label, glyph, remove, cx)
+    }
+
+    fn render_capability_style_chip(
+        group_id: SharedString,
+        label: String,
+        glyph: AnyElement,
+        remove: Button,
+        cx: &mut App,
+    ) -> AnyElement {
         h_flex()
-            .id(SharedString::from(group_id.clone()))
+            .id(group_id.clone())
             .flex_initial()
             .max_w(px(196.))
             .min_w_0()
@@ -872,18 +956,7 @@ impl ComposerView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(match plugin_icon {
-                        Some(icon) => self
-                            .plugin_images
-                            .element(icon.as_ref())
-                            .size_3()
-                            .into_any_element(),
-                        None => Icon::new(icon)
-                            .size_3()
-                            .opacity(0.8)
-                            .text_color(cx.theme().foreground)
-                            .into_any_element(),
-                    }),
+                    .child(glyph),
             )
             .child(
                 div()
@@ -909,23 +982,7 @@ impl ComposerView {
                             )),
                     ),
             )
-            .child(
-                Button::new(SharedString::from(format!(
-                    "composer-capability-remove-{identity}"
-                )))
-                .flex_none()
-                .ghost()
-                .xsmall()
-                .compact()
-                .icon(IconName::Close)
-                .disabled(self.composer_upload_in_progress() || self.desktop_voice_context_locked())
-                .rounded_full()
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    if view.remove_composer_capability(identity.clone()) {
-                        cx.notify();
-                    }
-                })),
-            )
+            .child(remove)
             .into_any_element()
     }
 

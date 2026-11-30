@@ -44,7 +44,7 @@ fn thread_view_target(
 pub(crate) struct DesktopShellView {
     thread: Option<(String, Entity<pioneer_desktop_thread::ThreadView>)>,
     thread_events: Option<Subscription>,
-    floating_chats: Vec<AnyWindowHandle>,
+    floating_chats: Vec<crate::floating_chat::FloatingChatWindow>,
     workspaces: Option<Entity<pioneer_desktop_workspaces::WorkspaceNavigationView>>,
     _workspace_events: Subscription,
     _task_notification_events: Subscription,
@@ -270,9 +270,9 @@ impl DesktopShellView {
                 }
                 let windows = cx.windows();
                 view.floating_chats
-                    .retain(|handle| windows.contains(handle));
-                if let Some(handle) = crate::floating_chat::open(workspace_id, thread_id, cx) {
-                    view.floating_chats.push(handle);
+                    .retain(|chat| windows.contains(&chat.handle));
+                if let Some(chat) = crate::floating_chat::open(workspace_id, thread_id, cx) {
+                    view.floating_chats.push(chat);
                 }
             });
         });
@@ -849,8 +849,37 @@ impl DesktopShellView {
         let client = cx
             .global::<crate::client_runtime::DesktopRuntimeCoordinator>()
             .core();
-        let Ok(view) = pioneer_desktop_apps::AppView::new(client, workspace, app, window, cx)
-        else {
+        let shell = cx.weak_entity();
+        let open_floating_thread = Box::new(
+            move |source, thread, authorization, exact_read, cx: &mut App| {
+                shell
+                    .update(cx, |view, cx| {
+                        if view.close_task.is_some() {
+                            return Err("host.app_view_unavailable");
+                        }
+                        let windows = cx.windows();
+                        view.floating_chats
+                            .retain(|chat| windows.contains(&chat.handle));
+                        crate::floating_chat::open_from_app(
+                            source,
+                            thread,
+                            authorization,
+                            exact_read,
+                            &mut view.floating_chats,
+                            cx,
+                        )
+                    })
+                    .unwrap_or(Err("host.app_view_unavailable"))
+            },
+        );
+        let Ok(view) = pioneer_desktop_apps::AppView::new(
+            client,
+            workspace,
+            app,
+            open_floating_thread,
+            window,
+            cx,
+        ) else {
             return;
         };
         self.app_events = Some(cx.subscribe_in(
@@ -969,7 +998,7 @@ impl DesktopShellView {
         let closes_floating_chat = self
             .floating_chats
             .iter()
-            .any(|handle| windows.contains(handle));
+            .any(|chat| windows.contains(&chat.handle));
         let last_window = windows.len() == 1;
         let scope = (!last_window && !closes_floating_chat)
             .then(|| {
@@ -1027,8 +1056,8 @@ impl DesktopShellView {
 
     pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_task.take();
-        for handle in self.floating_chats.drain(..) {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        for chat in self.floating_chats.drain(..) {
+            let _ = chat.handle.update(cx, |_, window, _| window.remove_window());
         }
         window.close_all_dialogs(cx);
         window.close_sheet(cx);

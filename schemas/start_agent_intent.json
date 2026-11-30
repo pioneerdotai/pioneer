@@ -285,6 +285,48 @@
         }
       ]
     },
+    "AppContextAttachment": {
+      "type": "object",
+      "properties": {
+        "appId": {
+          "type": "string"
+        },
+        "appName": {
+          "type": "string"
+        },
+        "context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AppContextData"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "appId",
+        "appName"
+      ]
+    },
+    "AppContextData": {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "label",
+        "data"
+      ]
+    },
     "ByteRange": {
       "type": "object",
       "properties": {
@@ -532,6 +574,22 @@
     },
     "UserInput": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "attachment": {
+              "$ref": "#/$defs/AppContextAttachment"
+            },
+            "type": {
+              "type": "string",
+              "const": "appContext"
+            }
+          },
+          "required": [
+            "type",
+            "attachment"
+          ]
+        },
         {
           "type": "object",
           "properties": {

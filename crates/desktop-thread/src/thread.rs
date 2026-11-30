@@ -26,7 +26,10 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use pioneer_client::composer::app_context::PendingAppContext;
+
 pub struct ThreadViewConfig {
+    pending_app_context: Option<PendingAppContext>,
     client: Arc<ClientCore>,
     thread_id: String,
     initial: Vec<ClientPublicationReference>,
@@ -57,6 +60,7 @@ impl ThreadViewConfig {
             external,
             initial: Vec::new(),
             composer_surface: None,
+            pending_app_context: None,
             task_lineage: None,
             footer_start: None,
             api_provider_title: None,
@@ -67,6 +71,11 @@ impl ThreadViewConfig {
         surface: pioneer_client::composer::store::ComposerSurface,
     ) -> Self {
         self.composer_surface = Some(surface);
+        self
+    }
+
+    pub fn with_pending_app_context(mut self, context: Option<PendingAppContext>) -> Self {
+        self.pending_app_context = context;
         self
     }
 
@@ -152,6 +161,11 @@ impl ThreadView {
     pub fn focus_composer(&self, window: &mut Window, cx: &mut App) {
         self.composer
             .update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
+    pub fn set_pending_app_context(&self, context: Option<PendingAppContext>, cx: &mut App) {
+        self.composer
+            .update(cx, |composer, cx| composer.set_pending_app_context(context, cx));
     }
 
     pub fn is_visible(&self) -> bool {
@@ -257,7 +271,8 @@ impl ThreadView {
             window,
             cx,
         );
-        composer.update(cx, |composer, _| {
+        composer.update(cx, |composer, cx| {
+            composer.set_pending_app_context(config.pending_app_context, cx);
             composer.api_provider_title = config.api_provider_title;
         });
         let header = ThreadHeaderView::new(

@@ -286,6 +286,19 @@ pub async fn prepare_message_edit<C: ConnectionTrait>(
             TurnMessageMutationFailure::RevisionConflict,
         ));
     }
+    // A text edit carries forward the immutable snapshot attached at send.
+    // The revision fence also covers the canonical input read here.
+    let mut input = request.input.clone();
+    if input
+        .iter()
+        .any(|part| matches!(part, UserInput::AppContext { .. }))
+    {
+        return Err(anyhow::Error::new(TurnMessageMutationFailure::InvalidInput));
+    }
+    if let Some(context) = crate::turn_input::find_app_context(db, &request.turn_id).await? {
+        input.push(context);
+        validate_turn_message_edit_shape(input.as_slice(), request.mentions.as_slice())?;
+    }
     let mut updated_turn = thread_snapshot_turn_from_db_model(prepared_turn.clone())?
         .context("edited Message no longer maps to a Turn")?;
     updated_turn.message_revision = request.expected_revision.saturating_add(1);
@@ -294,7 +307,7 @@ pub async fn prepare_message_edit<C: ConnectionTrait>(
         workspace_id: prepared_thread.workspace_id.clone(),
         thread_id: request.thread_id.clone(),
         turn: updated_turn,
-        input: request.input.clone(),
+        input,
         changed_by: request.changed_by.clone(),
         changed_at: request.changed_at_unix,
     };

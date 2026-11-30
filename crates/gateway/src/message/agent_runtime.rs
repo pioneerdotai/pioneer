@@ -12748,7 +12748,21 @@ impl MessageProcessor {
             .await
             .context("failed to materialize artifact-aware user message payload")?;
         let (text, mut attachments) = payload.unwrap_or_default();
-        attachments.extend_from_slice(capability_attachments);
+        let context_app_id = input.iter().find_map(|part| match part {
+            pioneer_protocol::UserInput::AppContext { attachment } => Some(&attachment.app_id),
+            _ => None,
+        });
+        // The context chip represents its app in the timeline. The execution
+        // capability and the revision-bound package snapshot are kept separately.
+        attachments.extend(
+            capability_attachments
+                .iter()
+                .filter(|item| {
+                    !matches!(item, pioneer_protocol::UserMessageAttachment::App { capability }
+                        if Some(&capability.app_id) == context_app_id)
+                })
+                .cloned(),
+        );
         // Freeze the authored image reference with the user message. Only the Gateway's
         // matching installed revision may supply it; client image references are ignored.
         for attachment in &mut attachments {

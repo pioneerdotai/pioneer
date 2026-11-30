@@ -412,6 +412,7 @@ fn execution_input_sources(input: &[UserInput]) -> Result<ExecutionInputSources>
             | UserInput::LocalAudio { .. }
             | UserInput::Video { .. }
             | UserInput::LocalVideo { .. }
+            | UserInput::AppContext { .. }
             | UserInput::Mention { .. } => None,
         })
         .collect::<Vec<_>>();

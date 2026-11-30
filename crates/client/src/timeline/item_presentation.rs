@@ -419,6 +419,13 @@ pub(crate) fn project_attachment(
     use TimelineAttachmentKind as K;
     use pioneer_protocol::UserMessageAttachment as A;
     let (id, kind, title, parent_title, artifact) = match attachment {
+        A::AppContext { attachment } => (
+            format!("app-context:{}", attachment.app_id),
+            K::App,
+            attachment.display_label(),
+            None,
+            None,
+        ),
         A::App { capability } => (
             pioneer_protocol::app_capability_key(&capability.app_id),
             K::App,

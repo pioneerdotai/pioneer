@@ -66,6 +66,41 @@ pub(crate) async fn insert_new_user_thread_for_initial_turn(
     Ok(true)
 }
 
+tokio::task_local! {
+    // Sticky across whole-operation retries. A later rejection cannot undo
+    // an earlier unconfirmed or successful COMMIT.
+    static CANONICAL_TURN_COMMIT_POSSIBLE: std::cell::Cell<bool>;
+}
+
+#[derive(Debug)]
+pub struct CanonicalTurnWriteNotCommitted;
+
+impl std::fmt::Display for CanonicalTurnWriteNotCommitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("canonical Turn write did not commit")
+    }
+}
+
+impl std::error::Error for CanonicalTurnWriteNotCommitted {}
+
+/// Observe one complete canonical Turn write, including preparation and retries.
+/// Callers receive evidence of non-commit only when this future returns normally
+/// with an error. A lost task or reply carries no such evidence.
+pub async fn observe_canonical_turn_write<T>(
+    write: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    CANONICAL_TURN_COMMIT_POSSIBLE
+        .scope(std::cell::Cell::new(false), async {
+            let result = write.await;
+            if CANONICAL_TURN_COMMIT_POSSIBLE.with(std::cell::Cell::get) {
+                result
+            } else {
+                result.context(CanonicalTurnWriteNotCommitted)
+            }
+        })
+        .await
+}
+
 pub(crate) const MAX_ATOMIC_TURN_EVENT_BATCH_SIZE: usize = 64;
 
 impl CrudStore {
@@ -488,10 +523,21 @@ impl CrudStore {
 
         html_changed = html_before != terminal_cleanup::html_turn_lifetimes(&transaction, &html_turns).await?;
 
-        transaction
+        let already_possible = CANONICAL_TURN_COMMIT_POSSIBLE
+            .try_with(|possible| possible.replace(true))
+            .ok();
+        let commit = transaction
             .commit()
             .await
-            .context("failed to commit turn event batch materialization transaction")?;
+            .context("failed to commit turn event batch materialization transaction");
+        // Only PostgreSQL's acknowledged transaction-abort conflicts prove
+        // non-commit here. An I/O error can arrive after COMMIT was delivered.
+        if already_possible == Some(false)
+            && commit.as_ref().err().is_some_and(pioneer_postgres_pools::is_retryable_database_conflict)
+        {
+            let _ = CANONICAL_TURN_COMMIT_POSSIBLE.try_with(|possible| possible.set(false));
+        }
+        commit?;
         if let (Some(change), Some(execution)) = (ownership_change, acquired_execution.as_ref()) {
             change.register(execution);
         }

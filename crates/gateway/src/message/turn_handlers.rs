@@ -748,30 +748,34 @@ async fn persist_admitted_turn_start(
     let materialization = materialization.clone();
     let reasoning_effort = reasoning_effort.map(str::to_owned);
     let execution_security_snapshot = execution_security_snapshot.clone();
+    let previous = super::mark_app_context_send_write_possible();
     let result = message_fresh_task(async move {
-        crud_store
-            .materialize_authorized_turn_start_with_reasoning_effort_and_permission_audit(
-                &materialization.thread,
-                materialization.sandbox_mode,
-                &materialization.turn,
-                &materialization.input,
-                reasoning_effort.as_deref(),
-                work_owner,
-                actor,
-                audit_event,
-                authority_envelope_json.as_str(),
-                runtime_draft,
-                Some(admission),
-                Some(execution),
-                &execution_security_snapshot,
-                security_audit_events,
-                execution_graph,
-                agent_turn_response,
-            )
-            .await
+        pioneer_crud::observe_canonical_turn_write(
+            crud_store
+                .materialize_authorized_turn_start_with_reasoning_effort_and_permission_audit(
+                    &materialization.thread,
+                    materialization.sandbox_mode,
+                    &materialization.turn,
+                    &materialization.input,
+                    reasoning_effort.as_deref(),
+                    work_owner,
+                    actor,
+                    audit_event,
+                    authority_envelope_json.as_str(),
+                    runtime_draft,
+                    Some(admission),
+                    Some(execution),
+                    &execution_security_snapshot,
+                    security_audit_events,
+                    execution_graph,
+                    agent_turn_response,
+                ),
+        )
+        .await
     })
     .await
     .map_err(|error| anyhow::anyhow!("admitted turn/start persistence task failed: {error}"))?;
+    super::apply_app_context_send_write_result(previous, &result);
     if result.is_ok() {
         foreground_start::note_committed_start(original_execution);
     }
@@ -1124,7 +1128,7 @@ impl TurnStartSuccessResponse {
 
 fn cli_runtime_forbidden_input_kind(input: &UserInput) -> Option<&'static str> {
     match input {
-        UserInput::Text { .. } => None,
+        UserInput::Text { .. } | UserInput::AppContext { .. } => None,
         UserInput::Image { .. }
         | UserInput::LocalImage { .. }
         | UserInput::File { .. }
@@ -7183,6 +7187,7 @@ impl MessageProcessor {
                 .as_ref()
                 .map(|prepared| prepared.graph.clone());
             let materialization_result = if already_materialized {
+                let _ = super::mark_app_context_send_write_possible();
                 // Canonical admission already committed input, authority,
                 // security and execution atomically before exposing the child.
                 Ok(Ok(None))
@@ -7212,13 +7217,20 @@ impl MessageProcessor {
                     ))
                     .await
                 });
-                message_fresh_task(workflow).await
+                let attempt = super::APP_CONTEXT_SEND.try_with(Clone::clone).ok();
+                message_fresh_task(async move {
+                    match attempt {
+                        Some(attempt) => super::APP_CONTEXT_SEND.scope(attempt, workflow).await,
+                        None => workflow.await,
+                    }
+                }).await
             };
             let materialization_result = match materialization_result {
                 Ok(result) => result,
-                Err(error) => Err(anyhow::anyhow!(
-                    "CLI runtime turn/start materialization task failed: {error}"
-                )),
+                Err(error) => {
+                    let _ = super::mark_app_context_send_write_possible();
+                    Err(anyhow::anyhow!("CLI runtime turn/start materialization task failed: {error}"))
+                }
             };
             let graph_result = match materialization_result {
                 Ok(result) => result,

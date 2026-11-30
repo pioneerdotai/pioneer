@@ -131,6 +131,8 @@
 "chat.composer.placeholder" = "Écrivez un message"
 "chat.composer.reply.cancel" = "Annuler la réponse"
 "chat.composer.send_failed" = "Une erreur est survenue lors de l’envoi. Vérifiez la conversation avant de réessayer."
+"chat.composer.remove_app_context" = "Retirer le contexte de l’application"
+"chat.composer.app_context_unconfirmed" = "L’envoi n’est pas confirmé. Vérifiez le fil avant de réessayer."
 "chat.composer.steer_cli_runtime" = "Envoyer au tour CLI en cours"
 "chat.composer.stop_reason" = "Tour annule par l'utilisateur"
 "chat.composer.voice.desktop_hold_prompt" = "Relâchez hors du cercle pour annuler"

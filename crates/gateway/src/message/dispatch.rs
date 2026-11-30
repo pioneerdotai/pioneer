@@ -492,31 +492,54 @@ impl MessageProcessor {
                 pioneer_observability::turn_startup::Stage::GatewayDispatch,
                 async move {
                     let handler = async move {
-                        let admission_span = pioneer_observability::turn_startup::current_stage(
-                            pioneer_observability::turn_startup::Stage::Admission,
-                        );
-                        let admission =
-                            match self.authorize_normal_request(&context, &request).await {
-                                Ok(admission) => admission,
-                                Err(response) => {
-                                    self.send_error(context.connection_id(), response).await;
-                                    return;
-                                }
-                            };
+                        let attempt = (request.method == methods::TURN_START
+                            && request
+                                .params
+                                .as_ref()
+                                .and_then(|value| value.get("input"))
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(|input| {
+                                    input.iter().any(|item| item["type"] == "appContext")
+                                }))
+                        .then(|| {
+                            (
+                                context.connection_id(),
+                                request.id.clone(),
+                                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                            )
+                        });
+                        let dispatch = async move {
+                            let admission_span = pioneer_observability::turn_startup::current_stage(
+                                pioneer_observability::turn_startup::Stage::Admission,
+                            );
+                            let admission =
+                                match self.authorize_normal_request(&context, &request).await {
+                                    Ok(admission) => admission,
+                                    Err(response) => {
+                                        self.send_error(context.connection_id(), response).await;
+                                        return;
+                                    }
+                                };
 
-                        drop(admission_span);
-                        // Large start workflows expose dedicated erased futures so constructing them does
-                        // not share one native stack frame with every branch in the dispatch match.
-                        let handler = if request.method == methods::TURN_START {
-                            self.dispatch_turn_start(context, request, admission)
-                        } else if request.method == methods::THREAD_START {
-                            self.dispatch_thread_start(context, request, admission)
-                        } else if request.method == methods::SETTINGS_UPDATE {
-                            self.dispatch_settings_update(context, request)
-                        } else {
-                            self.process_request_inner(context, request, admission)
+                            drop(admission_span);
+                            // Large start workflows expose dedicated erased futures so constructing them does
+                            // not share one native stack frame with every branch in the dispatch match.
+                            let handler = if request.method == methods::TURN_START {
+                                self.dispatch_turn_start(context, request, admission)
+                            } else if request.method == methods::THREAD_START {
+                                self.dispatch_thread_start(context, request, admission)
+                            } else if request.method == methods::SETTINGS_UPDATE {
+                                self.dispatch_settings_update(context, request)
+                            } else {
+                                self.process_request_inner(context, request, admission)
+                            };
+                            handler.await;
                         };
-                        handler.await;
+                        if let Some(attempt) = attempt {
+                            super::APP_CONTEXT_SEND.scope(attempt, dispatch).await;
+                        } else {
+                            dispatch.await;
+                        }
                     };
                     if selected_rpc {
                         rpc_context.scope(handler).await;

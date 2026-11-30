@@ -146,6 +146,7 @@ struct RequestState {
     response: Option<Sender<JsonRpcResponseResult>>,
     deadline: Instant,
     write_started: bool,
+    write_receipt: Option<Arc<std::sync::atomic::AtomicBool>>,
     control_slot: Option<tokio::sync::OwnedSemaphorePermit>,
     transport_live: Option<Arc<Mutex<bool>>>,
     subscription_live: Option<Arc<Mutex<bool>>>,
@@ -183,6 +184,7 @@ impl JsonRpcResponseSender {
                 response: Some(response),
                 deadline,
                 write_started: false,
+                write_receipt: None,
                 control_slot: None,
                 transport_live: None,
                 subscription_live: None,
@@ -394,6 +396,10 @@ impl JsonRpcResponseSender {
         state.response.is_some() && Instant::now() < state.deadline
     }
 
+    pub(crate) fn track_write_claim(&self, receipt: Arc<std::sync::atomic::AtomicBool>) {
+        self.state.lock().unwrap().write_receipt = Some(receipt);
+    }
+
     /// Linearization point: after this claim, a write may reach the peer.
     /// Cancellation after the claim only retires the local waiter; it cannot roll back RPCs.
     pub(crate) fn try_start_write(&self) -> bool {
@@ -423,6 +429,9 @@ impl JsonRpcResponseSender {
             return false;
         }
         state.write_started = true;
+        if let Some(receipt) = &state.write_receipt {
+            receipt.store(true, std::sync::atomic::Ordering::Release);
+        }
         true
     }
 }
@@ -688,9 +697,15 @@ pub fn decode_json_rpc_response_value(
             .unwrap_or(JSON_RPC_REQUEST_FAILED_MESSAGE);
         let code = error.get("code").and_then(serde_json::Value::as_i64);
         let machine_code = error.get("data").and_then(|data| {
-            data.as_str()
-                .or_else(|| data.get("code").and_then(serde_json::Value::as_str))
-                .map(str::to_owned)
+            (data
+                .get("turn_start_not_committed")
+                .or_else(|| data.get("turn_start_rejected_before_write"))
+                .and_then(JsonValue::as_bool)
+                == Some(true))
+            .then_some("turn_start_not_committed")
+            .or_else(|| data.as_str())
+            .or_else(|| data.get("code").and_then(serde_json::Value::as_str))
+            .map(str::to_owned)
         });
         return Some((
             response_id,
@@ -876,6 +891,25 @@ mod tests {
     use pioneer_protocol::JsonRpcRequest;
     use serde_json::json;
     use std::sync::mpsc;
+
+    #[test]
+    fn write_receipt_distinguishes_retired_waiter_from_claimed_frame() {
+        for should_claim in [false, true] {
+            let (tx, _rx) = mpsc::channel();
+            let sender = JsonRpcResponseSender::new(tx, Instant::now() + Duration::from_secs(2));
+            let receipt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            sender.track_write_claim(receipt.clone());
+            if should_claim {
+                assert!(sender.try_start_write());
+            }
+            sender.cancel();
+            assert!(!sender.try_start_write());
+            assert_eq!(
+                receipt.load(std::sync::atomic::Ordering::Acquire),
+                should_claim
+            );
+        }
+    }
 
     #[test]
     fn rpc_request_payload_contains_generated_id_method_and_params() {

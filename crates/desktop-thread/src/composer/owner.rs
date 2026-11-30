@@ -33,7 +33,12 @@ struct ComposerThreadInputs {
     catalog_revision: u64,
 }
 
+use pioneer_client::composer::app_context::{AppContextState, PendingAppContext};
+
 pub(crate) struct ComposerView {
+    pub(super) pending_app_context: Option<PendingAppContext>,
+    pub(super) send_carries_app_context: bool,
+    app_context_updates: Option<Task<()>>,
     pub(super) client: Arc<ClientCore>,
     pub(super) thread_id: String,
     pub(super) composer_key: String,
@@ -235,6 +240,9 @@ impl ComposerView {
                 let _ = window.focused_input(cx);
             });
             let mut view = Self {
+                pending_app_context: None,
+                send_carries_app_context: false,
+                app_context_updates: None,
                 client,
                 thread_id,
                 composer_key,
@@ -275,6 +283,49 @@ impl ComposerView {
             view
         })
     }
+    pub(crate) fn set_pending_app_context(
+        &mut self,
+        context: Option<PendingAppContext>,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_context_updates = context.as_ref().map(|context| {
+            let mut updates = context.watch();
+            cx.spawn(async move |view, cx| {
+                while updates.changed().await.is_ok() {
+                    if view.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        self.pending_app_context = context;
+        cx.notify();
+    }
+
+    pub(super) fn app_context_state(&self) -> AppContextState {
+        self.pending_app_context
+            .as_ref()
+            .map_or(AppContextState::Empty, |context| {
+                context.reconcile(&self.client);
+                context.state()
+            })
+    }
+
+    fn release_send_observer(&mut self) -> Option<ComposerOperationIdentity> {
+        let identity = self.send_operation.take();
+        if self.send_carries_app_context {
+            // A thread switch unmounts this composer. The exact Send still owns
+            // the window attachment until the shared client settles admission.
+            if let Some(task) = self.send_task.take() {
+                task.detach();
+            }
+            self.send_carries_app_context = false;
+            None
+        } else {
+            identity
+        }
+    }
+
     fn thread_inputs(&self) -> Option<ComposerThreadInputs> {
         let thread = self.client.thread_snapshot(&self.thread_id)?;
         let coordinator = thread.coordinator();
@@ -493,7 +544,7 @@ impl ComposerView {
             voice.set_visible(visible, window.is_window_active(), cx)
         });
         if !visible {
-            for identity in [self.file_operation.take(), self.send_operation.take()]
+            for identity in [self.file_operation.take(), self.release_send_observer()]
                 .into_iter()
                 .flatten()
             {
@@ -523,7 +574,7 @@ impl ComposerView {
 }
 impl Drop for ComposerView {
     fn drop(&mut self) {
-        for identity in [self.file_operation.take(), self.send_operation.take()]
+        for identity in [self.file_operation.take(), self.release_send_observer()]
             .into_iter()
             .flatten()
         {
