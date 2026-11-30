@@ -1471,7 +1471,23 @@ impl PackageClient<'_> {
             let current=||weak.upgrade().is_some_and(|c|c.packages(kind).plugin_work_current(&work));
             let mut mutation_dispatched = false;
             let mut catalog_read_succeeded = None;
-            let result=(||->anyhow::Result<PluginPublication>{
+            let trace = (kind == pioneer_protocol::PackageKind::App)
+                .then(|| match &work.intent {
+                    PluginIntent::Install { upload_operation } => Some(
+                        pioneer_observability::app_startup::AppTrace::linked(
+                            "client.install",
+                            &pioneer_observability::scenario::Correlation::capture(),
+                            &core_owner.app_upload_correlation(&work.workspace, *upload_operation)
+                                .into_iter().collect::<Vec<_>>(),
+                        ),
+                    ),
+                    PluginIntent::SetEnabled { enabled, .. } => Some(
+                        pioneer_observability::app_startup::AppTrace::start(if *enabled { "client.enable" } else { "client.disable" }),
+                    ),
+                    _ => None,
+                })
+                .flatten();
+            let mut operation = || -> anyhow::Result<PluginPublication> {
                 let connection=work.epoch.2.ok_or_else(||anyhow::anyhow!("gateway_not_connected"))?;
                 let bound=core.transport_runtime().ws_command_sender().requests_for_connection(connection);
                 let mut id=core.plugin_work_parent(&work).ok_or_else(||anyhow::anyhow!("plugin_catalog_stale"))?;
@@ -1567,7 +1583,14 @@ impl PackageClient<'_> {
                     }
                 } else { anyhow::ensure!(!matches!(work.intent,PluginIntent::Skill{..}|PluginIntent::Mcp{..}|PluginIntent::RemoveSkill{..}|PluginIntent::ConfigureMcp{..}),"plugin_child_unavailable"); }
                 Ok(p)
-            })();
+            };
+            let result = match &trace {
+                Some(trace) => trace.correlation().run(operation),
+                None => operation(),
+            };
+            if let Some(trace) = trace {
+                trace.result(&result);
+            }
             let outcome = if result.is_ok() { pioneer_observability::work::Outcome::Completed } else { pioneer_observability::work::Outcome::Failed };
             core.settle_plugin_work(&work,result,mutation_dispatched,catalog_read_succeeded);
             core.resume_pending_plugin_reads();

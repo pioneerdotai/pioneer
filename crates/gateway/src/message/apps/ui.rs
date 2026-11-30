@@ -4,6 +4,10 @@ use crate::view_grants::{
     AppViewGrantScope, ViewGrantDisposition, ViewGrantScope, ViewGrantSubject,
 };
 use anyhow::{Context, Result};
+use pioneer_observability::{
+    app_startup::AppTrace,
+    scenario::{Correlation, Outcome},
+};
 impl MessageProcessor {
     pub(crate) async fn app_ui_endpoint(
         &self,
@@ -57,6 +61,7 @@ impl MessageProcessor {
     }
     pub(super) async fn app_open_view(&self, context: &RequestContext, request: JsonRpcRequest) {
         let id = request.id;
+        let trace = AppTrace::start("gateway.open_view");
         let result: Result<pioneer_protocol::AppViewBootstrap> = async {
             let params: pioneer_protocol::AppViewParams =
                 serde_json::from_value(request.params.context("apps.invalid_request")?)?;
@@ -80,9 +85,23 @@ impl MessageProcessor {
                     .as_bytes(),
             )?;
             let ui = manifest.ui().context("apps.no_ui")?;
+            let mut status_trace = trace.stage("gateway.open_view_status");
             let status = self.app_view_status(&params.app_id).await;
-            anyhow::ensure!(status.state == "ready", "apps.not_ready");
+            if status.state != "ready" {
+                status_trace.detail("not_ready");
+                status_trace.finish(Outcome::Failed);
+                anyhow::bail!("apps.not_ready");
+            }
+            status_trace.finish(Outcome::Confirmed);
             let execution_id = status.execution_id.context("apps.not_ready")?;
+            let links: Vec<Correlation> = self
+                .app_runtime
+                .startup_correlation(&params.app_id, parent.revision)
+                .await
+                .into_iter()
+                .collect();
+            let mut grant =
+                AppTrace::linked("gateway.open_view_grant", &trace.correlation(), &links);
             let service = self.view_grant_service().context("apps.view_unavailable")?;
             let principal = context.principal();
             let development = super::dev::is_dev(&parent);
@@ -109,6 +128,7 @@ impl MessageProcessor {
                 "/storage/app-views/",
                 1,
             );
+            grant.finish(Outcome::Confirmed);
             Ok(pioneer_protocol::AppViewBootstrap {
                 development,
                 dev_url,
@@ -120,6 +140,7 @@ impl MessageProcessor {
             })
         }
         .await;
+        trace.result(&result);
         match result {
             Ok(value) => {
                 if let Ok(response) =

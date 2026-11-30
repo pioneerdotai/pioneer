@@ -1,5 +1,6 @@
 //! App catalog reads and revision-bound presentation shared by native shells.
 use crate::composer::capabilities::{ComposerCapability, ComposerCapabilityKind};
+use pioneer_observability::{app_startup::AppTrace, scenario::Outcome};
 use pioneer_protocol::PluginsListResponse;
 
 impl crate::core::ClientCore {
@@ -54,6 +55,7 @@ impl crate::core::ClientCore {
 }
 
 use std::{collections::BTreeMap, sync::Arc};
+
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, serde::Serialize)]
 pub struct AppViewPublication {
@@ -66,6 +68,8 @@ pub struct AppViewPublication {
 }
 struct ViewEntry {
     stop: Option<std::sync::mpsc::SyncSender<()>>,
+    updates: tokio::sync::watch::Sender<()>,
+    opener: Option<std::thread::Thread>,
     package_revision: Option<i64>,
     execution_id: Option<String>,
     observed_revision: Option<i64>,
@@ -124,6 +128,8 @@ impl crate::core::ClientCore {
             ticket,
             ViewEntry {
                 stop: Some(stop),
+                updates: tokio::sync::watch::channel(()).0,
+                opener: None,
                 package_revision: None,
                 execution_id: None,
                 observed_revision: None,
@@ -143,6 +149,7 @@ impl crate::core::ClientCore {
             },
         );
         drop(views);
+        let trace = AppTrace::start("client.open_view");
         let owner = Arc::downgrade(self);
         let worker = std::thread::Builder::new()
             .name("client-app-view".into())
@@ -150,11 +157,16 @@ impl crate::core::ClientCore {
                 let Some(core) = owner.upgrade() else {
                     return;
                 };
-                let result = core.open_app_view(ticket, &workspace, &app);
+                if let Some(entry) = core.app_views.lock().unwrap().entries.get_mut(&ticket) {
+                    entry.opener = Some(std::thread::current());
+                }
+                let result = core.open_app_view(ticket, &workspace, &app, &trace);
+                let mut publish = trace.stage("client.open_view_publish");
+                let mut published = false;
                 let current_epoch = core.provider_runtime_epoch();
                 let lease = {
                     let mut views = core.app_views.lock().unwrap();
-                    match result {
+                    let lease = match result {
                         Ok((publication, bootstrap)) => {
                             if let Some(entry) = views
                                 .entries
@@ -164,6 +176,7 @@ impl crate::core::ClientCore {
                                 entry.package_revision = Some(bootstrap.package_revision);
                                 entry.execution_id = Some(bootstrap.execution_id.clone());
                                 entry.publication = publication;
+                                published = true;
                             } else {
                                 if let Some(entry) = views.entries.get_mut(&ticket) {
                                     entry.stop.take();
@@ -189,8 +202,16 @@ impl crate::core::ClientCore {
                             }
                             None
                         }
+                    };
+                    if let Some(entry) = views.entries.get_mut(&ticket) {
+                        entry.opener = None;
+                        entry.updates.send_replace(());
                     }
+                    lease
                 };
+                publish.finish(if published { Outcome::Confirmed } else { Outcome::Failed });
+                let mut trace = trace;
+                trace.finish(if published { Outcome::Confirmed } else { Outcome::Failed });
                 if let Some((relative, expiry)) = lease {
                     core.hold_app_view(ticket, relative, expiry, epoch, stopped);
                 }
@@ -229,10 +250,21 @@ impl crate::core::ClientCore {
         }
         Some(entry.publication.clone())
     }
+    pub fn app_view_updates(&self, ticket: u64) -> Option<tokio::sync::watch::Receiver<()>> {
+        let views = self.app_views.lock().unwrap();
+        let mut updates = views.entries.get(&ticket)?.updates.subscribe();
+        // The opening worker can already have published before the shell subscribes.
+        updates.mark_changed();
+        Some(updates)
+    }
+
     pub fn close_app_view(&self, ticket: u64) {
         let mut views = self.app_views.lock().unwrap();
         if let Some(entry) = views.entries.get_mut(&ticket) {
             entry.closed = true;
+            if let Some(opener) = &entry.opener {
+                opener.unpark();
+            }
             entry.publication.url = None;
             entry.publication.base_url = None;
             entry.stop.take();
@@ -254,6 +286,9 @@ impl crate::core::ClientCore {
             // Opening can overlap a mutation or runtime revocation before its
             // bootstrap arrives. Direct dev pages cannot rely on the release
             // proxy to fence that stale response, so retain both event identities.
+            if let Some(opener) = &entry.opener {
+                opener.unpark();
+            }
             if event.runtime_only {
                 entry.observed_execution = Some(event.execution_id.clone());
             } else {
@@ -274,6 +309,7 @@ impl crate::core::ClientCore {
                 entry.publication.url = None;
                 entry.publication.base_url = None;
                 entry.publication.state = "unavailable".into();
+                entry.updates.send_replace(());
             }
         }
     }
@@ -350,6 +386,7 @@ impl crate::core::ClientCore {
         ticket: u64,
         workspace: &str,
         app: &str,
+        trace: &AppTrace,
     ) -> anyhow::Result<(AppViewPublication, pioneer_protocol::AppViewBootstrap)> {
         let epoch = self.provider_runtime_epoch();
         let sender = self.transport_runtime().ws_command_sender();
@@ -363,6 +400,9 @@ impl crate::core::ClientCore {
             app_id: app.into(),
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let mut wait = trace.stage("client.open_view_wait");
+        let mut last_state = None;
+        let mut polls = 0;
         loop {
             anyhow::ensure!(
                 self.provider_runtime_epoch() == epoch
@@ -381,14 +421,35 @@ impl crate::core::ClientCore {
                 &params,
                 crate::rpc::RPC_REQUEST_TIMEOUT,
             )?;
+            polls += 1;
             if info.state == "ready" {
+                wait.count("app.open_view.polls", polls);
+                wait.finish(Outcome::Confirmed);
                 break;
+            }
+            let state = match info.state.as_str() {
+                "stopped" => "stopped",
+                "preparing" => "preparing",
+                "waiting" => "waiting",
+                "starting" => "starting",
+                "backoff" => "backoff",
+                _ => "unavailable",
+            };
+            if last_state != Some(state) {
+                last_state = Some(state);
+                wait.detail(state);
             }
             if !matches!(
                 info.state.as_str(),
                 "stopped" | "preparing" | "waiting" | "starting" | "backoff"
             ) || std::time::Instant::now() >= deadline
             {
+                wait.count("app.open_view.polls", polls);
+                wait.finish(if std::time::Instant::now() >= deadline {
+                    Outcome::DeadlineExceeded
+                } else {
+                    Outcome::Failed
+                });
                 // Gateway supplies a bounded, credential-redacted output tail
                 // only to superusers. Preserve it when opening the view fails.
                 tracing::warn!(
@@ -405,9 +466,10 @@ impl crate::core::ClientCore {
                 }
                 anyhow::bail!("app_not_ready");
             }
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            std::thread::park_timeout(std::time::Duration::from_millis(500));
         }
-        let bootstrap: pioneer_protocol::AppViewBootstrap =
+        let request = trace.stage("client.open_view_rpc");
+        let result = request.correlation().run(|| {
             crate::rpc::send_json_rpc_request_typed(
                 &bound,
                 pioneer_protocol::constants::methods::APPS_OPEN_VIEW,
@@ -416,7 +478,11 @@ impl crate::core::ClientCore {
                     app_id: app.into(),
                 },
                 crate::rpc::RPC_REQUEST_TIMEOUT,
-            )?;
+            )
+        });
+        request.result(&result);
+        let bootstrap: pioneer_protocol::AppViewBootstrap = result?;
+        let presentation = trace.stage("client.open_view_prepare_publication");
         let publication = (|| {
             let access = sender
                 .current_gateway_http_access()
@@ -428,6 +494,7 @@ impl crate::core::ClientCore {
             });
             view_publication(&access.gateway_base_url, local, &bootstrap)
         })();
+        presentation.result(&publication);
         match publication {
             Ok(publication) => Ok((publication, bootstrap)),
             Err(error) => {
@@ -645,6 +712,8 @@ mod view_tests {
                 1,
                 ViewEntry {
                     stop: Some(stop),
+                    updates: tokio::sync::watch::channel(()).0,
+                    opener: None,
                     package_revision: Some(7),
                     execution_id: Some("dev-execution".into()),
                     observed_revision: None,

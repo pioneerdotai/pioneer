@@ -748,14 +748,7 @@ where
     use pioneer_observability::work::{Boundary, ExecutorRole, Trigger, WorkCarrier, WorkKind};
     let executor =
         pioneer_observability::work::current().map_or(ExecutorRole::Foreign, |c| c.executor);
-    let observation = pioneer_observability::scenario::rpc_boundary(method).map(|boundary| {
-        pioneer_observability::scenario::Observation::start(
-            pioneer_observability::scenario::Scenario::Opening,
-            boundary,
-            &pioneer_observability::scenario::Correlation::capture(),
-            &[],
-        )
-    });
+    let observation = pioneer_observability::scenario::Observation::start_client_rpc(method);
     let correlation = observation
         .as_ref()
         .map(|o| o.correlation())

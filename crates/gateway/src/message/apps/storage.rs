@@ -430,6 +430,8 @@ pub(in crate::message) struct AppStorage {
     reservations: Arc<Mutex<BTreeMap<PoolId, u64>>>,
     install: Arc<AsyncMutex<()>>,
     recovery: Mutex<RecoveryFence>,
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    startup_triggers: Mutex<BTreeMap<String, (i64, pioneer_observability::app_startup::AppTrace)>>,
 }
 
 #[derive(Default)]
@@ -486,6 +488,32 @@ pub(in crate::message) struct AppInstallWrites {
 }
 
 impl AppStorage {
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    pub(in crate::message) fn trace_startup(&self, app: &str, revision: i64) {
+        let trace = pioneer_observability::app_startup::AppTrace::start("startup.reconcile_wait");
+        self.startup_triggers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(app.to_owned(), (revision, trace));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    pub(in crate::message) fn trace_startup(&self, _: &str, _: i64) {}
+
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    pub(super) fn take_startup_trace(
+        &self,
+        app: &str,
+        revision: i64,
+    ) -> Option<pioneer_observability::app_startup::AppTrace> {
+        self.startup_triggers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(app)
+            .filter(|(expected, _)| *expected == revision)
+            .map(|(_, trace)| trace)
+    }
+
     #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
     pub(super) fn set_recovering(&self, recovering: bool) {
         let mut state = self
@@ -621,6 +649,13 @@ impl AppStorage {
             .context("apps.install_busy")
     }
 
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    pub(super) async fn wait_for_install_slot(&self) {
+        // Queue behind the active installer. The launch attempt still
+        // acquires and retains its own admission before touching resources.
+        drop(self.install.lock().await);
+    }
+
     pub(in crate::message) fn admit_continuation(&self) -> Result<Arc<AppInstallAdmission>> {
         Ok(Arc::new(AppInstallAdmission {
             _install: self.try_install_lock()?,
@@ -662,6 +697,7 @@ impl AppStorage {
         self: &Arc<Self>,
         archive_and_extraction: Option<(&Path, &Path)>,
         publication: &Path,
+        limits: pioneer_packages::Limits,
     ) -> Result<AppInstallWrites> {
         let admission = self.admit_continuation()?;
         let archive_and_extraction = archive_and_extraction
@@ -669,11 +705,6 @@ impl AppStorage {
         let publication = publication.to_owned();
         let storage = self.clone();
         super::super::package_delivery::prepare(move || {
-            let limits = if archive_and_extraction.is_some() {
-                pioneer_apps::PACKAGE_LIMITS
-            } else {
-                pioneer_apps::SOURCE_LIMITS
-            };
             let allowance = |path: &Path| -> Result<u64> {
                 let capacity = DiskCapacity::for_path(path)?;
                 // Budget block rounding and directory entries as well as
@@ -722,5 +753,25 @@ mod tests {
         );
         assert!(overlay_upperdir(mounts, 12).is_none());
         assert!(overlay_upperdir(mounts, 13).is_none());
+    }
+}
+
+#[cfg(all(test, not(all(target_os = "macos", target_arch = "x86_64"))))]
+mod install_slot_tests {
+    use super::AppStorage;
+    use std::{pin::pin, task::Poll};
+
+    #[tokio::test]
+    async fn waiting_launch_wakes_when_the_last_install_owner_releases_the_slot() {
+        let storage = AppStorage::default();
+        let admission = storage.admit_continuation().unwrap();
+        let writer = admission.clone();
+        let mut waiting = pin!(storage.wait_for_install_slot());
+        assert_eq!(futures_util::poll!(waiting.as_mut()), Poll::Pending);
+        drop(admission);
+        assert_eq!(futures_util::poll!(waiting.as_mut()), Poll::Pending);
+        drop(writer);
+        assert_eq!(futures_util::poll!(waiting.as_mut()), Poll::Ready(()));
+        assert!(storage.admit_continuation().is_ok());
     }
 }

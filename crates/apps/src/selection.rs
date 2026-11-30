@@ -1,4 +1,5 @@
 use super::{AppManifest, ManifestError, manifest::path};
+use pioneer_observability::app_startup::measure;
 use pioneer_packages::{Entry, Limits, Snapshot};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
@@ -177,10 +178,11 @@ impl SelectionPlan {
                 let key = path(&artifact.path, "app.json/runtime/artifacts/path")?;
                 if arch != architecture {
                     plan.entries.remove(&key);
-                } else if snapshot
-                    .checked_member_digest_cancellable(&key, &cancelled)
-                    .as_ref()
-                    .ok()
+                } else if measure("app.digest_runtime_artifact", || {
+                    snapshot.checked_member_digest_cancellable(&key, &cancelled)
+                })
+                .as_ref()
+                .ok()
                     != Some(&artifact.sha256)
                 {
                     return Err(ManifestError::new("artifact_checksum_mismatch", &key));
