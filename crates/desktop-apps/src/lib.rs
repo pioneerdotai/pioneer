@@ -29,8 +29,10 @@ pub struct AppView {
     visible: bool,
     focus: FocusHandle,
     theme_snapshot: serde_json::Value,
+    locale_lang: String,
     _theme: Subscription,
     document_loaded: Arc<std::sync::atomic::AtomicBool>,
+    page_ready: bool,
     host_requests: Option<Task<()>>,
     _poll: Option<Task<()>>,
     failed: bool,
@@ -81,8 +83,10 @@ impl AppView {
                 visible: true,
                 focus: cx.focus_handle(),
                 theme_snapshot: theme_snapshot(cx),
+                locale_lang: rust_i18n::locale().to_string(),
                 _theme: theme_subscription,
                 document_loaded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                page_ready: false,
                 host_requests: None,
                 _poll: Some(poll),
                 failed: false,
@@ -101,11 +105,12 @@ impl AppView {
         cx.notify();
     }
     fn sync_webview_visibility(&self, cx: &mut App) {
+        let visible = self.visible && self.page_ready;
         if let Some(view) = &self.webview
-            && view.read(cx).visible() != self.visible
+            && view.read(cx).visible() != visible
         {
             view.update(cx, |view, cx| {
-                let _ = view.set_visible(self.visible);
+                let _ = view.set_visible(visible);
                 // Showing a retained native view must run geometry prepaint.
                 cx.notify();
             });
@@ -170,6 +175,20 @@ impl AppView {
             let _ = view.evaluate_script(&script);
         }
     }
+    fn apply_locale(&self, cx: &App) {
+        if let Some(view) = &self.webview {
+            let publication = self.publication.as_ref().expect("ready publication");
+            let dev_origin = publication.development.then(|| {
+                url::Url::parse(publication.url.as_ref().expect("ready URL").expose_secret())
+                    .expect("valid dev URL")
+                    .origin()
+                    .ascii_serialization()
+            });
+            let _ = view
+                .read(cx)
+                .evaluate_script(&locale_script(&self.locale_lang, dev_origin.as_deref()));
+        }
+    }
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = self.client.app_view_publication(self.ticket);
         let changed = self
@@ -183,11 +202,17 @@ impl AppView {
         if self.publication.as_ref().is_none_or(|p| p.state != "ready") {
             self.hide(cx);
             self.webview.take();
+            self.page_ready = false;
             self.host_requests.take();
             if changed {
                 cx.notify();
             }
             return;
+        }
+        let lang = rust_i18n::locale();
+        let locale_changed = self.locale_lang != &*lang;
+        if locale_changed {
+            self.locale_lang = lang.to_string();
         }
         if self.webview.is_none() && !self.failed {
             let url = self
@@ -196,6 +221,7 @@ impl AppView {
                 .and_then(|p| p.url.as_ref())
                 .map(|u| u.expose_secret().to_owned());
             if let Some(url) = url {
+                self.document_loaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.theme_snapshot = theme_snapshot(cx);
                 let publication = self.publication.as_ref().expect("ready publication");
                 let page = app_page(
@@ -249,14 +275,18 @@ impl AppView {
                 }
             }
         }
-        if self
+        let loaded = self
             .document_loaded
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        if loaded {
+            self.page_ready = true;
             self.apply_theme(cx);
         }
+        if loaded || locale_changed {
+            self.apply_locale(cx);
+        }
         self.sync_webview_visibility(cx);
-        if changed || self.failed {
+        if changed || loaded || self.failed {
             cx.notify();
         }
     }
@@ -264,7 +294,9 @@ impl AppView {
 impl Render for AppView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let expanded = self.placement == AppPlacement::Expanded;
-        let content = if let Some(view) = &self.webview {
+        let content = if let Some(view) = &self.webview
+            && self.page_ready
+        {
             view.clone().into_any_element()
         } else {
             let state = self
@@ -272,19 +304,39 @@ impl Render for AppView {
                 .as_ref()
                 .map(|p| p.state.as_str())
                 .unwrap_or("loading");
-            div()
-                .p_4()
-                .child(
-                    t!(match state {
-                        "loading" => "apps.loading",
-                        "offline" => "apps.offline",
-                        "denied" => "apps.denied",
-                        "unavailable" => "apps.unavailable",
-                        _ => "apps.failed",
-                    })
-                    .to_string(),
-                )
-                .into_any_element()
+            let dark = cx.theme().mode.is_dark();
+            let splash = div().size_full().flex().items_center().justify_center();
+            if (state == "loading" || self.webview.is_some()) && !self.failed {
+                splash
+                    .child(
+                        Icon::default()
+                            .path("icons/layout-grid-circles.svg")
+                            .size(px(32.))
+                            .text_color(rgba(if dark { 0xffffff66 } else { 0x00000066 })),
+                    )
+                    .into_any_element()
+            } else {
+                splash
+                    .p_4()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(360.))
+                            .text_center()
+                            .text_size(px(14.))
+                            .text_color(rgba(if dark { 0xffffff99 } else { 0x00000099 }))
+                            .child(
+                                t!(match state {
+                                    "offline" => "apps.offline",
+                                    "denied" => "apps.denied",
+                                    "unavailable" => "apps.unavailable",
+                                    _ => "apps.failed",
+                                })
+                                .to_string(),
+                            ),
+                    )
+                    .into_any_element()
+            }
         };
         let content_region = div().flex_1().min_h_0().child(content);
         v_flex()
@@ -344,6 +396,7 @@ struct AppPage {
     document: AppDocument,
     navigate: Box<dyn Fn(String) -> bool>,
     theme_script: String,
+    locale_script: String,
     surface_script: String,
 }
 
@@ -362,7 +415,8 @@ impl AppPage {
             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
             .with_navigation_handler(self.navigate)
             .with_initialization_script_for_main_only(self.surface_script, false)
-            .with_initialization_script(self.theme_script);
+            .with_initialization_script(self.theme_script)
+            .with_initialization_script(self.locale_script);
         match self.document {
             AppDocument::Url(url) => builder.with_url(url),
             AppDocument::Html(html) => builder.with_html(html),
@@ -414,6 +468,7 @@ fn app_page(
     // Seed exact host surface colors before either the dev page or the
     // sandboxed installed App can paint its SSR/loading surface.
     let origin = url::Url::parse(url)?.origin().ascii_serialization();
+    let locale_script = locale_script(&rust_i18n::locale(), development.then_some(origin.as_str()));
     let surface_script = include_str!("theme_surface.js")
         .replace("__PIONEER_ORIGIN__", &serde_json::to_string(&origin)?)
         .replace("__PIONEER_THEME__", &palette.to_string());
@@ -421,8 +476,18 @@ fn app_page(
         document,
         navigate,
         theme_script,
+        locale_script,
         surface_script,
     })
+}
+
+fn locale_script(lang: &str, dev_origin: Option<&str>) -> String {
+    let lang = if lang == "jp" { "ja" } else { lang };
+    let message = serde_json::json!({"type": "pioneer.locale", "locale": {"lang": lang}});
+    let origin = serde_json::to_string(&dev_origin).expect("locale origin JSON");
+    include_str!("locale_bridge.js")
+        .replace("__LOCALE_ORIGIN__", &origin)
+        .replace("__LOCALE_MESSAGE__", &message.to_string())
 }
 
 fn dev_theme_script(palette: &serde_json::Value, url: &str) -> String {

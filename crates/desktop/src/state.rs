@@ -89,7 +89,7 @@ pub(crate) fn set_app_panel_height(cx: &mut App, height: f32) -> Result<()> {
     ensure_loaded(cx)?;
     let (path, serialized) = {
         let store = cx.global_mut::<DesktopStateStore>();
-        store.state.app_panel_height = height.clamp(180., 1200.);
+        store.state.app_panel_height = height.max(180.);
         (store.path.clone(), serialize_state(&store.state)?)
     };
     write_state_file(&path, serialized)
