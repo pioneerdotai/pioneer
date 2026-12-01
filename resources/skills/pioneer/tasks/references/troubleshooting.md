@@ -50,9 +50,15 @@ Tell the user this is not retroactive.
 
 ## `task_wait` Says There Is Nothing To Wait For
 
-Scheduled, interval, and cron tasks often return `waitable:false` or `runId:null` at creation. There is no active run yet.
+Scheduled and event-driven tasks can return `waitable:false` or `runId:null`
+at creation. Confirm the trigger configuration with `task_get`. For subscriptions,
+check the saved source IDs, event filter, and trigger status. An event-only
+monitor has no next scheduled fire time.
 
-Do not keep calling `task_wait`. Confirm the schedule and next fire time.
+If an expected review run is missing, check that the worker's exact candidate
+is still pending, that `review_required` is selected, and that the monitor
+has read access in the same capsule. A paused or busy monitor can leave an
+eligible run pending. Inspect its run queue before changing its configuration.
 
 ## Task Tool Schema Error
 

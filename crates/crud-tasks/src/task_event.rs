@@ -183,6 +183,27 @@ impl PreparedTaskEvent {
         })
     }
 
+    pub(crate) fn use_subscription_reactivation_identity(&mut self) {
+        if let TaskEventPayload::RunCreated { run, .. } = &self.payload {
+            self.idempotency_key = Some(format!("run:{}:created", run.id));
+            self.semantically_matching_existing = None;
+            self.batch_existing.clear();
+        }
+    }
+
+    pub(crate) fn prepare_revision_retry_settlement(
+        payload: TaskEventPayload,
+        revision_turn_id: &str,
+    ) -> Result<Self> {
+        let TaskEventPayload::RunBlocked { run_id, .. } = &payload else {
+            anyhow::bail!("only a blocked run can settle an automatic revision retry");
+        };
+        let key = format!("run:{run_id}:revision_retry_settled:{revision_turn_id}");
+        let mut prepared = Self::prepare(payload)?;
+        prepared.idempotency_key = Some(key);
+        Ok(prepared)
+    }
+
     /// Reader-only semantic work: queries release their capacity before holds,
     /// decompression and JSON comparison. The writer resolves the terminal key
     /// again against its projected state and trusts only the captured row fence.

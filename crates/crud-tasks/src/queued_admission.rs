@@ -88,8 +88,31 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
     pub async fn admit_locked_queue_occurrence(
         &self,
         transaction: &DatabaseTransaction,
-        prepared: PreparedQueueAdmission<'_>,
+        mut prepared: PreparedQueueAdmission<'_>,
     ) -> Result<Option<Vec<DeferredAppendedTaskEvent>>> {
+        let source = prepared
+            .run
+            .trigger_input
+            .as_ref()
+            .and_then(|input| input.task_event.as_ref());
+        let mut reactivation = false;
+        if let Some(source) = source {
+            if let Some(latest) = crate::subscriptions::latest_subscription_run(
+                transaction,
+                &prepared.run.task_id,
+                source,
+            )
+            .await?
+            {
+                if !crate::subscriptions::is_retired_subscription_reservation(&latest)? {
+                    return Ok(Some(Vec::new()));
+                }
+                reactivation = true;
+            }
+            if !crate::subscriptions::is_current(transaction, source).await? {
+                return Ok(Some(Vec::new()));
+            }
+        }
         if !webhook_admission::admission_still_current(
             transaction,
             prepared.expected_task,
@@ -98,10 +121,18 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
             prepared.run.run_number,
             prepared.expected_generation,
             prepared.manual,
+            source.is_some(),
         )
         .await?
         {
             return Ok(None);
+        }
+        if reactivation {
+            // The occurrence lookup under the task stream lock protects the
+            // logical event. The new immutable Run uses its own event identity.
+            for event in &mut prepared.events {
+                event.use_subscription_reactivation_identity();
+            }
         }
         let appended = append_task_events_in_connection_with_delivery_policy(
             transaction,

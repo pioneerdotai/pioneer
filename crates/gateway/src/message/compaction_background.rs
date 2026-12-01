@@ -43,6 +43,14 @@ impl CompletedHistoryPreparationBarrier {
     }
 
     pub(super) async fn wait_if_armed(&self, turn: &str, cancel: &CancellationToken) {
+        self.wait_at_cut(turn, cancel).await;
+    }
+
+    pub(super) async fn cut_if_armed(&self, phase: &str) -> bool {
+        self.wait_at_cut(phase, &CancellationToken::new()).await
+    }
+
+    async fn wait_at_cut(&self, turn: &str, cancel: &CancellationToken) -> bool {
         let armed = {
             let mut target = self.turn.lock().expect("preparation barrier lock");
             if target.as_deref() == Some(turn) {
@@ -59,6 +67,7 @@ impl CompletedHistoryPreparationBarrier {
                 _ = cancel.cancelled() => {}
             }
         }
+        armed
     }
 
     pub(super) async fn wait_until_reached(&self) {

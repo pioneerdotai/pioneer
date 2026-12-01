@@ -2071,6 +2071,16 @@ impl RecoveryCoordinator {
         execution: &TurnExecutionRecord,
         now_unix: i64,
     ) -> Result<()> {
+        if execution.executor_kind == TurnExecutorKind::CliRuntime
+            && self
+                .crud_store
+                .task_owns_initial_cli_recovery(&execution.thread_id, &execution.turn_id)
+                .await?
+        {
+            // Share the ordinary process-lease takeover. Only the Task
+            // occurrence can recover the first provider dispatch.
+            return Ok(());
+        }
         if let Some((workspace_id, mut turn)) = self
             .crud_store
             .get_turn(&execution.thread_id, &execution.turn_id)

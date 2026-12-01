@@ -17,6 +17,8 @@ pub struct Model {
     #[sea_orm(column_type = "Text", nullable)]
     pub claim_token: Option<String>,
     pub attempts: i64,
+    #[sea_orm(column_type = "JsonBinary", nullable)]
+    pub subscription_progress: Option<Json>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

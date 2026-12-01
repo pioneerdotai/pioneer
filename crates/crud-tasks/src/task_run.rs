@@ -429,11 +429,53 @@ pub async fn list_recovery_runs_for_task<C: ConnectionTrait>(
         .context("failed to reload task recovery runs")
 }
 
+// Event-only and mixed subscription tasks keep their durable queue while
+// paused. Ordinary schedule queues retain the previous dispatch semantics.
+fn subscription_dispatch_allowed() -> Expr {
+    use pioneer_entity::task_trigger::{Column as Trigger, Entity as Triggers};
+    let paused = Query::select()
+        .expr(1)
+        .from(Triggers)
+        .and_where(
+            Expr::col((Triggers, Trigger::Id))
+                .eq(Expr::col((task_run::Entity, task_run::Column::TriggerId))),
+        )
+        .and_where(Expr::col((Triggers, Trigger::Kind)).eq("dependency"))
+        .and_where(Expr::col((Triggers, Trigger::Status)).eq("paused"))
+        .to_owned();
+    Expr::exists(paused).not()
+}
+
+pub async fn is_paused_subscription_run(
+    db: &impl ConnectionTrait,
+    run: &task_run::Model,
+) -> Result<bool> {
+    let Some(trigger_id) = &run.trigger_id else {
+        return Ok(false);
+    };
+    let Some(trigger) = crate::task_trigger::find_trigger_by_id(db, trigger_id).await? else {
+        return Ok(false);
+    };
+    if trigger.status != "paused" {
+        return Ok(false);
+    }
+    if trigger.kind == "dependency" {
+        return Ok(true);
+    }
+    // Editing a paused subscription can replace its trigger kind. An
+    // occurrence already prepared under that subscription still honors pause.
+    let input = optional_typed_json_from_db::<pioneer_protocol::TaskRunTriggerInput>(
+        run.trigger_input_json.clone(),
+    )?;
+    Ok(input.is_some_and(|input| input.task_event.is_some() || input.scheduled_at.is_some()))
+}
+
 pub async fn list_queued_schedule<C: ConnectionTrait>(
     db: &C,
     limit: u64,
 ) -> Result<Vec<task_run::Model>> {
     task_run::Entity::find()
+        .filter(subscription_dispatch_allowed())
         .filter(task_run::Column::Status.eq("queued"))
         .order_by_asc(task_run::Column::ReadyAt)
         .order_by_asc(task_run::Column::Id)
@@ -462,6 +504,7 @@ pub async fn list_scheduler_due_runs_through<C: ConnectionTrait>(
     limit: u64,
 ) -> Result<Vec<task_run::Model>> {
     let mut query = task_run::Entity::find()
+        .filter(subscription_dispatch_allowed())
         .filter(task_run::Column::Status.eq("queued"))
         .filter(
             task_run::Column::ReadyAt
@@ -488,6 +531,7 @@ pub async fn list_due_retry_runs<C: ConnectionTrait>(
     limit: u64,
 ) -> Result<Vec<task_run::Model>> {
     task_run::Entity::find()
+        .filter(subscription_dispatch_allowed())
         .filter(task_run::Column::Status.eq(task_run_status_to_db(TaskRunStatus::Queued)))
         .filter(task_run::Column::RetryOfRunId.is_not_null())
         .filter(
@@ -888,6 +932,7 @@ pub async fn scheduler_due_upper<C: ConnectionTrait>(
 /// Future queued rows outside the in-memory bounded page still own deadlines.
 pub async fn next_ready_deadline<C: ConnectionTrait>(db: &C, now: i64) -> Result<Option<i64>> {
     Ok(task_run::Entity::find()
+        .filter(subscription_dispatch_allowed())
         .select_only()
         .column(task_run::Column::ReadyAt)
         .filter(task_run::Column::Status.eq(task_run_status_to_db(TaskRunStatus::Queued)))

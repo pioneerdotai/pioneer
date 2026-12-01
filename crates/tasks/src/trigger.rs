@@ -2,7 +2,7 @@ use anyhow::{Context, bail};
 use chrono::{Datelike, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use pioneer_protocol::{
-    TaskTrigger, TaskTriggerCatchUpMode, TaskTriggerCatchUpPolicy, TaskTriggerKind, TaskTriggerSpec,
+    TaskTrigger, TaskTriggerCatchUpMode, TaskTriggerCatchUpPolicy, TaskTriggerSpec,
 };
 use std::str::FromStr;
 
@@ -63,6 +63,24 @@ impl TaskTriggerCalculator {
                         policy.depends_on_task_ids.len()
                     );
                 }
+                if spec.subscription().is_some() {
+                    let sources: std::collections::HashSet<_> =
+                        policy.depends_on_task_ids.iter().collect();
+                    let events: std::collections::HashSet<_> = policy.events.iter().collect();
+                    if sources.is_empty()
+                        || sources.len() != policy.depends_on_task_ids.len()
+                        || sources.iter().any(|id| id.trim().is_empty())
+                        || events.is_empty()
+                        || events.len() != policy.events.len()
+                    {
+                        bail!("task event trigger requires distinct source task IDs and events");
+                    }
+                    if let Some(schedule) = &policy.schedule {
+                        Self::validate(&schedule.into())?;
+                    }
+                } else if !policy.events.is_empty() || policy.schedule.is_some() {
+                    bail!("events and schedule require dependency mode task_events");
+                }
                 Ok(())
             }
             TaskTriggerSpec::Cron {
@@ -92,7 +110,8 @@ impl TaskTriggerCalculator {
         now: i64,
     ) -> TaskRuntimeResult<Option<i64>> {
         Self::validate(spec)?;
-        match spec {
+        let schedule = subscription_schedule(spec);
+        match schedule.as_ref().unwrap_or(spec) {
             TaskTriggerSpec::Immediate => Ok(Some(now)),
             TaskTriggerSpec::ScheduledAt { scheduled_at, .. } => Ok(Some(*scheduled_at)),
             TaskTriggerSpec::Interval {
@@ -116,7 +135,10 @@ impl TaskTriggerCalculator {
     }
 
     pub fn next_after_fire(trigger: &TaskTrigger, fired_at: i64) -> TaskRuntimeResult<Option<i64>> {
-        match &trigger.spec {
+        match subscription_schedule(&trigger.spec)
+            .as_ref()
+            .unwrap_or(&trigger.spec)
+        {
             TaskTriggerSpec::Interval {
                 interval_seconds,
                 interval_anchor_at,
@@ -245,7 +267,10 @@ fn validate_catch_up_policy(policy: Option<&TaskTriggerCatchUpPolicy>) -> TaskRu
 }
 
 fn catch_up_policy_for_trigger(trigger: &TaskTrigger) -> TaskTriggerCatchUpPolicy {
-    match &trigger.spec {
+    match subscription_schedule(&trigger.spec)
+        .as_ref()
+        .unwrap_or(&trigger.spec)
+    {
         TaskTriggerSpec::ScheduledAt {
             catch_up_policy, ..
         }
@@ -281,9 +306,11 @@ fn missed_fire_times(
             .into_iter()
             .collect());
     }
+    let schedule = subscription_schedule(&trigger.spec);
+    let spec = schedule.as_ref().unwrap_or(&trigger.spec);
     if let TaskTriggerSpec::Interval {
         interval_seconds, ..
-    } = &trigger.spec
+    } = spec
     {
         let interval_seconds = *interval_seconds;
         if interval_seconds <= 0 {
@@ -313,7 +340,7 @@ fn missed_fire_times(
         cron_expr,
         timezone,
         ..
-    } = &trigger.spec
+    } = spec
         && matches!(
             catch_up_policy_for_trigger(trigger).mode,
             TaskTriggerCatchUpMode::RunOnceForLatestMissed | TaskTriggerCatchUpMode::SkipMissed
@@ -349,10 +376,22 @@ fn next_after_missed(trigger: &TaskTrigger, missed_at: i64) -> TaskRuntimeResult
 }
 
 fn is_recurring_trigger(trigger: &TaskTrigger) -> bool {
-    matches!(
-        trigger.kind(),
-        TaskTriggerKind::Interval | TaskTriggerKind::Cron
-    )
+    trigger.spec.is_recurring()
+}
+
+fn subscription_schedule(spec: &TaskTriggerSpec) -> Option<TaskTriggerSpec> {
+    spec.subscription()?.schedule.as_ref().map(Into::into)
+}
+
+/// Calendar identity for an already allocated deadline. Subscription edits
+/// still use the full trigger configuration in the write-side CAS.
+pub(crate) fn same_timer_schedule(left: &TaskTriggerSpec, right: &TaskTriggerSpec) -> bool {
+    match (left.subscription(), right.subscription()) {
+        (Some(left), Some(right)) => left.schedule == right.schedule,
+        (Some(_), None) => subscription_schedule(left).as_ref() == Some(right),
+        (None, Some(_)) => subscription_schedule(right).as_ref() == Some(left),
+        (None, None) => left == right,
+    }
 }
 
 fn validate_timezone(timezone: &str) -> TaskRuntimeResult<Tz> {

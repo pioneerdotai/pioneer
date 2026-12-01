@@ -15,11 +15,40 @@ use crate::values::{optional_typed_json_from_db, unix_to_datetime};
 use crate::work_change::{TaskWorkChange, inserted_task_events};
 use crate::{task_actor_contract, task_event, task_run, task_trigger};
 use anyhow::{Context, Result};
+use pioneer_crud_access::policy_generation::{
+    TaskReadAuthorityRevision, task_read_authority_revision,
+};
 use pioneer_protocol::{
     TaskError, TaskEventPayload, TaskExecutorKind, TaskRescheduleReason, TaskRun, TaskRunStatus,
     TaskStatus, TaskTrigger, TaskTriggerStatus,
 };
 use sea_orm::{ConnectionTrait, TransactionTrait};
+
+#[derive(Debug)]
+pub enum TaskSubscriptionRunStart {
+    /// An existing start or the new committed start, with its event if appended.
+    Started(Option<AppendedTaskEvent>),
+    Unavailable,
+    Superseded,
+    Ineligible,
+    Unsubscribed,
+    Paused,
+    Finished,
+    AuthorityChanged,
+}
+
+pub struct TaskSubscriptionRunGuard<'a> {
+    pub worker_id: &'a str,
+    pub authority: Option<&'a TaskSubscriptionRunAuthority<'a>>,
+}
+
+pub struct TaskSubscriptionRunAuthority<'a> {
+    pub source: &'a pioneer_protocol::TaskSubscriptionSource,
+    pub workspace_id: &'a str,
+    pub root_thread_id: &'a str,
+    pub read_revision: TaskReadAuthorityRevision,
+    pub authorized: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct DueTaskTriggerReconciliation {
@@ -247,6 +276,9 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
             if task_status_from_db(&task.status).is_none_or(|status| status.is_terminal()) {
                 return Ok(None);
             }
+            if task_run::is_paused_subscription_run(&transaction, &current).await? {
+                return Ok(None);
+            }
             let max_parallel_runs = crate::values::optional_json_value_from_db::<
                 pioneer_protocol::TaskConcurrencyPolicy,
             >(task.concurrency_policy_json)?
@@ -325,17 +357,52 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         let change = TaskWorkChange::for_tasks(&self.connection, [task_id.clone()]);
         let result = async {
             self.retry_write_on_conflict(|| {
-                self.append_task_run_started_once_inner(task_id.clone(), run_id.clone(), started_at)
+                self.append_task_run_started_once_inner(
+                    task_id.clone(),
+                    run_id.clone(),
+                    started_at,
+                    None,
+                )
             })
             .await
         }
         .await;
         if let Ok(value) = &result {
-            change.completed(
-                value
-                    .as_ref()
-                    .is_some_and(|event| event.append_status.is_inserted()),
-            );
+            change.completed(matches!(
+                value,
+                TaskSubscriptionRunStart::Started(Some(event)) if event.append_status.is_inserted()
+            ));
+        }
+        match result? {
+            TaskSubscriptionRunStart::Started(event) => Ok(event),
+            TaskSubscriptionRunStart::Unavailable => Ok(None),
+            _ => unreachable!("ordinary starts never check subscription authority"),
+        }
+    }
+
+    pub async fn append_subscription_run_started_once(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        started_at: i64,
+        guard: TaskSubscriptionRunGuard<'_>,
+    ) -> Result<TaskSubscriptionRunStart> {
+        let change = TaskWorkChange::for_tasks(&self.connection, [task_id.to_owned()]);
+        let result = self
+            .retry_write_on_conflict(|| {
+                self.append_task_run_started_once_inner(
+                    task_id.to_owned(),
+                    run_id.to_owned(),
+                    started_at,
+                    Some(&guard),
+                )
+            })
+            .await;
+        if let Ok(value) = &result {
+            change.completed(matches!(
+                value,
+                TaskSubscriptionRunStart::Started(Some(event)) if event.append_status.is_inserted()
+            ));
         }
         result
     }
@@ -345,10 +412,11 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         task_id: String,
         run_id: String,
         started_at: i64,
-    ) -> Result<Option<AppendedTaskEvent>> {
+        guard: Option<&TaskSubscriptionRunGuard<'_>>,
+    ) -> Result<TaskSubscriptionRunStart> {
         let created_at = unix_to_datetime(started_at);
         let payload = TaskEventPayload::RunStarted {
-            task_id,
+            task_id: task_id.clone(),
             run_id: run_id.clone(),
             started_at,
         };
@@ -361,12 +429,23 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
             .await
             .context("failed to begin task run started transaction")?;
 
+        if let Some(guard) = guard {
+            // Pause/resume, configuration, and candidate changes share these
+            // stream locks with the first start.
+            let mut ids = std::collections::BTreeSet::from([task_id.as_str()]);
+            if let Some(authority) = guard.authority {
+                ids.insert(authority.source.task_id.as_str());
+            }
+            for id in ids {
+                crate::event_log::lock_task(&transaction, id).await?;
+            }
+        }
         let Some(run_model) = task_run::find_run_by_id(&transaction, run_id.as_str()).await? else {
             transaction
                 .rollback()
                 .await
                 .context("failed to rollback missing task run started transaction")?;
-            return Ok(None);
+            return Ok(TaskSubscriptionRunStart::Unavailable);
         };
         let Some(status) = task_run_status_from_db(run_model.status.as_str()) else {
             transaction
@@ -379,26 +458,82 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
                 run_model.status
             );
         };
-        if matches!(status, TaskRunStatus::Running) || status.is_terminal() {
-            transaction
-                .rollback()
-                .await
-                .context("failed to rollback duplicate task run started transaction")?;
-            return Ok(None);
+        if run_model.task_id != task_id || status.is_terminal() {
+            transaction.rollback().await?;
+            return Ok(TaskSubscriptionRunStart::Unavailable);
+        }
+        if let Some(guard) = guard {
+            use pioneer_entity::task_run_execution::{Column as Field, Entity as Executions};
+            use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
+            let owns_claim = Executions::find()
+                .select_only()
+                .column(Field::Id)
+                .filter(Field::TaskRunId.eq(&run_id))
+                .filter(Field::WorkerId.eq(guard.worker_id))
+                .lock_exclusive()
+                .into_tuple::<String>()
+                .one(&transaction)
+                .await?
+                .is_some();
+            if !owns_claim {
+                transaction.rollback().await?;
+                return Ok(TaskSubscriptionRunStart::Superseded);
+            }
+        }
+        if status == TaskRunStatus::Running {
+            transaction.rollback().await?;
+            return Ok(TaskSubscriptionRunStart::Started(None));
         }
         if !matches!(status, TaskRunStatus::Queued | TaskRunStatus::Starting) {
             transaction
                 .rollback()
                 .await
                 .context("failed to rollback non-startable task run started transaction")?;
-            return Ok(None);
+            return Ok(TaskSubscriptionRunStart::Unavailable);
         }
 
-        if status == TaskRunStatus::Queued
-            && task_repository::finish_requested(&transaction, &run_model.task_id).await?
-        {
-            transaction.rollback().await?;
-            return Ok(None);
+        if run_model.started_at.is_none() {
+            if (guard.is_some() || status == TaskRunStatus::Queued)
+                && task_repository::finish_requested(&transaction, &run_model.task_id).await?
+            {
+                transaction.rollback().await?;
+                return Ok(if guard.is_some() {
+                    TaskSubscriptionRunStart::Finished
+                } else {
+                    TaskSubscriptionRunStart::Unavailable
+                });
+            }
+            if guard.is_some()
+                && task_run::is_paused_subscription_run(&transaction, &run_model).await?
+            {
+                transaction.rollback().await?;
+                return Ok(TaskSubscriptionRunStart::Paused);
+            }
+            if let Some(authority) = guard.and_then(|guard| guard.authority) {
+                if !crate::subscriptions::run_still_subscribed(
+                    &transaction,
+                    &run_model,
+                    authority.source,
+                )
+                .await?
+                {
+                    transaction.rollback().await?;
+                    return Ok(TaskSubscriptionRunStart::Unsubscribed);
+                }
+                if task_read_authority_revision(&transaction, true).await?
+                    != authority.read_revision
+                {
+                    transaction.rollback().await?;
+                    return Ok(TaskSubscriptionRunStart::AuthorityChanged);
+                }
+                if !authority.authorized
+                    || !crate::subscriptions::can_start(&transaction, run_model.clone(), authority)
+                        .await?
+                {
+                    transaction.rollback().await?;
+                    return Ok(TaskSubscriptionRunStart::Ineligible);
+                }
+            }
         }
 
         let mut appended_event =
@@ -442,7 +577,98 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
             .await
             .context("failed to commit task run started transaction")?;
 
-        Ok(Some(appended_event.into_owned()))
+        Ok(TaskSubscriptionRunStart::Started(Some(
+            appended_event.into_owned(),
+        )))
+    }
+
+    /// Keep the exact prepared occurrence and its queue position. Yield its
+    /// worker lease and write scopes only while it still has no RunStarted.
+    /// The caller has stopped its local preparation before releasing ownership.
+    pub async fn park_unstarted_subscription(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        worker_id: &str,
+        now: i64,
+    ) -> Result<Vec<AppendedTaskEvent>> {
+        let change = TaskWorkChange::for_tasks(&self.connection, [task_id.to_owned()]);
+        let result = async {
+            for _ in 0..4 {
+                if let Some(value) = self
+                    .retry_write_on_conflict(|| async {
+                        let locks =
+                            crate::write_lock::list_terminal_locks_by_run(&self.connection, run_id)
+                                .await?;
+                        let mut releases = Vec::with_capacity(locks.len());
+                        for model in &locks {
+                            let mut lock =
+                                crate::write_lock::task_write_lock_from_db_model(model.clone())?;
+                            lock.status = pioneer_protocol::TaskWriteLockStatus::Released;
+                            lock.released_at = Some(now);
+                            lock.updated_at = now;
+                            lock.reason = Some("subscription paused before start".to_owned());
+                            releases.push(TaskEventPayload::WriteLockReleased {
+                                lock,
+                                released_at: now,
+                            });
+                        }
+                        releases.push(TaskEventPayload::TaskRecovered {
+                            task_id: task_id.to_owned(),
+                            run_id: Some(run_id.to_owned()),
+                            message: "subscription dispatch paused before its first start"
+                                .to_owned(),
+                            recovered_at: now,
+                        });
+                        let prepared =
+                            prepare_task_events_for_write(&self.connection, releases).await?;
+                        let tx = self.connection.begin().await?;
+                        crate::event_log::lock_task(&tx, task_id).await?;
+                        let Some(run) = task_run::find_run_by_id(&tx, run_id).await? else {
+                            tx.rollback().await?;
+                            return Ok(Some((false, Vec::new())));
+                        };
+                        if run.task_id != task_id
+                            || run.started_at.is_some()
+                            || run.status != "starting"
+                        {
+                            tx.rollback().await?;
+                            return Ok(Some((false, Vec::new())));
+                        }
+                        if locks
+                            != crate::write_lock::list_terminal_locks_by_run(&tx, run_id).await?
+                        {
+                            // A concurrent lock writer made the prepared release stale.
+                            // Retry from the reader without partially changing ownership.
+                            tx.rollback().await?;
+                            return Ok(None);
+                        }
+                        if !crate::task_run_execution::yield_unstarted_claim(
+                            &tx, run_id, worker_id, now,
+                        )
+                        .await?
+                        {
+                            tx.rollback().await?;
+                            return Ok(Some((false, Vec::new())));
+                        }
+                        let appended = self
+                            .append_in_scheduler_transaction(&tx, prepared, now)
+                            .await?;
+                        tx.commit().await?;
+                        Ok(Some((true, appended)))
+                    })
+                    .await?
+                {
+                    return Ok(value);
+                }
+            }
+            anyhow::bail!("subscription preparation write scopes changed repeatedly before parking")
+        }
+        .await;
+        if let Ok((changed, _)) = &result {
+            change.completed(*changed);
+        }
+        Ok(materialize_task_events(result?.1))
     }
 
     async fn reconcile_due_trigger_for_nonexecuting_task_once(

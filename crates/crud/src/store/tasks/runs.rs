@@ -306,6 +306,30 @@ impl CrudStore {
             .await
     }
 
+    pub async fn append_subscription_run_started_once(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        started_at: i64,
+        guard: crate::TaskSubscriptionRunGuard<'_>,
+    ) -> Result<crate::TaskSubscriptionRunStart> {
+        self.task_event_store()
+            .append_subscription_run_started_once(task_id, run_id, started_at, guard)
+            .await
+    }
+
+    pub async fn park_unstarted_subscription(
+        &self,
+        task_id: &str,
+        run_id: &str,
+        worker_id: &str,
+        now: i64,
+    ) -> Result<Vec<AppendedTaskEvent>> {
+        self.task_event_store()
+            .park_unstarted_subscription(task_id, run_id, worker_id, now)
+            .await
+    }
+
     pub async fn list_task_runs_by_status(
         &self,
         status: TaskRunStatus,

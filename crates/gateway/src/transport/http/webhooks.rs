@@ -127,11 +127,15 @@ fn content_type(headers: &HeaderMap) -> Result<Option<String>, ()> {
 fn trigger_input(content_type: Option<String>, body: &[u8]) -> TaskRunTriggerInput {
     match std::str::from_utf8(body) {
         Ok(text) => TaskRunTriggerInput {
+            task_event: None,
+            scheduled_at: None,
             content_type,
             encoding: TaskRunInputEncoding::Utf8,
             body: text.to_owned(),
         },
         Err(_) => TaskRunTriggerInput {
+            task_event: None,
+            scheduled_at: None,
             content_type,
             encoding: TaskRunInputEncoding::Base64,
             body: base64::engine::general_purpose::STANDARD.encode(body),

@@ -1339,6 +1339,15 @@ pub fn protocol_schema_documents() -> Vec<SchemaDocument> {
         schema_doc!("task_trigger.json", TaskTrigger),
         schema_doc!("task_run.json", TaskRun),
         schema_doc!("task_run_trigger_input.json", TaskRunTriggerInput),
+        schema_doc!("task_subscription_event.json", crate::TaskSubscriptionEvent),
+        schema_doc!(
+            "task_subscription_schedule.json",
+            crate::TaskSubscriptionSchedule
+        ),
+        schema_doc!(
+            "task_subscription_source.json",
+            crate::TaskSubscriptionSource
+        ),
         schema_doc!("task_run_input_encoding.json", TaskRunInputEncoding),
         schema_doc!("task_run_execution.json", TaskRunExecution),
         schema_doc!("task_agent_review_mode.json", TaskAgentReviewMode),

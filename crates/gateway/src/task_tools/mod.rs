@@ -1091,6 +1091,36 @@ impl TaskToolAuthorizationScope {
         }
     }
 
+    async fn authorize_subscription(
+        &self,
+        store: &CrudStore,
+        spec: &TaskTriggerSpec,
+        subscriber: Option<&str>,
+    ) -> Result<(), ToolError> {
+        if let Some(policy) = spec.subscription() {
+            if policy.depends_on_task_ids.len() > 128 {
+                return Err(ToolError::invalid_arguments(
+                    "task event subscriptions support at most 128 sources",
+                ));
+            }
+            for source in &policy.depends_on_task_ids {
+                validate_entity_id(source.clone(), "dependsOnTaskIds")?;
+                if Some(source.as_str()) == subscriber {
+                    return Err(ToolError::invalid_arguments(
+                        "a task cannot subscribe to itself",
+                    ));
+                }
+                self.authorize_task(
+                    store,
+                    source,
+                    crate::authorization::ResourceAction::TaskRead,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn authorize_wait_targets(
         &self,
         store: &CrudStore,
@@ -2335,6 +2365,21 @@ impl TaskToolHandler {
                 .await
                 .map_err(|_| task_tool_authorization_error())?;
         }
+        authorization
+            .authorize_subscription(
+                self.processor.crud_store.as_ref(),
+                &params.trigger.spec,
+                None,
+            )
+            .await?;
+        if params.trigger.spec.subscription().is_some()
+            && create_context
+                .execution_admission
+                .as_ref()
+                .is_none_or(|admission| admission.root_thread_id != authorization.root_thread_id)
+        {
+            return Err(task_tool_authorization_error());
+        }
         if is_webhook_trigger(&params.trigger.spec) {
             // The stable mutation identity survives a failed task commit and a
             // tool retry. Provision outside the serialized task transaction.
@@ -2807,6 +2852,15 @@ impl TaskToolHandler {
             None
         };
         let mut params = self.update_params(input).await?;
+        if let Some(trigger) = &params.trigger {
+            authorization
+                .authorize_subscription(
+                    self.processor.crud_store.as_ref(),
+                    &trigger.spec,
+                    Some(&params.task_id),
+                )
+                .await?;
+        }
         if let Some(policy) = params.delivery_policy.as_mut() {
             crate::task_delivery_policy::resolve_task_delivery_policy(
                 policy,
@@ -3226,6 +3280,13 @@ impl TaskToolHandler {
                 crate::authorization::ResourceAction::TaskScheduleManage,
             )
             .await?;
+        authorization
+            .authorize_subscription(
+                self.processor.crud_store.as_ref(),
+                &params.trigger.spec,
+                Some(&params.task_id),
+            )
+            .await?;
         let cache_key = self.mutation_cache_key(&invocation);
         let _mutation_guard = self.mutation_key_guard(cache_key.as_deref()).await;
         if let Some(output) = self
@@ -3452,8 +3513,9 @@ impl TaskToolHandler {
             task_create_lifecycle_policy(input.background, trigger_kind, input.lifecycle_policy)?;
         let delivery_policy =
             task_create_delivery_policy(input.background, require_review, input.delivery_policy)?;
-        let durable_prompt =
-            requires_durable_agent_prompt(trigger_kind) || is_webhook_trigger(&trigger.spec);
+        let durable_prompt = requires_durable_agent_prompt(trigger_kind)
+            || is_webhook_trigger(&trigger.spec)
+            || trigger.spec.subscription().is_some();
         let instructions = normalize_task_instructions(input.instructions, durable_prompt)?;
         let output_instructions =
             normalize_task_output_instructions(input.output_instructions, durable_prompt)?;
@@ -3741,6 +3803,7 @@ impl TaskToolHandler {
             Some(trigger) => {
                 requires_durable_agent_prompt(trigger.spec.kind())
                     || is_webhook_trigger(&trigger.spec)
+                    || trigger.spec.subscription().is_some()
             }
             None => {
                 self.current_task_requires_durable_prompt(task_id.as_str())
@@ -3806,7 +3869,9 @@ impl TaskToolHandler {
             .await
             .map_err(task_runtime_tool_error)?;
         Ok(response.triggers.last().is_some_and(|trigger| {
-            requires_durable_agent_prompt(trigger.kind()) || is_webhook_trigger(&trigger.spec)
+            requires_durable_agent_prompt(trigger.kind())
+                || is_webhook_trigger(&trigger.spec)
+                || trigger.spec.subscription().is_some()
         }))
     }
 
@@ -4150,7 +4215,8 @@ enum TaskTriggerToolInput {
         /// Optional structured event filter.
         filter: Option<TaskExternalTriggerFilter>,
     },
-    /// Trigger when dependency policy is satisfied.
+    /// Subscribe to worker results with policy.mode=task_events, dependsOnTaskIds,
+    /// and events. Add policy.schedule (interval or cron) for periodic checks.
     Dependency { policy: TaskDependencyTriggerPolicy },
 }
 
@@ -4883,6 +4949,36 @@ fn safe_mutation_recovery() -> ToolRecoveryMetadata {
         can_resume: false,
         max_wall_clock_secs: None,
     }
+}
+
+/// Keep the trigger schema used by turns saved before worker subscriptions.
+pub(crate) fn restore_pre_subscription_catalog(spec: &mut ToolSpec) {
+    let definitions = spec.parameters["$defs"]
+        .as_object_mut()
+        .expect("Task trigger definitions");
+    let policy = definitions
+        .get_mut("TaskDependencyTriggerPolicy")
+        .and_then(|schema| schema["properties"].as_object_mut())
+        .expect("dependency policy properties");
+    policy.remove("events");
+    policy.remove("schedule");
+    let modes = definitions
+        .get_mut("TaskDependencyTriggerMode")
+        .and_then(|schema| schema["enum"].as_array_mut())
+        .expect("dependency policy modes");
+    modes.retain(|mode| mode != "task_events");
+    definitions.remove("TaskSubscriptionEvent");
+    definitions.remove("TaskSubscriptionSchedule");
+
+    let trigger = definitions
+        .get_mut("TaskTriggerToolInput")
+        .and_then(|schema| schema["oneOf"].as_array_mut())
+        .expect("Task trigger variants");
+    let dependency = trigger
+        .iter_mut()
+        .find(|variant| variant["properties"]["kind"]["const"] == "dependency")
+        .expect("dependency trigger variant");
+    dependency["description"] = json!("Trigger when dependency policy is satisfied.");
 }
 
 /// Reconstruct the catalog installed before revision budgets were exposed.
@@ -6006,6 +6102,11 @@ fn task_create_validation_hints(
         hints.push("do_not_call_task_wait_when_waitable_false");
         hints.push("future_run_prompt_must_be_self_contained");
     }
+    if response.trigger.spec.subscription().is_some() {
+        hints.push("task_waits_for_worker_events_or_configured_schedule");
+        hints.push("do_not_call_task_wait_when_waitable_false");
+        hints.push("future_run_prompt_must_be_self_contained");
+    }
     if is_webhook_trigger(&response.trigger.spec) {
         hints.push("webhook_task_waits_for_request");
         hints.push("do_not_call_task_wait_when_waitable_false");
@@ -6054,6 +6155,9 @@ fn task_create_wait_recommendation(response: &TaskCreateResponse, waitable: bool
         return "call_task_wait_for_active_attached_work_before_final_answer";
     }
     match response.trigger.kind() {
+        TaskTriggerKind::Dependency if response.trigger.spec.subscription().is_some() => {
+            "do_not_call_task_wait_confirm_task_event_subscription"
+        }
         TaskTriggerKind::External if is_webhook_trigger(&response.trigger.spec) => {
             "do_not_call_task_wait_confirm_webhook_endpoint"
         }

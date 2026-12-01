@@ -243,6 +243,50 @@ pub async fn claim_execution<C: ConnectionTrait>(
     Ok(new)
 }
 
+pub async fn yield_unstarted_claim<C: ConnectionTrait>(
+    db: &C,
+    run_id: &str,
+    worker_id: &str,
+    now: i64,
+) -> Result<bool> {
+    let now = crate::values::unix_to_datetime(now);
+    let Some(old) = task_run_execution::Entity::find()
+        .filter(task_run_execution::Column::TaskRunId.eq(run_id))
+        .lock_exclusive()
+        .one(db)
+        .await?
+    else {
+        return Ok(false);
+    };
+    if old.worker_id.as_deref() != Some(worker_id)
+        || old.status != "starting"
+        || old.started_at.is_some()
+    {
+        return Ok(false);
+    }
+    let row = task_run_execution::Entity::update_many()
+        .filter(task_run_execution::Column::Id.eq(&old.id))
+        .col_expr(
+            task_run_execution::Column::WorkerId,
+            Expr::value(Option::<String>::None),
+        )
+        .col_expr(
+            task_run_execution::Column::LeaseUntil,
+            Expr::value(Option::<DateTimeWithTimeZone>::None),
+        )
+        .col_expr(
+            task_run_execution::Column::HeartbeatAt,
+            Expr::value(Option::<DateTimeWithTimeZone>::None),
+        )
+        .col_expr(task_run_execution::Column::UpdatedAt, Expr::value(now))
+        .exec_with_returning(db)
+        .await?
+        .pop()
+        .context("paused execution claim disappeared")?;
+    super::task_occurrence_producers::execution_change(db, Some(&old), Some(&row)).await?;
+    Ok(true)
+}
+
 pub async fn mark_execution_running<C: ConnectionTrait>(
     db: &C,
     execution_id: &str,

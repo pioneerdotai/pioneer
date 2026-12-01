@@ -70,6 +70,13 @@
       "type": "integer",
       "format": "int64"
     },
+    "scheduledAt": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int64"
+    },
     "startedAt": {
       "type": [
         "integer",
@@ -79,6 +86,16 @@
     },
     "status": {
       "$ref": "#/$defs/TaskRunStatus"
+    },
+    "taskEvent": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskSubscriptionSource"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "taskId": {
       "type": "string"
@@ -561,6 +578,45 @@
         "blocked",
         "cancelled",
         "timed_out"
+      ]
+    },
+    "TaskSubscriptionEvent": {
+      "type": "string",
+      "enum": [
+        "review_required",
+        "run_succeeded",
+        "run_failed",
+        "run_blocked",
+        "run_cancelled"
+      ]
+    },
+    "TaskSubscriptionSource": {
+      "type": "object",
+      "properties": {
+        "candidateId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event": {
+          "$ref": "#/$defs/TaskSubscriptionEvent"
+        },
+        "eventId": {
+          "type": "string"
+        },
+        "runId": {
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "taskId",
+        "runId",
+        "event",
+        "eventId"
       ]
     }
   }

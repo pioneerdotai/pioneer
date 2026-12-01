@@ -5,8 +5,7 @@ use pioneer_entity::{task as task_entity, task_trigger as trigger_entity};
 use pioneer_postgres_pools::PostgresDatabase;
 use pioneer_protocol::{
     Task, TaskAgendaItem, TaskAgendaParams, TaskAgendaResponse, TaskAgentSpec, TaskDependency,
-    TaskListParams, TaskRun, TaskStatus, TaskTree, TaskTrigger, TaskTriggerKind, TaskTriggerSpec,
-    TaskWriteLock,
+    TaskListParams, TaskRun, TaskStatus, TaskTree, TaskTrigger, TaskTriggerSpec, TaskWriteLock,
 };
 use sea_orm::sea_query::{Alias, Expr, ExprTrait, JoinType, NullOrdering, Order};
 use sea_orm::{
@@ -30,6 +29,12 @@ fn trigger_timezone(spec: &TaskTriggerSpec) -> Option<String> {
     match spec {
         TaskTriggerSpec::ScheduledAt { timezone, .. } => timezone.clone(),
         TaskTriggerSpec::Cron { timezone, .. } => Some(timezone.clone()),
+        TaskTriggerSpec::Dependency { .. } => match spec.subscription()?.schedule.as_ref()? {
+            pioneer_protocol::TaskSubscriptionSchedule::Cron { timezone, .. } => {
+                Some(timezone.clone())
+            }
+            pioneer_protocol::TaskSubscriptionSchedule::Interval { .. } => None,
+        },
         _ => None,
     }
 }
@@ -270,10 +275,7 @@ pub async fn list_task_agenda_scoped(
             next_fire_at: trigger.next_fire_at,
             last_fire_at: trigger.last_fire_at,
             timezone: trigger_timezone(&trigger.spec),
-            recurring: matches!(
-                trigger.kind(),
-                TaskTriggerKind::Interval | TaskTriggerKind::Cron
-            ),
+            recurring: trigger.spec.is_recurring(),
             delivery_mode: task
                 .delivery_policy
                 .as_ref()

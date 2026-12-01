@@ -118,6 +118,7 @@ pub async fn admission_still_current(
     run_number: i64,
     expected_generation: u64,
     manual: bool,
+    subscription: bool,
 ) -> Result<bool> {
     let Some(current_trigger) = task_trigger::find_trigger_by_id(db, &expected_trigger.id).await?
     else {
@@ -125,6 +126,9 @@ pub async fn admission_still_current(
     };
     if current_trigger.task_id != expected_task.id
         || !(current_trigger.status == "active"
+            || (subscription
+                && expected_trigger.status == pioneer_protocol::TaskTriggerStatus::Paused
+                && current_trigger.status == "paused")
             || (manual && current_trigger.status == "exhausted"))
         || (manual
             && current_trigger.status

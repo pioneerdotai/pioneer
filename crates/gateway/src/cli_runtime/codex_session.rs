@@ -1920,6 +1920,66 @@ fn codex_turn_observation_from_snapshot(
     }))
 }
 
+fn codex_initial_task_turn_id(
+    snapshot: &JsonValue,
+    native_thread_id: &str,
+    run_id: &str,
+    frozen_input: &JsonValue,
+) -> Result<Option<String>> {
+    anyhow::ensure!(
+        snapshot.pointer("/thread/id").and_then(JsonValue::as_str) == Some(native_thread_id),
+        "Codex initial Task evidence belongs to a different thread"
+    );
+    let run_line = format!("- run_id: {run_id}");
+    let mut prompts = codex_input_texts(frozen_input).filter(|text| {
+        text.contains("TASK RUN EXECUTION\n") && text.lines().any(|line| line == run_line)
+    });
+    let (Some(prompt), None) = (prompts.next(), prompts.next()) else {
+        return Ok(None);
+    };
+    let turns = snapshot
+        .pointer("/thread/turns")
+        .and_then(JsonValue::as_array)
+        .context("Codex did not return native turns")?;
+    let mut matched = None;
+    for turn in turns {
+        let matches_prompt = turn
+            .get("items")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+            .any(|item| {
+                item.get("type").and_then(JsonValue::as_str) == Some("userMessage")
+                    && item.get("content").is_some_and(|content| {
+                        codex_input_texts(content).any(|text| text == prompt)
+                    })
+            });
+        if matches_prompt {
+            anyhow::ensure!(
+                matched.is_none(),
+                "multiple Codex turns match the initial Task input"
+            );
+            let id = turn
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .filter(|id| !id.is_empty())
+                .context("matched Codex turn has no native ID")?;
+            matched = Some(id.to_owned());
+        }
+    }
+    Ok(matched)
+}
+
+fn codex_input_texts(input: &JsonValue) -> impl Iterator<Item = &str> {
+    input.as_array().into_iter().flatten().filter_map(|item| {
+        if item.get("type").and_then(JsonValue::as_str) == Some("text") {
+            item.get("text").and_then(JsonValue::as_str)
+        } else {
+            None
+        }
+    })
+}
+
 #[async_trait]
 impl CLIAgentRuntimeSession for CodexCLIAgentRuntimeSession {
     fn is_usable(&self) -> bool {
@@ -2133,6 +2193,20 @@ impl CLIAgentRuntimeSession for CodexCLIAgentRuntimeSession {
             .prepare_turn(pioneer_thread_id, pioneer_turn_id)
             .await
             .map(Some)
+    }
+
+    async fn find_initial_task_native_turn(
+        &self,
+        native_thread_id: &str,
+        run_id: &str,
+        frozen_input: &JsonValue,
+    ) -> Result<Option<String>> {
+        let snapshot = self
+            .client
+            .thread_read_raw(native_thread_id, true, self.request_timeout)
+            .await
+            .context("read Codex history for interrupted initial Task request")?;
+        codex_initial_task_turn_id(&snapshot, native_thread_id, run_id, frozen_input)
     }
 
     async fn activate_mcp_turn(
@@ -2522,6 +2596,41 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex, split};
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn initial_task_native_evidence_requires_the_exact_prompt_on_the_expected_thread() {
+        let prompt = "TASK RUN EXECUTION\n- run_id: monitor-run\nTASK EVENT INPUT DATA\ncandidate";
+        let input = json!([{"type":"text","text":prompt}]);
+        let turn = |id, kind, text| {
+            json!({"id":id, "items":[{"type": kind, "content":[
+                {"type":"text","text":text}
+            ]}]})
+        };
+        let mut history = json!({"thread":{"id":"native", "turns": [
+            turn("earlier", "userMessage", "TASK RUN EXECUTION\n- run_id: older"),
+            turn("echo", "agentMessage", prompt),
+        ]}});
+        assert_eq!(
+            codex_initial_task_turn_id(&history, "native", "monitor-run", &input).unwrap(),
+            None
+        );
+        history["thread"]["turns"]
+            .as_array_mut()
+            .unwrap()
+            .push(turn("accepted", "userMessage", prompt));
+        assert_eq!(
+            codex_initial_task_turn_id(&history, "native", "monitor-run", &input)
+                .unwrap()
+                .as_deref(),
+            Some("accepted")
+        );
+        assert!(codex_initial_task_turn_id(&history, "mismatched", "monitor-run", &input).is_err());
+        history["thread"]["turns"]
+            .as_array_mut()
+            .unwrap()
+            .push(turn("duplicate", "userMessage", prompt));
+        assert!(codex_initial_task_turn_id(&history, "native", "monitor-run", &input).is_err());
+    }
 
     struct NeverCalledInvoker;
 

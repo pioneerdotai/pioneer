@@ -10488,3 +10488,6 @@ async fn changing_trigger_preserves_explicit_review_and_the_current_run_snapshot
     .await
     .unwrap();
 }
+
+#[path = "tests_subscriptions.rs"]
+mod subscriptions;

@@ -65,6 +65,15 @@ impl std::fmt::Display for WebhookProgressTerminalRace {
 }
 impl std::error::Error for WebhookProgressTerminalRace {}
 
+#[derive(Debug)]
+struct SubscriptionQueueTerminalRace;
+impl std::fmt::Display for SubscriptionQueueTerminalRace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("task subscription queue changed during terminal preparation")
+    }
+}
+impl std::error::Error for SubscriptionQueueTerminalRace {}
+
 fn conflict<T>(reason: &'static str) -> Result<T> {
     Err(TaskTerminalConflict(reason).into())
 }
@@ -109,9 +118,15 @@ pub struct PreparedTaskTerminalTransition {
     retry_scheduled: bool,
     terminal_turn: Option<TaskRunTurn>,
     reviewed_extraction_failure: bool,
+    require_unstarted: bool,
 }
 
 impl PreparedTaskTerminalTransition {
+    pub fn only_if_unstarted(mut self) -> Self {
+        self.require_unstarted = true;
+        self
+    }
+
     /// Keep a live handle's previously pinned agent attempt authoritative even
     /// if the occurrence was resumed before terminal preparation began.
     pub fn with_pinned_agent_attempt(self, expected: Option<i64>) -> Result<Self> {
@@ -339,6 +354,10 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         let implicit_error = error.is_none();
         if !retry_scheduled && !suppressed {
             let finishing = state.finish_first_run.is_some();
+            let finish_disposal = finishing
+                && response.runs[0].started_at.is_none()
+                && matches!(&terminal, TaskEventPayload::RunCancelled { reason: Some(reason), .. }
+                    if reason == "task finished before this run started");
             let finish_ready = state
                 .finish_runs
                 .as_ref()
@@ -408,15 +427,22 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
                         .as_ref()
                         .and_then(|runs| runs.outcome.as_ref())
                 };
-                events.push(
-                    if matches!(terminal, TaskEventPayload::RunCompleted { .. })
-                        && prior_failure.is_some()
-                    {
-                        crate::finish::outcome_event(&state.task.id, prior_failure, at)?
-                    } else {
-                        outcome
-                    },
-                );
+                events.push(if finish_disposal {
+                    crate::finish::outcome_event(
+                        &state.task.id,
+                        state
+                            .finish_runs
+                            .as_ref()
+                            .and_then(|runs| runs.outcome.as_ref()),
+                        at,
+                    )?
+                } else if matches!(terminal, TaskEventPayload::RunCompleted { .. })
+                    && prior_failure.is_some()
+                {
+                    crate::finish::outcome_event(&state.task.id, prior_failure, at)?
+                } else {
+                    outcome
+                });
             } else if !finishing && let Some(mut trigger) = response.triggers.first().cloned() {
                 // A webhook's trigger facts describe admission, not completion.
                 // Keep them stable while parallel runs independently terminalize;
@@ -441,7 +467,8 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
                 .as_ref()
                 .map(|p| &p.policy)
                 .or(response.task.delivery_policy.as_ref());
-            if !revision_retry_pending
+            if !finish_disposal
+                && !revision_retry_pending
                 && let Some(mut queued) = delivery_for_terminal_run(
                     &response,
                     policy,
@@ -499,6 +526,7 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
             retry_scheduled,
             terminal_turn: None,
             reviewed_extraction_failure: false,
+            require_unstarted: false,
         })
     }
 
@@ -530,17 +558,25 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
                     return Ok((true, false));
                 };
                 blocker.apply(&mut error);
+                let terminal = TaskEventPayload::RunBlocked {
+                    task_id: revision.task_id.clone(),
+                    run_id: revision.run_id.clone(),
+                    error: Some(error),
+                    blocked_at: now,
+                };
                 let mut prepared = self
-                    .prepare_task_terminal_transition(TaskEventPayload::RunBlocked {
-                        task_id: revision.task_id.clone(),
-                        run_id: revision.run_id.clone(),
-                        error: Some(error),
-                        blocked_at: now,
-                    })
+                    .prepare_task_terminal_transition(terminal.clone())
                     .await?;
                 prepared.events.retain(|event| {
                     matches!(event.payload(), TaskEventPayload::DeliveryQueued { .. })
                 });
+                let final_block = task_event::PreparedTaskEvent::prepare_revision_retry_settlement(
+                    terminal,
+                    &revision.turn_id,
+                )?
+                .preflight_idempotency(&self.connection)
+                .await?;
+                prepared.events.insert(0, final_block);
                 prepared.events.extend(
                     prepare_task_events_for_write(
                         &self.connection,
@@ -662,8 +698,10 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         let terminal = prepared.terminal.clone();
         let terminal_turn = prepared.terminal_turn.clone();
         let reviewed_extraction_failure = prepared.reviewed_extraction_failure;
+        let require_unstarted = prepared.require_unstarted;
         let mut prepared = prepared;
         for _ in 0..16 {
+            prepared.require_unstarted = require_unstarted;
             match self
                 .retry_write_on_conflict(|| {
                     self.commit_task_terminal_transition_once(prepared.clone())
@@ -723,6 +761,31 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
                     if !same_after_webhook_progress(&prepared.state, &refreshed.state) {
                         return conflict(
                             "protected terminal facts changed while reloading webhook progress",
+                        );
+                    }
+                    prepared = if let Some(revision) = &terminal_turn {
+                        self.prepare_task_terminal_with_turn(
+                            refreshed,
+                            revision.clone(),
+                            reviewed_extraction_failure,
+                        )
+                        .await?
+                    } else {
+                        refreshed
+                    };
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<SubscriptionQueueTerminalRace>()
+                        .is_some() =>
+                {
+                    let refreshed = self
+                        .prepare_task_terminal_transition(terminal.clone())
+                        .await?;
+                    validate_terminal_policy(&prepared.state, &refreshed.state)?;
+                    if !same_after_subscription_progress(&prepared.state, &refreshed.state) {
+                        return conflict(
+                            "protected terminal facts changed while reloading subscription work",
                         );
                     }
                     prepared = if let Some(revision) = &terminal_turn {
@@ -1043,13 +1106,43 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         // These exact, bounded reads happen BEFORE RunCompleted/Failed/etc.
         // Serialization, random identity allocation and retry calculation have
         // already finished. No provider work or notification runs in this scope.
-        if prepared.reviewed_extraction_failure {
+        if prepared.require_unstarted || prepared.reviewed_extraction_failure {
+            // A guarded start and guarded cancellation share the stream lock.
             // Budget edits and candidate publication use the same stream lock.
             // Take it before reading writer-side transition facts.
             crate::event_log::lock_task(db, &prepared.state.task.id).await?;
         }
         let current =
             load_terminal_state(db, &prepared.state.task.id, &prepared.state.run.id).await?;
+        if prepared.require_unstarted {
+            let removed = matches!(&prepared.terminal, TaskEventPayload::RunCancelled { reason: Some(reason), .. }
+                if reason == crate::subscriptions::SUBSCRIPTION_REMOVED_BEFORE_START);
+            let restored = if removed {
+                let input: Option<pioneer_protocol::TaskRunTriggerInput> =
+                    crate::values::optional_typed_json_from_db(
+                        current.run.trigger_input_json.clone(),
+                    )?;
+                if let Some(source) = input.as_ref().and_then(|input| input.task_event.as_ref()) {
+                    crate::subscriptions::run_still_subscribed(db, &current.run, source).await?
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if restored
+                || current.run.started_at.is_some()
+                || !matches!(current.run.status.as_str(), "queued" | "starting")
+            {
+                return Ok(DeferredTaskTerminalCommitOutcome {
+                    status: TaskTerminalCommitStatus::TaskAlreadyTerminal,
+                    events: Vec::new(),
+                    completed_at: prepared.at,
+                    delivery_id: None,
+                    retry_scheduled: false,
+                });
+            }
+        }
         validate_terminal_policy(&prepared.state, &current)?;
         if prepared.state.finish_first_run != current.finish_first_run
             || (current.finish_first_run.is_some()
@@ -1248,6 +1341,9 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
                 && webhook_progress_is_proven(db, &prepared.state, &current).await?
             {
                 return Err(WebhookProgressTerminalRace.into());
+            }
+            if same_after_subscription_progress(&prepared.state, &current) {
+                return Err(SubscriptionQueueTerminalRace.into());
             }
             return conflict("transition facts changed during preparation");
         }
@@ -1479,6 +1575,47 @@ fn same_after_additional_progress(expected: &TerminalState, current: &TerminalSt
         // A terminal refresh changes only this timestamp.
         before.updated_at = after.updated_at;
     }
+    same_transition_state(&normalized, current)
+}
+
+fn same_after_subscription_progress(expected: &TerminalState, current: &TerminalState) -> bool {
+    let (Some(before), Some(after)) = (&expected.trigger, &current.trigger) else {
+        return false;
+    };
+    let is_subscription =
+        serde_json::from_value::<pioneer_protocol::TaskTriggerSpec>(before.spec_json.clone())
+            .is_ok_and(|spec| spec.subscription().is_some());
+    if !is_subscription
+        || !matches!(before.status.as_str(), "active" | "paused")
+        || current.latest_run_number < expected.latest_run_number
+        || !matches!(
+            expected.task.status.as_str(),
+            "queued" | "running" | "waiting" | "waiting_review" | "scheduled"
+        )
+        || !matches!(
+            current.task.status.as_str(),
+            "queued" | "running" | "waiting" | "waiting_review" | "scheduled"
+        )
+    {
+        return false;
+    }
+    let mut normalized = expected.clone();
+    normalized.latest_run_number = current.latest_run_number;
+    normalized.task.status = current.task.status.clone();
+    let trigger = normalized
+        .trigger
+        .as_mut()
+        .expect("checked subscription trigger");
+    if before.status == "active"
+        && before
+            .next_fire_at
+            .is_some_and(|due| after.last_fire_at.is_some_and(|last| last >= due))
+        && after.next_fire_at > before.next_fire_at
+    {
+        trigger.last_fire_at = after.last_fire_at;
+        trigger.next_fire_at = after.next_fire_at;
+    }
+    trigger.updated_at = after.updated_at;
     same_transition_state(&normalized, current)
 }
 

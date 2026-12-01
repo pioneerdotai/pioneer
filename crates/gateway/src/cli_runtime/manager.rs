@@ -290,6 +290,18 @@ pub(crate) trait CLIAgentRuntimeSession: Send + Sync {
         bail!("CLI runtime session does not support thread resume");
     }
 
+    /// Reattach an initial Task prompt whose provider submission may already
+    /// exist. The exact ID must survive any native resume cleanup.
+    async fn resume_thread_preserving_deferred_turn(
+        &self,
+        _native_thread_id: &str,
+        _params: CLIAgentRuntimeThreadOpenParams,
+        _timeout: Duration,
+        _native_turn_id: &str,
+    ) -> Result<CLIAgentRuntimeThreadOpenSnapshot> {
+        bail!("CLI runtime session does not support resuming a deferred turn");
+    }
+
     async fn start_turn(
         &self,
         params: CLIAgentRuntimeTurnStartParams,
@@ -297,6 +309,48 @@ pub(crate) trait CLIAgentRuntimeSession: Send + Sync {
     ) -> Result<CLIAgentRuntimeTurnStartSnapshot> {
         let _ = (params, timeout);
         bail!("CLI runtime session does not support turn start");
+    }
+
+    fn defers_turn_until_mcp_activation(&self) -> bool {
+        false
+    }
+
+    async fn prepare_deferred_turn(
+        &self,
+        _params: CLIAgentRuntimeTurnStartParams,
+        _timeout: Duration,
+        _native_turn_id: &str,
+    ) -> Result<CLIAgentRuntimeTurnStartSnapshot> {
+        bail!("CLI runtime session does not support deferred turn preparation");
+    }
+
+    async fn activate_deferred_turn(
+        &self,
+        _pioneer_turn_id: &str,
+        _native_thread_id: &str,
+        _native_turn_id: &str,
+        _before_send: futures_util::future::BoxFuture<'_, Result<bool>>,
+    ) -> Result<bool> {
+        bail!("CLI runtime session does not support deferred turn dispatch");
+    }
+
+    async fn has_deferred_turn_submission(
+        &self,
+        _native_thread_id: &str,
+        _native_turn_id: &str,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Positive evidence for a request whose acknowledgement was lost.
+    /// Missing history never authorizes resending the request.
+    async fn find_initial_task_native_turn(
+        &self,
+        _native_thread_id: &str,
+        _run_id: &str,
+        _frozen_input: &JsonValue,
+    ) -> Result<Option<String>> {
+        Ok(None)
     }
 
     async fn prepare_mcp_turn(
