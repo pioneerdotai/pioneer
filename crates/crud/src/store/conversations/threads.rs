@@ -283,6 +283,75 @@ impl CrudStore {
             .await
     }
 
+    pub async fn list_thread_tree_order_keys(
+        &self,
+        workspace_id: &str,
+        principal_id: Option<&PrincipalId>,
+        limit: u64,
+    ) -> Result<Vec<(String, i64)>> {
+        pioneer_crud_conversations::thread_state::list_thread_tree_order_keys(
+            &self.connection,
+            workspace_id,
+            principal_id,
+            limit,
+        )
+        .await
+    }
+
+    pub async fn thread_activity_candidates(
+        &self,
+        workspace: &str,
+        principal: Option<&PrincipalId>,
+        after: Option<&str>,
+        ids: Option<&[String]>,
+    ) -> Result<Vec<(String, Option<i64>)>> {
+        pioneer_crud_access::membership::thread_activity_candidates(
+            &self.connection,
+            workspace,
+            principal,
+            after,
+            ids,
+        )
+        .await
+    }
+
+    pub async fn legacy_thread_activity(
+        &self,
+        workspace: &str,
+        ids: &[String],
+        cutoff: i64,
+    ) -> Result<std::collections::HashMap<String, i64>> {
+        let mut activity = pioneer_crud_conversations::thread_activity::legacy_activity(
+            &self.connection,
+            ids,
+            cutoff,
+        )
+        .await?;
+        let tasks = pioneer_crud_access::task_activity::legacy_task_activity(
+            &self.connection,
+            workspace,
+            ids,
+            cutoff,
+        )
+        .await?;
+        for (root, at) in tasks {
+            activity
+                .entry(root)
+                .and_modify(|previous| *previous = (*previous).max(at))
+                .or_insert(at);
+        }
+        Ok(activity)
+    }
+
+    pub async fn thread_activity_summaries(
+        &self,
+        workspace: &str,
+        ids: &[String],
+    ) -> Result<Vec<Thread>> {
+        pioneer_crud_conversations::thread_activity::summaries(&self.connection, workspace, ids)
+            .await
+    }
+
     /// Ordinary visible conversation candidates for threads_list; ACL is separate.
     /// Does not hydrate turns or change read cursors/subscriptions.
     pub async fn list_thread_read_candidates_page(

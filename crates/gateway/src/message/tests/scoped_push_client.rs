@@ -16,7 +16,7 @@ use pioneer_client::{
 };
 use std::{
     num::NonZeroUsize,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio_tungstenite::tungstenite::Message as SocketMessage;
 
@@ -69,6 +69,29 @@ async fn await_unread(core: &ClientCore, workspace: &str, expected: u64) {
             .changed()
             .await
             .expect("client publication owner alive");
+    }
+}
+
+async fn finish_section_snapshot(
+    packets: &mut mpsc::Receiver<pioneer_protocol::WorkspacePushNotification>,
+    start: &pioneer_protocol::WorkspacePushNotification,
+) -> u64 {
+    let mut revision = start.revision;
+    if start.thread_sections.as_ref().unwrap().snapshot_end {
+        return revision;
+    }
+    loop {
+        let packet = packets.recv().await.expect("section snapshot page");
+        assert!(!packet.snapshot && !packet.resync_required);
+        assert_eq!(packet.epoch, start.epoch);
+        revision += 1;
+        assert_eq!(packet.revision, revision);
+        if packet
+            .thread_sections
+            .is_some_and(|patch| patch.snapshot_end)
+        {
+            return revision;
+        }
     }
 }
 
@@ -339,6 +362,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
         let tree_requests = Arc::new(AtomicUsize::new(0));
         let prefix_requests = Arc::new(AtomicUsize::new(0));
         let push_requests = Arc::new(AtomicUsize::new(0));
+        let allow_tree_hint = Arc::new(AtomicBool::new(false));
         let (packets_tx, mut packets_rx) = mpsc::channel(16);
         let (cursor_tx, mut cursor_rx) = mpsc::channel(16);
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -348,6 +372,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
             let tree_requests = tree_requests.clone();
             let prefix_requests = prefix_requests.clone();
             let push_requests = push_requests.clone();
+            let allow_tree_hint = allow_tree_hint.clone();
             let cancel = cancel.clone();
             let refresh_generation=refresh_generation.clone();
             let renewals=renewals.clone();
@@ -412,7 +437,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
                         frame = outbound_rx.recv() => {
                             let Some(Message::Text(text)) = frame else { break; };
                             let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-                            if hidden_cli_start {
+                            if hidden_cli_start && !allow_tree_hint.load(Ordering::SeqCst) {
                                 assert_ne!(value["method"], events::THREAD_TREE_CHANGED,
                                     "Hidden producers must not fall back to legacy tree hints");
                             }
@@ -500,6 +525,11 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
         };
         assert!(snapshot.snapshot && !snapshot.resync_required);
         assert_eq!(snapshot.indicators.iter().find(|row| row.thread_id == THREAD).unwrap().unread_count, Some(0));
+        let snapshot_revision = finish_section_snapshot(&mut packets_rx, &snapshot).await;
+        let mut initial_sections = core.0.watch_publications();
+        while !core.0.workspace_tree(&workspace).unwrap().snapshot().thread_sections.rows.contains_key(THREAD) {
+            initial_sections.changed().await.expect("initial sections applied");
+        }
         await_unread(&core.0, &workspace, 0).await;
         let baseline_requests = tree_requests.load(Ordering::SeqCst);
         assert!(baseline_requests > 0, "real tree bootstrap reached Gateway");
@@ -515,6 +545,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
             processor.process_request_for_connection(source,&json!({
                 "jsonrpc":"2.0","id":register_source,"method":pioneer_protocol::constants::methods::WORKSPACE_PUSH,
                 "params":pioneer_protocol::WorkspacePushParams {
+                    thread_sections: false,
                     workspace_id:workspace.clone(),epoch:source_epoch.into(),tree:true,inbox:true,
                     thread_ids:vec![THREAD.into(),SECOND_THREAD.into()],run_ids:vec![],inbox_cursor:None,
                 }
@@ -725,8 +756,8 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
             // The eligibility guard must not suppress an unknown Visible ID.
             // Seed canonical persisted metadata without a structural hint, then
             // use the ordinary committed Message producer. The accepted client
-            // must recover membership from tree/list and negotiate a new epoch.
-            stage.set("unknown visible recovery control");
+            // keeps the section epoch alive while the ordinary tree refreshes.
+            stage.set("visible thread entering the ordinary tree");
             const UNSEEN: &str = "T0000000000000000000V";
             const UNSEEN_TURN: &str = "T0000000000000000000W";
             let mut visible = store.get_thread_model(SECOND_THREAD).await.unwrap().unwrap();
@@ -750,15 +781,17 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
             assert_eq!(opened.thread.id, UNSEEN);
             let _ = recv_notification_by_method(&mut source_rx, events::THREAD_STARTED).await;
             assert!(!core.0.workspace_tree(&workspace).unwrap().snapshot().threads_by_id.contains_key(UNSEEN));
+            allow_tree_hint.store(true, Ordering::SeqCst);
             send_epic6_test_message(&processor, source, &mut source_rx, UNSEEN, UNSEEN_TURN,
                 "visible membership recovery control").await;
             loop {
-                let packet = packets_rx.recv().await.expect("unknown Visible producer delivery");
-                assert!(!packet.resync_required);
-                if packet.thread_summaries.iter().any(|patch| patch.thread.id == UNSEEN) {
-                    assert_eq!(packet.epoch, snapshot.epoch);
-                    assert!(packet.indicators.iter().any(|patch| patch.thread_id == UNSEEN
-                        && patch.unread_count == Some(0)));
+                let packet = packets_rx.recv().await.expect("targeted section update");
+                assert_eq!(packet.epoch, snapshot.epoch);
+                assert!(!packet.snapshot && !packet.resync_required);
+                assert!(packet.thread_summaries.iter().all(|patch| patch.thread.id != UNSEEN));
+                if packet.thread_sections.as_ref().is_some_and(|patch| {
+                    patch.upserts.iter().any(|row| row.thread.id == UNSEEN)
+                }) {
                     break;
                 }
             }
@@ -776,7 +809,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
             }
             assert_ne!(recovered.epoch, snapshot.epoch);
             assert!(tree_requests.load(Ordering::SeqCst) > baseline_requests);
-            assert!(prefix_requests.load(Ordering::SeqCst) > baseline_prefix);
+            assert_eq!(prefix_requests.load(Ordering::SeqCst), baseline_prefix);
             assert!(push_requests.load(Ordering::SeqCst) > baseline_push);
             // Retire the adapter before client shutdown drops its socket. A
             // disconnect during the scenario must still fail the adapter task.
@@ -811,7 +844,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
         let completed = packets_rx.recv().await.expect("committed completion push");
         assert!(!completed.snapshot && !completed.resync_required);
         assert_eq!(completed.epoch, snapshot.epoch);
-        assert_eq!(completed.revision, snapshot.revision + 1);
+        assert_eq!(completed.revision, snapshot_revision + 1);
         await_unread(&core.0, &workspace, 1).await;
         assert_eq!(completed.thread_summaries.len(), 2);
         let compact=completed.thread_summaries.iter().find(|patch|patch.thread.id==THREAD).unwrap();
@@ -862,6 +895,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
         let renewed_snapshot=packets_rx.recv().await.expect("renewal re-registration snapshot");
         assert!(renewed_snapshot.snapshot && !renewed_snapshot.resync_required);
         assert_ne!(renewed_snapshot.epoch,completed.epoch);
+        let renewed_snapshot_revision = finish_section_snapshot(&mut packets_rx, &renewed_snapshot).await;
         stage.set("post-renewal completion ingress");
         let renewal_hold=processor.begin_push_mutation(observer,&workspace,true).unwrap();
         send_epic6_test_message(&processor,source,&mut source_rx,THREAD,RENEWED_TURN,"renewed user question").await;
@@ -877,7 +911,7 @@ async fn committed_push_client_fixture(hidden_cli_start: bool) {
         let completed=packets_rx.recv().await.expect("post renewal completion");
         assert!(!completed.snapshot && !completed.resync_required);
         assert_eq!(completed.epoch,renewed_snapshot.epoch);
-        assert_eq!(completed.revision,renewed_snapshot.revision+1);
+        assert_eq!(completed.revision,renewed_snapshot_revision + 1);
         // Renewal and sending another user message do not read the earlier
         // answer. Both completed answers remain unread until the exact read.
         assert_eq!(completed.indicators.iter().find(|row|row.thread_id==THREAD).unwrap().unread_count,Some(2));

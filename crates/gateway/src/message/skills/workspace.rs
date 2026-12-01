@@ -187,6 +187,7 @@ impl MessageProcessor {
                     }
                     WorkspaceError::InvalidWorkspaceId
                     | WorkspaceError::InvalidWorkspaceName
+                    | WorkspaceError::InvalidRecentWindow
                     | WorkspaceError::NoWorkspaceUpdateFields => skills_error(
                         Some(request_id),
                         INVALID_PARAMS_CODE,

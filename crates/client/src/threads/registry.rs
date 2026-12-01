@@ -689,6 +689,15 @@ impl ThreadRegistry {
     ) -> Vec<ClientPublicationDraft> {
         let mut drafts = Vec::new();
         for (index, patch) in threads.iter().enumerate() {
+            let summary = &patch.thread;
+            if !self
+                .directory
+                .threads
+                .get(&summary.id)
+                .is_some_and(|thread| thread.workspace_id == summary.workspace_id)
+            {
+                continue; // An older tree page cannot reinsert a removed row.
+            }
             if let Some(request) = self
                 .stores
                 .get(&patch.thread.id)
@@ -710,7 +719,6 @@ impl ThreadRegistry {
                     });
                 }
             }
-            let summary = &patch.thread;
             if self
                 .stores
                 .get(&summary.id)

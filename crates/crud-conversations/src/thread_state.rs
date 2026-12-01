@@ -1,4 +1,7 @@
 use anyhow::{Context, Result, ensure};
+use pioneer_crud_access::membership::{
+    ordered_visible_workspace_threads, persisted_thread_access_class_from_db,
+};
 use pioneer_entity::{thread, thread_cli_runtime_binding, thread_read_cursor};
 use pioneer_protocol::{PrincipalId, ThreadReadCursor};
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
@@ -234,18 +237,49 @@ pub async fn list_threads_by_workspace<C: ConnectionTrait>(
     workspace_id: &str,
     limit: u64,
 ) -> Result<Vec<thread::Model>> {
-    thread::Entity::find()
-        .filter(thread::Column::WorkspaceId.eq(workspace_id))
-        .filter(thread::Column::SidebarVisibility.eq("visible"))
-        .order_by_desc(thread::Column::UpdatedAt)
-        // Gateway merges this limited page with loaded threads using Rust's
-        // bytewise ID comparison.
-        .order_by_asc(Expr::cust_with_expr(
-            r#"$1 COLLATE "C""#,
-            Expr::col((thread::Entity, thread::Column::Id)),
-        ))
-        .limit(limit)
+    ordered_visible_workspace_threads(workspace_id, None, limit)
         .all(db)
         .await
         .context("failed to list threads by workspace")
+}
+
+/// The same persisted page as the ordinary tree, projected without display
+/// data or the latest Turn. LIMIT applies before skipping undecodable rows.
+pub async fn list_thread_tree_order_keys<C: ConnectionTrait>(
+    db: &C,
+    workspace_id: &str,
+    principal_id: Option<&PrincipalId>,
+    limit: u64,
+) -> Result<Vec<(String, i64)>> {
+    use crate::values::{thread_mode_from_db, thread_origin_kind_from_db, thread_status_from_db};
+    use thread::Column;
+
+    let rows = ordered_visible_workspace_threads(workspace_id, principal_id, limit)
+        .select_only()
+        .columns([
+            Column::Id,
+            Column::UpdatedAt,
+            Column::Mode,
+            Column::Status,
+            Column::OriginKind,
+            Column::AccessClass,
+        ])
+        .into_tuple::<(String, DateTimeWithTimeZone, String, String, String, String)>()
+        .all(db)
+        .await
+        .context("read thread tree order keys")?;
+    let mut keys = Vec::with_capacity(rows.len());
+    for (id, updated_at, mode, status, origin, access_class) in rows {
+        if thread_mode_from_db(&mode).is_none()
+            || thread_status_from_db(&status).is_none()
+            || thread_origin_kind_from_db(&origin).is_none()
+        {
+            continue;
+        }
+        persisted_thread_access_class_from_db(&access_class)?;
+        // The persisted selection orders by the full database timestamp. The
+        // final merge uses the public seconds timestamp, including its ties.
+        keys.push((id, updated_at.timestamp()));
+    }
+    Ok(keys)
 }

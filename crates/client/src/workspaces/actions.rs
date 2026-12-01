@@ -161,6 +161,7 @@ pub fn plan_workspace_rename(
     }
 
     WorkspaceRenamePlan::Request(WorkspaceUpdateParams {
+        recent_window: None,
         workspace_id,
         name: Some(name),
     })
@@ -398,6 +399,7 @@ mod tests {
             name: format!("{id} workspace"),
             is_active,
             is_current,
+            recent_window_hours: None,
             created_at: 1,
             updated_at: 2,
         }
@@ -450,6 +452,7 @@ mod tests {
         assert_eq!(
             plan_workspace_rename("ws_a".to_owned(), "  Next  ", false, Some(&current)),
             WorkspaceRenamePlan::Request(WorkspaceUpdateParams {
+                recent_window: None,
                 workspace_id: "ws_a".to_owned(),
                 name: Some("Next".to_owned()),
             })

@@ -1,3 +1,4 @@
+use anyhow::Context as _;
 use pioneer_crud::{list_active_workspaces_for_principal, workspace_repository};
 use pioneer_entity::workspace;
 use pioneer_postgres_pools::{
@@ -6,7 +7,7 @@ use pioneer_postgres_pools::{
 };
 use pioneer_protocol::Workspace;
 use sea_orm::ConnectionTrait;
-use sea_orm::{ActiveModelTrait, EntityTrait, Set, TransactionTrait};
+use sea_orm::TransactionTrait;
 use std::future::Future;
 use std::sync::{
     Arc,
@@ -17,12 +18,14 @@ use tokio::sync::Notify;
 
 use crate::authorization::{AuthorizedWorkspace, AuthorizedWorkspaceCollection, ResourceAction};
 
+#[cfg(test)]
 pub use workspace_repository::{DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_NAME};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceError {
     InvalidWorkspaceId,
     InvalidWorkspaceName,
+    InvalidRecentWindow,
     NoWorkspaceUpdateFields,
     WorkspaceNotFound(String),
     WorkspaceInactive(String),
@@ -34,6 +37,9 @@ impl std::fmt::Display for WorkspaceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidWorkspaceId => f.write_str("workspace id must not be empty"),
+            Self::InvalidRecentWindow => {
+                f.write_str("recent window must be between 1 and 8760 hours")
+            }
             Self::InvalidWorkspaceName => f.write_str("workspace name must not be empty"),
             Self::NoWorkspaceUpdateFields => {
                 f.write_str("at least one workspace field is required")
@@ -124,7 +130,7 @@ impl WorkspaceManager {
                     workspace_storage_error(error, "failed to query workspaces".to_owned())
                 })?;
 
-            Ok(models.into_iter().map(model_to_workspace).collect())
+            self.project_workspaces(models).await
         })
         .await
     }
@@ -142,15 +148,16 @@ impl WorkspaceManager {
             return self.list_workspaces().await;
         }
         self.run_with_retry(|| async {
-            list_active_workspaces_for_principal(&self.connection, proof.principal_id())
-                .await
-                .map(|models| models.into_iter().map(model_to_workspace).collect())
-                .map_err(|error| {
-                    workspace_storage_error(
-                        error,
-                        "failed to query authorized workspaces".to_owned(),
-                    )
-                })
+            let models =
+                list_active_workspaces_for_principal(&self.connection, proof.principal_id())
+                    .await
+                    .map_err(|error| {
+                        workspace_storage_error(
+                            error,
+                            "failed to query authorized workspaces".to_owned(),
+                        )
+                    })?;
+            self.project_workspaces(models).await
         })
         .await
     }
@@ -186,11 +193,18 @@ impl WorkspaceManager {
                 now,
             )
             .await?;
+            let workspace = if inserted {
+                model_to_workspace(model, None)
+            } else {
+                read_workspace(&transaction, &model.id)
+                    .await?
+                    .context("existing workspace missing during create")?
+            };
             transaction.commit().await?;
-            Ok::<_, anyhow::Error>((model, inserted))
+            Ok::<_, anyhow::Error>((workspace, inserted))
         }
         .await;
-        let (model, inserted) = result.map_err(|error| {
+        let (workspace, inserted) = result.map_err(|error| {
             workspace_storage_error(
                 error,
                 format!("failed to create workspace `{workspace_id}`"),
@@ -199,90 +213,63 @@ impl WorkspaceManager {
         if inserted {
             self.changes.committed();
         }
-        Ok(model_to_workspace(model))
+        Ok(workspace)
     }
 
     pub async fn ensure_default_workspace(&self) -> Result<Workspace, WorkspaceError> {
-        let workspace = self
+        let active = self
             .run_with_retry(|| async {
-                let existing_workspaces = self.list_workspaces().await?;
-                if let Some(workspace) = select_default_workspace(existing_workspaces.as_slice()) {
-                    return Ok(workspace);
-                }
-
-                let inserted = workspace::ActiveModel {
-                    id: Set(DEFAULT_WORKSPACE_ID.to_owned()),
-                    name: Set(DEFAULT_WORKSPACE_NAME.to_owned()),
-                    is_active: Set(true),
-                    is_current: Set(true),
-                    ..Default::default()
-                }
-                .insert(&self.connection)
-                .await;
-
-                match inserted {
-                    Ok(model) => {
-                        self.changes.committed();
-                        Ok(model_to_workspace(model))
-                    }
-                    Err(insert_error) => {
-                        let existing =
-                            workspace::Entity::find_by_id(DEFAULT_WORKSPACE_ID.to_owned())
-                                .one(&self.connection)
-                                .await
-                                .map_err(|error| {
-                                    workspace_storage_error(
-                                        error,
-                                        "failed to query default workspace after insert failure"
-                                            .to_owned(),
-                                    )
-                                })?;
-
-                        let Some(existing) = existing else {
-                            return Err(workspace_storage_error(
-                                insert_error,
-                                "failed to ensure default workspace".to_owned(),
-                            ));
-                        };
-
-                        if existing.is_active && existing.is_current {
-                            return Ok(model_to_workspace(existing));
-                        }
-
-                        let mut active: workspace::ActiveModel = existing.into();
-                        active.name = Set(DEFAULT_WORKSPACE_NAME.to_owned());
-                        active.is_active = Set(true);
-                        active.is_current = Set(true);
-
-                        let updated = active.update(&self.connection).await.map_err(|error| {
-                            workspace_storage_error(
-                                error,
-                                "failed to activate default workspace after insert failure"
-                                    .to_owned(),
-                            )
-                        })?;
-
-                        self.changes.committed();
-                        Ok(model_to_workspace(updated))
-                    }
-                }
+                workspace_repository::find_active_default(&self.connection)
+                    .await
+                    .and_then(|row| row.map(project_workspace).transpose())
+                    .map_err(|error| {
+                        workspace_storage_error(error, "read active default workspace".to_owned())
+                    })
             })
             .await?;
-        pioneer_crud::ensure_pioneer_for_workspace(
-            &self.connection,
-            workspace.id.as_str(),
-            chrono::Utc::now().fixed_offset(),
-        )
-        .await
-        .map_err(|error| {
-            workspace_storage_error(
-                error,
-                format!(
-                    "failed to seed reserved Pioneer identity for workspace `{}`",
-                    workspace.id
-                ),
+        if let Some(workspace) = active {
+            pioneer_crud::ensure_pioneer_for_workspace(
+                &self.connection,
+                &workspace.id,
+                chrono::Utc::now().fixed_offset(),
             )
-        })?;
+            .await
+            .map_err(|error| {
+                workspace_storage_error(
+                    error,
+                    format!(
+                        "failed to seed reserved Pioneer identity for workspace `{}`",
+                        workspace.id
+                    ),
+                )
+            })?;
+            return Ok(workspace);
+        }
+
+        let (workspace, changed) = self
+            .run_with_retry(|| async {
+                let result = async {
+                    let transaction = self.connection.begin().await?;
+                    let (row, changed) = workspace_repository::ensure_default(&transaction).await?;
+                    let workspace = project_workspace(row)?;
+                    pioneer_crud::ensure_pioneer_for_workspace(
+                        &transaction,
+                        &workspace.id,
+                        chrono::Utc::now().fixed_offset(),
+                    )
+                    .await?;
+                    transaction.commit().await?;
+                    Ok::<_, anyhow::Error>((workspace, changed))
+                }
+                .await;
+                result.map_err(|error| {
+                    workspace_storage_error(error, "failed to ensure default workspace".to_owned())
+                })
+            })
+            .await?;
+        if changed {
+            self.changes.committed();
+        }
         Ok(workspace)
     }
 
@@ -299,7 +286,7 @@ impl WorkspaceManager {
             return self.ensure_default_workspace().await.map(Some);
         }
         self.run_with_retry(|| async {
-            let workspaces =
+            let models =
                 list_active_workspaces_for_principal(&self.connection, proof.principal_id())
                     .await
                     .map_err(|error| {
@@ -307,90 +294,110 @@ impl WorkspaceManager {
                             error,
                             "failed to query authorized default workspace".to_owned(),
                         )
-                    })?
-                    .into_iter()
-                    .map(model_to_workspace)
-                    .collect::<Vec<_>>();
+                    })?;
+            let workspaces = self.project_workspaces(models).await?;
             Ok(select_default_workspace(workspaces.as_slice()))
         })
         .await
     }
 
+    #[cfg(test)]
     pub async fn select_workspace(
         &self,
         requested_workspace_id: &str,
         make_current: bool,
     ) -> Result<Workspace, WorkspaceError> {
+        self.select_workspace_with_change(requested_workspace_id, make_current)
+            .await
+            .map(|(workspace, _)| workspace)
+    }
+
+    async fn select_workspace_with_change(
+        &self,
+        requested_workspace_id: &str,
+        make_current: bool,
+    ) -> Result<(Workspace, bool), WorkspaceError> {
+        let workspace_id = normalize_workspace_id(requested_workspace_id)?;
         if !make_current {
             return self
                 .run_with_retry(|| async {
-                    let workspace_id = normalize_workspace_id(requested_workspace_id)?;
-                    let model =
-                        find_active_workspace(&self.connection, workspace_id.as_str()).await?;
-                    Ok(model_to_workspace(model))
+                    let workspace = read_workspace(&self.connection, &workspace_id)
+                        .await
+                        .map_err(|error| {
+                            workspace_storage_error(
+                                error,
+                                format!("failed to query workspace `{workspace_id}`"),
+                            )
+                        })?
+                        .ok_or_else(|| WorkspaceError::WorkspaceNotFound(workspace_id.clone()))?;
+                    if !workspace.is_active {
+                        return Err(WorkspaceError::WorkspaceInactive(workspace.id));
+                    }
+                    Ok((workspace, false))
                 })
                 .await;
         }
 
-        self.run_with_retry(|| async {
-            let workspace_id = normalize_workspace_id(requested_workspace_id)?;
-            let transaction = self.connection.begin().await.map_err(|error| {
-                workspace_storage_error(
-                    error,
-                    "failed to start workspace select transaction".to_owned(),
-                )
-            })?;
-
-            workspace_repository::lock_current_selection(&transaction)
-                .await
-                .map_err(|error| {
-                    workspace_storage_error(error, "lock workspace selection".to_owned())
+        let (workspace, changed) = self
+            .run_with_retry(|| async {
+                let transaction = self.connection.begin().await.map_err(|error| {
+                    workspace_storage_error(
+                        error,
+                        "failed to start workspace select transaction".to_owned(),
+                    )
                 })?;
-            let model = find_active_workspace(&transaction, workspace_id.as_str()).await?;
 
-            if model.is_current {
+                workspace_repository::lock_current_selection(&transaction)
+                    .await
+                    .map_err(|error| {
+                        workspace_storage_error(error, "lock workspace selection".to_owned())
+                    })?;
+                let model = find_active_workspace(&transaction, &workspace_id).await?;
+                let changed = !model.is_current;
+                if changed {
+                    workspace_repository::set_current(
+                        &transaction,
+                        model,
+                        chrono::Utc::now().fixed_offset(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        workspace_storage_error(error, "select workspace".to_owned())
+                    })?;
+                }
+                let workspace = read_workspace(&transaction, &workspace_id)
+                    .await
+                    .map_err(|error| {
+                        workspace_storage_error(error, "read selected workspace".to_owned())
+                    })?
+                    .ok_or_else(|| WorkspaceError::WorkspaceNotFound(workspace_id.clone()))?;
                 transaction.commit().await.map_err(|error| {
                     workspace_storage_error(
                         error,
                         "failed to commit workspace select transaction".to_owned(),
                     )
                 })?;
-                return Ok(model_to_workspace(model));
-            }
-
-            let updated = workspace_repository::set_current(
-                &transaction,
-                model,
-                chrono::Utc::now().fixed_offset(),
-            )
-            .await
-            .map_err(|error| workspace_storage_error(error, "select workspace".to_owned()))?;
-
-            transaction.commit().await.map_err(|error| {
-                workspace_storage_error(
-                    error,
-                    "failed to commit workspace select transaction".to_owned(),
-                )
-            })?;
-
+                Ok((workspace, changed))
+            })
+            .await?;
+        if changed {
             self.changes.committed();
-            Ok(model_to_workspace(updated))
-        })
-        .await
+        }
+        Ok((workspace, changed))
     }
 
     pub(crate) async fn select_authorized_workspace(
         &self,
         proof: &AuthorizedWorkspace,
         requested_make_current: bool,
-    ) -> Result<Workspace, WorkspaceError> {
+    ) -> Result<(Workspace, bool), WorkspaceError> {
         if proof.action() != ResourceAction::WorkspaceRead {
             return Err(WorkspaceError::Internal(
                 "workspace selection authorization proof action mismatch".to_owned(),
             ));
         }
         let make_current = proof.decision().is_absolute() && requested_make_current;
-        self.select_workspace(proof.workspace_id(), make_current)
+        self.select_workspace_with_change(proof.workspace_id(), make_current)
             .await
     }
 
@@ -399,24 +406,106 @@ impl WorkspaceManager {
         requested_workspace_id: &str,
         requested_name: Option<&str>,
     ) -> Result<Workspace, WorkspaceError> {
+        let workspace_id = normalize_workspace_id(requested_workspace_id)?;
+        let name = normalize_workspace_name(requested_name)?
+            .ok_or(WorkspaceError::NoWorkspaceUpdateFields)?;
+        let workspace = self
+            .run_with_retry(|| async {
+                let transaction = self.connection.begin().await.map_err(|error| {
+                    workspace_storage_error(error, "begin workspace rename".to_owned())
+                })?;
+                let model = find_active_workspace(&transaction, &workspace_id).await?;
+                workspace_repository::set_name(
+                    &transaction,
+                    model,
+                    name.clone(),
+                    chrono::Utc::now().fixed_offset(),
+                )
+                .await
+                .map_err(|error| workspace_storage_error(error, "rename workspace".to_owned()))?;
+                let workspace = read_workspace(&transaction, &workspace_id)
+                    .await
+                    .map_err(|error| {
+                        workspace_storage_error(error, "read renamed workspace".to_owned())
+                    })?
+                    .ok_or_else(|| WorkspaceError::WorkspaceNotFound(workspace_id.clone()))?;
+                transaction.commit().await.map_err(|error| {
+                    workspace_storage_error(error, "commit workspace rename".to_owned())
+                })?;
+                Ok(workspace)
+            })
+            .await?;
+        self.changes.committed();
+        Ok(workspace)
+    }
+
+    pub(crate) async fn update_recent_window(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        preference: pioneer_protocol::WorkspaceRecentWindowUpdate,
+    ) -> Result<Workspace, WorkspaceError> {
+        use pioneer_protocol::{MAX_RECENT_WINDOW_HOURS, WorkspaceRecentWindowUpdate};
+        let id = normalize_workspace_id(id)?;
+        let name = normalize_workspace_name(name)?;
+        let hours = match preference {
+            WorkspaceRecentWindowUpdate::Inherit => None,
+            WorkspaceRecentWindowUpdate::Hours { hours }
+                if (1..=MAX_RECENT_WINDOW_HOURS).contains(&hours) =>
+            {
+                Some(hours)
+            }
+            WorkspaceRecentWindowUpdate::Hours { .. } => {
+                return Err(WorkspaceError::InvalidRecentWindow);
+            }
+        };
+
         self.run_with_retry(|| async {
-            let workspace_id = normalize_workspace_id(requested_workspace_id)?;
-            let name = normalize_workspace_name(requested_name)?
-                .ok_or(WorkspaceError::NoWorkspaceUpdateFields)?;
-            let model = find_active_workspace(&self.connection, workspace_id.as_str()).await?;
-            let updated = workspace_repository::set_name(
-                &self.connection,
-                model,
-                name,
+            let transaction = self.connection.begin().await.map_err(|error| {
+                workspace_storage_error(error, "begin workspace update".to_owned())
+            })?;
+            let model = workspace_repository::update_workspace_preferences(
+                &transaction,
+                &id,
+                name.clone(),
+                hours.map(i32::from),
                 chrono::Utc::now().fixed_offset(),
             )
             .await
-            .map_err(|error| workspace_storage_error(error, "rename workspace".to_owned()))?;
-
+            .map_err(|error| {
+                workspace_storage_error(error, "update workspace preferences".to_owned())
+            })?
+            .ok_or_else(|| WorkspaceError::WorkspaceNotFound(id.clone()))?;
+            let workspace = model_to_workspace(model, hours);
+            transaction.commit().await.map_err(|error| {
+                workspace_storage_error(error, "commit workspace update".to_owned())
+            })?;
             self.changes.committed();
-            Ok(model_to_workspace(updated))
+            Ok(workspace)
         })
         .await
+    }
+
+    async fn project_workspaces(
+        &self,
+        models: Vec<workspace::Model>,
+    ) -> Result<Vec<Workspace>, WorkspaceError> {
+        let ids = models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect::<Vec<_>>();
+        let mut overrides = workspace_repository::recent_window_overrides(&self.connection, &ids)
+            .await
+            .map_err(|error| {
+                workspace_storage_error(error, "read workspace preferences".to_owned())
+            })?;
+        Ok(models
+            .into_iter()
+            .map(|model| {
+                let hours = overrides.remove(&model.id);
+                model_to_workspace(model, hours)
+            })
+            .collect())
     }
 
     async fn run_with_retry<T, F, Fut>(&self, operation: F) -> Result<T, WorkspaceError>
@@ -487,12 +576,27 @@ fn normalize_workspace_name(value: Option<&str>) -> Result<Option<String>, Works
     Ok(Some(trimmed.to_owned()))
 }
 
-fn model_to_workspace(model: workspace::Model) -> Workspace {
+async fn read_workspace<C: ConnectionTrait>(db: &C, id: &str) -> anyhow::Result<Option<Workspace>> {
+    workspace_repository::find_with_recent_window(db, id)
+        .await?
+        .map(project_workspace)
+        .transpose()
+}
+
+fn project_workspace(
+    row: workspace_repository::WorkspaceWithRecentWindow,
+) -> anyhow::Result<Workspace> {
+    let hours = row.recent_window_hours.map(u16::try_from).transpose()?;
+    Ok(model_to_workspace(row.model, hours))
+}
+
+fn model_to_workspace(model: workspace::Model, recent_window_hours: Option<u16>) -> Workspace {
     Workspace {
         id: model.id,
         name: model.name,
         is_active: model.is_active,
         is_current: model.is_current,
+        recent_window_hours,
         created_at: model.created_at.timestamp(),
         updated_at: model.updated_at.timestamp(),
     }
@@ -702,6 +806,47 @@ mod tests {
             assert_eq!(first.id, requested_id);
             assert_eq!(second.id, requested_id);
             assert_eq!(second.name, "Workspace A");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_write_responses_use_the_writer_when_the_reader_is_closed() {
+        use pioneer_postgres_pools::PostgresDatabase;
+        use pioneer_protocol::WorkspaceRecentWindowUpdate;
+
+        pioneer_postgres_test::with_database(async |test_database| {
+            let setup = setup_workspace_manager(test_database).await;
+            insert_workspace(&setup, &workspace_id(26), true, true).await;
+            let reader = test_database.connect_read_only().await?;
+            let manager = WorkspaceManager::new(PostgresDatabase::new(
+                reader.clone(),
+                test_database.connection().clone(),
+            ));
+            reader.close().await?;
+            let id = workspace_id(27);
+            let created = manager.create_workspace(&id, Some("Original")).await?;
+            assert_eq!(created.recent_window_hours, None);
+            assert!(!created.is_current);
+            manager
+                .update_recent_window(&id, None, WorkspaceRecentWindowUpdate::Hours { hours: 96 })
+                .await?;
+            let existing = manager.create_workspace(&id, Some("Ignored")).await?;
+            assert_eq!(existing.name, "Original");
+            assert_eq!(existing.recent_window_hours, Some(96));
+
+            let renamed = manager.update_workspace(&id, Some("Renamed")).await?;
+            assert_eq!(renamed.name, "Renamed");
+            assert_eq!(renamed.recent_window_hours, Some(96));
+            let (selected, changed) = manager.select_workspace_with_change(&id, true).await?;
+            assert!(changed && selected.is_current);
+            assert_eq!(selected.name, "Renamed");
+            assert_eq!(selected.recent_window_hours, Some(96));
+            let (selected_again, changed) = manager.select_workspace_with_change(&id, true).await?;
+            assert!(!changed);
+            assert_eq!(selected_again, selected);
             Ok(())
         })
         .await
@@ -924,6 +1069,38 @@ mod tests {
                 .await
                 .expect("workspace list should succeed");
             assert_eq!(rows.len(), 2);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ensure_default_preserves_the_existing_override_on_reactivation() {
+        use pioneer_protocol::WorkspaceRecentWindowUpdate;
+
+        pioneer_postgres_test::with_database(async |test_database| {
+            let manager = setup_workspace_manager(test_database).await;
+            let id = super::DEFAULT_WORKSPACE_ID;
+            insert_workspace(&manager, id, true, true).await;
+            manager
+                .update_recent_window(&id, None, WorkspaceRecentWindowUpdate::Hours { hours: 96 })
+                .await?;
+            workspace::ActiveModel {
+                id: Set(id.to_owned()),
+                is_active: Set(false),
+                is_current: Set(false),
+                ..Default::default()
+            }
+            .update(&manager.connection)
+            .await?;
+
+            let reactivated = manager.ensure_default_workspace().await?;
+            assert_eq!(reactivated.id, id);
+            assert_eq!(reactivated.name, super::DEFAULT_WORKSPACE_NAME);
+            assert!(reactivated.is_active && reactivated.is_current);
+            assert_eq!(reactivated.recent_window_hours, Some(96));
+            assert_eq!(manager.ensure_default_workspace().await?, reactivated);
             Ok(())
         })
         .await

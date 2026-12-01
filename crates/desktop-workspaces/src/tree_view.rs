@@ -93,6 +93,7 @@ actions!(
 #[derive(Clone, PartialEq, Eq)]
 struct SidebarRowInputs {
     depth: usize,
+    section_header_gap: bool,
     title: Option<String>,
     unread_count: u64,
     can_manage_workspace: bool,
@@ -210,6 +211,11 @@ impl Render for SidebarRowView {
         let can_manage_workspace = self.inputs.can_manage_workspace;
         let root_agents_doc_active = self.inputs.agents_doc_active;
         let root_agents_doc_edit_menu_label = self.inputs.agents_doc_edit_action;
+        if let Some(title) = section_header_title(item_id) {
+            return sidebar_header_row(self.inputs.section_header_gap)
+                .child(sidebar_header_title(title))
+                .into_any_element();
+        }
         match parse_sidebar_tree_node_key(item_id) {
             SidebarTreeNodeKey::ThreadsHeader => {
                 let create_folder_listener =
@@ -233,12 +239,9 @@ impl Render for SidebarRowView {
                     },
                 );
 
-                h_flex()
+                sidebar_header_row(self.inputs.section_header_gap)
                     .id(format!("thread-tree-root-{item_id}"))
-                    .w_full()
-                    .h(px(TREE_ROW_HEIGHT_PX))
                     .justify_between()
-                    .items_center()
                     .when(can_manage_workspace, |this| {
                         this.on_action(root_edit_agents_doc_action_listener)
                             .on_action(root_remove_agents_doc_action_listener)
@@ -276,14 +279,7 @@ impl Render for SidebarRowView {
                             }
                         }
                     })
-                    .child(
-                        h_flex()
-                            .pl_4()
-                            .text_xs()
-                            .font_medium()
-                            .opacity(0.6)
-                            .child(t!("sidebar.title.threads").to_string()),
-                    )
+                    .child(sidebar_header_title(t!("sidebar.title.threads").to_string()))
                     .when(can_manage_workspace, |this| {
                         this.child(
                             h_flex().pr_2().items_center().child(
@@ -324,12 +320,11 @@ impl Render for SidebarRowView {
                         thread_id: row.thread_id.clone(),
                     },
                 };
+                let selected_node = item_id.to_owned();
                 let open_listener =
                     self.owner
                         .listener(false, move |view, _: &ClickEvent, window, cx| {
-                            view.set_thread_tree_selected_node_id(Some(thread_node_key(
-                                thread_id_for_click.as_str(),
-                            )));
+                            view.set_thread_tree_selected_node_id(Some(selected_node.clone()));
                             view.open_thread_from_sidebar(thread_id_for_click.clone(), window, cx);
                             cx.notify();
                         });
@@ -819,9 +814,31 @@ impl ThreadSidebarView {
             if force_structure || structure != self.tree_structure {
                 self.tree_structure = structure;
                 self.thread_tree_state.update(cx, |state, cx| {
-                    // set_items clears selection/context targeting. Metadata-only
-                    // publications must keep the retained tree untouched.
+                    let scroll = state.scroll_handle().0.borrow().base_handle.clone();
+                    let mut offset = scroll.offset();
+                    let scroll_top = -f32::from(offset.y);
+                    let first_visible = (scroll_top / TREE_ROW_HEIGHT_PX) as usize;
+                    let viewport_rows =
+                        (f32::from(scroll.bounds().size.height) / TREE_ROW_HEIGHT_PX).ceil() as usize;
+                    let anchors = if !force_structure && scroll_top > 0. {
+                        (first_visible..)
+                            .take(viewport_rows + 1)
+                            .map_while(|index| {
+                                state.entry(index).map(|row| (index, row.item().id.clone()))
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    };
                     state.set_items(model.items, cx);
+                    if let Some((before, after)) = anchors.into_iter().find_map(|(before, id)| {
+                        state.index_of(&id).map(|after| (before, after))
+                    }) {
+                        offset.y = px((f32::from(offset.y)
+                            + (before as f32 - after as f32) * TREE_ROW_HEIGHT_PX)
+                            .min(0.));
+                        scroll.set_offset(offset);
+                    }
                 });
                 self.sync_sidebar_tree_selection(cx);
             } else if selection_changed {
@@ -845,10 +862,15 @@ impl ThreadSidebarView {
         self.retained_sidebar_rows
             .retain(|id, _| live_ids.contains(id.as_str()));
         let capabilities = self.principal_presentation_capabilities();
+        // Give every heading the same baseline within its uniform list slot.
+        let has_sections = self.tree_structure.iter().any(|(id, ..)| is_section_header(id));
         for (node_id, depth, _, _) in &self.tree_structure {
             let key = parse_sidebar_tree_node_key(node_id);
+            let section_header_gap = has_sections
+                && (is_section_header(node_id) || matches!(key, SidebarTreeNodeKey::ThreadsHeader));
             let mut inputs = SidebarRowInputs {
                 depth: *depth,
+                section_header_gap,
                 title: None,
                 unread_count: 0,
                 can_manage_workspace: false,
@@ -874,7 +896,16 @@ impl ThreadSidebarView {
                     }
                 }
                 SidebarTreeNodeKey::Thread(id) => {
-                    if let Some(row) = self.prepared_sidebar.rows.get(id) {
+                    if node_id.starts_with("section:") {
+                        if let Some(row) = self
+                            .input
+                            .as_ref()
+                            .and_then(|input| input.snapshot().thread_sections.rows.get(id))
+                        {
+                            inputs.title = thread_display_title(&row.thread);
+                            inputs.unread_count = row.unread_count;
+                        }
+                    } else if let Some(row) = self.prepared_sidebar.rows.get(id) {
                         inputs.title = row.title.clone();
                         inputs.unread_count = row.unread_count;
                     } else {
@@ -995,6 +1026,19 @@ impl ThreadSidebarView {
                     .iter()
                     .map(|id| thread_node_key(id)),
             );
+            let sections = &input.snapshot().thread_sections;
+            for (section, ids) in sidebar_sections(sections) {
+                active_nodes.extend(
+                    ids.iter()
+                        .filter(|id| {
+                            sections
+                                .rows
+                                .get(*id)
+                                .is_some_and(|row| row.has_running_tasks)
+                        })
+                        .map(|id| section_thread_key(section, id)),
+                );
+            }
             active_nodes.extend(
                 input
                     .snapshot()
@@ -1013,23 +1057,37 @@ impl ThreadSidebarView {
     }
 
     fn sync_sidebar_tree_selection(&mut self, cx: &mut Context<Self>) {
-        let selected_ix = if matches!(
-            self.main_content_view(),
-            MainContentView::Threads | MainContentView::AgentsDoc
-        ) {
-            let selected_node_id = if self.main_content_view() == MainContentView::AgentsDoc {
-                self.selected_thread_tree_node_id().map(str::to_owned)
-            } else if let Some(navigation) = self.active_task_thread_navigation() {
-                Some(thread_node_key(navigation.parent_thread_id()))
-            } else {
-                self.current_active_thread_id()
-                    .map(thread_node_key)
-                    .or_else(|| self.selected_thread_tree_node_id().map(str::to_owned))
-            };
-            selected_node_id
-                .and_then(|node_id| self.thread_tree_state.read(cx).index_of(&node_id.into()))
-        } else {
-            None
+        let state = self.thread_tree_state.read(cx);
+        let selected = self.selected_thread_tree_node_id();
+        let index_of = |id: &str| state.index_of(&id.to_owned().into());
+        let selected_ix = match self.main_content_view() {
+            MainContentView::AgentsDoc => selected.and_then(index_of),
+            MainContentView::Threads => {
+                if let Some(navigation) = self.active_task_thread_navigation() {
+                    index_of(&thread_node_key(navigation.parent_thread_id()))
+                } else if let Some(active) = self.current_active_thread_id() {
+                    let clicked_row = selected.filter(|row| {
+                        matches!(parse_sidebar_tree_node_key(row), SidebarTreeNodeKey::Thread(id) if id == active)
+                    });
+                    let section_index = |section| index_of(&section_thread_key(section, active));
+                    clicked_row
+                        .and_then(index_of)
+                        .or_else(|| section_index("recent"))
+                        .or_else(|| index_of(&thread_node_key(active)))
+                        .or_else(|| {
+                            // Threads outside the tree can still be opened from a section.
+                            if clicked_row
+                                .is_some_and(|row| row.starts_with("section:need-attention:"))
+                            {
+                                return None;
+                            }
+                            section_index("need-attention").or_else(|| section_index("working"))
+                        })
+                } else {
+                    selected.and_then(index_of)
+                }
+            }
+            MainContentView::Other => None,
         };
         self.thread_tree_state.update(cx, |state, cx| {
             if state.selected_index() != selected_ix {
@@ -1098,7 +1156,8 @@ impl ThreadSidebarView {
                     if matches!(
                         parse_sidebar_tree_node_key(item_id),
                         SidebarTreeNodeKey::ThreadsHeader
-                    ) {
+                    ) || is_section_header(item_id)
+                    {
                         item.px_0()
                     } else {
                         item.px_2()
@@ -1317,14 +1376,37 @@ impl ThreadSidebarView {
                     .collect(),
             },
         );
-        let items = client_model
-            .items
-            .iter()
-            .map(gpui_tree_item_from_sidebar_item)
-            .collect();
+        let mut items = Vec::new();
+        let mut visible_node_ids = Vec::new();
+        if let Some(input) = self
+            .input
+            .as_ref()
+            .filter(|input| input.snapshot().workspace_id == workspace_id)
+        {
+            for (section, ids) in sidebar_sections(&input.snapshot().thread_sections) {
+                if ids.is_empty() {
+                    continue;
+                }
+                let header = format!("section:{section}");
+                items.push(TreeItem::new(header.clone(), "").disabled(true));
+                visible_node_ids.push(header);
+                for id in ids {
+                    let node = section_thread_key(section, id);
+                    items.push(TreeItem::new(node.clone(), ""));
+                    visible_node_ids.push(node);
+                }
+            }
+        }
+        items.extend(
+            client_model
+                .items
+                .iter()
+                .map(gpui_tree_item_from_sidebar_item),
+        );
+        visible_node_ids.extend(client_model.visible_node_ids);
         SidebarTreeModel {
             items,
-            visible_node_ids: client_model.visible_node_ids,
+            visible_node_ids,
         }
     }
 }
@@ -1340,6 +1422,7 @@ fn sidebar_tree_source_changed(
     let before = before.snapshot();
     let after = after.snapshot();
     before.workspace_id != after.workspace_id
+        || sidebar_sections(&before.thread_sections) != sidebar_sections(&after.thread_sections)
         || before.thread_ids_by_folder_id != after.thread_ids_by_folder_id
         || before.folders_by_id.len() != after.folders_by_id.len()
         || before.folders_by_id.iter().any(|(id, folder)| {
@@ -1456,7 +1539,57 @@ fn tree_depth_guides(depth: usize, cx: &mut App) -> AnyElement {
     guides.into_any_element()
 }
 
+fn sidebar_sections(
+    sections: &pioneer_client::workspaces::thread_sections::ThreadSections,
+) -> [(&'static str, &[String]); 3] {
+    [
+        ("need-attention", &sections.need_attention),
+        ("working", &sections.working),
+        ("recent", &sections.recent),
+    ]
+}
+
+fn sidebar_header_row(with_sections: bool) -> Div {
+    h_flex()
+        .w_full()
+        .h(px(TREE_ROW_HEIGHT_PX))
+        .items_center()
+        .when(with_sections, |header| header.pt_2())
+}
+
+fn sidebar_header_title(title: String) -> Div {
+    h_flex()
+        .pl_4()
+        .text_xs()
+        .font_medium()
+        .opacity(0.6)
+        .child(title)
+}
+
+fn is_section_header(id: &str) -> bool {
+    matches!(id, "section:need-attention" | "section:working" | "section:recent")
+}
+
+fn section_header_title(id: &str) -> Option<String> {
+    Some(match id {
+        "section:need-attention" => t!("sidebar.title.need_attention").to_string(),
+        "section:working" => t!("sidebar.title.working").to_string(),
+        "section:recent" => t!("sidebar.title.recent").to_string(),
+        _ => return None,
+    })
+}
+
+fn section_thread_key(section: &str, id: &str) -> String {
+    format!("section:{section}:{id}")
+}
+
 fn parse_sidebar_tree_node_key(value: &str) -> SidebarTreeNodeKey<'_> {
+    if let Some((_, id)) = value
+        .strip_prefix("section:")
+        .and_then(|key| key.split_once(':'))
+    {
+        return SidebarTreeNodeKey::Thread(id);
+    }
     client_thread_tree::parse_sidebar_tree_node_id(value)
 }
 
@@ -1509,9 +1642,66 @@ fn tree_structure(items: &[TreeItem], depth: usize, output: &mut Vec<(String, us
 
 #[cfg(test)]
 mod tests {
-    use super::{ThreadSidebarView, thread_node_key};
+    use super::{ThreadSidebarView, section_thread_key, thread_node_key};
     use gpui_kit::{AppContext, TestAppContext};
     use std::sync::Arc;
+
+    #[gpui_kit::test]
+    fn selection_follows_thread_from_need_attention_to_recent(cx: &mut TestAppContext) {
+        use pioneer_client::workspaces::directory::ThreadTreePublication;
+
+        cx.update(gpui_kit::init);
+        let core = Arc::new(pioneer_client::core::ClientCore::new());
+        let thread = serde_json::from_value(serde_json::json!({
+            "id":"a","workspace_id":"w","name":"Alpha","preview":"","mode":"Chat",
+            "model":"m","model_provider":"p","created_at":1,"updated_at":1,
+            "status":"Idle","turns":[]
+        }))
+        .unwrap();
+        core.upsert_thread(thread);
+        core.open_workspace_thread("w".into(), Some("a".into()), None);
+        let base = core.workspace_tree("w").unwrap();
+        let config = crate::context_tests::config(core, Default::default());
+        let sidebar = cx.new(|cx| ThreadSidebarView::new(config, cx));
+        let tree = sidebar.read_with(cx, |sidebar, _| sidebar.thread_tree_state.clone());
+        let attention = section_thread_key("need-attention", "a");
+        let recent = section_thread_key("recent", "a");
+        let ordinary = thread_node_key("a");
+
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_thread_tree_selected_node_id(Some(attention.clone()));
+            let mut snapshot = base.snapshot().clone();
+            for (revision, needs_attention, is_recent, working, expected) in [
+                (1, true, false, false, &attention),
+                (2, false, true, false, &recent),
+                (3, false, false, true, &ordinary),
+                (4, false, true, false, &recent),
+            ] {
+                if revision == 4 {
+                    sidebar.set_thread_tree_selected_node_id(None);
+                }
+                snapshot.thread_sections.need_attention =
+                    needs_attention.then(|| "a".into()).into_iter().collect();
+                snapshot.thread_sections.recent =
+                    is_recent.then(|| "a".into()).into_iter().collect();
+                snapshot.thread_sections.working =
+                    working.then(|| "a".into()).into_iter().collect();
+                let publication: ThreadTreePublication =
+                    serde_json::from_value(serde_json::json!({
+                        "revision":revision,"snapshot":snapshot,
+                        "changes":{"changed":[],"removed":[],"reordered_folders":[]},
+                        "loading":false,"error":null
+                    }))
+                    .unwrap();
+                sidebar.input = Some(Arc::new(publication));
+                sidebar.refresh_sidebar_tree_state(false, false, cx);
+                assert_eq!(
+                    tree.read(cx).selected_item().unwrap().id.as_ref(),
+                    expected.as_str()
+                );
+            }
+        });
+    }
 
     #[gpui_kit::test]
     fn indicator_frames_reuse_row_content_and_tree_changes_remain_live(cx: &mut TestAppContext) {

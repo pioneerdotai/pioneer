@@ -8,7 +8,11 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use std::{cell::RefCell, rc::Rc};
+use pioneer_client::workspaces::{MAX_RECENT_WINDOW_HOURS, WorkspaceRecentWindowUpdate};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 impl ThreadSidebarView {
     pub(crate) fn open_rename_workspace_dialog(
@@ -35,6 +39,17 @@ impl ThreadSidebarView {
         name_input_state.update(cx, |state, cx| {
             state.set_value(workspace.name.clone(), window, cx);
         });
+        let recent_input_state = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("workspace.dialog.recent_window_inherit").to_string())
+        });
+        let initial_recent = workspace
+            .recent_window_hours
+            .map(|hours| hours.to_string())
+            .unwrap_or_default();
+        recent_input_state.update(cx, |state, cx| {
+            state.set_value(initial_recent.clone(), window, cx)
+        });
         let desktop_entity = cx.weak_entity();
         let field_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let initial_name = workspace.name.trim().to_owned();
@@ -43,6 +58,8 @@ impl ThreadSidebarView {
             let desktop_entity = desktop_entity.clone();
             let name_input_state = name_input_state.clone();
             let field_error = field_error.clone();
+            let recent_input_state = recent_input_state.clone();
+            let initial_recent = initial_recent.clone();
             let workspace_id = workspace_id.clone();
 
             move |cx| {
@@ -52,9 +69,28 @@ impl ThreadSidebarView {
                     return false;
                 }
 
+                let recent = recent_input_state.read(cx).value().trim().to_owned();
+                let recent_window = if recent == initial_recent {
+                    None
+                } else if recent.is_empty() {
+                    Some(WorkspaceRecentWindowUpdate::Inherit)
+                } else if let Ok(hours) = recent.parse::<u16>()
+                    && (1..=MAX_RECENT_WINDOW_HOURS).contains(&hours)
+                {
+                    Some(WorkspaceRecentWindowUpdate::Hours { hours })
+                } else {
+                    *field_error.borrow_mut() =
+                        Some(t!("workspace.dialog.recent_window_invalid").to_string());
+                    return false;
+                };
                 *field_error.borrow_mut() = None;
                 let error = desktop_entity.update(cx, |view, cx| {
-                    if view.rename_workspace_from_dialog(workspace_id.clone(), name.clone(), cx) {
+                    if view.rename_workspace_from_dialog(
+                        workspace_id.clone(),
+                        name.clone(),
+                        recent_window,
+                        cx,
+                    ) {
                         None
                     } else {
                         view.workspaces_error()
@@ -72,11 +108,16 @@ impl ThreadSidebarView {
             }
         });
 
+        let focused = Cell::new(false);
         (self.rename_workspace_dialog)(
             Rc::new(move |dialog, window, cx| {
-                name_input_state.update(cx, |state, cx| state.focus(window, cx));
+                if !focused.replace(true) {
+                    name_input_state.update(cx, |state, cx| state.focus(window, cx));
+                }
                 let current_name = name_input_state.read(cx).value().trim().to_owned();
-                let can_submit = !current_name.is_empty() && current_name != initial_name;
+                let can_submit = !current_name.is_empty()
+                    && (current_name != initial_name
+                        || recent_input_state.read(cx).value().trim() != initial_recent);
                 let field_error_message = field_error.borrow().clone();
 
                 dialog
@@ -138,6 +179,14 @@ impl ThreadSidebarView {
                                         field()
                                             .label(t!("workspace.dialog.name_label").to_string())
                                             .child(Input::new(&name_input_state).min_w_0()),
+                                    )
+                                    .child(
+                                        field()
+                                            .label(
+                                                t!("workspace.dialog.recent_window_hours")
+                                                    .to_string(),
+                                            )
+                                            .child(Input::new(&recent_input_state).min_w_0()),
                                     )
                                     .when_some(field_error_message, |this, error| {
                                         this.child(

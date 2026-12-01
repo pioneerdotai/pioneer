@@ -213,6 +213,7 @@ mod tests {
             name: format!("{id} workspace"),
             is_active,
             is_current,
+            recent_window_hours: None,
             created_at: 1,
             updated_at: 2,
         }

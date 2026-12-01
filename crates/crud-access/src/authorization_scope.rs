@@ -951,31 +951,50 @@ pub async fn resolve_persisted_capability_authorization_scope<C: ConnectionTrait
     }))
 }
 
-/// Thin workspace discovery. The cursor is taken before scope filtering, so a
-/// page of inaccessible or malformed tasks cannot stop discovery prematurely.
+/// Discover only matching canonical roots before taking a delta page.
 async fn list_running_task_ids<C: ConnectionTrait>(
     db: &C,
     workspace_id: &str,
+    roots: Option<&[String]>,
     after_task_id: &str,
 ) -> Result<Vec<String>> {
+    use crate::task_scope::TaskScopeAlias as Scope;
     use sea_orm::sea_query::{Expr, ExprTrait, Order, Query};
-    let query = Query::select()
+    let matching_id = Expr::col((task_run::Entity, task_run::Column::TaskId));
+    let mut query = if let Some(roots) = roots {
+        let tasks = task_scope_query(
+            Query::select()
+                .from_as(task::Entity, Scope::Task)
+                .to_owned(),
+        )
+        .column((Scope::Task, task::Column::Id))
+        .and_where(Expr::col((Scope::Task, task::Column::WorkspaceId)).eq(workspace_id))
+        .and_where(Expr::col((Scope::Thread, thread::Column::Id)).is_in(roots.iter().cloned()))
+        .to_owned();
+        Query::select()
+            .from(task_run::Entity)
+            .and_where(matching_id.clone().in_subquery(tasks))
+            .to_owned()
+    } else {
+        Query::select()
+            .from(task_run::Entity)
+            .cross_join(task::Entity.table_ref())
+            .and_where(
+                Expr::col((task::Entity, task::Column::Id))
+                    .equals((task_run::Entity, task_run::Column::TaskId)),
+            )
+            .and_where(Expr::col((task::Entity, task::Column::WorkspaceId)).eq(workspace_id))
+            .to_owned()
+    };
+    query
         .distinct()
         .column((task_run::Entity, task_run::Column::TaskId))
-        .from(task_run::Entity)
-        .cross_join(task::Entity.table_ref())
-        .and_where(
-            Expr::col((task::Entity, task::Column::Id))
-                .equals((task_run::Entity, task_run::Column::TaskId)),
-        )
-        .and_where(Expr::col((task::Entity, task::Column::WorkspaceId)).eq(workspace_id))
         .and_where(
             Expr::col((task_run::Entity, task_run::Column::Status)).is_in(["starting", "running"]),
         )
-        .and_where(Expr::col((task_run::Entity, task_run::Column::TaskId)).gt(after_task_id))
+        .and_where(matching_id.gt(after_task_id))
         .order_by((task_run::Entity, task_run::Column::TaskId), Order::Asc)
-        .limit(512)
-        .to_owned();
+        .limit(512);
     db.query_all(&query)
         .await?
         .into_iter()
@@ -992,14 +1011,31 @@ pub async fn list_running_task_scopes<C: ConnectionTrait>(
     principal_id: &PrincipalId,
     after_task_id: &str,
 ) -> Result<RunningTaskScopePage> {
-    if thread_ids.is_empty() {
+    list_running_task_root_scopes(
+        db,
+        workspace_id,
+        Some(thread_ids),
+        principal_id,
+        after_task_id,
+    )
+    .await
+}
+
+pub async fn list_running_task_root_scopes<C: ConnectionTrait>(
+    db: &C,
+    workspace_id: &str,
+    thread_ids: Option<&[String]>,
+    principal_id: &PrincipalId,
+    after_task_id: &str,
+) -> Result<RunningTaskScopePage> {
+    if thread_ids.is_some_and(<[String]>::is_empty) {
         return Ok(RunningTaskScopePage::default());
     }
     anyhow::ensure!(
-        thread_ids.len() <= 500,
+        thread_ids.is_none_or(|ids| ids.len() <= 500),
         "task activity candidate batch exceeds tree limit"
     );
-    let ids = list_running_task_ids(db, workspace_id, after_task_id).await?;
+    let ids = list_running_task_ids(db, workspace_id, thread_ids, after_task_id).await?;
     let mut page = RunningTaskScopePage {
         after_task_id: ids.last().cloned(),
         scopes: Vec::new(),
@@ -1020,7 +1056,7 @@ pub async fn list_running_task_scopes<C: ConnectionTrait>(
 async fn list_running_task_scopes_for_ids<C: ConnectionTrait>(
     db: &C,
     workspace_id: &str,
-    thread_ids: &[String],
+    thread_ids: Option<&[String]>,
     principal_id: &PrincipalId,
     task_ids: &[String],
 ) -> Result<RunningTaskScopePage> {

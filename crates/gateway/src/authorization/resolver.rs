@@ -1174,6 +1174,22 @@ impl AuthorizationResolver {
         workspace_id: &str,
         thread_ids: &[String],
     ) -> Result<Vec<String>> {
+        let mut active = std::collections::BTreeSet::new();
+        for candidates in thread_ids.chunks(500) {
+            active.extend(
+                self.running_task_roots(principal, workspace_id, Some(candidates))
+                    .await?,
+            );
+        }
+        Ok(active.into_iter().collect())
+    }
+
+    pub(crate) async fn running_task_roots(
+        &self,
+        principal: &AuthenticatedSessionPrincipal,
+        workspace_id: &str,
+        thread_ids: Option<&[String]>,
+    ) -> Result<Vec<String>> {
         let action = ResourceAction::TaskRead;
         let gate =
             self.service
@@ -1182,13 +1198,13 @@ impl AuthorizationResolver {
             return Ok(Vec::new());
         }
         let mut active = std::collections::BTreeSet::new();
-        for candidates in thread_ids.chunks(500) {
+        {
             let mut after = String::new();
             loop {
-                let page = pioneer_crud::list_running_task_scopes(
+                let page = pioneer_crud::list_running_task_root_scopes(
                     &self.store.database_connection(),
                     workspace_id,
-                    candidates,
+                    thread_ids,
                     &principal.principal_id,
                     &after,
                 )

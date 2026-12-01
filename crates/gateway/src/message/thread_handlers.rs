@@ -41,6 +41,37 @@ impl ThreadAccessAuthorization<'_> {
     }
 }
 
+pub(super) const THREAD_TREE_LIMIT: u64 = 500;
+
+fn merge_thread_tree_rows<T>(
+    persisted: Vec<T>,
+    runtime: Vec<T>,
+    limit: u64,
+    order_key: fn(&T) -> (&str, i64),
+) -> Vec<T> {
+    let mut by_id = persisted
+        .into_iter()
+        .map(|row| (order_key(&row).0.to_owned(), row))
+        .collect::<HashMap<_, _>>();
+    for row in runtime {
+        let (id, updated_at) = order_key(&row);
+        if !by_id
+            .get(id)
+            .is_some_and(|current| order_key(current).1 >= updated_at)
+        {
+            by_id.insert(id.to_owned(), row);
+        }
+    }
+    let mut rows = by_id.into_values().collect::<Vec<_>>();
+    rows.sort_unstable_by(|lhs, rhs| {
+        let (left_id, left_at) = order_key(lhs);
+        let (right_id, right_at) = order_key(rhs);
+        right_at.cmp(&left_at).then_with(|| left_id.cmp(right_id))
+    });
+    rows.truncate(limit as usize);
+    rows
+}
+
 impl MessageProcessor {
     /// Revalidates a connection-owned draft against its in-memory owner
     /// capability and the same role/resource policy used for durable threads.
@@ -652,7 +683,7 @@ impl MessageProcessor {
         let threads = match self
             .list_threads_snapshot_for_authorization(
                 authorization,
-                500,
+                THREAD_TREE_LIMIT,
                 connection_id,
                 &ThreadSubscriptionIdentity::new(
                     request_context.principal().principal_id.clone(),
@@ -1104,7 +1135,7 @@ impl MessageProcessor {
             .await
     }
 
-    async fn list_threads_snapshot_for_authorization(
+    pub(super) async fn list_threads_snapshot_for_authorization(
         &self,
         authorization: &AuthorizedWorkspace,
         limit: u64,
@@ -1134,11 +1165,18 @@ impl MessageProcessor {
         persisted_stage.succeed();
         let runtime_stage =
             trace.stage(pioneer_observability::GatewayOperationStage::ThreadTreeRuntimeThreadsLoad);
+        let allowed_ids = persisted_threads
+            .iter()
+            .map(|thread| thread.id.as_str())
+            .collect();
         let runtime_threads = self
             .thread_manager
-            .list_threads_for_workspace_visible_to(
+            .thread_tree_runtime_rows(
                 authorization.workspace_id(),
-                Some(connection_id),
+                connection_id,
+                identity,
+                &allowed_ids,
+                Thread::clone,
             )
             .await;
         trace.record_items(
@@ -1148,49 +1186,53 @@ impl MessageProcessor {
         runtime_stage.succeed();
         let merge_stage =
             trace.stage(pioneer_observability::GatewayOperationStage::ThreadTreeMerge);
-        let allowed_ids = persisted_threads
-            .iter()
-            .map(|thread| thread.id.clone())
-            .collect::<HashSet<_>>();
-        let mut threads_by_id = HashMap::new();
-        for thread in persisted_threads {
-            threads_by_id.insert(thread.id.clone(), thread);
-        }
-        for thread in runtime_threads {
-            if !allowed_ids.contains(thread.id.as_str())
-                && self
-                    .thread_manager
-                    .authorize_runtime_draft(
-                        connection_id,
-                        identity,
-                        thread.id.as_str(),
-                        Some(authorization.workspace_id()),
-                    )
-                    .await
-                    .is_none()
-            {
-                continue;
-            }
-            match threads_by_id.get(thread.id.as_str()) {
-                Some(existing) if existing.updated_at >= thread.updated_at => {}
-                _ => {
-                    threads_by_id.insert(thread.id.clone(), thread);
-                }
-            }
-        }
-        let mut threads = threads_by_id.into_values().collect::<Vec<_>>();
-        threads.sort_by(|lhs, rhs| {
-            rhs.updated_at
-                .cmp(&lhs.updated_at)
-                .then_with(|| lhs.id.cmp(&rhs.id))
+        let threads = merge_thread_tree_rows(persisted_threads, runtime_threads, limit, |thread| {
+            (&thread.id, thread.updated_at)
         });
-        threads.truncate(limit as usize);
         trace.record_items(
             pioneer_observability::GatewayOperationItemKind::ThreadTreeReturnedThreads,
             threads.len() as u64,
         );
         merge_stage.succeed();
         Ok(threads)
+    }
+
+    pub(super) async fn thread_tree_includes_any(
+        &self,
+        authorization: &AuthorizedWorkspace,
+        connection_id: ConnectionId,
+        identity: &ThreadSubscriptionIdentity,
+        candidate_ids: &HashSet<&str>,
+    ) -> anyhow::Result<bool> {
+        let principal =
+            (!authorization.decision().is_absolute()).then(|| authorization.principal_id());
+        let persisted = self
+            .crud_store
+            .list_thread_tree_order_keys(authorization.workspace_id(), principal, THREAD_TREE_LIMIT)
+            .await?;
+        let allowed_ids: HashSet<_> = persisted.iter().map(|(id, _)| id.as_str()).collect();
+        let runtime = self
+            .thread_manager
+            .thread_tree_runtime_rows(
+                authorization.workspace_id(),
+                connection_id,
+                identity,
+                &allowed_ids,
+                |thread| (thread.id.clone(), thread.updated_at),
+            )
+            .await;
+        if !persisted
+            .iter()
+            .chain(&runtime)
+            .any(|(id, _)| candidate_ids.contains(id.as_str()))
+        {
+            return Ok(false);
+        }
+        Ok(
+            merge_thread_tree_rows(persisted, runtime, THREAD_TREE_LIMIT, |(id, at)| (id, *at))
+                .iter()
+                .any(|(id, _)| candidate_ids.contains(id.as_str())),
+        )
     }
 
     #[cfg(test)]
@@ -1341,6 +1383,7 @@ impl MessageProcessor {
         };
         let changed = mutation.changed;
         let visibility_changed = mutation.access_changed;
+        let title_only = name.is_some() && !mutation.archive_changed && !visibility_changed;
         if visibility_changed {
             self.publish_committed_authorization_invalidation(
                 AccessChangeKind::ThreadVisibility,
@@ -1423,7 +1466,9 @@ impl MessageProcessor {
                 error = %format!("{error:#}"),
                 "failed to send thread/update response"
             );
-            return;
+            if !changed || !title_only {
+                return;
+            }
         }
 
         if changed {
@@ -1455,7 +1500,12 @@ impl MessageProcessor {
                     &notification,
                 )
                 .await;
-                self.notify_thread_tree_changed(workspace_id).await;
+                if title_only {
+                    self.notify_thread_title_changed(&workspace_id, &thread.id)
+                        .await;
+                } else {
+                    self.notify_thread_tree_changed(workspace_id).await;
+                }
             }
         }
         drop(publication);
@@ -2466,6 +2516,30 @@ impl MessageProcessor {
 #[cfg(test)]
 mod access_filter_tests {
     use super::*;
+
+    #[test]
+    fn thread_tree_boundary_counts_owned_draft_and_breaks_equal_timestamps_by_id() {
+        let keys = |rows: &[(&str, i64)]| {
+            rows.iter()
+                .map(|(id, at)| (id.to_string(), *at))
+                .collect::<Vec<_>>()
+        };
+        let order_key: fn(&(String, i64)) -> (&str, i64) = |(id, at)| (id, *at);
+        let persisted = keys(&[("a", 10), ("z", 10)]);
+        assert_eq!(
+            merge_thread_tree_rows(persisted.clone(), Vec::new(), 2, order_key),
+            persisted,
+        );
+        let owned_draft = keys(&[("b", 10)]);
+        assert_eq!(
+            merge_thread_tree_rows(persisted, owned_draft.clone(), 2, order_key),
+            keys(&[("a", 10), ("b", 10)]),
+        );
+        assert_eq!(
+            merge_thread_tree_rows(keys(&[("z", 11), ("a", 10)]), owned_draft, 2, order_key),
+            keys(&[("z", 11), ("a", 10)]),
+        );
+    }
 
     #[test]
     fn folder_placements_do_not_reveal_inaccessible_thread_ids() {

@@ -13900,7 +13900,8 @@ async fn assert_concurrent_collaborative_tasks_receive_independent_frozen_comman
             .expect("concurrent Composer source visibility should persist"),
         Some(pioneer_crud::ThreadManagementChange {
             changed: true,
-            access_changed: true
+            access_changed: true,
+            archive_changed: false,
         }),
         "self-improvement source regression requires an explicitly workspace-visible root"
     );
@@ -23637,7 +23638,8 @@ async fn thread_subscriptions_bind_identity_and_revalidate_current_visibility() 
             .expect("change thread visibility"),
         Some(pioneer_crud::ThreadManagementChange {
             changed: true,
-            access_changed: true
+            access_changed: true,
+            archive_changed: false,
         })
     );
     processor

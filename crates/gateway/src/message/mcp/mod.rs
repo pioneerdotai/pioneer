@@ -442,6 +442,7 @@ impl MessageProcessor {
                     }
                     WorkspaceError::InvalidWorkspaceId
                     | WorkspaceError::InvalidWorkspaceName
+                    | WorkspaceError::InvalidRecentWindow
                     | WorkspaceError::NoWorkspaceUpdateFields => mcp_error(
                         Some(request_id.clone()),
                         INVALID_PARAMS_CODE,

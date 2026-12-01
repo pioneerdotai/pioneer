@@ -53,6 +53,7 @@ impl MessageProcessor {
         self.retire_push_workspace(
             signal.workspace_id.as_str(),
             signal.affected_principal_id.as_ref(),
+            signal.kind == AccessChangeKind::ThreadCreated,
         );
         let lease_reprojection = self
             .execution_leases

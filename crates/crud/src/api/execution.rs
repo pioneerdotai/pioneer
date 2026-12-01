@@ -6,7 +6,7 @@ pub use crate::store::execution::cli_mcp_completion::{
     CliMcpCallIdentity, is_managed_cli_mcp_item,
 };
 pub use crate::store::execution::gateway_control::{GatewayControlConnection, GatewayControlWake};
-pub use crate::store::execution::recovery::BlockedTurnRecoveryResumeOutcome;
+pub use crate::store::execution::recovery::{BlockedTurnRecoveryResumeOutcome, ResumedBlockedTurn};
 pub use crate::store::execution::tool_output::ToolOutputChunk;
 
 pub use pioneer_crud_execution::agent_action_commit::{

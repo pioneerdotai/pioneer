@@ -197,6 +197,7 @@ impl ClientCore {
                 owner.push.serial
             );
             let params = WorkspacePushParams {
+                thread_sections: tree,
                 workspace_id: workspace.to_owned(),
                 epoch,
                 tree,
@@ -236,15 +237,22 @@ impl ClientCore {
                 .expect("thread registry poisoned");
             for old in retired {
                 registry.directory.push_revisions.remove(&old);
+                registry.directory.section_states.remove(&old);
+                registry.directory.pending_section_states.remove(&old);
+                owner.section_deadline = None;
                 Self::set_inbox_push_epoch(&mut inbox_owner.store, &old, None);
             }
             if tree {
+                registry.directory.pending_section_states.remove(workspace);
                 registry
                     .directory
                     .push_revisions
                     .insert(workspace.to_owned(), (params.epoch.clone(), 0));
             } else {
                 registry.directory.push_revisions.remove(workspace);
+                registry.directory.section_states.remove(workspace);
+                registry.directory.pending_section_states.remove(workspace);
+                owner.section_deadline = None;
             }
             Self::set_inbox_push_epoch(
                 &mut inbox_owner.store,
@@ -299,6 +307,7 @@ impl ClientCore {
                 // cleanup attempt restores legacy hints on the same connection.
                 let mut unsubscribe = params;
                 unsubscribe.tree = false;
+                unsubscribe.thread_sections = false;
                 unsubscribe.inbox = false;
                 let _: anyhow::Result<WorkspacePushResponse> =
                     crate::rpc::send_json_rpc_request_typed(
@@ -334,6 +343,7 @@ impl ClientCore {
                 // There is exactly one negotiated scope on this connection.
                 .next()
                 .map(|(workspace, scope)| WorkspacePushNotification {
+                    thread_sections: None,
                     workspace_id: workspace.clone(),
                     epoch: scope.params.epoch.clone(),
                     revision: 0,
@@ -383,26 +393,61 @@ impl ClientCore {
                 .thread_registry
                 .lock()
                 .expect("thread registry poisoned");
+            let known_tree_id = |id: &str| {
+                registry
+                    .directory
+                    .threads
+                    .get(id)
+                    .is_some_and(|thread| thread.workspace_id == packet.workspace_id)
+                    || (scope.params.thread_sections
+                        && scope
+                            .params
+                            .thread_ids
+                            .binary_search_by(|registered| registered.as_str().cmp(id))
+                            .is_ok())
+            };
             let valid_tree = !scope.params.tree
                 || (registry
                     .directory
                     .push_epoch_is_current(&packet.workspace_id, &packet.epoch)
                     && packet.thread_summaries.iter().all(|patch| {
                         let thread = &patch.thread;
-                        thread.workspace_id == packet.workspace_id
-                            && registry
-                                .directory
-                                .threads
-                                .get(&thread.id)
-                                .is_some_and(|known| known.workspace_id == packet.workspace_id)
+                        thread.workspace_id == packet.workspace_id && known_tree_id(&thread.id)
                     })
-                    && packet.indicators.iter().all(|patch| {
-                        registry
+                    && packet.indicators.iter().all(|patch| known_tree_id(&patch.thread_id)));
+            let valid_sections = packet.thread_sections.as_ref().is_none_or(|patch| {
+                scope.params.thread_sections
+                    && patch
+                        .upserts
+                        .len()
+                        .saturating_add(patch.recent_activity.len())
+                        <= 164
+                    && patch.recent_activity.len() <= 100
+                    && patch.titles.len() <= 100
+                    && patch.window_hours.is_some() == packet.snapshot
+                    && patch.window_hours.is_none_or(|hours| {
+                        (1..=pioneer_protocol::MAX_RECENT_WINDOW_HOURS).contains(&hours)
+                    })
+                    && (packet.snapshot
+                        || registry
                             .directory
-                            .threads
-                            .get(&patch.thread_id)
-                            .is_some_and(|thread| thread.workspace_id == packet.workspace_id)
-                    }));
+                            .section_states
+                            .contains_key(&packet.workspace_id)
+                        || registry
+                            .directory
+                            .pending_section_states
+                            .contains_key(&packet.workspace_id))
+                    && patch
+                        .upserts
+                        .iter()
+                        .map(|row| &row.thread)
+                        .chain(patch.recent_activity.iter().map(|row| &row.thread))
+                        .all(|thread| {
+                            thread.workspace_id == packet.workspace_id
+                                && thread.sidebar_visibility
+                                    == pioneer_protocol::ThreadSidebarVisibility::Visible
+                        })
+            });
             let valid = valid_revision
                 && !packet.resync_required
                 && packet.indicators.len() <= 4096
@@ -423,15 +468,17 @@ impl ClientCore {
                     .len()
                     <= 4096
                 && valid_tree
+                && valid_sections
                 && (scope.params.tree
                     || (packet.indicators.is_empty() && packet.thread_summaries.is_empty()))
                 && (scope.params.inbox || packet.inbox.is_none())
                 && (!packet.snapshot || !scope.params.inbox || packet.inbox.is_some())
                 && Self::validate_inbox_push(&inbox_owner.store, packet);
             if valid {
+                let tree = scope.params.tree;
                 let mut drafts =
                     registry.apply_push_summaries(&packet.thread_summaries, &encoded_bytes);
-                if scope.params.tree {
+                if tree {
                     // Metadata-only packets also advance the late-RPC fence;
                     // empty indicators never trigger a separate tree projection.
                     registry.directory.apply_push_indicators(packet);
@@ -441,6 +488,44 @@ impl ClientCore {
                 }
                 scope.revision = packet.revision;
                 scope.bootstrap_retry = false;
+                let mut sections_changed = false;
+                if let Some(patch) = &packet.thread_sections {
+                    let directory = &mut registry.directory;
+                    let workspace = &packet.workspace_id;
+                    // A replacement is published only after the last page.
+                    // Ordinary directory updates can still use the ready state.
+                    if let Some(hours) = patch.window_hours {
+                        directory.pending_section_states.insert(
+                            workspace.clone(),
+                            super::thread_sections::ThreadSectionState::new(hours),
+                        );
+                    }
+                    let now = super::thread_sections::unix_now();
+                    if let Some(state) = directory.pending_section_states.get_mut(workspace) {
+                        state.apply(patch, now);
+                        if state.is_ready() {
+                            let mut state = directory
+                                .pending_section_states
+                                .remove(workspace)
+                                .expect("ready section snapshot");
+                            state.expire(now);
+                            owner.section_deadline =
+                                state.deadline(now).map(|time| (workspace.clone(), time));
+                            directory.section_states.insert(workspace.clone(), state);
+                            owner.wake();
+                            sections_changed = true;
+                        }
+                    } else if let Some(state) = directory.section_states.get_mut(workspace) {
+                        state.apply(patch, now);
+                        sections_changed = true;
+                        if !patch.upserts.is_empty() || !patch.recent_activity.is_empty() {
+                            state.expire(now);
+                            owner.section_deadline =
+                                state.deadline(now).map(|time| (workspace.clone(), time));
+                            owner.wake();
+                        }
+                    }
+                }
                 let authority = crate::core::ClientMutationAuthority { _private: () };
                 if packet.inbox.is_some() {
                     drafts.extend(self.task_inbox_publication_draft(
@@ -448,8 +533,10 @@ impl ClientCore {
                         &packet.workspace_id,
                     ));
                 }
-                if scope.params.tree
-                    && (!packet.indicators.is_empty() || !packet.thread_summaries.is_empty())
+                if tree
+                    && (!packet.indicators.is_empty()
+                        || !packet.thread_summaries.is_empty()
+                        || sections_changed)
                 {
                     registry
                         .directory
@@ -491,10 +578,39 @@ impl ClientCore {
                 let domains = (scope.params.tree, scope.params.inbox);
                 let disable =
                     (scope.revision == 0 && scope.bootstrap_retry).then(|| scope.identity.clone());
+                // A missing revision in an otherwise valid scope calls for a
+                // new snapshot, without publishing an empty intermediate one.
+                let keep_visible = !packet.resync_required
+                    && !valid_revision
+                    && valid_tree
+                    && valid_sections
+                    && disable.is_none();
                 scope.recovering = true;
                 scope.supported = Some(false);
                 if let Some(identity) = disable {
                     owner.push.unsupported_identity = Some(identity);
+                }
+                registry.directory.pending_section_states.remove(&packet.workspace_id);
+                if !keep_visible
+                    && registry
+                        .directory
+                        .section_states
+                        .remove(&packet.workspace_id)
+                        .is_some()
+                {
+                    owner.section_deadline = None;
+                    owner.wake();
+                    let draft = registry
+                        .navigation
+                        .drafts
+                        .get(&packet.workspace_id)
+                        .cloned();
+                    if let Some(publication) = registry
+                        .directory
+                        .project_section_change(&packet.workspace_id, draft.as_deref())
+                    {
+                        self.publish_thread_section_change(publication);
+                    }
                 }
                 Some(domains)
             }
@@ -515,6 +631,45 @@ impl ClientCore {
             self.queue_workspace_push(&packet.workspace_id);
         }
     }
+    fn publish_thread_section_change(
+        &self,
+        publication: std::sync::Arc<super::directory::ThreadTreePublication>,
+    ) {
+        let authority = crate::core::ClientMutationAuthority { _private: () };
+        let draft = authority.publication(
+            crate::core::ClientScope::WorkspaceTree {
+                workspace_id: Some(publication.snapshot().workspace_id.clone()),
+            },
+            crate::threads::registry::revisions(publication.revision()),
+            publication,
+        );
+        self.transition(&authority, vec![draft], vec![]);
+    }
+
+    pub(crate) fn reproject_thread_sections(&self, workspace: &str) {
+        let mut owner = self
+            .workspace_controller
+            .lock()
+            .expect("workspace controller poisoned");
+        let mut registry = self
+            .thread_registry
+            .lock()
+            .expect("thread registry poisoned");
+        let Some(state) = registry.directory.section_states.get_mut(workspace) else {
+            return;
+        };
+        let now = super::thread_sections::unix_now();
+        state.expire(now);
+        owner.section_deadline = state.deadline(now).map(|time| (workspace.to_owned(), time));
+        owner.wake();
+        let draft = registry.navigation.drafts.get(workspace).cloned();
+        if let Some(publication) = registry
+            .directory
+            .project_section_change(workspace, draft.as_deref())
+        {
+            self.publish_thread_section_change(publication);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -527,6 +682,7 @@ pub(super) mod tests {
     struct RegisterReply {
         core: Weak<ClientCore>,
         first: Mutex<Option<WorkspacePushNotification>>,
+        sections: Mutex<ThreadSectionsPatch>,
         fail_bootstrap: Mutex<bool>,
     }
     fn deliver(core: &ClientCore, packet: &WorkspacePushNotification) {
@@ -552,6 +708,7 @@ pub(super) mod tests {
                 return Ok(());
             }
             let packet = WorkspacePushNotification {
+                thread_sections: Some(self.sections.lock().unwrap().clone()),
                 workspace_id: params.workspace_id,
                 epoch: params.epoch,
                 revision: 1,
@@ -715,6 +872,7 @@ pub(super) mod tests {
             deliver(
                 &self.core.upgrade().unwrap(),
                 &WorkspacePushNotification {
+                    thread_sections: None,
                     workspace_id: params.workspace_id.clone(),
                     epoch: params.epoch.clone(),
                     revision: 1,
@@ -983,6 +1141,7 @@ pub(super) mod tests {
                 deliver(
                     &core,
                     &WorkspacePushNotification {
+                        thread_sections: None,
                         workspace_id: "ws".into(),
                         epoch,
                         revision: 2,
@@ -1050,6 +1209,18 @@ pub(super) mod tests {
         let transport = Arc::new(RegisterReply {
             core: Arc::downgrade(&core),
             first: Mutex::new(None),
+            sections: Mutex::new(ThreadSectionsPatch {
+                window_hours: Some(48),
+                snapshot_end: true,
+                upserts: vec![ThreadSectionEntry {
+                    thread: core.workspace_tree("ws").unwrap().snapshot().threads_by_id["a"].clone(),
+                    last_activity_at: None,
+                    unread_count: 3,
+                    has_running_tasks: false,
+                }],
+                recent_activity: vec![],
+                titles: vec![],
+            }),
             fail_bootstrap: Mutex::new(false),
         });
         *core
@@ -1062,6 +1233,7 @@ pub(super) mod tests {
         let first = transport.first.lock().unwrap().clone().unwrap();
         let after = core.workspace_tree("ws").unwrap();
         assert_eq!(after.revision(), before + 1);
+        assert_eq!(after.snapshot().thread_sections.need_attention, ["a"]);
         assert_eq!(
             after
                 .snapshot()
@@ -1083,6 +1255,7 @@ pub(super) mod tests {
             after.revision()
         );
         let mut next = first.clone();
+        next.thread_sections = None;
         next.revision = 2;
         next.snapshot = false;
         next.indicators[0].unread_count = Some(9);
@@ -1247,15 +1420,28 @@ pub(super) mod tests {
         next.indicators[0].unread_count = Some(999);
         deliver(&core, &next); // retired pre-renewal epoch
         assert_eq!(core.workspace_tree("ws").unwrap().revision(), before_stale);
+        {
+            let mut sections = transport.sections.lock().unwrap();
+            sections.snapshot_end = false;
+            sections.upserts.clear();
+        }
         core.reconcile_workspace_push("ws");
         let renewed = transport.first.lock().unwrap().clone().unwrap();
         assert_ne!(renewed.epoch, next.epoch);
+        assert_eq!(
+            core.workspace_tree("ws").unwrap().snapshot().thread_sections.need_attention,
+            ["a"]
+        );
         next = renewed;
         next.snapshot = false;
         next.revision = 2;
+        let sections = next.thread_sections.as_mut().unwrap();
+        sections.window_hours = None;
+        sections.snapshot_end = true;
         next.indicators[0].unread_count = Some(0); // post-renewal read
         deliver(&core, &next);
         let current = core.workspace_tree("ws").unwrap();
+        assert!(current.snapshot().thread_sections.need_attention.is_empty());
         assert_eq!(
             current
                 .snapshot()

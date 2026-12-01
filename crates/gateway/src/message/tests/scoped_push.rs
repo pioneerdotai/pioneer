@@ -7,6 +7,7 @@ async fn scoped_push_delivers_committed_answer_and_read_without_tree_hint() {
     pioneer_postgres_test::with_database(async |fixture| {
     const THREAD: &str = "thrPushEvent000000001";
     const TURN: &str = "trnPushEvent000000001";
+    const DRAFT: &str = "thrPushEvent000000002";
     let (source_tx, mut source_rx) = crate::session::test_support::outbound_channel(128);
     let (observer_tx, mut observer_rx) = crate::session::test_support::outbound_channel(128);
     let sessions = Arc::new(SessionManager::new());
@@ -51,10 +52,24 @@ async fn scoped_push_delivers_committed_answer_and_read_without_tree_hint() {
         .await;
     let selected = recv_response_by_id(&mut observer_rx, &select).await;
     assert_eq!(selected.result["workspace"]["id"], workspace);
+    let draft = generate_test_request_id("pushtest", "draft");
+    processor
+        .process_request_for_connection(
+            observer,
+            &json!({
+                "jsonrpc":"2.0", "id":draft, "method":"thread/start",
+                "params":{"thread_id":DRAFT,"workspace_id":workspace}
+            })
+            .to_string(),
+        )
+        .await;
+    let opened = recv_response_by_id(&mut observer_rx, &draft).await;
+    assert_eq!(opened.result["thread"]["id"], DRAFT);
+    let _ = recv_notification_by_method(&mut observer_rx, events::THREAD_STARTED).await;
     let register = generate_test_request_id("pushtest", "register");
     processor.process_request_for_connection(observer, &json!({
         "jsonrpc":"2.0", "id":register, "method":"workspace/push",
-        "params":{"workspaceId":workspace,"epoch":"push-event-test","tree":true,"inbox":false,"threadIds":[THREAD],"runIds":[]}
+        "params":{"workspaceId":workspace,"epoch":"push-event-test","tree":true,"threadSections":true,"inbox":false,"threadIds":[THREAD,DRAFT],"runIds":[]}
     }).to_string()).await;
     let response = recv_response_by_id(&mut observer_rx, &register).await;
     assert_eq!(response.result["supported"], true);
@@ -64,7 +79,19 @@ async fn scoped_push_delivers_committed_answer_and_read_without_tree_hint() {
         serde_json::from_value(initial.params.unwrap()).unwrap();
     assert!(initial.snapshot && !initial.resync_required);
     assert_eq!(initial.revision, 1);
+    assert_eq!(initial.indicators.len(), 1);
+    assert_eq!(initial.indicators[0].thread_id, THREAD);
     assert_eq!(initial.indicators[0].unread_count, Some(0));
+    let sections =
+        recv_notification_by_method(&mut observer_rx, events::WORKSPACE_PUSH_CHANGED).await;
+    let sections: pioneer_protocol::WorkspacePushNotification =
+        serde_json::from_value(sections.params.unwrap()).unwrap();
+    assert!(!sections.snapshot && !sections.resync_required);
+    assert_eq!(sections.revision, 2);
+    let sections = sections.thread_sections.unwrap();
+    assert!(sections.snapshot_end);
+    assert_eq!(sections.upserts.len(), 1);
+    assert_eq!(sections.upserts[0].thread.id, THREAD);
 
     // A sidebar prefetch for another workspace must not retire this publisher.
     let other = processor
@@ -130,12 +157,15 @@ async fn scoped_push_delivers_committed_answer_and_read_without_tree_hint() {
     assert_eq!(packet.thread_summaries.len(), 1);
     assert_eq!(packet.thread_summaries[0].thread.preview, "question");
     assert_eq!(packet.thread_summaries[0].thread.id, THREAD);
-    assert_eq!(packet.revision, 2);
+    assert_eq!(packet.revision, 3);
     assert!(!packet.snapshot && !packet.resync_required);
     assert_eq!(packet.indicators.len(), 1);
     assert_eq!(packet.indicators[0].thread_id, THREAD);
     assert_eq!(packet.indicators[0].unread_count, Some(1));
     assert_eq!(packet.indicators[0].has_running_tasks, None);
+    let sections = packet.thread_sections.as_ref().unwrap();
+    assert_eq!(sections.upserts[0].thread.id, THREAD);
+    assert_eq!(sections.upserts[0].unread_count, 1);
     assert!(packet.inbox.is_none());
 
     // A turn-only read stops at the user message. Obtain the exact viewed
@@ -177,9 +207,34 @@ async fn scoped_push_delivers_committed_answer_and_read_without_tree_hint() {
     let patch: pioneer_protocol::WorkspacePushNotification =
         serde_json::from_value(patch.params.unwrap()).unwrap();
     assert_eq!(ack.unread_count, 0);
-    assert_eq!(patch.revision, 3);
+    assert_eq!(patch.revision, 4);
     assert_eq!(patch.indicators[0].unread_count, Some(ack.unread_count));
     assert!(!patch.snapshot && patch.inbox.is_none());
+
+    // A view can acknowledge a timeline block that is already stale.
+    // The failed acknowledgement must keep the same push epoch alive.
+    let stale_read = generate_test_request_id("pushtest", "stale-read");
+    processor
+        .process_request_for_connection(
+            observer,
+            &json!({
+                "jsonrpc":"2.0", "id":stale_read, "method":"thread/read",
+                "params":{"thread_id":THREAD,"through_turn_id":TURN,
+                    "through_block":{"block_id":answer_block.block_id,"sort_key":"stale"}}
+            })
+            .to_string(),
+        )
+        .await;
+    let rejected = recv_jsonrpc_payload_by_id(&mut observer_rx, &stale_read).await;
+    assert!(serde_json::from_str::<JsonRpcErrorResponse>(&rejected).is_ok());
+    let retry = recv_notification_by_method(&mut observer_rx, events::WORKSPACE_PUSH_CHANGED).await;
+    let retry: pioneer_protocol::WorkspacePushNotification =
+        serde_json::from_value(retry.params.unwrap()).unwrap();
+    assert_eq!(retry.epoch, patch.epoch);
+    assert_eq!(retry.revision, patch.revision + 1);
+    assert!(!retry.snapshot && !retry.resync_required);
+    assert_eq!(retry.indicators.len(), 1);
+    assert_eq!(retry.indicators[0].thread_id, THREAD);
     // Fault/late-event case: an ineligible run ID from a workspace producer
     // must not be disclosed as a remove to a subscriber who never knew it.
     let register_inbox = generate_test_request_id("pushtest", "inbox");

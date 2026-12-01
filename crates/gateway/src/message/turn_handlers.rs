@@ -2300,6 +2300,10 @@ impl MessageProcessor {
             )
             .await;
         }
+        // Publish the newly durable row through the normal scoped delta. The
+        // publisher separately checks whether it entered the capped tree.
+        self.notify_thread_materialized(access.workspace_id(), access.thread_id())
+            .await;
     }
 
     fn prepare_composer_detached_task<'a>(
@@ -10900,11 +10904,17 @@ impl MessageProcessor {
     ) -> anyhow::Result<Option<pioneer_crud::RecoveryJobRecord>> {
         self.thread_manager
             .resume_blocked_turn_with_projection(workspace_id, thread_id, turn_id, async {
-                let job = self
+                let resumed = self
                     .recovery_coordinator
                     .resume_blocked_turn(thread_id, turn_id, recovery_job_id, now_unix)
                     .await?;
-                let turn = if job.is_some() {
+                if let Some(workspace) = resumed
+                    .as_ref()
+                    .and_then(|r| r.recent_workspace_id.as_deref())
+                {
+                    self.dirty_recent_resume(workspace, thread_id);
+                }
+                let turn = if resumed.is_some() {
                     let (workspace, turn) = self
                         .crud_store
                         .get_turn(thread_id, turn_id)
@@ -10915,7 +10925,7 @@ impl MessageProcessor {
                 } else {
                     None
                 };
-                Ok((job, turn))
+                Ok((resumed.map(|result| result.job), turn))
             })
             .await
     }

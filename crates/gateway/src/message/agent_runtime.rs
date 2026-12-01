@@ -5279,6 +5279,9 @@ impl MessageProcessor {
                 .await;
             }
             Event::TurnCompleted(notification) => {
+                if notification.turn.turn_kind == pioneer_protocol::TurnKind::Conversation {
+                    self.dirty_recent_activity(&notification.workspace_id, &notification.thread_id);
+                }
                 self.send_notification_to_thread_subscribers(
                     notification.thread_id.as_str(),
                     events::TURN_COMPLETED,
@@ -5293,6 +5296,9 @@ impl MessageProcessor {
                 .await;
             }
             Event::TurnFailed(notification) => {
+                if notification.turn.turn_kind == pioneer_protocol::TurnKind::Conversation {
+                    self.dirty_recent_activity(&notification.workspace_id, &notification.thread_id);
+                }
                 self.send_notification_to_thread_subscribers(
                     notification.thread_id.as_str(),
                     events::TURN_FAILED,
@@ -5307,6 +5313,9 @@ impl MessageProcessor {
                 .await;
             }
             Event::TurnBlocked(notification) => {
+                if notification.turn.turn_kind == pioneer_protocol::TurnKind::Conversation {
+                    self.dirty_recent_activity(&notification.workspace_id, &notification.thread_id);
+                }
                 self.send_notification_to_thread_subscribers(
                     notification.thread_id.as_str(),
                     events::TURN_BLOCKED,
@@ -13317,8 +13326,11 @@ impl MessageProcessor {
             )
             .await;
         }
-        self.notify_thread_tree_changed(notification.thread.workspace_id)
-            .await;
+        self.notify_thread_title_changed(
+            &notification.thread.workspace_id,
+            &notification.thread.id,
+        )
+        .await;
     }
 }
 

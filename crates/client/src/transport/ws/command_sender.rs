@@ -912,7 +912,7 @@ where
         methods::WORKSPACE_UPDATE,
     )?;
     require_condition(
-        params.name.is_some(),
+        params.name.is_some() || params.recent_window.is_some(),
         "at least one field is required for workspace/update",
     )?;
     require_optional_non_empty_field(params.name.as_deref(), "name", methods::WORKSPACE_UPDATE)?;
@@ -3589,6 +3589,7 @@ mod tests {
                 name: "Main".to_owned(),
                 is_active: true,
                 is_current: true,
+                recent_window_hours: None,
                 created_at: 1,
                 updated_at: 2,
             }]
@@ -3769,6 +3770,7 @@ mod tests {
                 workspace_update(
                     &PanicTransport,
                     WorkspaceUpdateParams {
+                        recent_window: None,
                         workspace_id: "ws_1".to_owned(),
                         name: None,
                     },
@@ -3783,6 +3785,7 @@ mod tests {
                 workspace_update(
                     &PanicTransport,
                     WorkspaceUpdateParams {
+                        recent_window: None,
                         workspace_id: "ws_1".to_owned(),
                         name: Some(" ".to_owned()),
                     },

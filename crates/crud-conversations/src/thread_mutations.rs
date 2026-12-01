@@ -366,6 +366,7 @@ pub async fn upsert_projected_thread<C: ConnectionTrait>(
 pub struct ThreadManagementChange {
     pub changed: bool,
     pub access_changed: bool,
+    pub archive_changed: bool,
 }
 
 pub async fn update_user_thread_management(
@@ -440,6 +441,7 @@ pub async fn update_user_thread_management(
         }
         changed = true;
     }
+    let mut archive_changed = false;
     if let Some(archived) = archived {
         let target_status = if archived {
             "closed"
@@ -450,6 +452,7 @@ pub async fn update_user_thread_management(
         };
         if current_status != target_status {
             active.status = Set(target_status.to_owned());
+            archive_changed = true;
             changed = true;
         }
     }
@@ -463,5 +466,6 @@ pub async fn update_user_thread_management(
     Ok(Some(ThreadManagementChange {
         changed,
         access_changed: access_class.is_some_and(|next| next != current_access),
+        archive_changed,
     }))
 }

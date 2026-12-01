@@ -3,9 +3,11 @@ use crate::{
     RecoveryJobRecord, TaskOwnedTurnResumeOutcome, TurnExecutionRecord, TurnLivenessRecord,
 };
 use anyhow::{Context, Result};
-pub use pioneer_crud_execution::blocked_recovery_resume::BlockedTurnRecoveryResumeOutcome;
 use pioneer_crud_execution::blocked_recovery_resume::{
     BlockedResumeAdmission, admit_blocked_recovery_resume,
+};
+pub use pioneer_crud_execution::blocked_recovery_resume::{
+    BlockedTurnRecoveryResumeOutcome, ResumedBlockedTurn,
 };
 use pioneer_crud_execution::recovery_job::recovery_job_record_from_model;
 use pioneer_crud_execution::recovery_store::RecoveryChange;
@@ -648,6 +650,20 @@ impl CrudStore {
                     return Ok(BlockedTurnRecoveryResumeOutcome::NotFound);
                 }
 
+                let recent_workspace_id = if turn_model.turn_kind == "conversation" {
+                    pioneer_crud_conversations::thread_metadata::find_thread_by_id(&tx, thread_id)
+                        .await?
+                        .filter(|thread| {
+                            thread.sidebar_visibility == "visible"
+                                && thread.access_class != "internal"
+                        })
+                        .map(|thread| thread.workspace_id)
+                } else {
+                    None
+                };
+                let resumed_job = recovery_job::find_job_by_id(&tx, &job.id)
+                    .await?
+                    .context("resumed recovery job is missing before commit")?;
                 let acquired_execution = turn_execution::find(&tx, turn_id).await?;
                 tx.commit()
                     .await
@@ -656,13 +672,12 @@ impl CrudStore {
                     _ownership_change.register(execution);
                 }
 
-                Ok(
-                    recovery_job::find_job_by_id(&self.connection, job.id.as_str())
-                        .await?
-                        .map(recovery_job_record_from_model)
-                        .map(BlockedTurnRecoveryResumeOutcome::Resumed)
-                        .unwrap_or(BlockedTurnRecoveryResumeOutcome::NotFound),
-                )
+                Ok(BlockedTurnRecoveryResumeOutcome::Resumed(
+                    ResumedBlockedTurn {
+                        job: recovery_job_record_from_model(resumed_job),
+                        recent_workspace_id,
+                    },
+                ))
             })
             .await
         }

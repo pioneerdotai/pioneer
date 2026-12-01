@@ -436,13 +436,13 @@ async fn activity_discovery_pages_survive_filtered_scopes_and_duplicate_active_r
     .await
     .unwrap();
     assert!(filtered.scopes.is_empty());
-    assert_eq!(filtered.after_task_id, first.after_task_id);
+    assert_eq!(filtered.after_task_id, None);
     let second = list_running_task_scopes(
         &db,
         "W0000000000000000000I",
         &["T0000000000000000000P".into()],
         &principal,
-        filtered.after_task_id.as_deref().unwrap(),
+        first.after_task_id.as_deref().unwrap(),
     )
     .await
     .unwrap();

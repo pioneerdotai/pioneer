@@ -11,9 +11,15 @@ use recovery_job::RecoveryJobRecord;
 
 #[derive(Debug, Clone)]
 pub enum BlockedTurnRecoveryResumeOutcome {
-    Resumed(RecoveryJobRecord),
+    Resumed(ResumedBlockedTurn),
     NotFound,
     MissingRuntimeSnapshot { recovery_job_id: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct ResumedBlockedTurn {
+    pub job: RecoveryJobRecord,
+    pub recent_workspace_id: Option<String>,
 }
 
 pub enum BlockedResumeAdmission {

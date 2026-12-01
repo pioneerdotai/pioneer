@@ -16,6 +16,7 @@ pub mod projection_stream;
 pub mod protocol_projection;
 pub mod read_model_repair;
 pub mod saved_history;
+pub mod thread_activity;
 pub mod thread_agents_doc;
 pub mod thread_creation;
 pub mod thread_history;

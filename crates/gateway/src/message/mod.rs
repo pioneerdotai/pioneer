@@ -640,6 +640,7 @@ pub struct MessageProcessor {
     provider_registry: Arc<ProviderRegistry>,
     session_manager: Arc<SessionManager>,
     push_scopes: Arc<scoped_push::PushScopes>,
+    default_recent_window_hours: u16,
     authorization_invalidation_hub: Arc<AuthorizationInvalidationHub>,
     execution_leases: Arc<crate::authorization::ExecutionLeaseRegistry>,
     observation_governor: Arc<crate::authorization::ObservationAdmissionGovernor>,
@@ -1336,6 +1337,7 @@ impl MessageProcessor {
             provider_registry,
             session_manager,
             push_scopes: Arc::new(scoped_push::PushScopes::default()),
+            default_recent_window_hours: pioneer_config::default_recent_window_hours(),
             authorization_invalidation_hub,
             execution_leases,
             observation_governor,
@@ -1950,6 +1952,11 @@ impl MessageProcessor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn with_default_recent_window_hours(mut self, hours: u16) -> Self {
+        self.default_recent_window_hours = hours;
+        self
     }
 
     pub(crate) fn with_invitation_gateway_base_url(
@@ -5897,6 +5904,7 @@ impl MessageProcessor {
             provider_registry,
             session_manager,
             push_scopes: Arc::new(scoped_push::PushScopes::default()),
+            default_recent_window_hours: pioneer_config::default_recent_window_hours(),
             authorization_invalidation_hub,
             execution_leases,
             observation_governor,

@@ -11,6 +11,8 @@ pub struct Workspace {
     pub name: String,
     pub is_active: bool,
     pub is_current: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_window_hours: Option<u16>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -50,9 +52,20 @@ pub struct WorkspaceSelectResponse {
     pub workspace: Workspace,
 }
 
+pub const MAX_RECENT_WINDOW_HOURS: u16 = 8760;
+
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceRecentWindowUpdate {
+    Inherit,
+    Hours { hours: u16 },
+}
+
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceUpdateParams {
     pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_window: Option<WorkspaceRecentWindowUpdate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
@@ -99,6 +112,7 @@ mod tests {
             name: "Default Workspace".to_owned(),
             is_active: true,
             is_current: true,
+            recent_window_hours: None,
             created_at: 1,
             updated_at: 2,
         }

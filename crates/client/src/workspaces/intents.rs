@@ -11,6 +11,8 @@ pub enum WorkspaceIntent {
     RenameWorkspace {
         workspace_id: String,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recent_window: Option<pioneer_protocol::WorkspaceRecentWindowUpdate>,
     },
     NewThread {
         workspace_id: String,
@@ -79,6 +81,44 @@ impl WorkspaceIntent {
     }
 }
 impl ClientCore {
+    /// Read canonical metadata for a directory action. Section rows may hold
+    /// bounded display metadata and must not supply a persisted title.
+    pub fn read_directory_thread(
+        &self,
+        workspace: &str,
+        thread_id: &str,
+    ) -> anyhow::Result<pioneer_protocol::Thread> {
+        let session = self.gateway_session();
+        let connection = session
+            .startup
+            .connection_id
+            .ok_or_else(|| anyhow::anyhow!("Gateway connection unavailable"))?;
+        let authorization = self.authorization_operation_epoch();
+        let generation = self.workspace_operation_generation(workspace);
+        let sender = self
+            .transport_runtime()
+            .ws_command_sender()
+            .requests_for_connection(connection);
+        let response = crate::transport::ws::command_sender::thread_get(
+            &sender,
+            pioneer_protocol::ThreadGetParams {
+                thread_id: thread_id.to_owned(),
+            },
+        )?;
+        let current = self.gateway_session();
+        anyhow::ensure!(
+            !self.is_stopped()
+                && current.startup.connection_id == Some(connection)
+                && current.startup.transport_revision == session.startup.transport_revision
+                && self.authorization_operation_epoch() == authorization
+                && self.workspace_operation_generation(workspace) == generation
+                && response.thread.id == thread_id
+                && response.thread.workspace_id == workspace,
+            "Thread read completion is stale or has a different scope"
+        );
+        Ok(response.thread)
+    }
+
     pub fn update_directory_thread(
         &self,
         transport: &impl crate::rpc::JsonRpcRequestTransport,
@@ -139,8 +179,13 @@ impl ClientCore {
             }
             return Ok(());
         }
-        if let WorkspaceIntent::RenameWorkspace { workspace_id, name } = intent {
-            self.rename_workspace(workspace_id, name)?;
+        if let WorkspaceIntent::RenameWorkspace {
+            workspace_id,
+            name,
+            recent_window,
+        } = intent
+        {
+            self.update_workspace_details(workspace_id, name, recent_window)?;
             return Ok(());
         }
         let workspace = intent
@@ -174,11 +219,14 @@ impl ClientCore {
             .ok_or_else(|| anyhow::anyhow!("Workspace directory unavailable"))?;
         let tree = snapshot.snapshot();
         let sender = self.transport_runtime().ws_command_sender();
+        let directory_thread = |id: &str| {
+            tree.threads_by_id
+                .get(id)
+                .or_else(|| tree.thread_sections.rows.get(id).map(|row| &row.thread))
+        };
         let ensure_thread = |id: &str, manage: bool| -> anyhow::Result<()> {
             anyhow::ensure!(
-                tree.threads_by_id
-                    .get(id)
-                    .is_some_and(|thread| thread.workspace_id == workspace),
+                directory_thread(id).is_some_and(|thread| thread.workspace_id == workspace),
                 "Thread scope mismatch"
             );
             if manage {
@@ -221,7 +269,13 @@ impl ClientCore {
             } => {
                 ensure_thread(&thread_id, true)?;
                 let name = name.trim();
-                if name.is_empty() || tree.threads_by_id[&thread_id].name.as_deref() == Some(name) {
+                if name.is_empty()
+                    || tree
+                        .threads_by_id
+                        .get(&thread_id)
+                        .and_then(|thread| thread.name.as_deref())
+                        == Some(name)
+                {
                     return Ok(());
                 }
                 let result = self.update_directory_thread(

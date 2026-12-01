@@ -684,6 +684,7 @@ mod tests {
             name: format!("{id} workspace"),
             is_active,
             is_current,
+            recent_window_hours: None,
             created_at: 1,
             updated_at: 2,
         }
@@ -772,6 +773,7 @@ mod tests {
             name: "Workspace".to_owned(),
             is_active: true,
             is_current: true,
+            recent_window_hours: None,
             created_at: 1,
             updated_at: 2,
         };

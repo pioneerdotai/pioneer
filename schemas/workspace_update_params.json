@@ -9,11 +9,58 @@
         "null"
       ]
     },
+    "recent_window": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WorkspaceRecentWindowUpdate"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "workspace_id": {
       "type": "string"
     }
   },
   "required": [
     "workspace_id"
-  ]
+  ],
+  "$defs": {
+    "WorkspaceRecentWindowUpdate": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "inherit"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "hours": {
+              "type": "integer",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "hours"
+            }
+          },
+          "required": [
+            "kind",
+            "hours"
+          ]
+        }
+      ]
+    }
+  }
 }

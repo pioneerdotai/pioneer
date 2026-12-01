@@ -533,7 +533,8 @@ async fn creator_management_preserves_memberships_across_visibility_and_archive_
                 .expect("creator publish and archive"),
             Some(crate::ThreadManagementChange {
                 changed: true,
-                access_changed: true
+                access_changed: true,
+                archive_changed: true,
             })
         );
         // Supplying the current visibility alongside another changed field is
@@ -553,7 +554,8 @@ async fn creator_management_preserves_memberships_across_visibility_and_archive_
                     .unwrap(),
                 Some(crate::ThreadManagementChange {
                     changed,
-                    access_changed: false
+                    access_changed: false,
+                    archive_changed: false,
                 }),
             );
         }
@@ -580,7 +582,8 @@ async fn creator_management_preserves_memberships_across_visibility_and_archive_
                 .expect("Superuser private restore"),
             Some(crate::ThreadManagementChange {
                 changed: true,
-                access_changed: true
+                access_changed: true,
+                archive_changed: true,
             })
         );
         let restored = thread::Entity::find_by_id(thread_id.clone())

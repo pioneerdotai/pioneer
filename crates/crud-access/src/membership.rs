@@ -277,23 +277,21 @@ fn thread_membership_thread_ids(principal_id: &PrincipalId) -> SelectStatement {
 /// Workspace and thread membership predicates are applied in SQL before
 /// ordering and limiting, so inaccessible rows cannot affect tree contents or
 /// counts.
-pub async fn list_accessible_threads_for_principal<C: ConnectionTrait>(
-    db: &C,
-    principal_id: &PrincipalId,
+fn visible_workspace_threads(
     workspace_id: &str,
-    limit: u64,
-) -> Result<Vec<thread::Model>> {
-    // SeaORM's limit is a `u64`, while PostgreSQL accepts only a signed 64-bit
-    // integer. Callers use `u64::MAX` to request the complete authorized set;
-    // clamp that sentinel centrally instead of emitting an invalid SQL LIMIT.
-    let limit = limit.min(i64::MAX as u64);
-    thread::Entity::find()
-        .filter(thread::Column::WorkspaceId.eq(workspace_id.to_owned()))
+    principal_id: Option<&PrincipalId>,
+) -> Select<thread::Entity> {
+    let query = thread::Entity::find()
+        .filter(thread::Column::WorkspaceId.eq(workspace_id))
+        .filter(thread::Column::SidebarVisibility.eq("visible"));
+    let Some(principal_id) = principal_id else {
+        return query.filter(thread::Column::AccessClass.is_in(["workspace", "private"]));
+    };
+    query
         .filter(
             thread::Column::WorkspaceId
                 .in_subquery(workspace_membership_workspace_ids(principal_id)),
         )
-        .filter(thread::Column::SidebarVisibility.eq("visible"))
         .filter(
             Condition::any()
                 .add(thread::Column::AccessClass.eq("workspace"))
@@ -306,12 +304,76 @@ pub async fn list_accessible_threads_for_principal<C: ConnectionTrait>(
                         ),
                 ),
         )
+}
+
+pub async fn thread_activity_candidates<C: ConnectionTrait>(
+    db: &C,
+    workspace_id: &str,
+    principal_id: Option<&PrincipalId>,
+    after: Option<&str>,
+    ids: Option<&[String]>,
+) -> Result<Vec<(String, Option<i64>)>> {
+    use sea_orm::sea_query::Alias;
+
+    let mut query = visible_workspace_threads(workspace_id, principal_id)
+        .select_only()
+        .column(thread::Column::Id)
+        .expr_as(
+            Expr::col((thread::Entity, Alias::new("last_activity_at"))),
+            "last_activity_at",
+        );
+    if let Some(after) = after {
+        query = query.filter(thread::Column::Id.gt(after));
+    }
+    if let Some(ids) = ids {
+        anyhow::ensure!(ids.len() <= 100, "thread activity delta too large");
+        query = query.filter(thread::Column::Id.is_in(ids.iter().cloned()));
+    } else {
+        query = query.limit(64);
+    }
+    query
+        .order_by_asc(Expr::col((thread::Entity, thread::Column::Id)))
+        .into_tuple::<(String, Option<i64>)>()
+        .all(db)
+        .await
+        .context("read thread activity candidates")
+}
+
+/// The persisted page used by the ordinary thread tree, before runtime rows
+/// are merged. A workspace-wide proof has the same visibility filter as the
+/// unscoped thread list. Member proofs also apply the membership predicates.
+pub fn ordered_visible_workspace_threads(
+    workspace_id: &str,
+    principal_id: Option<&PrincipalId>,
+    limit: u64,
+) -> Select<thread::Entity> {
+    let query = match principal_id {
+        Some(principal_id) => visible_workspace_threads(workspace_id, Some(principal_id)),
+        None => thread::Entity::find()
+            .filter(thread::Column::WorkspaceId.eq(workspace_id))
+            .filter(thread::Column::SidebarVisibility.eq("visible")),
+    };
+    query
         .order_by_desc(thread::Column::UpdatedAt)
+        // Gateway merges this limited page with runtime rows using Rust's bytewise ID comparison.
         .order_by_asc(Expr::cust_with_expr(
             r#"$1 COLLATE "C""#,
             Expr::col((thread::Entity, thread::Column::Id)),
         ))
         .limit(limit)
+}
+
+pub async fn list_accessible_threads_for_principal<C: ConnectionTrait>(
+    db: &C,
+    principal_id: &PrincipalId,
+    workspace_id: &str,
+    limit: u64,
+) -> Result<Vec<thread::Model>> {
+    // SeaORM's limit is a `u64`, while PostgreSQL accepts only a signed 64-bit
+    // integer. Callers use `u64::MAX` to request the complete authorized set;
+    // clamp that sentinel centrally instead of emitting an invalid SQL LIMIT.
+    let limit = limit.min(i64::MAX as u64);
+    ordered_visible_workspace_threads(workspace_id, Some(principal_id), limit)
         .all(db)
         .await
         .with_context(|| {
