@@ -1,6 +1,6 @@
-# Attached Subagent Tool Schemas
+# Subagent Tool Schemas
 
-Use this reference when exact task tool arguments matter for immediate attached subagents. Task tools use strict function arguments: pass fields at the top level, use camelCase field names, and do not add wrappers such as `task`, `spec`, `schedule`, or `triggerInput`.
+Use this reference when exact task tool arguments matter for attached work or candidate review by an event-triggered monitor. Task tools use strict function arguments: pass fields at the top level, use camelCase field names, and do not add wrappers such as `task`, `spec`, `schedule`, or `triggerInput`.
 
 ## Contents
 
@@ -10,6 +10,7 @@ Use this reference when exact task tool arguments matter for immediate attached 
 - task_result
 - task_accept
 - task_revise
+- Review from a worker event
 - task_cancel
 - task_detach
 - task_list and task_get for attached work inspection
@@ -117,7 +118,7 @@ Rules:
 
 ## task_result
 
-Use `task_result` to read the exact immutable candidate or continue a truncated result. For an automatically accepted result, use the run's `candidateId` from `task_get` or `task_wait`. For a review candidate, use its ID from `reviewRequired`.
+Use `task_result` to read the exact immutable candidate or continue a truncated result. For an automatically accepted result, use the run's `candidateId` from `task_get` or `task_wait`. For a review candidate, use its ID from `reviewRequired` or the worker event.
 
 ```json
 {
@@ -170,6 +171,39 @@ Use when a candidate is close enough to fix in the same child thread.
 ```
 
 Good feedback names the exact missing or wrong part and the expected replacement.
+
+## Review from a worker event
+
+Configure the subscription with `system:pioneer/tasks`. The monitor receives
+the worker reference in its run input. In the monitor's history, the same
+reference appears as `runs[].taskEvent`:
+
+```json
+{
+  "taskId": "WORKER_TASK_ID",
+  "runId": "WORKER_RUN_ID",
+  "event": "review_required",
+  "eventId": "EVENT_ID",
+  "candidateId": "WORKER_CANDIDATE_ID"
+}
+```
+
+1. Call `task_result` with that `candidateId` and read every page using the
+   same ID. The task and run inside the event belong to the worker.
+2. Before deciding, use `task_get` on the worker. Confirm the exact run and
+   candidate are still in `reviewRequired` and check `allowedActions` and
+   the run's revision budget. If the event is stale or a decision conflicts,
+   reconcile the worker's current state. Review any replacement through its
+   own candidate reference and full result.
+3. Pass the worker's `taskId`, `runId`, and `candidateId` to `task_accept` or
+   `task_revise`. Reading the result and deciding require their respective
+   current permissions. After a successful revision request, the replacement
+   candidate can wake the monitor through its own event.
+
+A terminal event reports an outcome. Use its run ID to check state and read
+the exact result if a candidate ID is available. The accept/revise flow is
+for pending review only. For a timer run of a mixed monitor, use its saved
+instructions and inspect any candidate through `task_get`.
 
 ## task_cancel
 
@@ -240,8 +274,8 @@ present. Otherwise `unlimitedRevisionRounds:true` means the configured cap is
 unlimited, and the numeric `maxRevisionRounds` is authoritative when the flag
 is false or absent.
 
-Read exact candidate references through task_get.reviewRequired or task_wait,
-then page task_result by candidateId. Accept/revise the exact run/candidate under
+Read exact candidate references through task_get.reviewRequired, task_wait,
+or the worker event, then page task_result by candidateId. Accept/revise the exact run/candidate under
 current capsule permissions. False completes automatically; task_revise does not
 reopen a completed result. For reviewed background, omitted deliveryPolicy means
 none; explicit permitted policy overrides it for results and terminal errors.

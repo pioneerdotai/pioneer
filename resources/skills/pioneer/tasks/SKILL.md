@@ -2,8 +2,8 @@
 name: tasks
 slug: tasks
 owner: pioneer
-description: "Use this skill when Pioneer should create, inspect, update, reschedule, pause, resume, finish, cancel, troubleshoot, or configure delivery for durable tasks, scheduled tasks, recurring tasks, interval tasks, cron jobs, background work, or existing task state."
-version: "0.1.6"
+description: "Use this skill when Pioneer should create, inspect, update, reschedule, pause, resume, finish, cancel, troubleshoot, or configure delivery for durable tasks, scheduled tasks, recurring tasks, interval tasks, cron jobs, worker-event subscriptions, background work, or existing task state."
+version: "0.2.0"
 user-invocable: true
 disable-model-invocation: false
 implicit-invocation: required
@@ -39,9 +39,9 @@ Return the run result in the execution thread and let the configured delivery po
 
 Before using durable task tools, decide what kind of task work this is. Normally set requireReview:false. Set true explicitly only when each result must wait for an authorized reviewer, for any trigger type.
 
-1. If work should run later or repeatedly, use `task_create` to create a scheduled, interval, or cron task with self-contained future-run instructions.
+1. Use `task_create` with self-contained instructions for work that runs later. Choose a time trigger, a worker-event subscription, or a subscription with an optional schedule.
 2. If existing task behavior must change, inspect it first with `task_get` or `task_list`.
-3. For an extra run now, use `task_run_now` when available. To replace the schedule, use `task_reschedule`.
+3. For an extra run now, use `task_run_now` when available. To replace a trigger, use `task_reschedule`. For a subscribed monitor, keep the full dependency trigger and change its nested schedule.
 4. If delivery changes, patch only delivery and verify it.
 5. If the task should be temporarily stopped or restarted, use pause/resume tools when visible.
 6. If the user asks to stop permanently while letting current work finish, use `task_finish` when visible. Use `task_cancel` when the user wants cancellation under its existing interruption rules.
@@ -57,15 +57,16 @@ For a monitor that reacts to worker results, use a dependency trigger in
 in the current authorized capsule and the events the monitor needs. A cron or
 interval in `policy.schedule` adds periodic runs to that same monitor. With no
 schedule the monitor waits for worker events. Subscribe to `review_required`
-to see the candidate before its worker completes. See the trigger examples in
-[tool schemas](references/tool-schemas.md).
+to see the candidate before its worker completes. If creation returns
+`waitable:false`, confirm the saved subscription. See [tool schemas](references/tool-schemas.md#worker-result-subscriptions)
+for the payload and run metadata.
 
 ## Load References When Needed
 
 Keep this file in context for normal durable task work. Load detailed references only for the matching situation:
 
 - Read `references/tool-schemas.md` before constructing non-trivial durable task payloads, after schema errors, or when exact field names matter.
-- Read [references/delivery-and-scheduled.md](references/delivery-and-scheduled.md) before creating or updating scheduled/interval/cron tasks, requesting an extra run, pausing/resuming schedules, or changing delivery.
+- Read [references/delivery-and-scheduled.md](references/delivery-and-scheduled.md) for schedule changes, pause/resume, extra runs, and delivery, including subscribed monitors.
 - Read `references/troubleshooting.md` after task tool failures, missing final answers, hidden results, noisy recurring messages, delivery confusion, or stuck/stale tasks.
 
 For current-turn attached child agents, read `system:pioneer/subagents`.

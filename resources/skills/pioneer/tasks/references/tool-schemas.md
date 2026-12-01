@@ -51,7 +51,7 @@ For either catalog, follow `nextCursor` with the original arguments and the same
 
 ## task_create For Scheduled Or Background Tasks
 
-Use `task_create` with `trigger` for scheduled, interval, or cron work.
+Use `task_create` with `trigger` for scheduled, interval, cron, or subscribed work.
 
 Common cron task:
 
@@ -183,16 +183,33 @@ inside the policy for the same monitor to run both periodically and on events.
 }
 ```
 
-Include the title, goal, self-contained instructions and output instructions on
+The subscription belongs to a detached, recurring agent task. Use the
+worker's task ID whether the worker is attached or detached. For
+`review_required`, create the worker with `requireReview:true`. Include the
+monitor's title, goal, self-contained instructions, and output instructions on
 creation. `run_succeeded` selects successful runs that did not enter mandatory
-review. `task_update` replaces the source list and filter by supplying the full
-trigger. Keep the existing schedule in the replacement to preserve its cursor.
-To remove subscriptions and keep a schedule, replace the trigger with that
-ordinary interval or cron. The author and the durable monitor need access to
-the subscribed worker in their capsule. Each event run exposes `taskEvent`
-with `taskId`, `runId`, event type, and `candidateId` when present. Mixed
-schedule runs expose `scheduledAt`. Read the candidate data with the exact ID
-via `task_result` before deciding through the usual review flow.
+review. `review_required` also fires for each replacement candidate after a
+revision. The failed, blocked, and cancelled filters select final outcomes.
+An intermediate retry or transient revision blockage does not qualify.
+
+Use distinct worker IDs in the same capsule (up to 128). The author and the
+monitor both need access to the sources. The runtime checks eligibility again
+before dispatch. A newly saved subscription can pick up eligible work that
+already exists, so include instructions for processing that work on the first run.
+
+To change sources or events, fetch the saved configuration and submit the full
+dependency trigger with `task_update`. Keep the existing `policy.schedule`
+including its options to preserve its cursor. Omit only the nested schedule
+to switch to events only. Replacing the whole trigger with an ordinary
+interval or cron removes the subscription.
+
+In `task_get`, read `runs[].taskEvent` for the worker's `taskId`, `runId`,
+`event`, `eventId`, and `candidateId` when present. The outer run belongs to
+the monitor. A periodic run of the same monitor has `runs[].scheduledAt`.
+In the monitor's own instructions, branch on the supplied task event or
+scheduled occurrence. Tell the future monitor to use the tools visible in its
+run or request the Tasks domain when supported. For a review event, follow
+the exact-candidate workflow in `system:pioneer/subagents`.
 
 ## task_list
 
@@ -274,8 +291,10 @@ For eligibility and effects on existing work and schedules, see
 
 ## task_reschedule
 
-Use to replace only the schedule. For choosing between a schedule change and an
-extra run, see [Schedule Changes And Extra Runs](delivery-and-scheduled.md#schedule-changes-and-extra-runs).
+Use to replace the trigger. For a subscribed monitor, submit the full
+dependency trigger with the source IDs and events and change `policy.schedule`.
+The standalone cron example below replaces any existing subscription. For
+choosing between a schedule change and an extra run, see [Schedule Changes And Extra Runs](delivery-and-scheduled.md#schedule-changes-and-extra-runs).
 
 ```json
 {
@@ -287,6 +306,10 @@ extra run, see [Schedule Changes And Extra Runs](delivery-and-scheduled.md#sched
   }
 }
 ```
+
+For a subscribed monitor, pass the full trigger shown in
+[Worker-result subscriptions](#worker-result-subscriptions) along with `taskId`.
+Keep the saved sources and event filter. Apply the requested changes inside `policy.schedule`.
 
 Use `task_update` when changing schedule plus instructions, delivery, or other task fields.
 
@@ -300,7 +323,7 @@ Resume when a paused task should run according to its configured trigger again.
 
 The pause response includes `scheduleOutcome`:
 
-- `paused`: future schedule firings were paused.
+- `paused`: future trigger dispatch was paused, including worker events.
 - `no_future_firings`: no future firings remain, including an exhausted one-shot.
 - `not_applied`: the operation was not applied, for example to a terminal task.
 
@@ -385,7 +408,7 @@ Rules:
 
 ## task_wait Caveat
 
-Do not call `task_wait` after creating scheduled future work unless the returned run is active and waitable.
+Do not call `task_wait` after creating future or subscribed work unless the returned run is active and waitable. Confirm the saved trigger and any periodic schedule.
 
 For active attached work, `timedOut:true` means only the requested wait window expired. It does not stop or diagnose a run; waiting again with `taskIds` or `runIds` is allowed. A run's own timeout is reported in its status and error.
 

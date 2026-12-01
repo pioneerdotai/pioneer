@@ -41,3 +41,9 @@ skill_id = "HtmL6PrEvIeWsPiOnEeR1"
 owner = "pioneer"
 slug = "html"
 resource_path = "pioneer/html"
+
+[[skills]]
+skill_id = "OrCh6mTk4Xq8Vp2Nz7LsQ"
+owner = "pioneer"
+slug = "orchestrator"
+resource_path = "pioneer/orchestrator"
