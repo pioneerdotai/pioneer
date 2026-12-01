@@ -10137,11 +10137,12 @@ impl MessageProcessor {
                     diagnostic: "initial CLI acceptance does not match the saved attempt".into(),
                 });
             }
-            if full.native_turn_id.is_some() {
-                anyhow::ensure!(
-                    full.native_turn_id.as_ref() == Some(&native_turn_id),
-                    "deferred CLI acceptance conflicts with the native binding"
-                );
+            if full.native_turn_id.is_some()
+                && full.native_turn_id.as_ref() != Some(&native_turn_id)
+            {
+                return Err(CliRuntimeRecoveryStartFailure::InvalidBinding {
+                    diagnostic: "deferred CLI acceptance conflicts with the native binding".into(),
+                });
             }
             InitialCliRequest::Accepted(native_turn_id)
         } else if let Some(sent) = self
@@ -10149,14 +10150,16 @@ impl MessageProcessor {
             .get_cli_runtime_native_event(&intent.id)
             .await?
         {
-            anyhow::ensure!(
-                sent.turn_id == intent.turn_id
-                    && sent.native_thread_id == intent.native_thread_id
-                    && sent.runtime_id == intent.runtime_id
-                    && sent.native_turn_id == deferred_turn_id
-                    && (deferred_turn_id.is_none() || deferred_turn_id == full.native_turn_id),
-                "initial CLI send intent differs from the native binding"
-            );
+            if sent.turn_id != intent.turn_id
+                || sent.native_thread_id != intent.native_thread_id
+                || sent.runtime_id != intent.runtime_id
+                || sent.native_turn_id != deferred_turn_id
+                || (deferred_turn_id.is_some() && deferred_turn_id != full.native_turn_id)
+            {
+                return Err(CliRuntimeRecoveryStartFailure::InvalidBinding {
+                    diagnostic: "initial CLI send intent differs from the native binding".into(),
+                });
+            }
             InitialCliRequest::Uncertain
         } else {
             InitialCliRequest::Unsent
