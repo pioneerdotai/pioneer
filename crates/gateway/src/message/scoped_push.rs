@@ -2144,8 +2144,10 @@ mod section_budget_tests {
             let recovery: WorkspacePushNotification =
                 serde_json::from_value(recovery.params.unwrap()).unwrap();
             assert!(recovery.resync_required);
+            Ok(())
         })
-        .await;
+        .await
+        .expect("run the scoped push database test");
     }
 
     #[test]

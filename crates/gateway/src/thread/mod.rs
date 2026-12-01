@@ -2414,6 +2414,8 @@ fn test_subscription_identity(connection_id: ConnectionId) -> ThreadSubscription
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::{ThreadManager, ThreadSubscriptionIdentity};
     use pioneer_protocol::{
         PermissionBehavior, Thread, ThreadMode, ThreadOriginKind, ThreadSidebarVisibility,
