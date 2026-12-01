@@ -4951,6 +4951,36 @@ fn safe_mutation_recovery() -> ToolRecoveryMetadata {
     }
 }
 
+/// Keep the trigger schema used by turns saved before worker subscriptions.
+pub(crate) fn restore_pre_subscription_catalog(spec: &mut ToolSpec) {
+    let definitions = spec.parameters["$defs"]
+        .as_object_mut()
+        .expect("Task trigger definitions");
+    let policy = definitions
+        .get_mut("TaskDependencyTriggerPolicy")
+        .and_then(|schema| schema["properties"].as_object_mut())
+        .expect("dependency policy properties");
+    policy.remove("events");
+    policy.remove("schedule");
+    let modes = definitions
+        .get_mut("TaskDependencyTriggerMode")
+        .and_then(|schema| schema["enum"].as_array_mut())
+        .expect("dependency policy modes");
+    modes.retain(|mode| mode != "task_events");
+    definitions.remove("TaskSubscriptionEvent");
+    definitions.remove("TaskSubscriptionSchedule");
+
+    let trigger = definitions
+        .get_mut("TaskTriggerToolInput")
+        .and_then(|schema| schema["oneOf"].as_array_mut())
+        .expect("Task trigger variants");
+    let dependency = trigger
+        .iter_mut()
+        .find(|variant| variant["properties"]["kind"]["const"] == "dependency")
+        .expect("dependency trigger variant");
+    dependency["description"] = json!("Trigger when dependency policy is satisfied.");
+}
+
 /// Reconstruct the catalog installed before revision budgets were exposed.
 /// Keep the original descriptions as part of the frozen provider contract.
 pub(crate) fn restore_pre_revision_budget_catalog(spec: &mut ToolSpec) {

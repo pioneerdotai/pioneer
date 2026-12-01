@@ -181,8 +181,9 @@ impl NativeToolFamily {
 
     fn legacy_definitions(self, name: &str) -> impl Iterator<Item = &'static ToolSpec> {
         static TASK_OPTIONS: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
-        static TASK_CREATE: std::sync::OnceLock<[ToolSpec; 2]> = std::sync::OnceLock::new();
-        static TASK_UPDATE: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        static TASK_CREATE: std::sync::OnceLock<[ToolSpec; 3]> = std::sync::OnceLock::new();
+        static TASK_UPDATE: std::sync::OnceLock<[ToolSpec; 2]> = std::sync::OnceLock::new();
+        static TASK_RESCHEDULE: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
         static TASK_RESULT: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
         let current_spec = || {
             self.catalog()
@@ -192,14 +193,14 @@ impl NativeToolFamily {
                 .spec
                 .clone()
         };
-        let previous_budget_spec = || {
+        let pre_subscription_spec = || {
             let mut spec = current_spec();
-            crate::task_tools::restore_pre_revision_budget_catalog(&mut spec);
+            crate::task_tools::restore_pre_subscription_catalog(&mut spec);
             spec
         };
         let definitions = match (self, name) {
             (Self::Html, pioneer_tools::html::HTML_PREVIEW) => {
-                [Some(legacy_html_preview_spec()), None]
+                [Some(legacy_html_preview_spec()), None, None]
             }
             (Self::Tasks, "threads_start_options") => [
                 Some(TASK_OPTIONS.get_or_init(|| {
@@ -207,19 +208,33 @@ impl NativeToolFamily {
                     agent_action_spec(entry.name.as_str(), entry).spec
                 })),
                 None,
+                None,
             ],
             (Self::Tasks, "task_create") => {
-                let [previous, old_launch] = TASK_CREATE.get_or_init(|| {
-                    let previous = previous_budget_spec();
-                    let mut old_launch = previous.clone();
+                let [pre_subscription, pre_budget, old_launch] = TASK_CREATE.get_or_init(|| {
+                    let pre_subscription = pre_subscription_spec();
+                    let mut pre_budget = pre_subscription.clone();
+                    crate::task_tools::restore_pre_revision_budget_catalog(&mut pre_budget);
+                    let mut old_launch = pre_budget.clone();
                     crate::task_tools::restore_legacy_task_create_catalog(&mut old_launch);
-                    [previous, old_launch]
+                    [pre_subscription, pre_budget, old_launch]
                 });
-                [Some(previous), Some(old_launch)]
+                [Some(pre_subscription), Some(pre_budget), Some(old_launch)]
             }
             (Self::Tasks, "task_update") => {
-                [Some(TASK_UPDATE.get_or_init(previous_budget_spec)), None]
+                let [pre_subscription, pre_budget] = TASK_UPDATE.get_or_init(|| {
+                    let pre_subscription = pre_subscription_spec();
+                    let mut pre_budget = pre_subscription.clone();
+                    crate::task_tools::restore_pre_revision_budget_catalog(&mut pre_budget);
+                    [pre_subscription, pre_budget]
+                });
+                [Some(pre_subscription), Some(pre_budget), None]
             }
+            (Self::Tasks, "task_reschedule") => [
+                Some(TASK_RESCHEDULE.get_or_init(pre_subscription_spec)),
+                None,
+                None,
+            ],
             (Self::Tasks, "task_result") => [
                 Some(TASK_RESULT.get_or_init(|| {
                     let mut spec = current_spec();
@@ -227,8 +242,9 @@ impl NativeToolFamily {
                     spec
                 })),
                 None,
+                None,
             ],
-            _ => [None, None],
+            _ => [None, None, None],
         };
         definitions.into_iter().flatten()
     }

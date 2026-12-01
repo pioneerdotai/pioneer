@@ -56,21 +56,23 @@ async fn late_review_source(runtime: &TaskRuntime, worker: &str) -> TaskSubscrip
 async fn subscriptions_replay_late_candidate_revisions_and_pause_without_losing_queue_order() {
     pioneer_postgres_test::with_database(async |fixture| {
         let runtime = postgres_runtime_with_review(fixture).await;
-        let (worker, worker_run, candidate) = create_waiting_review_agent_task(
+        let (worker, worker_run, candidate) = Box::pin(create_waiting_review_agent_task(
             &runtime,
             3,
             0,
             TaskResultCandidateStatus::PendingReview,
-        )
+        ))
         .await;
         let mut another = create_params(TaskTriggerSpec::Immediate);
         another.owner_kind = TaskOwnerKind::Thread;
         another.owner_id = Some(TEST_PARENT_THREAD_ID.into());
         another.created_by_thread_id = another.owner_id.clone();
-        let another = runtime
-            .service()
-            .create_task(TaskCreateContext::default(), another)
-            .await?;
+        let another = Box::pin(
+            runtime
+                .service()
+                .create_task(TaskCreateContext::default(), another),
+        )
+        .await?;
         let another_run = another.run.unwrap();
         let first = monitor(&runtime, &worker, None).await;
         let second = monitor(
@@ -101,10 +103,11 @@ async fn subscriptions_replay_late_candidate_revisions_and_pause_without_losing_
         let late = late_review_source(&runtime, &worker).await;
         assert_eq!(late.candidate_id.as_deref(), Some(candidate.as_str()));
         let snapshot = second.trigger.next_fire_at;
+        // Keep the concurrent mutation futures off the test thread stack.
         let (one, replay, other) = tokio::join!(
-            service.enqueue_task_subscription(&first.task.id, &late),
-            service.enqueue_task_subscription(&first.task.id, &late),
-            service.enqueue_task_subscription(&second.task.id, &late),
+            Box::pin(service.enqueue_task_subscription(&first.task.id, &late)),
+            Box::pin(service.enqueue_task_subscription(&first.task.id, &late)),
+            Box::pin(service.enqueue_task_subscription(&second.task.id, &late)),
         );
         one?;
         replay?;
@@ -118,7 +121,7 @@ async fn subscriptions_replay_late_candidate_revisions_and_pause_without_losing_
         let mixed = store.get_task(&second.task.id).await?.unwrap();
         assert_eq!(mixed.runs.len(), 1);
         assert_eq!(mixed.triggers[0].next_fire_at, snapshot);
-        runtime.process_due_once(snapshot.unwrap()).await?;
+        Box::pin(runtime.process_due_once(snapshot.unwrap())).await?;
         let due = store.get_task(&second.task.id).await?.unwrap();
         assert_eq!(due.runs.len(), 2);
         let timer = due.runs[1].trigger_input.as_ref().unwrap();
@@ -141,12 +144,11 @@ async fn subscriptions_replay_late_candidate_revisions_and_pause_without_losing_
         );
 
         let context = parent_accept_context_for_candidate(&runtime, &worker, &candidate).await;
-        let revision = service
-            .revise_task_result_candidate(
-                context,
-                revise_params(worker.clone(), worker_run.clone(), candidate),
-            )
-            .await?;
+        let revision = Box::pin(service.revise_task_result_candidate(
+            context,
+            revise_params(worker.clone(), worker_run.clone(), candidate),
+        ))
+        .await?;
         assert!(!store.current_subscription_source(&late).await?);
         let mut turn = revision.task_run_turn;
         let timestamp = turn.created_at + 1;
@@ -185,15 +187,14 @@ async fn subscriptions_replay_late_candidate_revisions_and_pause_without_losing_
         );
         assert_ne!(updated.event_id, late.event_id);
 
-        service
-            .pause_task(
-                TaskMutationContext::default(),
-                TaskPauseParams {
-                    task_id: first.task.id.clone(),
-                    reason: None,
-                },
-            )
-            .await?;
+        Box::pin(service.pause_task(
+            TaskMutationContext::default(),
+            TaskPauseParams {
+                task_id: first.task.id.clone(),
+                reason: None,
+            },
+        ))
+        .await?;
         let closing = store
             .prepare_task_terminal_transition(TaskEventPayload::RunCancelled {
                 task_id: first.task.id.clone(),
@@ -202,9 +203,7 @@ async fn subscriptions_replay_late_candidate_revisions_and_pause_without_losing_
                 cancelled_at: timestamp,
             })
             .await?;
-        service
-            .enqueue_task_subscription(&first.task.id, &updated)
-            .await?;
+        Box::pin(service.enqueue_task_subscription(&first.task.id, &updated)).await?;
         let after = store.get_task(&first.task.id).await?.unwrap();
         assert_eq!(after.runs.len(), 2);
         let waiting = &after.runs[1];
@@ -230,17 +229,15 @@ async fn subscriptions_replay_late_candidate_revisions_and_pause_without_losing_
             .enqueue_task_subscription(&first.task.id, &updated)
             .await?;
         assert_eq!(store.get_task(&first.task.id).await?.unwrap().runs.len(), 2);
-        recovered
-            .service()
-            .resume_task(
-                TaskMutationContext::default(),
-                TaskResumeParams {
-                    task_id: first.task.id.clone(),
-                    reason: None,
-                    retry_revision_turn_id: None,
-                },
-            )
-            .await?;
+        Box::pin(recovered.service().resume_task(
+            TaskMutationContext::default(),
+            TaskResumeParams {
+                task_id: first.task.id.clone(),
+                reason: None,
+                retry_revision_turn_id: None,
+            },
+        ))
+        .await?;
         assert!(
             store
                 .claim_task_run_for_dispatch(&waiting.id, waiting.created_at)
@@ -255,18 +252,17 @@ async fn subscriptions_replay_late_candidate_revisions_and_pause_without_losing_
         };
         policy.depends_on_task_ids.push(another.task.id.clone());
         let before_edit = store.get_task(&second.task.id).await?.unwrap().triggers[0].next_fire_at;
-        let update = service
-            .update_task(
-                TaskMutationContext::default(),
-                TaskUpdateParams {
-                    task_id: second.task.id.clone(),
-                    trigger: Some(TaskTriggerInput {
-                        spec: edited.clone(),
-                    }),
-                    ..Default::default()
-                },
-            )
-            .await?;
+        let update = Box::pin(service.update_task(
+            TaskMutationContext::default(),
+            TaskUpdateParams {
+                task_id: second.task.id.clone(),
+                trigger: Some(TaskTriggerInput {
+                    spec: edited.clone(),
+                }),
+                ..Default::default()
+            },
+        ))
+        .await?;
         assert_eq!(update.trigger.as_ref().unwrap().next_fire_at, before_edit);
         assert!(
             store
@@ -290,9 +286,7 @@ async fn subscriptions_replay_late_candidate_revisions_and_pause_without_losing_
         let terminal =
             pioneer_crud::task_subscription_source(&terminal.id, &terminal.payload).unwrap();
         assert!(store.current_subscription_source(&terminal).await?);
-        service
-            .enqueue_task_subscription(&second.task.id, &terminal)
-            .await?;
+        Box::pin(service.enqueue_task_subscription(&second.task.id, &terminal)).await?;
         assert_eq!(
             store.get_task(&second.task.id).await?.unwrap().runs.len(),
             3
@@ -303,16 +297,15 @@ async fn subscriptions_replay_late_candidate_revisions_and_pause_without_losing_
         policy
             .depends_on_task_ids
             .retain(|id| id != &another.task.id);
-        service
-            .update_task(
-                TaskMutationContext::default(),
-                TaskUpdateParams {
-                    task_id: second.task.id.clone(),
-                    trigger: Some(TaskTriggerInput { spec: edited }),
-                    ..Default::default()
-                },
-            )
-            .await?;
+        Box::pin(service.update_task(
+            TaskMutationContext::default(),
+            TaskUpdateParams {
+                task_id: second.task.id.clone(),
+                trigger: Some(TaskTriggerInput { spec: edited }),
+                ..Default::default()
+            },
+        ))
+        .await?;
         assert!(
             store
                 .task_event_subscriber_frontier(&another.task.id)
@@ -320,16 +313,14 @@ async fn subscriptions_replay_late_candidate_revisions_and_pause_without_losing_
                 .is_none()
         );
 
-        recovered
-            .service()
-            .finish_task(
-                TaskMutationContext::user(TEST_PRINCIPAL_ID),
-                pioneer_protocol::TaskFinishParams {
-                    task_id: first.task.id.clone(),
-                    reason: None,
-                },
-            )
-            .await?;
+        Box::pin(recovered.service().finish_task(
+            TaskMutationContext::user(TEST_PRINCIPAL_ID),
+            pioneer_protocol::TaskFinishParams {
+                task_id: first.task.id.clone(),
+                reason: None,
+            },
+        ))
+        .await?;
         let after_finish = store
             .task_event_subscriber_frontier(&worker)
             .await?
@@ -341,17 +332,15 @@ async fn subscriptions_replay_late_candidate_revisions_and_pause_without_losing_
             vec![second.task.id.clone()]
         );
         // Publish a fresh selected outcome from the configured worker after finish.
-        recovered
-            .service()
-            .cancel_task(
-                TaskMutationContext::default(),
-                TaskCancelParams {
-                    task_id: worker.clone(),
-                    reason: Some("worker cancelled after monitor finish".into()),
-                    scope: pioneer_protocol::TaskCancelScope::TaskOnly,
-                },
-            )
-            .await?;
+        Box::pin(recovered.service().cancel_task(
+            TaskMutationContext::default(),
+            TaskCancelParams {
+                task_id: worker.clone(),
+                reason: Some("worker cancelled after monitor finish".into()),
+                scope: pioneer_protocol::TaskCancelScope::TaskOnly,
+            },
+        ))
+        .await?;
         let fresh = store
             .list_task_events_after(&worker, 0)
             .await?
@@ -387,17 +376,15 @@ async fn subscriptions_replay_late_candidate_revisions_and_pause_without_losing_
             .enqueue_task_subscription(&first.task.id, &fresh)
             .await?;
         assert_eq!(store.get_task_runs(&first.task.id).await?.len(), 2);
-        recovered
-            .service()
-            .cancel_task(
-                TaskMutationContext::default(),
-                TaskCancelParams {
-                    task_id: second.task.id.clone(),
-                    reason: None,
-                    scope: pioneer_protocol::TaskCancelScope::TaskOnly,
-                },
-            )
-            .await?;
+        Box::pin(recovered.service().cancel_task(
+            TaskMutationContext::default(),
+            TaskCancelParams {
+                task_id: second.task.id.clone(),
+                reason: None,
+                scope: pioneer_protocol::TaskCancelScope::TaskOnly,
+            },
+        ))
+        .await?;
         recovered
             .service()
             .enqueue_task_subscription(&second.task.id, &updated)
@@ -577,8 +564,6 @@ async fn subscriptions_publish_and_replay_only_the_final_revision_block() {
             .await?
             .task_run_turn;
         let now = turn.created_at + 1;
-        turn.status = TaskRunTurnStatus::Blocked;
-        turn.completed_at = Some(now);
         let mut error = crate::service::task_error(
             pioneer_protocol::TASK_REVISION_RETRY_PENDING,
             "automatic revision recovery pending".to_owned(),
@@ -608,6 +593,8 @@ async fn subscriptions_publish_and_replay_only_the_final_revision_block() {
         )
         .block_run_with_revision(turn.clone(), error.clone(), now)
         .await?;
+        turn.status = TaskRunTurnStatus::Blocked;
+        turn.completed_at = Some(now);
         let selected = [TaskSubscriptionEvent::RunBlocked];
         let (before, _) = store
             .task_subscription_catch_up(&worker, &selected, None)
