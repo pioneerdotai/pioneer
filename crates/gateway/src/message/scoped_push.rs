@@ -735,12 +735,16 @@ impl MessageProcessor {
 
     pub(super) async fn notify_thread_materialized(&self, workspace: &str, thread: &str) {
         self.push_scopes.2.fetch_add(1, Ordering::SeqCst);
-        let mut legacy = self.session_manager.connection_ids_for_workspace(workspace).await;
+        let mut legacy = self
+            .session_manager
+            .connection_ids_for_workspace(workspace)
+            .await;
         {
             let scopes = self.push_scopes.0.lock().expect("push scopes poisoned");
-            for (connection, scope) in scopes.iter().filter(|(_, scope)| {
-                scope.params.workspace_id == workspace && scope.params.tree
-            }) {
+            for (connection, scope) in scopes
+                .iter()
+                .filter(|(_, scope)| scope.params.workspace_id == workspace && scope.params.tree)
+            {
                 let mut pending = scope.pending.lock().expect("push pending poisoned");
                 pending.generation = pending.generation.wrapping_add(1);
                 pending.ready = None;
@@ -758,7 +762,9 @@ impl MessageProcessor {
         self.send_notification_to_reauthorized_workspace_connections(
             workspace,
             events::THREAD_TREE_CHANGED,
-            &ThreadTreeChangedNotification { workspace_id: workspace.to_owned() },
+            &ThreadTreeChangedNotification {
+                workspace_id: workspace.to_owned(),
+            },
             legacy,
         )
         .await;
@@ -1432,17 +1438,16 @@ impl MessageProcessor {
         let membership_changed = if outside_visible_rows.is_empty() {
             false
         } else {
-            self
-                .thread_tree_includes_any(
-                    &workspace_proof,
-                    connection,
-                    &ThreadSubscriptionIdentity::new(
-                        principal.principal_id.clone(),
-                        principal.session_id.clone(),
-                    ),
-                    &outside_visible_rows,
-                )
-                .await?
+            self.thread_tree_includes_any(
+                &workspace_proof,
+                connection,
+                &ThreadSubscriptionIdentity::new(
+                    principal.principal_id.clone(),
+                    principal.session_id.clone(),
+                ),
+                &outside_visible_rows,
+            )
+            .await?
         };
         let ready = ready.unwrap_or_default();
         let unread_ids: Vec<_> = authorized
@@ -2091,7 +2096,10 @@ mod section_budget_tests {
                     .unwrap(),
                 FrameDelivery::Sent
             ));
-            assert_eq!(receiver.recv().await, Some(Message::Text(text.clone().into())));
+            assert_eq!(
+                receiver.recv().await,
+                Some(Message::Text(text.clone().into()))
+            );
 
             processor.dirty_push(&workspace, None, Some("next-root"), None, false, None);
             assert!(matches!(
@@ -2108,7 +2116,10 @@ mod section_budget_tests {
                     .unwrap(),
                 FrameDelivery::Sent
             ));
-            assert_eq!(receiver.recv().await, Some(Message::Text(text.clone().into())));
+            assert_eq!(
+                receiver.recv().await,
+                Some(Message::Text(text.clone().into()))
+            );
 
             scope.pending.lock().unwrap().recovery = true;
             assert!(matches!(

@@ -13,9 +13,8 @@ use pioneer_client::{
     navigation::{ClientNavigationState, SemanticDestination},
     workspaces::{
         ThreadAgentsDocSummary, ThreadFolder, ThreadPlacement, Workspace,
-        WorkspaceRecentWindowUpdate,
-        catalog::WorkspaceCatalogPublication, directory::ThreadTreePublication,
-        intents::WorkspaceIntent,
+        WorkspaceRecentWindowUpdate, catalog::WorkspaceCatalogPublication,
+        directory::ThreadTreePublication, intents::WorkspaceIntent,
     },
 };
 use pioneer_desktop_foundation::{

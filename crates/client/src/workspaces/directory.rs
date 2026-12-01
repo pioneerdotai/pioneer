@@ -466,7 +466,10 @@ impl ThreadDirectoryStore {
                 .iter()
                 .filter(|id| {
                     !self.surface_drafts.contains_key(*id)
-                        && self.threads.get(*id).is_some_and(|t| t.workspace_id == workspace)
+                        && self
+                            .threads
+                            .get(*id)
+                            .is_some_and(|t| t.workspace_id == workspace)
                 })
                 .cloned()
                 .collect(),
@@ -591,7 +594,9 @@ impl ThreadDirectoryStore {
         // The request can be pending while the published page is still ready.
         // An unrelated push during that request keeps the published receipt.
         if !loading
-            && load.as_ref().is_some_and(|load| load.state == ThreadTreeLoadState::Pending)
+            && load
+                .as_ref()
+                .is_some_and(|load| load.state == ThreadTreeLoadState::Pending)
             && let Some(previous) = self.ready_load(workspace)
         {
             load = Some(previous);
@@ -1824,7 +1829,11 @@ mod tests {
                 "a",
                 &TreeReply {
                     core: &core,
-                    response: response(vec![thread("keep", "a", 1), thread("remove", "a", 2)], &[], &[]),
+                    response: response(
+                        vec![thread("keep", "a", 1), thread("remove", "a", 2)],
+                        &[],
+                        &[],
+                    ),
                     during: |_: &ClientCore| {},
                 },
             )
@@ -1846,8 +1855,8 @@ mod tests {
         assert!(!after.snapshot().threads_by_id.contains_key("remove"));
         assert!(!after.is_loading());
 
-        assert!(core
-            .refresh_workspace_tree_with_transport(
+        assert!(
+            core.refresh_workspace_tree_with_transport(
                 "a",
                 &TreeReply {
                     core: &core,
@@ -1855,7 +1864,8 @@ mod tests {
                     during: |_: &ClientCore| {},
                 },
             )
-            .is_err());
+            .is_err()
+        );
         assert!(Arc::ptr_eq(&core.workspace_tree("a").unwrap(), &after));
     }
 

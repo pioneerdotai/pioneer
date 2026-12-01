@@ -458,7 +458,10 @@ async fn child_delivery_item_does_not_read_the_parent_execution_run_sharing_its_
     let viewed = mark_viewed_task_completion_inbox_read_with_changes(db, &access(A), &params, at)
         .await
         .unwrap();
-    assert_eq!(viewed.confirmed_proofs, [params.result_items[0].proof_key()]);
+    assert_eq!(
+        viewed.confirmed_proofs,
+        [params.result_items[0].proof_key()]
+    );
     assert_eq!(
         viewed.changed_run_ids.into_iter().collect::<Vec<_>>(),
         ["child-visible-run"]

@@ -279,7 +279,9 @@ impl Render for SidebarRowView {
                             }
                         }
                     })
-                    .child(sidebar_header_title(t!("sidebar.title.threads").to_string()))
+                    .child(sidebar_header_title(
+                        t!("sidebar.title.threads").to_string(),
+                    ))
                     .when(can_manage_workspace, |this| {
                         this.child(
                             h_flex().pr_2().items_center().child(
@@ -818,8 +820,9 @@ impl ThreadSidebarView {
                     let mut offset = scroll.offset();
                     let scroll_top = -f32::from(offset.y);
                     let first_visible = (scroll_top / TREE_ROW_HEIGHT_PX) as usize;
-                    let viewport_rows =
-                        (f32::from(scroll.bounds().size.height) / TREE_ROW_HEIGHT_PX).ceil() as usize;
+                    let viewport_rows = (f32::from(scroll.bounds().size.height)
+                        / TREE_ROW_HEIGHT_PX)
+                        .ceil() as usize;
                     let anchors = if !force_structure && scroll_top > 0. {
                         (first_visible..)
                             .take(viewport_rows + 1)
@@ -831,9 +834,10 @@ impl ThreadSidebarView {
                         Vec::new()
                     };
                     state.set_items(model.items, cx);
-                    if let Some((before, after)) = anchors.into_iter().find_map(|(before, id)| {
-                        state.index_of(&id).map(|after| (before, after))
-                    }) {
+                    if let Some((before, after)) = anchors
+                        .into_iter()
+                        .find_map(|(before, id)| state.index_of(&id).map(|after| (before, after)))
+                    {
                         offset.y = px((f32::from(offset.y)
                             + (before as f32 - after as f32) * TREE_ROW_HEIGHT_PX)
                             .min(0.));
@@ -863,7 +867,10 @@ impl ThreadSidebarView {
             .retain(|id, _| live_ids.contains(id.as_str()));
         let capabilities = self.principal_presentation_capabilities();
         // Give every heading the same baseline within its uniform list slot.
-        let has_sections = self.tree_structure.iter().any(|(id, ..)| is_section_header(id));
+        let has_sections = self
+            .tree_structure
+            .iter()
+            .any(|(id, ..)| is_section_header(id));
         for (node_id, depth, _, _) in &self.tree_structure {
             let key = parse_sidebar_tree_node_key(node_id);
             let section_header_gap = has_sections
@@ -1567,7 +1574,10 @@ fn sidebar_header_title(title: String) -> Div {
 }
 
 fn is_section_header(id: &str) -> bool {
-    matches!(id, "section:need-attention" | "section:working" | "section:recent")
+    matches!(
+        id,
+        "section:need-attention" | "section:working" | "section:recent"
+    )
 }
 
 fn section_header_title(id: &str) -> Option<String> {

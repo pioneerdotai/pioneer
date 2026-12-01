@@ -414,7 +414,10 @@ impl ClientCore {
                         let thread = &patch.thread;
                         thread.workspace_id == packet.workspace_id && known_tree_id(&thread.id)
                     })
-                    && packet.indicators.iter().all(|patch| known_tree_id(&patch.thread_id)));
+                    && packet
+                        .indicators
+                        .iter()
+                        .all(|patch| known_tree_id(&patch.thread_id)));
             let valid_sections = packet.thread_sections.as_ref().is_none_or(|patch| {
                 scope.params.thread_sections
                     && patch
@@ -590,7 +593,10 @@ impl ClientCore {
                 if let Some(identity) = disable {
                     owner.push.unsupported_identity = Some(identity);
                 }
-                registry.directory.pending_section_states.remove(&packet.workspace_id);
+                registry
+                    .directory
+                    .pending_section_states
+                    .remove(&packet.workspace_id);
                 if !keep_visible
                     && registry
                         .directory
@@ -1213,7 +1219,8 @@ pub(super) mod tests {
                 window_hours: Some(48),
                 snapshot_end: true,
                 upserts: vec![ThreadSectionEntry {
-                    thread: core.workspace_tree("ws").unwrap().snapshot().threads_by_id["a"].clone(),
+                    thread: core.workspace_tree("ws").unwrap().snapshot().threads_by_id["a"]
+                        .clone(),
                     last_activity_at: None,
                     unread_count: 3,
                     has_running_tasks: false,
@@ -1429,7 +1436,11 @@ pub(super) mod tests {
         let renewed = transport.first.lock().unwrap().clone().unwrap();
         assert_ne!(renewed.epoch, next.epoch);
         assert_eq!(
-            core.workspace_tree("ws").unwrap().snapshot().thread_sections.need_attention,
+            core.workspace_tree("ws")
+                .unwrap()
+                .snapshot()
+                .thread_sections
+                .need_attention,
             ["a"]
         );
         next = renewed;

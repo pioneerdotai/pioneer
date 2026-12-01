@@ -1078,9 +1078,11 @@ pub async fn mark_viewed_task_completion_inbox_read<C: ConnectionTrait + Transac
     viewed: &pioneer_protocol::TaskCompletionInboxViewedParams,
     at: &str,
 ) -> Result<Vec<String>> {
-    Ok(mark_viewed_task_completion_inbox_read_with_changes(db, access, viewed, at)
-        .await?
-        .confirmed_proofs)
+    Ok(
+        mark_viewed_task_completion_inbox_read_with_changes(db, access, viewed, at)
+            .await?
+            .confirmed_proofs,
+    )
 }
 
 #[derive(Default)]
