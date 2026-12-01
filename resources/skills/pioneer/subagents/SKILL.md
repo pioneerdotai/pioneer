@@ -2,8 +2,8 @@
 name: subagents
 slug: subagents
 owner: pioneer
-description: "Use this skill when Pioneer should delegate current-turn work to attached task-backed subagents, coordinate parallel child agents, wait for child results, review/revise/accept/cancel/detach attached work, or synthesize accepted child results into the parent answer."
-version: "0.2.4"
+description: "Use this skill when Pioneer should delegate current-turn work to attached task-backed subagents, coordinate parallel child agents, wait for child results, review/revise/accept/cancel/detach attached work, synthesize accepted child results into the parent answer, or review a worker candidate from a task event."
+version: "0.3.0"
 user-invocable: true
 disable-model-invocation: false
 implicit-invocation: required
@@ -20,7 +20,7 @@ The initiating thread is the original user-facing conversation. A subagent execu
 
 ## Product Model
 
-Use this skill for immediate delegation only:
+Use this skill for worker candidate review and immediate delegation. Delegate when the parent needs:
 
 - parallel investigation;
 - independent verification;
@@ -28,13 +28,20 @@ Use this skill for immediate delegation only:
 - independent file/system/hypothesis inspection;
 - work that should block the parent answer until reviewed.
 
-Do not use this skill for scheduled, recurring, future, or long-running background work. For durable future/background tasks, read `system:pioneer/tasks`.
+Use `system:pioneer/tasks` to configure durable monitors and other scheduled or background work.
 
 ## Communication Boundary
 
 Inter-agent chat is not currently supported. Do not use `thread_message_send`, `threads_turn_start`, or equivalent conversation writes to exchange instructions, progress, questions, blockers, or results between parent, child, or sibling agents.
 
 A child returns its result and blockers in its own execution thread. With requireReview:false it completes automatically; the parent reads the terminal result through task_wait/task_get. With requireReview:true it submits a review candidate; the parent reads task_wait/task_result and uses task_accept/task_revise. Do not send an additional message to announce or duplicate the result.
+
+An authorized detached monitor can subscribe to an attached or detached
+worker in the same capsule. A worker created with `requireReview:true` emits
+`review_required` for its initial and replacement candidates. Use
+[Review from a worker event](references/tool-schemas.md#review-from-a-worker-event)
+when the monitor receives a candidate. The parent's wait loop applies to
+active attached work.
 
 ## Quick Start
 

@@ -11,6 +11,7 @@ mod results;
 pub(crate) mod run_occurrence;
 mod runs;
 pub(crate) mod scheduler;
+mod subscriptions;
 pub(crate) mod terminal;
 mod views;
 pub(crate) mod webhook;

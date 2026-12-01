@@ -111,9 +111,13 @@ without changing recurrence or the next planned fire. Current work continues;
 normal concurrency and admission limits apply. It cannot resume paused or blocked
 work, reopen terminal tasks, or override a finish request.
 
-`task_reschedule` replaces the schedule; `task_update` can replace its trigger
-while changing other fields. Replacing an interval/cron trigger with `immediate`
-or `scheduled_at` removes recurrence. For an early first check followed by
+`task_reschedule` replaces the trigger. For a monitor that uses worker
+events and a schedule, read its current trigger with `task_get` and submit
+the full dependency trigger with the same source IDs and events and the new
+`policy.schedule`. Submitting a plain cron or interval replaces the subscription.
+Use `task_update` to change the trigger together with other task fields.
+Replacing an interval/cron trigger with `immediate` or `scheduled_at`
+removes recurrence. For an early first check followed by
 recurring checks, save an interval/cron trigger and request the extra run with
 `task_run_now`. Future-run instructions alone cannot establish recurrence.
 When copying an existing monitor, inspect its configuration and explicitly
@@ -130,8 +134,11 @@ has no future firings; it need not acquire the literal trigger status `paused`.
 See [the pause response](tool-schemas.md#task_pause-and-task_resume) to interpret
 `scheduleOutcome`.
 
-Resume preserves the configured interval/cron trigger. After either operation,
-use the response or `task_get` to verify the schedule and next fire time.
+Pause applies to both the event and timer paths of a subscribed monitor and
+leaves already started runs running. Resume preserves the subscription and any
+nested schedule. Eligible pending events can dispatch after resume. After either
+operation, confirm the trigger status and source filters in the response or
+`task_get`. Check the next fire time only when a time trigger is configured.
 
 ## Scheduled Task Instructions
 

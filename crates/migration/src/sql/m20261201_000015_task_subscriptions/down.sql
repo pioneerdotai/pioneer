@@ -1,0 +1,11 @@
+DROP TRIGGER task_subscription_thread_membership_delete ON thread_membership;
+DROP TRIGGER task_subscription_thread_membership_update ON thread_membership;
+DROP TRIGGER task_subscription_workspace_membership_delete ON workspace_membership;
+DROP TRIGGER task_subscription_workspace_membership_update ON workspace_membership;
+DROP TRIGGER task_subscription_root_authority_delete ON thread;
+DROP TRIGGER task_subscription_root_authority_update ON thread;
+DROP TRIGGER task_subscription_workspace_authority_delete ON workspace;
+DROP TRIGGER task_subscription_workspace_authority_update ON workspace;
+DROP TRIGGER task_subscription_principal_authority_delete ON gateway_principal;
+DROP TRIGGER task_subscription_principal_authority_update ON gateway_principal;
+DROP FUNCTION pioneer_task_read_authority_changed();

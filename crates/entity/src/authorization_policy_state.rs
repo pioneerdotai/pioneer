@@ -13,6 +13,7 @@ pub struct Model {
     #[sea_orm(column_type = "Text")]
     pub code_policy_fingerprint: String,
     pub updated_at: DateTimeWithTimeZone,
+    pub task_read_revision: i64,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

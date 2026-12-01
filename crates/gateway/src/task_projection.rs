@@ -692,6 +692,14 @@ fn task_public_error_code(class: TaskErrorClass) -> pioneer_protocol::PublicErro
 pub(crate) fn project_run(task: &Task, run: &TaskRun) -> PublicTaskRun {
     let status = run.effective_status(task);
     PublicTaskRun {
+        task_event: run
+            .trigger_input
+            .as_ref()
+            .and_then(|input| input.task_event.clone()),
+        scheduled_at: run
+            .trigger_input
+            .as_ref()
+            .and_then(|input| input.scheduled_at),
         review_budget: None,
         id: run.id.clone(),
         task_id: run.task_id.clone(),
@@ -1489,6 +1497,8 @@ mod tests {
             task_id: response.task.id.clone(),
             trigger_id: Some(response.triggers[1].id.clone()),
             trigger_input: Some(pioneer_protocol::TaskRunTriggerInput {
+                task_event: None,
+                scheduled_at: None,
                 content_type: Some("application/octet-stream".to_owned()),
                 encoding: pioneer_protocol::TaskRunInputEncoding::Utf8,
                 body: raw_webhook_body.to_owned(),

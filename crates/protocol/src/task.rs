@@ -139,6 +139,7 @@ pub enum TaskDependencyTriggerMode {
     AllSucceeded,
     AnySucceeded,
     AllTerminal,
+    TaskEvents,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +204,84 @@ pub struct TaskDependencyTriggerPolicy {
     pub mode: TaskDependencyTriggerMode,
     #[serde(default)]
     pub depends_on_task_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<TaskSubscriptionEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<TaskSubscriptionSchedule>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskSubscriptionEvent {
+    ReviewRequired,
+    RunSucceeded,
+    RunFailed,
+    RunBlocked,
+    RunCancelled,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum TaskSubscriptionSchedule {
+    Interval {
+        interval_seconds: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_anchor_at: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catch_up_policy: Option<TaskTriggerCatchUpPolicy>,
+    },
+    Cron {
+        cron_expr: String,
+        timezone: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catch_up_policy: Option<TaskTriggerCatchUpPolicy>,
+    },
+}
+
+impl From<&TaskSubscriptionSchedule> for TaskTriggerSpec {
+    fn from(schedule: &TaskSubscriptionSchedule) -> Self {
+        match schedule {
+            TaskSubscriptionSchedule::Interval {
+                interval_seconds,
+                interval_anchor_at,
+                catch_up_policy,
+            } => Self::Interval {
+                interval_seconds: *interval_seconds,
+                interval_anchor_at: *interval_anchor_at,
+                catch_up_policy: *catch_up_policy,
+            },
+            TaskSubscriptionSchedule::Cron {
+                cron_expr,
+                timezone,
+                catch_up_policy,
+            } => Self::Cron {
+                cron_expr: cron_expr.clone(),
+                timezone: timezone.clone(),
+                catch_up_policy: *catch_up_policy,
+            },
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSubscriptionSource {
+    pub task_id: String,
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_id: Option<String>,
+    pub event: TaskSubscriptionEvent,
+    pub event_id: String,
+}
+
+impl TaskSubscriptionSource {
+    pub fn occurrence_key(&self) -> String {
+        format!("task_event:{}", self.event_id)
+    }
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq)]
@@ -255,6 +334,19 @@ pub enum TaskTriggerSpec {
 }
 
 impl TaskTriggerSpec {
+    pub fn subscription(&self) -> Option<&TaskDependencyTriggerPolicy> {
+        match self {
+            Self::Dependency { policy } if policy.mode == TaskDependencyTriggerMode::TaskEvents => {
+                Some(policy)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_recurring(&self) -> bool {
+        matches!(self, Self::Interval { .. } | Self::Cron { .. }) || self.subscription().is_some()
+    }
+
     pub fn kind(&self) -> TaskTriggerKind {
         match self {
             Self::Immediate => TaskTriggerKind::Immediate,
@@ -1225,6 +1317,10 @@ pub enum TaskRunInputEncoding {
 #[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRunTriggerInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_event: Option<TaskSubscriptionSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
     pub encoding: TaskRunInputEncoding,
@@ -2238,7 +2334,16 @@ impl TaskEventPayload {
             Self::TaskQueued { task_id, run_id } => run_id
                 .as_deref()
                 .map(|run_id| format!("task:{task_id}:run:{run_id}:queued")),
-            Self::RunCreated { run, .. } => Some(format!("run:{}:created", run.id)),
+            Self::RunCreated { run, .. } => Some(
+                run.trigger_input
+                    .as_ref()
+                    .and_then(|input| input.task_event.as_ref())
+                    .filter(|_| run.attempt_number == 1)
+                    .map_or_else(
+                        || format!("run:{}:created", run.id),
+                        TaskSubscriptionSource::occurrence_key,
+                    ),
+            ),
             Self::RunStarting { run_id, .. } => Some(format!("run:{run_id}:starting")),
             Self::RunStarted { run_id, .. } => Some(format!("run:{run_id}:started")),
             Self::RunCompleted { run_id, .. }
@@ -3211,6 +3316,10 @@ pub struct PublicTask {
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicTaskRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_event: Option<TaskSubscriptionSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_at: Option<i64>,
     /// Present on task_get for reviewed runs. A null cap is unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_budget: Option<TaskRevisionBudget>,

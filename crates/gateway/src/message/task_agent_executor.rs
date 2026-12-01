@@ -1408,11 +1408,17 @@ async fn claim_task_turn_execution_for_recovery(
         .get_turn_execution(turn_id)
         .await?
         .with_context(|| format!("Task Turn `{turn_id}` has no durable execution-owner record"))?;
-    if execution.owner_id == processor.turn_execution_owner_id.as_ref() {
+    let now = now_timestamp_secs();
+    if execution.owner_id == processor.turn_execution_owner_id.as_ref()
+        && (execution.lease_until.timestamp() > now
+            || !processor
+                .crud_store
+                .task_owns_initial_cli_recovery(&execution.thread_id, turn_id)
+                .await?)
+    {
         return Ok(());
     }
 
-    let now = now_timestamp_secs();
     if processor
         .crud_store
         .claim_expired_turn_execution(
@@ -1428,6 +1434,212 @@ async fn claim_task_turn_execution_for_recovery(
     }
 
     bail!("task Turn execution is still owned by another live Gateway")
+}
+
+fn task_subscription_source(run: &TaskRun) -> Option<&pioneer_protocol::TaskSubscriptionSource> {
+    run.trigger_input.as_ref()?.task_event.as_ref()
+}
+
+fn has_subscription_dispatch_guard(run: &TaskRun) -> bool {
+    run.trigger_input
+        .as_ref()
+        .is_some_and(|input| input.task_event.is_some() || input.scheduled_at.is_some())
+}
+
+pub(super) enum SubscriptionDispatch {
+    Admitted,
+    Paused,
+    Superseded,
+    Rejected,
+}
+
+impl MessageProcessor {
+    /// RunStarted linearizes initial dispatch against the Task stream, for both
+    /// event occurrences and the timer half of a mixed trigger.
+    pub(super) async fn admit_task_subscription_for_dispatch(
+        &self,
+        run_id: &str,
+        worker_id: Option<&str>,
+    ) -> Result<SubscriptionDispatch> {
+        use pioneer_crud::{TaskSubscriptionRunGuard as Guard, TaskSubscriptionRunStart as Start};
+
+        let Some(run) = self.crud_store.get_task_run(run_id).await? else {
+            return Ok(SubscriptionDispatch::Rejected);
+        };
+        if !has_subscription_dispatch_guard(&run) {
+            return Ok(SubscriptionDispatch::Admitted);
+        }
+        if run.status.is_terminal() {
+            return Ok(SubscriptionDispatch::Rejected);
+        }
+        let store = Arc::new(self.crud_store.with_critical_writes());
+        let execution = store
+            .load_execution_for_run(run_id)
+            .await?
+            .context("subscription run has no execution reservation")?;
+        if worker_id.is_some() && execution.worker_id.as_deref() != worker_id {
+            return Ok(SubscriptionDispatch::Superseded);
+        }
+        let handle = TaskExecutionHandle::new(
+            Arc::clone(&store),
+            self.task_runtime.event_bus(),
+            run.task_id.clone(),
+            run.id.clone(),
+        );
+        let started_at = now_timestamp_secs();
+        if run.started_at.is_none() {
+            let worker_id = worker_id.context("missing subscription dispatch owner")?;
+            let mut committed = false;
+            for _ in 0..3 {
+                let proof = if let Some(source) = task_subscription_source(&run) {
+                    let revision = pioneer_crud::task_read_authority_revision(
+                        &store.database_connection(),
+                        false,
+                    )
+                    .await?;
+                    let admission = store.get_task_execution_admission(&run.task_id).await?;
+                    let authorized = if let Some(admission) = admission.as_ref() {
+                        self.subscription_admission_can_read_source(admission, &source.task_id)
+                            .await?
+                    } else {
+                        false
+                    };
+                    Some((source, revision, admission, authorized))
+                } else {
+                    None
+                };
+                #[cfg(test)]
+                self.completed_history_preparation_barrier
+                    .wait_if_armed(
+                        "__task_subscription_after_read_proof__",
+                        &tokio_util::sync::CancellationToken::new(),
+                    )
+                    .await;
+                let authority =
+                    proof
+                        .as_ref()
+                        .map(|(source, read_revision, admission, authorized)| {
+                            pioneer_crud::TaskSubscriptionRunAuthority {
+                                source,
+                                workspace_id: admission
+                                    .as_ref()
+                                    .map_or("", |row| row.workspace_id.as_str()),
+                                root_thread_id: admission
+                                    .as_ref()
+                                    .map_or("", |row| row.root_thread_id.as_str()),
+                                read_revision: *read_revision,
+                                authorized: *authorized,
+                            }
+                        });
+                let guard = Guard {
+                    worker_id,
+                    authority: authority.as_ref(),
+                };
+                match handle
+                    .mark_started_with_subscription_guard(started_at, Some(guard))
+                    .await?
+                {
+                    Start::Started(_) => {
+                        committed = true;
+                        break;
+                    }
+                    Start::AuthorityChanged => continue,
+                    Start::Paused => return Ok(SubscriptionDispatch::Paused),
+                    Start::Superseded => return Ok(SubscriptionDispatch::Superseded),
+                    Start::Unavailable => return Ok(SubscriptionDispatch::Rejected),
+                    Start::Unsubscribed => {
+                        if handle
+                            .cancel_unstarted_subscription(
+                                started_at,
+                                pioneer_crud::SUBSCRIPTION_REMOVED_BEFORE_START,
+                            )
+                            .await?
+                        {
+                            return Ok(SubscriptionDispatch::Rejected);
+                        }
+                        // A re-add that committed before cancellation won the
+                        // stream lock. Start against the current configuration.
+                        continue;
+                    }
+                    Start::Ineligible => {
+                        handle
+                            .cancel_unstarted_subscription(
+                                started_at,
+                                "task subscription source is no longer eligible",
+                            )
+                            .await?;
+                        return Ok(SubscriptionDispatch::Rejected);
+                    }
+                    Start::Finished => {
+                        handle
+                            .cancel_unstarted_subscription(
+                                started_at,
+                                "task finished before this run started",
+                            )
+                            .await?;
+                        return Ok(SubscriptionDispatch::Rejected);
+                    }
+                }
+            }
+            if !committed {
+                bail!("subscription authority or configuration changed repeatedly before launch");
+            }
+        }
+        if execution.status != TaskRunExecutionStatus::Running
+            && store
+                .mark_execution_running(
+                    &execution.id,
+                    started_at,
+                    Some(started_at.saturating_add(TASK_EXECUTION_LEASE_SECONDS)),
+                )
+                .await?
+                .is_none()
+        {
+            return Ok(SubscriptionDispatch::Rejected);
+        }
+        Ok(SubscriptionDispatch::Admitted)
+    }
+
+    pub(super) async fn park_subscription_dispatch(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+    ) -> Result<()> {
+        let store = self.crud_store.with_critical_writes();
+        if let Some(run) = store.get_task_run(run_id).await? {
+            let events = store
+                .park_unstarted_subscription(&run.task_id, run_id, worker_id, now_timestamp_secs())
+                .await?;
+            self.task_runtime.event_bus().publish_many(events).await;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn heartbeat_admitted_subscription_cli(
+        &self,
+        run_id: &str,
+        child_thread_id: &str,
+        child_turn_id: &str,
+    ) {
+        let (Ok(owner), Ok(Some(run)), Ok(Some(execution))) = (
+            self.task_agent_executor.processor(),
+            self.crud_store.get_task_run(run_id).await,
+            self.crud_store.load_execution_for_run(run_id).await,
+        ) else {
+            return;
+        };
+        let Ok(Some(task)) = self.crud_store.get_task_record(&run.task_id).await else {
+            return;
+        };
+        spawn_execution_heartbeat(
+            &owner,
+            execution.id,
+            child_thread_id.to_owned(),
+            child_turn_id.to_owned(),
+            run.id,
+            task_agent_liveness_timeouts(&task),
+        );
+    }
 }
 
 async fn verify_durable_task_child_admission(
@@ -2792,28 +3004,36 @@ impl TaskAgentExecutor {
                     return Err(error).context("failed to verify task CLI runtime child admission");
                 }
 
-                let started_at = now_timestamp_secs();
-                if let Err(error) = handle.mark_started(started_at).await {
-                    let abort_reason = "task_cli_runtime_run_start_failed".to_owned();
-                    processor
-                        .abort_prepared_task_cli_runtime_turn(prepared, abort_reason)
-                        .await;
-                    return Err(error).context("failed to mark task CLI runtime run started");
-                }
-                if let Err(error) = processor
-                    .crud_store
-                    .mark_execution_running(
-                        execution.id.as_str(),
-                        started_at,
-                        Some(started_at.saturating_add(TASK_EXECUTION_LEASE_SECONDS)),
-                    )
-                    .await
-                {
-                    let abort_reason = "task_cli_runtime_execution_start_failed".to_owned();
-                    processor
-                        .abort_prepared_task_cli_runtime_turn(prepared, abort_reason)
-                        .await;
-                    return Err(error).context("failed to mark task CLI runtime execution running");
+                let mut prepared = prepared;
+                let subscription = has_subscription_dispatch_guard(run);
+                if subscription {
+                    prepared.task_subscription_dispatch = Some((run.id.clone(),
+                        execution.worker_id.clone().context("missing subscription dispatch owner")?));
+                } else {
+                    let started_at = now_timestamp_secs();
+                    if let Err(error) = handle.mark_started(started_at).await {
+                        let abort_reason = "task_cli_runtime_run_start_failed".to_owned();
+                        processor
+                            .abort_prepared_task_cli_runtime_turn(prepared, abort_reason)
+                            .await;
+                        return Err(error).context("failed to mark task CLI runtime run started");
+                    }
+                    if let Err(error) = processor
+                        .crud_store
+                        .mark_execution_running(
+                            execution.id.as_str(),
+                            started_at,
+                            Some(started_at.saturating_add(TASK_EXECUTION_LEASE_SECONDS)),
+                        )
+                        .await
+                    {
+                        let abort_reason = "task_cli_runtime_execution_start_failed".to_owned();
+                        processor
+                            .abort_prepared_task_cli_runtime_turn(prepared, abort_reason)
+                            .await;
+                        return Err(error).context("failed to mark task CLI runtime execution running");
+                    }
+
                 }
 
                 // Activation publishes the canonical user-message lifecycle before
@@ -2827,7 +3047,7 @@ impl TaskAgentExecutor {
                         .await
                 })
                 .await;
-                if matches!(activation_result, Ok(Ok(()))) {
+                if !subscription && matches!(activation_result, Ok(Ok(()))) {
                     spawn_execution_heartbeat(
                         processor,
                         execution.id,
@@ -2878,32 +3098,35 @@ impl TaskAgentExecutor {
             .register_agent_action_binding(child_turn_id.clone(), action_binding)
             .await;
 
-        let started_at = now_timestamp_secs();
-        close_admitted_task_turn_on_error(
-            processor,
-            child_thread_id.as_str(),
-            child_turn_id.as_str(),
-            handle
-                .mark_started(started_at)
-                .await
-                .context("failed to mark hidden task run started"),
-        )
-        .await?;
-        close_admitted_task_turn_on_error(
-            processor,
-            child_thread_id.as_str(),
-            child_turn_id.as_str(),
-            processor
-                .crud_store
-                .mark_execution_running(
-                    execution.id.as_str(),
-                    started_at,
-                    Some(started_at.saturating_add(TASK_EXECUTION_LEASE_SECONDS)),
-                )
-                .await
-                .context("failed to mark task run execution running"),
-        )
-        .await?;
+        let subscription = has_subscription_dispatch_guard(run);
+        if !subscription {
+            let started_at = now_timestamp_secs();
+            close_admitted_task_turn_on_error(
+                processor,
+                child_thread_id.as_str(),
+                child_turn_id.as_str(),
+                handle
+                    .mark_started(started_at)
+                    .await
+                    .context("failed to mark hidden task run started"),
+            )
+            .await?;
+            close_admitted_task_turn_on_error(
+                processor,
+                child_thread_id.as_str(),
+                child_turn_id.as_str(),
+                processor
+                    .crud_store
+                    .mark_execution_running(
+                        execution.id.as_str(),
+                        started_at,
+                        Some(started_at.saturating_add(TASK_EXECUTION_LEASE_SECONDS)),
+                    )
+                    .await
+                    .context("failed to mark task run execution running"),
+            )
+            .await?;
+        }
         let workspace_skill_policies = close_admitted_task_turn_on_error(
             processor,
             child_thread_id.as_str(),
@@ -3042,6 +3265,28 @@ impl TaskAgentExecutor {
         }
         let runtime_permission_profile = turn_permission_profile;
         let _plugin_launch = processor.acquire_task_plugin_launch_guards(task, child_turn_id.as_str()).await?;
+        if subscription {
+            match Box::pin(close_admitted_task_turn_on_error(
+                processor, child_thread_id.as_str(), child_turn_id.as_str(),
+                Box::pin(processor.admit_task_subscription_for_dispatch(
+                    &run.id, execution.worker_id.as_deref(),
+                )).await,
+            )).await? {
+                SubscriptionDispatch::Admitted => {}
+                SubscriptionDispatch::Paused => {
+                    drop(_plugin_launch);
+                    let worker = execution.worker_id.as_deref().context("missing subscription dispatch owner")?;
+                    processor.park_subscription_dispatch(&run.id, worker).await?;
+                    return Ok(TaskExecutorStartOutcome::Queued);
+                }
+                SubscriptionDispatch::Superseded => return Ok(TaskExecutorStartOutcome::Queued),
+                SubscriptionDispatch::Rejected => {
+                    processor.mark_turn_blocked(child_thread_id, child_turn_id,
+                        "task subscription is no longer eligible".into()).await;
+                    return Ok(TaskExecutorStartOutcome::Started);
+                }
+            }
+        }
         if let Err(error) = processor
             .agent_manager
             .start_turn_with_hook_context_reasoning_permission_profile_security_snapshot_and_agent_skill_overlay(
@@ -4538,6 +4783,49 @@ impl TaskAgentExecutor {
                             action_binding,
                         )
                         .await;
+                    if has_subscription_dispatch_guard(run)
+                        && processor
+                            .crud_store
+                            .task_owns_initial_cli_recovery(&binding.thread_id, &binding.turn_id)
+                            .await?
+                    {
+                        // The Task owner retains the original input even after
+                        // RunStarted until the initial provider handoff is confirmed.
+                        match self
+                            .acquire_write_locks(
+                                processor,
+                                &task_response.task,
+                                run,
+                                handle.clone(),
+                            )
+                            .await?
+                        {
+                            TaskExecutorStartOutcome::Started => {}
+                            outcome => return Ok(outcome),
+                        }
+                        let worker = execution
+                            .worker_id
+                            .as_deref()
+                            .context("missing subscription recovery owner")?;
+                        let started = Box::pin(
+                            processor.recover_task_initial_cli_handoff(&binding, &run.id, worker),
+                        )
+                        .await
+                        .map_err(|error| {
+                            use super::turn_handlers::CliRuntimeRecoveryStartFailure::*;
+                            let diagnostic = match error {
+                                Unavailable { diagnostic } | InvalidBinding { diagnostic } => {
+                                    diagnostic
+                                }
+                            };
+                            anyhow!("initial CLI subscription recovery: {diagnostic}")
+                        })?;
+                        return Ok(if started {
+                            TaskExecutorStartOutcome::Started
+                        } else {
+                            TaskExecutorStartOutcome::Queued
+                        });
+                    }
                     spawn_execution_heartbeat(
                         processor,
                         execution.id.clone(),
@@ -4789,8 +5077,10 @@ impl TaskAgentExecutor {
             .register_agent_action_binding(child_turn_id.to_owned(), action_binding)
             .await;
 
-        if run.status != TaskRunStatus::Running
-            || execution.status != TaskRunExecutionStatus::Running
+        let subscription = has_subscription_dispatch_guard(run);
+        if !subscription
+            && (run.status != TaskRunStatus::Running
+                || execution.status != TaskRunExecutionStatus::Running)
         {
             let started_at = now_timestamp_secs();
             handle.mark_started(started_at).await?;
@@ -4877,6 +5167,46 @@ impl TaskAgentExecutor {
             .retained_provider_history_for_turn(child_turn_id)
             .await
             .context("failed to hydrate retained Task provider history")?;
+        if subscription {
+            match Box::pin(close_admitted_task_turn_on_error(
+                processor,
+                child_thread_id,
+                child_turn_id,
+                Box::pin(
+                    processor.admit_task_subscription_for_dispatch(
+                        &run.id,
+                        execution.worker_id.as_deref(),
+                    ),
+                )
+                .await,
+            ))
+            .await?
+            {
+                SubscriptionDispatch::Admitted => {}
+                SubscriptionDispatch::Paused => {
+                    drop(_plugin_launch);
+                    let worker = execution
+                        .worker_id
+                        .as_deref()
+                        .context("missing subscription dispatch owner")?;
+                    processor
+                        .park_subscription_dispatch(&run.id, worker)
+                        .await?;
+                    return Ok(TaskExecutorStartOutcome::Queued);
+                }
+                SubscriptionDispatch::Superseded => return Ok(TaskExecutorStartOutcome::Queued),
+                SubscriptionDispatch::Rejected => {
+                    processor
+                        .mark_turn_blocked(
+                            child_thread_id.to_owned(),
+                            child_turn_id.to_owned(),
+                            "task subscription is no longer eligible".into(),
+                        )
+                        .await;
+                    return Ok(TaskExecutorStartOutcome::Started);
+                }
+            }
+        }
         processor
             .agent_manager
             .start_turn_with_hook_context_and_execution_checkpoint_permission_profile_security_snapshot_and_agent_skill_overlay(
@@ -9809,11 +10139,11 @@ fn task_run_occurrence_origin(
     task_response: &TaskGetResponse,
     run: &TaskRun,
 ) -> Option<TurnOrigin> {
-    let trigger_kind = run
+    let trigger = run
         .trigger_id
         .as_deref()
-        .and_then(|trigger_id| find_task_run_trigger(task_response, trigger_id))
-        .map(TaskTrigger::kind);
+        .and_then(|trigger_id| find_task_run_trigger(task_response, trigger_id));
+    let trigger_kind = trigger.map(TaskTrigger::kind);
     let attachment = task_response
         .task
         .lifecycle_policy
@@ -9829,7 +10159,8 @@ fn task_run_occurrence_origin(
     if matches!(
         trigger_kind,
         Some(TaskTriggerKind::ScheduledAt | TaskTriggerKind::Interval | TaskTriggerKind::Cron)
-    ) {
+    ) || trigger.is_some_and(|trigger| trigger.spec.subscription().is_some())
+    {
         return Some(TurnOrigin::ScheduledTask);
     }
     if attachment == TaskAttachmentMode::Detached {

@@ -5,7 +5,7 @@ use crate::executor::{
     TaskExecutionContext, TaskExecutionHandle, TaskExecutorRegistry, TaskExecutorStartOutcome,
 };
 use crate::service::{is_terminal_task, now_timestamp_secs, task_error};
-use crate::trigger::{TaskTriggerCalculator, TaskTriggerCatchUpPlan};
+use crate::trigger::{TaskTriggerCalculator, TaskTriggerCatchUpPlan, same_timer_schedule};
 use anyhow::Context;
 use pioneer_crud::CrudStore;
 use pioneer_postgres_pools::{
@@ -14,7 +14,7 @@ use pioneer_postgres_pools::{
 };
 use pioneer_protocol::{
     TaskErrorClass, TaskEventPayload, TaskExecutorKind, TaskRescheduleReason, TaskRun,
-    TaskRunStatus, TaskTrigger, TaskTriggerKind, TaskTriggerStatus, generate_id,
+    TaskRunStatus, TaskTrigger, TaskTriggerStatus, generate_id,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -904,9 +904,9 @@ impl TaskScheduler {
             .transpose()?
             .unwrap_or(1);
         let mut parent_run_id = task_response.runs.last().map(|run| run.id.clone());
-        for _fire_at in fire_times {
+        for fire_at in fire_times {
             let run = TaskRun {
-                trigger_input: None,
+                trigger_input: scheduled_subscription_input(&trigger, Some(fire_at)),
                 id: generate_id(ID_LEN),
                 task_id: task_response.task.id.clone(),
                 trigger_id: Some(trigger.id.clone()),
@@ -1027,6 +1027,10 @@ impl TaskScheduler {
         if is_recurring(&trigger)
             && task_response.runs.iter().any(|run| {
                 run.trigger_id.as_deref() == Some(trigger.id.as_str())
+                    && run
+                        .trigger_input
+                        .as_ref()
+                        .is_none_or(|input| input.task_event.is_none())
                     && run.status == TaskRunStatus::Queued
                     && run.ready_at.is_none_or(|ready_at| ready_at <= now)
             })
@@ -1075,7 +1079,10 @@ impl TaskScheduler {
             .transpose()?
             .unwrap_or(1);
         let run = TaskRun {
-            trigger_input: None,
+            trigger_input: scheduled_subscription_input(
+                &trigger,
+                catch_up.fire_times.first().copied(),
+            ),
             id: generate_id(ID_LEN),
             task_id: task_response.task.id.clone(),
             trigger_id: Some(trigger.id.clone()),
@@ -1446,20 +1453,33 @@ async fn dispatch_run_to_executor(
     Ok(())
 }
 
+fn scheduled_subscription_input(
+    trigger: &TaskTrigger,
+    scheduled_at: Option<i64>,
+) -> Option<pioneer_protocol::TaskRunTriggerInput> {
+    trigger
+        .spec
+        .subscription()
+        .map(|_| pioneer_protocol::TaskRunTriggerInput {
+            task_event: None,
+            scheduled_at,
+            content_type: None,
+            encoding: pioneer_protocol::TaskRunInputEncoding::Utf8,
+            body: String::new(),
+        })
+}
+
 fn is_recurring(trigger: &TaskTrigger) -> bool {
-    matches!(
-        trigger.kind(),
-        TaskTriggerKind::Interval | TaskTriggerKind::Cron
-    )
+    trigger.spec.is_recurring()
 }
 
 fn same_scheduled_occurrence(left: &TaskTrigger, right: &TaskTrigger) -> bool {
-    // RunTerminalStatusRefresh changes updated_at without changing the schedule.
-    // It must not turn an armed deadline into recovery when a sibling finishes.
+    // A subscription edit changes the writer CAS, but leaves an unchanged
+    // calendar deadline armed. The firing path writes against the fresh trigger.
     left.id == right.id
         && left.task_id == right.task_id
         && left.status == right.status
-        && left.spec == right.spec
+        && same_timer_schedule(&left.spec, &right.spec)
         && left.next_fire_at == right.next_fire_at
         && left.last_fire_at == right.last_fire_at
         && left.created_at == right.created_at

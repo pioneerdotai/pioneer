@@ -95,3 +95,5 @@ pub mod finish;
 pub mod terminal;
 
 pub mod read_model_repair;
+
+pub mod subscriptions;

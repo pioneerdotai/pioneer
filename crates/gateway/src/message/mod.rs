@@ -4851,6 +4851,7 @@ impl MessageProcessor {
         };
         let mut events_left = TASK_EVENT_FANOUT_EVENT_BUDGET;
         let mut bytes_left = TASK_EVENT_FANOUT_BYTE_BUDGET;
+        let mut subscription_pages_left = 8;
         let mut tasks_left = candidates.len();
         for candidate in candidates {
             if events_left == 0 || bytes_left == 0 {
@@ -4873,6 +4874,7 @@ impl MessageProcessor {
                         &claim,
                         allowance,
                         &mut bytes_left,
+                        &mut subscription_pages_left,
                         &mut summary.emitted,
                         clock,
                     )
@@ -4945,6 +4947,7 @@ impl MessageProcessor {
         claim: &pioneer_crud::TaskEventFanoutClaim,
         limit: usize,
         bytes_left: &mut usize,
+        subscription_pages_left: &mut usize,
         emitted: &mut usize,
         clock: &(dyn Fn() -> i64 + Send + Sync),
     ) -> anyhow::Result<pioneer_crud::TaskEventFanoutOutcome> {
@@ -4972,10 +4975,23 @@ impl MessageProcessor {
             }
             Err(error) => return Err(error),
         };
+        // A selected stream gets at most one subscription page per quantum.
+        // Even a full page leaves time for the other claimed streams.
+        let mut subscription_page_available = true;
         // Repository charged the admissible prefix before reading full rows,
         // so decode/read/emit panics cannot issue the same byte budget again.
         for event in events {
             let event = event?;
+            let subscription = self.task_subscription_fanout_work(&event).await?;
+            if subscription.is_some()
+                && (!subscription_page_available || *subscription_pages_left == 0)
+            {
+                return Ok(pioneer_crud::TaskEventFanoutOutcome::BudgetDeferred);
+            }
+            if subscription.is_some() {
+                subscription_page_available = false;
+                *subscription_pages_left -= 1;
+            }
             if !maintenance.renew_task_event_fanout(claim, clock).await? {
                 anyhow::bail!("task fanout holder changed before emit");
             }
@@ -4983,8 +4999,17 @@ impl MessageProcessor {
             // Poll emit and renewal together. Awaiting renewal inside a timer
             // branch could deadlock if emit currently owns a short write tx.
             // Both futures belong to this dispatcher and drop on cancellation.
-            let result: anyhow::Result<()> = tokio::select! {
-                result=self.emit_task_event(event)=>result,
+            let result: anyhow::Result<pioneer_crud::TaskEventFanoutOutcome> = tokio::select! {
+                result=async {
+                    if let Some(work) = subscription {
+                        let outcome = Box::pin(self.deliver_task_subscription_event(claim, &event, work)).await?;
+                        if outcome != pioneer_crud::TaskEventFanoutOutcome::Delivered {
+                            return Ok(outcome);
+                        }
+                    }
+                    self.emit_task_event(event).await?;
+                    Ok(pioneer_crud::TaskEventFanoutOutcome::Delivered)
+                }=>result,
                 result=async {
                     loop {
                         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -4994,7 +5019,10 @@ impl MessageProcessor {
                     }
                 }=>result,
             };
-            result?;
+            let outcome = result?;
+            if outcome != pioneer_crud::TaskEventFanoutOutcome::Delivered {
+                return Ok(outcome);
+            }
             self.crud_store
                 .ack_task_event_fanout(claim, sequence, clock)
                 .await?;

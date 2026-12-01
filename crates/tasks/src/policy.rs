@@ -40,6 +40,7 @@ impl TaskExecutionAdmissionSeed {
                 trigger.kind(),
                 TaskTriggerKind::ScheduledAt | TaskTriggerKind::Interval | TaskTriggerKind::Cron
             ) || is_webhook_spec(&trigger.spec)
+                || trigger.spec.subscription().is_some()
         });
         Ok(pioneer_crud::NewTaskExecutionAdmission {
             task_id: task.id.clone(),
@@ -224,7 +225,7 @@ pub fn default_lifecycle_policy_for_trigger(
     created_by_turn: bool,
 ) -> TaskLifecyclePolicy {
     let mut policy = default_lifecycle_policy(trigger.kind(), created_by_turn);
-    if is_webhook_spec(trigger) {
+    if is_webhook_spec(trigger) || trigger.subscription().is_some() {
         policy.completion = TaskCompletionBehavior::KeepActiveForRecurring;
     }
     policy
@@ -243,7 +244,7 @@ pub fn default_delivery_policy_for_trigger(
 ) -> TaskDeliveryPolicy {
     default_delivery_policy_with_webhook(
         trigger.kind(),
-        is_webhook_spec(trigger),
+        is_webhook_spec(trigger) || trigger.subscription().is_some(),
         attachment,
         owner_kind,
         owner_id,

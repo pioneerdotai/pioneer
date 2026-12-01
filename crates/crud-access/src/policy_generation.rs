@@ -26,6 +26,37 @@ pub async fn current_policy_generation_on<C: ConnectionTrait>(db: &C) -> Result<
     generation_from_i64(generation)
 }
 
+/// A short-lived proof fence. ACL revocations and changes to code policy
+/// both invalidate proofs obtained before the write transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskReadAuthorityRevision {
+    pub policy_generation: i64,
+    pub access_revision: i64,
+}
+
+pub async fn task_read_authority_revision<C: ConnectionTrait>(
+    db: &C,
+    lock_for_admission: bool,
+) -> Result<TaskReadAuthorityRevision> {
+    let query = state::Entity::find_by_id(1)
+        .select_only()
+        .columns([state::Column::Generation, state::Column::TaskReadRevision]);
+    let query = if lock_for_admission {
+        query.lock_shared()
+    } else {
+        query
+    };
+    let (policy_generation, access_revision) = query
+        .into_tuple::<(i64, i64)>()
+        .one(db)
+        .await?
+        .context("authorization policy state singleton is missing")?;
+    Ok(TaskReadAuthorityRevision {
+        policy_generation,
+        access_revision,
+    })
+}
+
 pub async fn ensure_code_policy_generation<D>(
     db: &D,
     fingerprint: &str,

@@ -294,6 +294,91 @@ fn group_present(pgid: u32) -> bool {
 const BUSY: &str = "exec 1>&-\nsleep 0.03\necho 'SQLiteError: database is locked' >&2\nexit 7";
 
 #[tokio::test]
+async fn idle_inbox_cleanup_preserves_the_protected_prompt_across_resume() {
+    let inbox = Arc::new(Mutex::new(vec![
+        json!({"id":"msg_deferred","type":"user","payload":{"metadata":{"pioneer":true}}}),
+        json!({"id":"msg_stale","type":"user","payload":{"metadata":{"pioneer":true}}}),
+        json!({"id":"msg_external","type":"user","payload":{"metadata":{}}}),
+        json!({"id":"msg_command","type":"command","payload":{"metadata":{"pioneer":true}}}),
+    ]));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new().fallback(any({
+        let inbox = inbox.clone();
+        let calls = calls.clone();
+        move |request: Request| {
+            let inbox = inbox.clone();
+            let calls = calls.clone();
+            async move {
+                let path = request.uri().path();
+                let method = request.method().as_str();
+                calls.lock().await.push(format!("{method} {path}"));
+                match (method, path) {
+                    ("GET", "/api/session/active") => Json(json!({"data":{}})).into_response(),
+                    ("GET", "/api/session/ses_test/inbox") => {
+                        Json(json!({"data": &*inbox.lock().await})).into_response()
+                    }
+                    ("DELETE", path) if path.starts_with("/api/session/ses_test/inbox/") => {
+                        let id = path.rsplit('/').next().unwrap();
+                        inbox.lock().await.retain(|entry| entry["id"] != id);
+                        axum::http::StatusCode::NO_CONTENT.into_response()
+                    }
+                    _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }
+    }));
+    let http = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let api = OpenCodeApiClient {
+        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        base_url: format!("http://{address}"),
+        directory: "/tmp".into(),
+        username: "fixture".into(),
+        password: SecretString::new("fixture"),
+        catalog_rpc_id: "fixture".into(),
+    };
+    for _ in 0..2 {
+        api.clean_idle_inbox("ses_test", Some("msg_deferred"), Duration::from_secs(2))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        calls
+            .lock()
+            .await
+            .iter()
+            .filter(|call| !call.starts_with("GET "))
+            .cloned()
+            .collect::<Vec<_>>(),
+        ["DELETE /api/session/ses_test/inbox/msg_stale"]
+    );
+    assert!(
+        inbox
+            .lock()
+            .await
+            .iter()
+            .any(|entry| entry["id"] == "msg_deferred")
+    );
+
+    api.clean_idle_inbox("ses_test", None, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        calls.lock().await.last().unwrap(),
+        "DELETE /api/session/ses_test/inbox/msg_deferred"
+    );
+    let remaining = inbox
+        .lock()
+        .await
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(remaining, ["msg_external", "msg_command"]);
+    http.abort();
+}
+
+#[tokio::test]
 async fn sqlite_startup_conflict_retries_after_exit_and_returns_normal_server() {
     let fixture = StartupFixture::new(
         &format!("if [ \"$attempt\" = 1 ]; then\n{BUSY}\nfi"),

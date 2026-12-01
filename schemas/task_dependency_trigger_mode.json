@@ -5,6 +5,7 @@
   "enum": [
     "all_succeeded",
     "any_succeeded",
-    "all_terminal"
+    "all_terminal",
+    "task_events"
   ]
 }

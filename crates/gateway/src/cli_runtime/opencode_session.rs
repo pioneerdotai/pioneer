@@ -483,6 +483,36 @@ impl OpenCodeApiClient {
             .await
     }
 
+    async fn clean_idle_inbox(
+        &self,
+        native_thread_id: &str,
+        protected_turn_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<()> {
+        if self
+            .session_status(timeout)
+            .await?
+            .get(native_thread_id)
+            .is_some()
+        {
+            return Ok(());
+        }
+        let inbox = self.inbox(native_thread_id, timeout).await?;
+        for item in inbox.as_array().context("OpenCode V2 inbox is invalid")? {
+            if item["type"] == "user"
+                && item.pointer("/payload/metadata/pioneer") == Some(&json!(true))
+            {
+                let id = item["id"]
+                    .as_str()
+                    .context("OpenCode V2 inbox input has no identity")?;
+                if Some(id) != protected_turn_id {
+                    self.cancel_input(native_thread_id, id, timeout).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn cancel_input(&self, session: &str, id: &str, timeout: Duration) -> Result<()> {
         let inbox = self.inbox(session, timeout).await?;
         for item in inbox
@@ -1887,6 +1917,7 @@ struct OpenCodeRuntimeState {
     item_order: Vec<String>,
     awaiting_execution: bool,
     user_observed: bool,
+    restored_deferred_turn: bool,
     execution_observed: bool,
     dispatch_deadline: Option<tokio::time::Instant>,
     assistant_message_ids: HashSet<String>,
@@ -1920,6 +1951,7 @@ impl OpenCodeRuntimeState {
         self.awaiting_execution = true;
         self.dispatch_deadline = None;
         self.user_observed = false;
+        self.restored_deferred_turn = false;
         self.execution_observed = false;
         self.assistant_message_ids.clear();
         self.items.clear();
@@ -4158,81 +4190,25 @@ impl CLIAgentRuntimeSession for OpenCodeCLIAgentRuntimeSession {
         params: CLIAgentRuntimeThreadOpenParams,
         timeout: Duration,
     ) -> Result<CLIAgentRuntimeThreadOpenSnapshot> {
-        validate_opencode_id(native_thread_id, "session")?;
-        let model = parse_optional_opencode_model(params.model.as_deref())?;
-        let mut raw = self
-            .server
-            .api
-            .get_session(native_thread_id, timeout)
-            .await?;
-        if raw.get("id").and_then(JsonValue::as_str) != Some(native_thread_id) {
-            bail!("OpenCode resumed a different native session");
-        }
-        if self
-            .server
-            .api
-            .session_status(timeout)
-            .await?
-            .get(native_thread_id)
-            .is_none()
-        {
-            let inbox = self.server.api.inbox(native_thread_id, timeout).await?;
-            for item in inbox.as_array().context("OpenCode V2 inbox is invalid")? {
-                if item["type"] == "user"
-                    && item.pointer("/payload/metadata/pioneer") == Some(&json!(true))
-                {
-                    let id = item["id"]
-                        .as_str()
-                        .context("OpenCode V2 inbox input has no identity")?;
-                    self.server
-                        .api
-                        .cancel_input(native_thread_id, id, timeout)
-                        .await?;
-                }
-            }
-        }
-        let permissions = opencode_permission_rules(
-            params.approval_policy.as_deref(),
-            self.mcp_launch_projection.as_ref(),
-        );
-        raw = self
-            .server
-            .api
-            .update_session(
-                native_thread_id,
-                &json!({ "permissions": permissions }),
-                timeout,
-            )
-            .await?;
-        if let Some((provider, model)) = &model {
-            self.server
-                .api
-                .json(
-                    Method::POST,
-                    &format!("/session/{native_thread_id}/model"),
-                    Some(&json!({"model":opencode_model_ref(provider,model,None)?})),
-                    timeout,
-                )
-                .await?;
-            raw = self
-                .server
-                .api
-                .get_session(native_thread_id, timeout)
-                .await?;
-        }
-        let mut state = self.state.lock().await;
-        state.native_thread_id = Some(native_thread_id.to_owned());
-        state.last_model = model;
-        Ok(CLIAgentRuntimeThreadOpenSnapshot {
-            native_thread_id: native_thread_id.to_owned(),
-            cwd: raw
-                .pointer("/location/directory")
-                .and_then(JsonValue::as_str)
-                .map(str::to_owned)
-                .or(Some(params.cwd)),
-            model: params.model,
-            raw,
-        })
+        self.resume_thread_with_inbox_protection(native_thread_id, params, timeout, None)
+            .await
+    }
+
+    async fn resume_thread_preserving_deferred_turn(
+        &self,
+        native_thread_id: &str,
+        params: CLIAgentRuntimeThreadOpenParams,
+        timeout: Duration,
+        native_turn_id: &str,
+    ) -> Result<CLIAgentRuntimeThreadOpenSnapshot> {
+        validate_opencode_id(native_turn_id, "message")?;
+        self.resume_thread_with_inbox_protection(
+            native_thread_id,
+            params,
+            timeout,
+            Some(native_turn_id),
+        )
+        .await
     }
 
     async fn start_turn(
@@ -4240,123 +4216,58 @@ impl CLIAgentRuntimeSession for OpenCodeCLIAgentRuntimeSession {
         params: CLIAgentRuntimeTurnStartParams,
         timeout: Duration,
     ) -> Result<CLIAgentRuntimeTurnStartSnapshot> {
-        validate_opencode_id(params.native_thread_id.as_str(), "session")?;
-        let native_turn_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
-        let mut model = parse_optional_opencode_model(params.model.as_deref())?;
-        let defer_for_mcp = self.required_mcp_bridge.is_some();
+        self.start_turn_with_id(
+            params,
+            timeout,
+            format!("msg_{}", uuid::Uuid::new_v4().simple()),
+        )
+        .await
+    }
+
+    fn defers_turn_until_mcp_activation(&self) -> bool {
+        self.required_mcp_bridge.is_some()
+    }
+
+    async fn prepare_deferred_turn(
+        &self,
+        params: CLIAgentRuntimeTurnStartParams,
+        timeout: Duration,
+        native_turn_id: &str,
+    ) -> Result<CLIAgentRuntimeTurnStartSnapshot> {
+        anyhow::ensure!(
+            self.defers_turn_until_mcp_activation(),
+            "OpenCode MCP deferral is unavailable"
+        );
+        validate_opencode_id(native_turn_id, "message")?;
+        self.start_turn_with_id(params, timeout, native_turn_id.to_owned())
+            .await
+    }
+
+    async fn has_deferred_turn_submission(
+        &self,
+        native_thread_id: &str,
+        native_turn_id: &str,
+    ) -> Result<bool> {
+        let api = &self.server.api;
+        // Check the inbox before history so promotion during the reads can
+        // still be observed in the latter. Only the exact input ID is proof.
+        let inbox = api.inbox(native_thread_id, self.request_timeout).await?;
+        if inbox
+            .as_array()
+            .context("OpenCode V2 inbox is invalid")?
+            .iter()
+            .any(|entry| entry["id"] == native_turn_id)
         {
-            let mut state = self.state.lock().await;
-            anyhow::ensure!(
-                state.native_thread_id.as_deref() == Some(params.native_thread_id.as_str()),
-                "OpenCode turn targets a session that is not open in this adapter"
-            );
-            anyhow::ensure!(
-                state.active_turn_id.is_none() || state.terminal_emitted,
-                "OpenCode session already has an active turn"
-            );
-            if model.is_none() {
-                model = state.last_model.clone();
-            }
-            state.begin_turn(params.native_thread_id.clone(), native_turn_id.clone());
-            if let Some(model) = model.as_ref() {
-                state.last_model = Some(model.clone());
-            }
+            return Ok(true);
         }
-        let preparation = async {
-            if defer_for_mcp {
-                anyhow::ensure!(
-                    *self.turn_prepared_for_mcp.lock().await,
-                    "OpenCode MCP prompt requires a reserved turn before start"
-                );
-                anyhow::ensure!(
-                    self.pending_prompt.lock().await.is_none(),
-                    "OpenCode already has a deferred MCP prompt"
-                );
-            }
-            let mut body = opencode_prompt_body(&self.server.api, &params.input, timeout).await?;
-            body["id"] = json!(native_turn_id);
-            body["delivery"] = json!("queue");
-            body["metadata"] = json!({"pioneer":true});
-            body["pioneerInstructions"] = json!(params.elevated_instructions.text());
-            if model.is_none() && params.effort.as_deref().is_some_and(|v| !v.is_empty()) {
-                let default = self
-                    .server
-                    .api
-                    .data(Method::GET, "/model/default", None, timeout)
-                    .await?;
-                model = default["providerID"]
-                    .as_str()
-                    .zip(default["id"].as_str())
-                    .map(|(p, m)| (p.to_owned(), m.to_owned()));
-                anyhow::ensure!(
-                    model.is_some(),
-                    "OpenCode V2 cannot apply reasoning without an available model"
-                );
-            }
-            body["pioneerModel"] = model
-                .as_ref()
-                .map(|(provider, model)| {
-                    opencode_model_ref(provider, model, params.effort.as_deref())
-                })
-                .transpose()?
-                .unwrap_or(JsonValue::Null);
-            Ok::<_, anyhow::Error>(body)
-        };
-        let body = match tokio::select! {
-            _=self.cancellation.cancelled()=>Err(anyhow!("OpenCode V2 preparation cancelled")),
-            result=tokio_timeout(timeout,preparation)=>result.context("OpenCode V2 input preparation timed out").and_then(|r|r),
-        } {
-            Ok(body) => body,
-            Err(error) => {
-                self.record_prompt_delivery_failure(
-                    &params.native_thread_id,
-                    &native_turn_id,
-                    &error,
-                )
-                .await;
-                return Err(error);
-            }
-        };
-        if defer_for_mcp {
-            let mut pending = self.pending_prompt.lock().await;
-            let state = self.state.lock().await;
-            anyhow::ensure!(
-                !state.interrupted && !state.terminal_emitted && self.is_usable(),
-                "OpenCode V2 prompt cancelled before MCP activation"
-            );
-            debug_assert!(pending.is_none());
-            *pending = Some(PendingOpenCodePrompt {
-                native_thread_id: params.native_thread_id.clone(),
-                native_turn_id: native_turn_id.clone(),
-                body: body.clone(),
-            });
-        } else {
-            if let Err(error) = self
-                .send_prompt(
-                    params.native_thread_id.as_str(),
-                    native_turn_id.as_str(),
-                    &body,
-                    timeout,
-                )
-                .await
-            {
-                self.record_prompt_delivery_failure(
-                    params.native_thread_id.as_str(),
-                    native_turn_id.as_str(),
-                    &error,
-                )
-                .await;
-                return Err(error);
-            }
-        }
-        Ok(CLIAgentRuntimeTurnStartSnapshot {
-            native_thread_id: params.native_thread_id,
-            native_turn_id,
-            raw: json!({
-                "provider": "opencode",
-                "deferredForMcpActivation": defer_for_mcp,
-            }),
-        })
+        let history = api
+            .session_messages(native_thread_id, self.request_timeout)
+            .await?;
+        Ok(history.as_array().is_some_and(|messages| {
+            messages
+                .iter()
+                .any(|message| message["type"] == "user" && message["id"] == native_turn_id)
+        }))
     }
 
     async fn prepare_mcp_turn(
@@ -4380,37 +4291,25 @@ impl CLIAgentRuntimeSession for OpenCodeCLIAgentRuntimeSession {
         native_thread_id: &str,
         native_turn_id: &str,
     ) -> Result<()> {
-        if self.state.lock().await.terminal_emitted {
-            bail!("OpenCode turn ended before MCP prompt activation");
-        }
-        if let Some(bridge) = self.required_mcp_bridge.as_ref() {
-            bridge
-                .activate_turn(pioneer_turn_id, native_thread_id, native_turn_id)
-                .await?;
-        }
-        let pending = self.pending_prompt.lock().await.take();
-        *self.turn_prepared_for_mcp.lock().await = false;
-        if let Some(pending) = pending {
-            if pending.native_thread_id != native_thread_id
-                || pending.native_turn_id != native_turn_id
-            {
-                bail!("OpenCode deferred prompt does not match the activated MCP turn");
-            }
-            if let Err(error) = self
-                .send_prompt(
-                    native_thread_id,
-                    native_turn_id,
-                    &pending.body,
-                    self.request_timeout,
-                )
-                .await
-            {
-                self.record_prompt_delivery_failure(native_thread_id, native_turn_id, &error)
-                    .await;
-                return Err(error);
-            }
-        }
-        Ok(())
+        self.activate_mcp_turn_inner(pioneer_turn_id, native_thread_id, native_turn_id, None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn activate_deferred_turn(
+        &self,
+        pioneer_turn_id: &str,
+        native_thread_id: &str,
+        native_turn_id: &str,
+        before_send: futures_util::future::BoxFuture<'_, Result<bool>>,
+    ) -> Result<bool> {
+        self.activate_mcp_turn_inner(
+            pioneer_turn_id,
+            native_thread_id,
+            native_turn_id,
+            Some(before_send),
+        )
+        .await
     }
 
     async fn terminal_mcp_turn(&self, pioneer_turn_id: &str) -> Result<()> {
@@ -4788,8 +4687,10 @@ impl CLIAgentRuntimeSession for OpenCodeCLIAgentRuntimeSession {
         };
         if current && !live {
             let mut state = self.state.lock().await;
-            let _ = project_opencode_messages(&mut state, &messages);
-            let _ = opencode_snapshot_terminal(&mut state, &messages, false);
+            if observation.is_some() || !state.restored_deferred_turn {
+                let _ = project_opencode_messages(&mut state, &messages);
+                let _ = opencode_snapshot_terminal(&mut state, &messages, false);
+            }
         }
         if live
             && current
@@ -5053,13 +4954,252 @@ impl CLIAgentRuntimeSession for OpenCodeCLIAgentRuntimeSession {
 }
 
 impl OpenCodeCLIAgentRuntimeSession {
+    async fn resume_thread_with_inbox_protection(
+        &self,
+        native_thread_id: &str,
+        params: CLIAgentRuntimeThreadOpenParams,
+        timeout: Duration,
+        protected_turn_id: Option<&str>,
+    ) -> Result<CLIAgentRuntimeThreadOpenSnapshot> {
+        validate_opencode_id(native_thread_id, "session")?;
+        let model = parse_optional_opencode_model(params.model.as_deref())?;
+        let mut raw = self
+            .server
+            .api
+            .get_session(native_thread_id, timeout)
+            .await?;
+        if raw.get("id").and_then(JsonValue::as_str) != Some(native_thread_id) {
+            bail!("OpenCode resumed a different native session");
+        }
+        self.server
+            .api
+            .clean_idle_inbox(native_thread_id, protected_turn_id, timeout)
+            .await?;
+        let permissions = opencode_permission_rules(
+            params.approval_policy.as_deref(),
+            self.mcp_launch_projection.as_ref(),
+        );
+        raw = self
+            .server
+            .api
+            .update_session(
+                native_thread_id,
+                &json!({ "permissions": permissions }),
+                timeout,
+            )
+            .await?;
+        if let Some((provider, model)) = &model {
+            self.server
+                .api
+                .json(
+                    Method::POST,
+                    &format!("/session/{native_thread_id}/model"),
+                    Some(&json!({"model":opencode_model_ref(provider,model,None)?})),
+                    timeout,
+                )
+                .await?;
+            raw = self
+                .server
+                .api
+                .get_session(native_thread_id, timeout)
+                .await?;
+        }
+        let mut state = self.state.lock().await;
+        if let Some(native_turn_id) = protected_turn_id {
+            state.begin_turn(native_thread_id.to_owned(), native_turn_id.to_owned());
+            state.restored_deferred_turn = true;
+        } else {
+            state.native_thread_id = Some(native_thread_id.to_owned());
+        }
+        state.last_model = model;
+        Ok(CLIAgentRuntimeThreadOpenSnapshot {
+            native_thread_id: native_thread_id.to_owned(),
+            cwd: raw
+                .pointer("/location/directory")
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+                .or(Some(params.cwd)),
+            model: params.model,
+            raw,
+        })
+    }
+
+    async fn start_turn_with_id(
+        &self,
+        params: CLIAgentRuntimeTurnStartParams,
+        timeout: Duration,
+        native_turn_id: String,
+    ) -> Result<CLIAgentRuntimeTurnStartSnapshot> {
+        validate_opencode_id(params.native_thread_id.as_str(), "session")?;
+        let mut model = parse_optional_opencode_model(params.model.as_deref())?;
+        let defer_for_mcp = self.required_mcp_bridge.is_some();
+        {
+            let mut state = self.state.lock().await;
+            anyhow::ensure!(
+                state.native_thread_id.as_deref() == Some(params.native_thread_id.as_str()),
+                "OpenCode turn targets a session that is not open in this adapter"
+            );
+            anyhow::ensure!(
+                state.active_turn_id.is_none() || state.terminal_emitted,
+                "OpenCode session already has an active turn"
+            );
+            if model.is_none() {
+                model = state.last_model.clone();
+            }
+            state.begin_turn(params.native_thread_id.clone(), native_turn_id.clone());
+            if let Some(model) = model.as_ref() {
+                state.last_model = Some(model.clone());
+            }
+        }
+        let preparation = async {
+            if defer_for_mcp {
+                anyhow::ensure!(
+                    *self.turn_prepared_for_mcp.lock().await,
+                    "OpenCode MCP prompt requires a reserved turn before start"
+                );
+                anyhow::ensure!(
+                    self.pending_prompt.lock().await.is_none(),
+                    "OpenCode already has a deferred MCP prompt"
+                );
+            }
+            let mut body = opencode_prompt_body(&self.server.api, &params.input, timeout).await?;
+            body["id"] = json!(native_turn_id);
+            body["delivery"] = json!("queue");
+            body["metadata"] = json!({"pioneer":true});
+            body["pioneerInstructions"] = json!(params.elevated_instructions.text());
+            if model.is_none() && params.effort.as_deref().is_some_and(|v| !v.is_empty()) {
+                let default = self
+                    .server
+                    .api
+                    .data(Method::GET, "/model/default", None, timeout)
+                    .await?;
+                model = default["providerID"]
+                    .as_str()
+                    .zip(default["id"].as_str())
+                    .map(|(p, m)| (p.to_owned(), m.to_owned()));
+                anyhow::ensure!(
+                    model.is_some(),
+                    "OpenCode V2 cannot apply reasoning without an available model"
+                );
+            }
+            body["pioneerModel"] = model
+                .as_ref()
+                .map(|(provider, model)| {
+                    opencode_model_ref(provider, model, params.effort.as_deref())
+                })
+                .transpose()?
+                .unwrap_or(JsonValue::Null);
+            Ok::<_, anyhow::Error>(body)
+        };
+        let body = match tokio::select! {
+            _=self.cancellation.cancelled()=>Err(anyhow!("OpenCode V2 preparation cancelled")),
+            result=tokio_timeout(timeout,preparation)=>result.context("OpenCode V2 input preparation timed out").and_then(|r|r),
+        } {
+            Ok(body) => body,
+            Err(error) => {
+                self.record_prompt_delivery_failure(
+                    &params.native_thread_id,
+                    &native_turn_id,
+                    &error,
+                )
+                .await;
+                return Err(error);
+            }
+        };
+        if defer_for_mcp {
+            let mut pending = self.pending_prompt.lock().await;
+            let state = self.state.lock().await;
+            anyhow::ensure!(
+                !state.interrupted && !state.terminal_emitted && self.is_usable(),
+                "OpenCode V2 prompt cancelled before MCP activation"
+            );
+            debug_assert!(pending.is_none());
+            *pending = Some(PendingOpenCodePrompt {
+                native_thread_id: params.native_thread_id.clone(),
+                native_turn_id: native_turn_id.clone(),
+                body: body.clone(),
+            });
+        } else {
+            if let Err(error) = self
+                .send_prompt(
+                    params.native_thread_id.as_str(),
+                    native_turn_id.as_str(),
+                    &body,
+                    timeout,
+                    None,
+                )
+                .await
+            {
+                self.record_prompt_delivery_failure(
+                    params.native_thread_id.as_str(),
+                    native_turn_id.as_str(),
+                    &error,
+                )
+                .await;
+                return Err(error);
+            }
+        }
+        Ok(CLIAgentRuntimeTurnStartSnapshot {
+            native_thread_id: params.native_thread_id,
+            native_turn_id,
+            raw: json!({
+                "provider": "opencode",
+                "deferredForMcpActivation": defer_for_mcp,
+            }),
+        })
+    }
+
+    async fn activate_mcp_turn_inner(
+        &self,
+        pioneer_turn_id: &str,
+        native_thread_id: &str,
+        native_turn_id: &str,
+        before_send: Option<futures_util::future::BoxFuture<'_, Result<bool>>>,
+    ) -> Result<bool> {
+        if self.state.lock().await.terminal_emitted {
+            bail!("OpenCode turn ended before MCP prompt activation");
+        }
+        if let Some(bridge) = self.required_mcp_bridge.as_ref() {
+            bridge
+                .activate_turn(pioneer_turn_id, native_thread_id, native_turn_id)
+                .await?;
+        }
+        let pending = self.pending_prompt.lock().await.take();
+        *self.turn_prepared_for_mcp.lock().await = false;
+        let guarded = before_send.is_some();
+        let Some(pending) = pending else {
+            anyhow::ensure!(!guarded, "OpenCode deferred Task prompt was not prepared");
+            return Ok(true);
+        };
+        anyhow::ensure!(
+            pending.native_thread_id == native_thread_id
+                && pending.native_turn_id == native_turn_id,
+            "OpenCode deferred prompt does not match the activated MCP turn"
+        );
+        let result = self
+            .send_prompt(
+                native_thread_id,
+                native_turn_id,
+                &pending.body,
+                self.request_timeout,
+                before_send,
+            )
+            .await;
+        if !guarded && let Err(error) = &result {
+            self.record_prompt_delivery_failure(native_thread_id, native_turn_id, error)
+                .await;
+        }
+        result
+    }
+
     async fn send_prompt(
         &self,
         session: &str,
         turn: &str,
         body: &JsonValue,
         timeout: Duration,
-    ) -> Result<()> {
+        before_send: Option<futures_util::future::BoxFuture<'_, Result<bool>>>,
+    ) -> Result<bool> {
         let _dispatch = self.dispatch.lock().await;
         wait_opencode_subscription(self.stream_ready.clone(), &self.cancellation, timeout).await?;
         {
@@ -5101,6 +5241,13 @@ impl OpenCodeCLIAgentRuntimeSession {
         if self.state.lock().await.interrupted {
             bail!("OpenCode V2 prompt cancelled before admission");
         }
+        // A guarded Task may only reserve delivery after all local/HTTP preparation.
+        // Once reserved, the next operation is the provider's prompt POST.
+        if let Some(before_send) = before_send
+            && !before_send.await?
+        {
+            return Ok(false);
+        }
         if let Err(error) = self.server.api.prompt(session, &prompt, timeout).await {
             // Never resend on an uncertain response. Stop the owning process;
             // subsequent recovery reads this exact message ID from V2 history.
@@ -5129,7 +5276,7 @@ impl OpenCodeCLIAgentRuntimeSession {
                 .await
                 .map_err(|_| anyhow!("OpenCode event channel is closed"))?;
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn cancel_pending_requests(&self, session: &str) -> Result<()> {
@@ -5794,7 +5941,9 @@ impl OpenCodeTurnActivity {
                 .is_some_and(|d| tokio::time::Instant::now() < d);
         live |= !terminal
             && !self.has_later_input(turn)
-            && (before_deadline || (self.parked && state.dispatch_deadline.is_some()));
+            && (before_deadline
+                || (self.parked
+                    && (state.dispatch_deadline.is_some() || state.restored_deferred_turn)));
         let expired = state.awaiting_execution
             && !state.execution_observed
             && !state.terminal_emitted
@@ -6410,6 +6559,29 @@ mod tests {
         state.begin_turn("ses_test".into(), "msg_user".into());
         state.dispatch_deadline = Some(tokio::time::Instant::now() - Duration::from_secs(1));
         state
+    }
+
+    #[test]
+    fn restored_deferred_inbox_input_is_live_without_a_new_startup_deadline() {
+        let activity = OpenCodeTurnActivity {
+            messages: json!([]),
+            native_running: false,
+            parked: true,
+            history_changed: false,
+        };
+        let mut state = OpenCodeRuntimeState::default();
+        state.begin_turn("ses_test".into(), "msg_user".into());
+        assert_eq!(
+            activity.assess(&mut state, "ses_test", "msg_user"),
+            (false, false)
+        );
+        state.restored_deferred_turn = true;
+        assert_eq!(
+            activity.assess(&mut state, "ses_test", "msg_user"),
+            (true, false)
+        );
+        assert!(!state.execution_observed);
+        assert!(state.dispatch_deadline.is_none());
     }
 
     #[test]

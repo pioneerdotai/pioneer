@@ -13,6 +13,13 @@ use pioneer_protocol::{
 };
 use serde_json::json;
 
+fn subscription_authority_storage_failure(error: &anyhow::Error) -> bool {
+    is_anyhow_database_transient_access(error)
+        || error
+            .chain()
+            .any(|cause| cause.downcast_ref::<sea_orm::DbErr>().is_some())
+}
+
 /// Batch ownership is local to terminal-child reconciliation. Only descriptors
 /// enter this aggregate; TaskStartFailure's private source never does.
 #[derive(Debug, Default)]
@@ -171,6 +178,35 @@ struct TaskTimelineChangedTarget {
 pub(super) struct ChildDiscoveryPass<K> {
     after: Option<K>,
     upper: Option<K>,
+}
+
+fn task_subscription_configuration(
+    payload: &TaskEventPayload,
+) -> Option<&pioneer_protocol::TaskDependencyTriggerPolicy> {
+    match payload {
+        TaskEventPayload::TriggerCreated { trigger }
+        | TaskEventPayload::TaskRescheduled {
+            trigger,
+            reason: pioneer_protocol::TaskRescheduleReason::UserRequested,
+            ..
+        }
+        | TaskEventPayload::TaskUpdated {
+            trigger: Some(trigger),
+            ..
+        } => trigger.spec.subscription(),
+        TaskEventPayload::TaskResumed { triggers, .. } => triggers
+            .iter()
+            .find_map(|trigger| trigger.spec.subscription()),
+        _ => None,
+    }
+}
+
+pub(super) enum TaskSubscriptionFanoutWork {
+    Source {
+        source: pioneer_protocol::TaskSubscriptionSource,
+        frontier: String,
+    },
+    Configuration(pioneer_protocol::TaskDependencyTriggerPolicy),
 }
 
 impl MessageProcessor {
@@ -496,6 +532,249 @@ impl MessageProcessor {
                 .await,
         );
         Ok(summary)
+    }
+
+    pub(crate) async fn authorize_task_subscription_sources(
+        &self,
+        principal: &crate::auth::AuthenticatedSessionPrincipal,
+        workspace: &str,
+        root: &str,
+        policy: &pioneer_protocol::TaskDependencyTriggerPolicy,
+    ) -> Result<bool> {
+        use crate::authorization::{
+            AuthorizationResolver, AuthorizationService, ProofResolution, ResourceAction,
+        };
+        if policy.depends_on_task_ids.len() > 128 {
+            return Ok(false);
+        }
+        let action = ResourceAction::TaskRead;
+        let gate = AuthorizationService::new().authorize_action(
+            principal.kind,
+            principal.role_key.as_ref(),
+            action,
+        );
+        let resolver = AuthorizationResolver::new(self.crud_store.as_ref().clone());
+        for source in &policy.depends_on_task_ids {
+            if !matches!(
+                resolver
+                    .authorize_task(
+                        principal,
+                        &gate,
+                        action,
+                        source,
+                        Some(workspace),
+                        Some(root)
+                    )
+                    .await?,
+                ProofResolution::Authorized(_)
+            ) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) async fn subscriber_can_read_source(
+        &self,
+        subscriber: &str,
+        source: &str,
+    ) -> Result<bool> {
+        let Some(admission) = self
+            .crud_store
+            .get_task_execution_admission(subscriber)
+            .await?
+        else {
+            return Ok(false);
+        };
+        self.subscription_admission_can_read_source(&admission, source)
+            .await
+    }
+
+    pub(super) async fn subscription_admission_can_read_source(
+        &self,
+        admission: &pioneer_crud::TaskExecutionAdmissionRecord,
+        source: &str,
+    ) -> Result<bool> {
+        use crate::authorization::{
+            AuthorizationResolver, AuthorizationService, ProofResolution, ResourceAction,
+        };
+        let action = ResourceAction::TaskRead;
+        let context =
+            match crate::authorization::ExecutionAuthorizationContext::load_for_task_admission(
+                self.crud_store.as_ref(),
+                admission,
+            )
+            .await
+            {
+                Ok(context) => context,
+                Err(error) if subscription_authority_storage_failure(&error) => return Err(error),
+                Err(_) => return Ok(false),
+            };
+        let current = match self
+            .execution_leases
+            .revalidate_context(
+                self.crud_store.as_ref(),
+                &context,
+                action,
+                self.current_authorization_revision().await?,
+            )
+            .await
+        {
+            Ok(current) => current,
+            Err(error) if subscription_authority_storage_failure(&error) => return Err(error),
+            Err(_) => return Ok(false),
+        };
+        let principal = current.principal();
+        let gate = AuthorizationService::new().authorize_action(
+            principal.kind,
+            principal.role_key.as_ref(),
+            action,
+        );
+        Ok(matches!(
+            AuthorizationResolver::new(self.crud_store.as_ref().clone())
+                .authorize_task(
+                    principal,
+                    &gate,
+                    action,
+                    source,
+                    Some(&admission.workspace_id),
+                    Some(&admission.root_thread_id)
+                )
+                .await?,
+            ProofResolution::Authorized(_)
+        ))
+    }
+
+    pub(super) async fn task_subscription_fanout_work(
+        &self,
+        event: &pioneer_crud::AppendedTaskEvent,
+    ) -> Result<Option<TaskSubscriptionFanoutWork>> {
+        if let Some(policy) = task_subscription_configuration(&event.payload) {
+            return Ok(Some(TaskSubscriptionFanoutWork::Configuration(
+                policy.clone(),
+            )));
+        }
+        let Some(source) = pioneer_crud::task_subscription_source(&event.id, &event.payload) else {
+            return Ok(None);
+        };
+        let frontier = self
+            .crud_store
+            .task_event_subscriber_frontier(&source.task_id)
+            .await?;
+        Ok(frontier.map(|frontier| TaskSubscriptionFanoutWork::Source { source, frontier }))
+    }
+
+    pub(super) async fn deliver_task_subscription_event(
+        &self,
+        claim: &pioneer_crud::TaskEventFanoutClaim,
+        event: &pioneer_crud::AppendedTaskEvent,
+        work: TaskSubscriptionFanoutWork,
+    ) -> Result<pioneer_crud::TaskEventFanoutOutcome> {
+        use pioneer_crud::{
+            TASK_SUBSCRIPTION_PAGE_SIZE, TaskEventFanoutOutcome as Outcome,
+            TaskSubscriptionFanoutPosition as Position, TaskSubscriptionFanoutProgress,
+        };
+
+        // A persisted source index identifies an entry in this immutable event.
+        // enqueue_task_subscription checks today's trigger and source again.
+        let store = &self.crud_store;
+        let progress = store
+            .task_subscription_fanout_progress(claim, &event.id)
+            .await?;
+        let service = self.task_runtime.maintenance_service();
+        let next = match work {
+            TaskSubscriptionFanoutWork::Source {
+                mut source,
+                frontier,
+            } => {
+                let (after, through) = match progress {
+                    Some(Position::Subscribers { after, through }) => (after, through),
+                    None => (String::new(), frontier),
+                    _ => anyhow::bail!("unexpected checkpoint for source event"),
+                };
+                if !store.current_subscription_source(&source).await? {
+                    return Ok(Outcome::Delivered);
+                }
+                let subscribers = store
+                    .task_event_subscribers(&source.task_id, &after, &through)
+                    .await?;
+                store
+                    .resolve_task_subscription_candidate(&mut source)
+                    .await?;
+                for subscriber in &subscribers {
+                    if self
+                        .subscriber_can_read_source(subscriber, &source.task_id)
+                        .await?
+                    {
+                        service
+                            .enqueue_task_subscription(subscriber, &source)
+                            .await?;
+                    }
+                }
+                if subscribers.len() < TASK_SUBSCRIPTION_PAGE_SIZE as usize {
+                    return Ok(Outcome::Delivered);
+                }
+                let after = subscribers
+                    .into_iter()
+                    .last()
+                    .expect("full subscription page");
+                if after == through {
+                    return Ok(Outcome::Delivered);
+                }
+                Position::Subscribers { after, through }
+            }
+            TaskSubscriptionFanoutWork::Configuration(policy) => {
+                let (source_index, runs) = match progress {
+                    Some(Position::CatchUp { source_index, runs }) => (source_index, runs),
+                    None => (0, None),
+                    _ => anyhow::bail!("unexpected checkpoint for subscription configuration"),
+                };
+                let Some(source_id) = policy.depends_on_task_ids.get(source_index) else {
+                    return Ok(Outcome::Delivered);
+                };
+                let mut next = None;
+                if self
+                    .subscriber_can_read_source(&event.task_id, source_id)
+                    .await?
+                {
+                    let (sources, continuation) = store
+                        .task_subscription_catch_up(source_id, &policy.events, runs)
+                        .await?;
+                    for mut source in sources {
+                        store
+                            .resolve_task_subscription_candidate(&mut source)
+                            .await?;
+                        service
+                            .enqueue_task_subscription(&event.task_id, &source)
+                            .await?;
+                    }
+                    next = continuation;
+                }
+                let source_index = if next.is_some() {
+                    source_index
+                } else {
+                    source_index + 1
+                };
+                if source_index == policy.depends_on_task_ids.len() {
+                    return Ok(Outcome::Delivered);
+                }
+                Position::CatchUp {
+                    source_index,
+                    runs: next,
+                }
+            }
+        };
+
+        store
+            .save_task_subscription_fanout_progress(
+                claim,
+                TaskSubscriptionFanoutProgress {
+                    event_id: event.id.clone(),
+                    position: next,
+                },
+            )
+            .await?;
+        Ok(Outcome::SubscriptionContinues)
     }
 
     pub(super) async fn emit_task_event(

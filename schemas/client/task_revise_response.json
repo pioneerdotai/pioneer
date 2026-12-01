@@ -1811,6 +1811,23 @@
         },
         "encoding": {
           "$ref": "#/$defs/TaskRunInputEncoding"
+        },
+        "scheduledAt": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "taskEvent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskSubscriptionSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1942,6 +1959,45 @@
         "failed",
         "blocked",
         "cancelled"
+      ]
+    },
+    "TaskSubscriptionEvent": {
+      "type": "string",
+      "enum": [
+        "review_required",
+        "run_succeeded",
+        "run_failed",
+        "run_blocked",
+        "run_cancelled"
+      ]
+    },
+    "TaskSubscriptionSource": {
+      "type": "object",
+      "properties": {
+        "candidateId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event": {
+          "$ref": "#/$defs/TaskSubscriptionEvent"
+        },
+        "eventId": {
+          "type": "string"
+        },
+        "runId": {
+          "type": "string"
+        },
+        "taskId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "taskId",
+        "runId",
+        "event",
+        "eventId"
       ]
     },
     "TaskTimeoutPolicy": {

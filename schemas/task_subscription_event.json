@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TaskSubscriptionEvent",
+  "type": "string",
+  "enum": [
+    "review_required",
+    "run_succeeded",
+    "run_failed",
+    "run_blocked",
+    "run_cancelled"
+  ]
+}

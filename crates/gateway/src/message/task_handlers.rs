@@ -783,6 +783,29 @@ impl MessageProcessor {
         let collaboration_root_thread_id = authorized_thread
             .map(|proof| proof.collaboration_root_thread_id())
             .or(current_thread_id);
+        if let Some(policy) = params.trigger.spec.subscription() {
+            let allowed = if let Some(root) = collaboration_root_thread_id {
+                self.authorize_task_subscription_sources(
+                    request_context.principal(),
+                    &params.workspace_id,
+                    root,
+                    policy,
+                )
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            };
+            if !allowed {
+                self.send_error(
+                    connection_id,
+                    crate::authorization::AuthorizationExternalError::Forbidden
+                        .response(request_id),
+                )
+                .await;
+                return;
+            }
+        }
         if let Some(policy) = params.delivery_policy.as_mut()
             && let Err(_error) = crate::task_delivery_policy::resolve_task_delivery_policy(
                 policy,
@@ -2063,6 +2086,33 @@ impl MessageProcessor {
             return;
         }
         let connection_id = request_context.connection_id();
+        if let Some(policy) = params.trigger.spec.subscription() {
+            let allowed = match self
+                .crud_store
+                .get_task_execution_admission(&params.task_id)
+                .await
+            {
+                Ok(Some(admission)) => self
+                    .authorize_task_subscription_sources(
+                        request_context.principal(),
+                        &admission.workspace_id,
+                        &admission.root_thread_id,
+                        policy,
+                    )
+                    .await
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if !allowed {
+                self.send_error(
+                    connection_id,
+                    crate::authorization::AuthorizationExternalError::Forbidden
+                        .response(request_id),
+                )
+                .await;
+                return;
+            }
+        }
         match message_future(
             self.task_runtime
                 .service()

@@ -816,11 +816,26 @@ async fn wait_for_episodic_ingestor_item(
     .expect("committed item should reach the durable episodic consumer");
 }
 
+// Models an inactive OpenCode session with no provider history yet.
+struct RecordedDeferredInbox {
+    thread_id: String,
+    queued_ids: Vec<String>,
+    deleted_ids: Vec<String>,
+    resume_protections: Vec<Option<String>>,
+}
+
 #[derive(Default)]
 pub(super) struct RecordingCliRuntimeSession {
     thread_starts: TokioMutex<Vec<CLIAgentRuntimeThreadOpenParams>>,
     thread_resumes: TokioMutex<Vec<(String, CLIAgentRuntimeThreadOpenParams)>>,
     pub(super) turn_starts: TokioMutex<Vec<CLIAgentRuntimeTurnStartParams>>,
+    defer_initial_task_prompt: AtomicBool,
+    hide_deferred_task_evidence: AtomicBool,
+    fail_next_deferred_task_reattach: AtomicBool,
+    deferred_task_preparations: TokioMutex<Vec<String>>,
+    deferred_task_pending: TokioMutex<Option<(String, CLIAgentRuntimeTurnStartParams)>>,
+    deferred_task_submissions: TokioMutex<Vec<(String, String)>>,
+    deferred_task_inactive_inbox: TokioMutex<Option<RecordedDeferredInbox>>,
     turn_start_pause: TokioMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     next_turn_start_error: TokioMutex<Option<String>>,
     provider_history: TokioMutex<HashMap<String, Vec<String>>>,
@@ -957,6 +972,48 @@ impl RecordingCliRuntimeSession {
         Ok(())
     }
 
+    async fn resume_recorded_thread(
+        &self,
+        native_thread_id: &str,
+        params: CLIAgentRuntimeThreadOpenParams,
+        protected_turn_id: Option<&str>,
+    ) -> anyhow::Result<CLIAgentRuntimeThreadOpenSnapshot> {
+        if std::mem::take(&mut *self.fail_next_resume.lock().await) {
+            anyhow::bail!("injected failure before recovery provider start");
+        }
+        if let Some(inbox) = self.deferred_task_inactive_inbox.lock().await.as_mut()
+            && inbox.thread_id == native_thread_id
+        {
+            inbox
+                .resume_protections
+                .push(protected_turn_id.map(str::to_owned));
+            inbox.queued_ids.retain(|id| {
+                if Some(id.as_str()) == protected_turn_id {
+                    true
+                } else {
+                    inbox.deleted_ids.push(id.clone());
+                    false
+                }
+            });
+        }
+        self.thread_resumes
+            .lock()
+            .await
+            .push((native_thread_id.to_owned(), params.clone()));
+        Ok(CLIAgentRuntimeThreadOpenSnapshot {
+            native_thread_id: native_thread_id.to_owned(),
+            cwd: Some(params.cwd.clone()),
+            model: params.model.clone(),
+            raw: json!({
+                "thread": {
+                    "id": native_thread_id,
+                    "cwd": params.cwd,
+                    "model": params.model
+                }
+            }),
+        })
+    }
+
     async fn provider_conversation(&self, native_thread_id: &str) -> Vec<String> {
         self.provider_history
             .lock()
@@ -1024,25 +1081,19 @@ impl CLIAgentRuntimeSession for RecordingCliRuntimeSession {
         params: CLIAgentRuntimeThreadOpenParams,
         _timeout: Duration,
     ) -> anyhow::Result<CLIAgentRuntimeThreadOpenSnapshot> {
-        if std::mem::take(&mut *self.fail_next_resume.lock().await) {
-            anyhow::bail!("injected failure before recovery provider start");
-        }
-        self.thread_resumes
-            .lock()
+        self.resume_recorded_thread(native_thread_id, params, None)
             .await
-            .push((native_thread_id.to_owned(), params.clone()));
-        Ok(CLIAgentRuntimeThreadOpenSnapshot {
-            native_thread_id: native_thread_id.to_owned(),
-            cwd: Some(params.cwd.clone()),
-            model: params.model.clone(),
-            raw: json!({
-                "thread": {
-                    "id": native_thread_id,
-                    "cwd": params.cwd,
-                    "model": params.model
-                }
-            }),
-        })
+    }
+
+    async fn resume_thread_preserving_deferred_turn(
+        &self,
+        native_thread_id: &str,
+        params: CLIAgentRuntimeThreadOpenParams,
+        _timeout: Duration,
+        native_turn_id: &str,
+    ) -> anyhow::Result<CLIAgentRuntimeThreadOpenSnapshot> {
+        self.resume_recorded_thread(native_thread_id, params, Some(native_turn_id))
+            .await
     }
 
     async fn start_turn(
@@ -1118,8 +1169,99 @@ impl CLIAgentRuntimeSession for RecordingCliRuntimeSession {
         }))
     }
 
+    fn defers_turn_until_mcp_activation(&self) -> bool {
+        self.defer_initial_task_prompt
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn prepare_deferred_turn(
+        &self,
+        params: CLIAgentRuntimeTurnStartParams,
+        _timeout: Duration,
+        native_turn_id: &str,
+    ) -> anyhow::Result<CLIAgentRuntimeTurnStartSnapshot> {
+        self.deferred_task_preparations
+            .lock()
+            .await
+            .push(native_turn_id.to_owned());
+        let native_thread_id = params.native_thread_id.clone();
+        *self.deferred_task_pending.lock().await = Some((native_turn_id.to_owned(), params));
+        Ok(CLIAgentRuntimeTurnStartSnapshot {
+            native_thread_id,
+            native_turn_id: native_turn_id.to_owned(),
+            raw: json!({"deferredForMcpActivation":true}),
+        })
+    }
+
+    async fn activate_deferred_turn(
+        &self,
+        _pioneer_turn_id: &str,
+        native_thread_id: &str,
+        native_turn_id: &str,
+        before_send: futures_util::future::BoxFuture<'_, anyhow::Result<bool>>,
+    ) -> anyhow::Result<bool> {
+        let (id, params) = self
+            .deferred_task_pending
+            .lock()
+            .await
+            .take()
+            .expect("deferred Task input was prepared");
+        assert_eq!(id, native_turn_id);
+        assert_eq!(params.native_thread_id, native_thread_id);
+        if !before_send.await? {
+            return Ok(false);
+        }
+        self.deferred_task_submissions
+            .lock()
+            .await
+            .push((native_thread_id.to_owned(), id));
+        self.turn_starts.lock().await.push(params);
+        Ok(true)
+    }
+
+    async fn has_deferred_turn_submission(
+        &self,
+        native_thread_id: &str,
+        native_turn_id: &str,
+    ) -> anyhow::Result<bool> {
+        if self.hide_deferred_task_evidence.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        if let Some(inbox) = self.deferred_task_inactive_inbox.lock().await.as_ref()
+            && inbox.thread_id == native_thread_id
+        {
+            return Ok(inbox.queued_ids.iter().any(|id| id == native_turn_id));
+        }
+        Ok(self
+            .deferred_task_submissions
+            .lock()
+            .await
+            .iter()
+            .any(|(thread, turn)| thread == native_thread_id && turn == native_turn_id))
+    }
+
     async fn terminal_mcp_turn(&self, turn_id: &str) -> anyhow::Result<()> {
+        self.deferred_task_pending.lock().await.take();
         self.mcp_terminals.lock().await.push(turn_id.to_owned());
+        Ok(())
+    }
+
+    async fn activate_mcp_turn(
+        &self,
+        _pioneer_turn_id: &str,
+        native_thread_id: &str,
+        native_turn_id: &str,
+    ) -> anyhow::Result<()> {
+        if self
+            .fail_next_deferred_task_reattach
+            .swap(false, Ordering::SeqCst)
+        {
+            let inbox = self.deferred_task_inactive_inbox.lock().await;
+            let inbox = inbox.as_ref().expect("deferred Task inbox fixture");
+            assert_eq!(inbox.thread_id, native_thread_id);
+            assert!(inbox.queued_ids.iter().any(|id| id == native_turn_id));
+            anyhow::bail!("injected one-time deferred MCP reattach failure");
+        }
         Ok(())
     }
 
@@ -1200,9 +1342,19 @@ impl CLIAgentRuntimeSession for RecordingCliRuntimeSession {
 
     async fn load_turn_snapshot(
         &self,
-        _native_thread_id: &str,
-        _native_turn_id: &str,
+        native_thread_id: &str,
+        native_turn_id: &str,
     ) -> anyhow::Result<Option<CLIAgentRuntimeTurnObservation>> {
+        if let Some(inbox) = self.deferred_task_inactive_inbox.lock().await.as_ref()
+            && inbox.thread_id == native_thread_id
+            && inbox.queued_ids.iter().any(|id| id == native_turn_id)
+        {
+            return Ok(Some(CLIAgentRuntimeTurnObservation {
+                status: CLIAgentRuntimeObservedTurnStatus::InProgress,
+                message: None,
+                reconciliation_events: Vec::new(),
+            }));
+        }
         Ok(self.turn_observation.lock().await.clone())
     }
 

@@ -774,3 +774,171 @@ async fn acknowledged_history_is_not_redecoded_and_new_events_survive_restart() 
     assert_eq!(progress.params.unwrap()["context"]["sequence"], 2);
     assert!(rx.try_recv().is_err());
 }
+
+#[pioneer_postgres_test::postgres_test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_subscription_fanout_checkpoints_a_full_page_and_continues_after_restart() {
+    use pioneer_protocol::{
+        TaskDependencyTriggerMode, TaskDependencyTriggerPolicy, TaskRun, TaskRunStatus,
+        TaskSubscriptionEvent, TaskTrigger, TaskTriggerSpec, TaskTriggerStatus,
+    };
+
+    let (processor, workspace) = fanout_test_processor().await;
+    let source_id = "subscription-fanout-source";
+    let peer = "subscription-fanout-peer";
+    create(&processor, &workspace, source_id).await;
+    create(&processor, &workspace, peer).await;
+    for index in 0..(pioneer_crud::TASK_SUBSCRIPTION_PAGE_SIZE + 1) {
+        let subscriber = format!("subscription-monitor-{index:02}");
+        create(&processor, &workspace, &subscriber).await;
+        let config = processor
+            .crud_store
+            .append_task_event(
+                TaskEventPayload::TriggerCreated {
+                    trigger: TaskTrigger {
+                        id: format!("trigger-{subscriber}"),
+                        task_id: subscriber.clone(),
+                        status: TaskTriggerStatus::Active,
+                        spec: TaskTriggerSpec::Dependency {
+                            policy: TaskDependencyTriggerPolicy {
+                                mode: TaskDependencyTriggerMode::TaskEvents,
+                                depends_on_task_ids: vec![source_id.into()],
+                                events: vec![TaskSubscriptionEvent::RunCancelled],
+                                schedule: None,
+                            },
+                        },
+                        next_fire_at: None,
+                        last_fire_at: None,
+                        webhook_secret_ref: None,
+                        created_at: NOW,
+                        updated_at: NOW,
+                    },
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+        // This fixture exercises live delivery independently of registration.
+        processor
+            .crud_store
+            .advance_task_event_fanout_cursor(&subscriber, config.sequence)
+            .await
+            .unwrap();
+    }
+    let run_id = "subscription-fanout-source-run";
+    let created = processor
+        .crud_store
+        .append_task_event(
+            TaskEventPayload::RunCreated {
+                run: TaskRun {
+                    id: run_id.into(),
+                    task_id: source_id.into(),
+                    trigger_id: None,
+                    trigger_input: None,
+                    parent_run_id: None,
+                    run_group_id: run_id.into(),
+                    attempt_number: 1,
+                    retry_of_run_id: None,
+                    ready_at: Some(NOW),
+                    run_number: 1,
+                    status: TaskRunStatus::Queued,
+                    executor_kind: TaskExecutorKind::System,
+                    started_at: None,
+                    completed_at: None,
+                    heartbeat_at: None,
+                    locked_by: None,
+                    lock_expires_at: None,
+                    result: None,
+                    error: None,
+                    created_at: NOW,
+                    updated_at: NOW,
+                },
+                agent_spec: None,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    processor
+        .crud_store
+        .advance_task_event_fanout_cursor(source_id, created.sequence)
+        .await
+        .unwrap();
+    let terminal = processor
+        .crud_store
+        .append_task_event(
+            TaskEventPayload::RunCancelled {
+                task_id: source_id.into(),
+                run_id: run_id.into(),
+                reason: None,
+                cancelled_at: NOW,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    fanout_test_append(&processor, peer, "other stream can finish").await;
+
+    let first = processor
+        .for_background_reconciliation()
+        .task_event_fanout_quantum_with_clock(&|| NOW)
+        .await
+        .unwrap();
+    assert_eq!(first.errors, 0);
+    assert_eq!(
+        processor
+            .crud_store
+            .get_task_event_fanout_cursor(source_id)
+            .await
+            .unwrap(),
+        Some(created.sequence)
+    );
+    assert_eq!(
+        processor
+            .crud_store
+            .get_task_event_fanout_cursor(peer)
+            .await
+            .unwrap(),
+        Some(2)
+    );
+    let checkpoint = pending_row(&processor, source_id).await;
+    assert!(checkpoint.claim_token.is_none());
+    assert_eq!(checkpoint.due_at, NOW);
+    let progress = checkpoint.subscription_progress.unwrap();
+    assert_eq!(progress["event_id"], terminal.id);
+    assert_eq!(
+        progress["position"]["Subscribers"]["after"],
+        "subscription-monitor-31"
+    );
+    assert_eq!(
+        progress["position"]["Subscribers"]["through"],
+        "subscription-monitor-32"
+    );
+
+    let restored = processor_with_store(
+        Arc::clone(&processor.workspace_manager),
+        Arc::clone(&processor.crud_store),
+    );
+    drop(processor);
+    let resumed = restored
+        .for_background_reconciliation()
+        .task_event_fanout_quantum_with_clock(&|| NOW)
+        .await
+        .unwrap();
+    assert_eq!(resumed.errors, 0);
+    assert_eq!(resumed.emitted, 1);
+    assert_eq!(
+        restored
+            .crud_store
+            .get_task_event_fanout_cursor(source_id)
+            .await
+            .unwrap(),
+        Some(terminal.sequence)
+    );
+    assert!(
+        !restored
+            .crud_store
+            .has_pending_task_event_fanout()
+            .await
+            .unwrap()
+    );
+}

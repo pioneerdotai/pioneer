@@ -346,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn materializes_bundled_browser_subagents_tasks_and_memory_skills() {
+    fn materializes_bundled_system_skill_packages() {
         let runtime_home = tempfile::tempdir().expect("runtime home");
         let roots = materialize_bundled_system_skill_roots(runtime_home.path())
             .expect("materialize bundled system skills");
@@ -380,6 +380,27 @@ mod tests {
             SkillSourceKind::System
         ));
         assert_eq!(browser.identity.owner.as_deref(), Some("pioneer"));
+
+        let orchestrator = catalog
+            .skills
+            .iter()
+            .find(|skill| skill.identity.slug == "orchestrator")
+            .expect("bundled orchestrator skill should load");
+        assert_eq!(orchestrator.identity.source_kind, SkillSourceKind::System);
+        assert_eq!(
+            orchestrator.policy_hints.implicit_invocation,
+            browser.policy_hints.implicit_invocation
+        );
+        assert!(pioneer_skills::skill_implicit_invocation_editable(
+            orchestrator
+        ));
+        assert!(orchestrator.runtime.user_invocable);
+        let defaults = pioneer_skills::effective_policy_for_skill(
+            orchestrator,
+            &pioneer_skills::SkillPolicySet::default(),
+        );
+        assert!(defaults.enabled);
+        assert!(!defaults.allow_implicit_invocation);
 
         let expected_asset_root = root.join(browser_id).join("browser").display().to_string();
         assert_eq!(browser.identity.skill_dir, expected_asset_root);
@@ -809,6 +830,12 @@ mod tests {
                 "pioneer",
                 "memory",
                 "pioneer/memory",
+            ),
+            (
+                "OrCh6mTk4Xq8Vp2Nz7LsQ",
+                "pioneer",
+                "orchestrator",
+                "pioneer/orchestrator",
             ),
             (
                 "6V8zjRNsuABtUUbHV6Gzo",

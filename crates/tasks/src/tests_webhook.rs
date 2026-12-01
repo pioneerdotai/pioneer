@@ -73,6 +73,8 @@ fn webhook_params() -> TaskCreateParams {
 
 fn payload(body: &str) -> TaskRunTriggerInput {
     TaskRunTriggerInput {
+        task_event: None,
+        scheduled_at: None,
         content_type: Some("text/plain; charset=utf-8".into()),
         encoding: TaskRunInputEncoding::Utf8,
         body: body.into(),

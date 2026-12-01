@@ -28,6 +28,193 @@ use pioneer_protocol::TurnStatus;
 use sea_orm::TransactionTrait;
 
 impl CrudStore {
+    pub const TASK_INITIAL_CLI_DISPATCH: &str = "gateway/task_initial_cli_dispatch";
+    pub const TASK_INITIAL_CLI_DEFERRED: &str = "gateway/task_initial_cli_deferred";
+    pub const TASK_INITIAL_CLI_ACCEPTED: &str = "gateway/task_initial_cli_accepted";
+
+    /// An initial guarded Task attempt belongs to Task recovery until CLI
+    /// activation has recorded the native owner. RunStarted is only the Task
+    /// admission decision and can precede the provider request.
+    pub async fn task_owns_initial_cli_handoff(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<bool> {
+        self.initial_cli_task_ownership(thread_id, turn_id, false)
+            .await
+    }
+
+    /// An accepted deferred OpenCode input still belongs to this Task when
+    /// recovering its active initial attempt. A later CLI attempt can resume
+    /// normally once this attempt is terminal.
+    pub async fn task_owns_initial_cli_recovery(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Result<bool> {
+        self.initial_cli_task_ownership(thread_id, turn_id, true)
+            .await
+    }
+
+    async fn initial_cli_task_ownership(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        include_accepted_deferred: bool,
+    ) -> Result<bool> {
+        let Some(link) = self.get_task_run_turn_by_turn(thread_id, turn_id).await? else {
+            return Ok(false);
+        };
+        if link.kind != pioneer_protocol::TaskRunTurnKind::Initial {
+            return Ok(false);
+        }
+        let Some(run) = self.get_task_run(&link.run_id).await? else {
+            return Ok(false);
+        };
+        if !run
+            .trigger_input
+            .as_ref()
+            .is_some_and(|input| input.task_event.is_some() || input.scheduled_at.is_some())
+        {
+            return Ok(false);
+        }
+        let Some(attempt) = self.latest_cli_runtime_turn_attempt(turn_id).await? else {
+            return Ok(run.started_at.is_none());
+        };
+        if attempt.attempt_index != 1 || attempt.recovery_attempt_id.is_some() {
+            return Ok(false);
+        }
+        let Some(native_turn_id) = attempt.native_turn_id.as_deref() else {
+            return Ok(true);
+        };
+        if attempt.runtime_kind != "opencode"
+            || self
+                .task_initial_cli_deferred_turn(&attempt.id)
+                .await?
+                .as_deref()
+                != Some(native_turn_id)
+        {
+            return Ok(false);
+        }
+        if include_accepted_deferred && attempt.status.is_active() {
+            return Ok(true);
+        }
+        // A receipt enables native observation. Recovery of a still-active
+        // attempt continues to use its original Task and provider input.
+        Ok(self
+            .get_cli_runtime_native_event(&format!(
+                "{}:{}",
+                attempt.id,
+                Self::TASK_INITIAL_CLI_ACCEPTED,
+            ))
+            .await?
+            .is_none())
+    }
+
+    pub async fn task_initial_cli_deferred_turn(&self, attempt_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .get_cli_runtime_native_event(&format!(
+                "{attempt_id}:{}",
+                Self::TASK_INITIAL_CLI_DEFERRED
+            ))
+            .await?
+            .and_then(|event| event.native_turn_id))
+    }
+
+    /// Claim the first provider dispatch once. Both a rejected claim and an
+    /// uncertain database reply prohibit sending the request from this caller.
+    pub async fn reserve_task_initial_cli_dispatch(
+        &self,
+        attempt_id: &str,
+        owner_id: &str,
+        event: NewCliRuntimeNativeEvent,
+    ) -> Result<bool> {
+        let turn_id = event
+            .turn_id
+            .as_deref()
+            .context("missing initial CLI Turn")?;
+        let cleanup_change = terminal_cleanup::Change::native(&self.connection);
+        let result = self
+            .retry_write_on_conflict(|| async {
+                let tx = self.connection.begin().await?;
+                pioneer_crud_execution::execution_reads::lock_cli_turn_binding(&tx, turn_id)
+                    .await?;
+                let binding = cli_runtime_binding::find_turn_binding(&tx, turn_id)
+                    .await?
+                    .context("missing initial CLI binding")?;
+                let attempt = cli_runtime_binding::latest_turn_attempt(&tx, turn_id).await?;
+                let owner = turn_execution::find(&tx, turn_id).await?;
+                let turn = turn_reads::find_turn_by_thread_and_id(&tx, &binding.thread_id, turn_id)
+                    .await?;
+                let expected_status = if let Some(native_turn_id) = &event.native_turn_id {
+                    let deferred = cli_runtime_binding::find_native_event(
+                        &tx,
+                        &format!("{attempt_id}:{}", Self::TASK_INITIAL_CLI_DEFERRED),
+                    )
+                    .await?;
+                    if binding.runtime_kind != "opencode"
+                        || deferred.is_none_or(|deferred| {
+                            deferred.native_turn_id.as_ref() != Some(native_turn_id)
+                                || deferred.turn_id.as_deref() != Some(turn_id)
+                                || deferred.native_thread_id != event.native_thread_id
+                                || deferred.runtime_id != event.runtime_id
+                        })
+                    {
+                        return Ok(false);
+                    }
+                    CliRuntimeTurnAttemptStatus::Running
+                } else {
+                    CliRuntimeTurnAttemptStatus::Starting
+                };
+                let current = binding.status == expected_status.as_str()
+                    && binding.native_turn_id == event.native_turn_id
+                    && event.runtime_id == binding.runtime_id
+                    && event.runtime_kind == binding.runtime_kind
+                    && event.workspace_id.as_deref() == Some(binding.workspace_id.as_str())
+                    && event.thread_id.as_deref() == Some(binding.thread_id.as_str())
+                    && event.native_thread_id.as_deref() == Some(binding.native_thread_id.as_str())
+                    && attempt.is_some_and(|attempt| {
+                        attempt.id == attempt_id
+                            && attempt.attempt_index == 1
+                            && attempt.recovery_attempt_id.is_none()
+                            && attempt.status == expected_status
+                            && attempt.native_turn_id == event.native_turn_id
+                            && attempt.native_thread_id == binding.native_thread_id
+                            && attempt.runtime_id == binding.runtime_id
+                            && attempt.runtime_kind == binding.runtime_kind
+                    })
+                    && owner.is_some_and(|owner| {
+                        owner.owner_id == owner_id
+                            && owner.executor_kind == turn_execution::TurnExecutorKind::CliRuntime
+                            && owner.executor_key.as_deref() == Some(binding.runtime_id.as_str())
+                            && owner.status.is_active()
+                            && owner.lease_until > chrono::Utc::now().fixed_offset()
+                    })
+                    && turn.is_some_and(|turn| {
+                        turn_status_from_db(&turn.status) == Some(TurnStatus::InProgress)
+                    });
+                let inserted = if current {
+                    cli_runtime_binding::append_native_event_if_absent_with_outcome(
+                        &tx,
+                        event.clone(),
+                    )
+                    .await?
+                    .1
+                } else {
+                    false
+                };
+                tx.commit().await?;
+                Ok(inserted)
+            })
+            .await;
+        if let Ok(inserted) = &result {
+            cleanup_change
+                .complete(&self.connection, *inserted, &[turn_id.to_owned()])
+                .await;
+        }
+        result
+    }
+
     pub async fn prepare_cli_runtime_initial_turn_attempt(
         &self,
         binding: NewCliRuntimeTurnBinding,

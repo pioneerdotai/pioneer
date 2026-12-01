@@ -226,12 +226,38 @@ impl TaskExecutionHandle {
     }
 
     pub async fn mark_started(&self, started_at: i64) -> TaskRuntimeResult<()> {
+        self.mark_started_with_subscription_guard(started_at, None)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn mark_started_with_subscription_guard(
+        &self,
+        started_at: i64,
+        guard: Option<pioneer_crud::TaskSubscriptionRunGuard<'_>>,
+    ) -> TaskRuntimeResult<pioneer_crud::TaskSubscriptionRunStart> {
+        use pioneer_crud::TaskSubscriptionRunStart as Start;
         let ticket = self.event_bus.closing_lifecycle_ticket();
-        if let Some(appended) = self
-            .store
-            .append_task_run_started_once(self.task_id.clone(), self.run_id.clone(), started_at)
-            .await?
-        {
+        let appended = if let Some(guard) = guard {
+            match self
+                .store
+                .append_subscription_run_started_once(
+                    &self.task_id,
+                    &self.run_id,
+                    started_at,
+                    guard,
+                )
+                .await?
+            {
+                Start::Started(event) => event,
+                other => return Ok(other),
+            }
+        } else {
+            self.store
+                .append_task_run_started_once(self.task_id.clone(), self.run_id.clone(), started_at)
+                .await?
+        };
+        if let Some(appended) = appended {
             if appended.append_status.is_inserted() {
                 self.event_bus.admit_closing_run(
                     ticket,
@@ -249,7 +275,7 @@ impl TaskExecutionHandle {
             started_at,
         )
         .await?;
-        Ok(())
+        Ok(Start::Started(None))
     }
 
     pub async fn progress(
@@ -428,6 +454,27 @@ impl TaskExecutionHandle {
         .await
     }
 
+    pub async fn cancel_unstarted_subscription(
+        &self,
+        cancelled_at: i64,
+        reason: &str,
+    ) -> TaskRuntimeResult<bool> {
+        let status = self
+            .commit_terminal_run_with_options(
+                TaskEventPayload::RunCancelled {
+                    task_id: self.task_id.clone(),
+                    run_id: self.run_id.clone(),
+                    reason: Some(reason.to_owned()),
+                    cancelled_at,
+                },
+                None,
+                false,
+                true,
+            )
+            .await?;
+        Ok(status != pioneer_crud::TaskTerminalCommitStatus::TaskAlreadyTerminal)
+    }
+
     async fn commit_terminal_run(&self, terminal: TaskEventPayload) -> TaskRuntimeResult<()> {
         self.commit_terminal_run_with_revision(terminal, None).await
     }
@@ -447,6 +494,18 @@ impl TaskExecutionHandle {
         turn: Option<TaskRunTurn>,
         reviewed_extraction_failure: bool,
     ) -> TaskRuntimeResult<()> {
+        self.commit_terminal_run_with_options(terminal, turn, reviewed_extraction_failure, false)
+            .await
+            .map(|_| ())
+    }
+
+    async fn commit_terminal_run_with_options(
+        &self,
+        terminal: TaskEventPayload,
+        turn: Option<TaskRunTurn>,
+        reviewed_extraction_failure: bool,
+        require_unstarted: bool,
+    ) -> TaskRuntimeResult<pioneer_crud::TaskTerminalCommitStatus> {
         let (links, link_count) = self.event_bus.closing_run_links(&self.run_id);
         let mut closing = Closing::start_linked(
             Phase::RunCommit,
@@ -479,6 +538,9 @@ impl TaskExecutionHandle {
                 .await
                 .context(TerminalCommitPhase::Preparation)?;
         }
+        if require_unstarted {
+            prepared = prepared.only_if_unstarted();
+        }
         preparation.finish(Fact::Returned);
         #[cfg(test)]
         if let Some(barrier) = self.terminal_preparation_barrier.as_ref() {
@@ -496,7 +558,7 @@ impl TaskExecutionHandle {
         correlation
             .scope(self.event_bus.publish_many(outcome.events))
             .await;
-        Ok(())
+        Ok(outcome.status)
     }
 
     async fn update_occurrence_status(

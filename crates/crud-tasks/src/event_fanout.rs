@@ -2,6 +2,7 @@
 use anyhow::{Context, Result};
 use pioneer_entity::{
     task, task_event_fanout_cursor as cursor, task_event_fanout_pending as pending,
+    task_event_fanout_sequence as generation,
 };
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
 use sea_orm::sea_query::{Expr, OnConflict};
@@ -23,6 +24,7 @@ pub enum TaskEventFanoutPage<T> {
 pub enum TaskEventFanoutOutcome {
     Delivered,
     BudgetDeferred,
+    SubscriptionContinues,
     Failed,
 }
 #[derive(Clone, Debug)]
@@ -34,6 +36,66 @@ pub struct TaskEventFanoutClaim {
     pub retry_at: i64,
     prior_due_at: i64,
     prior_attempts: i64,
+}
+
+/// The event ID fences reuse after a cursor reset or stream replacement.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct TaskSubscriptionFanoutProgress {
+    pub event_id: String,
+    pub position: TaskSubscriptionFanoutPosition,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub enum TaskSubscriptionFanoutPosition {
+    Subscribers {
+        after: String,
+        through: String,
+    },
+    CatchUp {
+        source_index: usize,
+        runs: Option<crate::subscriptions::TaskSubscriptionCatchUpCursor>,
+    },
+}
+
+pub async fn subscription_progress(
+    db: &impl ConnectionTrait,
+    claim: &TaskEventFanoutClaim,
+    event_id: &str,
+) -> Result<Option<TaskSubscriptionFanoutPosition>> {
+    let progress = pending::Entity::find_by_id(&claim.task_id)
+        .select_only()
+        .column(pending::Column::SubscriptionProgress)
+        .filter(holder(claim))
+        .into_tuple::<Option<serde_json::Value>>()
+        .one(db)
+        .await?
+        .context("task fanout holder changed before subscription page")?;
+    let Some(progress) = progress else {
+        return Ok(None);
+    };
+    let progress: TaskSubscriptionFanoutProgress = serde_json::from_value(progress)?;
+    Ok((progress.event_id == event_id).then_some(progress.position))
+}
+
+pub async fn save_subscription_progress(
+    db: &(impl ConnectionTrait + TransactionTrait),
+    claim: &TaskEventFanoutClaim,
+    progress: TaskSubscriptionFanoutProgress,
+) -> Result<()> {
+    let progress = serde_json::to_value(progress)?;
+    let tx = db.begin().await?;
+    crate::event_log::lock_task(&tx, &claim.task_id).await?;
+    let result = pending::Entity::update_many()
+        .col_expr(pending::Column::SubscriptionProgress, Expr::val(progress))
+        .filter(holder(claim))
+        .exec(&tx)
+        .await?;
+    anyhow::ensure!(
+        result.rows_affected == 1,
+        "task fanout holder changed before subscription checkpoint"
+    );
+    tx.commit().await?;
+    Ok(())
 }
 
 fn snapshot(row: &pending::Model) -> sea_orm::Condition {
@@ -210,6 +272,10 @@ pub async fn ack(
         pending::Entity::update_many()
             .col_expr(pending::Column::Attempts, Expr::val(0_i64))
             .col_expr(pending::Column::DueAt, Expr::val(now))
+            .col_expr(
+                pending::Column::SubscriptionProgress,
+                Expr::val(Option::<serde_json::Value>::None),
+            )
             .filter(holder(claim))
             .exec(&tx)
             .await?;
@@ -242,6 +308,40 @@ pub async fn release(
             .filter(pending::Column::Attempts.eq(claim.prior_attempts.saturating_add(1).min(16)))
             .col_expr(pending::Column::DueAt, Expr::val(claim.prior_due_at))
             .col_expr(pending::Column::Attempts, Expr::val(claim.prior_attempts));
+    } else if outcome == TaskEventFanoutOutcome::SubscriptionContinues {
+        // Move the still-due stream behind peers without inserting another
+        // event or waiting for the retry deadline. The stream and generation
+        // locks use the same order as an ordinary event append.
+        if pending::Entity::find_by_id(&claim.task_id)
+            .select_only()
+            .column(pending::Column::TaskId)
+            .filter(holder(claim))
+            .into_tuple::<String>()
+            .one(&tx)
+            .await?
+            .is_none()
+        {
+            tx.rollback().await?;
+            return Ok(());
+        }
+        let next = generation::Entity::update_many()
+            .col_expr(
+                generation::Column::Generation,
+                sea_orm::sea_query::ExprTrait::add(
+                    Expr::col(generation::Column::Generation),
+                    1_i64,
+                ),
+            )
+            .filter(generation::Column::Singleton.eq(1_i64))
+            .filter(generation::Column::Generation.lt(i64::MAX))
+            .exec_with_returning(&tx)
+            .await?
+            .pop()
+            .context("task fanout generation missing or exhausted")?;
+        update = update
+            .col_expr(pending::Column::Generation, Expr::val(next.generation))
+            .col_expr(pending::Column::DueAt, Expr::val(now))
+            .col_expr(pending::Column::Attempts, Expr::val(0_i64));
     } else if outcome == TaskEventFanoutOutcome::Failed {
         let row = pending::Entity::find_by_id(claim.task_id.clone())
             .filter(holder(claim))
