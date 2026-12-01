@@ -23,15 +23,20 @@ live tool schemas and the current capsule permissions.
 ## Set up workers and one monitor
 
 1. Give each worker a self-contained [assignment](references/templates.md).
-   Use `background:true` and `requireReview:true` for workers whose work needs
-   durable review. Keep one writer per artifact. Save each confirmed worker
-   task ID before creating or updating the monitor.
+   For durable review, create the worker with `background:true`,
+   `requireReview:true`, and `maxRevisionRounds:null`. Explicit `null` gives
+   the worker unlimited revision rounds even when the site has a finite
+   default. Use a finite cap only when the user asks for one. Keep one writer
+   per artifact. Save each confirmed worker task ID before creating or
+   updating the monitor.
 2. Create one durable monitor with `requireReview:false` and
    `concurrencyPolicy:{"maxParallelRuns":1,"onConflict":"queue"}`. When the
    live schema supports `trigger.kind=dependency` with
    `policy.mode=task_events`, subscribe it to the worker task IDs. Select
    `review_required`, `run_failed`, `run_blocked`, and `run_cancelled` for
    reviewed workers. Add `run_succeeded` for workers that complete automatically.
+   Keep the monitor active until the agreed stopping point. The concurrency
+   policy serializes monitor runs.
 3. Add `policy.schedule` if the user requests periodic checks alongside events.
    Use an ordinary interval or cron for explicitly schedule-only monitoring.
    Update the same monitor as the worker set changes. Read the saved trigger

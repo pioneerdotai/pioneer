@@ -4,6 +4,10 @@ Resolve these from the actual user assignment. Use current system Tasks/Subagent
 
 ## Worker assignment
 
+At creation, set `maxRevisionRounds:null` on each reviewed worker unless the
+user requested a finite cap. This is a task option, outside the assignment
+text.
+
 ```text
 Complete this assignment autonomously:
 Goal and required outcome: ...
@@ -37,7 +41,8 @@ Saved worker events, optional schedule and timezone, and delivery destination: .
 Full audit prompt: <available skill reference or full prompt>
 Tools and capabilities needed in future runs: ...
 
-Use the live Tasks/Subagents tools and current capsule permissions. Read the
+Use the live Tasks/Subagents tools and current capsule permissions. Continue
+monitoring until the agreed stopping point. Read the
 work register and current user amendments. For a task event run, reconcile the
 exact worker task and run in the event first. For review_required, read all
 pages of task_result for the event's candidateId. Confirm that it is still
@@ -49,8 +54,7 @@ for reports.
 Audit the complete candidate and accumulated artifacts using the audit prompt.
 Accept a sound assignment when ready. Return confirmed defects to the original
 worker through task_revise and confirm admission. Audit each replacement
-candidate independently. Respect the current allowed actions, revision budget,
-and user restrictions. Reconcile uncertain decisions before retrying.
+candidate independently. Follow current allowed actions and user restrictions. Reconcile uncertain decisions before retrying.
 
 Start dependent work only when its prerequisites and write ownership allow it.
 Save new confirmed task IDs and update the same monitor's source list, keeping
