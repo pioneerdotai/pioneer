@@ -841,6 +841,7 @@ fn native_grant_capability_key(capability: &pioneer_protocol::TurnCapability) ->
 }
 
 pub(super) struct PreparedCliRuntimeNativeTurnStart {
+    pub(super) task_subscription_dispatch: Option<(String, String)>,
     plugin_launch_guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
     outcome: crate::thread::TurnStartOutcome,
     user_message_capability_attachments: Vec<pioneer_protocol::UserMessageAttachment>,
@@ -941,6 +942,44 @@ impl From<anyhow::Error> for CliRuntimeRecoveryStartFailure {
         Self::Unavailable {
             diagnostic: format!("{error:#}"),
         }
+    }
+}
+
+const TASK_INITIAL_CLI_DISPATCH: &str = pioneer_crud::CrudStore::TASK_INITIAL_CLI_DISPATCH;
+const TASK_INITIAL_CLI_ACCEPTED: &str = pioneer_crud::CrudStore::TASK_INITIAL_CLI_ACCEPTED;
+
+pub(crate) struct TaskInitialCliStart<'a> {
+    run_id: &'a str,
+    worker_id: &'a str,
+    deferred_turn_id: Option<String>,
+    request: InitialCliRequest,
+}
+
+enum InitialCliRequest {
+    Unsent,
+    Uncertain,
+    Accepted(String),
+}
+
+fn task_initial_cli_event(
+    binding: &pioneer_crud::CliRuntimeTurnBindingRecord,
+    attempt_id: &str,
+    method: &str,
+    native_turn_id: Option<String>,
+) -> pioneer_crud::NewCliRuntimeNativeEvent {
+    pioneer_crud::NewCliRuntimeNativeEvent {
+        id: format!("{attempt_id}:{method}"),
+        runtime_id: binding.runtime_id.clone(),
+        runtime_kind: binding.runtime_kind.clone(),
+        workspace_id: Some(binding.workspace_id.clone()),
+        thread_id: Some(binding.thread_id.clone()),
+        turn_id: Some(binding.turn_id.clone()),
+        native_thread_id: Some(binding.native_thread_id.clone()),
+        native_turn_id,
+        native_method: method.to_owned(),
+        payload_redacted_json: "{}".to_owned(),
+        sequence: 0,
+        created_at: chrono::Utc::now().fixed_offset(),
     }
 }
 
@@ -8219,6 +8258,17 @@ impl MessageProcessor {
                 ).await;
             }
             let input_mapping_json = match pioneer_crud::serialize_cli_runtime_json(&input_mapping)
+                .and_then(|json| {
+                    let Some(head) = continuation_head.as_ref().filter(|_| {
+                        matches!(&success_response, TurnStartSuccessResponse::Task { .. })
+                    }) else {
+                        return Ok(json);
+                    };
+                    let mut mapping: JsonValue = serde_json::from_str(&json)?;
+                    mapping.as_object_mut().context("CLI input mapping must be an object")?
+                        .insert("taskInitialContinuationHead".to_owned(), serde_json::to_value(head)?);
+                    pioneer_crud::serialize_cli_runtime_json(&mapping)
+                })
                 .and_then(|json| crate::cli_runtime::context::persist_inventory_mapping(&json, &delivery_plan))
                 .and_then(|json| match sent_context_basis.as_ref() {
                     Some(basis) => crate::cli_runtime::thread_binding::persist_sent_context_basis_in_input_mapping(
@@ -8346,6 +8396,7 @@ impl MessageProcessor {
                     elevated_instructions,
                 };
             let native_turn_start = PreparedCliRuntimeNativeTurnStart {
+                task_subscription_dispatch: None,
                 plugin_launch_guards,
                 outcome,
                 user_message_capability_attachments,
@@ -8458,6 +8509,7 @@ impl MessageProcessor {
         prepared: PreparedCliRuntimeNativeTurnStart,
     ) {
         let PreparedCliRuntimeNativeTurnStart {
+            task_subscription_dispatch,
             plugin_launch_guards,
             outcome,
             user_message_capability_attachments: _,
@@ -8663,22 +8715,96 @@ impl MessageProcessor {
                 .await;
             return;
         }
+        if let Some((run_id, worker_id)) = task_subscription_dispatch.as_ref() {
+            use super::task_agent_executor::SubscriptionDispatch;
+            let admission =
+                Box::pin(self.admit_task_subscription_for_dispatch(run_id, Some(worker_id))).await;
+            let reason = match admission {
+                Ok(SubscriptionDispatch::Admitted) => None,
+                Ok(SubscriptionDispatch::Paused) => {
+                    let _ = cli_session.terminal_mcp_turn(&pioneer_turn_id).await;
+                    self.release_cli_runtime_session_turn_lease(&pioneer_turn_id)
+                        .await;
+                    drop(transition);
+                    drop(plugin_launch_guards);
+                    if let Err(error) = self.park_subscription_dispatch(run_id, worker_id).await {
+                        warn!(error = %error, "could not yield paused task execution lease");
+                    }
+                    return;
+                }
+                Ok(SubscriptionDispatch::Superseded) => {
+                    let _ = cli_session.terminal_mcp_turn(&pioneer_turn_id).await;
+                    self.release_cli_runtime_session_turn_lease(&pioneer_turn_id)
+                        .await;
+                    return;
+                }
+                Ok(SubscriptionDispatch::Rejected) => {
+                    Some("task subscription is no longer eligible".to_owned())
+                }
+                Err(error) => Some(format!("task subscription admission failed: {error:#}")),
+            };
+            if let Some(reason) = reason {
+                let _ = cli_session.terminal_mcp_turn(&pioneer_turn_id).await;
+                self.fail_initial_cli_runtime_turn_attempt(&pioneer_turn_id, reason.clone())
+                    .await;
+                self.mark_turn_blocked_with_transition(
+                    outcome.started_notification.thread_id.clone(),
+                    pioneer_turn_id.clone(),
+                    reason,
+                    Some(transition.clone()),
+                )
+                .await;
+                self.release_cli_runtime_session_turn_lease(&pioneer_turn_id)
+                    .await;
+                return;
+            }
+        }
         pioneer_observability::turn_startup::dispatched(&pioneer_turn_id);
         let _startup_dispatch = pioneer_observability::turn_startup::stage(
             &pioneer_turn_id,
             pioneer_observability::turn_startup::Stage::CliDispatch,
         );
-        let native_turn_result = cli_session
-            .start_turn(
+        let guarded_deferred =
+            task_subscription_dispatch.is_some() && cli_session.defers_turn_until_mcp_activation();
+        let native_turn_result = if task_subscription_dispatch.is_some() {
+            self.dispatch_initial_task_cli_turn(
+                &*cli_session,
+                &pioneer_turn_id,
                 turn_start_params,
                 std::time::Duration::from_millis(request_timeout_ms),
             )
-            .await;
-        drop(plugin_launch_guards);
+            .await
+        } else {
+            cli_session
+                .start_turn(
+                    turn_start_params,
+                    std::time::Duration::from_millis(request_timeout_ms),
+                )
+                .await
+                .map(Some)
+        };
+        let deferred_launch_guards = if guarded_deferred {
+            Some(plugin_launch_guards)
+        } else {
+            drop(plugin_launch_guards);
+            None
+        };
         drop(_startup_dispatch);
         let native_turn = match native_turn_result {
-            Ok(native_turn) => native_turn,
+            Ok(Some(native_turn)) => native_turn,
+            Ok(None) => {
+                let _ = cli_session.terminal_mcp_turn(&pioneer_turn_id).await;
+                self.release_cli_runtime_session_turn_lease(&pioneer_turn_id)
+                    .await;
+                return;
+            }
             Err(error) => {
+                if task_subscription_dispatch.is_some() {
+                    warn!(%error, "initial Task CLI request requires recovery");
+                    self.release_cli_runtime_session_turn_lease(&pioneer_turn_id)
+                        .await;
+                    return;
+                }
                 let _ = cli_session
                     .terminal_mcp_turn(pioneer_turn_id.as_str())
                     .await;
@@ -8713,6 +8839,14 @@ impl MessageProcessor {
         {
             Ok(binding) => binding,
             Err(error) => {
+                if task_subscription_dispatch.is_some() {
+                    // The initial receipt or runtime history can recover the
+                    // accepted request after the Task ownership lease expires.
+                    warn!(%error, "could not confirm initial Task CLI activation; leaving it to Task recovery");
+                    self.release_cli_runtime_session_turn_lease(&pioneer_turn_id)
+                        .await;
+                    return;
+                }
                 let _ = cli_session
                     .terminal_mcp_turn(pioneer_turn_id.as_str())
                     .await;
@@ -8753,6 +8887,12 @@ impl MessageProcessor {
         )
         .await
         {
+            if guarded_deferred {
+                warn!(%error, "deferred Task CLI preparation requires recovery");
+                self.release_cli_runtime_session_turn_lease(&pioneer_turn_id)
+                    .await;
+                return;
+            }
             let _ = cli_session
                 .terminal_mcp_turn(pioneer_turn_id.as_str())
                 .await;
@@ -8831,6 +8971,12 @@ impl MessageProcessor {
             .publish_cli_runtime_attempt_window_started(&session_instance, &turn_binding, &attempt)
             .await
         {
+            if guarded_deferred {
+                warn!(%error, "deferred Task CLI window requires recovery");
+                self.release_cli_runtime_session_turn_lease(&pioneer_turn_id)
+                    .await;
+                return;
+            }
             let _ = cli_session
                 .terminal_mcp_turn(pioneer_turn_id.as_str())
                 .await;
@@ -8854,7 +9000,28 @@ impl MessageProcessor {
                 .await;
             return;
         }
-        if let Err(error) = cli_session
+        if guarded_deferred {
+            match self
+                .send_initial_deferred_cli_prompt(
+                    &*cli_session,
+                    &turn_binding,
+                    &attempt.id,
+                    &native_turn_id,
+                )
+                .await
+            {
+                Ok(true) => {}
+                result => {
+                    if let Err(error) = result {
+                        warn!(%error, "deferred Task CLI dispatch requires recovery");
+                    }
+                    let _ = cli_session.terminal_mcp_turn(&pioneer_turn_id).await;
+                    self.release_cli_runtime_session_turn_lease(&pioneer_turn_id)
+                        .await;
+                    return;
+                }
+            }
+        } else if let Err(error) = cli_session
             .activate_mcp_turn(
                 pioneer_turn_id.as_str(),
                 native_thread_id.as_str(),
@@ -8887,7 +9054,16 @@ impl MessageProcessor {
         }
         // Native admission and MCP activation are complete. Buffered events
         // enter through the ordinary consumer, which owns its terminal transition.
+        drop(deferred_launch_guards);
         drop(transition);
+        if let Some((run_id, _)) = task_subscription_dispatch {
+            self.heartbeat_admitted_subscription_cli(
+                &run_id,
+                &outcome.started_notification.thread_id,
+                &pioneer_turn_id,
+            )
+            .await;
+        }
         if turn_binding.runtime_kind == "codex" {
             self.bind_buffered_codex_root_execution_segments(
                 &session_instance,
@@ -9672,10 +9848,381 @@ impl MessageProcessor {
         Ok(())
     }
 
+    async fn dispatch_initial_task_cli_turn(
+        &self,
+        session: &dyn crate::cli_runtime::manager::CLIAgentRuntimeSession,
+        turn_id: &str,
+        params: crate::cli_runtime::manager::CLIAgentRuntimeTurnStartParams,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<Option<crate::cli_runtime::manager::CLIAgentRuntimeTurnStartSnapshot>> {
+        #[cfg(test)]
+        if self
+            .completed_history_preparation_barrier
+            .cut_if_armed("__task_initial_cli_after_run_started__")
+            .await
+        {
+            return Ok(None);
+        }
+
+        let binding = self
+            .crud_store
+            .get_cli_runtime_turn_binding_control(turn_id)
+            .await?
+            .context("initial CLI binding disappeared before dispatch")?;
+        let attempt = self
+            .crud_store
+            .latest_cli_runtime_turn_attempt(turn_id)
+            .await?
+            .context("initial CLI attempt disappeared before dispatch")?;
+        anyhow::ensure!(
+            params.native_thread_id == binding.native_thread_id,
+            "initial CLI dispatch has a different native thread"
+        );
+
+        let deferred_turn_id = self
+            .crud_store
+            .task_initial_cli_deferred_turn(&attempt.id)
+            .await?;
+        if session.defers_turn_until_mcp_activation() {
+            anyhow::ensure!(
+                binding.runtime_kind == "opencode",
+                "unexpected deferred Task CLI runtime"
+            );
+            let native_turn_id = match deferred_turn_id {
+                Some(id) => id,
+                None => {
+                    let id = format!("msg_{}", uuid::Uuid::new_v4().simple());
+                    let event = task_initial_cli_event(
+                        &binding,
+                        &attempt.id,
+                        pioneer_crud::CrudStore::TASK_INITIAL_CLI_DEFERRED,
+                        Some(id.clone()),
+                    );
+                    self.crud_store
+                        .append_cli_runtime_native_event_if_absent(event)
+                        .await?;
+                    id
+                }
+            };
+            anyhow::ensure!(
+                binding
+                    .native_turn_id
+                    .as_ref()
+                    .is_none_or(|bound| bound == &native_turn_id),
+                "deferred Task CLI preparation has a different native ID"
+            );
+            let prepared = session
+                .prepare_deferred_turn(params, timeout, &native_turn_id)
+                .await?;
+            anyhow::ensure!(
+                prepared.native_thread_id == binding.native_thread_id
+                    && prepared.native_turn_id == native_turn_id,
+                "deferred Task CLI preparation returned a different native owner"
+            );
+            #[cfg(test)]
+            if self
+                .completed_history_preparation_barrier
+                .cut_if_armed("__task_initial_cli_deferred_before_binding__")
+                .await
+            {
+                return Ok(None);
+            }
+            return Ok(Some(prepared));
+        }
+        anyhow::ensure!(
+            deferred_turn_id.is_none(),
+            "deferred Task CLI preparation is unavailable"
+        );
+        let event = task_initial_cli_event(&binding, &attempt.id, TASK_INITIAL_CLI_DISPATCH, None);
+        if !self
+            .crud_store
+            .reserve_task_initial_cli_dispatch(
+                &attempt.id,
+                self.turn_execution_owner_id.as_ref(),
+                event,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        let native = session
+            .start_turn(params, timeout)
+            .await
+            .context("initial CLI request outcome could not be confirmed")?;
+        anyhow::ensure!(
+            native.native_thread_id == binding.native_thread_id
+                && !native.native_turn_id.is_empty()
+                && native
+                    .raw
+                    .get("deferredForMcpActivation")
+                    .and_then(JsonValue::as_bool)
+                    != Some(true),
+            "initial CLI response does not confirm the expected immediate handoff"
+        );
+        #[cfg(test)]
+        if self
+            .completed_history_preparation_barrier
+            .cut_if_armed("__task_initial_cli_before_native_receipt__")
+            .await
+        {
+            return Ok(None);
+        }
+        let event = task_initial_cli_event(
+            &binding,
+            &attempt.id,
+            TASK_INITIAL_CLI_ACCEPTED,
+            Some(native.native_turn_id.clone()),
+        );
+        if let Err(error) = self
+            .crud_store
+            .append_cli_runtime_native_event_if_absent(event)
+            .await
+        {
+            warn!(%error, "could not journal initial Task CLI response before activation");
+            // Finish the normal binding using the response we still own.
+        }
+        #[cfg(test)]
+        if self
+            .completed_history_preparation_barrier
+            .cut_if_armed("__task_initial_cli_after_native_receipt__")
+            .await
+        {
+            return Ok(None);
+        }
+        Ok(Some(native))
+    }
+
+    async fn send_initial_deferred_cli_prompt(
+        &self,
+        session: &dyn crate::cli_runtime::manager::CLIAgentRuntimeSession,
+        binding: &pioneer_crud::CliRuntimeTurnBindingRecord,
+        attempt_id: &str,
+        native_turn_id: &str,
+    ) -> anyhow::Result<bool> {
+        let intent = task_initial_cli_event(
+            binding,
+            attempt_id,
+            TASK_INITIAL_CLI_DISPATCH,
+            Some(native_turn_id.to_owned()),
+        );
+        let before_send = Box::pin(async {
+            #[cfg(test)]
+            if self
+                .completed_history_preparation_barrier
+                .cut_if_armed("__task_initial_cli_deferred_after_binding__")
+                .await
+            {
+                return Ok(false);
+            }
+            self.crud_store
+                .reserve_task_initial_cli_dispatch(
+                    attempt_id,
+                    self.turn_execution_owner_id.as_ref(),
+                    intent,
+                )
+                .await
+        });
+        if !session
+            .activate_deferred_turn(
+                &binding.turn_id,
+                &binding.native_thread_id,
+                native_turn_id,
+                before_send,
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        if self
+            .completed_history_preparation_barrier
+            .cut_if_armed("__task_initial_cli_deferred_after_send__")
+            .await
+        {
+            return Ok(false);
+        }
+        let receipt = task_initial_cli_event(
+            binding,
+            attempt_id,
+            TASK_INITIAL_CLI_ACCEPTED,
+            Some(native_turn_id.to_owned()),
+        );
+        self.crud_store
+            .append_cli_runtime_native_event_if_absent(receipt)
+            .await?;
+        Ok(true)
+    }
+
+    pub(super) async fn recover_task_initial_cli_handoff(
+        &self,
+        binding: &pioneer_crud::CliRuntimeTurnBindingRecord,
+        run_id: &str,
+        worker_id: &str,
+    ) -> Result<bool, CliRuntimeRecoveryStartFailure> {
+        let _launch = self
+            .acquire_plugin_launch_guards(&binding.workspace_id, &binding.turn_id)
+            .await?;
+        let restored = match self.restore_cli_runtime_launch_spec(binding).await {
+            CliRuntimeLaunchSpecRestore::Ready(restored) => restored,
+            CliRuntimeLaunchSpecRestore::Unavailable { diagnostic } => {
+                return Err(CliRuntimeRecoveryStartFailure::Unavailable { diagnostic });
+            }
+            CliRuntimeLaunchSpecRestore::InvalidBinding { diagnostic } => {
+                return Err(CliRuntimeRecoveryStartFailure::InvalidBinding { diagnostic });
+            }
+        };
+        let transition = Arc::new(
+            self.cli_runtime_session_transition_mutex(&restored.session_key)
+                .await
+                .lock_owned()
+                .await,
+        );
+        let full = self
+            .crud_store
+            .get_cli_runtime_turn_binding(&binding.turn_id)
+            .await?
+            .context("initial CLI mapping disappeared")?;
+        let attempt = self
+            .crud_store
+            .latest_cli_runtime_turn_attempt(&binding.turn_id)
+            .await?
+            .context("initial CLI attempt disappeared")?;
+        use pioneer_crud::CliRuntimeTurnAttemptStatus::{Running, Starting};
+        let deferred_turn_id = self
+            .crud_store
+            .task_initial_cli_deferred_turn(&attempt.id)
+            .await?;
+        let prepared = match (&full.native_turn_id, attempt.status) {
+            (None, Starting) => attempt.native_turn_id.is_none(),
+            (Some(id), Running) => {
+                full.runtime_kind == "opencode"
+                    && deferred_turn_id.as_ref() == Some(id)
+                    && attempt.native_turn_id.as_ref() == Some(id)
+            }
+            _ => false,
+        };
+        if !prepared {
+            return Ok(false);
+        }
+        if full.native_thread_id != binding.native_thread_id
+            || full.runtime_id != binding.runtime_id
+            || attempt.attempt_index != 1
+            || attempt.recovery_attempt_id.is_some()
+        {
+            return Err(CliRuntimeRecoveryStartFailure::InvalidBinding {
+                diagnostic: "initial CLI attempt changed".to_owned(),
+            });
+        }
+        let accepted = task_initial_cli_event(&full, &attempt.id, TASK_INITIAL_CLI_ACCEPTED, None);
+        let intent = task_initial_cli_event(&full, &attempt.id, TASK_INITIAL_CLI_DISPATCH, None);
+        let request = if let Some(receipt) = self
+            .crud_store
+            .get_cli_runtime_native_event(&accepted.id)
+            .await?
+        {
+            let Some(native_turn_id) = receipt.native_turn_id.filter(|id| !id.is_empty()) else {
+                return Err(CliRuntimeRecoveryStartFailure::InvalidBinding {
+                    diagnostic: "initial CLI acceptance is missing its native ID".into(),
+                });
+            };
+            if receipt.turn_id != accepted.turn_id
+                || receipt.thread_id != accepted.thread_id
+                || receipt.workspace_id != accepted.workspace_id
+                || receipt.runtime_id != accepted.runtime_id
+                || receipt.runtime_kind != accepted.runtime_kind
+                || receipt.native_thread_id != accepted.native_thread_id
+                || receipt.native_method != accepted.native_method
+            {
+                return Err(CliRuntimeRecoveryStartFailure::InvalidBinding {
+                    diagnostic: "initial CLI acceptance does not match the saved attempt".into(),
+                });
+            }
+            if full.native_turn_id.is_some() {
+                anyhow::ensure!(
+                    full.native_turn_id.as_ref() == Some(&native_turn_id),
+                    "deferred CLI acceptance conflicts with the native binding"
+                );
+            }
+            InitialCliRequest::Accepted(native_turn_id)
+        } else if let Some(sent) = self
+            .crud_store
+            .get_cli_runtime_native_event(&intent.id)
+            .await?
+        {
+            anyhow::ensure!(
+                sent.turn_id == intent.turn_id
+                    && sent.native_thread_id == intent.native_thread_id
+                    && sent.runtime_id == intent.runtime_id
+                    && sent.native_turn_id == deferred_turn_id
+                    && (deferred_turn_id.is_none() || deferred_turn_id == full.native_turn_id),
+                "initial CLI send intent differs from the native binding"
+            );
+            InitialCliRequest::Uncertain
+        } else {
+            InitialCliRequest::Unsent
+        };
+        self.restore_cli_runtime_recovery_turn_snapshot(&full)
+            .await?;
+        let mapping: JsonValue =
+            serde_json::from_str(&full.input_mapping_json).map_err(anyhow::Error::from)?;
+        let input = mapping
+            .get("input")
+            .cloned()
+            .context("initial CLI mapping has no provider input")?;
+        let possibly_already_running = !matches!(&request, InitialCliRequest::Unsent);
+        let result = self
+            .start_prepared_cli_runtime_attempt(
+                restored,
+                full.clone(),
+                attempt,
+                input,
+                transition,
+                None,
+                Some(TaskInitialCliStart {
+                    run_id,
+                    worker_id,
+                    deferred_turn_id,
+                    request,
+                }),
+            )
+            .await;
+        if matches!(result, Ok(true)) {
+            self.heartbeat_admitted_subscription_cli(run_id, &full.thread_id, &full.turn_id)
+                .await;
+            if possibly_already_running
+                && let Some(binding) = self
+                    .crud_store
+                    .get_cli_runtime_turn_binding_control(&full.turn_id)
+                    .await?
+                && let Some((workspace, turn)) = self
+                    .crud_store
+                    .get_turn(&full.thread_id, &full.turn_id)
+                    .await?
+                && turn.status == TurnStatus::InProgress
+                && let Err(error) = Box::pin(
+                    self.reconcile_cli_runtime_turn_from_runtime(&binding, &workspace, &turn),
+                )
+                .await
+            {
+                warn!(%error, "initial Task CLI binding restored; native observation deferred");
+            }
+        }
+        result
+    }
+
     pub(super) async fn start_cli_runtime_recovery_attempt(
         &self,
         request: crate::resilience::CliRuntimeRecoveryAttemptRequest,
     ) -> Result<bool, CliRuntimeRecoveryStartFailure> {
+        if self
+            .crud_store
+            .task_owns_initial_cli_recovery(&request.binding.thread_id, &request.binding.turn_id)
+            .await?
+        {
+            return Err(CliRuntimeRecoveryStartFailure::Unavailable {
+                diagnostic: "first dispatch belongs to the Task occurrence".to_owned(),
+            });
+        }
         let _plugin_launch = self
             .acquire_plugin_launch_guards(
                 request.binding.workspace_id.as_str(),
@@ -9804,6 +10351,7 @@ impl MessageProcessor {
             input,
             transition,
             None,
+            None,
         )
         .await
     }
@@ -9818,6 +10366,7 @@ impl MessageProcessor {
         task_continuation_outcomes: Option<
             std::collections::BTreeSet<pioneer_agent::ObservedTaskOutcome>,
         >,
+        mut initial_subscription: Option<TaskInitialCliStart<'_>>,
     ) -> Result<bool, CliRuntimeRecoveryStartFailure> {
         let model_options =
             crate::cli_runtime::turn_binding::cli_model_options_from_binding(&restored.binding)
@@ -9863,7 +10412,7 @@ impl MessageProcessor {
         // they are now observed. Ordinary recovery constructs a new input and
         // still needs exactly one snapshot here.
         let mut recovery_outcomes = task_continuation_outcomes.unwrap_or_default();
-        if !task_continuation {
+        if !task_continuation && initial_subscription.is_none() {
             let saved = self
                 .crud_store
                 .latest_cli_runtime_native_event(pioneer_crud::CliRuntimeNativeEventListFilter {
@@ -9941,15 +10490,17 @@ impl MessageProcessor {
             items.extend(saved);
             input = serde_json::to_value(items).map_err(anyhow::Error::from)?;
         }
-        let created = self
-            .crud_store
-            .list_tasks_created_by_turn(
-                &prepared_binding.workspace_id,
-                &prepared_binding.thread_id,
-                &prepared_binding.turn_id,
-            )
-            .await?;
-        if !created.is_empty() {
+        if initial_subscription.is_none()
+            && let created = self
+                .crud_store
+                .list_tasks_created_by_turn(
+                    &prepared_binding.workspace_id,
+                    &prepared_binding.thread_id,
+                    &prepared_binding.turn_id,
+                )
+                .await?
+            && !created.is_empty()
+        {
             let facts = created
                 .iter()
                 .take(64)
@@ -9979,7 +10530,8 @@ impl MessageProcessor {
                     && !crate::turn_mcp::native_tools::NativeToolFamily::Tasks
                         .is_launch_catalog(&tool.raw_tool_name)
             });
-        let renew_mcp = task_continuation || task_projection || opencode;
+        let renew_mcp =
+            initial_subscription.is_some() || task_continuation || task_projection || opencode;
         if renew_mcp && !opencode {
             if let Some(handle) = manager.existing_session(&restored.session_key).await {
                 // End only the old native attempt's lease. Codex/Claude can
@@ -10016,20 +10568,36 @@ impl MessageProcessor {
             restored.runtime.debug_native_events,
         )
         .await;
-        let resumed = cli_session
-            .resume_thread(
-                prepared_binding.native_thread_id.as_str(),
-                crate::cli_runtime::manager::CLIAgentRuntimeThreadOpenParams {
-                    cwd: restored.native_cwd.clone(),
-                    model: prepared_binding.model.clone(),
-                    approval_policy: prepared_binding.approval_policy.clone(),
-                    sandbox: restored.sandbox.clone(),
-                    permissions: restored.permissions.clone(),
-                    service_tier: None,
-                },
-                std::time::Duration::from_millis(restored.runtime.request_timeout_ms),
-            )
-            .await?;
+        let protected_deferred_turn = initial_subscription.as_ref().and_then(|initial| {
+            if matches!(initial.request, InitialCliRequest::Unsent) {
+                None
+            } else {
+                initial.deferred_turn_id.clone()
+            }
+        });
+        let thread_params = crate::cli_runtime::manager::CLIAgentRuntimeThreadOpenParams {
+            cwd: restored.native_cwd.clone(),
+            model: prepared_binding.model.clone(),
+            approval_policy: prepared_binding.approval_policy.clone(),
+            sandbox: restored.sandbox.clone(),
+            permissions: restored.permissions.clone(),
+            service_tier: None,
+        };
+        let timeout = std::time::Duration::from_millis(restored.runtime.request_timeout_ms);
+        let resumed = if let Some(native_turn_id) = protected_deferred_turn.as_deref() {
+            cli_session
+                .resume_thread_preserving_deferred_turn(
+                    &prepared_binding.native_thread_id,
+                    thread_params,
+                    timeout,
+                    native_turn_id,
+                )
+                .await?
+        } else {
+            cli_session
+                .resume_thread(&prepared_binding.native_thread_id, thread_params, timeout)
+                .await?
+        };
         if resumed.native_thread_id != prepared_binding.native_thread_id {
             return Err(CliRuntimeRecoveryStartFailure::InvalidBinding {
                 diagnostic: format!(
@@ -10038,14 +10606,83 @@ impl MessageProcessor {
                 ),
             });
         }
-        if matches!(restored.runtime_kind, CLIAgentRuntimeKind::Codex) {
+        if let Some(initial) = initial_subscription.as_mut()
+            && matches!(initial.request, InitialCliRequest::Uncertain)
+        {
+            let native_turn_id = if let Some(native_turn_id) = protected_deferred_turn.as_ref() {
+                let accepted = cli_session
+                    .has_deferred_turn_submission(
+                        &prepared_binding.native_thread_id,
+                        native_turn_id,
+                    )
+                    .await?;
+                accepted.then(|| native_turn_id.clone())
+            } else {
+                match cli_session
+                    .find_initial_task_native_turn(
+                        &prepared_binding.native_thread_id,
+                        initial.run_id,
+                        &input,
+                    )
+                    .await
+                {
+                    Ok(native_turn_id) => native_turn_id,
+                    Err(error) => {
+                        warn!(%error, "could not confirm uncertain initial Task CLI request from native history");
+                        None
+                    }
+                }
+            };
+            if let Some(native_turn_id) = native_turn_id {
+                let receipt = task_initial_cli_event(
+                    &prepared_binding,
+                    &attempt.id,
+                    TASK_INITIAL_CLI_ACCEPTED,
+                    Some(native_turn_id.clone()),
+                );
+                self.crud_store
+                    .append_cli_runtime_native_event_if_absent(receipt)
+                    .await?;
+                initial.request = InitialCliRequest::Accepted(native_turn_id);
+            } else {
+                // A missing result can include a request still in flight, or
+                // a backend without durable history for the interrupted call.
+                let reason =
+                    "initial CLI request outcome is unknown; saved input was not sent again";
+                let blocked = self
+                    .mark_turn_blocked_with_transition(
+                        prepared_binding.thread_id.clone(),
+                        prepared_binding.turn_id.clone(),
+                        reason.to_owned(),
+                        Some(transition),
+                    )
+                    .await;
+                return if blocked {
+                    Ok(false)
+                } else {
+                    Err(CliRuntimeRecoveryStartFailure::Unavailable {
+                        diagnostic: reason.to_owned(),
+                    })
+                };
+            }
+        }
+        let accepted_native_turn_id =
+            initial_subscription
+                .as_ref()
+                .and_then(|initial| match &initial.request {
+                    InitialCliRequest::Accepted(id) => Some(id.as_str()),
+                    _ => None,
+                });
+        if matches!(restored.runtime_kind, CLIAgentRuntimeKind::Codex)
+            && accepted_native_turn_id.is_none()
+        {
             cli_session
                 .reset_native_thread_goal(prepared_binding.native_thread_id.as_str())
                 .await
                 .context("failed to reset Codex Goal before recovery")?;
         }
 
-        if !task_continuation {
+        if !task_continuation && initial_subscription.is_none() {
             if let Err(error) = self
                 .publish_cli_runtime_attempt_window_started(
                     session_handle.instance(),
@@ -10094,6 +10731,9 @@ impl MessageProcessor {
                 let _ = cli_session
                     .terminal_mcp_turn(&prepared_binding.turn_id)
                     .await;
+                if initial_subscription.is_some() {
+                    return Err(error.into());
+                }
                 self.fail_cli_runtime_turn_attempt(
                     &attempt.id,
                     format!("failed to reserve recovery MCP lease: {error:#}"),
@@ -10103,27 +10743,120 @@ impl MessageProcessor {
             }
         }
 
-        let native_turn = match cli_session
-            .start_turn(
-                crate::cli_runtime::manager::CLIAgentRuntimeTurnStartParams {
-                    native_thread_id: prepared_binding.native_thread_id.clone(),
-                    input,
-                    cwd: Some(restored.native_cwd.clone()),
-                    model: prepared_binding.model.clone(),
-                    approval_policy: prepared_binding.approval_policy.clone(),
-                    sandbox: restored.sandbox.clone(),
-                    permissions: restored.permissions.clone(),
-                    effort: model_options.effort,
-                    personality,
-                    summary,
-                    elevated_instructions: restored.elevated_instructions.clone(),
-                },
-                std::time::Duration::from_millis(restored.runtime.request_timeout_ms),
-            )
-            .await
+        if let Some(TaskInitialCliStart {
+            run_id, worker_id, ..
+        }) = initial_subscription.as_ref()
         {
-            Ok(native_turn) => native_turn,
+            use super::task_agent_executor::SubscriptionDispatch;
+            match Box::pin(self.admit_task_subscription_for_dispatch(run_id, Some(*worker_id)))
+                .await?
+            {
+                SubscriptionDispatch::Admitted => {}
+                SubscriptionDispatch::Paused => {
+                    let _ = cli_session
+                        .terminal_mcp_turn(&prepared_binding.turn_id)
+                        .await;
+                    self.release_cli_runtime_session_turn_lease(&prepared_binding.turn_id)
+                        .await;
+                    drop(transition);
+                    self.park_subscription_dispatch(run_id, worker_id).await?;
+                    return Ok(false);
+                }
+                SubscriptionDispatch::Superseded => {
+                    let _ = cli_session
+                        .terminal_mcp_turn(&prepared_binding.turn_id)
+                        .await;
+                    self.release_cli_runtime_session_turn_lease(&prepared_binding.turn_id)
+                        .await;
+                    return Ok(false);
+                }
+                SubscriptionDispatch::Rejected => {
+                    let _ = cli_session
+                        .terminal_mcp_turn(&prepared_binding.turn_id)
+                        .await;
+                    self.release_cli_runtime_session_turn_lease(&prepared_binding.turn_id)
+                        .await;
+                    self.mark_turn_blocked_with_transition(
+                        prepared_binding.thread_id.clone(),
+                        prepared_binding.turn_id.clone(),
+                        "task subscription is no longer eligible".to_owned(),
+                        Some(transition.clone()),
+                    )
+                    .await;
+                    return Ok(false);
+                }
+            }
+        }
+        if initial_subscription.is_none()
+            && self
+                .crud_store
+                .task_owns_initial_cli_recovery(
+                    &prepared_binding.thread_id,
+                    &prepared_binding.turn_id,
+                )
+                .await?
+        {
+            if renew_mcp {
+                let _ = cli_session
+                    .terminal_mcp_turn(&prepared_binding.turn_id)
+                    .await;
+            }
+            return Err(CliRuntimeRecoveryStartFailure::Unavailable {
+                diagnostic: "first dispatch belongs to the Task occurrence".to_owned(),
+            });
+        }
+        let timeout = std::time::Duration::from_millis(restored.runtime.request_timeout_ms);
+        let params = crate::cli_runtime::manager::CLIAgentRuntimeTurnStartParams {
+            native_thread_id: prepared_binding.native_thread_id.clone(),
+            input,
+            cwd: Some(restored.native_cwd.clone()),
+            model: prepared_binding.model.clone(),
+            approval_policy: prepared_binding.approval_policy.clone(),
+            sandbox: restored.sandbox.clone(),
+            permissions: restored.permissions.clone(),
+            effort: model_options.effort,
+            personality,
+            summary,
+            elevated_instructions: restored.elevated_instructions.clone(),
+        };
+        let guarded_deferred = initial_subscription.is_some()
+            && accepted_native_turn_id.is_none()
+            && cli_session.defers_turn_until_mcp_activation();
+        let native = if initial_subscription.is_some() {
+            if let Some(native_turn_id) = accepted_native_turn_id {
+                Ok(Some(
+                    crate::cli_runtime::manager::CLIAgentRuntimeTurnStartSnapshot {
+                        native_thread_id: prepared_binding.native_thread_id.clone(),
+                        native_turn_id: native_turn_id.to_owned(),
+                        raw: JsonValue::Null,
+                    },
+                ))
+            } else {
+                self.dispatch_initial_task_cli_turn(
+                    &*cli_session,
+                    &prepared_binding.turn_id,
+                    params,
+                    timeout,
+                )
+                .await
+            }
+        } else {
+            cli_session.start_turn(params, timeout).await.map(Some)
+        };
+        let native_turn = match native {
+            Ok(Some(native_turn)) => native_turn,
+            Ok(None) => {
+                if renew_mcp {
+                    let _ = cli_session
+                        .terminal_mcp_turn(&prepared_binding.turn_id)
+                        .await;
+                }
+                return Ok(false);
+            }
             Err(error) => {
+                if initial_subscription.is_some() {
+                    return Err(error.into());
+                }
                 if renew_mcp {
                     let _ = cli_session
                         .terminal_mcp_turn(&prepared_binding.turn_id)
@@ -10152,6 +10885,9 @@ impl MessageProcessor {
             )
             .await
         {
+            if initial_subscription.is_some() {
+                return Err(error.into());
+            }
             let _ = cli_session
                 .interrupt_turn(
                     Some(prepared_binding.native_thread_id.as_str()),
@@ -10170,7 +10906,86 @@ impl MessageProcessor {
             .await;
             return Err(error.into());
         }
-        if renew_mcp {
+        if initial_subscription.is_some() {
+            let committed = async {
+                let (_, turn) = self
+                    .crud_store
+                    .get_turn(&prepared_binding.thread_id, &prepared_binding.turn_id)
+                    .await?
+                    .context("restored CLI task turn disappeared after startup")?;
+                let mapping: JsonValue =
+                    serde_json::from_str(&prepared_binding.input_mapping_json)?;
+                let head = mapping
+                    .get("taskInitialContinuationHead")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?;
+                crate::cli_runtime::thread_binding::record_cli_runtime_context_receipt(
+                    self.crud_store.as_ref(),
+                    &prepared_binding.continuation_thread_id,
+                    &prepared_binding.native_thread_id,
+                    &prepared_binding.turn_id,
+                    turn.message_revision,
+                    turn.message_deleted,
+                    head,
+                    chrono::Utc::now().fixed_offset(),
+                )
+                .await?;
+                let (binding, attempt) = (
+                    self.crud_store
+                        .get_cli_runtime_turn_binding_control(&prepared_binding.turn_id)
+                        .await?
+                        .context("CLI subscription binding disappeared after startup")?,
+                    self.crud_store
+                        .latest_cli_runtime_turn_attempt(&prepared_binding.turn_id)
+                        .await?
+                        .context("CLI subscription attempt disappeared after startup")?,
+                );
+                self.publish_cli_runtime_attempt_window_started(
+                    session_handle.instance(),
+                    &binding,
+                    &attempt,
+                )
+                .await
+            }
+            .await;
+            if let Err(error) = committed {
+                if guarded_deferred || protected_deferred_turn.is_some() {
+                    return Err(error.into());
+                }
+                let _ = cli_session
+                    .terminal_mcp_turn(&prepared_binding.turn_id)
+                    .await;
+                self.fail_cli_runtime_turn_attempt(
+                    &attempt.id,
+                    format!("failed to confirm initial subscription dispatch: {error:#}"),
+                )
+                .await;
+                let _ = cli_session
+                    .interrupt_turn(
+                        Some(&prepared_binding.native_thread_id),
+                        Some(&native_turn_id),
+                    )
+                    .await;
+                return Err(error.into());
+            }
+        }
+        if guarded_deferred {
+            if !self
+                .send_initial_deferred_cli_prompt(
+                    &*cli_session,
+                    &prepared_binding,
+                    &attempt.id,
+                    &native_turn_id,
+                )
+                .await?
+            {
+                let _ = cli_session
+                    .terminal_mcp_turn(&prepared_binding.turn_id)
+                    .await;
+                return Ok(false);
+            }
+        } else if renew_mcp {
             if let Err(error) = cli_session
                 .activate_mcp_turn(
                     &prepared_binding.turn_id,
@@ -10179,6 +10994,13 @@ impl MessageProcessor {
                 )
                 .await
             {
+                if protected_deferred_turn.is_some() {
+                    // Acceptance is durable. Let the Task retry attachment
+                    // without interrupting the native input it already submitted.
+                    return Err(error
+                        .context("failed to reattach MCP for accepted deferred CLI turn")
+                        .into());
+                }
                 let _ = cli_session
                     .interrupt_turn(
                         Some(&prepared_binding.native_thread_id),

@@ -162,6 +162,38 @@ Inbound HTTP webhook:
 
 Creation has no immediate run. Use the complete `webhookUrl` returned by creation or a later authorized `task_get`. `webhookScope` is `public`, `lan`, or `loopback`. The URL includes a secret; do not put it into public lists or diagnostics. Send any body directly with POST, without an envelope. Accepted requests return `202` with `runId` after durable storage. Repeated POSTs are separate runs. Do not configure `eventType` or `filter`, and do not overwrite task input with a request body. This inbound trigger is independent of outbound `deliveryPolicy.mode="webhook"`.
 
+### Worker-result subscriptions
+
+Omit the schedule for a purely event-driven monitor. Use an interval or cron
+inside the policy for the same monitor to run both periodically and on events.
+
+```json
+{
+  "trigger": {
+    "kind": "dependency",
+    "policy": {
+      "mode": "task_events",
+      "dependsOnTaskIds": ["WORKER_TASK_ID"],
+      "events": ["review_required", "run_failed", "run_blocked", "run_cancelled"],
+      "schedule": {"kind": "interval", "intervalSeconds": 1200}
+    }
+  },
+  "concurrencyPolicy": {"maxParallelRuns": 1, "onConflict": "queue"},
+  "requireReview": false
+}
+```
+
+Include the title, goal, self-contained instructions and output instructions on
+creation. `run_succeeded` selects successful runs that did not enter mandatory
+review. `task_update` replaces the source list and filter by supplying the full
+trigger. Keep the existing schedule in the replacement to preserve its cursor.
+To remove subscriptions and keep a schedule, replace the trigger with that
+ordinary interval or cron. The author and the durable monitor need access to
+the subscribed worker in their capsule. Each event run exposes `taskEvent`
+with `taskId`, `runId`, event type, and `candidateId` when present. Mixed
+schedule runs expose `scheduledAt`. Read the candidate data with the exact ID
+via `task_result` before deciding through the usual review flow.
+
 ## task_list
 
 Use to find existing tasks before updating or auditing.

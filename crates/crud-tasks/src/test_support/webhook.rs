@@ -94,6 +94,8 @@ pub fn request(
     run.trigger_id = Some(trigger.id.clone());
     run.run_number = number;
     run.trigger_input = Some(TaskRunTriggerInput {
+        task_event: None,
+        scheduled_at: None,
         content_type: Some("application/octet-stream".into()),
         encoding: TaskRunInputEncoding::Base64,
         body: "AP9cCg==".into(),

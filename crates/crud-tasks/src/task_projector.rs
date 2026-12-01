@@ -363,7 +363,11 @@ impl TaskProjector {
                             format!("task trigger `{}` projection was not prepared", trigger.id)
                         })?,
                     )
-                    .await
+                    .await?;
+                    if trigger.spec.subscription().is_some() {
+                        crate::subscriptions::project(db, trigger).await?;
+                    }
+                    Ok(())
                 }),
                 TaskEventPayload::DependencyCreated { dependency } => project_future(async move {
                     task_dependency::upsert_prepared_dependency(
@@ -612,6 +616,13 @@ impl TaskProjector {
                     )
                     .await?;
                     handle_projection_outcome("task_completed", task_id, &outcome)?;
+                    if matches!(
+                        outcome,
+                        ProjectionWriteOutcome::Applied
+                            | ProjectionWriteOutcome::NoopDuplicateTerminal
+                    ) {
+                        crate::subscriptions::close(db, task_id).await?;
+                    }
                     Ok(())
                 }),
                 TaskEventPayload::TaskFailed {
@@ -632,6 +643,13 @@ impl TaskProjector {
                     )
                     .await?;
                     handle_projection_outcome("task_failed", task_id, &outcome)?;
+                    if matches!(
+                        outcome,
+                        ProjectionWriteOutcome::Applied
+                            | ProjectionWriteOutcome::NoopDuplicateTerminal
+                    ) {
+                        crate::subscriptions::close(db, task_id).await?;
+                    }
                     Ok(())
                 }),
                 TaskEventPayload::TaskBlocked {
@@ -680,6 +698,13 @@ impl TaskProjector {
                     )
                     .await?;
                     handle_projection_outcome("task_cancelled", task_id, &outcome)?;
+                    if matches!(
+                        outcome,
+                        ProjectionWriteOutcome::Applied
+                            | ProjectionWriteOutcome::NoopDuplicateTerminal
+                    ) {
+                        crate::subscriptions::close(db, task_id).await?;
+                    }
                     Ok(())
                 }),
                 TaskEventPayload::TaskDetached {
@@ -720,8 +745,11 @@ impl TaskProjector {
                         })?,
                     )
                     .await?;
+                    if task_model.finish_request().is_some() {
+                        crate::subscriptions::close(db, &task_model.id).await?;
+                    }
                     let mut trigger_projections = trigger_projections.into_iter();
-                    if trigger.is_some() {
+                    if let Some(trigger) = trigger {
                         task_trigger::upsert_prepared_trigger(
                             db,
                             trigger_projections
@@ -729,6 +757,7 @@ impl TaskProjector {
                                 .context("updated task trigger projection was not prepared")?,
                         )
                         .await?;
+                        crate::subscriptions::project(db, trigger).await?;
                     }
                     if agent_spec.is_some() {
                         task_agent_spec::upsert_prepared_agent_spec(
@@ -742,7 +771,9 @@ impl TaskProjector {
                     }
                     Ok(())
                 }),
-                TaskEventPayload::TaskRescheduled { trigger, .. } => project_future(async move {
+                TaskEventPayload::TaskRescheduled {
+                    trigger, reason, ..
+                } => project_future(async move {
                     task_trigger::upsert_prepared_trigger(
                         db,
                         trigger_projections.into_iter().next().with_context(|| {
@@ -753,16 +784,20 @@ impl TaskProjector {
                         })?,
                     )
                     .await?;
+                    if *reason == pioneer_protocol::TaskRescheduleReason::UserRequested {
+                        crate::subscriptions::project(db, trigger).await?;
+                    }
                     if task::finish_requested(db, trigger.task_id.as_str()).await?
                         || task_has_nonterminal_run_db(db, trigger.task_id.as_str()).await?
                     {
                         return Ok(());
                     }
-                    let status = if matches!(&trigger.spec, pioneer_protocol::TaskTriggerSpec::External { source, .. } if source == "webhook")
+                    let status = if trigger.next_fire_at.is_some() {
+                        TaskStatus::Scheduled
+                    } else if trigger.spec.subscription().is_some()
+                        || matches!(&trigger.spec, pioneer_protocol::TaskTriggerSpec::External { source, .. } if source == "webhook")
                     {
                         TaskStatus::Waiting
-                    } else if trigger.next_fire_at.is_some() {
-                        TaskStatus::Scheduled
                     } else {
                         TaskStatus::Queued
                     };

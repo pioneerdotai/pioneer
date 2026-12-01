@@ -36,6 +36,7 @@ pub use pioneer_crud_tasks::delivery_recovery::{
 pub use pioneer_crud_tasks::event_fanout::{
     TASK_EVENT_FANOUT_BYTE_BUDGET, TASK_EVENT_FANOUT_EVENT_BUDGET, TASK_EVENT_FANOUT_TASK_BUDGET,
     TaskEventFanoutClaim, TaskEventFanoutOutcome, TaskEventFanoutPage,
+    TaskSubscriptionFanoutPosition, TaskSubscriptionFanoutProgress,
 };
 pub use pioneer_crud_tasks::event_records::{AppendedTaskEvent, TaskEventAppendStatus};
 pub use pioneer_crud_tasks::finalization_revision::TaskFinalizationRevision;
@@ -90,3 +91,11 @@ pub use pioneer_crud_tasks::user_notification_outbox::{
 };
 pub use pioneer_crud_tasks::view_store::TaskRunChildAnchor;
 pub use pioneer_protocol::TaskEventPayload;
+
+pub use pioneer_crud_tasks::scheduler_writes::{
+    TaskSubscriptionRunAuthority, TaskSubscriptionRunGuard, TaskSubscriptionRunStart,
+};
+pub use pioneer_crud_tasks::subscriptions::{
+    SUBSCRIPTION_REMOVED_BEFORE_START, TASK_SUBSCRIPTION_PAGE_SIZE, TaskSubscriptionCatchUpCursor,
+    source as task_subscription_source,
+};

@@ -84,8 +84,9 @@ pub use pioneer_crud_access::membership::{
     persisted_thread_access_class_to_db,
 };
 pub use pioneer_crud_access::policy_generation::{
-    append_authorization_change, current_policy_generation, current_policy_generation_on,
-    ensure_code_policy_generation, list_authorization_changes_after,
+    TaskReadAuthorityRevision, append_authorization_change, current_policy_generation,
+    current_policy_generation_on, ensure_code_policy_generation, list_authorization_changes_after,
+    task_read_authority_revision,
 };
 pub use pioneer_crud_access::principal_avatar::{
     NewPrincipalAvatarRow, PrincipalAvatarRevisionRow, PrincipalAvatarRow, PrincipalProfileRow,

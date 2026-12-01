@@ -32,24 +32,25 @@ use pioneer_protocol::{
     ArtifactBindingDirection, ArtifactBindingKind, ArtifactRole, TASK_COMPOSER_WORK_VERSION, Task,
     TaskAcceptParams, TaskAcceptResponse, TaskAgendaParams, TaskAgendaResponse, TaskAgentPrompt,
     TaskAgentReviewPolicy, TaskAgentSpec, TaskAgentWriteMode, TaskArtifact, TaskAttachmentMode,
-    TaskCancelParams, TaskCancelResponse, TaskCancelScope, TaskConcurrencyConflictPolicy,
-    TaskCreateParams, TaskCreateResponse, TaskDeliveriesParams, TaskDeliveriesResponse,
-    TaskDelivery, TaskDeliveryAttempt, TaskDeliveryAttemptStatus, TaskDeliveryMode,
-    TaskDeliveryStatus, TaskDetachParams, TaskDetachResponse, TaskError, TaskErrorClass,
-    TaskEventPayload, TaskEventsParams, TaskEventsResponse, TaskExecutorKind, TaskGetParams,
-    TaskGetResponse, TaskLifecyclePolicy, TaskListParams, TaskListResponse, TaskOwnerKind,
-    TaskParentTerminalAction, TaskPauseParams, TaskPauseResponse, TaskRescheduleParams,
-    TaskRescheduleResponse, TaskResourceBudget, TaskResult, TaskResultCandidate,
-    TaskResultCandidateStatus, TaskResultReviewDecision, TaskResultReviewEvent,
-    TaskResultReviewEventKind, TaskResultReviewerKind, TaskResultReviewerRef, TaskResumeParams,
-    TaskResumeResponse, TaskReviewerIntent, TaskReviseParams, TaskReviseResponse, TaskRun,
-    TaskRunExecutionStatus, TaskRunStatus, TaskRunThreadBinding, TaskRunThreadBindingKind,
-    TaskRunTurn, TaskRunTurnKind, TaskRunTurnStatus, TaskStatus, TaskThreadLineage, TaskTree,
-    TaskTreeParams, TaskTreeResponse, TaskTrigger, TaskTriggerKind, TaskTriggerStatus,
-    TaskUpdateParams, TaskUpdateResponse, TaskValue, TaskWaitItem, TaskWaitMode,
-    TaskWaitNonWaitableItem, TaskWaitNonWaitableReason, TaskWaitParams, TaskWaitResponse,
-    TaskWaitReviewAction, TaskWaitReviewItem, TaskWaitRevisionBlockedReason, TaskWriteLock,
-    TaskWriteLockConflict, TaskWriteLockScopeKind, TaskWriteLockStatus, generate_id,
+    TaskCancelParams, TaskCancelResponse, TaskCancelScope, TaskCompletionBehavior,
+    TaskConcurrencyConflictPolicy, TaskCreateParams, TaskCreateResponse, TaskDeliveriesParams,
+    TaskDeliveriesResponse, TaskDelivery, TaskDeliveryAttempt, TaskDeliveryAttemptStatus,
+    TaskDeliveryMode, TaskDeliveryStatus, TaskDetachParams, TaskDetachResponse, TaskError,
+    TaskErrorClass, TaskEventPayload, TaskEventsParams, TaskEventsResponse, TaskExecutorKind,
+    TaskGetParams, TaskGetResponse, TaskLifecyclePolicy, TaskListParams, TaskListResponse,
+    TaskOwnerKind, TaskParentTerminalAction, TaskPauseParams, TaskPauseResponse,
+    TaskRescheduleParams, TaskRescheduleResponse, TaskResourceBudget, TaskResult,
+    TaskResultCandidate, TaskResultCandidateStatus, TaskResultReviewDecision,
+    TaskResultReviewEvent, TaskResultReviewEventKind, TaskResultReviewerKind,
+    TaskResultReviewerRef, TaskResumeParams, TaskResumeResponse, TaskReviewerIntent,
+    TaskReviseParams, TaskReviseResponse, TaskRun, TaskRunExecutionStatus, TaskRunStatus,
+    TaskRunThreadBinding, TaskRunThreadBindingKind, TaskRunTurn, TaskRunTurnKind,
+    TaskRunTurnStatus, TaskStatus, TaskThreadLineage, TaskTree, TaskTreeParams, TaskTreeResponse,
+    TaskTrigger, TaskTriggerKind, TaskTriggerStatus, TaskUpdateParams, TaskUpdateResponse,
+    TaskValue, TaskWaitItem, TaskWaitMode, TaskWaitNonWaitableItem, TaskWaitNonWaitableReason,
+    TaskWaitParams, TaskWaitResponse, TaskWaitReviewAction, TaskWaitReviewItem,
+    TaskWaitRevisionBlockedReason, TaskWriteLock, TaskWriteLockConflict, TaskWriteLockScopeKind,
+    TaskWriteLockStatus, generate_id,
 };
 use serde_json::{Value as JsonValue, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -2220,7 +2221,9 @@ impl TaskService {
             root_task_id: parent.root_task_id.clone(),
             parent_task_id: params.parent_task_id.clone(),
             executor_kind: params.executor_kind,
-            status: if is_webhook_spec(&params.trigger.spec) {
+            status: if is_webhook_spec(&params.trigger.spec)
+                || params.trigger.spec.subscription().is_some()
+            {
                 TaskStatus::Waiting
             } else {
                 TaskStatus::Draft
@@ -2357,6 +2360,19 @@ impl TaskService {
             bail!("finishRequest is server-owned; use task_finish");
         }
         validate_create_params(&params)?;
+        if params.trigger.spec.subscription().is_some() {
+            anyhow::ensure!(
+                params.executor_kind == TaskExecutorKind::Agent,
+                "task event subscriptions require the agent executor"
+            );
+            if let Some(policy) = &params.lifecycle_policy {
+                anyhow::ensure!(
+                    policy.attachment == TaskAttachmentMode::Detached
+                        && policy.completion == TaskCompletionBehavior::KeepActiveForRecurring,
+                    "task event subscriptions require a detached recurring lifecycle"
+                );
+            }
+        }
         if is_webhook_spec(&params.trigger.spec) != context.webhook_secret_ref.is_some() {
             bail!("webhook trigger requires a provisioned keystore reference");
         }
@@ -2408,6 +2424,18 @@ impl TaskService {
                     bail!("non-agent Task cannot carry an Agent launch selection");
                 }
             }
+        }
+        if params.trigger.spec.subscription().is_some() {
+            let admission = context
+                .execution_admission
+                .as_ref()
+                .context("missing task event admission")?;
+            self.validate_task_subscription_scope(
+                &params.trigger.spec,
+                &params.workspace_id,
+                &admission.root_thread_id,
+            )
+            .await?;
         }
         let now = prepared_contract
             .as_ref()
@@ -2477,6 +2505,13 @@ impl TaskService {
                 run_id: immediate_run.as_ref().map(|run| run.id.clone()),
             }),
             TaskTriggerKind::ScheduledAt | TaskTriggerKind::Interval | TaskTriggerKind::Cron => {
+                events.push(TaskEventPayload::TaskScheduled {
+                    task_id: task_id.clone(),
+                    trigger_id: trigger_id.clone(),
+                    next_fire_at,
+                })
+            }
+            TaskTriggerKind::Dependency if next_fire_at.is_some() => {
                 events.push(TaskEventPayload::TaskScheduled {
                     task_id: task_id.clone(),
                     trigger_id: trigger_id.clone(),
@@ -2644,6 +2679,10 @@ impl TaskService {
         expected_secret_ref: &str,
         input: pioneer_protocol::TaskRunTriggerInput,
     ) -> TaskRuntimeResult<TaskRun> {
+        anyhow::ensure!(
+            input.task_event.is_none() && input.scheduled_at.is_none(),
+            "webhook admission requires webhook input"
+        );
         // Each POST owns its identity, even for identical bytes. Optimistic
         // preparation is repeated only when a concurrent aggregate write wins.
         let run_id = generate_id(ID_LEN);
@@ -2743,6 +2782,123 @@ impl TaskService {
             }
         }
         bail!("webhook admission busy")
+    }
+
+    async fn validate_task_subscription_scope(
+        &self,
+        spec: &pioneer_protocol::TaskTriggerSpec,
+        workspace: &str,
+        root: &str,
+    ) -> TaskRuntimeResult<()> {
+        if let Some(policy) = spec.subscription() {
+            let database = self.store.database_connection();
+            for source in &policy.depends_on_task_ids {
+                if pioneer_crud::resolve_task_authorization_scope(
+                    &database,
+                    source,
+                    Some(workspace),
+                    Some(root),
+                )
+                .await?
+                .is_none()
+                {
+                    return Err(crate::TaskOperationError::AccessDenied.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn enqueue_task_subscription(
+        &self,
+        subscriber: &str,
+        source: &pioneer_protocol::TaskSubscriptionSource,
+    ) -> TaskRuntimeResult<()> {
+        let run_id = generate_id(ID_LEN);
+        for _ in 0..32 {
+            let Some(snapshot) = self
+                .store
+                .get_task_queue_admission_snapshot(subscriber)
+                .await?
+            else {
+                return Ok(());
+            };
+            let trigger = snapshot.trigger;
+            let interested = trigger.spec.subscription().is_some_and(|policy| {
+                policy.depends_on_task_ids.contains(&source.task_id)
+                    && policy.events.contains(&source.event)
+            });
+            if !interested
+                || !matches!(
+                    trigger.status,
+                    TaskTriggerStatus::Active | TaskTriggerStatus::Paused
+                )
+                || snapshot.task.finish_request().is_some()
+                || snapshot.task.status.is_terminal()
+            {
+                return Ok(());
+            }
+            let now = now_timestamp_secs();
+            let run = TaskRun {
+                trigger_input: Some(pioneer_protocol::TaskRunTriggerInput {
+                    task_event: Some(source.clone()),
+                    scheduled_at: None,
+                    content_type: None,
+                    encoding: pioneer_protocol::TaskRunInputEncoding::Utf8,
+                    body: String::new(),
+                }),
+                id: run_id.clone(),
+                task_id: snapshot.task.id.clone(),
+                trigger_id: Some(trigger.id.clone()),
+                parent_run_id: None,
+                run_group_id: generate_id(ID_LEN),
+                attempt_number: 1,
+                retry_of_run_id: None,
+                ready_at: Some(now),
+                run_number: snapshot.next_run_number,
+                status: TaskRunStatus::Queued,
+                executor_kind: snapshot.task.executor_kind,
+                started_at: None,
+                completed_at: None,
+                heartbeat_at: None,
+                locked_by: None,
+                lock_expires_at: None,
+                result: None,
+                error: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let occurrence = build_occurrence_contract(
+                &snapshot.task,
+                &snapshot.actor,
+                &run.id,
+                Some(&trigger.id),
+                source.occurrence_key(),
+                snapshot.execution_generation,
+                now,
+            )?;
+            let spec = snapshot.agent_spec.map(|mut spec| {
+                spec.id = generate_id(ID_LEN);
+                spec.run_id = Some(run.id.clone());
+                spec.updated_at = now;
+                spec
+            });
+            let events = vec![TaskEventPayload::RunCreated {
+                run: run.clone(),
+                agent_spec: spec,
+            }];
+            if let Some(appended) = self
+                .store
+                .accept_task_webhook(&snapshot.task, &trigger, &run, occurrence, events)
+                .await?
+            {
+                if !appended.is_empty() {
+                    self.publish_and_wake(appended).await;
+                }
+                return Ok(());
+            }
+        }
+        bail!("task subscription admission busy")
     }
 
     /// Enqueue an additional occurrence without consuming a schedule fire.
@@ -3492,6 +3648,7 @@ impl TaskService {
         }
 
         let now = now_timestamp_secs();
+        let explicit_lifecycle = params.lifecycle_policy.is_some();
         let wants_agent_update = update_has_agent_patch(&params);
         let mut task = response.task.clone();
         let mut changed_fields = Vec::new();
@@ -3600,23 +3757,101 @@ impl TaskService {
                 created_at: now,
                 updated_at: now,
             });
-            let next_fire_at =
-                TaskTriggerCalculator::initial_next_fire_at(&trigger_input.spec, now)?;
+            if let Some(policy) = trigger_input.spec.subscription() {
+                anyhow::ensure!(
+                    !policy.depends_on_task_ids.contains(&task.id),
+                    "a task cannot subscribe to itself"
+                );
+            }
+            if trigger_input.spec.subscription().is_some() {
+                let admission = self
+                    .store
+                    .get_task_execution_admission(&task.id)
+                    .await?
+                    .context("missing task event admission")?;
+                self.validate_task_subscription_scope(
+                    &trigger_input.spec,
+                    &task.workspace_id,
+                    &admission.root_thread_id,
+                )
+                .await?;
+            }
+            let was_paused_subscription = trigger.status == TaskTriggerStatus::Paused
+                && (trigger.spec.subscription().is_some()
+                    || trigger_input.spec.subscription().is_some());
+            let retain_schedule = current_trigger.as_ref().is_some_and(|current| {
+                (current.spec.subscription().is_some()
+                    || trigger_input.spec.subscription().is_some())
+                    && crate::trigger::same_timer_schedule(&current.spec, &trigger_input.spec)
+            });
+            let next_fire_at = if retain_schedule {
+                trigger.next_fire_at
+            } else {
+                TaskTriggerCalculator::initial_next_fire_at(&trigger_input.spec, now)?
+            };
             let changed = trigger.spec != trigger_input.spec
-                || trigger.status != TaskTriggerStatus::Active
+                || (!retain_schedule && trigger.status != TaskTriggerStatus::Active)
                 || trigger.next_fire_at != next_fire_at;
             if changed {
                 if !is_webhook_spec(&trigger_input.spec) {
                     trigger.webhook_secret_ref = None;
                 }
-                trigger.last_fire_at = None;
+                if !retain_schedule {
+                    trigger.last_fire_at = None;
+                    if !was_paused_subscription {
+                        trigger.status = TaskTriggerStatus::Active;
+                    }
+                }
                 trigger.spec = trigger_input.spec;
-                trigger.status = TaskTriggerStatus::Active;
                 trigger.next_fire_at = next_fire_at;
                 trigger.updated_at = now;
+                if trigger.spec.subscription().is_some() && task.status == TaskStatus::Draft {
+                    task.status = if trigger.next_fire_at.is_some() {
+                        TaskStatus::Scheduled
+                    } else {
+                        TaskStatus::Waiting
+                    };
+                }
                 push_changed(&mut changed_fields, "trigger");
                 updated_trigger = Some(trigger);
             }
+        }
+
+        if updated_trigger
+            .as_ref()
+            .or(current_trigger.as_ref())
+            .is_some_and(|trigger| trigger.spec.subscription().is_some())
+        {
+            anyhow::ensure!(
+                task.executor_kind == TaskExecutorKind::Agent,
+                "task event subscriptions require the agent executor"
+            );
+            let mut lifecycle = task.lifecycle_policy.clone().unwrap_or_else(|| {
+                default_lifecycle_policy_for_trigger(
+                    &updated_trigger
+                        .as_ref()
+                        .or(current_trigger.as_ref())
+                        .expect("validated trigger")
+                        .spec,
+                    task.created_by_turn_id.is_some(),
+                )
+            });
+            if lifecycle.completion != TaskCompletionBehavior::KeepActiveForRecurring
+                || lifecycle.attachment != TaskAttachmentMode::Detached
+            {
+                anyhow::ensure!(
+                    !explicit_lifecycle,
+                    "task event subscriptions require a detached recurring lifecycle"
+                );
+                lifecycle.completion = TaskCompletionBehavior::KeepActiveForRecurring;
+                lifecycle.attachment = TaskAttachmentMode::Detached;
+            }
+            set_option_changed(
+                &mut task.lifecycle_policy,
+                Some(lifecycle),
+                "lifecyclePolicy",
+                &mut changed_fields,
+            );
         }
 
         let final_trigger_kind = updated_trigger
@@ -3627,7 +3862,9 @@ impl TaskService {
         let final_trigger_is_webhook = updated_trigger
             .as_ref()
             .or(current_trigger.as_ref())
-            .is_some_and(|trigger| is_webhook_spec(&trigger.spec));
+            .is_some_and(|trigger| {
+                is_webhook_spec(&trigger.spec) || trigger.spec.subscription().is_some()
+            });
         let mut updated_agent_spec = None;
         let task_goal_changed = changed_fields.iter().any(|field| field == "goal");
         let existing_base_agent_spec = response
@@ -3977,6 +4214,31 @@ impl TaskService {
                     params.task_id
                 )),
             );
+        }
+        if params.trigger.spec.subscription().is_some() {
+            let response = self
+                .update_task(
+                    context,
+                    TaskUpdateParams {
+                        task_id: params.task_id,
+                        trigger: Some(params.trigger),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let trigger = if let Some(trigger) = response.trigger {
+                trigger
+            } else {
+                self.store
+                    .get_task_queue_admission_snapshot(&response.task.id)
+                    .await?
+                    .context("task subscription trigger disappeared")?
+                    .trigger
+            };
+            return Ok(TaskRescheduleResponse {
+                task: response.task,
+                trigger,
+            });
         }
         TaskTriggerCalculator::validate(&params.trigger.spec)?;
         if is_webhook_spec(&params.trigger.spec)
@@ -6184,7 +6446,11 @@ fn validate_agent_spec_for_trigger(
     trigger: &pioneer_protocol::TaskTriggerSpec,
     agent_spec: &pioneer_protocol::TaskAgentSpecInput,
 ) -> TaskRuntimeResult<()> {
-    validate_agent_prompt_for_trigger(trigger.kind(), is_webhook_spec(trigger), &agent_spec.prompt)
+    validate_agent_prompt_for_trigger(
+        trigger.kind(),
+        is_webhook_spec(trigger) || trigger.subscription().is_some(),
+        &agent_spec.prompt,
+    )
 }
 
 fn validate_agent_prompt_for_trigger(
@@ -6390,13 +6656,13 @@ fn resume_next_fire_at(trigger: &TaskTrigger, now: i64) -> TaskRuntimeResult<Opt
             Ok(Some(*scheduled_at))
         }
         pioneer_protocol::TaskTriggerSpec::Interval { .. }
-        | pioneer_protocol::TaskTriggerSpec::Cron { .. } => {
+        | pioneer_protocol::TaskTriggerSpec::Cron { .. }
+        | pioneer_protocol::TaskTriggerSpec::Dependency { .. } => {
             TaskTriggerCalculator::initial_next_fire_at(&trigger.spec, now)
         }
         pioneer_protocol::TaskTriggerSpec::Immediate => Ok(Some(now)),
         pioneer_protocol::TaskTriggerSpec::Manual { .. }
-        | pioneer_protocol::TaskTriggerSpec::External { .. }
-        | pioneer_protocol::TaskTriggerSpec::Dependency { .. } => Ok(None),
+        | pioneer_protocol::TaskTriggerSpec::External { .. } => Ok(None),
     }
 }
 

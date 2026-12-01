@@ -140,6 +140,11 @@ impl<'a> TaskExecutionStore<'a> {
             {
                 return Ok(None);
             }
+            if run.started_at.is_none()
+                && task_run::is_paused_subscription_run(&transaction, &run).await?
+            {
+                return Ok(None);
+            }
             let Some(mut occurrence) =
                 task_actor_contract::find_task_occurrence_by_run_id(&transaction, run_id.as_str())
                     .await?

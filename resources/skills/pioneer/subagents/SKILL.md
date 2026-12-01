@@ -3,7 +3,7 @@ name: subagents
 slug: subagents
 owner: pioneer
 description: "Use this skill when Pioneer should delegate current-turn work to attached task-backed subagents, coordinate parallel child agents, wait for child results, review/revise/accept/cancel/detach attached work, or synthesize accepted child results into the parent answer."
-version: "0.2.4"
+version: "0.2.5"
 user-invocable: true
 disable-model-invocation: false
 implicit-invocation: required
@@ -35,6 +35,11 @@ Do not use this skill for scheduled, recurring, future, or long-running backgrou
 Inter-agent chat is not currently supported. Do not use `thread_message_send`, `threads_turn_start`, or equivalent conversation writes to exchange instructions, progress, questions, blockers, or results between parent, child, or sibling agents.
 
 A child returns its result and blockers in its own execution thread. With requireReview:false it completes automatically; the parent reads the terminal result through task_wait/task_get. With requireReview:true it submits a review candidate; the parent reads task_wait/task_result and uses task_accept/task_revise. Do not send an additional message to announce or duplicate the result.
+
+Detached monitors can subscribe to a worker's `review_required` event when
+the live Tasks schema supports it. A replacement candidate after a worker
+revision emits its own event. See `system:pioneer/tasks` for event-triggered
+monitors and use the exact candidate result and decision flow below.
 
 ## Quick Start
 

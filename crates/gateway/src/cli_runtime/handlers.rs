@@ -7322,6 +7322,7 @@ impl MessageProcessor {
                             input,
                             transition,
                             Some(outcomes),
+                            None,
                         )
                         .await
                         .map_err(|error| {
@@ -8400,7 +8401,16 @@ impl MessageProcessor {
         }
         // Reconciliation defers stale runtime observation while a
         // human response is pending; its own deadline owns the wake.
-        if !human_wait {
+        let task_owns_deferred_dispatch = self
+            .task_owns_unattached_deferred_cli_turn(&discovery, binding)
+            .await?;
+        if task_owns_deferred_dispatch
+            && discovery
+                .has_pending_cli_runtime_terminal_event(&binding.turn_id)
+                .await?
+        {
+            include(binding.updated_at.timestamp_millis());
+        } else if !human_wait && !task_owns_deferred_dispatch {
             let observed = self
                 .latest_cli_runtime_native_event_timestamp_ms(&binding)
                 .await?
@@ -8423,6 +8433,29 @@ impl MessageProcessor {
             );
         }
         Ok(next_ms.map(|ms| ms.saturating_add(999).div_euclid(1000)))
+    }
+
+    async fn task_owns_unattached_deferred_cli_turn(
+        &self,
+        store: &CrudStore,
+        binding: &pioneer_crud::CliRuntimeTurnBindingRecord,
+    ) -> anyhow::Result<bool> {
+        if binding.runtime_kind != "opencode" || binding.native_turn_id.is_none() {
+            return Ok(false);
+        }
+        let attached = self
+            .cli_runtime_terminal_session(binding)
+            .await
+            .is_some_and(|handle| handle.session().is_usable());
+        if attached {
+            store
+                .task_owns_initial_cli_handoff(&binding.thread_id, &binding.turn_id)
+                .await
+        } else {
+            store
+                .task_owns_initial_cli_recovery(&binding.thread_id, &binding.turn_id)
+                .await
+        }
     }
 
     pub(super) async fn next_cli_buffer_deadline(&self, now: i64) -> Option<i64> {
@@ -9230,6 +9263,14 @@ impl MessageProcessor {
             return Ok(CLIRuntimeAuthoritativeTurnState::Terminal);
         }
 
+        if self
+            .task_owns_unattached_deferred_cli_turn(&self.crud_store, binding)
+            .await?
+        {
+            // Task recovery owns the original input and attaches its provider
+            // session before ordinary native observation may conclude anything.
+            return Ok(CLIRuntimeAuthoritativeTurnState::Deferred);
+        }
         let Some(native_turn_id) = self.cli_runtime_running_native_turn_id(binding).await? else {
             return Ok(CLIRuntimeAuthoritativeTurnState::Unavailable);
         };

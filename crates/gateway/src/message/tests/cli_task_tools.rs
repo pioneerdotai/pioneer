@@ -1,6 +1,6 @@
 use super::*;
 use crate::message::agent_runtime::TurnFailureRecoveryKind;
-use crate::message::turn_handlers::cli_runtime_provider_key;
+use crate::message::turn_handlers::{CliRuntimeRecoveryStartFailure, cli_runtime_provider_key};
 use crate::turn_mcp::invoker::{TurnMcpInvocation, TurnMcpInvocationOrigin, TurnMcpInvoker};
 use crate::turn_mcp::result::CanonicalMcpToolResult;
 use futures_util::future::BoxFuture;
@@ -7713,4 +7713,1124 @@ fn extra_run_completion_preserves_and_executes_original_one_shot() {
             }
         }
     });
+}
+
+#[test]
+fn cli_task_subscription_fanout_catches_up_a_review_committed_before_registration() {
+    check_cli_task_subscription_dispatch(None);
+}
+
+#[derive(Clone, Copy)]
+enum SubscriptionAdmissionChange {
+    RemovedEvent,
+    Pause,
+    PauseMixedTimer,
+    AcceptedCandidate,
+    RevokedAccess,
+    InterruptInitialCli(InitialCliInterruption),
+    OpenCodeDeferred(DeferredTaskInterruption),
+    OpenCodeDeferredPauseMixedTimer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeferredTaskInterruption {
+    BeforeBinding,
+    AfterBinding,
+    AfterSend,
+    AfterSendWithoutEvidence,
+}
+
+impl DeferredTaskInterruption {
+    fn cut(self) -> &'static str {
+        match self {
+            Self::BeforeBinding => "__task_initial_cli_deferred_before_binding__",
+            Self::AfterBinding => "__task_initial_cli_deferred_after_binding__",
+            Self::AfterSend | Self::AfterSendWithoutEvidence => {
+                "__task_initial_cli_deferred_after_send__"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitialCliInterruption {
+    BeforeProviderCall,
+    BeforeNativeReceipt,
+    AfterNativeReceipt,
+}
+
+impl InitialCliInterruption {
+    fn cut(self) -> &'static str {
+        match self {
+            Self::BeforeProviderCall => "__task_initial_cli_after_run_started__",
+            Self::BeforeNativeReceipt => "__task_initial_cli_before_native_receipt__",
+            Self::AfterNativeReceipt => "__task_initial_cli_after_native_receipt__",
+        }
+    }
+}
+
+#[test]
+fn cli_task_subscription_rechecks_configuration_after_the_read_proof() {
+    check_cli_task_subscription_dispatch(Some(SubscriptionAdmissionChange::RemovedEvent));
+}
+
+#[test]
+fn cli_task_subscription_rechecks_candidate_after_the_read_proof() {
+    check_cli_task_subscription_dispatch(Some(SubscriptionAdmissionChange::AcceptedCandidate));
+}
+
+#[test]
+fn cli_task_subscription_rechecks_revoked_access_after_the_read_proof() {
+    check_cli_task_subscription_dispatch(Some(SubscriptionAdmissionChange::RevokedAccess));
+}
+
+#[test]
+fn cli_task_subscription_pause_parks_and_resumes_the_exact_initial_dispatch() {
+    check_cli_task_subscription_dispatch(Some(SubscriptionAdmissionChange::Pause));
+}
+
+#[test]
+fn cli_task_subscription_pause_also_parks_a_mixed_timer_dispatch() {
+    check_cli_task_subscription_dispatch(Some(SubscriptionAdmissionChange::PauseMixedTimer));
+}
+
+#[test]
+fn cli_task_subscription_recovers_original_input_after_run_started_before_provider_call() {
+    check_cli_task_subscription_dispatch(Some(SubscriptionAdmissionChange::InterruptInitialCli(
+        InitialCliInterruption::BeforeProviderCall,
+    )));
+}
+
+#[test]
+fn cli_task_subscription_does_not_repeat_an_unknown_provider_request() {
+    check_cli_task_subscription_dispatch(Some(SubscriptionAdmissionChange::InterruptInitialCli(
+        InitialCliInterruption::BeforeNativeReceipt,
+    )));
+}
+
+#[test]
+fn cli_task_subscription_recovers_an_accepted_native_id_without_resending() {
+    check_cli_task_subscription_dispatch(Some(SubscriptionAdmissionChange::InterruptInitialCli(
+        InitialCliInterruption::AfterNativeReceipt,
+    )));
+}
+
+#[test]
+fn opencode_subscription_reconstructs_deferred_input_before_native_binding() {
+    check_cli_task_subscription_dispatch(Some(SubscriptionAdmissionChange::OpenCodeDeferred(
+        DeferredTaskInterruption::BeforeBinding,
+    )));
+}
+
+#[test]
+fn opencode_subscription_reconstructs_deferred_input_with_existing_native_binding() {
+    check_cli_task_subscription_dispatch(Some(SubscriptionAdmissionChange::OpenCodeDeferred(
+        DeferredTaskInterruption::AfterBinding,
+    )));
+}
+
+#[test]
+fn opencode_subscription_recovers_submitted_prompt_without_sending_twice() {
+    check_cli_task_subscription_dispatch(Some(SubscriptionAdmissionChange::OpenCodeDeferred(
+        DeferredTaskInterruption::AfterSend,
+    )));
+}
+
+#[test]
+fn opencode_subscription_with_uncertain_submission_does_not_send_twice() {
+    check_cli_task_subscription_dispatch(Some(SubscriptionAdmissionChange::OpenCodeDeferred(
+        DeferredTaskInterruption::AfterSendWithoutEvidence,
+    )));
+}
+
+#[test]
+fn opencode_mixed_timer_resumes_a_parked_run_into_deferred_dispatch() {
+    check_cli_task_subscription_dispatch(Some(
+        SubscriptionAdmissionChange::OpenCodeDeferredPauseMixedTimer,
+    ));
+}
+
+fn check_cli_task_subscription_dispatch(change: Option<SubscriptionAdmissionChange>) {
+    run_standard_stack_message_test("CLI Task subscription fanout", async move {
+        let deferred_task = matches!(
+            change,
+            Some(
+                SubscriptionAdmissionChange::OpenCodeDeferred(_)
+                    | SubscriptionAdmissionChange::OpenCodeDeferredPauseMixedTimer
+            )
+        );
+        let (harness, processor, root) = start_task_cli_fixture_with_task_config(
+            if deferred_task {
+                CLIAgentRuntimeKind::OpenCode
+            } else {
+                CLIAgentRuntimeKind::Codex
+            },
+            review_enabled_task_runtime_config(),
+        )
+        .await;
+        *harness.cli_session.next_native_turn_id.lock().await = Some("subscription-worker".into());
+        let created = invoke_task(
+            &processor,
+            &root,
+            "subscription-create-worker",
+            "task_create",
+            json!({
+                "background": true,
+                "requireReview": true,
+                "maxRevisionRounds": null,
+                "title": "Worker",
+                "goal": "Return a candidate",
+                "outputInstructions": "Return the result."
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!created.is_error, "{created:?}");
+        let worker = created.structured_content.unwrap();
+        let worker_id = worker["taskId"].as_str().unwrap();
+        let child =
+            wait_for_task_cli_child(&processor, worker["runId"].as_str().unwrap(), None).await;
+        finish_task_cli_child(&harness, &processor, &child.turn_id, "Ready to review.").await;
+        let candidate_event = timeout(Duration::from_secs(5), async {
+            loop {
+                let worker_events = processor
+                    .crud_store
+                    .list_task_events_after(worker_id, 0)
+                    .await
+                    .unwrap();
+                if let Some(event) = worker_events.into_iter().find(|event| {
+                    matches!(
+                        event.payload,
+                        pioneer_protocol::TaskEventPayload::TaskRunEnteredReview { .. }
+                    )
+                }) {
+                    break event;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker committed review readiness");
+        fanout_task_event_through(&processor, worker_id, candidate_event.sequence).await;
+
+        let timer = matches!(
+            change,
+            Some(
+                SubscriptionAdmissionChange::PauseMixedTimer
+                    | SubscriptionAdmissionChange::OpenCodeDeferredPauseMixedTimer
+            )
+        );
+        harness
+            .cli_session
+            .defer_initial_task_prompt
+            .store(deferred_task, Ordering::SeqCst);
+        let monitor_args = |source: &str| {
+            let mut args = json!({
+                "title": "Monitor",
+                "goal": "Review the worker",
+                "instructions": ["Use the currently available Tasks tools to read the exact candidate."],
+                "outputInstructions": "Report the decision.",
+                "trigger": {
+                    "kind": "dependency",
+                    "policy": {
+                        "mode": "task_events",
+                        "dependsOnTaskIds": [source],
+                        "events": ["review_required"]
+                    }
+                },
+                "concurrencyPolicy": {"maxParallelRuns": 1, "onConflict": "queue"},
+                "deliveryPolicy": {"mode": "none", "includeResult": true, "format": "summary"}
+            });
+            if timer {
+                args["trigger"]["policy"]["events"] = json!(["run_cancelled"]);
+                args["trigger"]["policy"]["schedule"] =
+                    json!({"kind":"interval","intervalSeconds":3600});
+            }
+            args
+        };
+        let update_review_trigger = |events: &[&str]| {
+            json!({
+                "kind": "dependency",
+                "policy": {"mode": "task_events", "dependsOnTaskIds": [worker_id], "events": events}
+            })
+        };
+        let denied = invoke_task(
+            &processor,
+            &root,
+            "subscription-denied-source",
+            "task_create",
+            monitor_args("Z00000000000000000000"),
+        )
+        .await
+        .unwrap();
+        assert!(denied.is_error);
+        let created = invoke_task(
+            &processor,
+            &root,
+            "subscription-create-monitor",
+            "task_create",
+            monitor_args(worker_id),
+        )
+        .await
+        .unwrap();
+        assert!(!created.is_error, "{created:?}");
+        let monitor = created.structured_content.unwrap();
+        let monitor_id = monitor["taskId"].as_str().unwrap();
+        assert_eq!(monitor["waitable"], false);
+        let initial_events = processor
+            .crud_store
+            .list_task_events_after(monitor_id, 0)
+            .await
+            .unwrap();
+        fanout_task_event_through(
+            &processor,
+            monitor_id,
+            initial_events.last().unwrap().sequence,
+        )
+        .await;
+
+        let monitor = processor
+            .crud_store
+            .get_task(monitor_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let worker_candidate = match &candidate_event.payload {
+            pioneer_protocol::TaskEventPayload::TaskRunEnteredReview { candidate_id, .. } => {
+                candidate_id
+            }
+            _ => unreachable!(),
+        };
+        let due = if timer {
+            assert!(monitor.runs.is_empty());
+            monitor.triggers[0].next_fire_at.unwrap()
+        } else {
+            assert_eq!(monitor.runs.len(), 1);
+            let source = monitor.runs[0]
+                .trigger_input
+                .as_ref()
+                .unwrap()
+                .task_event
+                .as_ref()
+                .unwrap();
+            assert_eq!(source.task_id, worker_id);
+            assert_eq!(source.event_id, candidate_event.id);
+            assert_eq!(source.candidate_id.as_ref(), Some(worker_candidate));
+            now_timestamp_secs()
+        };
+        let candidate = worker_candidate.as_str();
+        if let Some(change) = change {
+            let phase = match change {
+                SubscriptionAdmissionChange::InterruptInitialCli(interruption) => {
+                    interruption.cut()
+                }
+                SubscriptionAdmissionChange::OpenCodeDeferred(interruption) => interruption.cut(),
+                _ => "__task_subscription_after_read_proof__",
+            };
+            processor.arm_completed_history_preparation_barrier(phase);
+        }
+        harness
+            .cli_session
+            .set_next_native_turn_id("subscription-monitor")
+            .await;
+        Box::pin(processor.task_runtime.process_due_once(due))
+            .await
+            .unwrap();
+        let runs = processor
+            .crud_store
+            .get_task_runs(monitor_id)
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        let run_id = &runs[0].id;
+        if timer {
+            let input = runs[0].trigger_input.as_ref().unwrap();
+            assert_eq!(input.scheduled_at, Some(due));
+            assert!(input.task_event.is_none());
+        }
+        if let Some(change) = change {
+            timeout(
+                Duration::from_secs(8),
+                processor.wait_for_completed_history_preparation_barrier(),
+            )
+            .await
+            .expect("monitor reached the final admission boundary");
+            match change {
+                SubscriptionAdmissionChange::OpenCodeDeferred(interruption) => {
+                    Box::pin(check_deferred_opencode_recovery(
+                        &harness,
+                        &processor,
+                        monitor_id,
+                        run_id,
+                        worker_id,
+                        worker["runId"].as_str().unwrap(),
+                        candidate,
+                        interruption,
+                    ))
+                    .await;
+                    return;
+                }
+                SubscriptionAdmissionChange::InterruptInitialCli(interruption) => {
+                    Box::pin(check_initial_cli_handoff_recovery(
+                        &harness,
+                        &processor,
+                        monitor_id,
+                        run_id,
+                        worker_id,
+                        worker["runId"].as_str().unwrap(),
+                        candidate,
+                        interruption,
+                    ))
+                    .await;
+                    return;
+                }
+                SubscriptionAdmissionChange::Pause
+                | SubscriptionAdmissionChange::PauseMixedTimer
+                | SubscriptionAdmissionChange::OpenCodeDeferredPauseMixedTimer => {
+                    let pause = invoke_task(
+                        &processor,
+                        &root,
+                        "subscription-pause-monitor",
+                        "task_pause",
+                        json!({"taskId": monitor_id}),
+                    )
+                    .await
+                    .unwrap();
+                    assert!(!pause.is_error, "{pause:?}");
+                    processor.release_completed_history_preparation_barrier();
+                    timeout(Duration::from_secs(8), async {
+                        loop {
+                            let execution = processor
+                                .crud_store
+                                .load_execution_for_run(run_id)
+                                .await
+                                .unwrap()
+                                .unwrap();
+                            if execution.worker_id.is_none() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("paused startup yielded its execution claim");
+                    let paused = processor
+                        .crud_store
+                        .get_task_run(run_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(paused.status, pioneer_protocol::TaskRunStatus::Starting);
+                    assert!(paused.started_at.is_none());
+                    assert!(
+                        processor
+                            .crud_store
+                            .list_task_events_after(monitor_id, 0)
+                            .await
+                            .unwrap()
+                            .iter()
+                            .all(|event| !matches!(
+                                event.payload,
+                                pioneer_protocol::TaskEventPayload::RunStarted { .. }
+                            ))
+                    );
+                    assert_eq!(harness.cli_session.turn_starts.lock().await.len(), 2);
+
+                    // First discovery of the prepared child while paused
+                    // must leave it untouched. Resume wakes that same owner.
+                    Box::pin(processor.task_runtime.start()).await.unwrap();
+                    let still_parked = processor
+                        .crud_store
+                        .load_execution_for_run(run_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(still_parked.worker_id.is_none());
+                    assert!(still_parked.started_at.is_none());
+                    assert_eq!(harness.cli_session.turn_starts.lock().await.len(), 2);
+                    assert!(
+                        harness
+                            .cli_session
+                            .deferred_task_preparations
+                            .lock()
+                            .await
+                            .is_empty()
+                    );
+                    let resume = invoke_task(
+                        &processor,
+                        &root,
+                        "subscription-resume-monitor",
+                        "task_resume",
+                        json!({"taskId": monitor_id}),
+                    )
+                    .await
+                    .unwrap();
+                    assert!(!resume.is_error, "{resume:?}");
+                    let starts = wait_for_cli_runtime_turn_starts(&harness.cli_session, 3).await;
+                    if deferred_task {
+                        let confirmed = wait_for_deferred_task_receipt(&processor, run_id).await;
+                        assert_eq!(
+                            harness
+                                .cli_session
+                                .deferred_task_preparations
+                                .lock()
+                                .await
+                                .as_slice(),
+                            [confirmed]
+                        );
+                        assert_eq!(
+                            harness
+                                .cli_session
+                                .deferred_task_submissions
+                                .lock()
+                                .await
+                                .len(),
+                            1
+                        );
+                        assert!(
+                            starts[2]
+                                .input
+                                .to_string()
+                                .contains(&format!("Scheduled Unix timestamp: {due}"))
+                        );
+                    }
+                    if !timer {
+                        assert!(starts.last().unwrap().input.to_string().contains(candidate));
+                    }
+                    let events = processor
+                        .crud_store
+                        .list_task_events_after(monitor_id, 0)
+                        .await
+                        .unwrap();
+                    let started = events.iter().filter(|event| matches!(&event.payload,
+                        pioneer_protocol::TaskEventPayload::RunStarted { run_id: id, .. } if id == run_id
+                    )).count();
+                    assert_eq!(started, 1);
+                    assert_eq!(
+                        processor
+                            .crud_store
+                            .get_task_runs(monitor_id)
+                            .await
+                            .unwrap()
+                            .len(),
+                        1
+                    );
+                    processor.task_runtime.shutdown().await;
+                    return;
+                }
+                SubscriptionAdmissionChange::RemovedEvent => {
+                    let update = invoke_task(
+                        &processor,
+                        &root,
+                        "subscription-change-monitor",
+                        "task_update",
+                        json!({
+                            "taskId": monitor_id,
+                            "trigger": update_review_trigger(&["run_cancelled"])
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                    assert!(!update.is_error, "{update:?}");
+                }
+                SubscriptionAdmissionChange::AcceptedCandidate => {
+                    let accepted = invoke_task(
+                        &processor, &root, "subscription-accept-worker", "task_accept",
+                        json!({"taskId": worker_id, "runId": worker["runId"], "candidateId": candidate}),
+                    ).await.unwrap();
+                    assert!(!accepted.is_error, "{accepted:?}");
+                }
+                SubscriptionAdmissionChange::RevokedAccess => {
+                    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
+                    let db = processor.crud_store.database_connection();
+                    let before = pioneer_crud::task_read_authority_revision(&db, false)
+                        .await
+                        .unwrap();
+                    pioneer_entity::workspace::Entity::update_many()
+                        .col_expr(
+                            pioneer_entity::workspace::Column::IsActive,
+                            Expr::val(false),
+                        )
+                        .filter(
+                            pioneer_entity::workspace::Column::Id.eq(&monitor.task.workspace_id),
+                        )
+                        .exec(&db)
+                        .await
+                        .unwrap();
+                    let after = pioneer_crud::task_read_authority_revision(&db, false)
+                        .await
+                        .unwrap();
+                    assert_eq!(after.access_revision, before.access_revision + 1);
+                }
+            }
+            processor.release_completed_history_preparation_barrier();
+            let run = timeout(Duration::from_secs(8), async {
+                loop {
+                    let run = processor
+                        .crud_store
+                        .get_task_run(run_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if run.status.is_terminal() {
+                        break run;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("ineligible subscription run must close");
+            assert_eq!(run.status, pioneer_protocol::TaskRunStatus::Cancelled);
+            assert!(run.started_at.is_none());
+            assert_eq!(harness.cli_session.turn_starts.lock().await.len(), 2);
+            if matches!(change, SubscriptionAdmissionChange::RemovedEvent) {
+                let restored = invoke_task(
+                    &processor, &root, "subscription-restore-review", "task_update",
+                    json!({"taskId": monitor_id, "trigger": update_review_trigger(&["review_required"])}),
+                ).await.unwrap();
+                assert!(!restored.is_error, "{restored:?}");
+                let tail = processor
+                    .crud_store
+                    .list_task_events_after(monitor_id, 0)
+                    .await
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .sequence;
+                fanout_task_event_through(&processor, monitor_id, tail).await;
+                let reactivated = processor
+                    .crud_store
+                    .get_task_runs(monitor_id)
+                    .await
+                    .unwrap();
+                assert_eq!(reactivated.len(), 2);
+                let new = reactivated.iter().find(|row| row.id != *run_id).unwrap();
+                assert_eq!(
+                    new.trigger_input
+                        .as_ref()
+                        .unwrap()
+                        .task_event
+                        .as_ref()
+                        .unwrap()
+                        .event_id,
+                    candidate_event.id
+                );
+                Box::pin(
+                    processor
+                        .task_runtime
+                        .process_due_once(now_timestamp_secs()),
+                )
+                .await
+                .unwrap();
+                let starts = wait_for_cli_runtime_turn_starts(&harness.cli_session, 3).await;
+                assert!(starts.last().unwrap().input.to_string().contains(candidate));
+                let edited = invoke_task(
+                    &processor, &root, "subscription-edit-after-start", "task_update",
+                    json!({"taskId": monitor_id, "trigger": update_review_trigger(&["review_required", "run_cancelled"])}),
+                ).await.unwrap();
+                assert!(!edited.is_error, "{edited:?}");
+                let tail = processor
+                    .crud_store
+                    .list_task_events_after(monitor_id, 0)
+                    .await
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .sequence;
+                fanout_task_event_through(&processor, monitor_id, tail).await;
+                assert_eq!(
+                    processor
+                        .crud_store
+                        .get_task_runs(monitor_id)
+                        .await
+                        .unwrap()
+                        .len(),
+                    2
+                );
+            }
+            return;
+        }
+        let running = wait_for_task_cli_child(&processor, run_id, None).await;
+        let starts = wait_for_cli_runtime_turn_starts(&harness.cli_session, 3).await;
+        let prompt = starts.last().unwrap().input.to_string();
+        assert!(prompt.contains("TASK EVENT INPUT DATA"));
+        assert!(prompt.contains(candidate));
+        let result = invoke_task(
+            &processor,
+            &running.turn_id,
+            "subscription-read-candidate",
+            "task_result",
+            json!({"candidateId": candidate}),
+        )
+        .await
+        .unwrap();
+        assert!(!result.is_error, "{result:?}");
+        assert!(
+            result
+                .structured_content
+                .unwrap()
+                .to_string()
+                .contains("Ready to review.")
+        );
+    });
+}
+
+async fn wait_for_deferred_task_receipt(processor: &MessageProcessor, run_id: &str) -> String {
+    let store = &processor.crud_store;
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let link = store
+                .get_latest_task_run_turn(run_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let attempt = store
+                .latest_cli_runtime_turn_attempt(&link.turn_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let id = format!("{}:{}", attempt.id, CrudStore::TASK_INITIAL_CLI_ACCEPTED);
+            if let Some(receipt) = store.get_cli_runtime_native_event(&id).await.unwrap() {
+                return receipt.native_turn_id.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("deferred OpenCode prompt must have a durable acceptance receipt")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_deferred_opencode_recovery(
+    harness: &CliRuntimeSkillPreflightHarness,
+    processor: &MessageProcessor,
+    monitor_id: &str,
+    run_id: &str,
+    worker_id: &str,
+    worker_run_id: &str,
+    candidate_id: &str,
+    interruption: DeferredTaskInterruption,
+) {
+    let store = &processor.crud_store;
+    let link = store
+        .get_latest_task_run_turn(run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let binding = store
+        .get_cli_runtime_turn_binding(&link.turn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let attempt = store
+        .latest_cli_runtime_turn_attempt(&link.turn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let native_turn_id = store
+        .task_initial_cli_deferred_turn(&attempt.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let frozen: JsonValue = serde_json::from_str(&binding.input_mapping_json).unwrap();
+    let admitted = store.get_task_run(run_id).await.unwrap().unwrap();
+    assert!(admitted.started_at.is_some());
+    assert_eq!(
+        binding.native_turn_id.as_ref(),
+        (interruption != DeferredTaskInterruption::BeforeBinding).then_some(&native_turn_id)
+    );
+    assert_eq!(attempt.native_turn_id, binding.native_turn_id);
+    assert!(
+        store
+            .task_owns_initial_cli_handoff(&link.thread_id, &link.turn_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        harness
+            .cli_session
+            .deferred_task_preparations
+            .lock()
+            .await
+            .as_slice(),
+        [native_turn_id.clone()]
+    );
+    let after_send = matches!(
+        interruption,
+        DeferredTaskInterruption::AfterSend | DeferredTaskInterruption::AfterSendWithoutEvidence
+    );
+    assert_eq!(
+        harness
+            .cli_session
+            .deferred_task_submissions
+            .lock()
+            .await
+            .len(),
+        usize::from(after_send)
+    );
+    assert_eq!(
+        store
+            .get_cli_runtime_native_event(&format!(
+                "{}:{}",
+                attempt.id,
+                CrudStore::TASK_INITIAL_CLI_DISPATCH,
+            ))
+            .await
+            .unwrap()
+            .and_then(|event| event.native_turn_id),
+        after_send.then_some(native_turn_id.clone())
+    );
+    assert!(
+        store
+            .get_cli_runtime_native_event(&format!(
+                "{}:{}",
+                attempt.id,
+                CrudStore::TASK_INITIAL_CLI_ACCEPTED
+            ))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let unknown = interruption == DeferredTaskInterruption::AfterSendWithoutEvidence;
+    let inbox_only = interruption == DeferredTaskInterruption::AfterSend;
+    if inbox_only {
+        assert!(
+            harness
+                .cli_session
+                .provider_conversation(&binding.native_thread_id)
+                .await
+                .is_empty()
+        );
+        *harness
+            .cli_session
+            .deferred_task_inactive_inbox
+            .lock()
+            .await = Some(RecordedDeferredInbox {
+            thread_id: binding.native_thread_id.clone(),
+            queued_ids: vec![native_turn_id.clone(), "msg_stale_pioneer_input".into()],
+            deleted_ids: Vec::new(),
+            resume_protections: Vec::new(),
+        });
+    }
+    if unknown {
+        harness
+            .cli_session
+            .hide_deferred_task_evidence
+            .store(true, Ordering::SeqCst);
+    }
+    processor.release_completed_history_preparation_barrier();
+    let execution = store.load_execution_for_run(run_id).await.unwrap().unwrap();
+    let expired = now_timestamp_secs() - 1;
+    store
+        .heartbeat_execution(&execution.id, expired, Some(expired))
+        .await
+        .unwrap();
+    Box::pin(processor.task_runtime.start()).await.unwrap();
+
+    if unknown {
+        let (_, turn) = store
+            .get_turn(&link.thread_id, &link.turn_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.status, TurnStatus::Blocked);
+        assert!(
+            turn.error
+                .unwrap()
+                .contains("initial CLI request outcome is unknown")
+        );
+    } else {
+        assert_eq!(
+            wait_for_deferred_task_receipt(processor, run_id).await,
+            native_turn_id
+        );
+    }
+    if inbox_only {
+        // A temporary reattach failure after the receipt must leave the
+        // queued input and attempt available to the Task recovery owner.
+        assert!(
+            store
+                .task_owns_initial_cli_recovery(&link.thread_id, &link.turn_id)
+                .await
+                .unwrap()
+        );
+        let current = store
+            .get_cli_runtime_turn_binding_control(&link.turn_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let worker_id = store
+            .load_execution_for_run(run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .worker_id
+            .unwrap();
+        let receipt_id = format!("{}:{}", attempt.id, CrudStore::TASK_INITIAL_CLI_ACCEPTED);
+        let receipt = store
+            .get_cli_runtime_native_event(&receipt_id)
+            .await
+            .unwrap()
+            .unwrap();
+        harness
+            .cli_session
+            .fail_next_deferred_task_reattach
+            .store(true, Ordering::SeqCst);
+        let failed_reattach =
+            Box::pin(processor.recover_task_initial_cli_handoff(&current, run_id, &worker_id))
+                .await;
+        assert!(matches!(
+            failed_reattach,
+            Err(CliRuntimeRecoveryStartFailure::Unavailable { diagnostic })
+                if diagnostic.contains("injected one-time deferred MCP reattach failure")
+        ));
+        let pending_attempt = store
+            .latest_cli_runtime_turn_attempt(&link.turn_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending_attempt.id, attempt.id);
+        assert_eq!(
+            pending_attempt.status,
+            pioneer_crud::CliRuntimeTurnAttemptStatus::Running
+        );
+        assert_eq!(
+            pending_attempt.native_turn_id.as_deref(),
+            Some(native_turn_id.as_str())
+        );
+        assert_eq!(
+            store
+                .get_cli_runtime_native_event(&receipt_id)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&receipt)
+        );
+        assert!(
+            store
+                .task_owns_initial_cli_recovery(&link.thread_id, &link.turn_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !harness
+                .cli_session
+                .interrupts
+                .lock()
+                .await
+                .iter()
+                .any(|(thread, turn)| {
+                    thread.as_deref() == Some(binding.native_thread_id.as_str())
+                        && turn.as_deref().is_none_or(|id| id == native_turn_id)
+                })
+        );
+        assert!(matches!(
+            Box::pin(processor.recover_task_initial_cli_handoff(&current, run_id, &worker_id))
+                .await,
+            Ok(true)
+        ));
+        assert_eq!(
+            store
+                .get_cli_runtime_native_event(&receipt_id)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&receipt)
+        );
+        let inbox = harness
+            .cli_session
+            .deferred_task_inactive_inbox
+            .lock()
+            .await;
+        let inbox = inbox.as_ref().unwrap();
+        assert_eq!(inbox.queued_ids, [native_turn_id.clone()]);
+        assert_eq!(inbox.deleted_ids, ["msg_stale_pioneer_input"]);
+        assert_eq!(
+            inbox.resume_protections,
+            vec![Some(native_turn_id.clone()); 3]
+        );
+    }
+    let restored = store
+        .latest_cli_runtime_turn_attempt(&link.turn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.id, attempt.id);
+    assert_eq!(
+        restored.native_turn_id.as_deref(),
+        Some(native_turn_id.as_str())
+    );
+    assert_eq!(
+        store
+            .task_owns_initial_cli_handoff(&link.thread_id, &link.turn_id)
+            .await
+            .unwrap(),
+        unknown,
+    );
+    assert_eq!(
+        harness
+            .cli_session
+            .deferred_task_preparations
+            .lock()
+            .await
+            .as_slice(),
+        vec![native_turn_id; if after_send { 1 } else { 2 }].as_slice()
+    );
+    assert_eq!(
+        harness
+            .cli_session
+            .deferred_task_submissions
+            .lock()
+            .await
+            .len(),
+        1
+    );
+    let starts = harness.cli_session.turn_starts.lock().await;
+    assert_eq!(starts.len(), 3);
+    assert_eq!(starts[2].input, frozen["input"]);
+    for metadata in [
+        "TASK EVENT INPUT DATA",
+        worker_id,
+        worker_run_id,
+        candidate_id,
+    ] {
+        assert!(starts[2].input.to_string().contains(metadata));
+    }
+    drop(starts);
+    let events = store.list_task_events_after(monitor_id, 0).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(&event.payload,
+                pioneer_protocol::TaskEventPayload::RunStarted { run_id: id, .. } if id == run_id
+            ))
+            .count(),
+        1
+    );
+    let runs = store.get_task_runs(monitor_id).await.unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].started_at, admitted.started_at);
+    processor.task_runtime.shutdown().await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_initial_cli_handoff_recovery(
+    harness: &CliRuntimeSkillPreflightHarness,
+    processor: &MessageProcessor,
+    monitor_id: &str,
+    run_id: &str,
+    worker_id: &str,
+    worker_run_id: &str,
+    candidate_id: &str,
+    interruption: InitialCliInterruption,
+) {
+    let store = &processor.crud_store;
+    let link = store
+        .get_latest_task_run_turn(run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let binding = store
+        .get_cli_runtime_turn_binding(&link.turn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let initial = store
+        .latest_cli_runtime_turn_attempt(&link.turn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let frozen: JsonValue = serde_json::from_str(&binding.input_mapping_json).unwrap();
+    let run = store.get_task_run(run_id).await.unwrap().unwrap();
+    assert!(
+        run.started_at.is_some(),
+        "the Task admission already committed"
+    );
+    assert!(binding.native_turn_id.is_none());
+    assert!(initial.native_turn_id.is_none());
+    assert!(
+        store
+            .task_owns_initial_cli_handoff(&link.thread_id, &link.turn_id)
+            .await
+            .unwrap()
+    );
+    let before = if interruption == InitialCliInterruption::BeforeProviderCall {
+        2
+    } else {
+        3
+    };
+    assert_eq!(harness.cli_session.turn_starts.lock().await.len(), before);
+
+    processor.release_completed_history_preparation_barrier();
+    let execution = store.load_execution_for_run(run_id).await.unwrap().unwrap();
+    let expired = now_timestamp_secs() - 1;
+    store
+        .heartbeat_execution(&execution.id, expired, Some(expired))
+        .await
+        .unwrap();
+    // Reconcile the original Task occurrence after its previous worker lease.
+    // The test cut skips provider activation and leaves the durable rows intact.
+    Box::pin(processor.task_runtime.start()).await.unwrap();
+
+    let resumed = store
+        .latest_cli_runtime_turn_attempt(&link.turn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.id, initial.id);
+    if interruption == InitialCliInterruption::BeforeNativeReceipt {
+        let (_, turn) = store
+            .get_turn(&link.thread_id, &link.turn_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.status, TurnStatus::Blocked);
+        assert!(
+            turn.error
+                .unwrap()
+                .contains("initial CLI request outcome is unknown")
+        );
+        assert!(resumed.native_turn_id.is_none());
+    } else {
+        assert_eq!(
+            resumed.native_turn_id.as_deref(),
+            Some("subscription-monitor")
+        );
+        assert!(
+            !store
+                .task_owns_initial_cli_handoff(&link.thread_id, &link.turn_id)
+                .await
+                .unwrap()
+        );
+    }
+    let starts = harness.cli_session.turn_starts.lock().await;
+    assert_eq!(starts.len(), 3);
+    let input = &starts[2].input;
+    assert_eq!(input, &frozen["input"]);
+    let input_text = input.to_string();
+    for metadata in [
+        "TASK EVENT INPUT DATA",
+        worker_id,
+        worker_run_id,
+        candidate_id,
+    ] {
+        assert!(
+            input_text.contains(metadata),
+            "missing initial input field {metadata}"
+        );
+    }
+    drop(starts);
+    let events = store.list_task_events_after(monitor_id, 0).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(&event.payload,
+                pioneer_protocol::TaskEventPayload::RunStarted { run_id: id, .. } if id == run_id
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(store.get_task_runs(monitor_id).await.unwrap().len(), 1);
+    processor.task_runtime.shutdown().await;
 }
