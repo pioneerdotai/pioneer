@@ -5,7 +5,7 @@ use pioneer_entity::{
     task_event_fanout_sequence as generation,
 };
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
-use sea_orm::sea_query::{Expr, ExprTrait, OnConflict};
+use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
     TransactionSession, TransactionTrait,
@@ -327,7 +327,10 @@ pub async fn release(
         let next = generation::Entity::update_many()
             .col_expr(
                 generation::Column::Generation,
-                Expr::col(generation::Column::Generation).add(1_i64),
+                sea_orm::sea_query::ExprTrait::add(
+                    Expr::col(generation::Column::Generation),
+                    1_i64,
+                ),
             )
             .filter(generation::Column::Singleton.eq(1_i64))
             .filter(generation::Column::Generation.lt(i64::MAX))
