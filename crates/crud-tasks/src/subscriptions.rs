@@ -572,119 +572,54 @@ async fn terminal_catch_up_page(
 
 #[cfg(test)]
 mod tests {
-    use migration::{Migrator, MigratorTrait, SchemaManager};
+    use migration::{DbErr, Migrator, MigratorTrait, SchemaManager};
 
     #[tokio::test]
-    async fn subscription_occurrence_lookup_index_upgrades_and_rolls_back() {
+    async fn subscription_schema_upgrades_rolls_back_and_reapplies() {
         pioneer_postgres_test::with_empty_database(async |fixture| {
             let db = fixture.connection();
             let manager = SchemaManager::new(db);
             let previous = u32::try_from(
                 Migrator::migrations()
                     .iter()
-                    .position(|migration| {
-                        migration.name() == "m20261201_000017_task_subscription_occurrence_lookup"
-                    })
-                    .expect("subscription occurrence lookup migration is registered"),
+                    .position(|migration| migration.name() == "m20261201_000015_task_subscriptions")
+                    .expect("task subscriptions migration is registered"),
             )?;
-            let table = "task_occurrence_contract";
-            let index = "idx_task_occurrence_key_generation";
+            let assert_schema = async |present| -> Result<(), DbErr> {
+                for (table, column) in [
+                    ("task_event_fanout_pending", "subscription_progress"),
+                    ("authorization_policy_state", "task_read_revision"),
+                ] {
+                    assert_eq!(
+                        manager.has_column(table, column).await?,
+                        present,
+                        "{table}.{column}"
+                    );
+                }
+                for (table, index) in [
+                    ("task_dependency", "idx_task_dependency_source_kind_task"),
+                    ("task_run", "idx_task_run_task_status_number"),
+                    ("task_event", "idx_task_event_run_kind_sequence"),
+                    (
+                        "task_occurrence_contract",
+                        "idx_task_occurrence_key_generation",
+                    ),
+                ] {
+                    assert_eq!(manager.has_index(table, index).await?, present, "{index}");
+                }
+                Ok(())
+            };
             Migrator::up(db, Some(previous)).await?;
-            assert!(!manager.has_index(table, index).await?);
-            Migrator::up(db, Some(1)).await?;
-            assert!(manager.has_index(table, index).await?);
-            Migrator::down(db, Some(1)).await?;
-            assert!(!manager.has_index(table, index).await?);
-            Migrator::up(db, Some(1)).await?;
-            assert!(manager.has_index(table, index).await?);
-            Ok(())
-        })
-        .await
-        .unwrap();
-    }
+            assert_schema(false).await?;
 
-    #[tokio::test]
-    async fn subscription_fences_upgrade_and_rollback_on_existing_schema() {
-        pioneer_postgres_test::with_empty_database(async |fixture| {
-            let db = fixture.connection();
-            let manager = SchemaManager::new(db);
-            let previous = u32::try_from(
-                Migrator::migrations()
-                    .iter()
-                    .position(|migration| {
-                        migration.name() == "m20261201_000016_task_subscription_fences"
-                    })
-                    .expect("subscription fences migration is registered"),
-            )?;
-            let columns = [
-                ("task_event_fanout_pending", "subscription_progress"),
-                ("authorization_policy_state", "task_read_revision"),
-            ];
-            Migrator::up(db, Some(previous)).await?;
-            for (table, column) in columns {
-                assert!(!manager.has_column(table, column).await?);
-            }
             Migrator::up(db, Some(1)).await?;
-            for (table, column) in columns {
-                assert!(manager.has_column(table, column).await?);
-            }
-            assert!(
-                manager
-                    .has_index("task_event", "idx_task_event_run_kind_sequence")
-                    .await?
-            );
-            Migrator::down(db, Some(1)).await?;
-            for (table, column) in columns {
-                assert!(!manager.has_column(table, column).await?);
-            }
-            assert!(
-                !manager
-                    .has_index("task_event", "idx_task_event_run_kind_sequence")
-                    .await?
-            );
-            Migrator::up(db, Some(1)).await?;
-            for (table, column) in columns {
-                assert!(manager.has_column(table, column).await?);
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
-    }
+            assert_schema(true).await?;
 
-    #[tokio::test]
-    async fn subscription_indexes_upgrade_and_reapply_on_existing_schema() {
-        pioneer_postgres_test::with_empty_database(async |fixture| {
-            let db = fixture.connection();
-            let manager = SchemaManager::new(db);
-            let previous = u32::try_from(
-                Migrator::migrations()
-                    .iter()
-                    .position(|migration| {
-                        migration.name() == "m20261201_000015_task_subscription_indexes"
-                    })
-                    .expect("subscription indexes migration is registered"),
-            )?;
-            let indexes = [
-                ("task_dependency", "idx_task_dependency_source_kind_task"),
-                ("task_run", "idx_task_run_task_status_number"),
-            ];
-            Migrator::up(db, Some(previous)).await?;
-            for (table, index) in indexes {
-                assert!(!manager.has_index(table, index).await?);
-            }
-            Migrator::up(db, Some(1)).await?;
-            for (table, index) in indexes {
-                assert!(manager.has_index(table, index).await?);
-            }
             Migrator::down(db, Some(1)).await?;
-            for (table, index) in indexes {
-                assert!(!manager.has_index(table, index).await?);
-            }
+            assert_schema(false).await?;
+
             Migrator::up(db, Some(1)).await?;
-            for (table, index) in indexes {
-                assert!(manager.has_index(table, index).await?);
-            }
+            assert_schema(true).await?;
             Ok(())
         })
         .await
