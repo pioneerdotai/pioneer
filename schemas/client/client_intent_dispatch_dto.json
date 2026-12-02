@@ -10792,6 +10792,16 @@
             "name": {
               "type": "string"
             },
+            "recent_window": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkspaceRecentWindowUpdate"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "workspace_id": {
               "type": "string"
             }
@@ -11085,6 +11095,41 @@
         "revision"
       ],
       "description": "Immutable image reference. Gateway inventory exposes a native storage link, never image bytes."
+    },
+    "WorkspaceRecentWindowUpdate": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "inherit"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "hours": {
+              "type": "integer",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0
+            },
+            "kind": {
+              "type": "string",
+              "const": "hours"
+            }
+          },
+          "required": [
+            "kind",
+            "hours"
+          ]
+        }
+      ]
     }
   }
 }

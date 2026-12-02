@@ -32,6 +32,10 @@
         "type": "string"
       }
     },
+    "threadSections": {
+      "type": "boolean",
+      "default": false
+    },
     "tree": {
       "type": "boolean"
     },

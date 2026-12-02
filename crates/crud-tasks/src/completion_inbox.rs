@@ -1078,6 +1078,27 @@ pub async fn mark_viewed_task_completion_inbox_read<C: ConnectionTrait + Transac
     viewed: &pioneer_protocol::TaskCompletionInboxViewedParams,
     at: &str,
 ) -> Result<Vec<String>> {
+    Ok(
+        mark_viewed_task_completion_inbox_read_with_changes(db, access, viewed, at)
+            .await?
+            .confirmed_proofs,
+    )
+}
+
+#[derive(Default)]
+pub struct ViewedInboxRead {
+    pub confirmed_proofs: Vec<String>,
+    pub changed_run_ids: std::collections::BTreeSet<String>,
+}
+
+pub async fn mark_viewed_task_completion_inbox_read_with_changes<
+    C: ConnectionTrait + TransactionTrait,
+>(
+    db: &C,
+    access: &TaskCompletionInboxAccess<'_>,
+    viewed: &pioneer_protocol::TaskCompletionInboxViewedParams,
+    at: &str,
+) -> Result<ViewedInboxRead> {
     anyhow::ensure!(
         viewed.workspace_id == access.workspace_id
             && viewed.run_ids.len() + viewed.result_turn_ids.len() + viewed.result_items.len()
@@ -1127,10 +1148,10 @@ pub async fn mark_viewed_task_completion_inbox_read<C: ConnectionTrait + Transac
             .to_owned();
         if tx.query_one(&candidates).await?.is_none() {
             tx.commit().await?;
-            return Ok(Vec::new());
+            return Ok(ViewedInboxRead::default());
         }
     }
-    let mut confirmed = Vec::new();
+    let mut result = ViewedInboxRead::default();
     #[derive(Clone, Copy)]
     enum Evidence<'a> {
         Run(&'a str),
@@ -1307,12 +1328,16 @@ pub async fn mark_viewed_task_completion_inbox_read<C: ConnectionTrait + Transac
             // This is a real viewport read, including an explicitly viewed old
             // result. Activation alone never creates a receipt; actual viewing does.
             source.and_where(read_at(access).is_null());
-            tx.execute(&receipt_insert(source)?).await?;
-            confirmed.push(proof);
+            let mut insert = receipt_insert(source)?;
+            insert.returning_col(task_run_read::Column::RunId);
+            for row in tx.query_all(&insert).await? {
+                result.changed_run_ids.insert(row.try_get("", "run_id")?);
+            }
+            result.confirmed_proofs.push(proof);
         }
     }
     tx.commit().await?;
-    Ok(confirmed)
+    Ok(result)
 }
 
 /// Internal cancellation suppression follows the authorized mutation, even if

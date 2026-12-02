@@ -454,9 +454,23 @@ async fn child_delivery_item_does_not_read_the_parent_execution_run_sharing_its_
             item_id: pioneer_protocol::task_delivery_result_item_id("exact-child-delivery"),
         }],
     };
-    mark_viewed_task_completion_inbox_read(db, &access(A), &params, "2026-10-16 10:00:00 +00:00")
+    let at = "2026-10-16 10:00:00 +00:00";
+    let viewed = mark_viewed_task_completion_inbox_read_with_changes(db, &access(A), &params, at)
         .await
         .unwrap();
+    assert_eq!(
+        viewed.confirmed_proofs,
+        [params.result_items[0].proof_key()]
+    );
+    assert_eq!(
+        viewed.changed_run_ids.into_iter().collect::<Vec<_>>(),
+        ["child-visible-run"]
+    );
+    let repeated = mark_viewed_task_completion_inbox_read_with_changes(db, &access(A), &params, at)
+        .await
+        .unwrap();
+    assert_eq!(repeated.confirmed_proofs, viewed.confirmed_proofs);
+    assert!(repeated.changed_run_ids.is_empty());
     assert_eq!(unread(db, A).await, 2);
     assert_eq!(unread(db, B).await, 3);
     assert!(

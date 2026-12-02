@@ -71,6 +71,15 @@
         "name": {
           "type": "string"
         },
+        "recent_window_hours": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
         "updated_at": {
           "type": "integer",
           "format": "int64"

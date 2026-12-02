@@ -469,6 +469,9 @@ impl SessionOutbound {
     ) -> Result<(), mpsc::error::TrySendError<Message>> {
         self.try_send_class(message, AdmissionClass::Data)
     }
+    pub(crate) fn data_capacity_changed(&self) -> &Notify {
+        &self.admission.changed
+    }
     pub(crate) fn audio_capacity_changed(&self) -> &Notify {
         &self.audio.as_ref().expect("audio lane").admission.changed
     }

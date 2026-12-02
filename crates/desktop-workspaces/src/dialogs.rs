@@ -19,14 +19,71 @@ impl ThreadSidebarView {
         if !self.can_manage_thread_presentation(thread_id.as_str()) {
             return;
         }
-        let Some(coordinator) = self.thread_coordinator(thread_id.as_str()) else {
+        self.rename_thread_lookup.take();
+        let Some(workspace) = self.active_workspace_id().map(str::to_owned) else {
             return;
         };
-        let Some(thread) = coordinator.thread() else {
+        let Some(authorization) = self.client.authorization_permissions_epoch() else {
             return;
         };
-        let initial_name = thread_display_title(thread)
-            .unwrap_or_else(|| t!("sidebar.thread.untitled").to_string());
+        let Some(input) = self.input.as_ref() else {
+            return;
+        };
+        let snapshot = input.snapshot();
+        if snapshot.workspace_id != workspace {
+            return;
+        }
+        if let Some(thread) = snapshot.threads_by_id.get(&thread_id) {
+            let initial_name = thread_display_title(thread);
+            self.present_rename_thread_dialog(
+                workspace,
+                authorization,
+                thread_id,
+                initial_name,
+                window,
+                cx,
+            );
+        } else if snapshot.thread_sections.rows.contains_key(&thread_id) {
+            let client = self.client.clone();
+            let request_workspace = workspace.clone();
+            let request_thread = thread_id.clone();
+            let lookup = cx.background_spawn(async move {
+                client.read_directory_thread(&request_workspace, &request_thread)
+            });
+            self.rename_thread_lookup = Some(cx.spawn_in(window, async move |view, cx| {
+                let Ok(thread) = lookup.await else {
+                    return;
+                };
+                let _ = view.update_in(cx, |view, window, cx| {
+                    if view.active_workspace_id() == Some(workspace.as_str())
+                        && view.client.authorization_permissions_epoch() == Some(authorization)
+                        && view.can_manage_thread_presentation(&thread_id)
+                    {
+                        view.present_rename_thread_dialog(
+                            workspace,
+                            authorization,
+                            thread_id,
+                            thread_display_title(&thread),
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            }));
+        }
+    }
+
+    fn present_rename_thread_dialog(
+        &mut self,
+        workspace: String,
+        authorization: (u64, u64),
+        thread_id: String,
+        initial_name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial_name =
+            initial_name.unwrap_or_else(|| t!("sidebar.thread.untitled").to_string());
         let rename_input_state = cx.new(|cx| InputState::new(window, cx));
         rename_input_state.update(cx, |state, cx| {
             state.set_value(initial_name, window, cx);
@@ -41,11 +98,19 @@ impl ThreadSidebarView {
                 if new_name.is_empty() {
                     return false;
                 }
-                let _ = desktop_entity.update(cx, |view, cx| {
-                    view.rename_thread_from_sidebar(thread_id.clone(), new_name.clone(), cx);
-                    cx.notify();
-                });
-                true
+                desktop_entity
+                    .update(cx, |view, cx| {
+                        if view.active_workspace_id() != Some(workspace.as_str())
+                            || view.client.authorization_permissions_epoch() != Some(authorization)
+                            || !view.can_manage_thread_presentation(&thread_id)
+                        {
+                            return false;
+                        }
+                        view.rename_thread_from_sidebar(thread_id.clone(), new_name, cx);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false)
             }
         });
 

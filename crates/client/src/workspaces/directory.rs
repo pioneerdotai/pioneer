@@ -207,7 +207,11 @@ impl SidebarProjectionStore {
             }
         }
         if previous.is_some_and(|p| {
-            changes.is_empty() && p.loading == loading && p.error == error && p.load == load
+            changes.is_empty()
+                && before.thread_sections == next.thread_sections
+                && p.loading == loading
+                && p.error == error
+                && p.load == load
         }) {
             return None;
         }
@@ -320,6 +324,9 @@ fn merge_directory_rows<K, V>(
 
 #[derive(Default)]
 pub struct ThreadDirectoryStore {
+    pub(super) section_states: HashMap<String, super::thread_sections::ThreadSectionState>,
+    pub(super) pending_section_states: HashMap<String, super::thread_sections::ThreadSectionState>,
+    push_page_ids: HashMap<String, std::collections::HashSet<String>>,
     pub(crate) surface_drafts: HashMap<String, crate::threads::registry::SurfaceDraft>,
     pub(crate) push_revisions: HashMap<String, (String, u64)>,
     pub(super) initial_restore: Option<InitialDirectoryRestore>,
@@ -352,6 +359,16 @@ impl ThreadDirectoryStore {
 
     pub(crate) fn upsert_thread_summary(&mut self, thread: Thread) {
         if self.threads.get(&thread.id) == Some(&thread) {
+            return;
+        }
+        // Opening a section-only thread loads its coordinator, but does not
+        // admit it to the ordinary tree page.
+        if !self.threads.contains_key(&thread.id)
+            && self
+                .section_states
+                .get(&thread.workspace_id)
+                .is_some_and(|sections| sections.contains(&thread.id))
+        {
             return;
         }
         let id = thread.id.clone();
@@ -425,23 +442,36 @@ impl ThreadDirectoryStore {
         }
         self.unread.remove(id);
         self.running_task_thread_ids.remove(id);
+        for (workspace, sections) in &mut self.section_states {
+            if sections.remove(id) {
+                self.dirty_workspaces.insert(workspace.clone());
+            }
+        }
+        for sections in self.pending_section_states.values_mut() {
+            sections.remove(id);
+        }
     }
 
     pub(crate) fn push_demand(&self, workspace: &str) -> Option<Vec<String>> {
         if self.suspended_workspaces.contains(workspace)
             || !self.subscriptions.contains_key(workspace)
-            || !self
-                .loads
-                .get(workspace)
-                .is_some_and(|load| load.state == ThreadTreeLoadState::Ready)
         {
             return None;
         }
+        // A refresh in flight does not withdraw the last confirmed page.
+        // Access fences clear these IDs together with the directory.
         Some(
-            self.threads
-                .values()
-                .filter(|t| t.workspace_id == workspace)
-                .map(|t| t.id.clone())
+            self.push_page_ids
+                .get(workspace)?
+                .iter()
+                .filter(|id| {
+                    !self.surface_drafts.contains_key(*id)
+                        && self
+                            .threads
+                            .get(*id)
+                            .is_some_and(|t| t.workspace_id == workspace)
+                })
+                .cloned()
                 .collect(),
         )
     }
@@ -461,16 +491,18 @@ impl ThreadDirectoryStore {
             .push_revisions
             .get(&packet.workspace_id)
             .is_none_or(|(epoch, _)| epoch != &packet.epoch)
-            || packet.indicators.iter().any(|patch| {
-                !self
-                    .threads
-                    .get(&patch.thread_id)
-                    .is_some_and(|thread| thread.workspace_id == packet.workspace_id)
-            })
         {
             return false;
         }
         for patch in &packet.indicators {
+            if !self
+                .threads
+                .get(&patch.thread_id)
+                .is_some_and(|thread| thread.workspace_id == packet.workspace_id)
+            {
+                // This revision can still name a row from the old tree page.
+                continue;
+            }
             if let Some(count) = patch.unread_count {
                 self.unread.insert(patch.thread_id.clone(), count);
                 *self
@@ -504,6 +536,15 @@ impl ThreadDirectoryStore {
     pub fn snapshot(&self, workspace: &str) -> Option<Arc<ThreadTreePublication>> {
         self.projections.snapshot(workspace)
     }
+    pub(super) fn project_section_change(
+        &mut self,
+        workspace: &str,
+        draft: Option<&str>,
+    ) -> Option<Arc<ThreadTreePublication>> {
+        let previous = self.snapshot(workspace)?;
+        self.project(workspace, draft, previous.loading, previous.error.clone())
+    }
+
     pub(crate) fn project(
         &mut self,
         workspace: &str,
@@ -511,7 +552,7 @@ impl ThreadDirectoryStore {
         loading: bool,
         error: Option<String>,
     ) -> Option<Arc<ThreadTreePublication>> {
-        let snapshot = thread_tree_snapshot_from_parts(
+        let mut snapshot = thread_tree_snapshot_from_parts(
             workspace.to_owned(),
             self.threads
                 .values()
@@ -546,8 +587,37 @@ impl ThreadDirectoryStore {
                 .cloned()
                 .collect(),
         );
-        self.projections
-            .update(snapshot, loading, error, self.loads.get(workspace).cloned())
+        if let Some(sections) = self.section_states.get(workspace) {
+            snapshot.thread_sections = sections.project(super::thread_sections::unix_now());
+        }
+        let mut load = self.loads.get(workspace).cloned();
+        // The request can be pending while the published page is still ready.
+        // An unrelated push during that request keeps the published receipt.
+        if !loading
+            && load
+                .as_ref()
+                .is_some_and(|load| load.state == ThreadTreeLoadState::Pending)
+            && let Some(previous) = self.ready_load(workspace)
+        {
+            load = Some(previous);
+        }
+        self.projections.update(snapshot, loading, error, load)
+    }
+
+    fn ready_load(&self, workspace: &str) -> Option<ThreadTreeLoadReceipt> {
+        // Selection restore must wait for its own reconciled load, even if a
+        // previous background refresh already published a ready tree.
+        if self
+            .initial_restore
+            .as_ref()
+            .is_some_and(|restore| restore.workspace == workspace)
+        {
+            return None;
+        }
+        self.snapshot(workspace)?
+            .load()
+            .filter(|load| load.state == ThreadTreeLoadState::Ready)
+            .cloned()
     }
     pub(crate) fn invalidate(&mut self) {
         let generation = self.next_request.saturating_add(1);
@@ -701,6 +771,8 @@ impl ThreadDirectoryStore {
             .iter()
             .map(|t| t.id.clone())
             .collect::<std::collections::HashSet<_>>();
+        self.push_page_ids
+            .insert(workspace.to_owned(), response_ids.clone());
         merge_directory_rows(
             &mut self.threads,
             before.threads,
@@ -917,6 +989,8 @@ impl ClientCore {
             registry.directory.cancel_initial_restore();
         }
         registry.directory.push_revisions.remove(workspace);
+        registry.directory.section_states.remove(workspace);
+        registry.directory.pending_section_states.remove(workspace);
         let Some(previous) = registry.directory.snapshot(workspace) else {
             drop(registry);
             self.queue_workspace_push(workspace);
@@ -924,6 +998,7 @@ impl ClientCore {
         };
         let mut next = previous.as_ref().clone();
         next.loading = false;
+        next.snapshot.thread_sections = Default::default();
         next.actions.values_mut().for_each(|action| {
             if action.pending {
                 action.pending = false;
@@ -974,21 +1049,24 @@ impl ClientCore {
     ) -> anyhow::Result<Arc<ThreadTreePublication>> {
         anyhow::ensure!(!self.is_stopped(), "Client runtime is stopped");
         let connection = self.gateway_http_generation();
-        let generation = {
+        let (generation, ready_load) = {
             let mut registry = self
                 .thread_registry
                 .lock()
                 .expect("thread registry poisoned");
+            let ready_load = registry.directory.ready_load(workspace);
             let generation = registry.directory.begin(workspace);
-            let draft = registry.navigation.drafts.get(workspace).cloned();
-            if let Some(publication) =
-                registry
-                    .directory
-                    .project(workspace, draft.as_deref(), true, None)
-            {
-                self.publish_workspace_tree(publication);
+            if ready_load.is_none() {
+                let draft = registry.navigation.drafts.get(workspace).cloned();
+                if let Some(publication) =
+                    registry
+                        .directory
+                        .project(workspace, draft.as_deref(), true, None)
+                {
+                    self.publish_workspace_tree(publication);
+                }
             }
-            generation
+            (generation, ready_load)
         };
         let result = crate::transport::ws::command_sender::thread_tree(
             transport,
@@ -1030,6 +1108,20 @@ impl ClientCore {
                 Some(format!("{error:#}"))
             }
         };
+        if let Some(ready_load) = ready_load {
+            if reconcile_counts || error.is_some() {
+                registry
+                    .directory
+                    .loads
+                    .insert(workspace.to_owned(), ready_load);
+                drop(registry);
+                if reconcile_counts {
+                    self.queue_directory_refresh(workspace);
+                    anyhow::bail!("Directory read changed during loading; reconciling counts");
+                }
+                anyhow::bail!("{}", error.expect("failed background directory load"));
+            }
+        }
         if !reconcile_counts {
             registry
                 .directory
@@ -1736,6 +1828,54 @@ mod tests {
         let b = directory.project("b", None, false, None).unwrap();
         assert!(b.snapshot().running_task_thread_ids.contains("t"));
         assert_eq!(b.snapshot().unread[0].unread_count, 4);
+    }
+
+    #[test]
+    fn background_refresh_keeps_the_ready_tree_until_replacement_is_complete() {
+        let core = ClientCore::new();
+        let before = core
+            .refresh_workspace_tree_with_transport(
+                "a",
+                &TreeReply {
+                    core: &core,
+                    response: response(
+                        vec![thread("keep", "a", 1), thread("remove", "a", 2)],
+                        &[],
+                        &[],
+                    ),
+                    during: |_: &ClientCore| {},
+                },
+            )
+            .unwrap();
+        let after = core
+            .refresh_workspace_tree_with_transport(
+                "a",
+                &TreeReply {
+                    core: &core,
+                    response: response(vec![thread("keep", "a", 1)], &[], &[]),
+                    during: |core: &ClientCore| {
+                        assert!(Arc::ptr_eq(&core.workspace_tree("a").unwrap(), &before));
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(after.revision(), before.revision() + 1);
+        assert!(after.snapshot().threads_by_id.contains_key("keep"));
+        assert!(!after.snapshot().threads_by_id.contains_key("remove"));
+        assert!(!after.is_loading());
+
+        assert!(
+            core.refresh_workspace_tree_with_transport(
+                "a",
+                &TreeReply {
+                    core: &core,
+                    response: response(vec![thread("foreign", "b", 1)], &[], &[]),
+                    during: |_: &ClientCore| {},
+                },
+            )
+            .is_err()
+        );
+        assert!(Arc::ptr_eq(&core.workspace_tree("a").unwrap(), &after));
     }
 
     #[test]

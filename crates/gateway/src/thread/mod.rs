@@ -179,6 +179,22 @@ struct ThreadEntry {
     lifecycle: ThreadEntryLifecycle,
 }
 
+impl ThreadEntry {
+    fn authorized_draft_owner(
+        &self,
+        connection_id: ConnectionId,
+        identity: &ThreadSubscriptionIdentity,
+    ) -> Option<&ThreadSubscriber> {
+        let ThreadEntryLifecycle::RuntimeDraft { owner } = &self.lifecycle else {
+            return None;
+        };
+        (owner.connection_id == connection_id
+            && &owner.identity == identity
+            && self.subscribers.get(&connection_id) == Some(identity))
+        .then_some(owner)
+    }
+}
+
 #[derive(Default)]
 struct ThreadStateManager {
     threads: HashMap<String, ThreadEntry>,
@@ -843,6 +859,7 @@ impl ThreadManager {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn list_threads_for_workspace_visible_to(
         &self,
         workspace_id: &str,
@@ -863,6 +880,38 @@ impl ThreadManager {
             .collect()
     }
 
+    /// Project only runtime rows admitted by the same persisted page or by
+    /// exact draft ownership. The caller chooses whether it needs full threads.
+    pub(crate) async fn thread_tree_runtime_rows<T>(
+        &self,
+        workspace_id: &str,
+        connection_id: ConnectionId,
+        identity: &ThreadSubscriptionIdentity,
+        persisted_ids: &HashSet<&str>,
+        project: impl Fn(&Thread) -> T,
+    ) -> Vec<T> {
+        let state = self.state.read().await;
+        state
+            .threads
+            .values()
+            .filter(|entry| entry.thread.workspace_id == workspace_id)
+            .filter(|entry| {
+                let persisted = persisted_ids.contains(entry.thread.id.as_str());
+                match &entry.lifecycle {
+                    ThreadEntryLifecycle::Durable => persisted,
+                    ThreadEntryLifecycle::RuntimeDraft { owner } => {
+                        owner.connection_id == connection_id
+                            && (persisted
+                                || entry
+                                    .authorized_draft_owner(connection_id, identity)
+                                    .is_some())
+                    }
+                }
+            })
+            .map(|entry| project(&entry.thread))
+            .collect()
+    }
+
     /// Resolves a runtime-only draft only for its exact authenticated owner.
     /// Persisted threads deliberately never pass through this path.
     pub(crate) async fn authorize_runtime_draft(
@@ -874,14 +923,9 @@ impl ThreadManager {
     ) -> Option<RuntimeDraftAccess> {
         let state = self.state.read().await;
         let entry = state.threads.get(thread_id)?;
-        let ThreadEntryLifecycle::RuntimeDraft { owner } = &entry.lifecycle else {
-            return None;
-        };
-        if owner.connection_id != connection_id
-            || &owner.identity != identity
-            || entry.subscribers.get(&connection_id) != Some(identity)
-            || expected_workspace_id
-                .is_some_and(|workspace_id| workspace_id != entry.thread.workspace_id)
+        let owner = entry.authorized_draft_owner(connection_id, identity)?;
+        if expected_workspace_id
+            .is_some_and(|workspace_id| workspace_id != entry.thread.workspace_id)
         {
             return None;
         }
@@ -2370,6 +2414,8 @@ fn test_subscription_identity(connection_id: ConnectionId) -> ThreadSubscription
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::{ThreadManager, ThreadSubscriptionIdentity};
     use pioneer_protocol::{
         PermissionBehavior, Thread, ThreadMode, ThreadOriginKind, ThreadSidebarVisibility,
@@ -3224,6 +3270,27 @@ mod tests {
                 )
                 .await
                 .is_none()
+        );
+        let workspace_id = "ws_000000000000000001";
+        let persisted = HashSet::new();
+        let id = |thread: &Thread| thread.id.clone();
+        assert_eq!(
+            manager
+                .thread_tree_runtime_rows(workspace_id, 10, &identity, &persisted, id)
+                .await,
+            vec![thread_id.to_owned()],
+        );
+        assert!(
+            manager
+                .thread_tree_runtime_rows(workspace_id, 11, &identity, &persisted, id)
+                .await
+                .is_empty()
+        );
+        assert!(
+            manager
+                .thread_tree_runtime_rows(workspace_id, 10, &other_session, &persisted, id)
+                .await
+                .is_empty()
         );
         manager.connection_closed(10).await;
         assert!(manager.open_runtime_draft(&access).await.is_none());

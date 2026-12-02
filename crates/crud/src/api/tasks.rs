@@ -26,6 +26,7 @@ pub use pioneer_crud_tasks::completion_inbox::{
     find_task_completion_inbox_entry, find_unread_task_completion_inbox_entries,
     list_task_completion_inbox, mark_all_task_completion_inbox_read,
     mark_task_completion_inbox_read, mark_viewed_task_completion_inbox_read,
+    mark_viewed_task_completion_inbox_read_with_changes,
 };
 pub use pioneer_crud_tasks::conversation_snapshot::{
     NewTaskRunConversationSnapshot, TaskRunConversationSnapshotRecord,

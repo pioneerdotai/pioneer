@@ -9,7 +9,7 @@ use crate::{
         reduce_workspace_switch_success, workspace_select_params,
     },
 };
-use pioneer_protocol::Workspace;
+use pioneer_protocol::{Workspace, WorkspaceRecentWindowUpdate, WorkspaceUpdateParams};
 use serde::{Deserialize, Serialize};
 
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
@@ -68,6 +68,8 @@ pub enum WorkspaceCreateResult {
 pub struct WorkspaceRenameRequest {
     pub workspace_id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_window: Option<WorkspaceRecentWindowUpdate>,
     #[serde(default)]
     pub workspaces: Vec<Workspace>,
     #[serde(default)]
@@ -156,8 +158,8 @@ where
         .workspaces
         .iter()
         .find(|workspace| workspace.id == request.workspace_id);
-    let params = match plan_workspace_rename(
-        request.workspace_id,
+    let mut params = match plan_workspace_rename(
+        request.workspace_id.clone(),
         request.name,
         request.action_in_progress,
         current_workspace,
@@ -174,11 +176,28 @@ where
         WorkspaceRenamePlan::Skip(
             crate::workspaces::actions::WorkspaceActionRejection::Unchanged,
         ) => {
-            return Ok(WorkspaceRenameResult::Unchanged);
+            if request.recent_window.is_none() {
+                return Ok(WorkspaceRenameResult::Unchanged);
+            }
+            WorkspaceUpdateParams {
+                workspace_id: request.workspace_id,
+                name: None,
+                recent_window: None,
+            }
         }
     };
-
+    params.recent_window = request.recent_window;
     let response = ws_commands::workspace_update(transport, params)?;
+    if let Some(preference) = request.recent_window {
+        let expected = match preference {
+            WorkspaceRecentWindowUpdate::Inherit => None,
+            WorkspaceRecentWindowUpdate::Hours { hours } => Some(hours),
+        };
+        anyhow::ensure!(
+            response.workspace.recent_window_hours == expected,
+            "workspace recent window was not saved"
+        );
+    }
     let reduction = reduce_workspace_rename_success(request.workspaces, response.workspace);
     Ok(WorkspaceRenameResult::Renamed { reduction })
 }
@@ -366,6 +385,15 @@ impl crate::core::ClientCore {
         workspace_id: String,
         name: String,
     ) -> anyhow::Result<WorkspaceRenameResult> {
+        self.update_workspace_details(workspace_id, name, None)
+    }
+
+    pub fn update_workspace_details(
+        &self,
+        workspace_id: String,
+        name: String,
+        recent_window: Option<WorkspaceRecentWindowUpdate>,
+    ) -> anyhow::Result<WorkspaceRenameResult> {
         let (generation, connection, workspaces) =
             self.begin_workspace_action(super::catalog::WorkspaceCatalogOperation::Rename)?;
         let result = rename_workspace(
@@ -376,6 +404,7 @@ impl crate::core::ClientCore {
             WorkspaceRenameRequest {
                 workspace_id,
                 name,
+                recent_window,
                 workspaces,
                 action_in_progress: false,
             },
@@ -407,6 +436,7 @@ mod workflow_tests {
                     name: "Created".into(),
                     is_active: true,
                     is_current: false,
+                    recent_window_hours: None,
                     created_at: 1,
                     updated_at: 1,
                 },

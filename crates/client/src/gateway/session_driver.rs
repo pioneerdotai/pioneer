@@ -160,6 +160,7 @@ impl ClientCore {
                     .then_some((endpoint, replacing && demand.endpoint_id.is_some()))
             })
             .collect::<Vec<_>>();
+        let foreground = demand.visibility == SessionVisibility::Foreground;
         owner.demand = Some(demand);
         owner.next_attempt = None;
         for (endpoint, replacing) in retiring {
@@ -172,6 +173,9 @@ impl ClientCore {
             let _ = wake.try_send(());
         }
         drop(owner);
+        if foreground && let Some(workspace) = self.navigation_snapshot().workspace_id() {
+            self.reproject_thread_sections(workspace);
+        }
         self.navigation_outcome(ClientTransitionOutcome::Changed)
     }
     pub(crate) fn start_session_driver(self: &Arc<Self>) {

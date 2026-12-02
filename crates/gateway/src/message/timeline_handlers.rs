@@ -180,7 +180,13 @@ impl MessageProcessor {
             }
         };
         let push_mutation = sidebar_visible
-            .then(|| self.begin_push_mutation(connection_id, authorization.workspace_id(), true))
+            .then(|| {
+                self.begin_thread_read_push_mutation(
+                    connection_id,
+                    authorization.workspace_id(),
+                    thread_id,
+                )
+            })
             .flatten();
         let response_payload = match self
             .crud_store

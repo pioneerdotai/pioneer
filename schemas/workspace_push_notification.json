@@ -33,6 +33,16 @@
     "snapshot": {
       "type": "boolean"
     },
+    "threadSections": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ThreadSectionsPatch"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "threadSummaries": {
       "description": "Compact metadata and indicators share one revision and atomic reduction.",
       "type": "array",
@@ -743,6 +753,117 @@
           "type": "string",
           "const": "user"
         }
+      ]
+    },
+    "ThreadSectionEntry": {
+      "type": "object",
+      "properties": {
+        "has_running_tasks": {
+          "type": "boolean"
+        },
+        "last_activity_at": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "thread": {
+          "$ref": "#/$defs/Thread"
+        },
+        "unread_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "thread",
+        "unread_count",
+        "has_running_tasks"
+      ]
+    },
+    "ThreadSectionRecentPatch": {
+      "type": "object",
+      "properties": {
+        "last_activity_at": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "thread": {
+          "$ref": "#/$defs/Thread"
+        }
+      },
+      "required": [
+        "thread",
+        "last_activity_at"
+      ]
+    },
+    "ThreadSectionTitlePatch": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thread_id": {
+          "type": "string"
+        },
+        "updated_at": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "thread_id",
+        "updated_at"
+      ]
+    },
+    "ThreadSectionsPatch": {
+      "type": "object",
+      "properties": {
+        "recent_activity": {
+          "description": "A committed activity change that leaves unread and Working membership intact.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ThreadSectionRecentPatch"
+          },
+          "default": []
+        },
+        "snapshot_end": {
+          "description": "Completes the initial keyset pass, including an empty final page.",
+          "type": "boolean",
+          "default": false
+        },
+        "titles": {
+          "description": "Display metadata for rows the section projection already knows.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ThreadSectionTitlePatch"
+          },
+          "default": []
+        },
+        "upserts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ThreadSectionEntry"
+          }
+        },
+        "window_hours": {
+          "description": "Present only on the first revision. Replaces prior workspace data.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "upserts"
       ]
     },
     "ThreadSidebarVisibility": {

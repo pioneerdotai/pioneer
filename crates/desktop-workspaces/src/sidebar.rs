@@ -13,8 +13,8 @@ use pioneer_client::{
     navigation::{ClientNavigationState, SemanticDestination},
     workspaces::{
         ThreadAgentsDocSummary, ThreadFolder, ThreadPlacement, Workspace,
-        catalog::WorkspaceCatalogPublication, directory::ThreadTreePublication,
-        intents::WorkspaceIntent,
+        WorkspaceRecentWindowUpdate, catalog::WorkspaceCatalogPublication,
+        directory::ThreadTreePublication, intents::WorkspaceIntent,
     },
 };
 use pioneer_desktop_foundation::{
@@ -40,6 +40,7 @@ pub(super) struct ThreadSidebarView {
     bootstrap_connection: Option<u64>,
     bootstrap_authorization: Option<(u64, u64)>,
     pub rename_thread_dialog: crate::DialogPresenter,
+    pub(super) rename_thread_lookup: Option<Task<()>>,
     pub rename_folder_dialog: crate::DialogPresenter,
     pub rename_workspace_dialog: crate::DialogPresenter,
     pub create_workspace_dialog: crate::DialogPresenter,
@@ -146,6 +147,7 @@ impl ThreadSidebarView {
             bootstrap_connection: None,
             bootstrap_authorization: None,
             rename_thread_dialog: config.rename_thread_dialog,
+            rename_thread_lookup: None,
             rename_folder_dialog: config.rename_folder_dialog,
             rename_workspace_dialog: config.rename_workspace_dialog,
             create_workspace_dialog: config.create_workspace_dialog,
@@ -273,6 +275,7 @@ impl ThreadSidebarView {
             || (navigation.workspace_id().is_some() && self.tree_registration.is_none());
         if workspace_changed {
             self.pending_new_thread = false;
+            self.rename_thread_lookup.take();
             if owner_changed {
                 self.presented_workspace = None;
             }
@@ -475,6 +478,7 @@ impl ThreadSidebarView {
         self.visible_node_count = 0;
     }
     fn release_bindings(&mut self) {
+        self.rename_thread_lookup.take();
         self.changes.take();
         self.tree_events.take();
         self.tree_changes.take();
@@ -884,9 +888,17 @@ impl ThreadSidebarView {
         &mut self,
         workspace_id: String,
         name: String,
+        recent_window: Option<WorkspaceRecentWindowUpdate>,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.command(WorkspaceIntent::RenameWorkspace { workspace_id, name }, cx)
+        self.command(
+            WorkspaceIntent::RenameWorkspace {
+                workspace_id,
+                name,
+                recent_window,
+            },
+            cx,
+        )
     }
     pub fn create_workspace_from_dialog(&mut self, name: String, cx: &mut Context<Self>) -> bool {
         self.command(WorkspaceIntent::CreateWorkspace { name }, cx)

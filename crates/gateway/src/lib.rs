@@ -786,6 +786,11 @@ async fn run_gateway_until_shutdown_inner(
     )
     .context("invalid Gateway listener address for invitation presentation")?;
     let context_compaction_timeout_config = config.gateway.resilience.context_compaction;
+    anyhow::ensure!(
+        (1..=pioneer_protocol::MAX_RECENT_WINDOW_HOURS)
+            .contains(&config.gateway.thread.recent_window_hours),
+        "gateway.thread.recent_window_hours is outside the supported range"
+    );
     let mut message_processor = MessageProcessor::new_with_memory_runtime_and_task_config(
         thread_manager,
         provider_registry.clone(),
@@ -809,6 +814,7 @@ async fn run_gateway_until_shutdown_inner(
             cli_runtime_command_heartbeat: config.gateway.cli_agent_runtime.command_heartbeat,
         },
     )
+    .with_default_recent_window_hours(config.gateway.thread.recent_window_hours)
     .with_cli_mcp_limits(cli_mcp_limits)
     .with_invitation_gateway_base_url(invitation_gateway_base_url);
     message_processor.apply_workspace_compaction_settings(&gateway_settings)?;

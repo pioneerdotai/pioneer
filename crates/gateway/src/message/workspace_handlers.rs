@@ -240,23 +240,12 @@ impl MessageProcessor {
         params: WorkspaceSelectParams,
     ) {
         let connection_id = request_context.connection_id();
-        let changes_global_current = proof.decision().is_absolute() && params.make_current;
-        let was_current = if changes_global_current {
-            self.workspace_manager
-                .select_workspace(proof.workspace_id(), false)
-                .await
-                .map(|workspace| workspace.is_current)
-                .unwrap_or(false)
-        } else {
-            false
-        };
-
-        let workspace = match self
+        let (workspace, changed_current) = match self
             .workspace_manager
             .select_authorized_workspace(proof, params.make_current)
             .await
         {
-            Ok(workspace) => workspace,
+            Ok(selection) => selection,
             Err(error) => {
                 let (code, message) = match &error {
                     WorkspaceError::Internal(message)
@@ -313,7 +302,7 @@ impl MessageProcessor {
             return;
         }
 
-        if changes_global_current && !was_current {
+        if changed_current {
             self.notify_workspace_changed(WorkspaceChangeKind::CurrentChanged, workspace)
                 .await;
         }
@@ -326,11 +315,16 @@ impl MessageProcessor {
         params: WorkspaceUpdateParams,
     ) {
         let connection_id = request_context.connection_id();
-        let workspace = match self
-            .workspace_manager
-            .update_workspace(params.workspace_id.as_str(), params.name.as_deref())
-            .await
-        {
+        let result = if let Some(preference) = params.recent_window {
+            self.workspace_manager
+                .update_recent_window(&params.workspace_id, params.name.as_deref(), preference)
+                .await
+        } else {
+            self.workspace_manager
+                .update_workspace(&params.workspace_id, params.name.as_deref())
+                .await
+        };
+        let workspace = match result {
             Ok(workspace) => workspace,
             Err(error) => {
                 let (code, message) = match &error {
@@ -356,6 +350,9 @@ impl MessageProcessor {
             }
         };
 
+        if params.recent_window.is_some() {
+            self.dirty_recent_window(&workspace.id);
+        }
         let response = WorkspaceUpdateResponse {
             workspace: workspace.clone(),
         };
@@ -381,7 +378,9 @@ impl MessageProcessor {
                 error = %format!("{error:#}"),
                 "failed to send workspace/update response"
             );
-            return;
+            if params.recent_window.is_none() {
+                return;
+            }
         }
 
         self.notify_workspace_changed(WorkspaceChangeKind::Updated, workspace)

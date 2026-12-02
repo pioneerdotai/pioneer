@@ -1789,6 +1789,7 @@ mod tests {
         store.complete(&initial, response(vec![a.clone(), b.clone()]));
         ClientCore::set_inbox_push_epoch(&mut store, "workspace", Some("epoch"));
         let mut packet = pioneer_protocol::WorkspacePushNotification {
+            thread_sections: None,
             workspace_id: "workspace".into(),
             epoch: "epoch".into(),
             revision: 1,
@@ -1892,6 +1893,7 @@ mod tests {
         let mut newest = notification("newest", "a");
         newest.completed_key = "2026-10-22 09:01:00.000000".into();
         let mut packet = pioneer_protocol::WorkspacePushNotification {
+            thread_sections: None,
             workspace_id: "a".into(),
             epoch: "epoch".into(),
             revision: 1,
@@ -1949,6 +1951,7 @@ mod tests {
         store.subscriptions.insert("a".into(), 1);
         ClientCore::set_inbox_push_epoch(&mut store, "a", Some("epoch"));
         let mut packet = pioneer_protocol::WorkspacePushNotification {
+            thread_sections: None,
             workspace_id: "a".into(),
             epoch: "epoch".into(),
             revision: 1,

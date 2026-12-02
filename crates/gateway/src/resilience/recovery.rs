@@ -2262,7 +2262,7 @@ impl RecoveryCoordinator {
         turn_id: &str,
         recovery_job_id: Option<&str>,
         now_unix: i64,
-    ) -> Result<Option<RecoveryJobRecord>> {
+    ) -> Result<Option<pioneer_crud::ResumedBlockedTurn>> {
         let outcome = self
             .crud_store
             .resume_blocked_turn_recovery(
@@ -2275,8 +2275,8 @@ impl RecoveryCoordinator {
             )
             .await?;
 
-        let job = match outcome {
-            BlockedTurnRecoveryResumeOutcome::Resumed(job) => job,
+        let resumed = match outcome {
+            BlockedTurnRecoveryResumeOutcome::Resumed(resumed) => resumed,
             BlockedTurnRecoveryResumeOutcome::NotFound => return Ok(None),
             BlockedTurnRecoveryResumeOutcome::MissingRuntimeSnapshot { recovery_job_id } => {
                 let _ = self
@@ -2298,7 +2298,7 @@ impl RecoveryCoordinator {
             }
         };
 
-        Ok(Some(job))
+        Ok(Some(resumed))
     }
 
     #[cfg(test)]
@@ -13097,6 +13097,15 @@ mod tests {
             .await
             .expect("blocked turn resume should succeed")
             .expect("blocked recovery job should resume");
+        assert_eq!(resumed.recent_workspace_id.as_deref(), Some(workspace_id));
+        assert_eq!(
+            crud_store
+                .thread_activity_candidates(workspace_id, None, None, Some(&[thread_id.to_owned()]))
+                .await
+                .unwrap(),
+            vec![(thread_id.to_owned(), Some(1_700_000_020))]
+        );
+        let resumed = resumed.job;
 
         let receipt = crud_store
             .get_turn_execution(turn_id)
@@ -13188,7 +13197,8 @@ mod tests {
             .resume_blocked_turn(thread_id, turn_id, Some(job.id.as_str()), 1_700_000_020)
             .await
             .expect("blocked tool turn resume should succeed")
-            .expect("blocked tool recovery job should resume");
+            .expect("blocked tool recovery job should resume")
+            .job;
 
         assert_eq!(resumed.id, job.id);
         assert_eq!(resumed.status, RecoveryJobStatus::Pending);

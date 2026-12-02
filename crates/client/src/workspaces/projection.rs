@@ -11,6 +11,8 @@ const THREAD_TREE_ROOT_FOLDER_KEY: &str = "__root__";
 #[serde(deny_unknown_fields)]
 pub struct ThreadTreeSnapshot {
     pub workspace_id: String,
+    #[serde(default)]
+    pub thread_sections: super::thread_sections::ThreadSections,
     /// Authorized task activity, independent of conversation/selection state.
     #[serde(default)]
     pub running_task_thread_ids: HashSet<String>,
@@ -193,6 +195,7 @@ pub fn thread_tree_snapshot_from_parts(
         .collect();
 
     ThreadTreeSnapshot {
+        thread_sections: Default::default(),
         running_task_thread_ids,
         running_task_folder_ids,
         workspace_id,

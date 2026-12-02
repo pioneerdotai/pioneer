@@ -24,15 +24,15 @@ pub struct RunningTaskScope {
 pub async fn running_task_scopes<C: ConnectionTrait>(
     db: &C,
     workspace_id: &str,
-    thread_ids: &[String],
+    thread_ids: Option<&[String]>,
     principal_id: &str,
     task_ids: &[String],
 ) -> Result<Vec<RunningTaskScope>> {
-    if thread_ids.is_empty() || task_ids.is_empty() {
+    if thread_ids.is_some_and(<[String]>::is_empty) || task_ids.is_empty() {
         return Ok(Vec::new());
     }
     anyhow::ensure!(
-        thread_ids.len() <= 500,
+        thread_ids.is_none_or(|ids| ids.len() <= 500),
         "task activity candidate batch exceeds tree limit"
     );
     anyhow::ensure!(
@@ -108,13 +108,88 @@ pub async fn running_task_scopes<C: ConnectionTrait>(
         .expr_as(Expr::exists(thread_member), "thread_member")
         .and_where(Expr::col((Scope::Task, task::Column::WorkspaceId)).eq(workspace_id))
         .and_where(Expr::col((Scope::Task, task::Column::Id)).is_in(task_ids.iter().cloned()))
-        .and_where(Expr::col((Scope::Thread, thread::Column::Id)).is_in(thread_ids.iter().cloned()))
         .and_where(Expr::exists(executing))
         .order_by((Scope::Task, task::Column::Id), Order::Asc);
+    if let Some(ids) = thread_ids {
+        query.and_where(Expr::col((Scope::Thread, thread::Column::Id)).is_in(ids.iter().cloned()));
+    } else {
+        query
+            .and_where(Expr::col((Scope::Thread, thread::Column::SidebarVisibility)).eq("visible"));
+    }
     db.query_all(&query)
         .await
         .context("failed to load running task scopes")?
         .into_iter()
         .map(|row| RunningTaskScope::from_query_result(&row, "").map_err(Into::into))
+        .collect()
+}
+
+/// Only used to recover pre-migration roots from one authorized section page.
+pub async fn legacy_task_activity<C: ConnectionTrait>(
+    db: &C,
+    workspace_id: &str,
+    roots: &[String],
+    cutoff: i64,
+) -> Result<std::collections::HashMap<String, i64>> {
+    use sea_orm::{
+        Condition,
+        sea_query::{Func, JoinType},
+    };
+    if roots.is_empty() {
+        return Ok(Default::default());
+    }
+    anyhow::ensure!(roots.len() <= 100, "legacy task activity batch too large");
+    let since = chrono::DateTime::from_timestamp(cutoff, 0)
+        .context("invalid task activity cutoff")?
+        .fixed_offset();
+    let root = Expr::col((Scope::Thread, thread::Column::Id));
+    let started = Expr::col((task_run::Entity, task_run::Column::StartedAt));
+    let completed = Expr::col((task_run::Entity, task_run::Column::CompletedAt));
+    let status = Expr::col((task_run::Entity, task_run::Column::Status));
+    // Claiming dispatch writes heartbeat_at even if cancellation wins before
+    // RunStarted. Terminal projections preserve it. Use it as evidence, never as
+    // the activity timestamp.
+    let claimed = Expr::col((task_run::Entity, task_run::Column::HeartbeatAt));
+    let claiming_at = Expr::case(
+        status.clone().eq("starting"),
+        Expr::col((task_run::Entity, task_run::Column::UpdatedAt)),
+    )
+    .finally(Expr::val(
+        None::<sea_orm::entity::prelude::DateTimeWithTimeZone>,
+    ));
+    let activity: Expr = Func::coalesce([completed, started.clone(), claiming_at.into()]).into();
+    let mut query = task_scope_query(
+        Query::select()
+            .from_as(task::Entity, Scope::Task)
+            .to_owned(),
+    );
+    query
+        .join(
+            JoinType::InnerJoin,
+            task_run::Entity,
+            Expr::col((task_run::Entity, task_run::Column::TaskId))
+                .equals((Scope::Task, task::Column::Id)),
+        )
+        .expr_as(root.clone(), "root_id")
+        .expr_as(Func::max(activity.clone()), "activity")
+        .and_where(Expr::col((Scope::Task, task::Column::WorkspaceId)).eq(workspace_id))
+        .and_where(root.clone().is_in(roots.iter().cloned()))
+        .cond_where(
+            Condition::any()
+                .add(started.is_not_null())
+                .add(claimed.is_not_null())
+                .add(status.is_in(["starting", "running"])),
+        )
+        .and_where(activity.gt(since))
+        .group_by_col((Scope::Thread, thread::Column::Id));
+    db.query_all(&query)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let id: String = row.try_get("", "root_id")?;
+            let activity: sea_orm::entity::prelude::DateTimeWithTimeZone =
+                row.try_get("", "activity")?;
+            Ok((id, activity.timestamp()))
+        })
         .collect()
 }

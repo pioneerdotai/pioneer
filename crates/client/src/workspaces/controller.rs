@@ -22,6 +22,7 @@ pub(crate) struct ThreadDraftRetry {
 }
 enum WorkspaceRequest {
     ReconcilePush(String),
+    ExpireThreadSections(String),
     ReconcileDraft,
     RetryDraft(ThreadDraftRetry),
     Bootstrap {
@@ -40,6 +41,7 @@ enum WorkspaceRequest {
 #[derive(Default)]
 pub(crate) struct WorkspaceController {
     pub(super) push: super::push::PushController,
+    pub(super) section_deadline: Option<(String, i64)>,
     queue: Option<pioneer_observability::queues::QueueObserver>,
     sender: Option<mpsc::SyncSender<()>>,
     // At most one refresh per retained workspace; hints during a request leave
@@ -56,6 +58,7 @@ impl WorkspaceController {
         self.sender.take();
         self.refresh.clear();
         self.push = Default::default();
+        self.section_deadline = None;
         self.bootstrap = None;
         self.commands.clear();
         self.draft_retry = None;
@@ -89,9 +92,25 @@ impl WorkspaceController {
         self.draft_retry
             .as_ref()
             .map(|retry| retry.plan.next_attempt_at.saturating_duration_since(now))
+            .into_iter()
+            .chain(self.section_deadline.as_ref().map(|(_, deadline)| {
+                let elapsed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                Duration::from_secs((*deadline).max(0) as u64).saturating_sub(elapsed)
+            }))
+            .min()
     }
     fn next(&mut self, now: Instant) -> Option<WorkspaceRequest> {
-        if let Some((preferred, connection)) = self.bootstrap.take() {
+        if self
+            .section_deadline
+            .as_ref()
+            .is_some_and(|(_, deadline)| *deadline <= super::thread_sections::unix_now())
+        {
+            self.section_deadline
+                .take()
+                .map(|(workspace, _)| WorkspaceRequest::ExpireThreadSections(workspace))
+        } else if let Some((preferred, connection)) = self.bootstrap.take() {
             Some(WorkspaceRequest::Bootstrap {
                 preferred,
                 connection,
@@ -291,6 +310,9 @@ impl ClientCore {
         let core = self;
         match request {
             WorkspaceRequest::ReconcilePush(workspace) => core.reconcile_workspace_push(&workspace),
+            WorkspaceRequest::ExpireThreadSections(workspace) => {
+                core.reproject_thread_sections(&workspace)
+            }
             WorkspaceRequest::ReconcileDraft => {
                 if let Some(workspace) = core.navigation_snapshot().workspace_id() {
                     core.restore_selected_workspace_thread(workspace);

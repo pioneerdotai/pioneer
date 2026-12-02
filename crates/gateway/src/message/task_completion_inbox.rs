@@ -290,7 +290,7 @@ impl MessageProcessor {
             .await;
             return;
         }
-        let result = pioneer_crud::mark_viewed_task_completion_inbox_read(
+        let result = pioneer_crud::mark_viewed_task_completion_inbox_read_with_changes(
             &self.crud_store.database_connection(),
             &access,
             &params,
@@ -298,9 +298,9 @@ impl MessageProcessor {
         )
         .await;
         match result {
-            Ok(confirmed) => {
-                if !confirmed.is_empty() {
-                    for run in &confirmed {
+            Ok(viewed) => {
+                if !viewed.changed_run_ids.is_empty() {
+                    for run in &viewed.changed_run_ids {
                         self.dirty_push(
                             workspace.workspace_id(),
                             None,
@@ -317,7 +317,7 @@ impl MessageProcessor {
                     )
                     .await;
                 }
-                self.send_task_response(context.connection_id(), id, &confirmed)
+                self.send_task_response(context.connection_id(), id, &viewed.confirmed_proofs)
                     .await;
             }
             Err(_) => {

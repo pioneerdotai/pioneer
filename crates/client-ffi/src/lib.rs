@@ -872,7 +872,7 @@ impl ClientFfiRuntime {
             .map_err(|_| "invalid workspace rename request".to_owned())?;
 
         self.core
-            .rename_workspace(request.workspace_id, request.name)
+            .update_workspace_details(request.workspace_id, request.name, request.recent_window)
             .map_err(|error| format!("{error:#}"))
     }
 

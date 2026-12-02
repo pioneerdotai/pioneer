@@ -56,8 +56,9 @@ pub use apps::*;
 mod schema;
 mod scoped_push;
 pub use scoped_push::{
-    TaskInboxPatch, ThreadIndicatorPatch, ThreadMetadataPatch, WorkspacePushNotification,
-    WorkspacePushParams, WorkspacePushResponse,
+    TaskInboxPatch, ThreadIndicatorPatch, ThreadMetadataPatch, ThreadSectionEntry,
+    ThreadSectionRecentPatch, ThreadSectionTitlePatch, ThreadSectionsPatch,
+    WorkspacePushNotification, WorkspacePushParams, WorkspacePushResponse,
 };
 mod settings;
 pub use plugins::*;
@@ -600,10 +601,11 @@ pub use voice::{
     validate_voice_streaming_audio_format,
 };
 pub use workspace::{
-    Workspace, WorkspaceChangeKind, WorkspaceChangedNotification, WorkspaceCreateParams,
-    WorkspaceCreateResponse, WorkspaceDefaultParams, WorkspaceDefaultResponse, WorkspaceListParams,
-    WorkspaceListResponse, WorkspaceSelectParams, WorkspaceSelectResponse, WorkspaceUpdateParams,
-    WorkspaceUpdateResponse,
+    MAX_RECENT_WINDOW_HOURS, Workspace, WorkspaceChangeKind, WorkspaceChangedNotification,
+    WorkspaceCreateParams, WorkspaceCreateResponse, WorkspaceDefaultParams,
+    WorkspaceDefaultResponse, WorkspaceListParams, WorkspaceListResponse,
+    WorkspaceRecentWindowUpdate, WorkspaceSelectParams, WorkspaceSelectResponse,
+    WorkspaceUpdateParams, WorkspaceUpdateResponse,
 };
 
 pub use schema::{protocol_schema_documents, write_protocol_schemas};

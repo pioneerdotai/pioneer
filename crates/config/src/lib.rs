@@ -1065,8 +1065,14 @@ impl Default for GatewayHookRecoveryConfig {
     }
 }
 
+pub const fn default_recent_window_hours() -> u16 {
+    48
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct GatewayThreadConfig {
+    #[serde(default = "default_recent_window_hours")]
+    pub recent_window_hours: u16,
     #[serde(default)]
     pub default_model: Option<String>,
     #[serde(default)]

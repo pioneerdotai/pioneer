@@ -327,6 +327,7 @@ pub(crate) fn test_config() -> AppConfig {
             keepawake: false,
             telemetry: Default::default(),
             thread: GatewayThreadConfig {
+                recent_window_hours: pioneer_config::default_recent_window_hours(),
                 default_model: Some("gpt-5.4".to_owned()),
                 default_model_provider: Some("openai".to_owned()),
                 summary_model: None,

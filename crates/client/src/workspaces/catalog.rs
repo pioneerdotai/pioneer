@@ -231,6 +231,7 @@ mod tests {
             name: "old".into(),
             is_active: true,
             is_current: true,
+            recent_window_hours: None,
             created_at: 1,
             updated_at: 1,
         };

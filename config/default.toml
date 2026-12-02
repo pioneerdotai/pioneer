@@ -99,6 +99,7 @@ allow_task_create_review_policy = false
 auto_accept_after_seconds = 300
 
 [gateway.thread]
+recent_window_hours = 48
 # Workspace default model is optional; explicit launch/thread selection is retained.
 max_context_tokens = 128000
 response_reserve_tokens = 16000
