@@ -605,6 +605,15 @@ impl ThreadDirectoryStore {
     }
 
     fn ready_load(&self, workspace: &str) -> Option<ThreadTreeLoadReceipt> {
+        // Selection restore must wait for its own reconciled load, even if a
+        // previous background refresh already published a ready tree.
+        if self
+            .initial_restore
+            .as_ref()
+            .is_some_and(|restore| restore.workspace == workspace)
+        {
+            return None;
+        }
         self.snapshot(workspace)?
             .load()
             .filter(|load| load.state == ThreadTreeLoadState::Ready)

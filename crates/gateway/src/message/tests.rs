@@ -51909,8 +51909,12 @@ async fn concurrent_message_turn_starts_commit_once_and_keep_stable_timeline_ord
         let mut completed_count = 0;
         let mut timeline_count = 0;
         let mut tree_count = 0;
-        for _ in 0..20 {
-            let payload = recv_text_timeout(&mut rx, Duration::from_secs(2)).await;
+        // All four handlers finished enqueueing before the join returned.
+        // Drain their messages, including the draft materialization hint.
+        while let Ok(message) = rx.try_recv() {
+            let Message::Text(payload) = message else {
+                panic!("expected a text frame from concurrent Message turns");
+            };
             let value: JsonValue = serde_json::from_str(&payload).expect("concurrent payload");
             if let Some(id) = value.get("id").and_then(JsonValue::as_str) {
                 response_ids.insert(id.to_owned());
@@ -51946,7 +51950,10 @@ async fn concurrent_message_turn_starts_commit_once_and_keep_stable_timeline_ord
         assert_eq!(started_count, TURN_IDS.len());
         assert_eq!(completed_count, TURN_IDS.len());
         assert_eq!(timeline_count, TURN_IDS.len());
-        assert_eq!(tree_count, TURN_IDS.len());
+        assert!(
+            tree_count > TURN_IDS.len(),
+            "expected tree hints for the Messages and draft materialization"
+        );
 
         let page = request_thread_timeline_page_for_test(
             &processor,

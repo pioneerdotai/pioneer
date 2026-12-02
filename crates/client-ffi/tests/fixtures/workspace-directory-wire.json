@@ -30,6 +30,12 @@
               "a1"
             ]
           },
+          "thread_sections": {
+            "need_attention": [],
+            "recent": [],
+            "rows": {},
+            "working": []
+          },
           "threads_by_id": {
             "a1": {
               "created_at": 1,
@@ -110,6 +116,12 @@
               "b1"
             ]
           },
+          "thread_sections": {
+            "need_attention": [],
+            "recent": [],
+            "rows": {},
+            "working": []
+          },
           "threads_by_id": {
             "b1": {
               "created_at": 1,
@@ -177,6 +189,12 @@
               "a2"
             ]
           },
+          "thread_sections": {
+            "need_attention": [],
+            "recent": [],
+            "rows": {},
+            "working": []
+          },
           "threads_by_id": {
             "a2": {
               "created_at": 1,
@@ -241,6 +259,12 @@
             "__root__": [
               "b1"
             ]
+          },
+          "thread_sections": {
+            "need_attention": [],
+            "recent": [],
+            "rows": {},
+            "working": []
           },
           "threads_by_id": {
             "b1": {
