@@ -789,8 +789,10 @@ impl MessageProcessor {
                     .map(|component| {
                         let reuse = match component {
                             ComponentPlan::Mcp { member_key, server } if retained => {
-                                same_publisher && retained_mcp.get(member_key).is_some_and(|previous|
-                                    *previous == mcp_config_fingerprint(server))
+                                same_publisher
+                                    && retained_mcp.get(member_key).is_some_and(|previous| {
+                                        *previous == mcp_config_fingerprint(server)
+                                    })
                             }
                             _ => true,
                         };
@@ -1079,17 +1081,131 @@ impl MessageProcessor {
                         pending,
                         &serde_json::to_string(&action).unwrap(),
                         if action.kind == "remove" {
+                            "removing"
+                        } else {
+                            "updating"
+                        },
+                    )
+                    .await
+                    .map_err(|_| plugin_error(request, "plugins.stale"))?;
+                action
+            }
+            PluginManagementIntent::Remove { purge_data } => {
+                let purge_data = purge_data || super::super::apps::dev::is_dev(&guard.parent);
+                let retained_mcp = if guard.parent.kind != PackageKind::App || purge_data {
+                    BTreeMap::new()
+                } else if let Some(pending) = before.as_deref() {
+                    serde_json::from_str::<PackageAction>(pending)
+                        .ok()
+                        .filter(|action| matches!(action.kind.as_str(), "remove" | "retained"))
+                        .map(|action| action.retained_mcp)
+                        .unwrap_or_default()
+                } else {
+                    let limits = guard.limits;
+                    guard
+                        .fs_prepare(move |parent, cancellation| {
+                            let (_, plan) = verified_package(parent, cancellation, limits)?;
+                            Ok(plan
+                                .components
+                                .iter()
+                                .filter_map(|component| match component {
+                                    ComponentPlan::Mcp { member_key, server } => {
+                                        Some((member_key.clone(), mcp_config_fingerprint(server)))
+                                    }
+                                    _ => None,
+                                })
+                                .collect())
+                        })
+                        .await
+                        .unwrap_or_default()
+                };
+                let action = PackageAction {
+                    kind: "remove".into(),
+                    purge_data,
+                    retained_mcp,
+                    ..Default::default()
+                };
+                let mut value = serde_json::to_value(&action).unwrap();
+                if let Some(before) = before.as_deref() {
+                    let old: serde_json::Value = serde_json::from_str(before)
+                        .map_err(|_| plugin_error(request, "plugins.pending_invalid"))?;
+                    // Retain uncertain credential cleanup when converting an
+                    // interrupted edit to Remove. Never keep previous plans.
+                    if let Some(refs) = old.get("cleanup_refs") {
+                        value["cleanup_refs"] = refs.clone();
+                    }
+                    let pending = serde_json::to_string(&value).unwrap();
+                    guard.parent = self
+                        .crud_store
+                        .resume_plugin_mutation(
+                            &params.workspace_id,
+                            &params.plugin_id,
+                            params.expected_revision,
+                            before,
+                            &pending,
+                            "removing",
+                        )
+                        .await
+                        .map_err(|_| plugin_error(request, "plugins.stale"))?;
+                } else {
+                    guard.parent = self
+                        .crud_store
+                        .begin_plugin_mutation(
+                            &params.workspace_id,
+                            &params.plugin_id,
+                            params.expected_revision,
+                            "removing",
+                            guard.parent.enabled,
+                            &serde_json::to_string(&value).unwrap(),
+                        )
+                        .await
+                        .map_err(|_| plugin_error(request, "plugins.stale"))?;
+                }
+                action
+            }
+        };
+        action
+            .validate()
+            .map_err(|_| plugin_error(request, "plugins.pending_invalid"))?;
+        self.publish_plugin_changed(&guard.parent).await;
+        let deadline = self.agent_manager.control_operation_deadline();
+        // Forward activation and recovery can both await the full native
+        // installer. Keep those large states off the request's poll stack.
+        let result = Box::pin(async {
+            self.stop_plugin_execution(&guard, deadline).await?;
+            self.cleanup_pending_refs(&guard).await?;
+            if action.kind == "rollback_registry" {
+                Box::pin(self.restore_registry_package(
+                    context,
+                    request,
+                    &guard,
+                    &action,
+                    &app_install,
+                ))
+                .await?;
+                return Ok(false);
+            }
+            if action.kind == "remove" {
                 let purge_native = action.purge_data || guard.parent.kind != PackageKind::App;
-                let links = self.crud_store.list_plugin_components(&guard.parent.id).await?;
+                let links = self
+                    .crud_store
+                    .list_plugin_components(&guard.parent.id)
+                    .await?;
                 for link in links {
                     let retired = link.diagnostic.as_deref() == Some(REGISTRY_RETIRED_COMPONENT);
                     if purge_native || retired {
-                        self.remove_plugin_component(context, request, &guard, &link).await?;
+                        self.remove_plugin_component(context, request, &guard, &link)
+                            .await?;
                     }
                     if retired {
-                        self.crud_store.forget_plugin_component(
-                            &guard.parent.id, guard.parent.revision, &link.kind, &link.member_key,
-                        ).await?;
+                        self.crud_store
+                            .forget_plugin_component(
+                                &guard.parent.id,
+                                guard.parent.revision,
+                                &link.kind,
+                                &link.member_key,
+                            )
+                            .await?;
                     }
                 }
                 // Only Gateway-owned package/staging paths are removed. Data is

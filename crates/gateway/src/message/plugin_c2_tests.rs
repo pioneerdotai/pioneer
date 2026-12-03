@@ -2306,7 +2306,9 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     let fixture = tempfile::tempdir().unwrap();
     let mut releases = Vec::new();
     let key = Ed25519KeyPair::from_seed_unchecked(&[72; 32]).unwrap();
-    for version in ["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0"] {
+    for version in [
+        "1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0",
+    ] {
         let package = fixture.path().join(version);
         std::fs::create_dir(&package).unwrap();
         image::DynamicImage::new_rgba8(1, 1)
@@ -3228,8 +3230,12 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     assert_eq!(transitioned.version.as_deref(), Some("1.1.0"));
     assert_eq!(std::fs::read_to_string(data).unwrap(), "another document");
     latest.store(5, Ordering::SeqCst);
-    let at_limit: AppItem =
-        serde_json::from_value(install(catalog().await, target(&transitioned)).await.unwrap()).unwrap();
+    let at_limit: AppItem = serde_json::from_value(
+        install(catalog().await, target(&transitioned))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(at_limit.status, "installed");
     assert_eq!(at_limit.components.len(), 256);
     let retiring = tool("sheets-limit-0").await.unwrap();
@@ -3239,16 +3245,30 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     assert_eq!(replaced.status, "installed");
     assert_eq!(replaced.version.as_deref(), Some("1.6.0"));
     assert_eq!(replaced.components.len(), 256);
-    assert!(replaced.components.iter().any(|link| link.member_key == "sheets-limit-added"));
+    assert!(
+        replaced
+            .components
+            .iter()
+            .any(|link| link.member_key == "sheets-limit-added")
+    );
     assert!(tool("sheets-limit-0").await.is_none());
-    let reclaimed: pioneer_protocol::McpInstallResponse = serde_json::from_value(app_rpc(
-        &mut harness, methods::MCP_INSTALL, json!({"workspace_id":workspace,
-            "config_json":json!({"mcpServers":{
-                "sheets-limit-0":{"command":"disabled-independent","disabled":true}
-            }}).to_string()
-        }),
-    ).await).unwrap();
-    assert_eq!(reclaimed.servers[0].status, pioneer_protocol::McpInstallResultStatus::Installed);
+    let reclaimed: pioneer_protocol::McpInstallResponse = serde_json::from_value(
+        app_rpc(
+            &mut harness,
+            methods::MCP_INSTALL,
+            json!({"workspace_id":workspace,
+                "config_json":json!({"mcpServers":{
+                    "sheets-limit-0":{"command":"disabled-independent","disabled":true}
+                }}).to_string()
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        reclaimed.servers[0].status,
+        pioneer_protocol::McpInstallResultStatus::Installed
+    );
     assert_ne!(tool("sheets-limit-0").await.unwrap().id, retiring.id);
     server.abort();
 }
