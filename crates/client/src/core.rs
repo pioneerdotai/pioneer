@@ -2112,6 +2112,8 @@ impl ClientCore {
             if let pioneer_protocol::GatewayNotification::AppsChanged(event) = notification {
                 self.invalidate_app_views(event);
                 if event.runtime_only {
+                    self.packages(pioneer_protocol::PackageKind::App)
+                        .refresh_package_catalog(&event.workspace_id);
                     return None;
                 }
                 self.refresh_skills(&event.workspace_id);

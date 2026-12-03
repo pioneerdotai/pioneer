@@ -45,6 +45,7 @@ mod restore_tests {
             enabled: true,
             allow_implicit_invocation: false,
             auto_unload: None,
+            runtime_status: None,
             state: "installed".into(),
             revision: 4,
             status: "partial".into(),

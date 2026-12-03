@@ -160,6 +160,9 @@ pub struct PluginItem {
     pub state: String,
     pub revision: i64,
     pub status: String,
+    /// Live VM state for managed Apps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_status: Option<String>,
     pub components: Vec<PluginComponentItem>,
     pub diagnostics: Vec<PluginDiagnostic>,
 }

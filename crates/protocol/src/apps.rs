@@ -131,6 +131,9 @@ pub struct AppItem {
     pub state: String,
     pub revision: i64,
     pub status: String,
+    /// Live VM state for managed Apps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_status: Option<String>,
     pub components: Vec<PluginComponentItem>,
     pub diagnostics: Vec<PluginDiagnostic>,
 }
@@ -154,6 +157,7 @@ impl AppItem {
             state: summary.state,
             revision: summary.revision,
             status: summary.status,
+            runtime_status: summary.runtime_status,
             components: summary.components,
             diagnostics: summary.diagnostics,
         }
@@ -171,6 +175,7 @@ impl AppItem {
             state: self.state,
             revision: self.revision,
             status: self.status,
+            runtime_status: self.runtime_status,
             components: self.components,
             diagnostics: self.diagnostics,
         }
