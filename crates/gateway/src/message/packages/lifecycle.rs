@@ -1066,12 +1066,20 @@ impl MessageProcessor {
             .map_err(|_| plugin_error(request, "plugins.pending_invalid"))?;
         self.publish_plugin_changed(&guard.parent).await;
         let deadline = self.agent_manager.control_operation_deadline();
-        let result = async {
+        // Forward activation and recovery can both await the full native
+        // installer. Keep those large states off the request's poll stack.
+        let result = Box::pin(async {
             self.stop_plugin_execution(&guard, deadline).await?;
             self.cleanup_pending_refs(&guard).await?;
             if action.kind == "rollback_registry" {
-                self.restore_registry_package(context, request, &guard, &action, &app_install)
-                    .await?;
+                Box::pin(self.restore_registry_package(
+                    context,
+                    request,
+                    &guard,
+                    &action,
+                    &app_install,
+                ))
+                .await?;
                 return Ok(false);
             }
             if action.kind == "remove" {
@@ -1251,8 +1259,15 @@ impl MessageProcessor {
                         .await?;
                 }
             }
-            self.apply_plugin_components(context, request, &guard, &action, &plan, &app_install)
-                .await?;
+            Box::pin(self.apply_plugin_components(
+                context,
+                request,
+                &guard,
+                &action,
+                &plan,
+                &app_install,
+            ))
+            .await?;
             self.crud_store
                 .prepare_plugin_reload(&guard.parent.id, guard.parent.revision)
                 .await?;
@@ -1282,7 +1297,7 @@ impl MessageProcessor {
                 })
                 .await;
             Ok(false)
-        }
+        })
         .await;
         if let Err(activation) = &result
             && action.kind == "update"
@@ -1312,11 +1327,18 @@ impl MessageProcessor {
             {
                 guard.parent = parent;
                 let deadline = self.agent_manager.control_operation_deadline();
-                if self.stop_plugin_execution(&guard, deadline).await.is_ok()
-                    && self
-                        .restore_registry_package(context, request, &guard, &rollback, &app_install)
-                        .await
-                        .is_ok()
+                if Box::pin(self.stop_plugin_execution(&guard, deadline))
+                    .await
+                    .is_ok()
+                    && Box::pin(self.restore_registry_package(
+                        context,
+                        request,
+                        &guard,
+                        &rollback,
+                        &app_install,
+                    ))
+                    .await
+                    .is_ok()
                 {
                     if let Ok(Some(parent)) = self
                         .crud_store
@@ -1500,8 +1522,15 @@ impl MessageProcessor {
                 .collect(),
             ..Default::default()
         };
-        self.apply_plugin_components(context, request, guard, &restore, &plan, app_install)
-            .await?;
+        Box::pin(self.apply_plugin_components(
+            context,
+            request,
+            guard,
+            &restore,
+            &plan,
+            app_install,
+        ))
+        .await?;
         self.crud_store
             .reconcile_app_components(
                 &guard.parent.id,

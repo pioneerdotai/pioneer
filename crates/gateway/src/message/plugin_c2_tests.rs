@@ -2984,7 +2984,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         &mut harness, methods::APPS_CONTINUE,
         json!({"workspace_id":workspace,"app_id":manual.id,"expected_revision":removal.revision}),
     ).await).unwrap();
-    assert_eq!(removal.app.as_ref().unwrap().state, "interrupted");
+    assert_eq!(removal.app.as_ref().unwrap().state, "retained");
     let app = catalog().await;
     let AppCatalogInstallation::RetainedManual {
         target: retained_target,
