@@ -2057,6 +2057,7 @@ async fn marketplace_component_limit_allows_replacement_and_survives_cleanup_res
         assert_eq!(links.len(), 256);
         assert!(links.iter().any(|link| link.member_key == "replacement"));
         assert!(!links.iter().any(|link| link.member_key == "tool-0"));
+        Ok(())
     })
     .await
     .unwrap();
