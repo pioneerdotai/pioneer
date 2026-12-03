@@ -71,6 +71,7 @@ pub(super) struct ThreadSidebarView {
     pub catalog: Arc<WorkspaceCatalogPublication>,
     navigation: Arc<ClientNavigationState>,
     pub thread_tree_state: Entity<TreeState>,
+    pub(super) thread_tree_focus: FocusHandle,
     pub thread_folder_expanded: HashMap<String, bool>,
     selected_node: Option<String>,
     pub active_agents_doc_editor_scope: Option<ThreadAgentsDocEditorScope>,
@@ -119,6 +120,7 @@ impl ThreadSidebarView {
         };
         let catalog = config.client.workspace_catalog();
         let thread_tree_state = cx.new(|cx| TreeState::new(cx));
+        let thread_tree_focus = thread_tree_state.read(cx).focus_handle(cx);
         let tree_events = cx.subscribe(
             &thread_tree_state,
             |view, _, event: &gpui_kit::component::tree::TreeEvent, cx| {
@@ -182,6 +184,7 @@ impl ThreadSidebarView {
             catalog,
             navigation,
             thread_tree_state,
+            thread_tree_focus,
             thread_folder_expanded: HashMap::new(),
             selected_node: None,
             active_agents_doc_editor_scope: None,
@@ -488,9 +491,8 @@ impl ThreadSidebarView {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.release_bindings();
         // Release the logical tree even if the closed view is still retained.
-        self.thread_tree_state.update(cx, |state, cx| {
-            *state = TreeState::new(cx);
-        });
+        self.thread_tree_state
+            .update(cx, |state, cx| state.set_items(Vec::new(), cx));
         self.tree_structure.clear();
         self.visible_node_count = 0;
         self.sidebar_list.reset(0);

@@ -1404,12 +1404,11 @@ impl ThreadSidebarView {
 
         let row_owner = cx.weak_entity();
         let blocks = self.sidebar_blocks.clone();
-        let focus = self.thread_tree_state.read(cx).focus_handle(cx);
         let tree_view = div()
             .id("sidebar-thread-list")
             .size_full()
             .role(Role::Tree)
-            .track_focus(&focus)
+            .track_focus(&self.thread_tree_focus)
             .on_key_down(cx.listener(Self::on_sidebar_key_down))
             .child(
                 list(self.sidebar_list.clone(), move |index, window, cx| {
