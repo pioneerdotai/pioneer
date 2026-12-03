@@ -21,7 +21,7 @@
 Pioneer runs agents where you discuss the work. Talk in a thread, give an agent a task, and review its output in the same conversation. Use it on your own, with a team, or with your family.
 </p>
 <p align="center">
-Use Pioneer's built-in agents or connect Claude Code, Codex, Opencode and others. Pioneer supplies context and tools and coordinates their tasks. Run it on your computer or a server you control.
+Use Pioneer's built-in agents or connect Claude Code, Codex, OpenCode and other supported agents. Pioneer coordinates their tasks and gives them the context and tools they need. Run it on your computer or a server you control.
 </p>
 
 <p align="center">
@@ -39,7 +39,7 @@ Use Pioneer's built-in agents or connect Claude Code, Codex, Opencode and others
 - **Investigate a bug together.** When Sentry or another monitoring service sends an alert via webhook, Pioneer starts an agent to investigate. The agent checks the logs and code, then posts its findings and a proposed fix in the team thread. Discuss the report together, agree on the fix, and ask the agent to implement it.
 - **Work on a launch.** Discuss who the launch is for and what you can ship. Ask agents to research competitors and draft copy, then give feedback in the thread. Work with your team and agents in the Pioneer apps you’ve installed. Map the launch on a whiteboard in Spaces or put together a deck in Slides so everyone can see the plan and weigh in.
 - **Revisit a decision.** Ask why you chose an approach. An agent can search earlier discussions and use the relevant messages and linked files in its answer.
-- **Plan a family trip.** Discuss dates and destinations in a family thread. Ask an agent to compare flights and hotels using your saved preferences, then go over the options together. Once you’ve decided, hand off the booking: the agent can use its tools, including computer use to work through booking sites, to buy tickets and reserve a hotel.
+- **Plan a family trip.** Discuss dates and destinations in a family thread. Ask an agent to compare flights and hotels using your saved preferences, then go over the options together. Once you’ve decided, ask the agent to buy the tickets and reserve a hotel. It can use its tools, including computer use, to work through booking sites.
 
 ## Features
 
@@ -49,7 +49,7 @@ Use Pioneer's built-in agents or connect Claude Code, Codex, Opencode and others
 
 ### Work together with agents
 
-Invite your teammates or family to a shared workspace. Discuss the work in **Chat**, use **Ask** for a quick answer, or give **Agent** a task that needs tools. Everyone can keep talking while the agent works in the background. The result comes back to the same thread for you to review together.
+Invite your teammates or family to a shared workspace. Discuss the work in **Chat**, use **Ask** for a quick answer, or switch to **Agent** for a task that needs tools. Everyone can keep talking while the agent works in the background. The result comes back to the same thread for you to review together.
 
 [User Guide](https://docs.getpioneer.dev/desktop/account-and-collaboration) · [Conversation modes](https://docs.getpioneer.dev/desktop/threads) · [Architecture](https://docs.getpioneer.dev/architecture/identity-and-authorization)
 
@@ -60,7 +60,7 @@ Invite your teammates or family to a shared workspace. Discuss the work in **Cha
 
 ### Apps
 
-Make Pioneer yours. Install the apps you need and work in them right inside Pioneer. Use them on your own, work alongside an agent, or bring agents into the work you do with your team or family. Plan a trip together in Sheets and ask an agent to compare costs, or build a deck in Slides with your team and have an agent draft a few slides for everyone to review.
+Make Pioneer yours. Install the apps you need and open them in Pioneer. Work on your own or with an agent. If you’re working with your team or family, you can bring agents into that work too. Plan a trip together in Sheets and ask an agent to compare costs, or build a deck in Slides with your team and have an agent draft a few slides for everyone to review.
 
 [User Guide](https://docs.getpioneer.dev/apps/overview) · [Architecture](https://docs.getpioneer.dev/architecture/apps/capabilities) · [Build your own Pioneer App](https://docs.getpioneer.dev/apps/developing)
 
@@ -82,7 +82,7 @@ Give a recurring assignment to a named agent. For a bigger job, the agent can ha
 
 ### Scheduled tasks and triggers
 
-Get a research digest every Monday or have a task start when another finishes. A configured webhook can also start work when another service sends an event. Have the result land in a thread or your task inbox.
+Get a research digest every Monday or have a task start when another finishes. Use a webhook to start a task when another service sends an event. Send the result to a thread or your task inbox.
 
 [User Guide](https://docs.getpioneer.dev/tasks/scheduling) · [Architecture](https://docs.getpioneer.dev/architecture/tasks)
 
@@ -93,7 +93,7 @@ Get a research digest every Monday or have a task start when another finishes. A
 
 ### Build on shared context
 
-Ask why a decision was made and have the agent find the original discussion and related files. Save project rules or preferences in memory so later tasks can use them. Agents pull in relevant material from the threads they’re allowed to access. Your history and memory stay in Pioneer when you switch model providers.
+Ask why you made a decision and let the agent find the original discussion and related files. Save project rules or preferences in memory so later tasks can use them. Agents pull in relevant material from the threads they’re allowed to access. Your history and memory stay in Pioneer when you switch model providers.
 
 [User Guide](https://docs.getpioneer.dev/desktop/memory) · [Architecture](https://docs.getpioneer.dev/architecture/thread-episodic-context) · [Memory architecture](https://docs.getpioneer.dev/architecture/memory)
 
@@ -104,7 +104,7 @@ Ask why a decision was made and have the agent find the original discussion and 
 
 ### Models and agent runtimes
 
-Choose a model for the job. Connect a provider such as Anthropic, OpenAI, Gemini, or OpenRouter, or run a model through Ollama. You can also use Claude Code, Codex, or OpenCode installed on the gateway host.
+For API access, connect a provider such as Anthropic, OpenAI, Gemini, or OpenRouter, or run a model through Ollama. You can also use Claude Code, Codex, or OpenCode installed on the gateway host.
 
 [User Guide](https://docs.getpioneer.dev/providers/overview) · [Architecture](https://docs.getpioneer.dev/architecture/cli-runtime) · [Provider architecture](https://docs.getpioneer.dev/architecture/providers)
 
@@ -115,7 +115,7 @@ Choose a model for the job. Connect a provider such as Anthropic, OpenAI, Gemini
 
 ### Local and remote gateways
 
-Start a gateway on your computer to work with local files, or run it on a server to keep scheduled tasks going while your laptop is closed. Switch between gateways from the same desktop app, with separate files and settings on each host.
+Start a gateway on your computer to work with local files, or run it on a server to keep scheduled tasks going while your laptop is closed. Each host has its own files and settings. Switch between gateways from the same desktop app.
 
 [User Guide](https://docs.getpioneer.dev/desktop/remote-access) · [Architecture](https://docs.getpioneer.dev/architecture/gateway)
 
@@ -132,7 +132,7 @@ Start a gateway on your computer to work with local files, or run it on a server
 - **[Computer use](https://docs.getpioneer.dev/desktop/tools)**: ask an agent to work in a graphical app on the gateway machine when the gateway has computer use and a compatible desktop session.
 - **[Permissions](https://docs.getpioneer.dev/getting-started/permissions)**: use Supervised when you want to review actions, or choose Auto-accept edits or Full access when the job calls for it.
 - **[Credentials](https://docs.getpioneer.dev/providers/overview)**: set up model and MCP access in their connection settings. The gateway keeps API keys and MCP secrets in its keystore.
-- **[MCP integrations](https://docs.getpioneer.dev/mcp/connecting)**: set up an integration once in Pioneer. When you need it, Codex, Claude Code, OpenCode, and other supported agents can use it automatically.
+- **[MCP integrations](https://docs.getpioneer.dev/mcp/connecting)**: set up an integration once in Pioneer. Codex, Claude Code, OpenCode, and other supported agents can then use it automatically when needed.
 - **[Skills](https://docs.getpioneer.dev/skills/installing)**: install a skill once in Pioneer. When you use it in a task, Pioneer sets it up automatically for the supported agent you’re working with, including Codex, Claude Code, and OpenCode.
 - **[Plugins](https://docs.getpioneer.dev/plugins/overview)**: use community plugins built to the [Agent Plugins specification](https://github.com/agentplugins/agent-plugins-spec). Install a plugin once in Pioneer and choose it when you need it. Pioneer makes its skills and tools available to the supported agent handling the task.
 - **And more**: we ship regularly. Follow the [changelog](https://github.com/pioneerdotai/pioneer/releases) to see what’s new.
@@ -200,7 +200,7 @@ Run `pioneer status` on the host to check the service. In Pioneer Desktop, choos
 
 ## Contributing
 
-We have limited resources to review and maintain contributions. If you’re fixing a bug, keep the pull request focused on that fix. For a new feature, open a discussion in the [Ideas category of GitHub Discussions](https://github.com/pioneerdotai/pioneer/discussions/categories/ideas) and agree on the approach with the maintainers before opening a pull request.
+We have limited resources to review and maintain contributions. Keep bug-fix pull requests focused on one problem. For a new feature, open a discussion in the [Ideas category of GitHub Discussions](https://github.com/pioneerdotai/pioneer/discussions/categories/ideas) and agree on the approach with the maintainers before opening a pull request.
 
 - Read [CONTRIBUTING.md](./CONTRIBUTING.md) before reporting a bug or opening a pull request.
 - Propose features in [Ideas](https://github.com/pioneerdotai/pioneer/discussions/categories/ideas).
