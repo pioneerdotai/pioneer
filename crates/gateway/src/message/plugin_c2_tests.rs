@@ -3229,19 +3229,40 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     assert_eq!(transitioned.id, active_manual.id);
     assert_eq!(transitioned.version.as_deref(), Some("1.1.0"));
     assert_eq!(std::fs::read_to_string(data).unwrap(), "another document");
+    // These are in-process calls, so their reply is returned directly. Drain
+    // websocket notifications concurrently as Desktop does for large updates.
+    async fn with_notifications<T>(
+        rx: &mut crate::session::test_support::OutboundTestReceiver,
+        operation: impl std::future::Future<Output = T>,
+    ) -> T {
+        tokio::pin!(operation);
+        loop {
+            tokio::select! {
+                result = &mut operation => return result,
+                frame = rx.recv() => assert!(frame.is_some(), "test websocket closed"),
+            }
+        }
+    }
     latest.store(5, Ordering::SeqCst);
     let at_limit: AppItem = serde_json::from_value(
-        install(catalog().await, target(&transitioned))
-            .await
-            .unwrap(),
+        with_notifications(
+            &mut harness.rx,
+            install(catalog().await, target(&transitioned)),
+        )
+        .await
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(at_limit.status, "installed");
     assert_eq!(at_limit.components.len(), 256);
     let retiring = tool("sheets-limit-0").await.unwrap();
     latest.store(6, Ordering::SeqCst);
-    let replaced: AppItem =
-        serde_json::from_value(install(catalog().await, target(&at_limit)).await.unwrap()).unwrap();
+    let replaced: AppItem = serde_json::from_value(
+        with_notifications(&mut harness.rx, install(catalog().await, target(&at_limit)))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(replaced.status, "installed");
     assert_eq!(replaced.version.as_deref(), Some("1.6.0"));
     assert_eq!(replaced.components.len(), 256);
