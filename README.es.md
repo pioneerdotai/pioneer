@@ -2,15 +2,26 @@
   <img src="assets/pioneer.png" alt="Pioneer" width="50">
 </p>
 
-<h1 align="center">Pioneer</h1>
+<h1 align="center">Pioneer — Espacios para personas y agentes de IA</h1>
 
 <p align="center">
-  Espacios donde personas y agentes colaboran y avanzan a partir de un contexto compartido.
+    <a href="https://github.com/pioneerdotai/pioneer/commits/main/"><img src="https://img.shields.io/github/last-commit/pioneerdotai/pioneer/main" alt="Último commit en main"></a>
+    <a href="https://github.com/pioneerdotai/pioneer/graphs/commit-activity"><img src="https://img.shields.io/github/commit-activity/m/pioneerdotai/pioneer" alt="Commits al mes"></a>
+    <a href="https://github.com/pioneerdotai/pioneer/pulls?q=is%3Apr+is%3Amerged"><img src="https://img.shields.io/github/issues-search/pioneerdotai/pioneer?query=is%3Apr%20is%3Amerged&amp;label=merged%20PRs" alt="Pull requests fusionadas"></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="Licencia MIT"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/pioneerdotai/pioneer/releases"><img src="https://img.shields.io/github/v/release/pioneerdotai/pioneer?include_prereleases&label=release" alt="Versión"></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="Licencia MIT"></a>
+  <a href="README.md">English</a> · <a href="README.de.md">Deutsch</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.ru.md">Русский</a> · <a href="README.hi.md">हिन्दी</a> · <a href="README.ja.md">日本語</a> · <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<h2 align="center">Un entorno de trabajo en el que personas y agentes colaboran y aprovechan el mismo contexto.</h2>
+
+<p align="center">
+En Pioneer, los agentes trabajan en el mismo sitio donde comentas las tareas. Conversa en un hilo, encarga una tarea a un agente y revisa el resultado en esa misma conversación. Puedes usar Pioneer por tu cuenta, en equipo o con tu familia.
+</p>
+<p align="center">
+Usa los agentes integrados de Pioneer o conecta Claude Code, Codex, OpenCode y otros agentes compatibles. Pioneer coordina sus tareas y les da el contexto y las herramientas que necesitan. Ejecútalo en tu ordenador o en un servidor que gestiones tú.
 </p>
 
 <p align="center">
@@ -21,109 +32,197 @@
   <a href="https://docs.getpioneer.dev/getting-started/quickstart">Inicio rápido</a>
   ·
   <a href="https://docs.getpioneer.dev">Documentación</a>
-  ·
-  <a href="https://docs.getpioneer.dev/architecture/overview">Arquitectura</a>
-  ·
-  <a href="https://docs.getpioneer.dev/protocol/introduction">Referencia del protocolo</a>
-</p>
-
-<p align="center">
-  <a href="README.md">English</a> · <a href="README.ru.md">Русский</a> · <a href="README.de.md">Deutsch</a> · <a href="README.es.md">Español</a> · <a href="README.fr.md">Français</a> · <a href="README.hi.md">हिन्दी</a> · <a href="README.ja.md">日本語</a> · <a href="README.zh-CN.md">简体中文</a>
-</p>
-
-En Pioneer, puedes encargar tareas a los agentes en el mismo hilo donde las comentas. Conversa en un hilo, asigna una tarea a un agente y revisa el resultado en la misma conversación. Úsalo por tu cuenta, con un equipo o con tu familia.
-
-Usa los agentes integrados de Pioneer o conecta Claude Code y Codex. Pioneer proporciona contexto y herramientas a los agentes y coordina sus tareas. Ejecútalo en tu ordenador o en un servidor que controles.
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/pioneer-main-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/pioneer-main-light.png">
-    <img src="assets/screenshots/pioneer-main-light.png" alt="Espacio de trabajo de Pioneer en la aplicación de escritorio nativa">
-  </picture>
 </p>
 
 ## Qué puedes hacer
 
-- **Investigar un error en equipo.** Comparte un error en un hilo del equipo. Pide a un agente que revise el código y los registros, y revisa la corrección propuesta junto al equipo.
-- **Preparar un lanzamiento.** Habla sobre el público y las restricciones. Pide a un agente que investigue a la competencia o redacte textos y después dale tus comentarios.
-- **Revisar una decisión anterior.** Pregunta por qué elegiste un enfoque. Un agente puede buscar en conversaciones anteriores y usar los mensajes relevantes y los archivos vinculados en su respuesta.
-- **Hacer planes en familia.** Habla de un viaje con tu familia y pide a un agente que compare opciones según tus preferencias guardadas.
+- **Investigar un error en equipo.** Cuando Sentry u otro servicio de monitorización envía una alerta por webhook, Pioneer pone a un agente a investigar. El agente revisa los registros y el código, y publica en el hilo del equipo lo que ha encontrado y cómo propone arreglarlo. Comentad el informe, acordad la solución y pedidle al agente que la implemente.
+- **Preparar un lanzamiento.** Habla con tu equipo sobre a quién va dirigido el lanzamiento y qué podéis publicar. Pide a los agentes que investiguen a la competencia y preparen borradores de los textos. Después, comenta los borradores en el hilo. Trabaja con tu equipo y los agentes en las aplicaciones de Pioneer que hayas instalado. Esbozad el lanzamiento en una pizarra de Spaces o montad una presentación en Slides para que todo el mundo pueda ver el plan y opinar.
+- **Volver sobre una decisión.** Pregunta por qué elegiste un enfoque. Un agente puede buscar en conversaciones anteriores y apoyarse en los mensajes pertinentes y los archivos enlazados para responder.
+- **Planear un viaje en familia.** Hablad de fechas y destinos en un hilo familiar. Pide a un agente que compare vuelos y hoteles según vuestras preferencias guardadas y repasad las opciones juntos. Cuando os hayáis decidido, pídele al agente que compre los billetes y reserve un hotel. Puede usar sus herramientas, incluido el control del ordenador, para hacer las gestiones en las webs de reservas.
 
 ## Funciones
 
-| Función | Qué permite hacer |
-| --- | --- |
-| **Espacios de trabajo e hilos** | Separa proyectos y grupos. Invita a otras personas, intercambia mensajes y controla el acceso a los espacios de trabajo y a los hilos privados. |
-| **Agentes y delegación** | Configura agentes con nombre, ejecuta tareas en segundo plano y permite que los agentes deleguen trabajo en subagentes. Revisa el progreso y solicita cambios. |
-| **Modelos y entornos de ejecución** | Usa Anthropic, OpenAI, Gemini, OpenRouter, Ollama o un endpoint compatible con OpenAI. Conecta Claude Code o Codex en la máquina donde se ejecuta el gateway. |
-| **Herramientas y skills** | Trabaja con archivos, comandos de shell y la web. Conecta servicios mediante [MCP](https://docs.getpioneer.dev/mcp/overview) y añade instrucciones reutilizables mediante [skills](https://docs.getpioneer.dev/skills/overview). |
-| **Tareas programadas** | Configura tareas puntuales o recurrentes y recibe los resultados en un hilo o en la bandeja de entrada de tareas. |
-| **Permisos** | Elige [Supervised, Auto-accept edits o Full access](https://docs.getpioneer.dev/getting-started/permissions). El gateway aplica las reglas de acceso y las políticas de aprobación de herramientas. |
+<table>
+<tr>
+<td width="100%" valign="middle">
 
-## Trabaja sobre un contexto compartido
+### Trabajar con agentes
 
-La siguiente tarea puede aprovechar lo que resolviste en la anterior. Pioneer indexa el historial de conversaciones, recuerda hechos y decisiones seleccionados y mantiene los archivos vinculados a las tareas que los generaron.
+Invita a tu equipo o a tu familia a un espacio de trabajo compartido. Hablad del trabajo en **Chat**, usa **Ask** para obtener una respuesta rápida o cambia a **Agent** si la tarea requiere herramientas. Podéis seguir hablando mientras el agente trabaja en segundo plano. El resultado llega al mismo hilo para que podáis revisarlo juntos.
 
-Los agentes recuperan el contexto relevante respetando los permisos de los espacios de trabajo y los hilos, dentro de un límite de contexto. El historial y la memoria se almacenan en Pioneer, independientemente del proveedor de modelos.
+[Guía de usuario](https://docs.getpioneer.dev/desktop/account-and-collaboration) · [Modos de conversación](https://docs.getpioneer.dev/desktop/threads) · [Arquitectura](https://docs.getpioneer.dev/architecture/identity-and-authorization)
 
-[Memoria](https://docs.getpioneer.dev/desktop/memory) · [Recuperación de contexto](https://docs.getpioneer.dev/architecture/thread-episodic-context) · [Colaboración](https://docs.getpioneer.dev/desktop/account-and-collaboration)
+</td>
+</tr>
+<tr>
+<td width="100%" valign="middle">
 
-## Primeros pasos
+### Llamadas, dictado, texto
 
-[Descarga Pioneer](https://github.com/pioneerdotai/pioneer/releases) para macOS, Windows o Linux.
+Escribe o dicta mensajes en los hilos. Cuando haya algo que merezca la pena comentar en grupo, inicia una llamada grupal de audio o vídeo en el mismo hilo o únete a ella.
 
-1. Abre la aplicación e inicia el gateway local cuando se te indique, o conéctate a uno existente.
+[Entrada de voz y llamadas](https://docs.getpioneer.dev/desktop/voice-and-calls)
+
+</td>
+</tr>
+<tr>
+<td width="100%" valign="middle">
+
+### Aplicaciones
+
+Adapta Pioneer a tu forma de trabajar. Instala las aplicaciones que necesites y ábrelas en Pioneer. Puedes trabajar a solas o con un agente. También puedes incorporar agentes cuando estés trabajando con tu equipo o tu familia. Organizad un viaje en Sheets y pedid a un agente que compare los costes. O preparad una presentación en Slides y pedidle que esboce unas diapositivas para revisarlas juntos.
+
+[Guía de usuario](https://docs.getpioneer.dev/apps/overview) · [Arquitectura](https://docs.getpioneer.dev/architecture/apps/capabilities) · [Crea tu propia aplicación para Pioneer](https://docs.getpioneer.dev/apps/developing)
+
+</td>
+</tr>
+<tr>
+<td width="100%" valign="middle">
+
+### Agentes y delegación
+
+Asigna una tarea recurrente a un agente con nombre propio. Si el encargo es grande, el agente puede delegar parte del trabajo en subagentes. Abre sus tarjetas de tareas para ver cómo avanzan. Cuando toque revisar un resultado, puedes aceptarlo o pedirle al mismo subagente que lo ajuste.
+
+[Guía de usuario](https://docs.getpioneer.dev/tasks/automation) · [Arquitectura](https://docs.getpioneer.dev/architecture/tasks)
+
+</td>
+</tr>
+<tr>
+<td width="100%" valign="middle">
+
+### Tareas programadas y disparadores
+
+Recibe un resumen de investigación cada lunes o haz que una tarea empiece al terminar otra. Usa un webhook para iniciar una tarea cuando otro servicio notifique un evento. Envía el resultado a un hilo o a tu bandeja de tareas.
+
+[Guía de usuario](https://docs.getpioneer.dev/tasks/scheduling) · [Arquitectura](https://docs.getpioneer.dev/architecture/tasks)
+
+</td>
+</tr>
+<tr>
+<td width="100%" valign="middle">
+
+### Aprovechar el contexto compartido
+
+Pregunta por qué tomaste una decisión y deja que el agente encuentre la conversación original y los archivos relacionados. Guarda las reglas de un proyecto o tus preferencias en la memoria para usarlas en tareas posteriores. Los agentes recuperan la información que necesitan de los hilos a los que tienen acceso. Tu historial y tu memoria se quedan en Pioneer cuando cambias de proveedor de modelos.
+
+[Guía de usuario](https://docs.getpioneer.dev/desktop/memory) · [Arquitectura](https://docs.getpioneer.dev/architecture/thread-episodic-context) · [Arquitectura de la memoria](https://docs.getpioneer.dev/architecture/memory)
+
+</td>
+</tr>
+<tr>
+<td width="100%" valign="middle">
+
+### Modelos y entornos de ejecución de agentes
+
+Para acceder por API, conecta un proveedor como Anthropic, OpenAI, Gemini u OpenRouter, o ejecuta un modelo con Ollama. También puedes usar Claude Code, Codex u OpenCode si están instalados en el equipo que aloja el gateway.
+
+[Guía de usuario](https://docs.getpioneer.dev/providers/overview) · [Arquitectura](https://docs.getpioneer.dev/architecture/cli-runtime) · [Arquitectura de proveedores](https://docs.getpioneer.dev/architecture/providers)
+
+</td>
+</tr>
+<tr>
+<td width="100%" valign="middle">
+
+### Gateways locales y remotos
+
+Inicia un gateway en tu ordenador para trabajar con archivos locales, o ejecútalo en un servidor para que las tareas programadas sigan en marcha aunque cierres el portátil. Cada equipo tiene sus propios archivos y ajustes. Puedes cambiar de gateway desde la misma aplicación de escritorio.
+
+[Guía de usuario](https://docs.getpioneer.dev/desktop/remote-access) · [Arquitectura](https://docs.getpioneer.dev/architecture/gateway)
+
+</td>
+</tr>
+</table>
+
+### Qué más incluye Pioneer
+
+- **[Archivos y adjuntos](https://docs.getpioneer.dev/desktop/artifacts)**: adjunta un archivo o una imagen de tu ordenador, o reutiliza un informe de una tarea anterior. Puedes previsualizar los archivos compatibles y descargar los originales.
+- **[HTML interactivo](https://docs.getpioneer.dev/desktop/tools)**: pide a un agente una calculadora o una lista con filtros que puedas usar en la propia conversación. Podrás volver a abrir el resultado guardado o descargarlo.
+- **[Cuentas y dispositivos](https://docs.getpioneer.dev/desktop/account-and-collaboration)**: usa la misma cuenta del gateway en varios dispositivos. Consulta las sesiones activas y revoca el acceso de los dispositivos que ya no uses.
+- **[Control del ordenador](https://docs.getpioneer.dev/desktop/tools)**: pide a un agente que maneje una aplicación gráfica en el equipo del gateway. Para ello, el gateway necesita tener habilitada esta función y disponer de una sesión de escritorio compatible.
+- **[Permisos](https://docs.getpioneer.dev/getting-started/permissions)**: elige Supervised si quieres revisar las acciones. Según la tarea, también puedes elegir Auto-accept edits o Full access.
+- **[Credenciales](https://docs.getpioneer.dev/providers/overview)**: configura el acceso a los modelos y a MCP en los ajustes de cada conexión. El gateway guarda las claves de API y los secretos de MCP en su almacén de claves.
+- **[Integraciones MCP](https://docs.getpioneer.dev/mcp/connecting)**: configura cada integración una vez en Pioneer. Codex, Claude Code, OpenCode y otros agentes compatibles podrán usarla automáticamente cuando la necesiten.
+- **[Skills](https://docs.getpioneer.dev/skills/installing)**: instala una skill una vez en Pioneer. Cuando la uses en una tarea, Pioneer la configura automáticamente para el agente compatible con el que estés trabajando, como Codex, Claude Code u OpenCode.
+- **[Plugins](https://docs.getpioneer.dev/plugins/overview)**: usa plugins de la comunidad creados según la [especificación Agent Plugins](https://github.com/agentplugins/agent-plugins-spec). Instala cada plugin una vez en Pioneer y selecciónalo cuando lo necesites. Pioneer pone sus skills y herramientas a disposición del agente compatible que se encarga de la tarea.
+- **Y más**: publicamos actualizaciones con regularidad. Consulta el [registro de cambios](https://github.com/pioneerdotai/pioneer/releases) para ver las novedades.
+
+## Instalación
+
+### Aplicación de escritorio para macOS, Windows y Linux
+
+Descarga Pioneer para tu ordenador.
+
+<table>
+  <tr><th>Plataforma</th><th>Intel / AMD (x64)</th><th>ARM64</th></tr>
+  <tr><td><strong>macOS</strong></td><td><a href="https://github.com/pioneerdotai/pioneer/releases/latest/download/Pioneer-x86_64.dmg">DMG</a></td><td><a href="https://github.com/pioneerdotai/pioneer/releases/latest/download/Pioneer-aarch64.dmg">DMG</a></td></tr>
+  <tr><td><strong>Windows</strong></td><td><a href="https://github.com/pioneerdotai/pioneer/releases/latest/download/Pioneer-x86_64.msi">MSI</a> · <a href="https://github.com/pioneerdotai/pioneer/releases/latest/download/Pioneer-x86_64.exe">EXE</a></td><td><a href="https://github.com/pioneerdotai/pioneer/releases/latest/download/Pioneer-aarch64.msi">MSI</a> · <a href="https://github.com/pioneerdotai/pioneer/releases/latest/download/Pioneer-aarch64.exe">EXE</a></td></tr>
+  <tr><td><strong>Linux</strong></td><td><a href="https://github.com/pioneerdotai/pioneer/releases/latest/download/pioneer-linux-x86_64.AppImage">AppImage</a></td><td><a href="https://github.com/pioneerdotai/pioneer/releases/latest/download/pioneer-linux-aarch64.AppImage">AppImage</a></td></tr>
+</table>
+
+También puedes descargarlo desde [getpioneer.dev](https://getpioneer.dev/download) o consultar las versiones en [GitHub Releases](https://github.com/pioneerdotai/pioneer/releases).
+
+#### Después de descargarlo
+
+1. Abre Pioneer y elige **Start local gateway** o conéctate a un Gateway al que ya tengas acceso.
 2. Elige un espacio de trabajo y conecta un proveedor de modelos o un entorno de ejecución de agentes compatible.
-3. Crea un hilo. Invita a otras personas cuando quieras trabajar con ellas.
+3. Abre un hilo. Invita a otras personas si queréis trabajar juntos.
 
-[Inicio rápido](https://docs.getpioneer.dev/getting-started/quickstart) · [Instalación de un gateway remoto](https://docs.getpioneer.dev/getting-started/installation)
+[Instalar la aplicación de escritorio](https://docs.getpioneer.dev/getting-started/installation#local-desktop-install) · [Inicio rápido](https://docs.getpioneer.dev/getting-started/quickstart)
 
-## Cómo funciona
+### Gateway remoto
 
-Pioneer es un workspace de Rust con una aplicación de escritorio nativa basada en GPUI y un gateway que utiliza PostgreSQL. Los clientes se conectan a través de una API JSON-RPC sobre WebSocket.
+Si elegiste **Start local gateway** en Pioneer Desktop, el Gateway ya está instalado en ese ordenador. Salta esta sección.
 
-Los paquetes del gateway incluyen PostgreSQL 19 y pgvector. El gateway crea su directorio de datos al iniciarse por primera vez y lo vuelve a usar tras reinicios y actualizaciones dentro de la misma versión principal de PostgreSQL. Desktop instala el mismo entorno de base de datos para su gateway local.
+Ejecuta el instalador en el ordenador que alojará el Gateway. Instala el comando `pioneer` y configura el Gateway como servicio para el usuario actual.
 
-```mermaid
-flowchart TB
-    subgraph Clients["Clientes"]
-        direction LR
-        Desktop["Aplicación de escritorio<br/>GPUI nativo"]
-        Mobile["Aplicación móvil"]
-        Custom["Clientes personalizados"]
-    end
-
-    Clients <-->|JSON-RPC over WebSocket| Gateway("Gateway de Pioneer<br/>Ordenador local o servidor")
-
-    Gateway <--> Context[("Contexto compartido<br/>Historial, memoria, artefactos")]
-    Gateway <--> Agents["Modelos y entornos<br/>de agentes<br/>Modelos en la nube o locales<br/>Claude Code, Codex"]
-    Gateway <--> Tools["Herramientas e integraciones<br/>Archivos, shell, web<br/>MCP, skills"]
-```
-
-El gateway gestiona el estado y ejecuta llamadas a modelos, entornos CLI, herramientas y tareas programadas. Un gateway remoto utiliza los archivos y el entorno de ejecución de la máquina donde se ejecuta. Una aplicación de escritorio puede conectarse a varios gateways.
-
-[Arquitectura](https://docs.getpioneer.dev/architecture/overview) · [Protocolo](https://docs.getpioneer.dev/protocol/introduction) · [Proveedores](https://docs.getpioneer.dev/providers/overview)
-
-## Compilar desde el código fuente
-
-Instala Rust con [rustup](https://rustup.rs). Consulta [rust-toolchain.toml](./rust-toolchain.toml) para ver la cadena de herramientas y la [guía de contribución](https://docs.getpioneer.dev/contributing) para conocer las dependencias de cada plataforma.
+**macOS y Linux**
 
 ```bash
-git clone https://github.com/pioneerdotai/pioneer.git
-cd pioneer
-cargo build --workspace
+curl -fsSL https://getpioneer.dev/install.sh | bash
 ```
 
-Ejecuta estos comandos en terminales separados:
+**Windows PowerShell**
 
-```bash
-cargo run -p pioneer-gateway
-cargo run -p pioneer-desktop --bin pioneer-app
+```powershell
+iwr -useb https://getpioneer.dev/install.ps1 | iex
 ```
 
-Los informes de errores y las pull requests son bienvenidos. La [documentación](https://docs.getpioneer.dev) incluye la guía de usuario, la configuración y la arquitectura.
+Ejecuta `pioneer status` en el equipo que aloja el Gateway para comprobar el estado del servicio. En Pioneer Desktop, elige **Connect remote** e introduce la dirección del Gateway y un código de activación del dispositivo. Si alguien ya tiene un Gateway en marcha para ti, pídele una invitación.
 
-Pioneer está en desarrollo activo; algunos flujos están incompletos y las API pueden cambiar.
+[Instalar un Gateway remoto](https://docs.getpioneer.dev/getting-started/installation#remote-gateway-install) · [Acceso remoto](https://docs.getpioneer.dev/desktop/remote-access)
 
-[Licencia MIT](./LICENSE)
+## Comunidad y soporte
+
+- Sigue a [@usepioneerai](https://x.com/usepioneerai) para estar al día de las novedades del proyecto.
+- Informa de errores en [GitHub Issues](https://github.com/pioneerdotai/pioneer/issues), propón funciones en [Ideas](https://github.com/pioneerdotai/pioneer/discussions/categories/ideas) o pide ayuda en [Q&A](https://github.com/pioneerdotai/pioneer/discussions/categories/q-a).
+- Si usas Pioneer, [dale una estrella al repositorio](https://github.com/pioneerdotai/pioneer).
+
+## Documentación
+
+- [Instalación](https://docs.getpioneer.dev/getting-started/installation) y [primer arranque](https://docs.getpioneer.dev/getting-started/quickstart)
+- [Acceso remoto](https://docs.getpioneer.dev/desktop/remote-access) y [configuración en el móvil](https://docs.getpioneer.dev/mobile/overview)
+- [Modos de permisos](https://docs.getpioneer.dev/getting-started/permissions)
+- [Conectar modelos y agentes externos](https://docs.getpioneer.dev/providers/overview)
+- [Instalar aplicaciones de Pioneer](https://docs.getpioneer.dev/apps/installing), [conectar herramientas MCP](https://docs.getpioneer.dev/mcp/connecting) e [instalar skills](https://docs.getpioneer.dev/skills/installing)
+
+[Consulta toda la documentación](https://docs.getpioneer.dev)
+
+## Cómo contribuir
+
+Tenemos recursos limitados para revisar y mantener las contribuciones. Si corriges un error, dedica la pull request a un solo problema. Si quieres añadir una función, abre una discusión en la [categoría Ideas de GitHub Discussions](https://github.com/pioneerdotai/pioneer/discussions/categories/ideas) y acuerda el enfoque con el equipo de mantenimiento antes de abrir una pull request.
+
+- Lee [CONTRIBUTING.md](./CONTRIBUTING.md) antes de informar de un error o abrir una pull request.
+- Propón funciones en [Ideas](https://github.com/pioneerdotai/pioneer/discussions/categories/ideas).
+- Para ejecutar Pioneer desde el código fuente, sigue la [guía de configuración del entorno de desarrollo](https://docs.getpioneer.dev/contributing#run-pioneer-locally). En la [vista general de la arquitectura](https://docs.getpioneer.dev/architecture/overview) se explica cómo se relacionan el Gateway y los clientes.
+
+## Seguridad
+
+Informa de vulnerabilidades de forma privada en [security@getpioneer.dev](mailto:security@getpioneer.dev). La [política de seguridad](./SECURITY.md) indica qué información debes incluir.
+
+## Privacidad
+En [Privacidad y telemetría](https://docs.getpioneer.dev/getting-started/privacy-and-telemetry) puedes consultar qué datos envía Pioneer y cómo desactivar la telemetría antes de instalarlo o desde los ajustes de Pioneer Desktop.
+
+## Licencia
+
+El código fuente de este repositorio se distribuye bajo la [licencia MIT](./LICENSE).

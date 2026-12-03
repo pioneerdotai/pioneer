@@ -58,6 +58,17 @@ Invite your teammates or family to a shared workspace. Discuss the work in **Cha
 <tr>
 <td width="100%" valign="middle">
 
+### Calls, dictation, text
+
+Write or dictate messages in threads. When there’s something worth discussing as a group, start or join a group audio or video call in the same thread.
+
+[Voice Input and Calls](https://docs.getpioneer.dev/desktop/voice-and-calls)
+
+</td>
+</tr>
+<tr>
+<td width="100%" valign="middle">
+
 ### Apps
 
 Make Pioneer yours. Install the apps you need and open them in Pioneer. Work on your own or with an agent. If you’re working with your team or family, you can bring agents into that work too. Plan a trip together in Sheets and ask an agent to compare costs, or build a deck in Slides with your team and have an agent draft a few slides for everyone to review.
@@ -127,7 +138,6 @@ Start a gateway on your computer to work with local files, or run it on a server
 
 - **[Files and attachments](https://docs.getpioneer.dev/desktop/artifacts)**: attach a file or image from your computer, or reuse a report from an earlier task. Preview supported files and download the originals.
 - **[Interactive HTML](https://docs.getpioneer.dev/desktop/tools)**: ask an agent for a calculator or a filterable list you can use right in the conversation. Reopen or download the saved result later.
-- **[Dictation](https://docs.getpioneer.dev/desktop/voice-and-calls#dictate-a-message-or-ai-request)**: use the microphone in the composer to speak a message or an agent request when Voice Input is enabled on your gateway.
 - **[Accounts and devices](https://docs.getpioneer.dev/desktop/account-and-collaboration)**: use the same gateway account on multiple devices. Review active sessions and revoke access for a device you no longer use.
 - **[Computer use](https://docs.getpioneer.dev/desktop/tools)**: ask an agent to work in a graphical app on the gateway machine when the gateway has computer use and a compatible desktop session.
 - **[Permissions](https://docs.getpioneer.dev/getting-started/permissions)**: use Supervised when you want to review actions, or choose Auto-accept edits or Full access when the job calls for it.
