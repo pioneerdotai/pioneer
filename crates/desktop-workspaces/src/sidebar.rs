@@ -20,7 +20,12 @@ use pioneer_client::{
 use pioneer_desktop_foundation::{
     ClientBindingRegistrar, ClientBindingRegistration, ClientPublicationSink,
 };
-use std::{collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MainContentView {
     Threads,
@@ -50,6 +55,10 @@ pub(super) struct ThreadSidebarView {
     pub retained_sidebar_rows: HashMap<String, crate::tree_view::SidebarRetainedRow>,
     pub prepared_sidebar: crate::tree_view::SidebarPreparation,
     pub visible_node_count: usize,
+    pub sidebar_list: ListState,
+    pub sidebar_blocks: Rc<Vec<Vec<String>>>,
+    pub collapsed_sections: HashSet<String>,
+    pub sidebar_row_heights: Rc<RefCell<HashMap<String, Pixels>>>,
     owner: SidebarOwner,
     principal_capabilities: pioneer_client::authorization::PrincipalPresentationCapabilities,
 
@@ -139,6 +148,7 @@ impl ThreadSidebarView {
             },
         );
         let tree_changes = cx.observe(&thread_tree_state, |view, _, cx| {
+            view.refresh_sidebar_blocks(cx);
             view.refresh_sidebar_row_tree_presentations(cx);
         });
         let mut view = Self {
@@ -156,6 +166,10 @@ impl ThreadSidebarView {
             retained_sidebar_rows: HashMap::new(),
             prepared_sidebar: Default::default(),
             visible_node_count: 0,
+            sidebar_list: ListState::new(0, ListAlignment::Top, px(240.)),
+            sidebar_blocks: Rc::default(),
+            collapsed_sections: HashSet::new(),
+            sidebar_row_heights: Rc::default(),
             owner: Default::default(),
             principal_capabilities: Default::default(),
             client: config.client,
@@ -281,6 +295,10 @@ impl ThreadSidebarView {
             }
             self.tree_registration.take();
             self.tree_structure.clear();
+            self.sidebar_list.reset(0);
+            self.sidebar_blocks = Rc::default();
+            self.collapsed_sections.clear();
+            self.sidebar_row_heights.borrow_mut().clear();
             self.retained_sidebar_rows.clear();
             self.prepared_sidebar = Default::default();
             self.task_activity_indicators = Rc::default();
@@ -469,13 +487,15 @@ impl ThreadSidebarView {
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.release_bindings();
-        // The retained tree owns its last renderer, including snapshot handles.
-        // Release those captures even if the closed view is still retained.
+        // Release the logical tree even if the closed view is still retained.
         self.thread_tree_state.update(cx, |state, cx| {
             *state = TreeState::new(cx);
         });
         self.tree_structure.clear();
         self.visible_node_count = 0;
+        self.sidebar_list.reset(0);
+        self.sidebar_blocks = Rc::default();
+        self.sidebar_row_heights.borrow_mut().clear();
     }
     fn release_bindings(&mut self) {
         self.rename_thread_lookup.take();
@@ -520,8 +540,18 @@ impl ThreadSidebarView {
     pub fn set_thread_tree_selected_node_id(&mut self, id: Option<String>) {
         self.selected_node = id;
     }
-    pub fn thread_tree_state(&self) -> &Entity<TreeState> {
-        &self.thread_tree_state
+    pub(super) fn set_sidebar_folder_expanded(
+        &mut self,
+        folder: &str,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.thread_folder_expanded
+            .insert(folder.to_owned(), expanded);
+        if let Some(workspace) = self.active_workspace_id() {
+            (self.save_expansion)(workspace, folder, expanded, cx);
+        }
+        self.refresh_sidebar_tree_state(true, false, cx);
     }
     pub fn principal_presentation_capabilities(
         &self,

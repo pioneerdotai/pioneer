@@ -1,13 +1,9 @@
 use crate::sidebar::*;
 use gpui_kit::component::{
-    button::*,
-    list::ListItem,
-    menu::ContextMenuExt,
-    theme::ActiveTheme,
-    tree::{TreeItem, tree},
-    *,
+    button::*, collapsible::Collapsible, list::ListItem, menu::ContextMenuExt, theme::ActiveTheme,
+    tree::TreeItem, *,
 };
-use gpui_kit::{ClickEvent, prelude::*, *};
+use gpui_kit::{ClickEvent, base::LayoutDirection, prelude::*, *};
 use pioneer_client::agents_doc::scope::{self as agents_doc_scope, AgentsDocEditAction};
 use pioneer_client::threads::tree::{self as client_thread_tree, SidebarTreeNodeKey};
 use pioneer_client::workspaces::{ThreadAgentsDocSummary, ThreadFolder};
@@ -42,6 +38,7 @@ pub(super) struct SidebarPreparation {
     can_manage_workspace: bool,
     agents_scope: Option<ThreadAgentsDocEditorScope>,
     rows: Arc<HashMap<String, SidebarThreadRow>>,
+    unread_by_section: HashMap<&'static str, u64>,
     folders: Arc<HashMap<String, ThreadFolder>>,
     summaries: Arc<HashMap<ThreadAgentsDocSummaryKey, ThreadAgentsDocSummary>>,
 }
@@ -93,7 +90,7 @@ actions!(
 #[derive(Clone, PartialEq, Eq)]
 struct SidebarRowInputs {
     depth: usize,
-    section_header_gap: bool,
+    section_collapsed: bool,
     title: Option<String>,
     unread_count: u64,
     can_manage_workspace: bool,
@@ -211,11 +208,6 @@ impl Render for SidebarRowView {
         let can_manage_workspace = self.inputs.can_manage_workspace;
         let root_agents_doc_active = self.inputs.agents_doc_active;
         let root_agents_doc_edit_menu_label = self.inputs.agents_doc_edit_action;
-        if let Some(title) = section_header_title(item_id) {
-            return sidebar_header_row(self.inputs.section_header_gap)
-                .child(sidebar_header_title(title))
-                .into_any_element();
-        }
         match parse_sidebar_tree_node_key(item_id) {
             SidebarTreeNodeKey::ThreadsHeader => {
                 let create_folder_listener =
@@ -239,9 +231,22 @@ impl Render for SidebarRowView {
                     },
                 );
 
-                sidebar_header_row(self.inputs.section_header_gap)
+                let open = !self.inputs.section_collapsed;
+                let toggle_listener =
+                    self.owner
+                        .listener(false, |view, _: &ClickEvent, window, cx| {
+                            view.thread_tree_state
+                                .read(cx)
+                                .focus_handle(cx)
+                                .focus(window, cx);
+                            view.toggle_sidebar_section(
+                                client_thread_tree::SIDEBAR_THREADS_HEADER_NODE_ID,
+                                cx,
+                            );
+                        });
+                sidebar_header_row()
                     .id(format!("thread-tree-root-{item_id}"))
-                    .justify_between()
+                    .when(selected, |header| header.bg(cx.theme().sidebar_accent))
                     .when(can_manage_workspace, |this| {
                         this.on_action(root_edit_agents_doc_action_listener)
                             .on_action(root_remove_agents_doc_action_listener)
@@ -281,24 +286,40 @@ impl Render for SidebarRowView {
                     })
                     .child(sidebar_header_title(
                         t!("sidebar.title.threads").to_string(),
+                        cx,
                     ))
-                    .when(can_manage_workspace, |this| {
-                        this.child(
-                            h_flex().pr_2().items_center().child(
-                                Button::new("create-thread-folder")
-                                    .small()
-                                    .ghost()
-                                    .compact()
-                                    .child(
-                                        Icon::empty()
-                                            .path("icons/folder-plus.svg")
-                                            .size_4()
-                                            .opacity(0.6),
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .when(!open && self.inputs.unread_count > 0, |actions| {
+                                actions.child(sidebar_unread_badge(self.inputs.unread_count, cx))
+                            })
+                            .when(can_manage_workspace, |actions| {
+                                actions.child(
+                                    sidebar_header_action().child(
+                                        Button::new("create-thread-folder")
+                                            .xsmall()
+                                            .ghost()
+                                            .compact()
+                                            .child(sidebar_header_icon(
+                                                Icon::empty().path("icons/folder-plus.svg"),
+                                                cx,
+                                            ))
+                                            .on_click(create_folder_listener),
+                                    ),
+                                )
+                            })
+                            .child(
+                                sidebar_header_action().child(
+                                    sidebar_disclosure_button(
+                                        t!("sidebar.title.threads").to_string(),
+                                        open,
+                                        cx,
                                     )
-                                    .on_click(create_folder_listener),
+                                    .on_click(toggle_listener),
+                                ),
                             ),
-                        )
-                    })
+                    )
                     .into_any_element()
             }
             SidebarTreeNodeKey::Thread(thread_id) => {
@@ -457,24 +478,7 @@ impl Render for SidebarRowView {
                                                     .unwrap()
                                                     .1 = Some(row.unread_count);
                                             }
-                                            this.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .min_w_5()
-                                                    .h_5()
-                                                    .px_1()
-                                                    .rounded_full()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_xs()
-                                                    .bg(cx.theme().muted)
-                                                    .child(
-                                                        div()
-                                                            .opacity(0.8)
-                                                            .child(row.unread_count.to_string()),
-                                                    ),
-                                            )
+                                            this.child(sidebar_unread_badge(row.unread_count, cx))
                                         },
                                     )
                                     .when_some(self.inputs.indicator.clone(), |this, indicator| {
@@ -536,8 +540,7 @@ impl Render for SidebarRowView {
                 let folder_click_listener =
                     self.owner
                         .listener(false, move |view, _: &ClickEvent, _window, cx| {
-                            // Tree owns disclosure and publishes it through
-                            // TreeEvent. This handler only selects the domain node.
+                            // The row shell handles disclosure.
                             view.set_thread_tree_selected_node_id(Some(folder_node_key(
                                 folder_id_for_click.as_str(),
                             )));
@@ -815,35 +818,9 @@ impl ThreadSidebarView {
             tree_structure(&model.items, 0, &mut structure);
             if force_structure || structure != self.tree_structure {
                 self.tree_structure = structure;
-                self.thread_tree_state.update(cx, |state, cx| {
-                    let scroll = state.scroll_handle().0.borrow().base_handle.clone();
-                    let mut offset = scroll.offset();
-                    let scroll_top = -f32::from(offset.y);
-                    let first_visible = (scroll_top / TREE_ROW_HEIGHT_PX) as usize;
-                    let viewport_rows = (f32::from(scroll.bounds().size.height)
-                        / TREE_ROW_HEIGHT_PX)
-                        .ceil() as usize;
-                    let anchors = if !force_structure && scroll_top > 0. {
-                        (first_visible..)
-                            .take(viewport_rows + 1)
-                            .map_while(|index| {
-                                state.entry(index).map(|row| (index, row.item().id.clone()))
-                            })
-                            .collect::<Vec<_>>()
-                    } else {
-                        Vec::new()
-                    };
-                    state.set_items(model.items, cx);
-                    if let Some((before, after)) = anchors
-                        .into_iter()
-                        .find_map(|(before, id)| state.index_of(&id).map(|after| (before, after)))
-                    {
-                        offset.y = px((f32::from(offset.y)
-                            + (before as f32 - after as f32) * TREE_ROW_HEIGHT_PX)
-                            .min(0.));
-                        scroll.set_offset(offset);
-                    }
-                });
+                self.thread_tree_state
+                    .update(cx, |state, cx| state.set_items(model.items, cx));
+                self.refresh_sidebar_blocks(cx);
                 self.sync_sidebar_tree_selection(cx);
             } else if selection_changed {
                 self.sync_sidebar_tree_selection(cx);
@@ -866,18 +843,14 @@ impl ThreadSidebarView {
         self.retained_sidebar_rows
             .retain(|id, _| live_ids.contains(id.as_str()));
         let capabilities = self.principal_presentation_capabilities();
-        // Give every heading the same baseline within its uniform list slot.
-        let has_sections = self
-            .tree_structure
-            .iter()
-            .any(|(id, ..)| is_section_header(id));
         for (node_id, depth, _, _) in &self.tree_structure {
+            if is_section_header(node_id) {
+                continue;
+            }
             let key = parse_sidebar_tree_node_key(node_id);
-            let section_header_gap = has_sections
-                && (is_section_header(node_id) || matches!(key, SidebarTreeNodeKey::ThreadsHeader));
             let mut inputs = SidebarRowInputs {
                 depth: *depth,
-                section_header_gap,
+                section_collapsed: self.collapsed_sections.contains(node_id),
                 title: None,
                 unread_count: 0,
                 can_manage_workspace: false,
@@ -890,6 +863,14 @@ impl ThreadSidebarView {
             };
             match key {
                 SidebarTreeNodeKey::ThreadsHeader => {
+                    if inputs.section_collapsed {
+                        inputs.unread_count = self
+                            .prepared_sidebar
+                            .unread_by_section
+                            .get(client_thread_tree::SIDEBAR_THREADS_HEADER_NODE_ID)
+                            .copied()
+                            .unwrap_or_default();
+                    }
                     inputs.can_manage_workspace = capabilities.can_manage_workspace;
                     if inputs.can_manage_workspace {
                         let summary = self
@@ -1118,6 +1099,285 @@ impl ThreadSidebarView {
             .count();
     }
 
+    pub(super) fn refresh_sidebar_blocks(&mut self, cx: &mut Context<Self>) {
+        let state = self.thread_tree_state.read(cx);
+        let mut blocks: Vec<Vec<String>> = Vec::new();
+        for entry in (0..).map_while(|index| state.entry(index)) {
+            let id = entry.item().id.as_ref();
+            if let Some((section, _)) = id
+                .strip_prefix("section:")
+                .and_then(|id| id.split_once(':'))
+                && let Some(block) = blocks.last_mut()
+                && block[0].strip_prefix("section:") == Some(section)
+            {
+                block.push(id.to_owned());
+            } else {
+                blocks.push(vec![id.to_owned()]);
+            }
+        }
+        let old = &*self.sidebar_blocks;
+        if old == &blocks {
+            return;
+        }
+
+        let top = self.sidebar_list.logical_scroll_top();
+        let heights = self.sidebar_row_heights.borrow();
+        let height = |id: &str| heights.get(id).copied().unwrap_or(px(TREE_ROW_HEIGHT_PX));
+        let viewport = self.sidebar_list.viewport_bounds();
+        // Preserve the first surviving visible row, including a card within
+        // a section whose content just changed.
+        let anchor = old
+            .iter()
+            .enumerate()
+            .skip(top.item_ix)
+            .map_while(|(index, block)| {
+                let offset = if index == top.item_ix {
+                    -top.offset_in_item
+                } else {
+                    self.sidebar_list.bounds_for_item(index)?.top() - viewport.top()
+                };
+                (offset < viewport.size.height).then_some((block, offset))
+            })
+            .find_map(|(block, mut offset)| {
+                block.iter().find_map(|id| {
+                    let row_top = offset;
+                    offset += height(id);
+                    if offset <= px(0.) || row_top >= viewport.size.height {
+                        return None;
+                    }
+                    let (index, new_block) = blocks
+                        .iter()
+                        .enumerate()
+                        .find(|(_, block)| block.contains(id))?;
+                    let row_offset: Pixels = new_block
+                        .iter()
+                        .take_while(|row| *row != id)
+                        .map(|row| height(row))
+                        .sum();
+                    Some(ListOffset {
+                        item_ix: index,
+                        offset_in_item: row_offset - row_top,
+                    })
+                })
+            });
+        drop(heights);
+        let start = old.iter().zip(&blocks).take_while(|(a, b)| a == b).count();
+        let suffix = old[start..]
+            .iter()
+            .rev()
+            .zip(blocks[start..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        // The last activity block has a gap only when another block follows it.
+        let start = start.saturating_sub(1);
+        self.sidebar_list
+            .splice(start..old.len() - suffix, blocks.len() - start - suffix);
+        self.sidebar_list
+            .scroll_to(if top == ListOffset::default() {
+                top
+            } else {
+                anchor.unwrap_or_default()
+            });
+        self.sidebar_blocks = Rc::new(blocks);
+        cx.notify();
+    }
+
+    fn toggle_sidebar_section(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.collapsed_sections.remove(id) {
+            self.collapsed_sections.insert(id.to_owned());
+        }
+        self.refresh_sidebar_tree_state(true, false, cx);
+        cx.notify();
+    }
+
+    fn on_sidebar_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.thread_tree_state.read(cx);
+        let current = state.selected_index();
+        match event.keystroke.key.as_str() {
+            "up" | "down" => {
+                let count = self.visible_node_count;
+                if count == 0 {
+                    return;
+                }
+                let up = event.keystroke.key == "up";
+                let start = current.unwrap_or(if up { 0 } else { count - 1 });
+                let next = (1..=count).find_map(|step| {
+                    let ix = if up {
+                        (start + count - step) % count
+                    } else {
+                        (start + step) % count
+                    };
+                    let entry = state.entry(ix)?;
+                    let id = entry.item().id.as_ref();
+                    (!entry.is_disabled() || is_collapsible_sidebar_header(id))
+                        .then_some((ix, id.to_owned()))
+                });
+                if let Some((ix, id)) = next {
+                    self.thread_tree_state
+                        .update(cx, |state, cx| state.set_selected_index(Some(ix), cx));
+                    self.reveal_sidebar_row(&id);
+                }
+            }
+            key @ ("left" | "right" | "enter") => {
+                let Some(entry) = state.selected_entry() else {
+                    return;
+                };
+                let id = entry.item().id.to_string();
+                let open = if is_collapsible_sidebar_header(&id) {
+                    !self.collapsed_sections.contains(&id)
+                } else {
+                    entry.is_expanded()
+                };
+                let expand = match key {
+                    "enter" => !open,
+                    "right" => !LayoutDirection::global(cx).is_rtl(),
+                    _ => LayoutDirection::global(cx).is_rtl(),
+                };
+                if expand != open && is_collapsible_sidebar_header(&id) {
+                    self.toggle_sidebar_section(&id, cx);
+                    if let Some(ix) = self.thread_tree_state.read(cx).index_of(&id.clone().into()) {
+                        self.thread_tree_state
+                            .update(cx, |state, cx| state.set_selected_index(Some(ix), cx));
+                    }
+                } else if expand != open && entry.is_folder() {
+                    if let SidebarTreeNodeKey::Folder(folder) = parse_sidebar_tree_node_key(&id) {
+                        self.set_sidebar_folder_expanded(folder, expand, cx);
+                        if let Some(ix) = self.thread_tree_state.read(cx).index_of(&id.into()) {
+                            self.thread_tree_state
+                                .update(cx, |state, cx| state.set_selected_index(Some(ix), cx));
+                        }
+                    }
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
+    fn reveal_sidebar_row(&self, id: &str) {
+        let Some((index, block)) = self
+            .sidebar_blocks
+            .iter()
+            .enumerate()
+            .find(|(_, block)| block.iter().any(|row| row == id))
+        else {
+            return;
+        };
+        if block.len() == 1 {
+            self.sidebar_list.scroll_to_reveal_item(index);
+            return;
+        }
+        let heights = self.sidebar_row_heights.borrow();
+        let height = |id: &str| heights.get(id).copied().unwrap_or(px(TREE_ROW_HEIGHT_PX));
+        let offset: Pixels = block
+            .iter()
+            .take_while(|row| row.as_str() != id)
+            .map(|row| height(row))
+            .sum();
+        let top = self.sidebar_list.logical_scroll_top();
+        let viewport = self.sidebar_list.viewport_bounds();
+        let row_top = if top.item_ix == index {
+            Some(offset - top.offset_in_item)
+        } else {
+            self.sidebar_list
+                .bounds_for_item(index)
+                .map(|bounds| bounds.top() - viewport.top() + offset)
+        };
+        if !row_top.is_some_and(|top| top >= px(0.) && top + height(id) <= viewport.size.height) {
+            self.sidebar_list.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: offset,
+            });
+        }
+    }
+
+    fn render_sidebar_row(
+        &self,
+        id: &str,
+        owner: &Entity<Self>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let state = self.thread_tree_state.read(cx);
+        let node: SharedString = id.to_owned().into();
+        let entry = state.index_of(&node).and_then(|ix| state.entry(ix));
+        let selectable = entry.is_some_and(|entry| !entry.is_disabled());
+        let id = id.to_owned();
+        let dynamic = id.starts_with("section:");
+        let item = ListItem::new(format!("thread-tree-row-{id}"))
+            .separator()
+            .py_0()
+            .when(!dynamic, |row| row.h(px(TREE_ROW_HEIGHT_PX)))
+            .map(|row| match parse_sidebar_tree_node_key(&id) {
+                SidebarTreeNodeKey::ThreadsHeader => row.px_0(),
+                _ => row.px_2(),
+            })
+            .when_some(self.retained_sidebar_rows.get(&id), |row, retained| {
+                row.child(retained.view.clone())
+            });
+        div()
+            .id(format!("sidebar-row-{id}"))
+            .relative()
+            .role(Role::TreeItem)
+            .aria_selected(state.selected_item().is_some_and(|item| item.id == node))
+            .when_some(entry.filter(|entry| entry.is_folder()), |row, entry| {
+                row.aria_expanded(entry.is_expanded())
+            })
+            .child(item)
+            .when(dynamic, |row| {
+                let heights = self.sidebar_row_heights.clone();
+                let id = id.clone();
+                row.child(
+                    canvas(
+                        move |bounds, _, _| {
+                            heights.borrow_mut().insert(id.clone(), bounds.size.height);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+            })
+            .when(selectable, |row| {
+                row.on_click(
+                    window.listener_for(owner, move |view, _: &ClickEvent, window, cx| {
+                        view.thread_tree_state
+                            .read(cx)
+                            .focus_handle(cx)
+                            .focus(window, cx);
+                        let node: SharedString = id.clone().into();
+                        let state = view.thread_tree_state.read(cx);
+                        let Some(entry) = state.index_of(&node).and_then(|ix| state.entry(ix))
+                        else {
+                            return;
+                        };
+                        if entry.is_folder()
+                            && let SidebarTreeNodeKey::Folder(folder) =
+                                parse_sidebar_tree_node_key(&id)
+                        {
+                            let expanded = !entry.is_expanded();
+                            view.set_sidebar_folder_expanded(folder, expanded, cx);
+                        }
+                        let ix = view.thread_tree_state.read(cx).index_of(&node);
+                        view.thread_tree_state
+                            .update(cx, |state, cx| state.set_selected_index(ix, cx));
+                    }),
+                )
+            })
+            .into_any_element()
+    }
+
     pub(crate) fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let principal_capabilities = self.principal_presentation_capabilities();
         let can_manage_workspace = principal_capabilities.can_manage_workspace;
@@ -1129,8 +1389,7 @@ impl ThreadSidebarView {
             agents_doc_scope::agents_doc_edit_action(root_agents_doc_summary);
         let root_area_agents_doc_active = root_agents_doc_active;
         let root_area_agents_doc_edit_menu_label = root_agents_doc_edit_menu_label;
-        let root_context_area_top_px = self.visible_node_count as f32 * TREE_ROW_HEIGHT_PX;
-        let tree_state = self.thread_tree_state().clone();
+        let root_context_list = self.sidebar_list.clone();
         let is_new_thread_active = self.main_content_view() == MainContentView::Threads
             && match (
                 self.current_active_thread_id(),
@@ -1143,35 +1402,90 @@ impl ThreadSidebarView {
                 _ => false,
             };
 
-        // The callback only returns a retained handle. Tree still applies
-        // selection/right-click/disabled state to its ListItem shell.
         let row_owner = cx.weak_entity();
-        let tree_view = tree(&tree_state, move |_ix, entry, _selected, _, cx| {
-            let item_id = entry.item().id.as_ref();
-            let row = row_owner.upgrade().and_then(|owner| {
-                owner
-                    .read(cx)
-                    .retained_sidebar_rows
-                    .get(item_id)
-                    .map(|row| row.view.clone())
-            });
-            ListItem::new(format!("thread-tree-row-{item_id}"))
-                .separator()
-                .h(px(TREE_ROW_HEIGHT_PX))
-                .py_0()
-                .map(|item| {
-                    if matches!(
-                        parse_sidebar_tree_node_key(item_id),
-                        SidebarTreeNodeKey::ThreadsHeader
-                    ) || is_section_header(item_id)
-                    {
-                        item.px_0()
-                    } else {
-                        item.px_2()
+        let blocks = self.sidebar_blocks.clone();
+        let focus = self.thread_tree_state.read(cx).focus_handle(cx);
+        let tree_view = div()
+            .id("sidebar-thread-list")
+            .size_full()
+            .role(Role::Tree)
+            .track_focus(&focus)
+            .on_key_down(cx.listener(Self::on_sidebar_key_down))
+            .child(
+                list(self.sidebar_list.clone(), move |index, window, cx| {
+                    let Some(owner) = row_owner.upgrade() else {
+                        return div().into_any_element();
+                    };
+                    let view = owner.read(cx);
+                    let block = &blocks[index];
+                    let id = &block[0];
+                    let gap = index + 1 < blocks.len() && is_section_header(id);
+                    if let Some(title) = section_header_title(id) {
+                        let open = !view.collapsed_sections.contains(id);
+                        let toggle_listener = || {
+                            let section_id = id.clone();
+                            window.listener_for(&owner, move |view, _: &ClickEvent, window, cx| {
+                                view.thread_tree_state
+                                    .read(cx)
+                                    .focus_handle(cx)
+                                    .focus(window, cx);
+                                view.toggle_sidebar_section(&section_id, cx);
+                            })
+                        };
+                        let unread = id
+                            .strip_prefix("section:")
+                            .and_then(|section| {
+                                view.prepared_sidebar.unread_by_section.get(section)
+                            })
+                            .copied()
+                            .unwrap_or_default();
+                        let header = sidebar_header_row()
+                            .id(id.clone())
+                            .when(
+                                view.thread_tree_state
+                                    .read(cx)
+                                    .selected_item()
+                                    .is_some_and(|item| item.id.as_ref() == id.as_str()),
+                                |header| header.bg(cx.theme().sidebar_accent),
+                            )
+                            .child(
+                                sidebar_header_title(title.clone(), cx)
+                                    .id("section-title")
+                                    .flex_1()
+                                    .h_full()
+                                    .flex()
+                                    .items_center(),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .when(!open && unread > 0, |actions| {
+                                        actions.child(sidebar_unread_badge(unread, cx))
+                                    })
+                                    .child(
+                                        sidebar_header_action().child(
+                                            sidebar_disclosure_button(title, open, cx)
+                                                .on_click(toggle_listener()),
+                                        ),
+                                    ),
+                            );
+                        return div()
+                            .when(gap, |this| this.pb_5())
+                            .child(
+                                Collapsible::new()
+                                    .w_full()
+                                    .open(open)
+                                    .child(header)
+                                    .content(v_flex().children(block.iter().skip(1).map(|id| {
+                                        view.render_sidebar_row(id, &owner, window, cx)
+                                    }))),
+                            )
+                            .into_any_element();
                     }
+                    view.render_sidebar_row(id, &owner, window, cx)
                 })
-                .when_some(row, |item, row| item.child(row))
-        });
+                .size_full(),
+            );
 
         v_flex()
             .size_full()
@@ -1179,12 +1493,15 @@ impl ThreadSidebarView {
             .p_0()
             .gap_5()
             .child(
-                v_flex().pt_4().px_2().gap_5().when(!self.independent_selection, |header| {
-                    header.child(div().w_full().child(self.render_workspaces_popover(cx)))
-                }).child(
-                    v_flex()
-                        .gap_2()
-                        .child(
+                v_flex()
+                    .pt_4()
+                    .px_2()
+                    .gap_5()
+                    .when(!self.independent_selection, |header| {
+                        header.child(div().w_full().child(self.render_workspaces_popover(cx)))
+                    })
+                    .child(
+                        v_flex().gap_2().child(
                             Button::new("create-thread-session")
                                 .ghost()
                                 .justify_start()
@@ -1228,7 +1545,7 @@ impl ThreadSidebarView {
                                                 .when(is_new_thread_active, |this| {
                                                     this.opacity(1.0)
                                                 })
-                                                .child(t!("sidebar.action.new_thread").to_string())
+                                                .child(t!("sidebar.action.new_thread").to_string()),
                                         )
                                 })
                                 .on_click(cx.listener(|view, _, window, cx| {
@@ -1236,7 +1553,7 @@ impl ThreadSidebarView {
                                     cx.notify();
                                 })),
                         ),
-                ),
+                    ),
             )
             .child(
                 div().flex_1().min_h_0().w_full().overflow_hidden().child(
@@ -1257,50 +1574,52 @@ impl ThreadSidebarView {
                                 ))
                         })
                         .child(tree_view)
-                        .when(can_manage_workspace, |this| this.child(
-                            div()
-                                .id("thread-tree-root-context-area")
-                                .absolute()
-                                .top(px(root_context_area_top_px))
-                                .bottom(px(0.))
-                                .left(px(0.))
-                                .right(px(0.))
-                                .on_action(cx.listener(
-                                    |view, _: &SidebarRootEditAgentsDoc, window, cx| {
-                                        view.open_root_agents_doc_editor_from_sidebar(window, cx);
-                                        cx.notify();
+                        .map(|this| {
+                            if !can_manage_workspace {
+                                return this.into_any_element();
+                            }
+                            this.on_action(cx.listener(
+                                |view, _: &SidebarRootEditAgentsDoc, window, cx| {
+                                    view.open_root_agents_doc_editor_from_sidebar(window, cx);
+                                    cx.notify();
+                                },
+                            ))
+                            .on_action(cx.listener(
+                                |view, _: &SidebarRootRemoveAgentsDoc, _, cx| {
+                                    view.remove_root_agents_doc_override_from_sidebar(cx);
+                                    cx.notify();
+                                },
+                            ))
+                            .context_menu(move |menu, window, _| {
+                                if let Some(last) = root_context_list.item_count().checked_sub(1)
+                                    && !root_context_list.bounds_for_item(last).is_some_and(
+                                        |bounds| window.mouse_position().y >= bounds.bottom(),
+                                    )
+                                {
+                                    return menu;
+                                }
+                                let menu = menu.menu(
+                                    match root_area_agents_doc_edit_menu_label {
+                                        AgentsDocEditAction::Create => {
+                                            t!("sidebar.contextmenu.folder.create_agents_doc")
+                                        }
+                                        AgentsDocEditAction::Edit => {
+                                            t!("sidebar.contextmenu.folder.edit_agents_doc")
+                                        }
                                     },
-                                ))
-                                .on_action(cx.listener(
-                                    |view, _: &SidebarRootRemoveAgentsDoc, _, cx| {
-                                        view.remove_root_agents_doc_override_from_sidebar(cx);
-                                        cx.notify();
-                                    },
-                                ))
-                                .context_menu(move |menu, _, _| {
-                                    let menu = menu.menu(
-                                        match root_area_agents_doc_edit_menu_label {
-                                            AgentsDocEditAction::Create => {
-                                                t!("sidebar.contextmenu.folder.create_agents_doc")
-                                            }
-                                            AgentsDocEditAction::Edit => {
-                                                t!("sidebar.contextmenu.folder.edit_agents_doc")
-                                            }
-                                        },
-                                        Box::new(SidebarRootEditAgentsDoc),
-                                    );
-                                    if root_area_agents_doc_active {
-                                        menu.menu(
-                                            t!(
-                                                "sidebar.contextmenu.folder.remove_agents_doc_override"
-                                            ),
-                                            Box::new(SidebarRootRemoveAgentsDoc),
-                                        )
-                                    } else {
-                                        menu
-                                    }
-                                }),
-                        )),
+                                    Box::new(SidebarRootEditAgentsDoc),
+                                );
+                                if root_area_agents_doc_active {
+                                    menu.menu(
+                                        t!("sidebar.contextmenu.folder.remove_agents_doc_override"),
+                                        Box::new(SidebarRootRemoveAgentsDoc),
+                                    )
+                                } else {
+                                    menu
+                                }
+                            })
+                            .into_any_element()
+                        }),
                 ),
             )
             .into_any_element()
@@ -1309,6 +1628,7 @@ impl ThreadSidebarView {
     fn prepare_sidebar_rows(&mut self) {
         let Some(input) = &self.input else {
             self.prepared_sidebar.rows = Arc::default();
+            self.prepared_sidebar.unread_by_section.clear();
             self.prepared_sidebar.folders = Arc::default();
             self.prepared_sidebar.summaries = Arc::default();
             return;
@@ -1319,6 +1639,28 @@ impl ThreadSidebarView {
             .iter()
             .map(|entry| (entry.thread_id.as_str(), entry.unread_count))
             .collect::<HashMap<_, _>>();
+        let mut unread_by_section = sidebar_sections(&snapshot.thread_sections)
+            .into_iter()
+            .map(|(section, ids)| {
+                let total = ids
+                    .iter()
+                    .filter_map(|id| snapshot.thread_sections.rows.get(id))
+                    .map(|row| row.unread_count)
+                    .fold(0, u64::saturating_add);
+                (section, total)
+            })
+            .collect::<HashMap<_, _>>();
+        // Count each tree thread directly. Folder badges already include descendants.
+        unread_by_section.insert(
+            client_thread_tree::SIDEBAR_THREADS_HEADER_NODE_ID,
+            snapshot
+                .thread_ids_by_folder_id
+                .values()
+                .flatten()
+                .filter_map(|id| unread_by_thread_id.get(id.as_str()).copied())
+                .fold(0, u64::saturating_add),
+        );
+        self.prepared_sidebar.unread_by_section = unread_by_section;
         self.prepared_sidebar.rows = Arc::new(
             snapshot
                 .threads_by_id
@@ -1395,8 +1737,12 @@ impl ThreadSidebarView {
                     continue;
                 }
                 let header = format!("section:{section}");
+                let collapsed = self.collapsed_sections.contains(&header);
                 items.push(TreeItem::new(header.clone(), "").disabled(true));
                 visible_node_ids.push(header);
+                if collapsed {
+                    continue;
+                }
                 for id in ids {
                     let node = section_thread_key(section, id);
                     items.push(TreeItem::new(node.clone(), ""));
@@ -1404,13 +1750,19 @@ impl ThreadSidebarView {
                 }
             }
         }
-        items.extend(
-            client_model
-                .items
-                .iter()
-                .map(gpui_tree_item_from_sidebar_item),
-        );
-        visible_node_ids.extend(client_model.visible_node_ids);
+        let threads_header = client_thread_tree::SIDEBAR_THREADS_HEADER_NODE_ID;
+        if self.collapsed_sections.contains(threads_header) && !client_model.items.is_empty() {
+            items.push(TreeItem::new(threads_header, "").disabled(true));
+            visible_node_ids.push(threads_header.to_owned());
+        } else {
+            items.extend(
+                client_model
+                    .items
+                    .iter()
+                    .map(gpui_tree_item_from_sidebar_item),
+            );
+            visible_node_ids.extend(client_model.visible_node_ids);
+        }
         SidebarTreeModel {
             items,
             visible_node_ids,
@@ -1556,21 +1908,65 @@ fn sidebar_sections(
     ]
 }
 
-fn sidebar_header_row(with_sections: bool) -> Div {
+fn sidebar_unread_badge(unread: u64, cx: &App) -> Div {
+    div()
+        .flex_shrink_0()
+        .min_w_5()
+        .h_5()
+        .px_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .text_xs()
+        .bg(cx.theme().muted)
+        .child(div().opacity(0.8).child(unread.to_string()))
+}
+
+fn sidebar_header_row() -> Div {
     h_flex()
         .w_full()
         .h(px(TREE_ROW_HEIGHT_PX))
         .items_center()
-        .when(with_sections, |header| header.pt_2())
+        .justify_between()
+        .pl_4()
+        // Match the spinner center: 8 px outer + 8 px inner + 7 px radius.
+        .pr(px(11.))
 }
 
-fn sidebar_header_title(title: String) -> Div {
-    h_flex()
-        .pl_4()
+fn sidebar_header_title(title: String, cx: &App) -> Div {
+    div()
         .text_xs()
         .font_medium()
-        .opacity(0.6)
+        .text_color(cx.theme().muted_foreground)
         .child(title)
+}
+
+fn sidebar_header_action() -> Div {
+    h_flex().size_6().items_center().justify_center()
+}
+
+fn sidebar_header_icon(icon: Icon, cx: &App) -> Icon {
+    icon.size_4().text_color(cx.theme().muted_foreground)
+}
+
+fn sidebar_disclosure_button(title: String, open: bool, cx: &App) -> Button {
+    let chevron = if open {
+        IconName::ChevronUp
+    } else {
+        IconName::ChevronDown
+    };
+    Button::new("toggle-section")
+        .xsmall()
+        .ghost()
+        .compact()
+        .accessibility_label(title)
+        .aria_expanded(open)
+        .child(sidebar_header_icon(Icon::new(chevron), cx))
+}
+
+fn is_collapsible_sidebar_header(id: &str) -> bool {
+    id == client_thread_tree::SIDEBAR_THREADS_HEADER_NODE_ID || is_section_header(id)
 }
 
 fn is_section_header(id: &str) -> bool {

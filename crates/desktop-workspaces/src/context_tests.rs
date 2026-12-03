@@ -112,13 +112,14 @@ fn folder_pointer_and_keyboard_expansion_survives_reconciliation(cx: &mut TestAp
     let folder_id: gpui_kit::SharedString = folder_id.into();
     let child_id: gpui_kit::SharedString =
         pioneer_client::threads::tree::sidebar_folder_node_id("child").into();
-    let position = tree.read_with(cx, |tree, _| {
-        let index = tree.index_of(&folder_id).unwrap();
-        let bounds = tree.scroll_handle().0.borrow().base_handle.bounds();
-        point(
-            bounds.left() + px(70.),
-            bounds.top() + px(index as f32 * 32. + 16.),
-        )
+    let position = sidebar.read_with(cx, |sidebar, _| {
+        let index = sidebar
+            .sidebar_blocks
+            .iter()
+            .position(|block| block.iter().any(|id| id == folder_id.as_ref()))
+            .unwrap();
+        let bounds = sidebar.sidebar_list.bounds_for_item(index).unwrap();
+        point(bounds.left() + px(70.), bounds.top() + px(16.))
     });
     for expanded in [true, false, true, false] {
         let before = saves.borrow().len();

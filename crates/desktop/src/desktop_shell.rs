@@ -1321,7 +1321,7 @@ impl Render for SidebarHostView {
             return v_flex()
                 .size_full()
                 .bg(cx.theme().sidebar)
-                .gap_5()
+                .gap_2()
                 .child(
                     div()
                         .flex_1()
