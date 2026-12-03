@@ -62,7 +62,7 @@ Ladet euer Team oder eure Familie in einen gemeinsamen Arbeitsbereich ein. Bespr
 
 Schreibt oder diktiert Nachrichten in Threads. Wenn ihr etwas in der Runde besprechen wollt, startet im selben Thread einen Gruppenanruf mit Audio oder Video oder nehmt daran teil.
 
-[Spracheingabe und Anrufe](https://docs.getpioneer.dev/desktop/voice-and-calls)
+[Benutzerhandbuch](https://docs.getpioneer.dev/desktop/voice-and-calls) · [Architektur](https://docs.getpioneer.dev/architecture/calls)
 
 </td>
 </tr>

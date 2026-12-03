@@ -62,7 +62,7 @@
 
 Пишите или диктуйте сообщения в ветках. Если что-то стоит обсудить всем вместе, начните групповой аудио- или видеозвонок в той же ветке или присоединитесь к нему.
 
-[Голосовой ввод и звонки](https://docs.getpioneer.dev/desktop/voice-and-calls)
+[Руководство пользователя](https://docs.getpioneer.dev/desktop/voice-and-calls) · [Архитектура](https://docs.getpioneer.dev/architecture/calls)
 
 </td>
 </tr>

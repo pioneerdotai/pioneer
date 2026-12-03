@@ -62,7 +62,7 @@ Pioneer के बिल्ट-इन एजेंट इस्तेमाल �
 
 थ्रेड में मैसेज लिखें या बोलकर दर्ज करें। जब किसी बात पर सबके साथ चर्चा करनी हो, उसी थ्रेड में ग्रुप ऑडियो या वीडियो कॉल शुरू करें या उसमें शामिल हों।
 
-[वॉइस इनपुट और कॉल](https://docs.getpioneer.dev/desktop/voice-and-calls)
+[यूज़र गाइड](https://docs.getpioneer.dev/desktop/voice-and-calls) · [आर्किटेक्चर](https://docs.getpioneer.dev/architecture/calls)
 
 </td>
 </tr>

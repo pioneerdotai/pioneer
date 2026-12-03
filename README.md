@@ -62,7 +62,7 @@ Invite your teammates or family to a shared workspace. Discuss the work in **Cha
 
 Write or dictate messages in threads. When there’s something worth discussing as a group, start or join a group audio or video call in the same thread.
 
-[Voice Input and Calls](https://docs.getpioneer.dev/desktop/voice-and-calls)
+[User Guide](https://docs.getpioneer.dev/desktop/voice-and-calls) · [Architecture](https://docs.getpioneer.dev/architecture/calls)
 
 </td>
 </tr>

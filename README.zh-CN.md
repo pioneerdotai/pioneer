@@ -62,7 +62,7 @@
 
 在会话里打字或用语音输入消息。遇到值得大家一起讨论的事，就在同一个会话里发起或加入多人语音或视频通话。
 
-[语音输入和通话指南](https://docs.getpioneer.dev/desktop/voice-and-calls)
+[用户指南](https://docs.getpioneer.dev/desktop/voice-and-calls) · [架构](https://docs.getpioneer.dev/architecture/calls)
 
 </td>
 </tr>

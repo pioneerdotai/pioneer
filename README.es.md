@@ -62,7 +62,7 @@ Invita a tu equipo o a tu familia a un espacio de trabajo compartido. Hablad del
 
 Escribe o dicta mensajes en los hilos. Cuando haya algo que merezca la pena comentar en grupo, inicia una llamada grupal de audio o vídeo en el mismo hilo o únete a ella.
 
-[Entrada de voz y llamadas](https://docs.getpioneer.dev/desktop/voice-and-calls)
+[Guía de usuario](https://docs.getpioneer.dev/desktop/voice-and-calls) · [Arquitectura](https://docs.getpioneer.dev/architecture/calls)
 
 </td>
 </tr>

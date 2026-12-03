@@ -62,7 +62,7 @@ Invitez votre équipe ou votre famille dans un espace de travail partagé. Discu
 
 Écrivez ou dictez des messages dans les fils. Quand un sujet mérite d’être discuté en groupe, lancez ou rejoignez un appel de groupe en audio ou en vidéo dans le même fil.
 
-[Saisie vocale et appels](https://docs.getpioneer.dev/desktop/voice-and-calls)
+[Guide d'utilisation](https://docs.getpioneer.dev/desktop/voice-and-calls) · [Architecture](https://docs.getpioneer.dev/architecture/calls)
 
 </td>
 </tr>

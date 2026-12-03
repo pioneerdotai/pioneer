@@ -62,7 +62,7 @@ Pioneerの組み込みエージェントのほか、Claude Code、Codex、OpenCo
 
 スレッドでは、手入力でも音声入力でもメッセージを送れます。みんなで話し合いたいことがあれば、同じスレッドでグループ音声通話やグループビデオ通話を始めたり、参加したりできます。
 
-[音声入力と通話の使い方](https://docs.getpioneer.dev/desktop/voice-and-calls)
+[ユーザーガイド](https://docs.getpioneer.dev/desktop/voice-and-calls) · [アーキテクチャ](https://docs.getpioneer.dev/architecture/calls)
 
 </td>
 </tr>
