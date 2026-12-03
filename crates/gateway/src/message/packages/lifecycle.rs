@@ -589,7 +589,21 @@ impl MessageProcessor {
             .ok_or_else(|| plugin_error(request, "apps.registry_installation_changed"))
     }
 
-    async fn mutate_plugin_admitted(
+    fn mutate_plugin_admitted<'a>(
+        &'a self,
+        context: &'a RequestContext,
+        request: &'a RequestId,
+        params: PluginsMutateParams,
+        app_install: Option<Arc<AppInstallAdmission>>,
+        registry_release: Option<(&'a str, &'a AppRegistryRelease)>,
+    ) -> futures_util::future::BoxFuture<'a, Result<PluginsMutationResponse, JsonRpcErrorResponse>>
+    {
+        // Keep package staging and native lifecycle state out of the enclosing
+        // RPC futures, including their debug-build poll and construction frames.
+        Box::pin(self.run_plugin_mutation(context, request, params, app_install, registry_release))
+    }
+
+    async fn run_plugin_mutation(
         &self,
         context: &RequestContext,
         request: &RequestId,
