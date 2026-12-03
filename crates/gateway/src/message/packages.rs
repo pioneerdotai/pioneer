@@ -131,7 +131,7 @@ fn public_description(plan: &PackagePlan) -> Option<String> {
         })
         .filter(|text| !text.trim().is_empty())
 }
-fn diagnostic_affects_status(diagnostic: &PluginDiagnostic) -> bool {
+pub(super) fn diagnostic_affects_status(diagnostic: &PluginDiagnostic) -> bool {
     !matches!(
         diagnostic.code.as_str(),
         "unknown_manifest_field"

@@ -204,6 +204,7 @@ fn installation(
     listing: &Listing,
     identity: &AppRegistryIdentity,
     parents: &[pioneer_crud::PackageRecord],
+    incomplete_components: &std::collections::BTreeSet<String>,
 ) -> AppCatalogInstallation {
     let mut matching = parents
         .iter()
@@ -260,6 +261,16 @@ fn installation(
             target,
             version,
             update_available: compare.is_some_and(|order| order.is_gt()),
+            partial: incomplete_components.contains(&parent.id)
+                || parent
+                    .last_error
+                    .as_deref()
+                    .and_then(|error| serde_json::from_str::<Vec<PluginDiagnostic>>(error).ok())
+                    .is_some_and(|diagnostics| {
+                        diagnostics
+                            .iter()
+                            .any(crate::message::packages::diagnostic_affects_status)
+                    }),
         };
     }
     if !manual {
@@ -350,13 +361,34 @@ impl MessageProcessor {
             {
                 return Err(fail("apps.registry_unavailable"));
             }
+            let slugs: std::collections::BTreeSet<_> =
+                page.apps.iter().map(|listing| &listing.slug).collect();
+            let ids: Vec<_> = parents
+                .iter()
+                .filter(|parent| parent.state == "installed" && slugs.contains(&parent.name))
+                .map(|parent| parent.id.clone())
+                .collect();
+            let incomplete_components = self
+                .crud_store
+                .plugin_components_inventory(&ids)
+                .await
+                .map_err(|_| fail("plugins.inventory_failed"))?
+                .into_iter()
+                .filter(|link| link.status != "installed")
+                .map(|link| link.package_id)
+                .collect();
             let mut apps = Vec::with_capacity(page.apps.len());
             for listing in page.apps {
                 let release = listing
                     .release(registry)
                     .map_err(|_| fail("apps.registry_unavailable"))?;
                 let compatible = architecture().is_ok() && listing.compatible();
-                let installation = installation(&listing, &release.identity, &parents);
+                let installation = installation(
+                    &listing,
+                    &release.identity,
+                    &parents,
+                    &incomplete_components,
+                );
                 let icon_url = registry.icon(&listing);
                 apps.push(AppCatalogEntry {
                     slug: listing.slug,
@@ -418,7 +450,12 @@ impl MessageProcessor {
             .list_package_installations(&workspace, PackageKind::App)
             .await
             .map_err(|_| fail("plugins.inventory_failed"))?;
-        let target = match installation(&listing, &params.release.identity, &parents) {
+        let target = match installation(
+            &listing,
+            &params.release.identity,
+            &parents,
+            &Default::default(),
+        ) {
             AppCatalogInstallation::Available if params.target.is_none() => None,
             AppCatalogInstallation::Manual { target, .. }
             | AppCatalogInstallation::RetainedManual { target, .. }

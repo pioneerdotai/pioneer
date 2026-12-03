@@ -115,6 +115,9 @@ impl PackageCatalogView {
                 view.marketplace.request = None;
                 view.marketplace.changing = false;
                 view.marketplace.error = match result {
+                    Ok(app) if app.status == "partial" => {
+                        Some(t!("marketplace.partial_recovery").to_string())
+                    }
                     Ok(app) if app.state == "installed" => None,
                     Ok(_) => Some(t!("marketplace.interrupted").to_string()),
                     Err(error) => Some(error_label(&error)),
@@ -152,6 +155,7 @@ impl PackageCatalogView {
                 target,
                 version,
                 update_available: true,
+                ..
             } => Some((target.clone(), version.clone(), false)),
             AppCatalogInstallation::Retained { target } => Some((target.clone(), None, false)),
             _ => return,
@@ -343,6 +347,10 @@ impl PackageCatalogView {
             .as_deref()
             .is_some_and(|workspace| self.client.plugins_management_allowed(workspace));
         let pending = self.marketplace.request.is_some() || self.restore_confirmation.is_some();
+        let partial = matches!(
+            app.installation,
+            AppCatalogInstallation::Installed { partial: true, .. }
+        );
         let (open, action, status) = match &app.installation {
             AppCatalogInstallation::Available => (None, Some("marketplace.install"), None),
             AppCatalogInstallation::Manual {
@@ -363,7 +371,11 @@ impl PackageCatalogView {
             } => (
                 Some(target),
                 update_available.then_some("marketplace.update"),
-                Some("marketplace.installed_tab"),
+                Some(if partial {
+                    "marketplace.partial"
+                } else {
+                    "marketplace.installed_tab"
+                }),
             ),
             AppCatalogInstallation::Retained { .. }
             | AppCatalogInstallation::RetainedManual { .. } => (
@@ -461,6 +473,17 @@ impl PackageCatalogView {
                                     app_id: app_id.clone(),
                                 });
                             }
+                        })),
+                )
+            })
+            .when(partial, |row| {
+                row.child(
+                    Button::new(SharedString::from(format!("catalog-recover-{slug}")))
+                        .label(t!("marketplace.open_installed").to_string())
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.marketplace.visible = false;
+                            view.refresh(cx);
+                            cx.notify();
                         })),
                 )
             })

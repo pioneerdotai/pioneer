@@ -541,7 +541,24 @@ impl MessageProcessor {
                                         current.as_deref() == Some(secret.value.as_str())
                                     })
                         });
-                        if changes_oauth {
+                        if changes_oauth
+                            && self
+                                .mcp_service
+                                .oauth()
+                                .has_saved_connection(
+                                    row.id.as_deref().expect("owned native MCP installation"),
+                                )
+                                .await
+                                .map_err(|_| {
+                                    mcp_error(
+                                        Some(request_id.clone()),
+                                        INVALID_REQUEST_CODE,
+                                        MCP_ERROR_INTERNAL,
+                                        "native MCP authorization is unavailable",
+                                        json!({}),
+                                    )
+                                })?
+                        {
                             return Err(mcp_error(
                                 Some(request_id),
                                 INVALID_REQUEST_CODE,

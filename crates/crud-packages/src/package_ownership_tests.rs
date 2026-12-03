@@ -1937,6 +1937,132 @@ fn app_parent(id: &str, workspace: &str) -> crate::PackageRecord {
 }
 
 #[tokio::test]
+async fn marketplace_component_limit_allows_replacement_and_survives_cleanup_resume() {
+    pioneer_postgres_test::with_database(async |fixture| {
+        let workspace = "ws-marketplace-limit";
+        let store = postgres_store_with_workspace(fixture, workspace).await;
+        let id = "Z".repeat(21);
+        store
+            .insert_package_installation(&app_parent(&id, workspace))
+            .await
+            .unwrap();
+        let write = |key: &str, revision| PluginOwnershipWrite {
+            kind: pioneer_protocol::PackageKind::App,
+            plugin_id: id.clone(),
+            expected_revision: revision,
+            member_key: key.to_owned(),
+            member_path: None,
+            package_fingerprint: "fixture".into(),
+            child_id: "C".repeat(21),
+        };
+        for index in 0..256 {
+            store
+                .record_plugin_component_failure(
+                    &write(&format!("tool-{index}"), 1),
+                    "mcp",
+                    "fixture",
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            store
+                .record_plugin_component_failure(&write("overflow", 1), "mcp", "fixture")
+                .await
+                .is_err()
+        );
+        store
+            .settle_plugin_installation(&id, 1, "installed", None)
+            .await
+            .unwrap();
+        let children: Vec<_> = (1..256)
+            .map(|i| format!("tool-{i}"))
+            .chain(std::iter::once("replacement".to_owned()))
+            .map(|key| serde_json::json!({"kind":"mcp","key":key}))
+            .collect();
+        let pending =
+            serde_json::json!({"kind":"update","registry_previous":{},"children":children})
+                .to_string();
+        let active = store
+            .begin_plugin_mutation(workspace, &id, 1, "updating", true, &pending)
+            .await
+            .unwrap();
+        let mut retired = store
+            .list_plugin_components(&id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.member_key == "tool-0")
+            .unwrap();
+        retired.status = "invalid".into();
+        retired.diagnostic = Some("component_retired_from_registry_release".into());
+        store
+            .reconcile_app_components(&id, active.revision, &[retired])
+            .await
+            .unwrap();
+        store
+            .record_plugin_component_failure(
+                &write("replacement", active.revision),
+                "mcp",
+                "fixture",
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.list_plugin_components(&id).await.unwrap().len(), 257);
+        assert!(
+            store
+                .record_plugin_component_failure(
+                    &write("overflow", active.revision),
+                    "mcp",
+                    "fixture"
+                )
+                .await
+                .is_err()
+        );
+
+        let cleanup =
+            serde_json::json!({"kind":"registry_cleanup","children":children}).to_string();
+        let checkpoint = store
+            .resume_plugin_mutation(
+                workspace,
+                &id,
+                active.revision,
+                &pending,
+                &cleanup,
+                "updating",
+            )
+            .await
+            .unwrap();
+        store.interrupt_unfinished_plugins().await.unwrap();
+        let resumed = store
+            .resume_plugin_mutation(
+                workspace,
+                &id,
+                checkpoint.revision,
+                &cleanup,
+                &cleanup,
+                "updating",
+            )
+            .await
+            .unwrap();
+        store
+            .forget_plugin_component(&id, resumed.revision, "mcp", "tool-0")
+            .await
+            .unwrap();
+        store
+            .finish_plugin_mutation(&id, resumed.revision, "installed", None)
+            .await
+            .unwrap();
+        let links = store.list_plugin_components(&id).await.unwrap();
+        assert_eq!(links.len(), 256);
+        assert!(links.iter().any(|link| link.member_key == "replacement"));
+        assert!(!links.iter().any(|link| link.member_key == "tool-0"));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn app_slug_is_workspace_scoped_and_failed_reservation_leaves_no_orphan_parent() {
     pioneer_postgres_test::with_database(async |fixture| {
         use sea_orm::{EntityTrait, Set};

@@ -432,6 +432,8 @@ pub enum AppCatalogInstallation {
         target: AppPreviewTarget,
         version: Option<String>,
         update_available: bool,
+        #[serde(default)]
+        partial: bool,
     },
     Retained {
         target: AppPreviewTarget,

@@ -2306,7 +2306,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     let fixture = tempfile::tempdir().unwrap();
     let mut releases = Vec::new();
     let key = Ed25519KeyPair::from_seed_unchecked(&[72; 32]).unwrap();
-    for version in ["1.0.0", "1.1.0", "1.2.0", "1.3.0"] {
+    for version in ["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0"] {
         let package = fixture.path().join(version);
         std::fs::create_dir(&package).unwrap();
         image::DynamicImage::new_rgba8(1, 1)
@@ -2331,25 +2331,48 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
             format!("---\nname: {member}\ndescription: Sheets fixture member\n---\nUse the Sheets app.\n"),
         )
         .unwrap();
-        if version == "1.3.0" {
-            std::fs::write(
-                package.join("mcp.json"),
-                json!({"mcpServers":{
-                    "sheets-conflict":{"command":"disabled-fixture","disabled":true}
-                }})
-                .to_string(),
-            )
-            .unwrap();
+        let url = if version == "1.0.0" {
+            "https://old-sheets.invalid/mcp"
+        } else {
+            "https://new-sheets.invalid/mcp"
+        };
+        let mut tools = json!({
+            "sheets-settings":{"command":"disabled-fixture","disabled":true,
+                "env":{"TOKEN":"bundled-sheets-token"}},
+            "sheets-http":{"url":url,"disabled":true}
+        });
+        if version == "1.4.0" {
+            tools["sheets-settings"]["startup_timeout_sec"] = json!(9);
         }
-        let mut manifest = json!({
+        if version == "1.0.0" {
+            tools["sheets-obsolete"] = json!({"command":"disabled-fixture","disabled":true});
+        }
+        if version == "1.3.0" {
+            tools["sheets-conflict"] = json!({"command":"disabled-fixture","disabled":true});
+        }
+        if matches!(version, "1.5.0" | "1.6.0") {
+            // Two skills, two ordinary MCP servers, and 252 disabled servers
+            // fill the actual package limit without starting extra processes.
+            for index in 0..252 {
+                let name = if version == "1.6.0" && index == 0 {
+                    "sheets-limit-added".to_owned()
+                } else {
+                    format!("sheets-limit-{index}")
+                };
+                tools[&name] = json!({"command":"disabled-fixture","disabled":true});
+            }
+        }
+        std::fs::write(
+            package.join("mcp.json"),
+            json!({"mcpServers":tools}).to_string(),
+        )
+        .unwrap();
+        let manifest = json!({
             "slug":"sheets", "name":"Sheets", "version":version, "shortDescription":"Sheets fixture",
             "developer":{"name":"Pioneer"}, "icon":{"light":"icon.png", "dark":"icon.png"},
             "runtime":{"environment":"node","cwd":"runtime","command":["node","server.js"],"port":3000,"readiness":{"path":"/"}},
-            "ui":{"path":"/"}, "skills":"skills"
+            "ui":{"path":"/"}, "skills":"skills", "mcp":{"config":"mcp.json"}
         });
-        if version == "1.3.0" {
-            manifest["mcp"] = json!({"config":"mcp.json"});
-        }
         std::fs::write(package.join("app.json"), manifest.to_string()).unwrap();
         let archive = build_test_directory_archive(&package);
         let digest = hex::encode(Sha256::digest(&archive));
@@ -2551,6 +2574,42 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     assert_eq!(wrong.error.message, "apps.registry_verification_failed");
     assert_eq!(archive_requests.load(Ordering::SeqCst), 0);
     wrong_signature.store(false, Ordering::SeqCst);
+    let mcp: pioneer_protocol::McpInstallResponse = serde_json::from_value(
+        app_rpc(
+            &mut harness,
+            methods::MCP_INSTALL,
+            json!({"workspace_id":workspace,
+                "config_json":json!({"mcpServers":{
+                    "sheets-conflict":{"command":"disabled-fixture","disabled":true}
+                }}).to_string()
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        mcp.servers[0].status,
+        pioneer_protocol::McpInstallResultStatus::Installed
+    );
+    latest.store(3, Ordering::SeqCst);
+    let partial: AppItem =
+        serde_json::from_value(install(catalog().await, None).await.unwrap()).unwrap();
+    assert_eq!(partial.state, "installed");
+    assert_eq!(partial.status, "partial");
+    assert!(
+        partial
+            .components
+            .iter()
+            .any(|link| link.member_key == "sheets-conflict" && link.status == "failed")
+    );
+    assert!(matches!(
+        catalog().await.installation,
+        AppCatalogInstallation::Installed { partial: true, .. }
+    ));
+    app_rpc(&mut harness, methods::APPS_REMOVE, json!({
+        "workspace_id":workspace,"app_id":partial.id,"expected_revision":partial.revision,"purge_data":true
+    })).await;
+    latest.store(0, Ordering::SeqCst);
     let first: AppItem = serde_json::from_value(install(app, None).await.unwrap()).unwrap();
     assert_eq!(first.state, "installed");
     let parent = harness
@@ -2600,7 +2659,56 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     )
     .unwrap();
     assert_eq!(configured.auto_unload, Some(false));
-    assert_eq!(configured.components.len(), 2);
+    assert_eq!(configured.components.len(), 5);
+    let override_result: pioneer_protocol::McpInstallResponse = serde_json::from_value(app_rpc(
+        &mut harness, methods::MCP_INSTALL, json!({"workspace_id":workspace,
+            "config_json":json!({"mcpServers":{"sheets-settings":{
+                "command":"disabled-fixture","disabled":true,"env":{"TOKEN":"sheets-user-canary"}
+            }}}).to_string()
+        }),
+    ).await).unwrap();
+    assert_eq!(
+        override_result.servers[0].status,
+        pioneer_protocol::McpInstallResultStatus::Updated
+    );
+    let policy: pioneer_protocol::McpPolicySetResponse = serde_json::from_value(
+        app_rpc(
+            &mut harness,
+            methods::MCP_POLICY_SET,
+            json!({"workspace_id":workspace,"name":"sheets-settings",
+            "enabled":false,"allow_implicit_invocation":true}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(!policy.server.policy.enabled && policy.server.policy.allow_implicit_invocation);
+    let store = harness.crud_store.clone();
+    let tool = |name: &'static str| {
+        let store = store.clone();
+        let workspace = workspace.clone();
+        async move {
+            store
+                .find_mcp_server_installation("workspace", &workspace, name)
+                .await
+                .unwrap()
+        }
+    };
+    let saved_tool = tool("sheets-settings").await.unwrap();
+    let saved_plan = crate::mcp_service::installation_from_record(&saved_tool).unwrap();
+    let pioneer_mcp::McpTransportConfig::Stdio { env, .. } = &saved_plan.transport else {
+        panic!("expected fixture stdio");
+    };
+    let pioneer_mcp::McpConfigValue::SecretRef { ref_id } = &env["TOKEN"] else {
+        panic!("expected native secret reference");
+    };
+    let settings_revision = harness
+        .crud_store
+        .find_package_installation(&first.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    assert!(settings_revision >= configured.revision);
     let data = std::path::Path::new(&parent.data_path).join("saved.txt");
     std::fs::write(&data, "user document").unwrap();
 
@@ -2619,11 +2727,49 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
             expected_revision: item.revision,
         })
     };
-    let updated: AppItem =
-        serde_json::from_value(install(app, target(&first)).await.unwrap()).unwrap();
+    let updated: AppItem = serde_json::from_value(
+        install(
+            app,
+            Some(AppPreviewTarget {
+                app_id: first.id.clone(),
+                expected_revision: settings_revision,
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
     assert_eq!(updated.id, first.id);
     assert_eq!(updated.auto_unload, Some(false));
     assert_eq!(updated.version.as_deref(), Some("1.1.0"));
+    let http = tool("sheets-http").await.unwrap();
+    assert!(!http.enabled && http.secret_refs_json == "[]");
+    assert!(
+        http.transport_json
+            .contains("https://new-sheets.invalid/mcp")
+    );
+    assert_eq!(
+        http.auth_json,
+        serde_json::to_string(&pioneer_mcp::McpAuthConfig::default()).unwrap()
+    );
+    assert!(tool("sheets-obsolete").await.is_none());
+    let independent: pioneer_protocol::McpInstallResponse = serde_json::from_value(
+        app_rpc(
+            &mut harness,
+            methods::MCP_INSTALL,
+            json!({"workspace_id":workspace,
+                "config_json":json!({"mcpServers":{
+                    "sheets-obsolete":{"command":"disabled-independent","disabled":true}
+                }}).to_string()
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        independent.servers[0].status,
+        pioneer_protocol::McpInstallResultStatus::Installed
+    );
 
     latest.store(2, Ordering::SeqCst);
     let rejected = install(catalog().await, target(&updated))
@@ -2643,23 +2789,6 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
 
     // A target accepted and swapped by the package lifecycle fails in the
     // native installer because an unrelated installation owns its MCP name.
-    let mcp: pioneer_protocol::McpInstallResponse = serde_json::from_value(
-        app_rpc(
-            &mut harness,
-            methods::MCP_INSTALL,
-            json!({"workspace_id":workspace,
-                "config_json":json!({"mcpServers":{
-                    "sheets-conflict":{"command":"disabled-fixture","disabled":true}
-                }}).to_string()
-            }),
-        )
-        .await,
-    )
-    .unwrap();
-    assert_eq!(
-        mcp.servers[0].status,
-        pioneer_protocol::McpInstallResultStatus::Installed
-    );
     let before = harness
         .crud_store
         .find_package_installation(&first.id)
@@ -2758,7 +2887,9 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
             "children":[
                 {"kind":"skill","key":"new-cell","id":new_cell_id},
                 {"kind":"skill","key":"sheets","id":before_links.iter().find(|link| link.member_key=="sheets").unwrap().skill_id},
-                {"kind":"mcp","key":"sheets-conflict","id":pioneer_protocol::generate_id(21)}
+                {"kind":"mcp","key":"sheets-conflict","id":pioneer_protocol::generate_id(21)},
+                {"kind":"mcp","key":"sheets-settings","id":before_links.iter().find(|link| link.member_key=="sheets-settings").unwrap().mcp_installation_id},
+                {"kind":"mcp","key":"sheets-http","id":before_links.iter().find(|link| link.member_key=="sheets-http").unwrap().mcp_installation_id}
             ],
             "source_upload_id":"interrupted-fixture",
             "registry_origin":catalog().await.release.identity,
@@ -2836,6 +2967,20 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     app_rpc(&mut harness, methods::APPS_REMOVE, json!({
         "workspace_id":workspace, "app_id":updated.id, "expected_revision":updated.revision, "purge_data":false,
     })).await;
+    let removed_tool = tool("sheets-settings").await.unwrap();
+    assert_eq!(removed_tool.id, saved_tool.id);
+    assert_eq!(removed_tool.transport_json, saved_tool.transport_json);
+    assert!(!removed_tool.enabled && removed_tool.allow_implicit_invocation);
+    assert!(
+        !harness
+            .crud_store
+            .plugin_child_available("mcp", removed_tool.id.as_deref().unwrap(), &workspace,)
+            .await
+            .unwrap()
+    );
+    // The verified authored MCP configuration still matches even though the
+    // Store offers a different app archive after removal.
+    latest.store(4, Ordering::SeqCst);
     let retained = catalog().await;
     let AppCatalogInstallation::Retained {
         target: retained_target,
@@ -2862,15 +3007,53 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     .unwrap();
     assert_eq!(restored.id, first.id);
     assert_eq!(restored.state, "installed");
+    assert_eq!(restored.version.as_deref(), Some("1.4.0"));
     assert_eq!(restored.auto_unload, Some(false));
-    assert_eq!(restored.components.len(), 2);
-    assert!(restored.components[0].skill_id.is_some());
+    assert_eq!(restored.components.len(), 4);
+    assert!(
+        restored
+            .components
+            .iter()
+            .any(|component| component.skill_id.is_some())
+    );
+    let restored_tool = tool("sheets-settings").await.unwrap();
+    assert_eq!(restored_tool.id, saved_tool.id);
+    assert_eq!(restored_tool.transport_json, saved_tool.transport_json);
+    assert_eq!(restored_tool.secret_refs_json, saved_tool.secret_refs_json);
+    assert!(!restored_tool.enabled && restored_tool.allow_implicit_invocation);
+    assert_eq!(
+        harness
+            .processor
+            .gateway_secrets
+            .get_mcp_secret(ref_id)
+            .unwrap()
+            .as_deref(),
+        Some("sheets-user-canary")
+    );
     assert_eq!(std::fs::read_to_string(&data).unwrap(), "user document");
 
     app_rpc(&mut harness, methods::APPS_REMOVE, json!({
         "workspace_id":workspace, "app_id":restored.id, "expected_revision":restored.revision, "purge_data":true,
     })).await;
     assert!(!data.exists());
+    assert!(tool("sheets-settings").await.is_none());
+    assert!(
+        harness
+            .processor
+            .gateway_secrets
+            .get_mcp_secret(ref_id)
+            .unwrap()
+            .is_none()
+    );
+    app_rpc(
+        &mut harness,
+        methods::MCP_UNINSTALL,
+        json!({
+            "workspace_id":workspace, "name":"sheets-obsolete", "scope_kind":"workspace"
+        }),
+    )
+    .await;
+    latest.store(1, Ordering::SeqCst);
     async fn install_manual(
         harness: &mut CliRuntimeSecurityHarness,
         workspace: &str,
@@ -3044,5 +3227,28 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     assert_eq!(transitioned.id, active_manual.id);
     assert_eq!(transitioned.version.as_deref(), Some("1.1.0"));
     assert_eq!(std::fs::read_to_string(data).unwrap(), "another document");
+    latest.store(5, Ordering::SeqCst);
+    let at_limit: AppItem =
+        serde_json::from_value(install(catalog().await, target(&transitioned)).await.unwrap()).unwrap();
+    assert_eq!(at_limit.status, "installed");
+    assert_eq!(at_limit.components.len(), 256);
+    let retiring = tool("sheets-limit-0").await.unwrap();
+    latest.store(6, Ordering::SeqCst);
+    let replaced: AppItem =
+        serde_json::from_value(install(catalog().await, target(&at_limit)).await.unwrap()).unwrap();
+    assert_eq!(replaced.status, "installed");
+    assert_eq!(replaced.version.as_deref(), Some("1.6.0"));
+    assert_eq!(replaced.components.len(), 256);
+    assert!(replaced.components.iter().any(|link| link.member_key == "sheets-limit-added"));
+    assert!(tool("sheets-limit-0").await.is_none());
+    let reclaimed: pioneer_protocol::McpInstallResponse = serde_json::from_value(app_rpc(
+        &mut harness, methods::MCP_INSTALL, json!({"workspace_id":workspace,
+            "config_json":json!({"mcpServers":{
+                "sheets-limit-0":{"command":"disabled-independent","disabled":true}
+            }}).to_string()
+        }),
+    ).await).unwrap();
+    assert_eq!(reclaimed.servers[0].status, pioneer_protocol::McpInstallResultStatus::Installed);
+    assert_ne!(tool("sheets-limit-0").await.unwrap().id, retiring.id);
     server.abort();
 }

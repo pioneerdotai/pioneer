@@ -104,6 +104,10 @@
         {
           "type": "object",
           "properties": {
+            "partial": {
+              "type": "boolean",
+              "default": false
+            },
             "state": {
               "type": "string",
               "const": "installed"
