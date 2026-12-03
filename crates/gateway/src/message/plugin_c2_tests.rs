@@ -2302,6 +2302,27 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    async fn marketplace_fixture_rpc(
+        harness: &mut CliRuntimeSecurityHarness,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        let id = pioneer_protocol::generate_id(21);
+        let payload = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string();
+        let processor = harness.processor.clone();
+        let connection = harness.connection_id;
+        // Poll the RPC as its own runtime task, just as the WebSocket does.
+        // The fixture itself holds several earlier RPC results and plans.
+        tokio::spawn(async move {
+            processor
+                .process_request_for_connection(connection, &payload)
+                .await;
+        })
+        .await
+        .unwrap();
+        recv_response_by_id(&mut harness.rx, &id).await.result
+    }
+
     let mut harness = setup_cli_runtime_security_harness(None).await;
     let fixture = tempfile::tempdir().unwrap();
     let mut releases = Vec::new();
@@ -2577,7 +2598,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     assert_eq!(archive_requests.load(Ordering::SeqCst), 0);
     wrong_signature.store(false, Ordering::SeqCst);
     let mcp: pioneer_protocol::McpInstallResponse = serde_json::from_value(
-        app_rpc(
+        marketplace_fixture_rpc(
             &mut harness,
             methods::MCP_INSTALL,
             json!({"workspace_id":workspace,
@@ -2608,7 +2629,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         catalog().await.installation,
         AppCatalogInstallation::Installed { partial: true, .. }
     ));
-    app_rpc(&mut harness, methods::APPS_REMOVE, json!({
+    marketplace_fixture_rpc(&mut harness, methods::APPS_REMOVE, json!({
         "workspace_id":workspace,"app_id":partial.id,"expected_revision":partial.revision,"purge_data":true
     })).await;
     latest.store(0, Ordering::SeqCst);
@@ -2632,7 +2653,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         .seed_ready_for_app_test(&parent, Some(address))
         .await;
     let opened: pioneer_protocol::AppViewBootstrap = serde_json::from_value(
-        app_rpc(
+        marketplace_fixture_rpc(
             &mut harness,
             methods::APPS_OPEN_VIEW,
             json!({"workspace_id":workspace,"app_id":first.id}),
@@ -2642,14 +2663,14 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     .unwrap();
     assert_eq!(opened.execution_id, execution);
     assert_eq!(opened.package_revision, first.revision);
-    app_rpc(
+    marketplace_fixture_rpc(
         &mut harness,
         methods::APPS_CLOSE_VIEW,
         json!({"relative_url":opened.relative_url}),
     )
     .await;
     let configured: AppItem = serde_json::from_value(
-        app_rpc(
+        marketplace_fixture_rpc(
             &mut harness,
             methods::APPS_SET_ENABLED,
             json!({
@@ -2662,7 +2683,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     .unwrap();
     assert_eq!(configured.auto_unload, Some(false));
     assert_eq!(configured.components.len(), 5);
-    let override_result: pioneer_protocol::McpInstallResponse = serde_json::from_value(app_rpc(
+    let override_result: pioneer_protocol::McpInstallResponse = serde_json::from_value(marketplace_fixture_rpc(
         &mut harness, methods::MCP_INSTALL, json!({"workspace_id":workspace,
             "config_json":json!({"mcpServers":{"sheets-settings":{
                 "command":"disabled-fixture","disabled":true,"env":{"TOKEN":"sheets-user-canary"}
@@ -2674,7 +2695,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         pioneer_protocol::McpInstallResultStatus::Updated
     );
     let policy: pioneer_protocol::McpPolicySetResponse = serde_json::from_value(
-        app_rpc(
+        marketplace_fixture_rpc(
             &mut harness,
             methods::MCP_POLICY_SET,
             json!({"workspace_id":workspace,"name":"sheets-settings",
@@ -2756,7 +2777,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     );
     assert!(tool("sheets-obsolete").await.is_none());
     let independent: pioneer_protocol::McpInstallResponse = serde_json::from_value(
-        app_rpc(
+        marketplace_fixture_rpc(
             &mut harness,
             methods::MCP_INSTALL,
             json!({"workspace_id":workspace,
@@ -2779,7 +2800,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         .unwrap_err();
     assert_eq!(rejected.error.message, "apps.registry_verification_failed");
     let working: AppItem = serde_json::from_value(
-        app_rpc(
+        marketplace_fixture_rpc(
             &mut harness,
             methods::APPS_DETAILS,
             json!({"workspace_id":workspace,"app_id":updated.id}),
@@ -2944,7 +2965,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         .seed_ready_for_app_test(&recovered, Some(address))
         .await;
     let opened: pioneer_protocol::AppViewBootstrap = serde_json::from_value(
-        app_rpc(
+        marketplace_fixture_rpc(
             &mut harness,
             methods::APPS_OPEN_VIEW,
             json!({"workspace_id":workspace,"app_id":recovered.id}),
@@ -2954,7 +2975,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     .unwrap();
     assert_eq!(opened.execution_id, execution);
     assert_eq!(opened.package_revision, recovered.revision);
-    app_rpc(
+    marketplace_fixture_rpc(
         &mut harness,
         methods::APPS_CLOSE_VIEW,
         json!({"relative_url":opened.relative_url}),
@@ -2966,7 +2987,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     };
 
     latest.store(1, Ordering::SeqCst);
-    app_rpc(&mut harness, methods::APPS_REMOVE, json!({
+    marketplace_fixture_rpc(&mut harness, methods::APPS_REMOVE, json!({
         "workspace_id":workspace, "app_id":updated.id, "expected_revision":updated.revision, "purge_data":false,
     })).await;
     let removed_tool = tool("sheets-settings").await.unwrap();
@@ -3034,7 +3055,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     );
     assert_eq!(std::fs::read_to_string(&data).unwrap(), "user document");
 
-    app_rpc(&mut harness, methods::APPS_REMOVE, json!({
+    marketplace_fixture_rpc(&mut harness, methods::APPS_REMOVE, json!({
         "workspace_id":workspace, "app_id":restored.id, "expected_revision":restored.revision, "purge_data":true,
     })).await;
     assert!(!data.exists());
@@ -3047,7 +3068,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
             .unwrap()
             .is_none()
     );
-    app_rpc(
+    marketplace_fixture_rpc(
         &mut harness,
         methods::MCP_UNINSTALL,
         json!({
@@ -3073,7 +3094,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         )
         .await;
         let preview: pioneer_protocol::AppsPreviewResponse = serde_json::from_value(
-            app_rpc(
+            marketplace_fixture_rpc(
                 harness,
                 methods::APPS_PREVIEW,
                 json!({"workspace_id":workspace,"upload_id":upload}),
@@ -3081,7 +3102,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
             .await,
         )
         .unwrap();
-        serde_json::from_value(app_rpc(harness, methods::APPS_INSTALL, json!({
+        serde_json::from_value(marketplace_fixture_rpc(harness, methods::APPS_INSTALL, json!({
         "workspace_id":workspace, "upload_id":upload, "expected_fingerprint":preview.fingerprint,
     })).await).unwrap()
     }
@@ -3117,7 +3138,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     assert_eq!(recovered_manual.app_registry_origin_json, None);
     assert_eq!(std::fs::read_to_string(&data).unwrap(), "manual document");
 
-    app_rpc(
+    marketplace_fixture_rpc(
         &mut harness,
         methods::APPS_REMOVE,
         json!({
@@ -3165,7 +3186,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     let refused = install(catalog().await, still_removing).await.unwrap_err();
     assert_eq!(refused.error.message, "apps.registry_installation_changed");
     // Resume removal, then use only the catalog target and explicit consent.
-    let removal: pioneer_protocol::AppsMutationResponse = serde_json::from_value(app_rpc(
+    let removal: pioneer_protocol::AppsMutationResponse = serde_json::from_value(marketplace_fixture_rpc(
         &mut harness, methods::APPS_CONTINUE,
         json!({"workspace_id":workspace,"app_id":manual.id,"expected_revision":removal.revision}),
     ).await).unwrap();
@@ -3202,7 +3223,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
             ..
         }
     ));
-    app_rpc(
+    marketplace_fixture_rpc(
         &mut harness,
         methods::APPS_REMOVE,
         json!({
@@ -3274,7 +3295,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     );
     assert!(tool("sheets-limit-0").await.is_none());
     let reclaimed: pioneer_protocol::McpInstallResponse = serde_json::from_value(
-        app_rpc(
+        marketplace_fixture_rpc(
             &mut harness,
             methods::MCP_INSTALL,
             json!({"workspace_id":workspace,
