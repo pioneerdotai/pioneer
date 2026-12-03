@@ -506,7 +506,7 @@ impl MessageProcessor {
             .await?;
         let result = async {
             self.plugin_admit(context, id, &workspace, true).await?;
-            self.install_registry_upload(
+            Box::pin(self.install_registry_upload(
                 context,
                 id,
                 &workspace,
@@ -515,7 +515,7 @@ impl MessageProcessor {
                 &params.release,
                 target,
                 params.confirm_component_changes,
-            )
+            ))
             .await
         }
         .await;

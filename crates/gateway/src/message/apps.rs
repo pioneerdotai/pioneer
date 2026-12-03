@@ -48,7 +48,7 @@ impl MessageProcessor {
             request.method.as_str(),
             methods::APPS_CATALOG | methods::APPS_CATALOG_INSTALL
         ) {
-            self.app_marketplace_request(context, request).await;
+            Box::pin(self.app_marketplace_request(context, request)).await;
             return;
         }
         if architecture().is_err()

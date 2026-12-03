@@ -2509,7 +2509,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let registry = Registry::from_base(&format!("http://{address}/apps/")).unwrap();
+    let registry = Arc::new(Registry::from_base(&format!("http://{address}/apps/")).unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let connection = harness
         .processor
@@ -2519,30 +2519,38 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         .unwrap();
     let workspace = harness.workspace_id.clone();
     async fn request(
-        processor: &MessageProcessor,
-        registry: &Registry,
+        processor: &Arc<MessageProcessor>,
+        registry: &Arc<Registry>,
         connection: &crate::request_context::ConnectionContext,
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, JsonRpcErrorResponse> {
-        let id = RequestId::new(pioneer_protocol::generate_id(21)).unwrap();
-        let context = crate::request_context::RequestContext::new(
-            connection,
-            Some(id.clone()),
-            crate::request_context::CanonicalMethod::rpc(method),
-        );
-        let request = JsonRpcRequest {
-            jsonrpc: "2.0".into(),
-            id,
-            method: method.into(),
-            params: Some(params),
-        };
-        processor
-            .authorize_normal_request(&context, &request)
-            .await?;
-        processor
-            .app_marketplace_result(&context, &request, registry)
-            .await
+        let processor = processor.clone();
+        let registry = registry.clone();
+        let connection = connection.clone();
+        let method = method.to_owned();
+        tokio::spawn(async move {
+            let id = RequestId::new(pioneer_protocol::generate_id(21)).unwrap();
+            let context = crate::request_context::RequestContext::new(
+                &connection,
+                Some(id.clone()),
+                crate::request_context::CanonicalMethod::rpc(&method),
+            );
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id,
+                method,
+                params: Some(params),
+            };
+            processor
+                .authorize_normal_request(&context, &request)
+                .await?;
+            processor
+                .app_marketplace_result(&context, &request, &registry)
+                .await
+        })
+        .await
+        .unwrap()
     }
     let processor = harness.processor.clone();
     let catalog = || async {
@@ -3082,17 +3090,30 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         workspace: &str,
         archive: Vec<u8>,
     ) -> AppItem {
-        let upload = create_finalized_archive_upload_with_purpose(
-            &harness.processor,
+        let processor = harness.processor.clone();
+        let connection = harness.connection_id;
+        let workspace_id = workspace.to_owned();
+        let mut rx = std::mem::replace(
             &mut harness.rx,
-            harness.connection_id,
-            workspace,
-            archive,
-            "local-sheets.tar.gz".into(),
-            "sheets",
-            pioneer_protocol::SkillUploadPurpose::App,
-        )
-        .await;
+            crate::session::test_support::outbound_channel(1).1,
+        );
+        let (upload, rx) = tokio::spawn(async move {
+            let upload = create_finalized_archive_upload_with_purpose(
+                &processor,
+                &mut rx,
+                connection,
+                &workspace_id,
+                archive,
+                "local-sheets.tar.gz".into(),
+                "sheets",
+                pioneer_protocol::SkillUploadPurpose::App,
+            )
+            .await;
+            (upload, rx)
+        })
+        .await
+        .unwrap();
+        harness.rx = rx;
         let preview: pioneer_protocol::AppsPreviewResponse = serde_json::from_value(
             marketplace_fixture_rpc(
                 harness,
