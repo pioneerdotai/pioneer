@@ -238,7 +238,7 @@ async fn io_scoped_repair_completion_is_durable_across_restart() {
 #[tokio::test]
 async fn io_resync_keeps_frontier_and_late_producer() {
     pioneer_postgres_test::with_database(async |database| {
-        use pioneer_entity::html_preview_io_work as work;
+
         let f = fixture(database).await;
         let metadata = r#"{"htmlTool":{"retention":"released","releasedCopies":["x"]}}"#;
         for id in ["a", "b", "c"] {
@@ -303,7 +303,6 @@ async fn io_resync_keeps_frontier_and_late_producer() {
 #[tokio::test]
 async fn io_scoped_repair_only_enqueues_real_copies() {
     pioneer_postgres_test::with_database(async |database| {
-        use pioneer_entity::html_preview_io_work as work;
         let f = fixture(database).await;
         io_copy_source(
             &f,
@@ -416,7 +415,6 @@ async fn io_poison_quarantine_does_not_block_later_work_and_unknown_outcome_is_d
 
 #[tokio::test]
 async fn io_witness_zero_cas_corrupt_expired_and_unavailable_are_distinct() {
-    use pioneer_entity::html_preview_io_work as work;
     for mode in [
         "corrupt",
         "empty-unit",
@@ -673,7 +671,6 @@ async fn io_witness_zero_cas_corrupt_expired_and_unavailable_are_distinct() {
 #[tokio::test]
 async fn io_repair_updates_workspace_and_reopens_quarantine_without_losing_active_claim() {
     pioneer_postgres_test::with_database(async |database| {
-        use pioneer_entity::html_preview_io_work as work;
         let f = fixture(database).await;
         f.sql("UPDATE html_preview_io_work SET state='done',due_at=NULL,seed_version=1")
             .await;
@@ -709,7 +706,6 @@ async fn io_repair_updates_workspace_and_reopens_quarantine_without_losing_activ
 
 #[tokio::test]
 async fn io_copy_cleanup_refuses_case_insensitive_match_after_cooperative_resync() {
-    use pioneer_entity::html_preview_io_work as work;
     for claimed in [true, false] {
         pioneer_postgres_test::with_database(async |database| {
             let f = fixture(database).await;
@@ -983,7 +979,6 @@ async fn io_long_source_locator_seed_and_claim_are_lossless_and_collision_checke
 #[tokio::test]
 async fn io_witness_repair_ignores_verified_and_expired_history() {
     pioneer_postgres_test::with_database(async |database| {
-        use pioneer_entity::html_preview_io_work as work;
         let f = fixture(database).await;
         for (id, expired, hash) in [
             ("pending", false, None),
@@ -1257,7 +1252,7 @@ async fn io_lost_source_ack_response_recovers_newer_request_after_restart() {
 #[tokio::test]
 async fn io_repair_revision_and_frontier_capture_the_same_committed_request() {
     pioneer_postgres_test::with_database(async |database| {
-        use pioneer_entity::html_preview_io_work as work;
+
         let f = fixture(database).await;
         f.sql("UPDATE html_preview_io_work SET state='done',due_at=NULL,seed_version=1 WHERE family='seed_witness'").await;
         let metadata = r#"{"htmlTool":{"retention":"released","releasedCopies":["x"]}}"#;

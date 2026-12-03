@@ -471,7 +471,6 @@ async fn idle_cleanup_uses_maintenance_reader_and_releases_capacity_before_proce
     use pioneer_postgres_pools::{
         PostgresDatabase, PostgresReadClass, PostgresReadEvent, PostgresWriteExecutor,
     };
-    let temp = tempfile::tempdir().unwrap();
     let postgres_fixture = pioneer_postgres_test::scoped_database().await.unwrap();
     let (_, _, workspace) = setup_postgres_workspace_manager(&postgres_fixture).await;
     let writer = postgres_fixture.connect_with_limit(1).await.unwrap();

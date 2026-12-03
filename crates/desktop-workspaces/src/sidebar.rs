@@ -6,7 +6,7 @@ pub(super) use pioneer_client::{
     agents_doc::scope::{
         AgentsDocEditorScope as ThreadAgentsDocEditorScope, ThreadAgentsDocSummaryKey,
     },
-    threads::{coordinator::ThreadCoordinator, title::thread_display_title},
+    threads::title::thread_display_title,
 };
 use pioneer_client::{
     core::{ClientCore, ClientScope},
@@ -570,9 +570,6 @@ impl ThreadSidebarView {
                 .authorization_snapshot(self.active_workspace_id(), Some(id))
                 .and_then(|snapshot| snapshot.thread)
                 .is_some_and(|thread| thread.capabilities.can_manage)
-    }
-    pub fn thread_coordinator(&self, id: &str) -> Option<Arc<ThreadCoordinator>> {
-        self.client.thread_coordinator_snapshot(id)
     }
     pub fn thread_folder(&self, id: &str) -> Option<&ThreadFolder> {
         self.input.as_ref()?.snapshot().folders_by_id.get(id)

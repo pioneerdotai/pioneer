@@ -6,10 +6,10 @@ use canonical_fixture::HistoryFixture;
 use pioneer_protocol::{
     AgentMessagePhase, ItemCompletedNotification, ItemStartedNotification, SandboxMode,
     SystemEventLevel, TaskComposerWork, TaskMetadata, Thread, ThreadMode, ThreadOriginKind,
-    ThreadSidebarVisibility, ThreadStatus, Turn, TurnCompletedNotification, TurnFailedNotification,
-    TurnItem, TurnKind, TurnOrigin, TurnStartParams, TurnStatus,
+    ThreadSidebarVisibility, ThreadStatus, Turn, TurnCompletedNotification, TurnItem, TurnKind,
+    TurnOrigin, TurnStartParams, TurnStatus,
 };
-use sea_orm::{ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 
 const START_AT: i64 = 1_900_000_000;
 

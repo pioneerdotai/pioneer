@@ -1,7 +1,7 @@
 use pioneer_crud::CrudStore;
 use pioneer_postgres_pools::PostgresDatabase;
 use pioneer_postgres_test::{TestDatabase, with_database};
-use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
+use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
 async fn open(fixture: &TestDatabase) -> CrudStore {
     CrudStore::new(PostgresDatabase::new(

@@ -13,15 +13,10 @@ use pioneer_crud_execution::agent_identity::{
 use pioneer_crud_execution::canonical_id::canonical_agent_id;
 use pioneer_crud_execution::time::utc_now;
 use pioneer_entity::agent_action;
-use pioneer_entity::task_occurrence_contract;
 use pioneer_postgres_test::TestDatabase;
 use pioneer_protocol::{AgentIdentityId, AgentIdentitySourceKind};
-use sea_orm::{ActiveModelTrait, PaginatorTrait};
-use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, ExprTrait, FromQueryResult, QueryFilter, QueryOrder,
-    QuerySelect, TransactionTrait, TryGetable,
-};
-use sha2::{Digest, Sha256};
+use sea_orm::EntityTrait;
+use sea_orm::PaginatorTrait;
 
 async fn store(fixture: &TestDatabase) -> crate::CrudStore {
     crate::tests::postgres_store_with_workspace(fixture, "continuity-workspace").await

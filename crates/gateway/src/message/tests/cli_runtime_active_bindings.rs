@@ -1,5 +1,4 @@
 use super::*;
-use crate::cli_runtime::session_instance::CliSessionInstanceOrigin;
 use crate::message::CLIRuntimeNativeTurnKey;
 use crate::message::cli_runtime::CliRuntimeStaleTurnScan;
 use crate::message::turn_handlers::CliRuntimeLaunchSpecRestore;
@@ -634,7 +633,6 @@ async fn cli_active_scan_preserves_maintenance_reads_and_critical_correctness_wr
         PostgresDatabase, PostgresReadClass, PostgresReadEvent, PostgresWriteClass,
         PostgresWriteEvent, PostgresWriteExecutor,
     };
-    let temp = tempfile::tempdir().unwrap();
     let postgres_fixture = pioneer_postgres_test::scoped_database().await.unwrap();
     let (_, _, workspace) = setup_postgres_workspace_manager(&postgres_fixture).await;
     let writer = postgres_fixture.connect_with_limit(1).await.unwrap();
@@ -5457,8 +5455,6 @@ async fn control_activity_is_addressed_for_cli_and_api_without_repairing_foreign
 // its attempt running, or its retained admission lease occupied.
 #[pioneer_postgres_test::postgres_test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_completion_finishes_and_acks_when_optional_mapping_cannot_be_hydrated() {
-    use sea_orm::Set;
-
     let fixture = pioneer_postgres_test::scoped_database().await.unwrap();
     let (processor, store, _, workspace) =
         blocked_observation_fixture_with_receipt(&fixture, "codex", true, true).await;

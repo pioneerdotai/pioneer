@@ -17,7 +17,7 @@ use pioneer_crud_self_improvement::{
 };
 use pioneer_protocol::{
     ItemCompletedNotification, ItemStartedNotification, PersistedActorRef, SandboxMode, Thread,
-    Turn, TurnCompletedNotification, TurnFailedNotification, TurnKind, UserInput,
+    Turn, TurnCompletedNotification, TurnKind, UserInput,
 };
 use sea_orm::{DatabaseConnection, TransactionTrait};
 
@@ -95,16 +95,11 @@ impl HistoryFixture {
             .await
     }
 
-    pub async fn seed_turn_failed(
+    pub async fn seed_terminal(
         &self,
-        notification: TurnFailedNotification,
+        event: CanonicalTurnEventPayload,
         at: i64,
     ) -> anyhow::Result<()> {
-        self.seed_terminal(CanonicalTurnEventPayload::TurnFailed(notification), at)
-            .await
-    }
-
-    async fn seed_terminal(&self, event: CanonicalTurnEventPayload, at: i64) -> anyhow::Result<()> {
         let turn = match &event {
             CanonicalTurnEventPayload::TurnCompleted(notification) => &notification.turn,
             CanonicalTurnEventPayload::TurnFailed(notification) => &notification.turn,

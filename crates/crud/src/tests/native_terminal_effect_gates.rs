@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ClaimedNativeTerminalEffectRecord, DB_ID_LEN};
+use crate::ClaimedNativeTerminalEffectRecord;
 use pioneer_crud_execution::native_terminal_effect_outbox as outbox;
 use pioneer_crud_tasks::task_result_candidate;
 use pioneer_entity::native_terminal_effect_outbox as effect;
@@ -8,10 +8,8 @@ use pioneer_postgres_pools::{
     PostgresWriteClass, PostgresWriteEvent, PostgresWriteExecutor, PostgresWriteObserver,
 };
 use pioneer_postgres_test::{TestDatabase, with_database};
-use sea_orm::{ActiveModelTrait, DatabaseBackend, IntoActiveModel, QueryTrait};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const NOW: i64 = 1_900_000_000;
 
@@ -53,24 +51,18 @@ impl PostgresWriteObserver for Routes {
         }
     }
 }
-struct Fixture<'a> {
+struct Fixture {
     store: CrudStore,
-    routes: Arc<Routes>,
-    database: &'a TestDatabase,
 }
-impl<'a> Fixture<'a> {
-    async fn open(database: &'a TestDatabase) -> Self {
+impl Fixture {
+    async fn open(database: &TestDatabase) -> Self {
         database.connection().execute_unprepared(
             "UPDATE workspace SET is_current=false WHERE is_current;
              INSERT INTO workspace(id,name,is_active,is_current) VALUES ('ws-gates','Gates',true,true)"
         ).await.unwrap();
         let routes = Arc::new(Routes::default());
         let store = Self::open_store(database, &routes).await;
-        Self {
-            store,
-            routes,
-            database,
-        }
+        Self { store }
     }
     async fn open_store(database: &TestDatabase, routes: &Arc<Routes>) -> CrudStore {
         // Queue the scheduling cases behind a deliberately occupied writer slot.
@@ -83,10 +75,6 @@ impl<'a> Fixture<'a> {
         );
         db.validate_reader().await.unwrap();
         CrudStore::new(db)
-    }
-    async fn restart(&mut self) {
-        self.store.database_connection().close().await.unwrap();
-        self.store = Self::open_store(self.database, &self.routes).await;
     }
     async fn effect(
         &self,

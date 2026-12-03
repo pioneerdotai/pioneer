@@ -1,7 +1,5 @@
+use pioneer_crud_self_improvement::NewSelfImprovementRun;
 use pioneer_crud_self_improvement::store::SelfImprovementStore;
-use pioneer_crud_self_improvement::{
-    NewSelfImprovementRun, SelfImprovementFinalizationAuthority, SelfImprovementRunMutationResult,
-};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait};
 
 const NOW: i64 = 1_900_100_000;

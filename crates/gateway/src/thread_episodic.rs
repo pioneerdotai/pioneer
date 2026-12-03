@@ -3952,7 +3952,6 @@ mod tests {
     use crate::database::startup::thread_episodic_refill::ThreadEpisodicWorkspaceProjectionTarget;
     use crate::tests::episodic_projection::PersistedProjection;
     use crate::workspace::WorkspaceManager;
-    use migration::{Migrator, MigratorTrait};
     use pioneer_crud::{
         CrudStore, NewThreadEpisodicExclusionRecord, NewThreadEpisodicItemRecord,
         THREAD_EPISODIC_SOURCE_VERSION_SUPERSEDED_ERROR, ThreadEpisodicExclusionReason,
@@ -3975,7 +3974,7 @@ mod tests {
         ToolDisplayPayload, ToolMetadata, ToolOutputPolicySnapshot, ToolOutputSummary,
         ToolStoragePayload, Turn, TurnKind, TurnOrigin, TurnStatus, UserInput,
     };
-    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, EntityTrait, Statement};
+    use sea_orm::{ConnectionTrait, DatabaseBackend, EntityTrait, Statement};
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
@@ -14203,7 +14202,6 @@ mod tests {
     async fn postgres_projection_commits_text_vector_and_job_together_on_scoped_runtime() {
         use pioneer_postgres_pools::{PostgresReadClass, PostgresWriteClass};
         use sea_orm::TransactionTrait;
-        let root = TempDir::new().unwrap();
         let evidence = Arc::new(SearchSchedulingEvidence::default());
         let (store, workspace) = observed_search_store_for_test(evidence.clone()).await;
         assert!(

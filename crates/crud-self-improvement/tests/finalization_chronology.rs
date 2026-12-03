@@ -1,10 +1,9 @@
 use migration::MigratorTrait;
 use pioneer_crud_self_improvement::store::SelfImprovementStore;
 use pioneer_crud_self_improvement::{
-    AcceptedAgentSkillCreate, AcceptedAgentSkillRollback, AcceptedAgentSkillUpdate,
-    FinalizeSelfImprovementRunInput, FinalizeSelfImprovementRunResult, NewSelfImprovementRun,
-    SelfImprovementFinalOutcome, SelfImprovementFinalizationAuthority,
-    SelfImprovementFinalizationConflict, SelfImprovementNoChangeReason,
+    AcceptedAgentSkillCreate, FinalizeSelfImprovementRunInput, FinalizeSelfImprovementRunResult,
+    NewSelfImprovementRun, SelfImprovementFinalOutcome, SelfImprovementFinalizationAuthority,
+    SelfImprovementNoChangeReason,
 };
 use pioneer_protocol::SkillId;
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
@@ -16,7 +15,6 @@ const ANCHOR_TURN: &str = "turn_new_anchor";
 const SKILL_ID: &str = "AAAAAAAAAAAAAAAAAAAAA";
 const VERSION_ID: &str = "111111111111111111111";
 const VERSION_2_ID: &str = "222222222222222222222";
-const VERSION_3_ID: &str = "333333333333333333333";
 
 #[tokio::test]
 async fn old_discovery_cannot_overwrite_processed_chronology_and_rejection_is_idempotent() {

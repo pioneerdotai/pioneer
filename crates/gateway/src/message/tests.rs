@@ -52161,7 +52161,6 @@ async fn turn_start_without_execution_backend_uses_api_provider_path() {
         }
 
         panic!("turn/start without execution_backend should dispatch through API provider path");
-        Ok(())
     })
     .await
     .unwrap();

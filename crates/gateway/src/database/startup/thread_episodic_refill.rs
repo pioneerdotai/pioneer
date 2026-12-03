@@ -2977,9 +2977,7 @@ mod tests {
         ThreadEpisodicSourceContext, ThreadMode, ThreadOriginKind, ThreadSidebarVisibility,
         ThreadStatus, Turn, TurnItem, TurnItemType, TurnKind, TurnOrigin, TurnStatus, UserInput,
     };
-    use sea_orm::{
-        ConnectOptions, ConnectionTrait, DatabaseBackend, EntityTrait, Statement, TransactionTrait,
-    };
+    use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};

@@ -1,5 +1,5 @@
 use crate::{
-    SOURCE_PAGE_BYTES, SOURCE_PAGE_ROWS,
+    SOURCE_PAGE_BYTES,
     canonical_history::PagedSource,
     checkpoint_apply::{CommitOutcome, SourceAssertion},
     frozen_import::EMPTY_FROZEN_IMPORT_SHA256,
@@ -9,7 +9,7 @@ use crate::{
     store::CompactionStore,
 };
 use pioneer_compaction::*;
-use sea_orm::{ConnectionTrait, Database, DbBackend, Statement, TransactionTrait};
+use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
 
 type RecordedStatements = std::sync::Arc<std::sync::Mutex<Vec<Statement>>>;
 
