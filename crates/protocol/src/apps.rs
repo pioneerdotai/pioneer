@@ -436,6 +436,11 @@ pub enum AppCatalogInstallation {
     Retained {
         target: AppPreviewTarget,
     },
+    RetainedManual {
+        target: AppPreviewTarget,
+        version: Option<String>,
+        downgrade: bool,
+    },
     Unavailable,
 }
 

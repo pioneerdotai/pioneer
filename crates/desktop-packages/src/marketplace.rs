@@ -33,6 +33,9 @@ fn error_label(error: &anyhow::Error) -> String {
             | "plugins.stale",
         ) => t!("marketplace.changed").to_string(),
         Some("apps.registry_previous_restored") => t!("marketplace.previous_restored").to_string(),
+        Some("apps.registry_oauth_identity_change") => {
+            t!("marketplace.oauth_identity_change").to_string()
+        }
         Some("apps.registry_incompatible") => t!("marketplace.incompatible").to_string(),
         Some(
             "apps.registry_size_limit" | "apps.disk_capacity" | "apps.disk_capacity_unavailable",
@@ -139,11 +142,13 @@ impl PackageCatalogView {
                 target,
                 version,
                 downgrade,
-            } if *downgrade => Some((target.clone(), version.clone(), true)),
-            AppCatalogInstallation::Manual {
-                target, version, ..
             }
-            | AppCatalogInstallation::Installed {
+            | AppCatalogInstallation::RetainedManual {
+                target,
+                version,
+                downgrade,
+            } => Some((target.clone(), version.clone(), *downgrade)),
+            AppCatalogInstallation::Installed {
                 target,
                 version,
                 update_available: true,
@@ -170,6 +175,17 @@ impl PackageCatalogView {
             available = params.release.version.as_str(),
         )
         .to_string();
+        let description = if matches!(
+            app.installation,
+            AppCatalogInstallation::RetainedManual { .. }
+        ) {
+            format!(
+                "{description}\n{}",
+                t!("marketplace.confirm_retained_manual")
+            )
+        } else {
+            description
+        };
         let description = if downgrade {
             format!("{description}\n{}", t!("marketplace.downgrade_notice"))
         } else {
@@ -349,7 +365,8 @@ impl PackageCatalogView {
                 update_available.then_some("marketplace.update"),
                 Some("marketplace.installed_tab"),
             ),
-            AppCatalogInstallation::Retained { .. } => (
+            AppCatalogInstallation::Retained { .. }
+            | AppCatalogInstallation::RetainedManual { .. } => (
                 None,
                 Some("marketplace.install"),
                 Some("marketplace.retained"),
@@ -367,6 +384,7 @@ impl PackageCatalogView {
             || !manage;
         let current_version = match &app.installation {
             AppCatalogInstallation::Manual { version, .. }
+            | AppCatalogInstallation::RetainedManual { version, .. }
             | AppCatalogInstallation::Installed { version, .. } => version.as_deref(),
             _ => None,
         };

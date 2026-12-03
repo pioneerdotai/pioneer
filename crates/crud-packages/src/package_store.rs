@@ -981,6 +981,21 @@ impl PackageStore {
         })
         .await
     }
+    pub async fn reconcile_app_components(
+        &self,
+        id: &str,
+        revision: i64,
+        links: &[package_component::Model],
+    ) -> Result<()> {
+        self.retry_write_on_conflict(|| async move {
+            let db = self.connection.begin().await?;
+            plugins::reconcile_app_components(&db, id, revision, links).await?;
+            db.commit().await?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn forget_plugin_component(
         &self,
         id: &str,

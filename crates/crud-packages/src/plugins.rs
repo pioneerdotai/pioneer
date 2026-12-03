@@ -971,6 +971,56 @@ pub async fn publish_package(
     row.update(db).await?;
     Ok(())
 }
+/// Reconcile App component links while a package replacement fences execution.
+pub async fn reconcile_app_components(
+    db: &sea_orm::DatabaseTransaction,
+    id: &str,
+    revision: i64,
+    links: &[package_component::Model],
+) -> Result<()> {
+    let parent = lock_parent(db, id).await?.context("plugins.not_found")?;
+    anyhow::ensure!(
+        parent.kind == crate::PackageKind::App
+            && parent.revision == revision
+            && parent.pending_json.is_some()
+            && parent.state == "updating",
+        "plugins.stale"
+    );
+    for link in links {
+        anyhow::ensure!(link.package_id == id, "plugins.component_owner_changed");
+        // IDs, including retired native rows, must still be owned by this member.
+        let current = package_component::Entity::find_by_id((
+            id.to_owned(),
+            link.kind.clone(),
+            link.member_key.clone(),
+        ))
+        .one(db)
+        .await?;
+        anyhow::ensure!(
+            current
+                .as_ref()
+                .map(|row| (&row.skill_id, &row.mcp_installation_id))
+                .unwrap_or((&None, &None))
+                == (&link.skill_id, &link.mcp_installation_id),
+            "plugins.component_owner_changed"
+        );
+        if let Some(current) = current {
+            let mut row: package_component::ActiveModel = current.into();
+            row.member_path = Set(link.member_path.clone());
+            row.package_fingerprint = Set(link.package_fingerprint.clone());
+            row.status = Set(link.status.clone());
+            row.diagnostic = Set(link.diagnostic.clone());
+            row.override_fields_json = Set(link.override_fields_json.clone());
+            row.update(db).await?;
+        } else {
+            use sea_orm::IntoActiveModel;
+            let row = link.clone().into_active_model().reset_all();
+            row.insert(db).await?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn forget_component(
     db: &sea_orm::DatabaseTransaction,
     id: &str,

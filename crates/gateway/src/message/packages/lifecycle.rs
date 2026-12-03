@@ -20,7 +20,19 @@ struct PackageAction {
     registry_origin: Option<AppRegistryIdentity>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     from_retained: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registry_previous: Option<RegistryPrevious>,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+struct RegistryPrevious {
+    fingerprint: String,
+    upload_id: String,
+    components: Vec<pioneer_entity::package_component::Model>,
+}
+
+pub(super) const REGISTRY_RETIRED_COMPONENT: &str = "component_retired_from_registry_release";
+
 impl PackageAction {
     fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -43,12 +55,12 @@ impl PackageAction {
         Ok(())
     }
 }
-fn retained_app(parent: &pioneer_crud::PackageRecord) -> bool {
+pub(in crate::message) fn retained_app(parent: &pioneer_crud::PackageRecord) -> bool {
     parent.kind == PackageKind::App
         && parent.state == "interrupted"
         && parent.pending_json.as_deref().is_some_and(|pending| {
             serde_json::from_str::<PackageAction>(pending)
-                .is_ok_and(|action| action.kind == "retained")
+                .is_ok_and(|action| action.kind == "retained" && action.validate().is_ok())
         })
 }
 
@@ -630,7 +642,7 @@ impl MessageProcessor {
                     if guard.parent.kind != PackageKind::App
                         || guard.parent.name != slug
                         || same_origin == Some(false)
-                        || (retained && same_origin != Some(true))
+                        || (same_origin.is_none() && !confirm_changes)
                     {
                         return Err(plugin_error(request, "apps.registry_installation_changed"));
                     }
@@ -762,6 +774,13 @@ impl MessageProcessor {
                     source_upload_id: Some(upload_id.clone()),
                     registry_origin: registry_release.map(|(_, release)| release.identity.clone()),
                     from_retained: retained,
+                    registry_previous: (registry_release.is_some() && !retained).then(|| {
+                        RegistryPrevious {
+                            fingerprint: guard.parent.package_fingerprint.clone(),
+                            upload_id: guard.parent.source_upload_id.clone(),
+                            components: links,
+                        }
+                    }),
                     children,
                     target_fingerprint: plan.tree_digest.clone(),
                     ..Default::default()
@@ -946,7 +965,12 @@ impl MessageProcessor {
                 let mut action: PackageAction = serde_json::from_str(pending)
                     .map_err(|_| plugin_error(request, "plugins.pending_invalid"))?;
                 if action.kind == "retained" {
-                    return Err(plugin_error(request, "plugins.fresh_package_required"));
+                    if guard.parent.state != "removing" {
+                        return Err(plugin_error(request, "plugins.fresh_package_required"));
+                    }
+                    // Compatibility with a removal interrupted before the
+                    // retained plan and state were published together.
+                    action.kind = "remove".into();
                 }
                 if action.kind.is_empty() {
                     action.kind = "install".into();
@@ -1042,12 +1066,11 @@ impl MessageProcessor {
             .map_err(|_| plugin_error(request, "plugins.pending_invalid"))?;
         self.publish_plugin_changed(&guard.parent).await;
         let deadline = self.agent_manager.control_operation_deadline();
-        let mut activation_started = false;
         let result = async {
             self.stop_plugin_execution(&guard, deadline).await?;
             self.cleanup_pending_refs(&guard).await?;
             if action.kind == "rollback_registry" {
-                self.restore_registry_package(&guard, &action.target_fingerprint)
+                self.restore_registry_package(context, request, &guard, &action, &app_install)
                     .await?;
                 return Ok(false);
             }
@@ -1122,18 +1145,11 @@ impl MessageProcessor {
                         ..Default::default()
                     };
                     self.crud_store
-                        .replace_plugin_pending(
+                        .interrupt_plugin_mutation(
                             &guard.parent.id,
                             guard.parent.revision,
                             &serde_json::to_string(&retained)?,
-                        )
-                        .await?;
-                    self.crud_store
-                        .finish_plugin_mutation(
-                            &guard.parent.id,
-                            guard.parent.revision,
-                            "interrupted",
-                            Some("plugins.data_retained".into()),
+                            "plugins.data_retained",
                         )
                         .await?;
                 }
@@ -1170,16 +1186,35 @@ impl MessageProcessor {
                 .await?;
             if action.kind == "update" {
                 let target = plan.components.iter().map(key).collect::<Vec<_>>();
-                for link in self
+                let mut obsolete: Vec<_> = self
                     .crud_store
                     .list_plugin_components(&guard.parent.id)
                     .await?
-                {
-                    if !target
-                        .iter()
-                        .any(|key| matches_key(key, &link.kind, &link.member_key))
-                    {
-                        activation_started = true;
+                    .into_iter()
+                    .filter(|link| {
+                        !target
+                            .iter()
+                            .any(|key| matches_key(key, &link.kind, &link.member_key))
+                    })
+                    .collect();
+                if action.registry_previous.is_some() {
+                    // Archive removed native members under their existing owner
+                    // so rollback never needs to recreate credentials or policies.
+                    for link in &mut obsolete {
+                        if link.status != "removed_by_user" {
+                            link.status = "invalid".into();
+                            link.diagnostic = Some(REGISTRY_RETIRED_COMPONENT.into());
+                        }
+                    }
+                    self.crud_store
+                        .reconcile_app_components(
+                            &guard.parent.id,
+                            guard.parent.revision,
+                            &obsolete,
+                        )
+                        .await?;
+                } else {
+                    for link in obsolete {
                         self.remove_plugin_component(context, request, &guard, &link)
                             .await?;
                         self.crud_store
@@ -1194,7 +1229,6 @@ impl MessageProcessor {
                 }
                 if let Some(app) = &plan.app {
                     let metadata = pioneer_crud::PreparedAppMetadata::from_package(app)?;
-                    activation_started = true;
                     self.crud_store
                         .publish_app_package(
                             &guard.parent.id,
@@ -1250,40 +1284,54 @@ impl MessageProcessor {
             Ok(false)
         }
         .await;
-        if result.is_err()
-            && !activation_started
-            && registry_release.is_some()
-            && !action.from_retained
-        {
-            // Native members still refer to the old package. Record the
-            // recovery target before restoring the tree so Continue can retry.
-            let rollback = PackageAction {
-                kind: "rollback_registry".into(),
-                target_fingerprint: guard.parent.package_fingerprint.clone(),
-                ..Default::default()
-            };
-            let saved = self
+        if let Err(activation) = &result
+            && action.kind == "update"
+            && action.registry_previous.is_some()
+            && let Ok(Some(current)) = self
                 .crud_store
-                .replace_plugin_pending(
-                    &guard.parent.id,
+                .find_package_installation(&guard.parent.id)
+                .await
+            && let Some(pending) = current.pending_json.as_deref()
+        {
+            // A failed final write can already have committed. Only replace the
+            // still-pending revision, and persist rollback before touching files.
+            let mut rollback = action.clone();
+            rollback.kind = "rollback_registry".into();
+            rollback.registry_origin = None;
+            if let Ok(parent) = self
+                .crud_store
+                .resume_plugin_mutation(
+                    &current.workspace_id,
+                    &current.id,
                     guard.parent.revision,
+                    pending,
                     &serde_json::to_string(&rollback).expect("serializable recovery plan"),
+                    "updating",
                 )
-                .await;
-            if saved.is_ok()
-                && self
-                    .restore_registry_package(&guard, &rollback.target_fingerprint)
-                    .await
-                    .is_ok()
+                .await
             {
-                if let Ok(Some(parent)) = self
-                    .crud_store
-                    .find_package_installation(&guard.parent.id)
-                    .await
+                guard.parent = parent;
+                let deadline = self.agent_manager.control_operation_deadline();
+                if self.stop_plugin_execution(&guard, deadline).await.is_ok()
+                    && self
+                        .restore_registry_package(context, request, &guard, &rollback, &app_install)
+                        .await
+                        .is_ok()
                 {
-                    self.publish_plugin_changed(&parent).await;
+                    if let Ok(Some(parent)) = self
+                        .crud_store
+                        .find_package_installation(&guard.parent.id)
+                        .await
+                    {
+                        self.publish_plugin_changed(&parent).await;
+                    }
+                    let code = if activation.to_string() == "apps.registry_oauth_identity_change" {
+                        "apps.registry_oauth_identity_change"
+                    } else {
+                        "apps.registry_previous_restored"
+                    };
+                    return Err(plugin_error(request, code));
                 }
-                return Err(plugin_error(request, "apps.registry_previous_restored"));
             }
         }
         if result.is_err() {
@@ -1350,13 +1398,22 @@ impl MessageProcessor {
     }
     async fn restore_registry_package(
         &self,
+        context: &RequestContext,
+        request: &RequestId,
         guard: &PluginMutationGuard,
-        fingerprint: &str,
+        action: &PackageAction,
+        app_install: &Option<Arc<AppInstallAdmission>>,
     ) -> anyhow::Result<()> {
-        let expected = fingerprint.to_owned();
+        let previous = action
+            .registry_previous
+            .as_ref()
+            .context("plugins.pending_invalid")?;
+        let expected = previous.fingerprint.clone();
         let limits = guard.limits;
-        guard
+        let admission = app_install.clone();
+        let plan = guard
             .fs(move |parent| {
+                let _admission = admission;
                 let package = Path::new(&parent.package_path);
                 let backup = package.with_file_name("package-backup");
                 if backup.exists() {
@@ -1367,17 +1424,112 @@ impl MessageProcessor {
                     }
                     std::fs::rename(backup, package)?;
                 }
-                installed_package(
+                let (_, plan) = installed_package(
                     parent,
                     &tokio_util::sync::CancellationToken::new(),
                     limits,
                     &expected,
                 )?;
-                Ok(())
+                Ok(plan)
             })
             .await?;
+        let same_member = |a: &pioneer_entity::package_component::Model,
+                           b: &pioneer_entity::package_component::Model| {
+            a.kind == b.kind && a.member_key == b.member_key
+        };
+        for link in self
+            .crud_store
+            .list_plugin_components(&guard.parent.id)
+            .await?
+        {
+            let old = previous
+                .components
+                .iter()
+                .find(|old| same_member(old, &link));
+            if old.is_none_or(|old| {
+                old.skill_id != link.skill_id || old.mcp_installation_id != link.mcp_installation_id
+            }) {
+                self.remove_plugin_component(context, request, guard, &link)
+                    .await?;
+                self.crud_store
+                    .forget_plugin_component(
+                        &guard.parent.id,
+                        guard.parent.revision,
+                        &link.kind,
+                        &link.member_key,
+                    )
+                    .await?;
+            }
+        }
+        let metadata = pioneer_crud::PreparedAppMetadata::from_package(
+            plan.app.as_ref().context("plugins.package_changed")?,
+        )?;
         self.crud_store
-            .finish_plugin_mutation(&guard.parent.id, guard.parent.revision, "installed", None)
+            .publish_app_package(
+                &guard.parent.id,
+                guard.parent.revision,
+                Some(&previous.upload_id),
+                &metadata,
+            )
+            .await?;
+        let current = self
+            .crud_store
+            .list_plugin_components(&guard.parent.id)
+            .await?;
+        let restore = PackageAction {
+            kind: "rollback_registry".into(),
+            target_fingerprint: previous.fingerprint.clone(),
+            children: previous
+                .components
+                .iter()
+                .filter_map(|link| {
+                    if link.diagnostic.as_deref() == Some(REGISTRY_RETIRED_COMPONENT)
+                        || current.contains(link)
+                    {
+                        return None;
+                    }
+                    Some(ReservedChild {
+                        kind: link.kind.clone(),
+                        key: link.member_key.clone(),
+                        id: link
+                            .skill_id
+                            .clone()
+                            .or_else(|| link.mcp_installation_id.clone())?,
+                    })
+                })
+                .collect(),
+            ..Default::default()
+        };
+        self.apply_plugin_components(context, request, guard, &restore, &plan, app_install)
+            .await?;
+        self.crud_store
+            .reconcile_app_components(
+                &guard.parent.id,
+                guard.parent.revision,
+                &previous.components,
+            )
+            .await?;
+        self.crud_store
+            .prepare_plugin_reload(&guard.parent.id, guard.parent.revision)
+            .await?;
+        // The rejected execution has stopped and the original native
+        // definitions are back. A workspace-wide reload can still fail on an
+        // unrelated server. Keep view admission for the restored App usable.
+        if self
+            .mcp_service
+            .reload_after_plugin_change(guard)
+            .await
+            .is_err()
+        {
+            tracing::warn!("Failed to reload MCP workspace after restoring App package");
+        }
+        self.crud_store
+            .finish_plugin_mutation(
+                &guard.parent.id,
+                guard.parent.revision,
+                "installed",
+                Some(serde_json::to_string(&public_diagnostics(&plan))?),
+            )
             .await?;
         let _ = guard
             .fs(|parent| {
@@ -1555,8 +1707,16 @@ impl MessageProcessor {
             // the user's installed source or trust settings with bundled files.
             if reserved.kind == "skill"
                 && masks.contains("skill_source")
-                && current.is_some_and(|link| link.skill_id.is_some())
+                && let Some(link) = current.filter(|link| link.skill_id.is_some())
             {
+                if link.diagnostic.as_deref() == Some(REGISTRY_RETIRED_COMPONENT) {
+                    let mut link = link.clone();
+                    link.status = "installed".into();
+                    link.diagnostic = None;
+                    self.crud_store
+                        .reconcile_app_components(&guard.parent.id, guard.parent.revision, &[link])
+                        .await?;
+                }
                 continue;
             }
             let result = match component {
@@ -1611,6 +1771,7 @@ impl MessageProcessor {
                         Some(&ownership),
                         None,
                         true,
+                        action.registry_previous.is_some(),
                     )
                     .await
                     .and_then(|response| {
@@ -1635,7 +1796,15 @@ impl MessageProcessor {
             {
                 anyhow::bail!(code);
             }
-            if result.is_err() {
+            if let Err(error) = result {
+                if action.registry_origin.is_some() || action.kind == "rollback_registry" {
+                    let code = if error.error.message == "apps.registry_oauth_identity_change" {
+                        "apps.registry_oauth_identity_change"
+                    } else {
+                        "plugins.component_install_failed"
+                    };
+                    anyhow::bail!(code);
+                }
                 self.crud_store
                     .record_plugin_component_failure(
                         &ownership,

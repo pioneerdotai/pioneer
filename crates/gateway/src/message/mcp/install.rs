@@ -81,6 +81,7 @@ impl MessageProcessor {
                 None,
                 params.oauth_redirect_uri.as_deref(),
                 params.oauth_callback_unavailable,
+                false,
             )
             .await
         {
@@ -121,6 +122,7 @@ impl MessageProcessor {
         ownership: Option<&pioneer_crud::PluginOwnershipWrite>,
         oauth_redirect_uri: Option<&str>,
         oauth_callback_unavailable: bool,
+        preserve_oauth_identity: bool,
     ) -> std::result::Result<McpInstallResponse, JsonRpcErrorResponse> {
         let (response, changed) = self
             .install_mcp_plan_deferred(
@@ -131,6 +133,7 @@ impl MessageProcessor {
                 ownership,
                 oauth_redirect_uri,
                 oauth_callback_unavailable,
+                preserve_oauth_identity,
             )
             .await?;
         self.publish_mcp_changes(workspace_id, changed).await;
@@ -148,6 +151,7 @@ impl MessageProcessor {
         ownership: Option<&pioneer_crud::PluginOwnershipWrite>,
         oauth_redirect_uri: Option<&str>,
         oauth_callback_unavailable: bool,
+        preserve_oauth_identity: bool,
     ) -> std::result::Result<(McpInstallResponse, Vec<McpChangedItem>), JsonRpcErrorResponse> {
         let deadline = self.agent_manager.control_operation_deadline();
         let mut owned_id = None;
@@ -243,6 +247,7 @@ impl MessageProcessor {
             native.as_mut(),
             oauth_redirect_uri,
             oauth_callback_unavailable,
+            preserve_oauth_identity,
         );
         let result = work.await;
         match (result, native) {
@@ -285,6 +290,7 @@ impl MessageProcessor {
         mut native: Option<&mut super::super::packages::NativePluginMutation>,
         oauth_redirect_uri: Option<&str>,
         oauth_callback_unavailable: bool,
+        preserve_oauth_identity: bool,
     ) -> std::result::Result<(McpInstallResponse, Vec<McpChangedItem>), JsonRpcErrorResponse> {
         let connection_id = request_context.connection_id();
         let workspace_id = self
@@ -497,19 +503,52 @@ impl MessageProcessor {
                             )
                         })?;
                         if fields.contains("transport") {
-                            installation.transport = current.transport;
+                            installation.transport = current.transport.clone();
                         }
                         if fields.contains("auth") {
-                            installation.auth = current.auth;
+                            installation.auth = current.auth.clone();
                         }
                         if fields.contains("secret_refs") {
-                            installation.secret_refs = current.secret_refs;
+                            installation.secret_refs = current.secret_refs.clone();
                         }
                         if fields.contains("display_name") {
-                            installation.display_name = current.display_name;
+                            installation.display_name = current.display_name.clone();
                         }
                         if fields.contains("required") {
                             installation.required = current.required;
+                        }
+                    }
+                    // OAuth replacement can clear the old account's durable
+                    // credentials. A reversible package activation must keep
+                    // that account usable if a later component fails.
+                    if preserve_oauth_identity
+                        && matches!(current.transport, McpTransportConfig::StreamableHttp { .. })
+                    {
+                        let client_secret = current
+                            .auth
+                            .oauth
+                            .as_ref()
+                            .and_then(|oauth| oauth.client_secret_ref.as_deref());
+                        let changes_oauth = !pioneer_mcp_oauth::McpOAuthService::same_configuration(
+                            &current,
+                            &installation,
+                        ) || item.secrets.iter().any(|secret| {
+                            Some(secret.ref_id.as_str()) == client_secret
+                                && !self
+                                    .gateway_secrets
+                                    .get_mcp_secret(&secret.ref_id)
+                                    .is_ok_and(|current| {
+                                        current.as_deref() == Some(secret.value.as_str())
+                                    })
+                        });
+                        if changes_oauth {
+                            return Err(mcp_error(
+                                Some(request_id),
+                                INVALID_REQUEST_CODE,
+                                MCP_ERROR_INVALID_REQUEST,
+                                "apps.registry_oauth_identity_change",
+                                json!({}),
+                            ));
                         }
                     }
                 }

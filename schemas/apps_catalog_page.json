@@ -146,6 +146,32 @@
         {
           "type": "object",
           "properties": {
+            "downgrade": {
+              "type": "boolean"
+            },
+            "state": {
+              "type": "string",
+              "const": "retained_manual"
+            },
+            "target": {
+              "$ref": "#/$defs/AppPreviewTarget"
+            },
+            "version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "state",
+            "target",
+            "downgrade"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "state": {
               "type": "string",
               "const": "unavailable"

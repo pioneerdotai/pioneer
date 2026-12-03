@@ -1,5 +1,5 @@
 //! Marketplace requests use the configured Registry as the publisher authority.
-//! The release signature independently binds the slug and exact archive bytes.
+//! The PAS signature binds the developer slug and exact archive bytes.
 use super::*;
 use anyhow::{Result, ensure};
 use semver::Version;
@@ -187,7 +187,7 @@ impl Registry {
         ensure!(signature.scheme == "pas-release-v1");
         let proof = format!(
             "pas-release-v1\n{}\n{sha256}\n{archive_bytes}",
-            listing.slug
+            listing.developer.slug
         );
         ring::signature::UnparsedPublicKey::new(
             &ring::signature::ED25519,
@@ -223,14 +223,11 @@ fn installation(
         app_id: parent.id.clone(),
         expected_revision: parent.revision,
     };
-    let retained = parent.pending_json.as_deref().is_some_and(|pending| {
-        serde_json::from_str::<serde_json::Value>(pending)
-            .is_ok_and(|value| value["kind"] == "retained")
-    });
-    if retained && bound {
-        return AppCatalogInstallation::Retained { target };
-    }
-    if parent.state != "installed" || parent.pending_json.is_some() {
+    let manual = origin.is_none()
+        && (!(matches!(listing.slug.as_str(), "terminal" | "sheets" | "design"))
+            || listing.developer.slug == "pioneer");
+    let retained = crate::message::packages::retained_app(parent);
+    if !retained && (parent.state != "installed" || parent.pending_json.is_some()) {
         return AppCatalogInstallation::Unavailable;
     }
     let version = parent
@@ -245,6 +242,19 @@ fn installation(
                 .cmp_precedence(&Version::parse(current).ok()?),
         )
     });
+    if retained {
+        return if bound {
+            AppCatalogInstallation::Retained { target }
+        } else if manual {
+            AppCatalogInstallation::RetainedManual {
+                target,
+                version,
+                downgrade: compare.is_some_and(|order| order.is_lt()),
+            }
+        } else {
+            AppCatalogInstallation::Unavailable
+        };
+    }
     if bound {
         return AppCatalogInstallation::Installed {
             target,
@@ -252,10 +262,7 @@ fn installation(
             update_available: compare.is_some_and(|order| order.is_gt()),
         };
     }
-    if origin.is_some()
-        || (matches!(listing.slug.as_str(), "terminal" | "sheets" | "design")
-            && listing.developer.slug != "pioneer")
-    {
+    if !manual {
         return AppCatalogInstallation::Unavailable;
     }
     AppCatalogInstallation::Manual {
@@ -414,7 +421,12 @@ impl MessageProcessor {
         let target = match installation(&listing, &params.release.identity, &parents) {
             AppCatalogInstallation::Available if params.target.is_none() => None,
             AppCatalogInstallation::Manual { target, .. }
-            | AppCatalogInstallation::Installed {
+            | AppCatalogInstallation::RetainedManual { target, .. }
+                if params.target.as_ref() == Some(&target) && params.confirm_component_changes =>
+            {
+                Some(target)
+            }
+            AppCatalogInstallation::Installed {
                 target,
                 update_available: true,
                 ..

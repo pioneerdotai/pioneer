@@ -8,6 +8,7 @@ use pioneer_observability::app_startup::{TimedIo, measure, profile};
 use pioneer_observability::scenario::Outcome as AppTraceOutcome;
 mod lifecycle;
 pub(super) use lifecycle::dev_update_wait_reason;
+pub(super) use lifecycle::retained_app;
 use pioneer_crud::PluginOwnershipWrite;
 use pioneer_packages::{ComponentPlan, Entry, Snapshot};
 pub(super) mod package_plan;
@@ -1349,6 +1350,7 @@ impl MessageProcessor {
                                 Some(&ownership),
                                 None,
                                 true,
+                                false,
                             )
                             .await
                             .and_then(|response| {
@@ -1598,6 +1600,9 @@ impl MessageProcessor {
         let mut components = Vec::with_capacity(links.len());
         let mut hidden = false;
         for link in links {
+            if link.diagnostic.as_deref() == Some(lifecycle::REGISTRY_RETIRED_COMPONENT) {
+                continue;
+            }
             let visible = match link.kind.as_str() {
                 "skill" => link
                     .skill_id

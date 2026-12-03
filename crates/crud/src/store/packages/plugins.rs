@@ -438,6 +438,17 @@ impl CrudStore {
             .await
     }
 
+    pub async fn reconcile_app_components(
+        &self,
+        id: &str,
+        revision: i64,
+        links: &[package_component::Model],
+    ) -> Result<()> {
+        self.package_store()
+            .reconcile_app_components(id, revision, links)
+            .await
+    }
+
     pub async fn forget_plugin_component(
         &self,
         id: &str,
