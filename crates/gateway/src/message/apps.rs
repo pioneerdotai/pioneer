@@ -4,6 +4,7 @@ pub(super) mod dev;
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 mod host_capacity;
 pub(super) mod idle;
+pub(super) mod marketplace;
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 mod prefetch;
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
@@ -41,6 +42,13 @@ impl MessageProcessor {
             methods::APPS_DEV_ADD | methods::APPS_DEV_LIST | methods::APPS_DEV_REMOVE
         ) {
             self.dev_apps_request(context, request).await;
+            return;
+        }
+        if matches!(
+            request.method.as_str(),
+            methods::APPS_CATALOG | methods::APPS_CATALOG_INSTALL
+        ) {
+            self.app_marketplace_request(context, request).await;
             return;
         }
         if architecture().is_err()

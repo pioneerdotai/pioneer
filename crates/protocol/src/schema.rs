@@ -332,6 +332,12 @@ pub fn protocol_schema_documents() -> Vec<SchemaDocument> {
         schema_doc!("apps_install_params.json", crate::AppsInstallParams),
         schema_doc!("apps_set_enabled_params.json", crate::AppsSetEnabledParams),
         schema_doc!("apps_list_params.json", crate::AppsListParams),
+        schema_doc!("apps_catalog_params.json", crate::AppsCatalogParams),
+        schema_doc!("apps_catalog_page.json", crate::AppsCatalogPage),
+        schema_doc!(
+            "apps_catalog_install_params.json",
+            crate::AppsCatalogInstallParams
+        ),
         schema_doc!("apps_dev_add_params.json", crate::AppsDevAddParams),
         schema_doc!("app_dev_connection.json", crate::AppDevConnection),
         schema_doc!("dev_app_operation.json", crate::DevAppOperation),

@@ -15,6 +15,8 @@ pub struct Model {
     pub manifest_json: String,
     #[sea_orm(column_type = "Text")]
     pub localizations_json: String,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub registry_origin_json: Option<String>,
     #[sea_orm(
         belongs_to,
         from = "id",

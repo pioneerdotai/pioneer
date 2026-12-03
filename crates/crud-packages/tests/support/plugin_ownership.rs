@@ -8,6 +8,7 @@ use pioneer_crud_packages::{
 pub fn parent(id: &str, workspace: &str) -> PackageRecord {
     PackageRecord {
         kind: PackageKind::Plugin,
+        app_registry_origin_json: None,
         app_manifest_json: None,
         app_localizations_json: None,
         operation_error_json: None,

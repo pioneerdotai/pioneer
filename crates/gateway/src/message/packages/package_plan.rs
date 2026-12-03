@@ -67,6 +67,7 @@ pub(super) fn app_metadata(
     let presentation = manifest.presentation("", localizations);
     PluginMetadata {
         app: Some(AppMetadata {
+            registry_managed: false,
             has_ui: manifest.ui().is_some(),
             icon: themed(&document["icon"]),
             composer_icon: themed(manifest.composer_icon()),

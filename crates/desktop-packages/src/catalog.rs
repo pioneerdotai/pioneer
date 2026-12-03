@@ -34,6 +34,7 @@ impl PackageCatalogView {
             );
             let mut view = Self {
                 kind: pioneer_client::plugins::PackageKind::Plugin,
+                marketplace: Default::default(),
                 completed_install: None,
                 client,
                 binding,
@@ -139,6 +140,7 @@ impl PackageCatalogView {
         {
             if kind != self.kind {
                 self.kind = kind;
+                self.marketplace = Default::default();
                 self.completed_install = None;
                 self.demand = None;
                 self.skills_demand = None;
@@ -178,6 +180,7 @@ impl PackageCatalogView {
             self.skills_demand = None;
             self.mcp_demand = None;
             self.demand_key = None;
+            self.marketplace = Default::default();
             self.workspace = workspace;
             self.completed_install = None;
             self.connection = connection;
@@ -278,7 +281,28 @@ impl PackageCatalogView {
             || self.input.managing != next.managing
             || self.input.error != next.error
             || self.input.operations != next.operations;
+        let refresh_store = self.marketplace.visible
+            && self.selected.is_none()
+            && next.loaded
+            && next.error.is_none()
+            && !self
+                .input
+                .plugins
+                .iter()
+                .map(|app| (&app.id, app.revision, &app.state))
+                .eq(next
+                    .plugins
+                    .iter()
+                    .map(|app| (&app.id, app.revision, &app.state)));
         self.input = next;
+        if refresh_store
+            || (self.marketplace.visible
+                && self.selected.is_none()
+                && !self.marketplace.loaded
+                && self.marketplace.error.is_none())
+        {
+            self.fetch_marketplace(true, cx);
+        }
         if self.kind == pioneer_client::plugins::PackageKind::App {
             let installed = self.upload.read(cx).publication().and_then(|upload| {
                 if upload.target != SkillUploadTarget::AppPreview

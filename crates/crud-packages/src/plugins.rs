@@ -403,6 +403,7 @@ pub async fn insert_parent(
             app_installation::Entity::insert(app_installation::ActiveModel {
                 id: Set(row.id.clone()),
                 slug: Set(row.name.clone()),
+                registry_origin_json: Set(row.app_registry_origin_json.clone()),
                 manifest_json: Set(row
                     .app_manifest_json
                     .clone()
@@ -506,10 +507,20 @@ pub async fn finish_mutation(
     revision: i64,
     state: &str,
     error: Option<String>,
+    registry_origin_json: Option<&str>,
 ) -> Result<()> {
     let parent = lock_parent(db, id).await?.context("plugins.not_found")?;
     if parent.revision != revision || parent.pending_json.is_none() {
         bail!("plugins.stale");
+    }
+    if let Some(origin) = registry_origin_json {
+        anyhow::ensure!(parent.kind == crate::PackageKind::App && state == "installed");
+        let extension = app_installation::ActiveModel {
+            id: sea_orm::Unchanged(id.into()),
+            registry_origin_json: Set(Some(origin.into())),
+            ..Default::default()
+        };
+        extension.update(db).await?;
     }
     let mut row: package_installation::ActiveModel = parent.operational();
     row.state = Set(state.into());

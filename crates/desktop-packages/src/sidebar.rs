@@ -104,10 +104,20 @@ impl Render for PluginsSidebar {
             if plugin.state != "removing" {
                 let update_owner = self.owner.clone();
                 let update = plugin.clone();
+                let registry_managed = plugin
+                    .metadata
+                    .app
+                    .as_ref()
+                    .is_some_and(|app| app.registry_managed);
                 actions = actions.child(
                     sidebar_action(
                         "plugin-sidebar-update",
-                        t!("plugins.update").to_string(),
+                        t!(if registry_managed {
+                            "marketplace.store_tab"
+                        } else {
+                            "plugins.update"
+                        })
+                        .to_string(),
                         SidebarIcon::RefreshCw,
                         false,
                         busy || view.applying_update.is_some(),
@@ -115,6 +125,12 @@ impl Render for PluginsSidebar {
                     )
                     .on_click(move |_, _, cx| {
                         let _ = update_owner.update(cx, |view, cx| {
+                            if registry_managed {
+                                view.select_plugin(None, cx);
+                                view.marketplace.visible = true;
+                                view.fetch_marketplace(false, cx);
+                                return;
+                            }
                             view.pick_source(
                                 if view.kind == pioneer_client::plugins::PackageKind::App {
                                     SkillUploadTarget::AppUpdatePreview {

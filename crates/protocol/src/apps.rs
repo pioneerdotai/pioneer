@@ -224,6 +224,8 @@ pub struct AppLocalization {
 /// Verified presentation snapshot only; native authority remains in components.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct AppMetadata {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub registry_managed: bool,
     #[serde(default)]
     pub has_ui: bool,
     #[serde(default)]
@@ -373,4 +375,79 @@ pub enum DevAppOperation {
     Add(AppsDevAddParams),
     List(AppsListParams),
     Remove(AppsDetailsParams),
+}
+
+/// Identity attested by the configured Registry. Signing keys can rotate
+/// independently of either of these identifiers.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppRegistryIdentity {
+    pub registry: String,
+    pub app_id: String,
+    pub developer_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AppsCatalogParams {
+    pub workspace_id: String,
+    pub after: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsCatalogPage {
+    pub apps: Vec<AppCatalogEntry>,
+    pub next_after: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppCatalogEntry {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub developer: String,
+    pub icon_url: Option<String>,
+    pub release: AppRegistryRelease,
+    pub compatible: bool,
+    pub installation: AppCatalogInstallation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AppRegistryRelease {
+    pub identity: AppRegistryIdentity,
+    pub version: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AppCatalogInstallation {
+    Available,
+    Manual {
+        target: AppPreviewTarget,
+        version: Option<String>,
+        downgrade: bool,
+    },
+    Installed {
+        target: AppPreviewTarget,
+        version: Option<String>,
+        update_available: bool,
+    },
+    Retained {
+        target: AppPreviewTarget,
+    },
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AppsCatalogInstallParams {
+    pub workspace_id: String,
+    pub slug: String,
+    pub release: AppRegistryRelease,
+    /// For updates, reinstalls and explicit adoption. Revision binds the
+    /// confirmation to the installation that was shown in the catalog.
+    pub target: Option<AppPreviewTarget>,
+    #[serde(default)]
+    pub confirm_component_changes: bool,
 }

@@ -129,6 +129,9 @@
       "description": "Verified presentation snapshot only; native authority remains in components.",
       "type": "object",
       "properties": {
+        "registry_managed": {
+          "type": "boolean"
+        },
         "categories": {
           "type": "array",
           "items": {

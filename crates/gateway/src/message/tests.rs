@@ -1846,6 +1846,7 @@ fn plugin_turn_normalization_keeps_parent_and_rejects_raw_owned_skill() {
             let now = chrono::Utc::now().fixed_offset();
             harness.crud_store.insert_plugin_installation(&pioneer_crud::PackageRecord {
                 kind: pioneer_crud::PackageKind::Plugin,
+                app_registry_origin_json: None,
                 app_manifest_json: None,
                 app_localizations_json: None,
                     operation_error_json: None,
@@ -1922,6 +1923,7 @@ async fn plugins_list_and_details_preserve_native_member_disclosure() {
     let now = chrono::Utc::now().fixed_offset();
     let parent = pioneer_crud::PackageRecord {
         kind: pioneer_crud::PackageKind::Plugin,
+        app_registry_origin_json: None,
         app_manifest_json: None,
         app_localizations_json: None,
         operation_error_json: None,
@@ -93139,6 +93141,7 @@ async fn failed_drained_selected_plugin_task_child(tool_calling: bool) {
     store
         .insert_plugin_installation(&pioneer_crud::PackageRecord {
             kind: pioneer_crud::PackageKind::Plugin,
+            app_registry_origin_json: None,
             app_manifest_json: None,
             app_localizations_json: None,
             operation_error_json: None,
@@ -93476,6 +93479,7 @@ async fn plugin_mutation_and_final_native_start_share_the_parent_admission_barri
     let now = chrono::Utc::now().fixed_offset();
     let parent = pioneer_crud::PackageRecord {
         kind: pioneer_crud::PackageKind::Plugin,
+        app_registry_origin_json: None,
         app_manifest_json: None,
         app_localizations_json: None,
         operation_error_json: None,

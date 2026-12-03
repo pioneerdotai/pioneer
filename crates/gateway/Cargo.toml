@@ -77,6 +77,7 @@ tokenizers.workspace = true
 flate2.workspace = true
 tar.workspace = true
 sha2.workspace = true
+semver.workspace = true
 zstd.workspace = true
 subtle.workspace = true
 hex.workspace = true

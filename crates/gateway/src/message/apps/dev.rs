@@ -277,6 +277,7 @@ impl MessageProcessor {
                             &workspace,
                             None,
                             Some(source),
+                            None,
                             &self.package_storage_root(&workspace, PackageKind::App),
                             prepared.snapshot,
                             plan,

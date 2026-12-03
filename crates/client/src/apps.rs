@@ -891,3 +891,53 @@ mod view_tests {
         assert!(core.app_view_publication(1).is_none());
     }
 }
+
+impl crate::core::ClientCore {
+    pub fn app_catalog_page(
+        &self,
+        origin: &crate::packages::runtime::PluginCommandOrigin,
+        params: &pioneer_protocol::AppsCatalogParams,
+    ) -> anyhow::Result<pioneer_protocol::AppsCatalogPage> {
+        self.app_catalog_rpc(
+            origin,
+            pioneer_protocol::constants::methods::APPS_CATALOG,
+            params,
+            crate::rpc::RPC_REQUEST_TIMEOUT,
+        )
+    }
+
+    pub fn install_app_from_catalog(
+        &self,
+        origin: &crate::packages::runtime::PluginCommandOrigin,
+        params: &pioneer_protocol::AppsCatalogInstallParams,
+    ) -> anyhow::Result<pioneer_protocol::AppItem> {
+        anyhow::ensure!(
+            self.plugins_management_allowed(&params.workspace_id),
+            "permission_denied"
+        );
+        self.app_catalog_rpc(
+            origin,
+            pioneer_protocol::constants::methods::APPS_CATALOG_INSTALL,
+            params,
+            std::time::Duration::from_secs(180),
+        )
+    }
+
+    fn app_catalog_rpc<T: serde::de::DeserializeOwned>(
+        &self,
+        origin: &crate::packages::runtime::PluginCommandOrigin,
+        method: &str,
+        params: &impl serde::Serialize,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<T> {
+        anyhow::ensure!(&self.plugin_command_origin() == origin, "app_catalog_stale");
+        let connection = origin
+            .connection_id
+            .ok_or_else(|| anyhow::anyhow!("gateway_not_connected"))?;
+        let sender = self.transport_runtime().ws_command_sender();
+        let bound = sender.requests_for_connection(connection);
+        let result = crate::rpc::send_json_rpc_request_typed(&bound, method, params, timeout)?;
+        anyhow::ensure!(&self.plugin_command_origin() == origin, "app_catalog_stale");
+        Ok(result)
+    }
+}

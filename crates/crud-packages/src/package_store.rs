@@ -669,15 +669,29 @@ impl PackageStore {
         state: &str,
         error: Option<String>,
     ) -> Result<()> {
+        self.finish_plugin_mutation_with_origin(id, revision, state, error, None)
+            .await
+    }
+
+    pub async fn finish_plugin_mutation_with_origin(
+        &self,
+        id: &str,
+        revision: i64,
+        state: &str,
+        error: Option<String>,
+        origin: Option<&pioneer_protocol::AppRegistryIdentity>,
+    ) -> Result<()> {
         if !matches!(state, "installed" | "interrupted") {
             bail!("invalid plugin outcome");
         }
+        let origin = origin.map(serde_json::to_string).transpose()?;
         let _runtime_change = self.connection.work_signal("apps.lifecycle").changing();
         self.retry_write_on_conflict(|| {
             let error = error.clone();
+            let origin = origin.as_deref();
             async move {
                 let db = self.connection.begin().await?;
-                plugins::finish_mutation(&db, id, revision, state, error).await?;
+                plugins::finish_mutation(&db, id, revision, state, error, origin).await?;
                 db.commit().await?;
                 Ok(())
             }

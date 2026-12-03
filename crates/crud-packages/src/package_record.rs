@@ -9,6 +9,7 @@ pub struct PackageRecord {
     pub kind: PackageKind,
     /// Validated App metadata snapshot, interpreted outside database capacity.
     pub app_manifest_json: Option<String>,
+    pub app_registry_origin_json: Option<String>,
     pub app_localizations_json: Option<String>,
     pub id: String,
     pub workspace_id: String,
@@ -56,7 +57,9 @@ impl PackageRecord {
     pub fn validate_domain(&self) -> anyhow::Result<()> {
         match self.kind {
             PackageKind::Plugin => anyhow::ensure!(
-                self.app_manifest_json.is_none() && self.app_localizations_json.is_none(),
+                self.app_manifest_json.is_none()
+                    && self.app_localizations_json.is_none()
+                    && self.app_registry_origin_json.is_none(),
                 "Plugin cannot contain App extension"
             ),
             PackageKind::App => {
@@ -94,6 +97,7 @@ impl PackageRecord {
         let app_slug = app.as_ref().map(|a| a.slug.clone());
         let mut row = Self {
             kind,
+            app_registry_origin_json: app.as_ref().and_then(|a| a.registry_origin_json.clone()),
             app_manifest_json: app.as_ref().map(|a| a.manifest_json.clone()),
             app_localizations_json: app.map(|a| a.localizations_json),
             id: parent.id,

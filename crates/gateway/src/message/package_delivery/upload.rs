@@ -3287,3 +3287,109 @@ mod tests {
         }
     }
 }
+
+impl MessageProcessor {
+    /// Register an archive fetched by the Gateway as a finalized delivery
+    /// session only after checking the entire bounded byte stream.
+    pub(in crate::message) async fn stage_registry_upload(
+        &self,
+        context: &RequestContext,
+        request: &RequestId,
+        workspace: &str,
+        mut response: reqwest::Response,
+        size: u64,
+        expected: &str,
+    ) -> std::result::Result<SkillUploadSessionRecord, JsonRpcErrorResponse> {
+        use crate::message::{apps::storage::AppStorage, packages::plugin_error};
+        use tokio::io::AsyncWriteExt;
+
+        let invalid = || plugin_error(request, "apps.registry_verification_failed");
+        let delivery = self.package_delivery_context();
+        let upload_id = pioneer_protocol::generate_id(21);
+        let directory = delivery
+            .upload_root
+            .join(sanitize_workspace_id_component(workspace))
+            .join(&upload_id);
+        let storage = self.app_storage.clone();
+        let staged = directory.clone();
+        let (space, mut cleanup) = super::prepare(move || -> Result<_> {
+            let space = storage.reserve_archive(&staged, size)?;
+            let mut cleanup = super::TemporaryDirectory::new()?;
+            fs::create_dir_all(staged.parent().context("upload parent missing")?)?;
+            fs::create_dir(&staged)?;
+            cleanup.remove_on_drop(staged);
+            Ok((space, cleanup))
+        })
+        .await
+        .and_then(|result| result)
+        .map_err(|error| plugin_error(request, AppStorage::error_code(&error)))?;
+        let payload = directory.join("payload.tar.gz");
+        let mut file = tokio::fs::File::create(&payload)
+            .await
+            .map_err(|_| invalid())?;
+        let mut total = 0;
+        let mut digest = Sha256::new(&digest::SHA256);
+        while let Some(chunk) = response.chunk().await.map_err(|_| invalid())? {
+            total += chunk.len() as u64;
+            if total > size {
+                return Err(invalid());
+            }
+            file.write_all(&chunk).await.map_err(|_| invalid())?;
+            digest.update(&chunk);
+        }
+        if total != size || hex::encode(digest.finish()) != expected {
+            return Err(invalid());
+        }
+        file.sync_all().await.map_err(|_| invalid())?;
+        drop(file);
+
+        let now = now_timestamp_secs();
+        let record = SkillUploadSessionRecord {
+            purpose: SkillUploadPurpose::App.as_str().into(),
+            upload_id,
+            workspace_id: workspace.into(),
+            connection_id: context.connection_id(),
+            status: UPLOAD_STATUS_FINALIZED.into(),
+            file_name: "registry.tar.gz".into(),
+            archive_format: SkillArchiveFormat::TarGz.as_str().into(),
+            compressed_size_bytes: size,
+            received_bytes: size,
+            sha256: expected.into(),
+            payload_path: payload.to_string_lossy().into(),
+            created_at_unix: now,
+            expires_at_unix: now
+                .saturating_add(i64::try_from(delivery.upload_ttl_secs).unwrap_or(3600)),
+            finalized_at_unix: Some(now),
+            consumed_at_unix: None,
+            aborted_at_unix: None,
+        };
+        // Once dispatch begins, control reconciliation owns orphan cleanup.
+        cleanup.preserve();
+        self.crud_store
+            .insert_skill_upload_session(&record)
+            .await
+            .map_err(|_| plugin_error(request, "plugins.install_failed"))?;
+        self.skill_upload_owners.lock().await.insert(
+            record.upload_id.clone(),
+            SkillUploadOwner {
+                owner: AuthenticatedTransferOwner::from_request_context(context),
+                archive_space: Some(Arc::new(space)),
+                app_preview: Default::default(),
+            },
+        );
+        Ok(record)
+    }
+
+    pub(in crate::message) async fn discard_registry_upload(
+        &self,
+        upload: &SkillUploadSessionRecord,
+    ) {
+        let _lock = self.acquire_skill_upload_lock(&upload.upload_id).await;
+        self.invalidate_upload(&upload.upload_id, now_timestamp_secs(), upload)
+            .await;
+        self.skill_upload_owners
+            .lock()
+            .await
+            .remove(&upload.upload_id);
+    }
+}

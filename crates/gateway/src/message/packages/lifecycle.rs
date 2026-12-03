@@ -16,13 +16,17 @@ struct PackageAction {
     cleanup_refs: Vec<String>,
     #[serde(default)]
     source_upload_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registry_origin: Option<AppRegistryIdentity>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    from_retained: bool,
 }
 impl PackageAction {
     fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             matches!(
                 self.kind.as_str(),
-                "" | "install" | "update" | "retry" | "remove" | "retained"
+                "" | "install" | "update" | "retry" | "remove" | "retained" | "rollback_registry"
             ),
             "plugins.pending_invalid"
         );
@@ -39,6 +43,15 @@ impl PackageAction {
         Ok(())
     }
 }
+fn retained_app(parent: &pioneer_crud::PackageRecord) -> bool {
+    parent.kind == PackageKind::App
+        && parent.state == "interrupted"
+        && parent.pending_json.as_deref().is_some_and(|pending| {
+            serde_json::from_str::<PackageAction>(pending)
+                .is_ok_and(|action| action.kind == "retained")
+        })
+}
+
 fn key(component: &ComponentPlan) -> PluginComponentKey {
     let component = component_preview(component);
     PluginComponentKey {
@@ -218,6 +231,7 @@ impl MessageProcessor {
                     intent: PluginManagementIntent::Continue,
                 },
                 admission,
+                None,
             )
             .await
             .map_err(|e| anyhow::anyhow!("{}", e.error.message))?;
@@ -248,7 +262,11 @@ impl MessageProcessor {
             )
             .await
             .map_err(|error| plugin_error(request, native_plugin_error_code(&error)))?;
-        if guard.parent.pending_json.is_some() || guard.parent.state == "removing" {
+        if guard.parent.app_registry_origin_json.is_some() {
+            return Err(plugin_error(request, "apps.registry_update_required"));
+        }
+        let retained = retained_app(&guard.parent);
+        if (guard.parent.pending_json.is_some() && !retained) || guard.parent.state == "removing" {
             return Err(plugin_error(request, "plugins.use_continue_or_remove"));
         }
         let owner = AuthenticatedTransferOwner::from_request_context(context);
@@ -282,6 +300,20 @@ impl MessageProcessor {
         )
         .await
         .map_err(|error| package_parse_error(request, error))?;
+        if retained {
+            if plan.tree_digest != guard.parent.package_fingerprint {
+                return Err(plugin_error(request, "plugins.fingerprint_changed"));
+            }
+            return Ok(PluginsUpdatePreviewResponse {
+                package: upload_preview_response(&plan),
+                supporting_files_changed: false,
+                added: Vec::new(),
+                updated: Vec::new(),
+                removed: Vec::new(),
+                identity_resets: Vec::new(),
+                authorization_changes: Vec::new(),
+            });
+        }
         let (mut removed, mut authorization_changes, current_content) = self
             .plugin_update_changes(&guard, &plan)
             .await
@@ -343,20 +375,7 @@ impl MessageProcessor {
                 .collect(),
             added,
             updated,
-            package: PluginsPreviewResponse {
-                name: plan
-                    .presentation
-                    .metadata
-                    .display_name
-                    .clone()
-                    .filter(|_| plan.kind == PackageKind::App)
-                    .unwrap_or_else(|| plan.presentation.name.clone()),
-                version: plan.presentation.version.clone(),
-                description: public_description(&plan),
-                fingerprint: plan.tree_digest.clone(),
-                components: plan.components.iter().map(component_preview).collect(),
-                diagnostics: public_diagnostics(&plan),
-            },
+            package: upload_preview_response(&plan),
             removed,
             authorization_changes,
         };
@@ -456,8 +475,42 @@ impl MessageProcessor {
         request: &RequestId,
         params: PluginsMutateParams,
     ) -> Result<PluginsMutationResponse, JsonRpcErrorResponse> {
-        self.mutate_plugin_admitted(context, request, params, None)
+        self.mutate_plugin_admitted(context, request, params, None, None)
             .await
+    }
+
+    pub(super) async fn update_from_registry(
+        &self,
+        context: &RequestContext,
+        request: &RequestId,
+        workspace: &str,
+        upload_id: &str,
+        slug: &str,
+        release: &AppRegistryRelease,
+        target: AppPreviewTarget,
+        confirm_changes: bool,
+    ) -> Result<PluginItem, JsonRpcErrorResponse> {
+        let response = self
+            .mutate_plugin_admitted(
+                context,
+                request,
+                PluginsMutateParams {
+                    workspace_id: workspace.into(),
+                    plugin_id: target.app_id,
+                    expected_revision: target.expected_revision,
+                    intent: PluginManagementIntent::Update {
+                        upload_id: upload_id.into(),
+                        expected_fingerprint: String::new(),
+                        confirm_changes,
+                    },
+                },
+                None,
+                Some((slug, release)),
+            )
+            .await?;
+        response
+            .plugin
+            .ok_or_else(|| plugin_error(request, "apps.registry_installation_changed"))
     }
 
     async fn mutate_plugin_admitted(
@@ -466,6 +519,7 @@ impl MessageProcessor {
         request: &RequestId,
         params: PluginsMutateParams,
         mut app_install: Option<Arc<AppInstallAdmission>>,
+        registry_release: Option<(&str, &AppRegistryRelease)>,
     ) -> Result<PluginsMutationResponse, JsonRpcErrorResponse> {
         let current = self
             .crud_store
@@ -556,11 +610,32 @@ impl MessageProcessor {
                 expected_fingerprint,
                 confirm_changes,
             } => {
-                if before.is_some() || guard.parent.state == "removing" {
+                let retained = retained_app(&guard.parent);
+                if (before.is_some() && !retained) || guard.parent.state == "removing" {
                     return Err(plugin_error(request, "plugins.use_continue_or_remove"));
                 }
                 if super::super::apps::dev::is_dev(&guard.parent) {
                     return Err(plugin_error(request, "apps.dev_use_source"));
+                }
+                if let Some((slug, release)) = registry_release {
+                    let same_origin =
+                        guard
+                            .parent
+                            .app_registry_origin_json
+                            .as_deref()
+                            .map(|value| {
+                                serde_json::from_str::<AppRegistryIdentity>(value)
+                                    .is_ok_and(|origin| origin == release.identity)
+                            });
+                    if guard.parent.kind != PackageKind::App
+                        || guard.parent.name != slug
+                        || same_origin == Some(false)
+                        || (retained && same_origin != Some(true))
+                    {
+                        return Err(plugin_error(request, "apps.registry_installation_changed"));
+                    }
+                } else if guard.parent.app_registry_origin_json.is_some() {
+                    return Err(plugin_error(request, "apps.registry_update_required"));
                 }
                 let owner = AuthenticatedTransferOwner::from_request_context(context);
                 {
@@ -590,13 +665,22 @@ impl MessageProcessor {
                     load_uploaded_plugin(guard.parent.kind, "update.verification_work", source)
                         .await
                         .map_err(|error| package_parse_error(request, error))?;
-                if plan.tree_digest != expected_fingerprint {
+                if let Some((slug, release)) = registry_release {
+                    validate_registry_package(request, slug, release, &source, &plan)?;
+                } else if plan.tree_digest != expected_fingerprint
+                    || (retained && plan.tree_digest != guard.parent.package_fingerprint)
+                {
                     return Err(plugin_error(request, "plugins.fingerprint_changed"));
                 }
-                let (removed, auth, _) = self
-                    .plugin_update_changes(&guard, &plan)
-                    .await
-                    .map_err(|_| plugin_error(request, "plugins.package_changed"))?;
+                let (removed, auth) = if retained {
+                    (Vec::new(), Vec::new())
+                } else {
+                    let (removed, auth, _) = self
+                        .plugin_update_changes(&guard, &plan)
+                        .await
+                        .map_err(|_| plugin_error(request, "plugins.package_changed"))?;
+                    (removed, auth)
+                };
                 let links = self
                     .crud_store
                     .list_plugin_components(&guard.parent.id)
@@ -608,7 +692,9 @@ impl MessageProcessor {
                             matches_key(&key(component), &link.kind, &link.member_key)
                         })
                 });
-                if !confirm_changes && (!removed.is_empty() || !auth.is_empty() || identity_resets)
+                if !confirm_changes
+                    && !retained
+                    && (!removed.is_empty() || !auth.is_empty() || identity_resets)
                 {
                     return Err(plugin_error(request, "plugins.confirm_changes"));
                 }
@@ -656,6 +742,10 @@ impl MessageProcessor {
                         if staged.exists() {
                             std::fs::remove_dir_all(&staged)?;
                         }
+                        let backup = staged.with_file_name("package-backup");
+                        if backup.exists() {
+                            std::fs::remove_dir_all(backup)?;
+                        }
                         publish_package(&snapshot, &staged)?;
                         let copy = if kind == PackageKind::App {
                             Snapshot::capture_file_backed(&staged, limits, |_| false, || false)?
@@ -670,6 +760,8 @@ impl MessageProcessor {
                 let action = PackageAction {
                     kind: "update".into(),
                     source_upload_id: Some(upload_id.clone()),
+                    registry_origin: registry_release.map(|(_, release)| release.identity.clone()),
+                    from_retained: retained,
                     children,
                     target_fingerprint: plan.tree_digest.clone(),
                     ..Default::default()
@@ -950,9 +1042,15 @@ impl MessageProcessor {
             .map_err(|_| plugin_error(request, "plugins.pending_invalid"))?;
         self.publish_plugin_changed(&guard.parent).await;
         let deadline = self.agent_manager.control_operation_deadline();
+        let mut activation_started = false;
         let result = async {
             self.stop_plugin_execution(&guard, deadline).await?;
             self.cleanup_pending_refs(&guard).await?;
+            if action.kind == "rollback_registry" {
+                self.restore_registry_package(&guard, &action.target_fingerprint)
+                    .await?;
+                return Ok(false);
+            }
             if action.kind == "remove" {
                 let links = self
                     .crud_store
@@ -1052,7 +1150,14 @@ impl MessageProcessor {
                     let _app_install = fs_admission;
                     let package = Path::new(&parent.package_path);
                     if fs_action.kind == "update" {
-                        swap_package_after_stop(package)?;
+                        if fs_action.from_retained
+                            && !package.exists()
+                            && package.with_file_name("package-next").exists()
+                        {
+                            std::fs::rename(package.with_file_name("package-next"), package)?;
+                        } else {
+                            swap_package_after_stop(package)?;
+                        }
                     }
                     let (_, plan) = installed_package(
                         parent,
@@ -1074,6 +1179,7 @@ impl MessageProcessor {
                         .iter()
                         .any(|key| matches_key(key, &link.kind, &link.member_key))
                     {
+                        activation_started = true;
                         self.remove_plugin_component(context, request, &guard, &link)
                             .await?;
                         self.crud_store
@@ -1088,6 +1194,7 @@ impl MessageProcessor {
                 }
                 if let Some(app) = &plan.app {
                     let metadata = pioneer_crud::PreparedAppMetadata::from_package(app)?;
+                    activation_started = true;
                     self.crud_store
                         .publish_app_package(
                             &guard.parent.id,
@@ -1112,8 +1219,21 @@ impl MessageProcessor {
             }
             self.apply_plugin_components(context, request, &guard, &action, &plan, &app_install)
                 .await?;
+            self.crud_store
+                .prepare_plugin_reload(&guard.parent.id, guard.parent.revision)
+                .await?;
+            self.mcp_service.reload_after_plugin_change(&guard).await?;
+            self.crud_store
+                .finish_plugin_mutation_with_origin(
+                    &guard.parent.id,
+                    guard.parent.revision,
+                    "installed",
+                    Some(serde_json::to_string(&public_diagnostics(&plan))?),
+                    action.registry_origin.as_ref(),
+                )
+                .await?;
             let cleanup_admission = app_install.clone();
-            guard
+            let _ = guard
                 .fs(move |parent| {
                     let _app_install = cleanup_admission;
                     let next = Path::new(&parent.package_path).with_file_name("package-next");
@@ -1126,22 +1246,46 @@ impl MessageProcessor {
                     }
                     Ok(())
                 })
-                .await?;
-            self.crud_store
-                .prepare_plugin_reload(&guard.parent.id, guard.parent.revision)
-                .await?;
-            self.mcp_service.reload_after_plugin_change(&guard).await?;
-            self.crud_store
-                .finish_plugin_mutation(
-                    &guard.parent.id,
-                    guard.parent.revision,
-                    "installed",
-                    Some(serde_json::to_string(&public_diagnostics(&plan))?),
-                )
-                .await?;
+                .await;
             Ok(false)
         }
         .await;
+        if result.is_err()
+            && !activation_started
+            && registry_release.is_some()
+            && !action.from_retained
+        {
+            // Native members still refer to the old package. Record the
+            // recovery target before restoring the tree so Continue can retry.
+            let rollback = PackageAction {
+                kind: "rollback_registry".into(),
+                target_fingerprint: guard.parent.package_fingerprint.clone(),
+                ..Default::default()
+            };
+            let saved = self
+                .crud_store
+                .replace_plugin_pending(
+                    &guard.parent.id,
+                    guard.parent.revision,
+                    &serde_json::to_string(&rollback).expect("serializable recovery plan"),
+                )
+                .await;
+            if saved.is_ok()
+                && self
+                    .restore_registry_package(&guard, &rollback.target_fingerprint)
+                    .await
+                    .is_ok()
+            {
+                if let Ok(Some(parent)) = self
+                    .crud_store
+                    .find_package_installation(&guard.parent.id)
+                    .await
+                {
+                    self.publish_plugin_changed(&parent).await;
+                }
+                return Err(plugin_error(request, "apps.registry_previous_restored"));
+            }
+        }
         if result.is_err() {
             if let Some(current) = self
                 .crud_store
@@ -1204,6 +1348,49 @@ impl MessageProcessor {
             }),
         }
     }
+    async fn restore_registry_package(
+        &self,
+        guard: &PluginMutationGuard,
+        fingerprint: &str,
+    ) -> anyhow::Result<()> {
+        let expected = fingerprint.to_owned();
+        let limits = guard.limits;
+        guard
+            .fs(move |parent| {
+                let package = Path::new(&parent.package_path);
+                let backup = package.with_file_name("package-backup");
+                if backup.exists() {
+                    if package.exists() {
+                        let staged = package.with_file_name("package-next");
+                        anyhow::ensure!(!staged.exists(), "plugins.package_repair_required");
+                        std::fs::rename(package, staged)?;
+                    }
+                    std::fs::rename(backup, package)?;
+                }
+                installed_package(
+                    parent,
+                    &tokio_util::sync::CancellationToken::new(),
+                    limits,
+                    &expected,
+                )?;
+                Ok(())
+            })
+            .await?;
+        self.crud_store
+            .finish_plugin_mutation(&guard.parent.id, guard.parent.revision, "installed", None)
+            .await?;
+        let _ = guard
+            .fs(|parent| {
+                let staged = Path::new(&parent.package_path).with_file_name("package-next");
+                if staged.exists() {
+                    std::fs::remove_dir_all(staged)?;
+                }
+                Ok(())
+            })
+            .await;
+        Ok(())
+    }
+
     async fn native_write_for_link(
         &self,
         guard: &PluginMutationGuard,

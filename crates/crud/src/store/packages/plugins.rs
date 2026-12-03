@@ -277,6 +277,19 @@ impl CrudStore {
             .await
     }
 
+    pub async fn finish_plugin_mutation_with_origin(
+        &self,
+        id: &str,
+        revision: i64,
+        state: &str,
+        error: Option<String>,
+        origin: Option<&pioneer_protocol::AppRegistryIdentity>,
+    ) -> Result<()> {
+        self.package_store()
+            .finish_plugin_mutation_with_origin(id, revision, state, error, origin)
+            .await
+    }
+
     pub async fn replace_plugin_pending(
         &self,
         id: &str,

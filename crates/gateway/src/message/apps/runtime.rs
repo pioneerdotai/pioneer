@@ -77,6 +77,44 @@ pub(crate) struct AppRuntime {
     recovered: AtomicBool,
 }
 impl AppRuntime {
+    #[cfg(test)]
+    pub(in crate::message) async fn seed_ready_for_app_test(
+        &self,
+        parent: &pioneer_crud::PackageRecord,
+        upstream: Option<std::net::SocketAddr>,
+    ) -> (String, CancellationToken) {
+        let execution_id = pioneer_protocol::generate_id(21);
+        let cancel = CancellationToken::new();
+        let upstream = upstream.map(|address| AppUpstream {
+            execution_id: execution_id.clone(),
+            address,
+            credential: pioneer_protocol::AuthSecretString::new("test-upstream"),
+            cancellation: cancel.child_token(),
+        });
+        self.executions.lock().await.insert(
+            parent.id.clone(),
+            Execution {
+                activity: Arc::new(AppActivity::default()),
+                reservation: Arc::new(Mutex::new(None)),
+                vm_pending: Arc::new(AtomicBool::new(false)),
+                sandbox: Arc::new(RwLock::new(None)),
+                creation: Arc::new(Mutex::new(None)),
+                logs: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+                startup: Correlation::default(),
+                revision: parent.revision,
+                cancel: cancel.clone(),
+                task: Arc::new(Mutex::new(None)),
+                status: Arc::new(RwLock::new(RuntimeStatus {
+                    state: "ready".into(),
+                    execution_id: Some(execution_id.clone()),
+                    failure: None,
+                })),
+                upstream: Arc::new(RwLock::new(upstream)),
+            },
+        );
+        (execution_id, cancel)
+    }
+
     pub(super) async fn startup_correlation(
         &self,
         app: &str,
@@ -1915,6 +1953,7 @@ mod backend_execution_access_tests {
     fn app(id: &str, workspace: &str) -> pioneer_crud::PackageRecord {
         pioneer_crud::PackageRecord {
         kind: pioneer_protocol::PackageKind::App,
+        app_registry_origin_json: None,
         app_manifest_json: Some(serde_json::json!({"slug":"example-app", "name":"Example", "version":"1.0.0", "shortDescription":"Example", "developer":{"name":"Author"}, "icon":{"light":"./icon.png", "dark":"./icon.png"}}).to_string()),
         app_localizations_json: Some("{}".into()),
         operation_error_json: None,
@@ -1980,29 +2019,10 @@ mod backend_execution_access_tests {
             .await
             .unwrap()
             .unwrap();
-        let cancel = CancellationToken::new();
-        let execution_id = pioneer_protocol::generate_id(21);
-        processor.app_runtime.executions.lock().await.insert(
-            id.clone(),
-            Execution {
-                activity: Arc::new(AppActivity::default()),
-                reservation: Arc::new(Mutex::new(None)),
-                vm_pending: Arc::new(AtomicBool::new(false)),
-                sandbox: Arc::new(RwLock::new(None)),
-                creation: Arc::new(Mutex::new(None)),
-                logs: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
-                startup: Correlation::default(),
-                revision: installed.revision,
-                cancel: cancel.clone(),
-                task: Arc::new(Mutex::new(None)),
-                status: Arc::new(RwLock::new(RuntimeStatus {
-                    state: "ready".into(),
-                    execution_id: Some(execution_id.clone()),
-                    failure: None,
-                })),
-                upstream: Arc::new(RwLock::new(None)),
-            },
-        );
+        let (execution_id, cancel) = processor
+            .app_runtime
+            .seed_ready_for_app_test(&installed, None)
+            .await;
         let (_, current) = processor.host_api.issue(
             id.clone(),
             workspace.clone(),
