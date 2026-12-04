@@ -400,7 +400,7 @@ fn locale(s: &str, p: &str) -> Result<String> {
     canonical_app_locale(s).map_err(|_| ManifestError::new("invalid_locale", p))
 }
 
-pub fn canonical_app_locale(value: &str) -> Result<String, &'static str> {
+pub fn canonical_app_locale(value: &str) -> std::result::Result<String, &'static str> {
     value
         .parse::<icu_locale_core::LanguageIdentifier>()
         .map(|locale| locale.to_string())
