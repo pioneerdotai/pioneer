@@ -2000,7 +2000,7 @@ impl MessageProcessor {
             return;
         }
 
-        self.notify_thread_tree_changed(workspace_id).await;
+        self.notify_thread_tree_layout_changed(workspace_id).await;
     }
 
     pub(super) async fn thread_folder_create(
@@ -2126,7 +2126,7 @@ impl MessageProcessor {
             return;
         }
 
-        self.notify_thread_tree_changed(workspace_id).await;
+        self.notify_thread_tree_layout_changed(workspace_id).await;
     }
 
     pub(super) async fn thread_folder_move(
@@ -2370,12 +2370,17 @@ impl MessageProcessor {
         }
 
         if deleted {
-            self.notify_thread_tree_changed(workspace_id).await;
+            self.notify_thread_tree_layout_changed(workspace_id).await;
         }
     }
 
     pub(super) async fn notify_thread_tree_changed(&self, workspace_id: String) {
         self.dirty_push(&workspace_id, None, None, None, true, None);
+        self.notify_thread_tree_layout_changed(workspace_id).await;
+    }
+
+    async fn notify_thread_tree_layout_changed(&self, workspace_id: String) {
+        // Refresh the directory layout while preserving activity subscriptions.
         let notification = ThreadTreeChangedNotification { workspace_id };
         self.send_notification_to_workspace_connections(
             notification.workspace_id.as_str(),

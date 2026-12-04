@@ -7,11 +7,11 @@ use crate::agent_grant::agent_execution_grant_fingerprint;
 use crate::agent_identity::{SOURCE_EPHEMERAL, load_agent_presentation_snapshot};
 use crate::agent_identity_catalog::{CliRuntimeIdentitySeed, sync_cli_runtime_identity_catalog};
 use crate::time::utc_now;
-use pioneer_entity::{agent_execution_grant, agent_presentation_snapshot};
+use pioneer_entity::agent_execution_grant;
 use pioneer_postgres_pools::PostgresDatabase;
 use pioneer_postgres_test::TestDatabase;
 use pioneer_protocol::AgentIdentityId;
-use sea_orm::{ActiveModelTrait, PaginatorTrait, TransactionTrait};
+use sea_orm::{PaginatorTrait, TransactionTrait};
 use sha2::{Digest, Sha256};
 
 struct FixtureStore(PostgresDatabase);

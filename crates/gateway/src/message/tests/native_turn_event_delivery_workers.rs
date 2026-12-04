@@ -782,7 +782,6 @@ async fn empty_delivery_owners_and_projection_cycles_do_not_repeat_deadline_quer
         PostgresDatabase, PostgresReadClass, PostgresReadEvent, PostgresReadOutcome,
         PostgresWriteExecutor,
     };
-    let temp = tempfile::tempdir().unwrap();
     let postgres_fixture = pioneer_postgres_test::scoped_database().await.unwrap();
     let (_, _, _) = setup_postgres_workspace_manager(&postgres_fixture).await;
     let writer = postgres_fixture.connect_with_limit(1).await.unwrap();

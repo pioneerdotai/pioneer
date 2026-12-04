@@ -6,14 +6,14 @@ use pioneer_compaction::{
 use pioneer_crud::{CanonicalTurnEventPayload as Event, CrudStore, compaction::*};
 use pioneer_entity::{
     compaction_lifecycle_pending as pending, compaction_lifecycle_scope as scope,
-    compaction_lifecycle_sequence as sequence, compaction_runner_state as runner,
+    compaction_runner_state as runner,
 };
 use pioneer_postgres_pools::{PostgresDatabase, PostgresWriteExecutor};
 use pioneer_postgres_test::TestDatabase;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, Statement, TransactionTrait,
 };
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 const NOW: i64 = 2_000_000_000_000;
 
 async fn open(fixture: &TestDatabase) -> (CrudStore, PostgresWriteExecutor) {

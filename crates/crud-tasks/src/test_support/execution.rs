@@ -135,14 +135,15 @@ pub async fn attach_test_agent_execution_contract(
         .expect("test Task occurrence contract should persist");
 }
 
-use crate::event_fanout::{TaskEventFanoutOutcome, TaskEventFanoutPage};
-use crate::event_records::AppendedTaskEvent;
 use crate::event_store::TaskEventStore;
 use crate::test_support::task_projection::{NoFrozenOutput, sample_task, sample_task_run};
 
+#[cfg(test)]
 pub(crate) async fn drain_custom_publisher_fanout(
     store: &TaskEventStore<NoFrozenOutput>,
-) -> Vec<AppendedTaskEvent> {
+) -> Vec<crate::event_records::AppendedTaskEvent> {
+    use crate::event_fanout::{TaskEventFanoutOutcome, TaskEventFanoutPage};
+
     let clock = || chrono::Utc::now().timestamp();
     let mut delivered = Vec::new();
     for row in store.due_task_event_fanout(clock(), 64).await.unwrap() {

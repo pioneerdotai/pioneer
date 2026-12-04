@@ -1492,7 +1492,6 @@ fn is_transient_scheduler_storage_error(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::is_transient_scheduler_storage_error;
-    use anyhow::anyhow;
 
     #[test]
     fn scheduler_treats_pool_acquire_timeout_as_transient_storage_access() {

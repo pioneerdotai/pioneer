@@ -4148,7 +4148,7 @@ fn task_child_scope_rotation_survives_undeferable_heads_and_wraps() {
         use pioneer_entity::{
             task_child_reconcile_pending as point, task_child_reconcile_scope as scope,
         };
-        use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
+        use sea_orm::{ConnectionTrait, EntityTrait, Set};
         let (workspaces, store, _) = setup_workspace_manager().await;
         let processor = Arc::new(MessageProcessor::new(
             Arc::new(ThreadManager::new("test-model", "openai")),
@@ -4289,7 +4289,7 @@ fn child_due_passes_revisit_behind_cursor_work_despite_continuous_suffix_growth(
         use pioneer_entity::{
             task_child_reconcile_pending as point, task_child_reconcile_scope as scope,
         };
-        use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set};
+        use sea_orm::{ConnectionTrait, EntityTrait, Set};
         let (workspaces, store, _) = setup_workspace_manager().await;
         let processor = Arc::new(MessageProcessor::new(
             Arc::new(ThreadManager::new("test-model", "openai")),

@@ -100,6 +100,22 @@ async fn participant_service_is_idempotent_scoped_and_preserves_creator_membersh
         .await?;
         tx.commit().await?;
 
+        assert!(
+            store
+                .add_private_thread_participant(
+                    &fixture.gateway_id,
+                    &fixture.blue_workspace_id,
+                    &thread_id,
+                    Some(&fixture.member_id),
+                    &participant_id,
+                    PersistedActorRef::Principal(fixture.member_id.clone()),
+                    &grant_order,
+                )
+                .await?
+                .is_none(),
+            "a workspace cannot grant access to a private thread in another workspace"
+        );
+
         let first = store
             .add_private_thread_participant(
                 &fixture.gateway_id,

@@ -63,7 +63,7 @@ async fn seed<C: ConnectionTrait>(
             .do_nothing()
             .to_owned(),
     )
-    .do_nothing()
+    .try_insert()
     .exec(db)
     .await
     .unwrap();

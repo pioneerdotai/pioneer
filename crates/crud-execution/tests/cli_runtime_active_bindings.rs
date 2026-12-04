@@ -10,8 +10,8 @@ use pioneer_entity::{turn_cli_runtime_binding as binding, workspace};
 use pioneer_postgres_pools::PostgresDatabase;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryTrait, Set, Statement, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryTrait, Set, Statement, TransactionTrait,
 };
 use std::{
     sync::{
