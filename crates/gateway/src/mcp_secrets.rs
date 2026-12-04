@@ -64,6 +64,12 @@ pub(crate) async fn garbage_collection_orphan_mcp_secrets(
                     }
                 }
             }
+            if let Some(reference) = plan
+                .get("registry_secret_snapshot")
+                .and_then(|v| v.as_str())
+            {
+                active_refs.insert(reference.to_owned());
+            }
             for field in ["cleanup_refs", "retained_refs"] {
                 for entry in plan
                     .get(field)

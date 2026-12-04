@@ -52,6 +52,22 @@ pub struct PackageRecord {
     pub updated_at: DateTimeWithTimeZone,
 }
 impl PackageRecord {
+    /// The release is active while its retired resources remain fenced by their links.
+    pub fn registry_cleanup_pending(&self) -> bool {
+        self.kind == PackageKind::App
+            && self.state == "installed"
+            && self.pending_json.as_deref().is_some_and(|pending| {
+                serde_json::from_str::<serde_json::Value>(pending).is_ok_and(|plan| {
+                    plan["kind"] == "registry_cleanup" && plan["activation_committed"] == true
+                })
+            })
+    }
+
+    pub fn execution_committed(&self) -> bool {
+        self.state == "installed"
+            && (self.pending_json.is_none() || self.registry_cleanup_pending())
+    }
+
     /// Prepare before entering database capacity. The commit revalidates scope,
     /// kind, revision and unique identity through generated Entities and constraints.
     pub fn validate_domain(&self) -> anyhow::Result<()> {

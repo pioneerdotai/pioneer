@@ -8,6 +8,8 @@ use sea_orm::{
     QueryFilter, QueryOrder, QuerySelect, Set,
 };
 
+pub const REGISTRY_RETIRED_COMPONENT: &str = "component_retired_from_registry_release";
+
 pub async fn list<C: ConnectionTrait>(
     db: &C,
     workspace: &str,
@@ -508,10 +510,19 @@ pub async fn finish_mutation(
     state: &str,
     error: Option<String>,
     registry_origin_json: Option<&str>,
+    checkpoint: Option<(&str, &str)>,
 ) -> Result<()> {
     let parent = lock_parent(db, id).await?.context("plugins.not_found")?;
     if parent.revision != revision || parent.pending_json.is_none() {
         bail!("plugins.stale");
+    }
+    if let Some((expected, _)) = checkpoint {
+        anyhow::ensure!(
+            parent.kind == crate::PackageKind::App
+                && parent.state == "installed"
+                && parent.pending_json.as_deref() == Some(expected),
+            "plugins.stale"
+        );
     }
     if let Some(origin) = registry_origin_json {
         anyhow::ensure!(parent.kind == crate::PackageKind::App && state == "installed");
@@ -525,7 +536,7 @@ pub async fn finish_mutation(
     let mut row: package_installation::ActiveModel = parent.operational();
     row.state = Set(state.into());
     if state == "installed" {
-        row.pending_json = Set(None);
+        row.pending_json = Set(checkpoint.map(|(_, pending)| pending.to_owned()));
     }
     row.last_error_json = Set(error
         .as_deref()
@@ -579,6 +590,7 @@ pub async fn delete_parent(
 }
 
 pub async fn interrupt_unfinished(db: &sea_orm::DatabaseTransaction) -> Result<usize> {
+    use sea_orm::sea_query::Expr;
     let parents = package_installation::Entity::find()
         .filter(
             Condition::any()
@@ -590,7 +602,13 @@ pub async fn interrupt_unfinished(db: &sea_orm::DatabaseTransaction) -> Result<u
                 .add(
                     Condition::all()
                         .add(package_installation::Column::State.eq("installed"))
-                        .add(package_installation::Column::PendingJson.is_not_null()),
+                        .add(package_installation::Column::PendingJson.is_not_null())
+                        // pending_json is a validated, bounded text journal. The
+                        // JSON operators distinguish an active release from
+                        // the reversible installed state used for MCP reload.
+                        .add(Expr::cust(
+                            "NOT COALESCE(kind = 'app' AND pending_json::jsonb->>'kind' = 'registry_cleanup' AND pending_json::jsonb->'activation_committed' = 'true'::jsonb, false)",
+                        )),
                 ),
         )
         .limit(128)
@@ -804,10 +822,11 @@ pub async fn validate_native_write<C: ConnectionTrait>(
                 || parent.workspace_id != workspace
                 || parent.revision != write.expected_revision
                 || parent.pending_json.is_none()
-                || !matches!(
+                || !(matches!(
                     parent.state.as_str(),
                     "updating" | "removing" | "interrupted"
-                )
+                ) || (parent.registry_cleanup_pending()
+                    && link.diagnostic.as_deref() == Some(REGISTRY_RETIRED_COMPONENT)))
             {
                 bail!("plugin native settings admission changed");
             }
@@ -830,9 +849,10 @@ pub async fn publish_native_write(
         .one(db)
         .await?
         .context("plugin component missing")?;
+    let retired = link.diagnostic.as_deref() == Some(REGISTRY_RETIRED_COMPONENT);
     let mut row: package_component::ActiveModel = link.into();
     row.override_fields_json = Set(write.override_fields_json.clone());
-    if removed {
+    if removed && !retired {
         row.status = Set("removed_by_user".into());
         row.diagnostic = Set(None);
     }
@@ -1031,10 +1051,10 @@ pub async fn forget_component(
     let parent = lock_parent(db, id).await?.context("plugins.not_found")?;
     if parent.revision != revision
         || parent.pending_json.is_none()
-        || !matches!(
+        || !(matches!(
             parent.state.as_str(),
             "updating" | "removing" | "interrupted"
-        )
+        ) || parent.registry_cleanup_pending())
     {
         bail!("plugins.stale");
     }
@@ -1045,6 +1065,11 @@ pub async fn forget_component(
         .one(db)
         .await?
     {
+        if parent.registry_cleanup_pending()
+            && row.diagnostic.as_deref() != Some(REGISTRY_RETIRED_COMPONENT)
+        {
+            bail!("package member is not retired");
+        }
         if row.skill_id.is_some() || row.mcp_installation_id.is_some() {
             bail!("native component must be removed first");
         }

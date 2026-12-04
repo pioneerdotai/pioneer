@@ -228,7 +228,7 @@ impl MessageProcessor {
         &self,
         parent: &pioneer_crud::PackageRecord,
     ) -> Result<Option<AppActivityHold>> {
-        anyhow::ensure!(parent.pending_json.is_none(), "apps.unavailable");
+        anyhow::ensure!(parent.execution_committed(), "apps.unavailable");
         if super::dev::is_dev(parent) {
             return Ok(None);
         }
@@ -693,7 +693,7 @@ impl MessageProcessor {
         )
         .await?;
         let active = parent.enabled
-            && parent.state == "installed"
+            && parent.execution_committed()
             && workspace.is_some_and(|scope| scope.is_active);
         let manifest = parent
             .app_manifest_json

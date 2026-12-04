@@ -139,6 +139,7 @@ pub(super) fn diagnostic_affects_status(diagnostic: &PluginDiagnostic) -> bool {
             | "vendor_subset_import"
             | "ignored_vendor_manifest"
             | "ignored_vendor_feature"
+            | "registry_cleanup_pending"
     )
 }
 
@@ -265,10 +266,7 @@ impl MessageProcessor {
         let guard = self
             .acquire_plugin_mutation(workspace, plugin_id, parent.revision)
             .await?;
-        anyhow::ensure!(
-            guard.parent.state == "installed" && guard.parent.pending_json.is_none(),
-            "plugins.not_found"
-        );
+        anyhow::ensure!(guard.parent.execution_committed(), "plugins.not_found");
         let revision = revision.to_owned();
         let limits = guard.limits;
         let result = guard
@@ -1702,6 +1700,15 @@ impl MessageProcessor {
                 });
             }
         }
+        let registry_cleanup = parent.registry_cleanup_pending();
+        if registry_cleanup {
+            diagnostics.push(PluginDiagnostic {
+                code: "registry_cleanup_pending".into(),
+                path: String::new(),
+                message: "The active release is ready. Continue to remove retired resources."
+                    .into(),
+            });
+        }
         let app_manifest = if parent.kind == PackageKind::App {
             Some(pioneer_apps::AppManifest::parse(
                 parent
@@ -1728,7 +1735,7 @@ impl MessageProcessor {
                         .as_bytes(),
                 )?,
             );
-            if parent.state == "installed" && parent.pending_json.is_none() {
+            if parent.execution_committed() {
                 let stored = parent.clone();
                 let limits = self
                     .package_delivery_context()
@@ -1762,8 +1769,7 @@ impl MessageProcessor {
                             && current.revision == parent.revision
                             && current.package_fingerprint == parent.package_fingerprint
                             && current.enabled == parent.enabled
-                            && current.state == "installed"
-                            && current.pending_json.is_none()),
+                            && current.execution_committed()),
                     "packages.stale"
                 );
                 match prepared {
@@ -1836,7 +1842,10 @@ impl MessageProcessor {
             .then(|| self.app_auto_unload_enabled(&parent.workspace_id, &parent.id)),
             state: if parent.last_error.as_deref() == Some("plugins.data_retained") {
                 "retained".into()
-            } else if parent.pending_json.is_some() && parent.state == "installed" {
+            } else if parent.pending_json.is_some()
+                && parent.state == "installed"
+                && !registry_cleanup
+            {
                 "updating".into()
             } else {
                 parent.state.clone()
@@ -1844,7 +1853,10 @@ impl MessageProcessor {
             revision: parent.revision,
             status: if parent.last_error.as_deref() == Some("plugins.data_retained") {
                 "retained".into()
-            } else if parent.state == "installed" && parent.pending_json.is_some() {
+            } else if parent.state == "installed"
+                && parent.pending_json.is_some()
+                && !registry_cleanup
+            {
                 "updating".into()
             } else if parent.state != "installed" {
                 parent.state.clone()
@@ -2868,8 +2880,7 @@ pub(super) async fn acquire_plugin_selection_admission(
             parent.kind == selected.kind
                 && parent.workspace_id == workspace
                 && parent.enabled
-                && parent.state == "installed"
-                && parent.pending_json.is_none()
+                && parent.execution_committed()
                 && parent.revision == selected.revision,
             "plugins.stale_or_disabled"
         );
@@ -2922,8 +2933,7 @@ pub(super) async fn validate_cli_plugin_selection(
                 && parent.workspace_id == workspace
                 && parent.revision == selected.revision
                 && parent.enabled
-                && parent.state == "installed"
-                && parent.pending_json.is_none(),
+                && parent.execution_committed(),
             "plugins.stale_or_disabled"
         );
     }

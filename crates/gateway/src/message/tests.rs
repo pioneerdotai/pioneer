@@ -1718,6 +1718,15 @@ async fn setup_cli_runtime_security_harness_for_principal(
     runtime_kind: Option<CLIAgentRuntimeKind>,
     principal: Option<Arc<crate::auth::AuthenticatedSessionPrincipal>>,
 ) -> CliRuntimeSecurityHarness {
+    setup_cli_runtime_security_harness_with_secrets(runtime_kind, principal, test_gateway_secrets())
+        .await
+}
+
+async fn setup_cli_runtime_security_harness_with_secrets(
+    runtime_kind: Option<CLIAgentRuntimeKind>,
+    principal: Option<Arc<crate::auth::AuthenticatedSessionPrincipal>>,
+    gateway_secrets: Arc<GatewaySecrets>,
+) -> CliRuntimeSecurityHarness {
     // Security tests normally consume each response immediately, while the
     // self-improvement vertical E2E intentionally leaves several real
     // Composer children running at once. Keep the test transport bounded but
@@ -1770,7 +1779,7 @@ async fn setup_cli_runtime_security_harness_for_principal(
         session_manager,
         workspace_manager.clone(),
         crud_store.clone(),
-        test_gateway_secrets(),
+        gateway_secrets,
         test_summary_config(),
         tool_loop_config,
     )

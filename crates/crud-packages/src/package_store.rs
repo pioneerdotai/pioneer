@@ -165,8 +165,7 @@ impl PackageStore {
                     if parent.kind != selected.kind
                         || parent.workspace_id != thread.workspace_id
                         || !parent.enabled
-                        || parent.state != "installed"
-                        || parent.pending_json.is_some()
+                        || !parent.execution_committed()
                         || parent.revision != selected.revision
                     {
                         bail!("plugin changed during preparation");
@@ -394,8 +393,7 @@ impl PackageStore {
         };
         Ok(parent.workspace_id == workspace
             && parent.enabled
-            && parent.state == "installed"
-            && parent.pending_json.is_none()
+            && parent.execution_committed()
             && link.status == "installed")
     }
     /// Native MCP sessions may be recreated during the final reload while
@@ -691,13 +689,53 @@ impl PackageStore {
             let origin = origin.as_deref();
             async move {
                 let db = self.connection.begin().await?;
-                plugins::finish_mutation(&db, id, revision, state, error, origin).await?;
+                plugins::finish_mutation(&db, id, revision, state, error, origin, None).await?;
                 db.commit().await?;
                 Ok(())
             }
         })
         .await
     }
+    pub async fn commit_registry_activation(
+        &self,
+        id: &str,
+        revision: i64,
+        expected_pending: &str,
+        cleanup: &str,
+        diagnostics: String,
+        origin: &pioneer_protocol::AppRegistryIdentity,
+    ) -> Result<()> {
+        anyhow::ensure!(cleanup.len() <= 65536, "plugin pending plan too large");
+        let cleanup_plan: serde_json::Value = serde_json::from_str(cleanup)?;
+        anyhow::ensure!(
+            cleanup_plan["kind"] == "registry_cleanup"
+                && cleanup_plan["activation_committed"] == true,
+            "invalid Registry cleanup checkpoint"
+        );
+        let origin = serde_json::to_string(origin)?;
+        let _runtime_change = self.connection.work_signal("apps.lifecycle").changing();
+        self.retry_write_on_conflict(|| {
+            let diagnostics = diagnostics.clone();
+            let origin = &origin;
+            async move {
+                let db = self.connection.begin().await?;
+                plugins::finish_mutation(
+                    &db,
+                    id,
+                    revision,
+                    "installed",
+                    Some(diagnostics),
+                    Some(origin),
+                    Some((expected_pending, cleanup)),
+                )
+                .await?;
+                db.commit().await?;
+                Ok(())
+            }
+        })
+        .await
+    }
+
     pub async fn replace_plugin_pending(
         &self,
         id: &str,

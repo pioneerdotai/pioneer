@@ -228,7 +228,7 @@ fn installation(
         && (!(matches!(listing.slug.as_str(), "terminal" | "sheets" | "design"))
             || listing.developer.slug == "pioneer");
     let retained = crate::message::packages::retained_app(parent);
-    if !retained && (parent.state != "installed" || parent.pending_json.is_some()) {
+    if !retained && !parent.execution_committed() {
         return AppCatalogInstallation::Unavailable;
     }
     let version = parent
@@ -260,7 +260,8 @@ fn installation(
         return AppCatalogInstallation::Installed {
             target,
             version,
-            update_available: compare.is_some_and(|order| order.is_gt()),
+            update_available: parent.pending_json.is_none()
+                && compare.is_some_and(|order| order.is_gt()),
             partial: incomplete_components.contains(&parent.id)
                 || parent
                     .last_error
@@ -365,7 +366,7 @@ impl MessageProcessor {
                 page.apps.iter().map(|listing| &listing.slug).collect();
             let ids: Vec<_> = parents
                 .iter()
-                .filter(|parent| parent.state == "installed" && slugs.contains(&parent.name))
+                .filter(|parent| parent.execution_committed() && slugs.contains(&parent.name))
                 .map(|parent| parent.id.clone())
                 .collect();
             let incomplete_components = self
@@ -374,7 +375,11 @@ impl MessageProcessor {
                 .await
                 .map_err(|_| fail("plugins.inventory_failed"))?
                 .into_iter()
-                .filter(|link| link.status != "installed")
+                .filter(|link| {
+                    link.status != "installed"
+                        && link.diagnostic.as_deref()
+                            != Some(pioneer_crud::REGISTRY_RETIRED_COMPONENT)
+                })
                 .map(|link| link.package_id)
                 .collect();
             let mut apps = Vec::with_capacity(page.apps.len());

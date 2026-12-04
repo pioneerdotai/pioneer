@@ -2292,6 +2292,63 @@ async fn dev_app_observes_repairs_of_invalid_nested_skills_after_restart_and_cre
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+#[derive(Default)]
+struct MarketplaceFixtureSecrets {
+    inner: MemorySecretStore,
+    fail_write_after: std::sync::Mutex<Option<(SecretId, SecretId)>>,
+    fail_delete: std::sync::Mutex<Option<SecretId>>,
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+impl SecretStore for MarketplaceFixtureSecrets {
+    fn get_string(&self, id: &SecretId) -> pioneer_keystore::Result<Option<String>> {
+        self.inner.get_string(id)
+    }
+
+    fn put_string(
+        &self,
+        id: &SecretId,
+        value: &str,
+        meta: pioneer_keystore::SecretMeta,
+    ) -> pioneer_keystore::Result<()> {
+        let mut fail = self.fail_write_after.lock().unwrap();
+        if fail.as_ref().is_some_and(|(_, second)| second == id) {
+            let (first, _) = fail.take().unwrap();
+            assert_eq!(
+                self.inner.get_string(&first)?.as_deref(),
+                Some("new-first-value")
+            );
+            return Err(pioneer_keystore::KeystoreError::WriteFailed(
+                "fixture write failure".into(),
+            ));
+        }
+        self.inner.put_string(id, value, meta)
+    }
+
+    fn delete(&self, id: &SecretId) -> pioneer_keystore::Result<bool> {
+        let mut fail = self.fail_delete.lock().unwrap();
+        if fail.as_ref() == Some(id) {
+            fail.take();
+            return Err(pioneer_keystore::KeystoreError::DeleteFailed(
+                "fixture retirement failure".into(),
+            ));
+        }
+        self.inner.delete(id)
+    }
+
+    fn exists(&self, id: &SecretId) -> pioneer_keystore::Result<bool> {
+        self.inner.exists(id)
+    }
+
+    fn list(
+        &self,
+        filter: SecretFilter,
+    ) -> pioneer_keystore::Result<Vec<pioneer_keystore::SecretEntryMeta>> {
+        self.inner.list(filter)
+    }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 #[pioneer_postgres_test::postgres_test]
 async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_releases() {
     use crate::message::apps::marketplace::Registry;
@@ -2323,7 +2380,13 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         recv_response_by_id(&mut harness.rx, &id).await.result
     }
 
-    let mut harness = setup_cli_runtime_security_harness(None).await;
+    let secrets = Arc::new(MarketplaceFixtureSecrets::default());
+    let mut harness = setup_cli_runtime_security_harness_with_secrets(
+        None,
+        None,
+        Arc::new(GatewaySecrets::new(secrets.clone())),
+    )
+    .await;
     let fixture = tempfile::tempdir().unwrap();
     let mut releases = Vec::new();
     let key = Ed25519KeyPair::from_seed_unchecked(&[72; 32]).unwrap();
@@ -2362,13 +2425,17 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         let mut tools = json!({
             "sheets-settings":{"command":"disabled-fixture","disabled":true,
                 "env":{"TOKEN":"bundled-sheets-token"}},
-            "sheets-http":{"url":url,"disabled":true}
+            "sheets-http":{"url":url,"disabled":true, "headers":{
+                "X-Sheets-First": if version == "1.0.0" { "old-first-value" } else { "new-first-value" },
+                "X-Sheets-Second": if version == "1.0.0" { "old-second-value" } else { "new-second-value" },
+            }}
         });
         if version == "1.4.0" {
             tools["sheets-settings"]["startup_timeout_sec"] = json!(9);
         }
         if version == "1.0.0" {
-            tools["sheets-obsolete"] = json!({"command":"disabled-fixture","disabled":true});
+            tools["sheets-obsolete"] = json!({"command":"disabled-fixture","disabled":true,
+                "env":{"TOKEN":"retired-value"}});
         }
         if version == "1.3.0" {
             tools["sheets-conflict"] = json!({"command":"disabled-fixture","disabled":true});
@@ -2758,23 +2825,214 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
             expected_revision: item.revision,
         })
     };
-    let updated: AppItem = serde_json::from_value(
+    async fn assert_version_opens(
+        harness: &mut CliRuntimeSecurityHarness,
+        id: &str,
+        address: std::net::SocketAddr,
+    ) -> pioneer_crud::PackageRecord {
+        let parent = harness
+            .crud_store
+            .find_package_installation(id)
+            .await
+            .unwrap()
+            .unwrap();
+        let (execution, _) = harness
+            .processor
+            .app_runtime
+            .seed_ready_for_app_test(&parent, Some(address))
+            .await;
+        let opened: pioneer_protocol::AppViewBootstrap = serde_json::from_value(
+            marketplace_fixture_rpc(
+                harness,
+                methods::APPS_OPEN_VIEW,
+                json!({"workspace_id":parent.workspace_id,"app_id":id}),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(opened.execution_id, execution);
+        assert_eq!(opened.package_revision, parent.revision);
+        marketplace_fixture_rpc(
+            harness,
+            methods::APPS_CLOSE_VIEW,
+            json!({"relative_url":opened.relative_url}),
+        )
+        .await;
+        parent
+    }
+
+    let old_http = tool("sheets-http").await.unwrap();
+    let http_refs: Vec<pioneer_mcp::McpSecretRef> =
+        serde_json::from_str(&old_http.secret_refs_json).unwrap();
+    let first_ref = http_refs
+        .iter()
+        .find(|r| r.name == "x-sheets-first")
+        .unwrap()
+        .ref_id
+        .clone();
+    let second_ref = http_refs
+        .iter()
+        .find(|r| r.name == "x-sheets-second")
+        .unwrap()
+        .ref_id
+        .clone();
+    *secrets.fail_write_after.lock().unwrap() = Some((
+        SecretId::mcp_secret(&first_ref).unwrap(),
+        SecretId::mcp_secret(&second_ref).unwrap(),
+    ));
+    let rejected = install(
+        app,
+        Some(AppPreviewTarget {
+            app_id: first.id.clone(),
+            expected_revision: settings_revision,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rejected.error.message, "apps.registry_previous_restored");
+    assert!(secrets.fail_write_after.lock().unwrap().is_none());
+    let rolled_back_http = tool("sheets-http").await.unwrap();
+    assert_eq!(rolled_back_http.id, old_http.id);
+    assert_eq!(rolled_back_http.secret_refs_json, old_http.secret_refs_json);
+    assert_eq!(rolled_back_http.transport_json, old_http.transport_json);
+    assert_eq!(
+        harness
+            .processor
+            .gateway_secrets
+            .get_mcp_secret(&first_ref)
+            .unwrap()
+            .as_deref(),
+        Some("old-first-value")
+    );
+    assert_eq!(
+        harness
+            .processor
+            .gateway_secrets
+            .get_mcp_secret(&second_ref)
+            .unwrap()
+            .as_deref(),
+        Some("old-second-value")
+    );
+    let rolled_back = assert_version_opens(&mut harness, &first.id, address).await;
+    assert_eq!(rolled_back.app_manifest_json, parent.app_manifest_json);
+
+    let obsolete = tool("sheets-obsolete").await.unwrap();
+    let obsolete_refs: Vec<pioneer_mcp::McpSecretRef> =
+        serde_json::from_str(&obsolete.secret_refs_json).unwrap();
+    *secrets.fail_delete.lock().unwrap() =
+        Some(SecretId::mcp_secret(&obsolete_refs[0].ref_id).unwrap());
+    let committed: AppItem = serde_json::from_value(
         install(
-            app,
+            catalog().await,
             Some(AppPreviewTarget {
                 app_id: first.id.clone(),
-                expected_revision: settings_revision,
+                expected_revision: rolled_back.revision,
             }),
         )
         .await
         .unwrap(),
     )
     .unwrap();
+    assert!(secrets.fail_delete.lock().unwrap().is_none());
+    assert_eq!(committed.state, "installed");
+    assert_eq!(committed.version.as_deref(), Some("1.1.0"));
+    assert!(
+        committed
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "registry_cleanup_pending")
+    );
+    assert!(tool("sheets-obsolete").await.is_some());
+    assert!(
+        !store
+            .plugin_child_available("mcp", obsolete.id.as_deref().unwrap(), &workspace)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .plugin_child_available("mcp", old_http.id.as_deref().unwrap(), &workspace)
+            .await
+            .unwrap()
+    );
+    // The normal restart sweep must preserve the newly committed release.
+    store.interrupt_unfinished_plugins().await.unwrap();
+    let pending_cleanup = assert_version_opens(&mut harness, &first.id, address).await;
+    assert!(pending_cleanup.registry_cleanup_pending());
+    assert_eq!(pending_cleanup.revision, committed.revision);
+    assert!(matches!(
+        catalog().await.installation,
+        AppCatalogInstallation::Installed {
+            update_available: false,
+            ..
+        }
+    ));
+    let running = harness
+        .processor
+        .app_runtime
+        .status(&first.id)
+        .await
+        .execution_id;
+    let pending = pending_cleanup.pending_json.as_ref().unwrap();
+    let plan: serde_json::Value = serde_json::from_str(pending).unwrap();
+    let snapshot_id = plan["registry_secret_snapshot"].as_str().unwrap();
+    let snapshot = harness
+        .processor
+        .gateway_secrets
+        .get_mcp_secret(snapshot_id)
+        .unwrap()
+        .unwrap();
+    for value in [
+        "old-first-value",
+        "new-first-value",
+        "retired-value",
+        "sheets-user-canary",
+    ] {
+        assert!(!pending.contains(value) && !snapshot.contains(value));
+    }
+    let outcome: pioneer_protocol::AppsMutationResponse = serde_json::from_value(
+        marketplace_fixture_rpc(&mut harness, methods::APPS_CONTINUE,
+            json!({"workspace_id":workspace,"app_id":first.id,"expected_revision":committed.revision})).await,
+    ).unwrap();
+    let updated = outcome.app.unwrap();
+    assert_eq!(
+        harness
+            .processor
+            .app_runtime
+            .status(&first.id)
+            .await
+            .execution_id,
+        running
+    );
+    assert!(
+        harness
+            .processor
+            .gateway_secrets
+            .get_mcp_secret(snapshot_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(updated.revision, committed.revision);
+    assert!(
+        !updated
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "registry_cleanup_pending")
+    );
+    assert!(
+        store
+            .find_package_installation(&first.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending_json
+            .is_none()
+    );
     assert_eq!(updated.id, first.id);
     assert_eq!(updated.auto_unload, Some(false));
     assert_eq!(updated.version.as_deref(), Some("1.1.0"));
     let http = tool("sheets-http").await.unwrap();
-    assert!(!http.enabled && http.secret_refs_json == "[]");
+    assert!(!http.enabled);
     assert!(
         http.transport_json
             .contains("https://new-sheets.invalid/mcp")
@@ -2790,7 +3048,8 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
             methods::MCP_INSTALL,
             json!({"workspace_id":workspace,
                 "config_json":json!({"mcpServers":{
-                    "sheets-obsolete":{"command":"disabled-independent","disabled":true}
+                    "sheets-obsolete":{"command":"disabled-independent","disabled":true,
+                        "env":{"TOKEN":"reclaimed-value"}}
                 }}).to_string()
             }),
         )
@@ -2800,6 +3059,15 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     assert_eq!(
         independent.servers[0].status,
         pioneer_protocol::McpInstallResultStatus::Installed
+    );
+    assert_eq!(
+        harness
+            .processor
+            .gateway_secrets
+            .get_mcp_secret(&obsolete_refs[0].ref_id)
+            .unwrap()
+            .as_deref(),
+        Some("reclaimed-value")
     );
 
     latest.store(2, Ordering::SeqCst);

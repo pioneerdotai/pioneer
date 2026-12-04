@@ -290,6 +290,27 @@ impl CrudStore {
             .await
     }
 
+    pub async fn commit_registry_activation(
+        &self,
+        id: &str,
+        revision: i64,
+        expected_pending: &str,
+        cleanup: &str,
+        diagnostics: String,
+        origin: &pioneer_protocol::AppRegistryIdentity,
+    ) -> Result<()> {
+        self.package_store()
+            .commit_registry_activation(
+                id,
+                revision,
+                expected_pending,
+                cleanup,
+                diagnostics,
+                origin,
+            )
+            .await
+    }
+
     pub async fn replace_plugin_pending(
         &self,
         id: &str,

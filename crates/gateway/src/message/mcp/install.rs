@@ -834,19 +834,25 @@ impl MessageProcessor {
             }
             events_written = events_written.saturating_add(1);
 
-            let stale_refs = old_secret_ref_ids
-                .difference(&new_secret_ref_ids)
-                .map(String::as_str);
-            let stale_delete_report = self.gateway_secrets.delete_mcp_secrets(stale_refs);
-            warn_mcp_secret_delete_report("mcp_install_stale_refs", &stale_delete_report);
-            if (ownership.is_some() || native.is_some()) && !stale_delete_report.failed.is_empty() {
-                return Err(mcp_error(
-                    Some(request_id.clone()),
-                    INVALID_REQUEST_CODE,
-                    MCP_ERROR_INTERNAL,
-                    "native MCP secret cleanup requires repair",
-                    json!({}),
-                ));
+            // The App lifecycle retires stale refs after activation commits.
+            // Keep the previous values materialized throughout reversible work.
+            if !preserve_oauth_identity {
+                let stale_refs = old_secret_ref_ids
+                    .difference(&new_secret_ref_ids)
+                    .map(String::as_str);
+                let stale_delete_report = self.gateway_secrets.delete_mcp_secrets(stale_refs);
+                warn_mcp_secret_delete_report("mcp_install_stale_refs", &stale_delete_report);
+                if (ownership.is_some() || native.is_some())
+                    && !stale_delete_report.failed.is_empty()
+                {
+                    return Err(mcp_error(
+                        Some(request_id.clone()),
+                        INVALID_REQUEST_CODE,
+                        MCP_ERROR_INTERNAL,
+                        "native MCP secret cleanup requires repair",
+                        json!({}),
+                    ));
+                }
             }
 
             changed.push(McpChangedItem {

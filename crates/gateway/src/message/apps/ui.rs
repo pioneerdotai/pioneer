@@ -30,7 +30,7 @@ impl MessageProcessor {
             parent.kind == pioneer_protocol::PackageKind::App
                 && parent.workspace_id == scope.workspace_id
                 && parent.enabled
-                && parent.state == "installed",
+                && parent.execution_committed(),
             "apps.unavailable"
         );
         if super::dev::is_dev(&parent) {
@@ -73,7 +73,7 @@ impl MessageProcessor {
                         parent.kind == pioneer_protocol::PackageKind::App
                             && parent.workspace_id == params.workspace_id
                             && parent.enabled
-                            && parent.state == "installed"
+                            && parent.execution_committed()
                     })
                     .context("apps.unavailable")
             };
@@ -344,7 +344,7 @@ impl MessageProcessor {
                 .context("apps.unavailable")?;
             anyhow::ensure!(
                 parent.enabled
-                    && parent.state == "installed"
+                    && parent.execution_committed()
                     && parent.workspace_id == app.workspace_id,
                 "apps.unavailable"
             );
