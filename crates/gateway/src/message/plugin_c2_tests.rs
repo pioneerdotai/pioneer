@@ -3095,7 +3095,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         let workspace_id = workspace.to_owned();
         let mut rx = std::mem::replace(
             &mut harness.rx,
-            crate::session::test_support::outbound_channel(1).1,
+            crate::session::test_support::outbound_channel(2).1,
         );
         let (upload, rx) = tokio::spawn(async move {
             let upload = create_finalized_archive_upload_with_purpose(
