@@ -14,6 +14,45 @@ pub(super) fn status_color(status: &str, cx: &App) -> Hsla {
 #[cfg(test)]
 mod status_precedence_tests {
     use super::*;
+    use pioneer_client::plugins::PackageKind;
+
+    #[::core::prelude::v1::test]
+    fn app_badge_uses_vm_status_with_or_without_components() {
+        let mut app = PluginItem {
+            id: "terminal".into(),
+            name: "Terminal".into(),
+            version: None,
+            description: None,
+            metadata: Default::default(),
+            enabled: true,
+            allow_implicit_invocation: false,
+            auto_unload: Some(true),
+            state: "installed".into(),
+            revision: 1,
+            status: "installed".into(),
+            runtime_status: Some("stopped".into()),
+            components: vec![],
+            diagnostics: vec![],
+        };
+        assert_eq!(summary_status(&app, PackageKind::App), Some("stopped"));
+
+        app.components.push(PluginComponentItem {
+            kind: "mcp".into(),
+            member_key: "component".into(),
+            status: "installed".into(),
+            runtime_status: Some("stopped".into()),
+            diagnostic: None,
+            skill_id: None,
+            mcp_installation_id: None,
+        });
+        app.runtime_status = Some("ready".into());
+        assert_eq!(summary_status(&app, PackageKind::App), None);
+        assert_eq!(summary_status(&app, PackageKind::Plugin), Some("stopped"));
+
+        app.enabled = false;
+        app.runtime_status = Some("stopped".into());
+        assert_eq!(summary_status(&app, PackageKind::App), Some("disabled"));
+    }
 
     #[::core::prelude::v1::test]
     fn component_shows_runtime_state_after_installation_and_keeps_lifecycle_failures_visible() {
@@ -56,7 +95,10 @@ fn component_status(component: &PluginComponentItem) -> &str {
 // Parent operations take precedence over component runtime state. A healthy
 // plugin has no header badge; component lifecycle failures retain precedence
 // over a stale successful runtime status through `component_status`.
-pub(super) fn summary_status(plugin: &PluginItem) -> Option<&str> {
+pub(super) fn summary_status(
+    plugin: &PluginItem,
+    kind: pioneer_client::plugins::PackageKind,
+) -> Option<&str> {
     if plugin.state != "installed" {
         return Some(&plugin.state);
     }
@@ -68,6 +110,14 @@ pub(super) fn summary_status(plugin: &PluginItem) -> Option<&str> {
     }
     if !plugin.enabled {
         return Some("disabled");
+    }
+    if kind == pioneer_client::plugins::PackageKind::App {
+        return match plugin.runtime_status.as_deref().unwrap_or(&plugin.status) {
+            "installed" | "active" | "ready" => None,
+            "preparing" | "waiting" => Some("not_started"),
+            "backoff" => Some("restarting"),
+            status => Some(status),
+        };
     }
 
     std::iter::once(plugin.status.as_str())
@@ -238,7 +288,7 @@ impl PackageCatalogView {
             self.plugin_images
                 .element(plugin.metadata.logo_for_theme(cx.theme().mode.is_dark())),
         )
-        .when_some(summary_status(plugin), |header, status| {
+        .when_some(summary_status(plugin, self.kind), |header, status| {
             header.status(status_label(status), status_color(status, cx))
         })
         .when_some(

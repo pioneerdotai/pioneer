@@ -712,6 +712,7 @@ mod tests {
                 enabled: true,
                 allow_implicit_invocation: false,
                 auto_unload: None,
+                runtime_status: None,
                 state: "installed".into(),
                 revision: 1,
                 status: "installed".into(),

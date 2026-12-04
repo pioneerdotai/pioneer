@@ -1228,6 +1228,10 @@ impl PackageClient<'_> {
 
     pub(crate) fn refresh_plugin_publication(&self, workspace: &str) {
         self.refresh_composer_plugins(workspace);
+        self.refresh_package_catalog(workspace);
+    }
+
+    pub(crate) fn refresh_package_catalog(&self, workspace: &str) {
         let id = {
             let mut owner = self.controller().lock().expect("plugins poisoned");
             let Some(p) = owner.publications.get(workspace) else {
@@ -1745,6 +1749,7 @@ pub(crate) mod tests {
                         enabled: true,
                         allow_implicit_invocation: false,
                         auto_unload: None,
+                        runtime_status: None,
                         state: "installed".into(),
                         revision: 1,
                         status: "installed".into(),
@@ -1815,6 +1820,7 @@ pub(crate) mod tests {
                     enabled: true,
                     allow_implicit_invocation: false,
                     auto_unload: None,
+                    runtime_status: None,
                     state: "installed".into(),
                     revision: 1,
                     status: "installed".into(),
@@ -1992,6 +1998,7 @@ pub(crate) mod tests {
             enabled: true,
             allow_implicit_invocation: false,
             auto_unload: None,
+            runtime_status: None,
             state: "installed".into(),
             revision: 3,
             status: "installed".into(),
@@ -2418,6 +2425,7 @@ pub(crate) mod tests {
             enabled: true,
             allow_implicit_invocation: false,
             auto_unload: None,
+            runtime_status: None,
             state: "installed".into(),
             revision: 7,
             status: "installed".into(),
