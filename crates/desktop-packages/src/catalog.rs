@@ -281,25 +281,40 @@ impl PackageCatalogView {
             || self.input.managing != next.managing
             || self.input.error != next.error
             || self.input.operations != next.operations;
-        let refresh_store = self.marketplace.visible
-            && self.selected.is_none()
+        let refresh_store = self.kind == pioneer_client::plugins::PackageKind::App
             && next.loaded
             && next.error.is_none()
             && !self
                 .input
                 .plugins
                 .iter()
-                .map(|app| (&app.id, app.revision, &app.state))
-                .eq(next
-                    .plugins
-                    .iter()
-                    .map(|app| (&app.id, app.revision, &app.state)));
+                .map(|app| {
+                    (
+                        &app.id,
+                        app.revision,
+                        &app.state,
+                        &app.status,
+                        &app.diagnostics,
+                    )
+                })
+                .eq(next.plugins.iter().map(|app| {
+                    (
+                        &app.id,
+                        app.revision,
+                        &app.state,
+                        &app.status,
+                        &app.diagnostics,
+                    )
+                }));
         self.input = next;
-        if refresh_store
-            || (self.marketplace.visible
-                && self.selected.is_none()
-                && !self.marketplace.loaded
-                && self.marketplace.error.is_none())
+        if refresh_store {
+            self.invalidate_marketplace(cx);
+        } else if self.marketplace.visible
+            && self.selected.is_none()
+            && (self.marketplace.refresh_queued
+                || (!self.marketplace.loaded
+                    && !self.marketplace.catalog_failed
+                    && self.marketplace.error.is_none()))
         {
             self.fetch_marketplace(true, cx);
         }

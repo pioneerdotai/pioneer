@@ -4,15 +4,32 @@ use pioneer_protocol::{
     AppCatalogEntry, AppCatalogInstallation, AppsCatalogInstallParams, AppsCatalogParams,
 };
 
+#[cfg(test)]
+type TestCatalogPage = std::sync::Arc<
+    dyn Fn(
+            AppsCatalogParams,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = anyhow::Result<pioneer_protocol::AppsCatalogPage>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
 #[derive(Default)]
 pub(super) struct Marketplace {
     pub(super) visible: bool,
     pub(super) loaded: bool,
-    apps: Vec<AppCatalogEntry>,
+    pub(super) apps: Vec<AppCatalogEntry>,
+    #[cfg(test)]
+    pub(super) test_page: Option<TestCatalogPage>,
     search: Option<Entity<InputState>>,
     search_subscription: Option<Subscription>,
     request: Option<Task<()>>,
     changing: bool,
+    pub(super) refresh_queued: bool,
+    pub(super) catalog_failed: bool,
     pub(super) error: Option<String>,
 }
 
@@ -48,6 +65,17 @@ fn error_label(error: &anyhow::Error) -> String {
 }
 
 impl PackageCatalogView {
+    pub(super) fn invalidate_marketplace(&mut self, cx: &mut Context<Self>) {
+        if self.marketplace.request.is_some()
+            || !self.marketplace.visible
+            || self.selected.is_some()
+        {
+            self.marketplace.refresh_queued = true;
+        } else {
+            self.fetch_marketplace(true, cx);
+        }
+    }
+
     pub(super) fn fetch_marketplace(&mut self, preserve_error: bool, cx: &mut Context<Self>) {
         if self.marketplace.request.is_some() || !self.connected() || !self.readable() {
             return;
@@ -55,12 +83,16 @@ impl PackageCatalogView {
         let Some(workspace) = self.workspace.clone() else {
             return;
         };
+        self.marketplace.refresh_queued = false;
         if !preserve_error {
             self.marketplace.error = None;
         }
+        let context = (workspace.clone(), self.connection, self.authorization);
         let client = self.client.clone();
         let origin = client.plugin_command_origin();
         let executor = cx.background_executor().clone();
+        #[cfg(test)]
+        let test_page = self.marketplace.test_page.clone();
         self.marketplace.request = Some(cx.spawn(async move |view, cx| {
             let result = executor
                 .spawn(async move {
@@ -71,6 +103,13 @@ impl PackageCatalogView {
                     let mut apps = Vec::new();
                     let mut cursors = std::collections::HashSet::new();
                     loop {
+                        #[cfg(test)]
+                        let page = if let Some(read) = &test_page {
+                            read(params.clone()).await?
+                        } else {
+                            client.app_catalog_page(&origin, &params)?
+                        };
+                        #[cfg(not(test))]
                         let page = client.app_catalog_page(&origin, &params)?;
                         apps.extend(page.apps);
                         let Some(after) = page.next_after else {
@@ -82,15 +121,23 @@ impl PackageCatalogView {
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
+                if (view.workspace.as_ref(), view.connection, view.authorization)
+                    != (Some(&context.0), context.1, context.2)
+                {
+                    return;
+                }
                 view.marketplace.request = None;
-                match result {
-                    Ok(apps) => {
-                        view.marketplace.apps = apps;
-                        view.marketplace.loaded = true;
+                if view.marketplace.refresh_queued {
+                    if view.marketplace.visible && view.selected.is_none() {
+                        view.fetch_marketplace(true, cx);
                     }
-                    Err(_) => {
-                        view.marketplace.error = Some(t!("marketplace.catalog_failed").to_string())
-                    }
+                    cx.notify();
+                    return;
+                }
+                view.marketplace.catalog_failed = result.is_err();
+                if let Ok(apps) = result {
+                    view.marketplace.apps = apps;
+                    view.marketplace.loaded = true;
                 }
                 cx.notify();
             });
@@ -102,6 +149,11 @@ impl PackageCatalogView {
         if self.marketplace.request.is_some() || !self.connected() || !self.readable() {
             return;
         }
+        let context = (
+            params.workspace_id.clone(),
+            self.connection,
+            self.authorization,
+        );
         let client = self.client.clone();
         let origin = client.plugin_command_origin();
         let executor = cx.background_executor().clone();
@@ -112,9 +164,22 @@ impl PackageCatalogView {
                 .spawn(async move { client.install_app_from_catalog(&origin, &params) })
                 .await;
             let _ = view.update(cx, |view, cx| {
+                if (view.workspace.as_ref(), view.connection, view.authorization)
+                    != (Some(&context.0), context.1, context.2)
+                {
+                    return;
+                }
                 view.marketplace.request = None;
                 view.marketplace.changing = false;
                 view.marketplace.error = match result {
+                    Ok(app)
+                        if app
+                            .diagnostics
+                            .iter()
+                            .any(|entry| entry.code == "registry_cleanup_pending") =>
+                    {
+                        Some(t!("marketplace.cleanup_pending").to_string())
+                    }
                     Ok(app) if app.status == "partial" => {
                         Some(t!("marketplace.partial_recovery").to_string())
                     }
@@ -326,6 +391,13 @@ impl PackageCatalogView {
                                         "marketplace.loading"
                                     })
                                     .to_string(),
+                                )
+                            })
+                            .when(self.marketplace.catalog_failed, |list| {
+                                list.child(
+                                    div()
+                                        .text_color(cx.theme().danger)
+                                        .child(t!("marketplace.catalog_failed").to_string()),
                                 )
                             })
                             .when_some(self.marketplace.error.clone(), |list, error| {

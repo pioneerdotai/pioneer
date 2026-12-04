@@ -107,6 +107,7 @@ fn diagnostic_label(code: &str) -> String {
         "fresh_package_required" => t!("plugins.fresh_package_required"),
         "reapply_native_change" => t!("plugins.reapply_native_change"),
         "operation_interrupted" => t!("plugins.repair_notice"),
+        "registry_cleanup_pending" => t!("plugins.registry_cleanup_pending"),
         "components_unavailable" => t!("plugins.components_unavailable"),
         _ => t!("plugins.package_attention"),
     }

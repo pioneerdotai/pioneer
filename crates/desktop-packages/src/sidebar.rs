@@ -149,7 +149,12 @@ impl Render for PluginsSidebar {
                     }),
                 );
             }
-            if !matches!(plugin.state.as_str(), "installed" | "retained") {
+            if !matches!(plugin.state.as_str(), "installed" | "retained")
+                || plugin
+                    .diagnostics
+                    .iter()
+                    .any(|entry| entry.code == "registry_cleanup_pending")
+            {
                 let resume_owner = self.owner.clone();
                 let resume = plugin.clone();
                 actions = actions.child(
