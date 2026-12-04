@@ -992,6 +992,13 @@ impl MessageProcessor {
         let registry = matches!(mode, PackageUploadMode::RegistryInstall);
         let runtime = self.package_delivery_context();
         let storage_root = self.package_storage_root(workspace, kind);
+        // Generated App IDs are 21 bytes. Reserve the same path prefix as
+        // the eventual package even before a fresh installation has its ID.
+        let publication = if kind == PackageKind::App {
+            storage_root.join("0".repeat(21)).join("package")
+        } else {
+            storage_root
+        };
         let trace = (kind == PackageKind::App).then(|| {
             AppTrace::start(if install {
                 "install.archive_extract"
@@ -1006,7 +1013,7 @@ impl MessageProcessor {
             &runtime,
             id,
             kind.as_str(),
-            Some(&storage_root),
+            Some(&publication),
         );
         let source = match &trace {
             Some(trace) => trace.correlation().scope(materialize).await,
@@ -1020,7 +1027,8 @@ impl MessageProcessor {
             "apps.disk_capacity"
             | "apps.disk_capacity_unavailable"
             | "apps.storage_recovering"
-            | "apps.install_busy" => error,
+            | "apps.install_busy"
+            | "apps.package_root_too_long" => error,
             _ => plugin_error(id, "plugins.upload_unavailable_or_invalid_archive"),
         })?;
         let (validation, phase) = if install {

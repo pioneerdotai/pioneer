@@ -37,6 +37,31 @@ struct DiskCapacity {
     block: u64,
 }
 
+#[cfg(target_os = "macos")]
+fn validate_archive_root(path: &Path) -> Result<()> {
+    for ancestor in path.ancestors() {
+        let canonical = match ancestor.canonicalize() {
+            Ok(canonical) => canonical,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let suffix = path.strip_prefix(ancestor)?;
+        let resolved = if suffix.as_os_str().is_empty() {
+            canonical
+        } else {
+            canonical.join(suffix)
+        };
+        let prefix_bytes = path.as_os_str().len().max(resolved.as_os_str().len());
+        anyhow::ensure!(
+            prefix_bytes + 1 + pioneer_app_contract::archive::MAX_ARCHIVE_PATH_BYTES + 1
+                <= libc::PATH_MAX as usize,
+            "apps.package_root_too_long"
+        );
+        return Ok(());
+    }
+    bail!("apps.package_root_unavailable")
+}
+
 impl DiskCapacity {
     fn for_path(path: &Path) -> Result<Self> {
         let existing = path
@@ -543,6 +568,7 @@ impl AppStorage {
     pub(in crate::message) fn error_code(error: &anyhow::Error) -> &'static str {
         match error.to_string().as_str() {
             "apps.install_busy" => "apps.install_busy",
+            "apps.package_root_too_long" => "apps.package_root_too_long",
             code => Self::capacity_error(code).unwrap_or("apps.disk_capacity_unavailable"),
         }
     }
@@ -705,6 +731,12 @@ impl AppStorage {
         let publication = publication.to_owned();
         let storage = self.clone();
         super::super::package_delivery::prepare(move || {
+            #[cfg(target_os = "macos")]
+            if let Some((_, extraction)) = &archive_and_extraction {
+                validate_archive_root(extraction)?;
+                validate_archive_root(&publication)?;
+                validate_archive_root(&publication.with_file_name("package-backup"))?;
+            }
             let allowance = |path: &Path| -> Result<u64> {
                 let capacity = DiskCapacity::for_path(path)?;
                 // Budget block rounding and directory entries as well as

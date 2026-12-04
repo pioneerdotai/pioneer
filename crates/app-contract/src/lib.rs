@@ -1,5 +1,6 @@
 //! Manifest, package layout and runtime member digest shared by App consumers.
 pub mod archive;
+pub mod components;
 mod json;
 mod manifest;
 pub mod metadata;

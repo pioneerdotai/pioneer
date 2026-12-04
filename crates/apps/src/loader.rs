@@ -1,6 +1,10 @@
 //! App-only preparation over shared component primitives. No vendor discovery.
 use super::{AppManifest, ManifestError, SelectionPlan, canonical_package_path as path};
-use pioneer_app_contract::metadata::ReleaseMetadata;
+use pioneer_app_contract::{
+    EntryKind,
+    components::{remaining_slots, skill_member},
+    metadata::ReleaseMetadata,
+};
 use pioneer_observability::app_startup::measure;
 use pioneer_packages::package_mcp::{PackageRootKind, load_mcp, validate_snapshot_paths_for};
 use pioneer_packages::{Boundary, ComponentPlan, Diagnostic, Entry, Snapshot};
@@ -172,23 +176,23 @@ fn load_validated(
         }
     }
     let mut examined = 0usize;
-    let limit = snapshot.limits().components.min(256);
+    let limit = snapshot.limits().components;
     if let Some(directory) = document.get("skills").and_then(Value::as_str) {
         let directory = path(directory, "app.json/skills")?;
         let prefix = format!("{directory}/");
         for (key, entry) in snapshot.entries() {
-            let Some(name) = key.strip_prefix(&prefix).filter(|s| !s.contains('/')) else {
-                continue;
-            };
             if !matches!(entry, Entry::Directory { .. }) {
                 continue;
             }
-            let skill_file = format!("{key}/SKILL.md");
-            if !snapshot.entries().contains_key(&skill_file) {
+            let Some((name, skill_file)) =
+                skill_member(&prefix, key, EntryKind::Directory, |file| {
+                    snapshot.entries().contains_key(file)
+                })
+            else {
                 continue;
-            }
+            };
             examined += 1;
-            if examined > limit {
+            if remaining_slots(limit, examined).is_none() {
                 return Err(ManifestError::new("component_limit", "app.json/skills"));
             }
             if snapshot
@@ -227,7 +231,10 @@ fn load_validated(
             .file(&config)
             .ok_or_else(|| ManifestError::new("missing_mcp_config", "app.json/mcp/config"))?;
         let servers = measure("app.parse_mcp", || {
-            load_mcp(bytes, limit.saturating_sub(examined))
+            load_mcp(
+                bytes,
+                remaining_slots(limit, examined).expect("checked skill budget"),
+            )
         })
         .map_err(|d| {
             let code = if d.code == "component_limit" {
