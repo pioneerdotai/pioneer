@@ -79,16 +79,19 @@ impl MessageProcessor {
             };
             let parent = find_parent().await?;
             let development = super::dev::is_dev(&parent);
-            let (_guard, parent) = if development {
-                (None, parent)
+            let lock = if development {
+                self.app_install_lock(
+                    &parent.workspace_id,
+                    super::super::packages::app_install_key(&parent),
+                )
+                .await
             } else {
-                let guard = self
-                    .plugin_mutation_lock(&params.app_id)
-                    .await
-                    .try_lock_owned()
-                    .map_err(|_| anyhow::anyhow!(pioneer_protocol::APPS_OPEN_ADMISSION_BUSY))?;
-                (Some(guard), find_parent().await?)
+                self.plugin_mutation_lock(&params.app_id).await
             };
+            let _guard = lock
+                .try_lock_owned()
+                .map_err(|_| anyhow::anyhow!(pioneer_protocol::APPS_OPEN_ADMISSION_BUSY))?;
+            let parent = find_parent().await?;
             let manifest = pioneer_apps::AppManifest::parse(
                 parent
                     .app_manifest_json

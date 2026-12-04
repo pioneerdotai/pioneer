@@ -217,6 +217,9 @@ impl MessageProcessor {
                 ));
             }
         };
+        let disk_deadline = request_context
+            .app_catalog_install_deadline()
+            .unwrap_or_else(|| self.agent_manager.control_operation_deadline());
         let materialized = self
             .materialize_install_source(
                 request_context,
@@ -225,6 +228,7 @@ impl MessageProcessor {
                 &context,
                 source_kind,
                 &request_id,
+                disk_deadline,
             )
             .await?;
         let source_ref = materialized.source_ref();
@@ -303,149 +307,84 @@ impl MessageProcessor {
                 ));
             }
         };
-        let upload_guard = match materialized.upload_id() {
-            Some(id) => Some(self.acquire_skill_upload_lock(id).await),
-            None => None,
-        };
-        let write_guard = self.acquire_skills_write_lock().await;
-        if let Some(id) = materialized.upload_id() {
+        let (update_result, _lock_space, write_guard, upload_guard, now) = loop {
+            let upload_guard = match materialized.upload_id() {
+                Some(id) => Some(self.acquire_skill_upload_lock(id).await),
+                None => None,
+            };
+            let write_guard = self.acquire_skills_write_lock().await;
+            if let Some(id) = materialized.upload_id() {
+                if let Err(error) = self
+                    .revalidate_finalized_upload_locked(
+                        &authenticated_owner,
+                        &workspace_id,
+                        id,
+                        &request_id,
+                    )
+                    .await
+                {
+                    drop(write_guard);
+                    drop(upload_guard);
+                    return Err(error);
+                }
+            }
             if let Err(error) = self
-                .revalidate_finalized_upload_locked(
-                    &authenticated_owner,
-                    &workspace_id,
-                    id,
-                    &request_id,
+                .ensure_skills_lock_for_write(
+                    location.lock_path.as_path(),
+                    source_kind,
+                    workspace_id.as_str(),
+                    materialized.is_app_member().then_some(AppSkillLockWrite),
                 )
                 .await
             {
-                drop(write_guard);
-                drop(upload_guard);
-                return Err(error);
-            }
-        }
-        if let Err(error) = self
-            .ensure_skills_lock_for_write(
-                location.lock_path.as_path(),
-                source_kind,
-                workspace_id.as_str(),
-                materialized
-                    .is_app_member()
-                    .then_some(AppSkillLockWrite::Budgeted),
-            )
-            .await
-        {
-            if let Some(response) = super::source::app_skill_capacity_error(&request_id, &error) {
-                return Err(response);
-            }
-            return Err(skills_error(
-                Some(request_id),
-                INVALID_REQUEST_CODE,
-                SKILLS_ERROR_INTERNAL,
-                "failed to convert skills lock",
-                json!({"error": format!("{error:#}")}),
-            ));
-        }
-        let row_unchanged = self
-            .crud_store
-            .find_skill_installation(&params.skill_id)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|current| current == existing);
-        if !row_unchanged {
-            return Err(skills_error(
-                Some(request_id),
-                INVALID_REQUEST_CODE,
-                SKILLS_ERROR_UPDATE_CONFLICT_FINGERPRINT,
-                "skill installation changed while update was prepared",
-                json!({"skill_id": params.skill_id}),
-            ));
-        }
-        let previous_managed_install_path =
-            pioneer_owned_install_path(&location, existing.install_path.as_str());
-        if let Some(expected) = params.expected_previous_fingerprint.as_deref()
-            && expected != existing.fingerprint
-        {
-            let error = anyhow::anyhow!(
-                "update blocked: expected previous fingerprint `{expected}`, found `{}`",
-                existing.fingerprint
-            );
-            let mapped = map_lifecycle_error(&error, methods::SKILLS_UPDATE);
-            let (message, details) =
-                lifecycle_error_payload(&error, &mapped, None, &context.validation_policy);
-
-            return Err(skills_error(
-                Some(request_id),
-                mapped.jsonrpc_code,
-                mapped.code,
-                message,
-                details,
-            ));
-        }
-        let now = now_timestamp_secs();
-        if !tree_changed
-            && prepared.definition.identity.fingerprint == existing.fingerprint
-            && stored_skill_revision_is_available(
-                &existing,
-                source_kind,
-                previous_managed_install_path.as_deref(),
-                context.security_policy.max_install_file_bytes,
-            )
-        {
-            if let Some(id) = materialized.upload_id() {
-                if let Err(error) = self.mark_upload_consumed(id, now).await {
-                    return Err(skills_error(
-                        Some(request_id),
-                        INVALID_REQUEST_CODE,
-                        SKILLS_ERROR_INTERNAL,
-                        "failed to mark skill upload consumed",
-                        json!({"error": format!("{error:#}")}),
-                    ));
-                }
-            }
-            if let Some(upload) = materialized.uploaded() {
-                let _ = self.cleanup_upload_artifacts(&upload.upload).await;
-            }
-            let payload = SkillsUpdateResponse {
-                status: "already_up_to_date".to_owned(),
-                skill: SkillLifecycleResultSkill {
-                    skill_id: existing.skill_id,
-                    owner: existing.owner,
-                    slug: existing.slug,
-                    source_kind: existing.source_kind,
-                    version: existing.version,
-                    fingerprint: existing.fingerprint,
-                    trust_level: existing.trust_level,
-                    install_path: existing.install_path,
-                },
-                audit: SkillLifecycleAuditSummary { events_written: 0 },
-            };
-            return Ok((payload, None));
-        }
-
-        let (committed, _lock_space) = materialized.commit(
-            &self.app_storage,
-            pioneer_skills::CommitPreparedSkillRequest {
-                operation: pioneer_skills::InstallOperation::Update,
-                prepared,
-                install_root: location.install_root.clone(),
-                lock_path: location.lock_path.clone(),
-                previous: Some(pioneer_skills::PreviousSkillInstallation {
-                    managed_install_path: previous_managed_install_path,
-                    fingerprint: existing.fingerprint.clone(),
-                }),
-                expected_previous_fingerprint: params.expected_previous_fingerprint,
-                now_unix: now,
-                policy: installer_policy(&context),
-            },
-        );
-        let update_result = match committed {
-            Ok(result) => result,
-            Err(error) => {
+                let error =
+                    match error.downcast::<crate::message::apps::storage::DiskWritePending>() {
+                        Ok(pending) => {
+                            drop(write_guard);
+                            drop(upload_guard);
+                            super::source::wait_for_skill_disk(&request_id, pending, disk_deadline)
+                                .await?;
+                            continue;
+                        }
+                        Err(error) => error,
+                    };
                 if let Some(response) = super::source::app_skill_capacity_error(&request_id, &error)
                 {
                     return Err(response);
                 }
+                return Err(skills_error(
+                    Some(request_id),
+                    INVALID_REQUEST_CODE,
+                    SKILLS_ERROR_INTERNAL,
+                    "failed to convert skills lock",
+                    json!({"error": format!("{error:#}")}),
+                ));
+            }
+            let row_unchanged = self
+                .crud_store
+                .find_skill_installation(&params.skill_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|current| current == existing);
+            if !row_unchanged {
+                return Err(skills_error(
+                    Some(request_id),
+                    INVALID_REQUEST_CODE,
+                    SKILLS_ERROR_UPDATE_CONFLICT_FINGERPRINT,
+                    "skill installation changed while update was prepared",
+                    json!({"skill_id": params.skill_id}),
+                ));
+            }
+            let previous_managed_install_path =
+                pioneer_owned_install_path(&location, existing.install_path.as_str());
+            if let Some(expected) = params.expected_previous_fingerprint.as_deref()
+                && expected != existing.fingerprint
+            {
+                let error = anyhow::anyhow!(
+                    "update blocked: expected previous fingerprint `{expected}`, found `{}`",
+                    existing.fingerprint
+                );
                 let mapped = map_lifecycle_error(&error, methods::SKILLS_UPDATE);
                 let (message, details) =
                     lifecycle_error_payload(&error, &mapped, None, &context.validation_policy);
@@ -458,6 +397,97 @@ impl MessageProcessor {
                     details,
                 ));
             }
+            let now = now_timestamp_secs();
+            if !tree_changed
+                && prepared.definition.identity.fingerprint == existing.fingerprint
+                && stored_skill_revision_is_available(
+                    &existing,
+                    source_kind,
+                    previous_managed_install_path.as_deref(),
+                    context.security_policy.max_install_file_bytes,
+                )
+            {
+                if let Some(id) = materialized.upload_id() {
+                    if let Err(error) = self.mark_upload_consumed(id, now).await {
+                        return Err(skills_error(
+                            Some(request_id),
+                            INVALID_REQUEST_CODE,
+                            SKILLS_ERROR_INTERNAL,
+                            "failed to mark skill upload consumed",
+                            json!({"error": format!("{error:#}")}),
+                        ));
+                    }
+                }
+                if let Some(upload) = materialized.uploaded() {
+                    let _ = self.cleanup_upload_artifacts(&upload.upload).await;
+                }
+                let payload = SkillsUpdateResponse {
+                    status: "already_up_to_date".to_owned(),
+                    skill: SkillLifecycleResultSkill {
+                        skill_id: existing.skill_id,
+                        owner: existing.owner,
+                        slug: existing.slug,
+                        source_kind: existing.source_kind,
+                        version: existing.version,
+                        fingerprint: existing.fingerprint,
+                        trust_level: existing.trust_level,
+                        install_path: existing.install_path,
+                    },
+                    audit: SkillLifecycleAuditSummary { events_written: 0 },
+                };
+                return Ok((payload, None));
+            }
+
+            let (committed, _lock_space) = materialized.commit(
+                &self.app_storage,
+                pioneer_skills::CommitPreparedSkillRequest {
+                    operation: pioneer_skills::InstallOperation::Update,
+                    prepared: prepared.clone(),
+                    install_root: location.install_root.clone(),
+                    lock_path: location.lock_path.clone(),
+                    previous: Some(pioneer_skills::PreviousSkillInstallation {
+                        managed_install_path: previous_managed_install_path,
+                        fingerprint: existing.fingerprint.clone(),
+                    }),
+                    expected_previous_fingerprint: params.expected_previous_fingerprint.clone(),
+                    now_unix: now,
+                    policy: installer_policy(&context),
+                },
+            );
+            let update_result = match committed {
+                Ok(result) => result,
+                Err(error) => {
+                    let error = match error
+                        .downcast::<crate::message::apps::storage::DiskWritePending>()
+                    {
+                        Ok(pending) => {
+                            drop(write_guard);
+                            drop(upload_guard);
+                            super::source::wait_for_skill_disk(&request_id, pending, disk_deadline)
+                                .await?;
+                            continue;
+                        }
+                        Err(error) => error,
+                    };
+                    if let Some(response) =
+                        super::source::app_skill_capacity_error(&request_id, &error)
+                    {
+                        return Err(response);
+                    }
+                    let mapped = map_lifecycle_error(&error, methods::SKILLS_UPDATE);
+                    let (message, details) =
+                        lifecycle_error_payload(&error, &mapped, None, &context.validation_policy);
+
+                    return Err(skills_error(
+                        Some(request_id),
+                        mapped.jsonrpc_code,
+                        mapped.code,
+                        message,
+                        details,
+                    ));
+                }
+            };
+            break (update_result, _lock_space, write_guard, upload_guard, now);
         };
         let install_path = update_result.install_path.display().to_string();
         // The native row is authoritative for trust. A same-key package update

@@ -171,29 +171,17 @@ pub struct ReversibleSkillRemovalBatch {
 }
 
 pub fn install_skill(request: InstallSkillRequest) -> Result<InstallSkillResult> {
-    cleanup_staging(request.install_root.as_path());
-
-    let staging_dir = match stage_source(&request) {
-        Ok(path) => path,
-        Err(error) => {
-            cleanup_staging(request.install_root.as_path());
-            return Err(error);
-        }
-    };
-
-    let install_result =
-        commit_staged_skill(InstallOperation::Install, &request, staging_dir, None, None);
-
-    if install_result.is_err() {
-        cleanup_staging(request.install_root.as_path());
-    }
-
-    install_result
+    let staged = stage_source(&request)?;
+    commit_staged_skill(
+        InstallOperation::Install,
+        &request,
+        staged.source_dir().to_owned(),
+        None,
+        None,
+    )
 }
 
 pub fn update_skill(request: UpdateSkillRequest) -> Result<InstallSkillResult> {
-    cleanup_staging(request.install_root.as_path());
-
     let install_request = InstallSkillRequest {
         skill_id: request.skill_id,
         source_kind: request.source_kind.clone(),
@@ -205,39 +193,27 @@ pub fn update_skill(request: UpdateSkillRequest) -> Result<InstallSkillResult> {
         policy: request.policy.clone(),
     };
 
-    let staging_dir = match stage_source(&install_request) {
-        Ok(path) => path,
-        Err(error) => {
-            cleanup_staging(request.install_root.as_path());
-            return Err(error);
-        }
-    };
-
-    let install_result = commit_staged_skill(
+    let staged = stage_source(&install_request)?;
+    commit_staged_skill(
         InstallOperation::Update,
         &install_request,
-        staging_dir,
+        staged.source_dir().to_owned(),
         Some(request.previous),
         request.expected_previous_fingerprint.clone(),
-    );
-
-    if install_result.is_err() {
-        cleanup_staging(request.install_root.as_path());
-    }
-
-    install_result
+    )
 }
 
 pub fn uninstall_skill(request: UninstallSkillRequest) -> Result<UninstallSkillResult> {
-    uninstall_skill_inner(request, None::<fn(&Path, usize) -> Result<()>>, None)
+    uninstall_skill_inner(request, None::<fn(&Path, usize) -> Result<()>>, None, false)
 }
 
 /// Keep the App's lockfile reservation through native publication.
 pub fn uninstall_skill_admitted<T>(
     request: UninstallSkillRequest,
+    candidates: &[SkillLockConversionCandidate],
     reserve: impl FnOnce(&Path, usize) -> Result<T>,
 ) -> Result<UninstallSkillResult> {
-    uninstall_skill_inner(request, Some(reserve), None)
+    uninstall_skill_inner(request, Some(reserve), Some(candidates), false)
 }
 
 /// Finish a durable App removal. The caller holds the package and Skill
@@ -247,19 +223,16 @@ pub fn uninstall_skill_reclaiming<T>(
     candidates: &[SkillLockConversionCandidate],
     reserve: impl FnOnce(&Path, usize) -> Result<T>,
 ) -> Result<UninstallSkillResult> {
-    uninstall_skill_inner(request, Some(reserve), Some(candidates))
+    uninstall_skill_inner(request, Some(reserve), Some(candidates), true)
 }
 
 fn uninstall_skill_inner<T>(
     request: UninstallSkillRequest,
     reserve: Option<impl FnOnce(&Path, usize) -> Result<T>>,
-    reclaim_candidates: Option<&[SkillLockConversionCandidate]>,
+    candidates: Option<&[SkillLockConversionCandidate]>,
+    reclaim: bool,
 ) -> Result<UninstallSkillResult> {
-    if reclaim_candidates.is_none() {
-        cleanup_staging(request.install_root.as_path());
-    }
-
-    let mut lock = match reclaim_candidates {
+    let mut lock = match candidates {
         Some(candidates) => read_skills_lock_for_write(&request.lock_path, candidates)?.0,
         None => read_skills_lock(&request.lock_path)?,
     };
@@ -267,7 +240,7 @@ fn uninstall_skill_inner<T>(
 
     // A full volume may need the bytes from this Skill before the temporary
     // lockfile fits. Only the canonical SkillId slot can be removed early.
-    let reclaim_first = reclaim_candidates.is_some()
+    let reclaim_first = reclaim
         && request.remove_install_path
         && request.install_path
             == canonical_skill_install_path(
@@ -937,32 +910,6 @@ fn commit_prepared_skill_inner(
         definition.identity.slug.as_str(),
     )?;
 
-    fs::create_dir_all(request.install_root.as_path()).with_context(|| {
-        format!(
-            "failed to create install root `{}`",
-            request.install_root.display()
-        )
-    })?;
-
-    if let Some(parent) = target_path.parent() {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create install parent directory `{}`",
-                parent.display()
-            )
-        })?;
-    }
-
-    let containment =
-        ensure_install_path_contained(request.install_root.as_path(), target_path.as_path());
-
-    if containment.has_blocking_findings() {
-        bail!(
-            "target install path `{}` is outside install root",
-            target_path.display()
-        );
-    }
-
     let mut lock = read_skills_lock(request.lock_path.as_path())?;
 
     let source_kind = prepared.source_kind.as_db_value().to_owned();
@@ -1024,6 +971,32 @@ fn commit_prepared_skill_inner(
     } else {
         None
     };
+
+    fs::create_dir_all(request.install_root.as_path()).with_context(|| {
+        format!(
+            "failed to create install root `{}`",
+            request.install_root.display()
+        )
+    })?;
+
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create install parent directory `{}`",
+                parent.display()
+            )
+        })?;
+    }
+
+    let containment =
+        ensure_install_path_contained(request.install_root.as_path(), target_path.as_path());
+
+    if containment.has_blocking_findings() {
+        bail!(
+            "target install path `{}` is outside install root",
+            target_path.display()
+        );
+    }
 
     let mut update_backup = None;
     match request.operation {
@@ -1238,20 +1211,91 @@ fn commit_staged_skill(
     Ok(result)
 }
 
+const SKILL_COPY_PREFIX: &str = "owned-copy-";
+const SKILL_COPY_SUFFIX_BYTES: usize = 12;
+const SKILL_COPY_LOCK: &str = ".copy-owners.lock";
+
 #[derive(Debug)]
 pub struct StagedSkillFolder {
-    pub source_dir: PathBuf,
-    pub cleanup_root: PathBuf,
+    source_dir: PathBuf,
+    // Clean the copy before releasing its shared lock.
+    _directory: tempfile::TempDir,
+    _lease: fs::File,
 }
 
-fn stage_source(request: &InstallSkillRequest) -> Result<PathBuf> {
+impl StagedSkillFolder {
+    pub fn source_dir(&self) -> &Path {
+        &self.source_dir
+    }
+}
+
+fn open_skill_copy_lock(staging_root: &Path, create: bool) -> std::io::Result<fs::File> {
+    let path = staging_root.join(SKILL_COPY_LOCK);
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("invalid Skill staging lock file"));
+    }
+    Ok(file)
+}
+
+/// Recover only copies created under the shared staging lease. If another
+/// process still has a copy, leave this root for a later recovery.
+pub fn recover_abandoned_skill_copies(install_root: &Path) -> Result<()> {
+    let staging_root = install_root.join(".staging");
+    match fs::symlink_metadata(&staging_root) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    let lease = match open_skill_copy_lock(&staging_root, false) {
+        Ok(lease) => lease,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    match lease.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+
+    for entry in fs::read_dir(staging_root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let owned_copy = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(SKILL_COPY_PREFIX))
+            .is_some_and(|suffix| {
+                suffix.len() == SKILL_COPY_SUFFIX_BYTES
+                    && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            });
+        if owned_copy && entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn stage_source(request: &InstallSkillRequest) -> Result<StagedSkillFolder> {
     stage_skill_folder(
         &request.source_path,
         &request.install_root,
         &request.policy,
         false,
     )
-    .map(|staged| staged.source_dir)
 }
 
 /// The native folder staging operation, also used by host-managed package
@@ -1313,27 +1357,36 @@ fn stage_skill_folder_inner(
     let staging_root = install_root.join(".staging");
     fs::create_dir_all(staging_root.as_path())
         .with_context(|| format!("failed to create staging root `{}`", staging_root.display()))?;
-    let staging_session_dir = staging_root.join(unique_suffix());
-    fs::create_dir_all(staging_session_dir.as_path()).with_context(|| {
-        format!(
-            "failed to create staging directory `{}`",
-            staging_session_dir.display()
-        )
-    })?;
+    anyhow::ensure!(
+        fs::symlink_metadata(&staging_root)?.is_dir(),
+        "invalid Skill staging directory"
+    );
+    let lease = open_skill_copy_lock(&staging_root, true)?;
+    lease.lock_shared()?;
+    let staging = tempfile::Builder::new()
+        .prefix(SKILL_COPY_PREFIX)
+        .rand_bytes(SKILL_COPY_SUFFIX_BYTES)
+        .tempdir_in(&staging_root)
+        .with_context(|| {
+            format!(
+                "failed to create staging directory in `{}`",
+                staging_root.display()
+            )
+        })?;
     let source_dir_name = source_root
         .file_name()
         .and_then(|value| value.to_str())
         .filter(|value| !value.trim().is_empty())
         .unwrap_or("skill");
-    let staged_skill_dir = staging_session_dir.join(source_dir_name);
-    fs::create_dir_all(staged_skill_dir.as_path()).with_context(|| {
+    let staged_skill_dir = staging.path().join(source_dir_name);
+    fs::create_dir(&staged_skill_dir).with_context(|| {
         format!(
             "failed to create staged skill directory `{}`",
             staged_skill_dir.display()
         )
     })?;
 
-    if let Err(error) = copy_tree_secure(
+    copy_tree_secure(
         source_root.as_path(),
         staged_skill_dir.as_path(),
         policy.security.max_install_file_bytes.max(1),
@@ -1344,24 +1397,15 @@ fn stage_skill_folder_inner(
             .min(app_limit.map_or(usize::MAX, |(bytes, _, _)| bytes)),
         preserve_directory_modes,
         app_limit,
-    ) {
-        let _ = fs::remove_dir_all(&staging_session_dir);
-        return Err(error);
-    }
+    )?;
 
-    let root_mode_result = if preserve_directory_modes {
-        fs::metadata(&source_root)
-            .and_then(|metadata| fs::set_permissions(&staged_skill_dir, metadata.permissions()))
-    } else {
-        Ok(())
-    };
-    if let Err(error) = root_mode_result {
-        let _ = fs::remove_dir_all(&staging_session_dir);
-        return Err(error.into());
+    if preserve_directory_modes {
+        fs::set_permissions(&staged_skill_dir, fs::metadata(&source_root)?.permissions())?;
     }
     Ok(StagedSkillFolder {
         source_dir: staged_skill_dir,
-        cleanup_root: staging_session_dir,
+        _directory: staging,
+        _lease: lease,
     })
 }
 
@@ -1532,14 +1576,6 @@ fn remove_path_if_present(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn cleanup_staging(install_root: &Path) {
-    let staging = install_root.join(".staging");
-    if !staging.exists() {
-        return;
-    }
-    let _ = fs::remove_dir_all(staging);
-}
-
 fn unique_suffix() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1603,7 +1639,7 @@ mod tests {
             skill_id: skill_id.clone(),
             source_kind: SkillSourceKind::User,
             source_ref: "plugin:parent:member".into(),
-            materialized_source_path: staged.source_dir,
+            materialized_source_path: staged.source_dir().to_owned(),
             policy: Default::default(),
         })
         .unwrap();
@@ -1771,6 +1807,96 @@ mod tests {
         assert!(!update.install_path.exists());
         assert_eq!(uninstall.audit_events.len(), 1);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn staging_recovery_requires_all_copy_owners_to_be_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let install_root = root.path().join("managed");
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        write_skill(&source, "Concurrent Skill", "prepared separately");
+
+        let first =
+            super::stage_skill_folder(&source, &install_root, &Default::default(), true).unwrap();
+        let second =
+            super::stage_skill_folder(&source, &install_root, &Default::default(), true).unwrap();
+        let staging = install_root.join(".staging");
+        // Model a copy left behind by a terminated process.
+        let abandoned = tempfile::Builder::new()
+            .prefix(super::SKILL_COPY_PREFIX)
+            .rand_bytes(super::SKILL_COPY_SUFFIX_BYTES)
+            .tempdir_in(&staging)
+            .unwrap()
+            .keep();
+        fs::write(abandoned.join("payload"), "abandoned copy").unwrap();
+        let reversible = staging.join("removal-stage-1");
+        let legacy = staging.join("stage-1");
+        for directory in [&reversible, &legacy] {
+            fs::create_dir(directory).unwrap();
+            fs::write(directory.join("payload"), "retained until safe").unwrap();
+        }
+
+        super::recover_abandoned_skill_copies(&install_root).unwrap();
+        assert!(abandoned.exists());
+        assert!(first.source_dir().join("SKILL.md").is_file());
+        assert!(second.source_dir().join("SKILL.md").is_file());
+
+        let first_path = first.source_dir().to_owned();
+        drop(first);
+        assert!(!first_path.exists());
+        super::recover_abandoned_skill_copies(&install_root).unwrap();
+        assert!(abandoned.exists());
+
+        drop(second);
+        super::recover_abandoned_skill_copies(&install_root).unwrap();
+        assert!(!abandoned.exists());
+        assert!(reversible.join("payload").is_file());
+        assert!(legacy.join("payload").is_file());
+    }
+
+    #[test]
+    fn uninstall_keeps_another_skills_prepared_directory() {
+        let root = temp_case("uninstall-keeps-other-staging");
+        let install_root = root.join("managed");
+        let lock_path = install_root.join("skills-lock.toml");
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        write_skill(&source, "Concurrent Skill", "prepared separately");
+        let staged =
+            super::stage_skill_folder(&source, &install_root, &Default::default(), true).unwrap();
+        let skill_id = id("AAAAAAAAAAAAAAAAAAAAA");
+        let install_path =
+            super::canonical_skill_install_path(&install_root, &skill_id, "removed").unwrap();
+        let request = UninstallSkillRequest {
+            skill_id,
+            owner: None,
+            slug: "removed".into(),
+            source_kind: "user".into(),
+            install_path: install_path.clone(),
+            remove_install_path: true,
+            install_root,
+            lock_path,
+            now_unix: 2,
+            policy: Default::default(),
+        };
+
+        fs::create_dir_all(&install_path).unwrap();
+        let pending = super::uninstall_skill_admitted(request.clone(), &[], |_, _| {
+            Err::<(), _>(anyhow::anyhow!("apps.install_busy"))
+        });
+        assert!(pending.is_err());
+        assert!(install_path.is_dir());
+        super::uninstall_skill_admitted(request.clone(), &[], |_, _| Ok(())).unwrap();
+        assert!(!install_path.exists());
+        assert!(staged.source_dir().join("SKILL.md").is_file());
+
+        fs::create_dir_all(&install_path).unwrap();
+        super::uninstall_skill(request).unwrap();
+        assert!(!install_path.exists());
+        assert!(staged.source_dir().join("SKILL.md").is_file());
+        drop(staged);
         let _ = fs::remove_dir_all(root);
     }
 

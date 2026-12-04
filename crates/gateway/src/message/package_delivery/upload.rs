@@ -58,8 +58,6 @@ pub(crate) struct MaterializedSkillSource {
     pub(in crate::message) cleanup: Arc<super::TemporaryDirectory>,
     pub(in crate::message) publication_space:
         Option<crate::message::apps::storage::DiskReservation>,
-    pub(in crate::message) app_install:
-        Option<Arc<crate::message::apps::storage::AppInstallAdmission>>,
 }
 
 #[derive(Debug, Clone)]
@@ -200,55 +198,114 @@ impl MessageProcessor {
         let upload_dir = workspace_upload_dir.join(upload_id.as_str());
         let payload_path = upload_dir.join("payload.tar.gz");
 
-        let archive_space = if params.purpose == SkillUploadPurpose::App {
-            let storage = self.app_storage.clone();
-            let path = upload_dir.clone();
-            let compressed = params.compressed_size_bytes;
-            match super::prepare(move || storage.reserve_archive(&path, compressed))
+        let deadline = (params.purpose == SkillUploadPurpose::App)
+            .then(|| request_context.deadline_after(pioneer_protocol::SKILLS_UPLOAD_START_TIMEOUT));
+        let reserved = async {
+            let Some(deadline) = deadline else {
+                return Ok::<_, anyhow::Error>((None, None));
+            };
+            use crate::message::apps::storage::wait_for_disk;
+            let space = Arc::new(
+                wait_for_disk(deadline, || {
+                    let storage = self.app_storage.clone();
+                    let path = upload_dir.clone();
+                    let compressed = params.compressed_size_bytes;
+                    async move {
+                        super::prepare(move || storage.reserve_upload_archive(&path, compressed))
+                            .await?
+                    }
+                })
+                .await?,
+            );
+            let write = tokio::time::timeout_at(
+                deadline,
+                self.wait_archive_write(&space, &upload_dir, None),
+            )
+            .await
+            .context("apps.install_busy")??;
+            anyhow::ensure!(tokio::time::Instant::now() < deadline, "apps.install_busy");
+            Ok((Some(space), Some(write)))
+        }
+        .await;
+        let (archive_space, archive_write) = match reserved {
+            Ok(reserved) => reserved,
+            Err(error) => {
+                self.send_error(
+                    connection_id,
+                    crate::message::packages::plugin_error(
+                        &request_id,
+                        crate::message::apps::storage::AppStorage::error_code(&error),
+                    ),
+                )
+                .await;
+                return;
+            }
+        };
+        let control_signal = self
+            .crud_store
+            .database_connection()
+            .work_signal("gateway.control");
+        let staging = upload_dir.clone();
+        let create_directory = super::prepare(move || -> Result<_> {
+            let _write = archive_write;
+            anyhow::ensure!(
+                deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline),
+                "apps.install_busy"
+            );
+            let mut cleanup = super::TemporaryDirectory::new()?;
+            let change = control_signal
+                .changing()
+                .with_keys(&[pioneer_crud::GatewayControlWake::Skills.key()]);
+            fs::create_dir_all(workspace_upload_dir)?;
+            fs::create_dir(&staging)?;
+            cleanup.remove_on_drop(staging);
+            change.completed(true);
+            Ok(cleanup)
+        });
+        let created = if let Some(deadline) = deadline {
+            tokio::time::timeout_at(deadline, create_directory)
                 .await
+                .context("apps.install_busy")
                 .and_then(|result| result)
-            {
-                Ok(reservation) => Some(Arc::new(reservation)),
-                Err(error) => {
+        } else {
+            create_directory.await
+        }
+        .and_then(|result| result)
+        .and_then(|cleanup| {
+            anyhow::ensure!(
+                deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline),
+                "apps.install_busy"
+            );
+            Ok(cleanup)
+        });
+        let mut cleanup = match created {
+            Ok(cleanup) => cleanup,
+            Err(error) => {
+                if let Some(code) =
+                    crate::message::apps::storage::AppStorage::capacity_error(&error.to_string())
+                {
                     self.send_error(
                         connection_id,
-                        crate::message::packages::plugin_error(
-                            &request_id,
-                            crate::message::apps::storage::AppStorage::error_code(&error),
-                        ),
+                        crate::message::packages::plugin_error(&request_id, code),
                     )
                     .await;
                     return;
                 }
+                self.send_error(
+                    connection_id,
+                    skills_error(
+                        Some(request_id),
+                        INVALID_REQUEST_CODE,
+                        SKILLS_ERROR_INTERNAL,
+                        "failed to create upload directory",
+                        json!({"error": format!("{error:#}")}),
+                    ),
+                )
+                .await;
+                return;
             }
-        } else {
-            None
         };
 
-        let directory_change = self
-            .crud_store
-            .database_connection()
-            .work_signal("gateway.control")
-            .changing()
-            .with_keys(&[pioneer_crud::GatewayControlWake::Skills.key()]);
-        if let Err(error) = fs::create_dir_all(workspace_upload_dir.as_path())
-            .and_then(|()| fs::create_dir(upload_dir.as_path()))
-        {
-            self.send_error(
-                connection_id,
-                skills_error(
-                    Some(request_id),
-                    INVALID_REQUEST_CODE,
-                    SKILLS_ERROR_INTERNAL,
-                    "failed to create upload directory",
-                    json!({"error": format!("{error:#}")}),
-                ),
-            )
-            .await;
-            return;
-        }
-
-        directory_change.completed(true);
         let record = SkillUploadSessionRecord {
             purpose: params.purpose.as_str().to_owned(),
             upload_id: upload_id.clone(),
@@ -268,8 +325,10 @@ impl MessageProcessor {
             aborted_at_unix: None,
         };
 
+        // An interrupted insert can still publish the row. From dispatch on,
+        // control owns cleanup and checks for that row before removing the tree.
+        cleanup.preserve();
         if let Err(error) = self.crud_store.insert_skill_upload_session(&record).await {
-            let _ = fs::remove_dir(upload_dir.as_path());
             self.send_error(
                 connection_id,
                 skills_error(
@@ -653,136 +712,191 @@ impl MessageProcessor {
             }
         };
 
-        let _guard = self
-            .acquire_skill_upload_lock(header.upload_id.as_str())
-            .await;
-        let now = now_timestamp_secs();
-        let Some(upload) = self
-            .find_upload_for_connection(header.upload_id.as_str())
-            .await
-        else {
-            warn!(
-                connection_id,
-                upload_id = header.upload_id.as_str(),
-                "upload chunk referenced missing session"
-            );
-            return;
-        };
-        let archive_space = {
-            let owners = self.skill_upload_owners.lock().await;
-            let Some(owner) = owners
-                .get(&upload.upload_id)
-                .filter(|owner| owner.owner == authenticated_owner)
+        // The client expects its original ACK within 30 seconds. Leave
+        // time for the write, persistence and delivery once disk is admitted.
+        let admission_deadline = request_context.deadline_after(std::time::Duration::from_secs(25));
+        let mut waited_for_disk = false;
+        let (upload_guard, upload, next_offset, payload_path, archive_write, now) = loop {
+            let acquire = self.acquire_skill_upload_lock(header.upload_id.as_str());
+            let guard = if waited_for_disk {
+                let Ok(guard) = tokio::time::timeout_at(admission_deadline, acquire).await else {
+                    return;
+                };
+                guard
+            } else {
+                acquire.await
+            };
+            let now = now_timestamp_secs();
+            let Some(upload) = self
+                .find_upload_for_connection(header.upload_id.as_str())
+                .await
             else {
                 warn!(
                     connection_id,
                     upload_id = header.upload_id.as_str(),
-                    "upload chunk referenced a foreign authenticated context"
+                    "upload chunk referenced missing session"
                 );
                 return;
             };
-            owner.archive_space.clone()
-        };
-        if upload.purpose == "app" && archive_space.is_none() {
-            warn!(connection_id, "App upload has no disk reservation");
-            return;
-        }
+            let archive_space = {
+                let owners = self.skill_upload_owners.lock().await;
+                let Some(owner) = owners
+                    .get(&upload.upload_id)
+                    .filter(|owner| owner.owner == authenticated_owner)
+                else {
+                    warn!(
+                        connection_id,
+                        upload_id = header.upload_id.as_str(),
+                        "upload chunk referenced a foreign authenticated context"
+                    );
+                    return;
+                };
+                owner.archive_space.clone()
+            };
+            if upload.purpose == "app" && archive_space.is_none() {
+                warn!(connection_id, "App upload has no disk reservation");
+                return;
+            }
 
-        if let Err(error) =
-            validate_upload_owner(&upload, header.workspace_id.as_str(), connection_id, now)
-        {
-            warn!(
-                connection_id,
-                upload_id = header.upload_id.as_str(),
-                error = %error.message,
-                "upload chunk rejected"
-            );
-            return;
-        }
-
-        if upload.status != UPLOAD_STATUS_RECEIVING {
-            warn!(
-                connection_id,
-                upload_id = header.upload_id.as_str(),
-                status = upload.status.as_str(),
-                "upload chunk rejected for non-receiving upload"
-            );
-            return;
-        }
-
-        let context = self.package_delivery_context();
-
-        if chunk.len() > context.upload_max_chunk_size_bytes {
-            warn!(
-                connection_id,
-                upload_id = header.upload_id.as_str(),
-                chunk_len = chunk.len(),
-                max_chunk_size_bytes = context.upload_max_chunk_size_bytes,
-                "upload chunk exceeds configured max chunk size"
-            );
-            return;
-        }
-
-        if header.offset != upload.received_bytes {
-            warn!(
-                connection_id,
-                upload_id = header.upload_id.as_str(),
-                expected_offset = upload.received_bytes,
-                actual_offset = header.offset,
-                "upload chunk offset mismatch"
-            );
-            return;
-        }
-
-        if header.len != u64::try_from(chunk.len()).unwrap_or(u64::MAX) {
-            warn!(
-                connection_id,
-                upload_id = header.upload_id.as_str(),
-                "upload chunk declared length mismatch"
-            );
-            return;
-        }
-
-        if let Some(expected) = header.chunk_sha256.as_deref() {
-            let actual = sha256_bytes(chunk);
-            if expected != actual {
-                self.invalidate_upload(upload.upload_id.as_str(), now, &upload)
-                    .await;
+            if let Err(error) =
+                validate_upload_owner(&upload, header.workspace_id.as_str(), connection_id, now)
+            {
                 warn!(
                     connection_id,
                     upload_id = header.upload_id.as_str(),
-                    "upload chunk digest mismatch"
+                    error = %error.message,
+                    "upload chunk rejected"
                 );
                 return;
             }
-        }
 
-        let next_offset = header.offset.saturating_add(header.len);
-        if next_offset > upload.compressed_size_bytes {
-            warn!(
-                connection_id,
-                upload_id = header.upload_id.as_str(),
-                "upload chunk exceeds declared compressed size"
-            );
-            return;
-        }
+            if upload.status != UPLOAD_STATUS_RECEIVING {
+                warn!(
+                    connection_id,
+                    upload_id = header.upload_id.as_str(),
+                    status = upload.status.as_str(),
+                    "upload chunk rejected for non-receiving upload"
+                );
+                return;
+            }
 
-        let payload_path = PathBuf::from(upload.payload_path.as_str());
+            let context = self.package_delivery_context();
+
+            if chunk.len() > context.upload_max_chunk_size_bytes {
+                warn!(
+                    connection_id,
+                    upload_id = header.upload_id.as_str(),
+                    chunk_len = chunk.len(),
+                    max_chunk_size_bytes = context.upload_max_chunk_size_bytes,
+                    "upload chunk exceeds configured max chunk size"
+                );
+                return;
+            }
+
+            if header.offset != upload.received_bytes {
+                warn!(
+                    connection_id,
+                    upload_id = header.upload_id.as_str(),
+                    expected_offset = upload.received_bytes,
+                    actual_offset = header.offset,
+                    "upload chunk offset mismatch"
+                );
+                return;
+            }
+
+            if header.len != u64::try_from(chunk.len()).unwrap_or(u64::MAX) {
+                warn!(
+                    connection_id,
+                    upload_id = header.upload_id.as_str(),
+                    "upload chunk declared length mismatch"
+                );
+                return;
+            }
+
+            if let Some(expected) = header.chunk_sha256.as_deref() {
+                let actual = sha256_bytes(chunk);
+                if expected != actual {
+                    self.invalidate_upload(upload.upload_id.as_str(), now, &upload)
+                        .await;
+                    warn!(
+                        connection_id,
+                        upload_id = header.upload_id.as_str(),
+                        "upload chunk digest mismatch"
+                    );
+                    return;
+                }
+            }
+
+            let next_offset = header.offset.saturating_add(header.len);
+            if next_offset > upload.compressed_size_bytes {
+                warn!(
+                    connection_id,
+                    upload_id = header.upload_id.as_str(),
+                    "upload chunk exceeds declared compressed size"
+                );
+                return;
+            }
+
+            let payload_path = PathBuf::from(upload.payload_path.as_str());
+            let archive_write = if let Some(space) = archive_space {
+                use super::super::apps::storage::ArchiveWriteAdmission;
+
+                let admission = tokio::time::timeout_at(
+                    admission_deadline,
+                    self.try_archive_write(space, &payload_path),
+                )
+                .await;
+                match admission {
+                    Ok(Ok(ArchiveWriteAdmission::Ready(write))) => Some(write),
+                    Ok(Ok(ArchiveWriteAdmission::Pending(changed))) => {
+                        // A client may abort while the volume is busy. Revalidate
+                        // the session and offset after acquiring the upload again.
+                        drop(guard);
+                        if tokio::time::timeout_at(admission_deadline, changed)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        waited_for_disk = true;
+                        continue;
+                    }
+                    Ok(Err(error)) => {
+                        warn!(connection_id, %error, "App upload chunk could not begin writing");
+                        return;
+                    }
+                    Err(_) => return,
+                }
+            } else {
+                None
+            };
+            let now = now_timestamp_secs();
+            if (archive_write.is_some() && tokio::time::Instant::now() >= admission_deadline)
+                || validate_upload_owner(&upload, header.workspace_id.as_str(), connection_id, now)
+                    .is_err()
+            {
+                return;
+            }
+            break (guard, upload, next_offset, payload_path, archive_write, now);
+        };
         let bytes = chunk.to_vec();
         let offset = header.offset;
-        let hold = std::sync::Arc::new(_guard);
+        let hold = std::sync::Arc::new(upload_guard);
         let worker_hold = hold.clone();
         let app_upload = upload.purpose == "app";
         let written = super::prepare(move || {
             let _hold = worker_hold;
-            let _archive_space = archive_space;
             let write = || {
                 if let Some(parent) = payload_path.parent() {
                     measure("upload.mkdir", || fs::create_dir_all(parent))?;
                 }
-                append_chunk(&payload_path, &bytes, offset)
+                append_chunk(&payload_path, &bytes, offset, archive_write.as_ref())
             };
             if app_upload {
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < admission_deadline,
+                    "apps.install_busy"
+                );
                 profile("upload.persist_chunk", write)
             } else {
                 write()
@@ -846,6 +960,7 @@ impl MessageProcessor {
                 request_id,
                 "skill",
                 None,
+                None,
             )
             .await?;
         match validate_single_skill_root(materialized.source_dir.clone()).and_then(|source_dir| {
@@ -881,6 +996,7 @@ impl MessageProcessor {
                 request_id,
                 "skill",
                 None,
+                None,
             )
             .await?;
         match validate_skill_pack_root(materialized.source_dir.clone()).and_then(|validated| {
@@ -907,6 +1023,7 @@ impl MessageProcessor {
         request_id: &RequestId,
         purpose: &str,
         app_publication: Option<&Path>,
+        request_deadline: Option<tokio::time::Instant>,
     ) -> Result<MaterializedSkillSource, JsonRpcErrorResponse> {
         let upload = {
             let _guard = self.acquire_skill_upload_lock(upload_id).await;
@@ -940,16 +1057,18 @@ impl MessageProcessor {
         } else {
             limits.plugin_limits()
         };
-        let (app_install, extraction_space, publication_space) = if purpose == "app" {
+        let (extraction_space, publication_space) = if purpose == "app" {
             let publication = app_publication
                 .context("missing App publication path")
                 .map_err(|error| invalid_materialized_archive_error(request_id, error))?;
             let writes = self
                 .app_storage
-                .admit_install(
+                .reserve_package(
                     Some((Path::new(&upload.payload_path), &cleanup_root)),
                     publication,
                     package_limits,
+                    request_deadline
+                        .unwrap_or_else(|| self.agent_manager.control_operation_deadline()),
                 )
                 .await
                 .map_err(|error| {
@@ -958,13 +1077,9 @@ impl MessageProcessor {
                         crate::message::apps::storage::AppStorage::error_code(&error),
                     )
                 })?;
-            (
-                Some(writes.admission),
-                Some(writes.extraction),
-                Some(writes.publication),
-            )
+            (Some(writes.extraction), Some(writes.publication))
         } else {
-            (None, None, None)
+            (None, None)
         };
         let cleanup = super::TemporaryDirectory::new()
             .map_err(|error| invalid_materialized_archive_error(request_id, error))?;
@@ -980,7 +1095,6 @@ impl MessageProcessor {
                 _index_permit: None,
                 cleanup: Arc::new(cleanup),
                 publication_space,
-                app_install,
             };
             let result = fs::create_dir_all(source.cleanup_root.parent().expect("scratch parent"))
                 .and_then(|()| {
@@ -1680,7 +1794,12 @@ fn parse_upload_chunk_frame(frame: &[u8]) -> Result<(SkillsUploadChunkHeader, &[
     Ok((header, chunk))
 }
 
-fn append_chunk(path: &std::path::Path, chunk: &[u8], offset: u64) -> Result<()> {
+fn append_chunk(
+    path: &std::path::Path,
+    chunk: &[u8],
+    offset: u64,
+    archive_write: Option<&super::super::apps::storage::ArchiveWrite>,
+) -> Result<()> {
     use std::io::{Seek, SeekFrom, Write};
 
     let mut file = measure("upload.open_file", || {
@@ -1693,28 +1812,36 @@ fn append_chunk(path: &std::path::Path, chunk: &[u8], offset: u64) -> Result<()>
     .with_context(|| format!("failed to open upload payload `{}`", path.display()))?;
     let metadata = measure("upload.stat_file", || file.metadata())
         .with_context(|| format!("failed to stat upload payload `{}`", path.display()))?;
-    if metadata.len() < offset {
-        bail!(
-            "payload length {} does not match chunk offset {}",
-            metadata.len(),
-            offset
-        );
+    let written = (|| {
+        if metadata.len() < offset {
+            bail!(
+                "payload length {} does not match chunk offset {}",
+                metadata.len(),
+                offset
+            );
+        }
+        if metadata.len() > offset {
+            if let Some(write) = archive_write {
+                write.before_truncate();
+            }
+            file.set_len(offset).with_context(|| {
+                format!(
+                    "failed to truncate upload payload `{}` to authoritative offset {offset}",
+                    path.display()
+                )
+            })?;
+        }
+        measure("upload.seek", || file.seek(SeekFrom::Start(offset)))
+            .context("failed to seek upload payload")?;
+        measure_bytes("upload.write", chunk.len(), || file.write_all(chunk))
+            .context("failed to write upload payload chunk")?;
+        measure("upload.sync_data", || file.sync_data())
+            .context("failed to flush upload payload chunk")
+    })();
+    if let Some(write) = archive_write {
+        write.record_file_allocation(&file);
     }
-    if metadata.len() > offset {
-        file.set_len(offset).with_context(|| {
-            format!(
-                "failed to truncate upload payload `{}` to authoritative offset {offset}",
-                path.display()
-            )
-        })?;
-    }
-    measure("upload.seek", || file.seek(SeekFrom::Start(offset)))
-        .context("failed to seek upload payload")?;
-    measure_bytes("upload.write", chunk.len(), || file.write_all(chunk))
-        .context("failed to write upload payload chunk")?;
-    measure("upload.sync_data", || file.sync_data())
-        .context("failed to flush upload payload chunk")?;
-    Ok(())
+    written
 }
 
 fn sha256_bytes(bytes: &[u8]) -> String {
@@ -2496,11 +2623,12 @@ mod tests {
         let case = TempCase::new("append-offset");
         let payload = case.path.join("payload.tar.gz");
 
-        append_chunk(payload.as_path(), b"hello", 0).expect("initial chunk");
-        let gap = append_chunk(payload.as_path(), b"world", 6)
+        append_chunk(payload.as_path(), b"hello", 0, None).expect("initial chunk");
+        let gap = append_chunk(payload.as_path(), b"world", 6, None)
             .expect_err("gap should fail")
             .to_string();
-        append_chunk(payload.as_path(), b"world", 4).expect("stale extra byte should be truncated");
+        append_chunk(payload.as_path(), b"world", 4, None)
+            .expect("stale extra byte should be truncated");
         let contents = fs::read(payload.as_path()).expect("payload should be readable");
 
         assert!(gap.contains("does not match chunk offset"));
@@ -3379,19 +3507,59 @@ mod tests {
 }
 
 impl MessageProcessor {
-    /// Register an archive fetched by the Gateway as a finalized delivery
-    /// session only after checking the entire bounded byte stream.
+    async fn try_archive_write(
+        &self,
+        allowance: Arc<super::super::apps::storage::DiskReservation>,
+        path: &Path,
+    ) -> Result<super::super::apps::storage::ArchiveWriteAdmission> {
+        let storage = self.app_storage.clone();
+        let path = path.to_owned();
+        super::prepare(move || storage.begin_archive_write(allowance, &path)).await?
+    }
+
+    /// Wait for admission within the caller's existing deadline, before any write.
+    async fn wait_archive_write(
+        &self,
+        space: &Arc<super::super::apps::storage::DiskReservation>,
+        path: &Path,
+        mut waiting_for_admission: Option<&mut bool>,
+    ) -> Result<super::super::apps::storage::ArchiveWrite> {
+        use super::super::apps::storage::ArchiveWriteAdmission;
+
+        loop {
+            match self.try_archive_write(space.clone(), path).await? {
+                ArchiveWriteAdmission::Pending(changed) => {
+                    if let Some(waiting) = waiting_for_admission.as_deref_mut() {
+                        *waiting = true;
+                    }
+                    changed.await;
+                }
+                ArchiveWriteAdmission::Ready(write) => {
+                    if let Some(waiting) = waiting_for_admission.as_deref_mut() {
+                        *waiting = false;
+                    }
+                    return Ok(write);
+                }
+            }
+        }
+    }
+
+    /// Register a finalized delivery session after checking the entire bounded byte stream.
     pub(in crate::message) async fn stage_registry_upload(
         &self,
         context: &RequestContext,
         request: &RequestId,
         workspace: &str,
         mut response: reqwest::Response,
+        deadline: tokio::time::Instant,
         size: u64,
         expected: &str,
     ) -> std::result::Result<SkillUploadSessionRecord, JsonRpcErrorResponse> {
-        use crate::message::{apps::storage::AppStorage, packages::plugin_error};
-        use tokio::io::AsyncWriteExt;
+        use crate::message::{
+            apps::storage::{AppStorage, wait_for_disk},
+            packages::plugin_error,
+        };
+        use std::io::Write;
 
         let invalid = || plugin_error(request, "apps.registry_verification_failed");
         let delivery = self.package_delivery_context();
@@ -3400,38 +3568,92 @@ impl MessageProcessor {
             .upload_root
             .join(sanitize_workspace_id_component(workspace))
             .join(&upload_id);
-        let storage = self.app_storage.clone();
-        let staged = directory.clone();
-        let (space, mut cleanup) = super::prepare(move || -> Result<_> {
-            let space = storage.reserve_archive(&staged, size)?;
-            let mut cleanup = super::TemporaryDirectory::new()?;
-            fs::create_dir_all(staged.parent().context("upload parent missing")?)?;
-            fs::create_dir(&staged)?;
-            cleanup.remove_on_drop(staged);
-            Ok((space, cleanup))
-        })
-        .await
-        .and_then(|result| result)
-        .map_err(|error| plugin_error(request, AppStorage::error_code(&error)))?;
         let payload = directory.join("payload.tar.gz");
-        let mut file = tokio::fs::File::create(&payload)
+        let storage_error =
+            |error: anyhow::Error| plugin_error(request, AppStorage::error_code(&error));
+        let space = Arc::new(
+            wait_for_disk(deadline, || {
+                let storage = self.app_storage.clone();
+                let staged = directory.clone();
+                async move {
+                    super::prepare(move || storage.reserve_upload_archive(&staged, size)).await?
+                }
+            })
             .await
-            .map_err(|_| invalid())?;
-        let mut total = 0;
-        let mut digest = Sha256::new(&digest::SHA256);
-        while let Some(chunk) = response.chunk().await.map_err(|_| invalid())? {
-            total += chunk.len() as u64;
-            if total > size {
+            .map_err(storage_error)?,
+        );
+        let mut waiting_for_admission = false;
+        let download = async {
+            let staged = directory.clone();
+            let write = self
+                .wait_archive_write(&space, &directory, Some(&mut waiting_for_admission))
+                .await
+                .map_err(storage_error)?;
+            let mut writer = super::prepare(move || -> Result<_> {
+                let _write = write;
+                let mut cleanup = super::TemporaryDirectory::new()?;
+                fs::create_dir_all(staged.parent().context("upload parent missing")?)?;
+                fs::create_dir(&staged)?;
+                cleanup.remove_on_drop(staged.clone());
+                let file = fs::File::create(staged.join("payload.tar.gz"))?;
+                Ok((file, cleanup))
+            })
+            .await
+            .and_then(|result| result)
+            .map_err(storage_error)?;
+
+            let mut total = 0;
+            let mut digest = Sha256::new(&digest::SHA256);
+            // The archive remains reserved between chunks, when there is no
+            // writer to exclude an SDK launch on the same pool.
+            while let Some(chunk) = response.chunk().await.map_err(|_| invalid())? {
+                let bytes = chunk.len() as u64;
+                if bytes > size - total {
+                    return Err(invalid());
+                }
+                digest.update(&chunk);
+                let write = self
+                    .wait_archive_write(&space, &payload, Some(&mut waiting_for_admission))
+                    .await
+                    .map_err(storage_error)?;
+                // The worker retains both the write admission (including its
+                // reservation) and the scratch owner if the request times out.
+                writer = super::prepare(move || {
+                    writer.0.write_all(&chunk)?;
+                    write.record_file_allocation(&writer.0);
+                    Ok::<_, std::io::Error>(writer)
+                })
+                .await
+                .and_then(|result| result.map_err(Into::into))
+                .map_err(|_| invalid())?;
+                total += bytes;
+            }
+            if total != size || hex::encode(digest.finish()) != expected {
                 return Err(invalid());
             }
-            file.write_all(&chunk).await.map_err(|_| invalid())?;
-            digest.update(&chunk);
-        }
-        if total != size || hex::encode(digest.finish()) != expected {
-            return Err(invalid());
-        }
-        file.sync_all().await.map_err(|_| invalid())?;
-        drop(file);
+            let write = self
+                .wait_archive_write(&space, &payload, Some(&mut waiting_for_admission))
+                .await
+                .map_err(storage_error)?;
+            super::prepare(move || {
+                let (file, cleanup) = writer;
+                file.sync_all()?;
+                write.record_file_allocation(&file);
+                drop(file);
+                Ok::<_, std::io::Error>(cleanup)
+            })
+            .await
+            .and_then(|result| result.map_err(Into::into))
+            .map_err(|_| invalid())
+        };
+        let completed = tokio::time::timeout_at(deadline, download).await;
+        let mut cleanup = completed.map_err(|_| {
+            if waiting_for_admission {
+                plugin_error(request, "apps.install_busy")
+            } else {
+                invalid()
+            }
+        })??;
 
         let now = now_timestamp_secs();
         let record = SkillUploadSessionRecord {
@@ -3463,7 +3685,7 @@ impl MessageProcessor {
             record.upload_id.clone(),
             SkillUploadOwner {
                 owner: AuthenticatedTransferOwner::from_request_context(context),
-                archive_space: Some(Arc::new(space)),
+                archive_space: None,
                 app_preview: Default::default(),
             },
         );

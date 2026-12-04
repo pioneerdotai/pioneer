@@ -274,11 +274,18 @@ impl MessageProcessor {
             ..Default::default()
         };
         let next = Path::new(&parent.package_path).with_file_name("package-next");
+        let admission = self
+            .try_app_install(&parent.workspace_id, app_install_key(parent))
+            .await?;
         let writes = self
             .app_storage
-            .admit_install(None, &next, pioneer_apps::SOURCE_LIMITS)
+            .reserve_package(
+                None,
+                &next,
+                pioneer_apps::SOURCE_LIMITS,
+                self.agent_manager.control_operation_deadline(),
+            )
             .await?;
-        let admission = writes.admission;
         let publication_space = writes.publication;
         let stage_admission = admission.clone();
         guard
@@ -386,6 +393,7 @@ impl MessageProcessor {
                 request,
                 guard.parent.kind.as_str(),
                 Some(&Path::new(&guard.parent.package_path).with_file_name("package-next")),
+                context.app_catalog_install_deadline(),
             )
             .await?;
         let (_source, candidate, plan) = load_uploaded_plugin(
@@ -585,6 +593,7 @@ impl MessageProcessor {
         release: &AppRegistryRelease,
         target: AppPreviewTarget,
         confirm_changes: bool,
+        admission: Arc<AppInstallAdmission>,
     ) -> Result<PluginItem, JsonRpcErrorResponse> {
         let response = self
             .mutate_plugin_admitted(
@@ -600,7 +609,7 @@ impl MessageProcessor {
                         confirm_changes,
                     },
                 },
-                None,
+                Some(admission),
                 Some((slug, release)),
             )
             .await?;
@@ -704,12 +713,14 @@ impl MessageProcessor {
             && app_install.is_none()
             && matches!(
                 &params.intent,
-                PluginManagementIntent::Continue | PluginManagementIntent::Retry { .. }
+                PluginManagementIntent::Update { .. }
+                    | PluginManagementIntent::Continue
+                    | PluginManagementIntent::Retry { .. }
             )
         {
             app_install = Some(
-                self.app_storage
-                    .admit_continuation()
+                self.try_app_install(&guard.parent.workspace_id, app_install_key(&guard.parent))
+                    .await
                     .map_err(|error| plugin_error(request, AppStorage::error_code(&error)))?,
             );
         }
@@ -769,6 +780,7 @@ impl MessageProcessor {
                         request,
                         guard.parent.kind.as_str(),
                         Some(&Path::new(&guard.parent.package_path).with_file_name("package-next")),
+                        context.app_catalog_install_deadline(),
                     )
                     .await?;
                 let (mut source, snapshot, plan) = load_uploaded_plugin(
@@ -877,7 +889,6 @@ impl MessageProcessor {
                 let limits = snapshot.limits();
                 let expected = plan.tree_digest.clone();
                 let kind = guard.parent.kind;
-                app_install = source.app_install.clone();
                 let stage_admission = app_install.clone();
                 let publication_space = source.publication_space.take();
                 let source_cleanup = source.cleanup.clone();

@@ -93,32 +93,50 @@ impl MessageProcessor {
 /// Only arm after creating a new, exclusively owned directory. Published
 /// package/data paths must never be armed here. No filesystem work runs in Drop.
 pub(super) struct TemporaryDirectory {
-    path: Option<PathBuf>,
+    tree: Option<TemporaryTree>,
     runtime: tokio::runtime::Handle,
 }
+
+enum TemporaryTree {
+    Directory(PathBuf),
+    SkillCopy(pioneer_skills::StagedSkillFolder),
+}
+
 impl TemporaryDirectory {
     pub(super) fn new() -> anyhow::Result<Self> {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| anyhow::anyhow!("package_delivery_failed"))?;
         Ok(Self {
-            path: None,
+            tree: None,
             runtime,
         })
     }
+
     pub(super) fn remove_on_drop(&mut self, path: PathBuf) {
-        debug_assert!(self.path.is_none());
-        self.path = Some(path);
+        debug_assert!(self.tree.is_none());
+        self.tree = Some(TemporaryTree::Directory(path));
     }
+
+    pub(super) fn own_skill_copy(&mut self, stage: pioneer_skills::StagedSkillFolder) {
+        debug_assert!(self.tree.is_none());
+        self.tree = Some(TemporaryTree::SkillCopy(stage));
+    }
+
     /// The durable installation now owns this directory.
     pub(super) fn preserve(&mut self) {
-        self.path = None;
+        debug_assert!(!matches!(self.tree, Some(TemporaryTree::SkillCopy(_))));
+        self.tree = None;
     }
 }
+
 impl Drop for TemporaryDirectory {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = self.runtime.spawn_blocking(move || {
-                let _ = std::fs::remove_dir_all(path);
+        if let Some(tree) = self.tree.take() {
+            let _ = self.runtime.spawn_blocking(move || match tree {
+                TemporaryTree::Directory(path) => {
+                    let _ = std::fs::remove_dir_all(path);
+                }
+                TemporaryTree::SkillCopy(stage) => drop(stage),
             });
         }
     }

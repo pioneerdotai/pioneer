@@ -1,12 +1,13 @@
 //! App execution ownership, reconciliation and VM admission.
+use super::super::packages::app_install_key;
 use super::super::*;
 use super::host_capacity::{
     MEMORY_HIERARCHY_UNAVAILABLE, MemoryCharge, SandboxLimits, admit_for_memory,
 };
 use super::idle::{AppActivity, AppActivityHold};
-use super::prefetch::ImagePrefetch;
+use super::prefetch::{ImageAdmission, ImagePrefetch};
 use super::provision;
-use super::storage::{AppInstallAdmission, DiskReservation, MIB, ROOT_DISK_MIB};
+use super::storage::{AppInstallAdmission, DiskReservation, MIB, ROOT_DISK_MIB, SdkDiskWrites};
 use anyhow::{Context, Result, bail};
 use pioneer_observability::{
     app_startup::AppTrace,
@@ -22,10 +23,50 @@ pub(crate) struct RuntimeStatus {
     pub failure: Option<String>,
     pub execution_id: Option<String>,
 }
-type SdkCreation = (
-    JoinHandle<microsandbox::MicrosandboxResult<microsandbox::Sandbox>>,
-    Arc<AppInstallAdmission>,
-);
+struct SdkCreation {
+    task: JoinHandle<Result<OwnedSandbox>>,
+    stop: CancellationToken,
+}
+
+async fn finish_sdk_creation<T>(
+    mut task: JoinHandle<microsandbox::MicrosandboxResult<T>>,
+    stop: CancellationToken,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        result = &mut task => Ok(result??),
+        _ = stop.cancelled() => {
+            task.abort();
+            let _ = task.await;
+            bail!("apps.cancelled");
+        }
+    }
+}
+
+struct OwnedSandbox {
+    sandbox: microsandbox::Sandbox,
+    // The returned SDK agent connection is bound to this runtime.
+    worker: Option<tokio::runtime::Runtime>,
+}
+
+impl std::ops::Deref for OwnedSandbox {
+    type Target = microsandbox::Sandbox;
+
+    fn deref(&self) -> &Self::Target {
+        &self.sandbox
+    }
+}
+
+impl Drop for OwnedSandbox {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            // Successful creation has already settled; the VM owner has
+            // finished using the agent connection before dropping this handle.
+            worker.shutdown_background();
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AppUpstream {
     execution_id: String,
@@ -38,7 +79,7 @@ struct Execution {
     activity: Arc<AppActivity>,
     reservation: Arc<Mutex<Option<VmReservation>>>,
     vm_pending: Arc<AtomicBool>,
-    sandbox: Arc<RwLock<Option<Arc<microsandbox::Sandbox>>>>,
+    sandbox: Arc<RwLock<Option<Arc<OwnedSandbox>>>>,
     creation: Arc<Mutex<Option<SdkCreation>>>,
     logs: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
     revision: i64,
@@ -54,7 +95,8 @@ struct VmReservation {
 }
 
 struct LaunchAdmission {
-    sdk_writes: Arc<AppInstallAdmission>,
+    app_install: Arc<AppInstallAdmission>,
+    sdk_writes: Arc<SdkDiskWrites>,
     limits: SandboxLimits,
     data_quota_mib: u32,
     reservation: VmReservation,
@@ -605,7 +647,9 @@ impl MessageProcessor {
                     _ = tokio::time::sleep(Duration::from_secs(10)), if has_pending_stop => {}
                 }
             }
-            prefetch.shutdown().await;
+            // The child token stops new prefetch work. Join any dispatched
+            // pull so detached SDK layer writes settle before its admission drops.
+            while prefetch.join_next().await.is_some() {}
         });
         *worker = Some((cancel, task));
     }
@@ -918,9 +962,9 @@ impl MessageProcessor {
         };
         if let Some(creation) = creation {
             let mut creating = creation.lock().await;
-            if let Some((task, _)) = creating.as_mut() {
-                task.abort();
-                if let Ok(Ok(sandbox)) = task.await {
+            if let Some(creation) = creating.as_mut() {
+                creation.stop.cancel();
+                if let Ok(Ok(sandbox)) = (&mut creation.task).await {
                     if let Some(slot) = &slot {
                         *slot.write().await = Some(Arc::new(sandbox));
                     }
@@ -1002,6 +1046,10 @@ impl MessageProcessor {
                 _ = cancel.cancelled() => bail!("apps.cancelled"),
                 lock = self.app_runtime.launch.lock() => lock,
             };
+            // Register before trying admission so the final conflicting
+            // package/SDK writer cannot release between the check and wait.
+            let mut disk_changed = std::pin::pin!(self.app_storage.disk_changed().notified());
+            disk_changed.as_mut().enable();
             let check = self.check_launch(parent, backend, data);
             let admission = tokio::select! {
                 biased;
@@ -1031,7 +1079,14 @@ impl MessageProcessor {
             // may change outside this process, so keep their timed retry.
             let retry = async {
                 if reason == "apps.waiting_for_install" {
-                    self.app_storage.wait_for_install_slot().await;
+                    drop(
+                        self.app_install_lock(&parent.workspace_id, app_install_key(parent))
+                            .await
+                            .lock_owned()
+                            .await,
+                    );
+                } else if reason == "apps.waiting_for_storage_writes" {
+                    disk_changed.await;
                 } else {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
@@ -1074,6 +1129,15 @@ impl MessageProcessor {
             };
             charges.push(MemoryCharge { bytes, ready });
         }
+        // SDK setup/image pulls still share the launch mutex. Fence package
+        // mutations by App so an unrelated install can use its own disk budget.
+        let app_install = match self
+            .try_app_install(&parent.workspace_id, app_install_key(parent))
+            .await
+        {
+            Ok(admission) => admission,
+            Err(_) => return Ok(Err("apps.waiting_for_install")),
+        };
         let storage = self.app_storage.clone();
         let registry = backend.config().metrics_registry_shm_name();
         let sandboxes = backend.sandboxes_dir();
@@ -1082,37 +1146,28 @@ impl MessageProcessor {
         let data = data.to_owned();
         super::super::package_delivery::prepare(move || {
             let limits = admit_for_memory(&registry, &charges)?;
-            // Serialize cold SDK setup and image pulls with App package
-            // writes. A running VM retains its own allowances separately.
-            let sdk_writes = storage
-                .admit_continuation()
-                .map_err(|_| "apps.waiting_for_install")?;
             let data_quota_mib = super::storage::data_write_allowance(&data)
                 .map_err(|_| "apps.waiting_for_disk_capacity")?;
             // Charge planned guest growth only. Host stdio MCP bypasses the
             // guest mount, and file lengths omit allocation and metadata costs.
-            let mut writes = vec![
-                (data.as_path(), u64::from(data_quota_mib) * MIB),
-                (sandboxes.as_path(), u64::from(ROOT_DISK_MIB) * MIB),
-                (bootstrap.as_path(), MIB),
-            ];
-            // The SDK has no growth limits for these paths. Check the
-            // reserve before startup; only bounded writes can be reserved.
-            writes.extend(
-                infrastructure
-                    .iter()
-                    .filter(|path| *path != &sandboxes)
-                    .map(|path| (path.as_path(), 0)),
-            );
-            let disk = storage.reserve(&writes).map_err(|error| {
-                if error.to_string() == "apps.disk_capacity" {
-                    "apps.waiting_for_disk"
-                } else {
-                    "apps.waiting_for_disk_capacity"
-                }
-            })?;
+            let disk_error = |error: anyhow::Error| match error.to_string().as_str() {
+                "apps.disk_capacity" => "apps.waiting_for_disk",
+                "apps.install_busy" => "apps.waiting_for_storage_writes",
+                _ => "apps.waiting_for_disk_capacity",
+            };
+            let disk = storage
+                .reserve_vm(&[
+                    (data.as_path(), u64::from(data_quota_mib) * MIB),
+                    (sandboxes.as_path(), u64::from(ROOT_DISK_MIB) * MIB),
+                    (bootstrap.as_path(), MIB),
+                ])
+                .map_err(disk_error)?;
+            // Recheck the floor with the VM allowance already in the ledger.
+            // If SDK admission fails, the unused allowance is dropped here.
+            let sdk_writes = storage.reserve_sdk(&infrastructure).map_err(disk_error)?;
             Ok(LaunchAdmission {
-                sdk_writes,
+                app_install,
+                sdk_writes: Arc::new(sdk_writes),
                 reservation: VmReservation {
                     bytes: limits.launch_memory(),
                     _disk: disk,
@@ -1178,7 +1233,7 @@ impl MessageProcessor {
         upstream: &Arc<RwLock<Option<AppUpstream>>>,
         activity: &AppActivity,
         pending: &Arc<AtomicBool>,
-        sandbox_slot: &Arc<RwLock<Option<Arc<microsandbox::Sandbox>>>>,
+        sandbox_slot: &Arc<RwLock<Option<Arc<OwnedSandbox>>>>,
         creation_slot: &Arc<Mutex<Option<SdkCreation>>>,
         reservation: &Mutex<Option<VmReservation>>,
         logs: &Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
@@ -1227,29 +1282,62 @@ impl MessageProcessor {
             };
             image_wait.result(&result);
             let (foreground, image_guard) = result?;
-            let (mut launch, mut admission) = self
-                .wait_for_launch(&parent, &backend, &data_root, cancel, status, trace)
-                .await?;
             if attempts == 0 && !microsandbox::setup::is_runtime_installed(backend.config()) {
                 let (_, preparation_failures) = prepare_with_recovery(cancel, status, || async {
+                    // Acquire per attempt so retry backoff never fences package writes.
+                    let (_launch, _admission) = self
+                        .wait_for_launch(&parent, &backend, &data_root, cancel, status, trace)
+                        .await?;
                     let setup = trace.stage("startup.runtime_setup");
                     let result = provision::prepare(&backend, cancel).await;
                     startup_result(setup, "startup.runtime_setup", None, result)
                 })
                 .await?;
                 attempts += preparation_failures;
-                // Setup can download runtime components. Recheck available
-                // memory and storage immediately before creating the VM.
-                drop(admission);
-                drop(launch);
-                (launch, admission) = self
-                    .wait_for_launch(&parent, &backend, &data_root, cancel, status, trace)
-                    .await?;
             }
+            // Setup may have changed available disk space.
+            let (launch, admission) = self
+                .wait_for_launch(&parent, &backend, &data_root, cancel, status, trace)
+                .await?;
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let pull = trace.stage("startup.prepare_image");
+            let result = super::prefetch::prepare_image(
+                backend.clone(),
+                runtime.environment,
+                ImageAdmission::Launch(admission.sdk_writes.clone()),
+                cancel,
+            )
+            .await;
+            let image_cache = match startup_result(pull, "startup.prepare_image", None, result) {
+                Ok(cache) => cache,
+                Err(error) => {
+                    drop(admission);
+                    drop(launch);
+                    drop(image_guard);
+                    drop(foreground);
+                    if cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    attempts += 1;
+                    if provision::retryable(&error) && attempts < 5 {
+                        status.write().await.state = "backoff".into();
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Ok(()),
+                            _ = tokio::time::sleep(Duration::from_secs(1u64 << (attempts - 1))) => {},
+                        }
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
             if cancel.is_cancelled() {
                 return Ok(());
             }
             let LaunchAdmission {
+                app_install,
                 sdk_writes,
                 reservation: vm,
                 limits,
@@ -1330,7 +1418,7 @@ impl MessageProcessor {
                 policy.rules = host_policy.rules;
                 let mut builder = microsandbox::Sandbox::builder(&name)
                     .image(image.as_str())
-                    .pull_policy(microsandbox::sandbox::PullPolicy::IfMissing)
+                    .pull_policy(microsandbox::sandbox::PullPolicy::Never)
                     .memory(limits.memory_mib)
                     .cpus(limits.cpus)
                     .max_cpus(limits.cpus)
@@ -1384,29 +1472,52 @@ impl MessageProcessor {
                     Some(&execution_id),
                     bootstrap_result,
                 )?;
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
             let creation_trace = attempt_trace.stage("startup.sandbox_create");
-            // The SDK's public creation job supports cancellation by abort.
-            // Retain that SDK handle in the existing execution owner and await
-            // settlement before attempting catalog cleanup or replacement.
+            // Own the SDK async jobs and blocking filesystem jobs together.
+            // A cancellation can abort transition-lock admission immediately;
+            // the isolated runtime then drains blocking writes before release.
             let mut creating = creation_slot.lock().await;
             let scoped: Arc<dyn microsandbox::Backend> = backend.clone();
-            let dispatched =
-                microsandbox::with_backend(scoped, async { builder.create_with_progress() }).await;
-            let (mut progress, task) = match dispatched {
-                Ok(job) => job,
-                Err(error) => {
-                    return startup_result(
-                        creation_trace,
-                        "startup.sandbox_create",
-                        Some(&execution_id),
-                        Err(error.into()),
-                    );
+            let stop = cancel.child_token();
+            let stop_job = stop.clone();
+            let (send_progress, recv_progress) = tokio::sync::oneshot::channel();
+            let task = tokio::task::spawn_blocking(move || {
+                let _admission = (app_install, sdk_writes, image_cache);
+                let worker = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()?;
+                let result = worker.block_on(async move {
+                    anyhow::ensure!(!stop_job.is_cancelled(), "apps.cancelled");
+                    let (progress, task) = microsandbox::with_backend(scoped, async {
+                        builder.create_with_progress()
+                    })
+                    .await?;
+                    let _ = send_progress.send(progress);
+                    finish_sdk_creation(task, stop_job).await
+                });
+                match result {
+                    Ok(sandbox) => Ok(OwnedSandbox {
+                        sandbox,
+                        worker: Some(worker),
+                    }),
+                    Err(error) => {
+                        // Synchronous runtime shutdown is safe here and joins
+                        // started blocking writes even after the SDK job aborted.
+                        drop(worker);
+                        Err(error)
+                    }
                 }
-            };
+            });
+            *creating = Some(SdkCreation { task, stop });
             pending.store(true, Ordering::Release);
             let progress_trace = creation_trace.correlation();
             let record_progress = creation_trace.is_recording();
             let progress_task = tokio::spawn(async move {
+                let mut progress = recv_progress.await.ok()?;
                 if !record_progress {
                     while progress.recv().await.is_some() {}
                     return None;
@@ -1512,23 +1623,33 @@ impl MessageProcessor {
                 sdk.finish(Outcome::Returned);
                 activation
             });
-            *creating = Some((task, sdk_writes));
-            let (task, _) = creating.as_mut().expect("owned SDK creation job");
+            let creation = creating.as_mut().expect("owned SDK creation job");
             let (settled, interrupted) = tokio::select! {
                 biased;
-                result = &mut *task => (result, None),
-                _ = cancel.cancelled() => { task.abort(); ((&mut *task).await, Some("apps.cancelled")) },
-                _ = tokio::time::sleep(Duration::from_secs(180)) => { task.abort(); ((&mut *task).await, Some("apps.startup_timeout")) },
+                result = &mut creation.task => (result, None),
+                _ = cancel.cancelled() => {
+                    creation.stop.cancel();
+                    ((&mut creation.task).await, Some("apps.cancelled"))
+                },
+                _ = tokio::time::sleep(Duration::from_secs(180)) => {
+                    creation.stop.cancel();
+                    ((&mut creation.task).await, Some("apps.startup_timeout"))
+                },
             };
             creating.take();
             drop(creating);
             let activation = progress_task.await.ok().flatten();
-            let created: Result<microsandbox::Sandbox> = match settled {
-                Ok(result) => result.map_err(Into::into),
-                Err(error) if error.is_cancelled() => Err(anyhow::anyhow!(
-                    interrupted.unwrap_or("apps.creation_cancelled")
-                )),
-                Err(error) => Err(error.into()),
+            let created: Result<OwnedSandbox> = match (settled, interrupted) {
+                (result, Some(reason)) => {
+                    if let Ok(Ok(sandbox)) = result {
+                        // This VM must be destroyed even if it became ready
+                        // after the caller cancelled or the deadline passed.
+                        *sandbox_slot.write().await = Some(Arc::new(sandbox));
+                    }
+                    Err(anyhow::anyhow!(reason))
+                }
+                (Ok(result), None) => result,
+                (Err(error), None) => Err(error.into()),
             };
             if let Some(trace) = activation {
                 trace.result(&created);
@@ -1563,13 +1684,10 @@ impl MessageProcessor {
                 }
             };
             *sandbox_slot.write().await = Some(sandbox.clone());
-            if cancel.is_cancelled() || interrupted.is_some() {
+            if cancel.is_cancelled() {
                 self.cleanup_app_vm(&parent.id).await?;
                 pending.store(false, Ordering::Release);
-                if cancel.is_cancelled() {
-                    return Ok(());
-                }
-                bail!("apps.startup_timeout");
+                return Ok(());
             }
             let mut launch = Some(launch);
             let client = reqwest::Client::builder()
@@ -1890,6 +2008,27 @@ impl Drop for HostLease {
 #[cfg(test)]
 mod preparation_recovery_regressions {
     use super::*;
+
+    #[tokio::test]
+    async fn cancellation_aborts_sdk_transition_wait_while_owner_is_still_held() {
+        let transition = Arc::new(Mutex::new(()));
+        let owner = transition.clone().lock_owned().await;
+        let (entering, entered) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            entering.send(()).unwrap();
+            let _guard = transition.lock().await;
+            Ok::<_, microsandbox::MicrosandboxError>(())
+        });
+        entered.await.unwrap();
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), finish_sdk_creation(task, stop))
+            .await
+            .expect("cancellation must not wait for the transition owner");
+        assert_eq!(result.unwrap_err().to_string(), "apps.cancelled");
+        drop(owner);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn preparation_recovery_is_finite_and_invalid_setup_failure_is_terminal() {
         for (failures, invalid_setup, expected_calls, succeeds) in [

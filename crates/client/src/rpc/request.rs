@@ -890,6 +890,51 @@ where
     deserialize_json_rpc_result(method, result)
 }
 
+/// Wait without occupying the caller's executor thread. Like the blocking
+/// path, dropping this waiter retires the registration and any unsent frame.
+pub(crate) async fn send_json_rpc_request_async<T: DeserializeOwned>(
+    transport: &impl JsonRpcRequestTransport,
+    method: &str,
+    params: &impl serde::Serialize,
+    deadline: Instant,
+    timeout: impl std::future::Future<Output = ()>,
+) -> Result<T> {
+    let params = serde_json::to_value(params).context("failed to encode JSON-RPC params")?;
+    let request = build_json_rpc_request_payload(method, params)?;
+    let (response_tx, response_rx) = std::sync::mpsc::channel();
+    let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();
+    let wake_tx = Mutex::new(Some(wake_tx));
+    let response_tx = JsonRpcResponseSender::new_with_wake(
+        response_tx,
+        deadline,
+        Arc::new(move || {
+            if let Some(wake) = wake_tx.lock().unwrap().take() {
+                let _ = wake.send(());
+            }
+        }),
+    );
+    response_tx.observe_rpc(method);
+    let _retire = response_tx.retire_on_drop();
+    transport
+        .send_json_rpc_request(request.request_id, request.payload, response_tx)
+        .map_err(anyhow::Error::msg)?;
+    tokio::select! {
+        biased;
+        _ = wake_rx => {},
+        _ = timeout => return Err(anyhow!("{}", request_timeout_message(method))),
+    }
+    let response = response_rx
+        .try_recv()
+        .map_err(|_| anyhow!("{}", request_timeout_message(method)))?;
+    match response {
+        Ok(value) => deserialize_json_rpc_result(method, value),
+        Err(JsonRpcResponseError::DeadlineExceeded) => {
+            Err(anyhow!("{}", request_timeout_message(method)))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

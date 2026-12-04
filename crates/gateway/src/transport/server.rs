@@ -45,6 +45,8 @@ enum ConnectionRequestClass {
     VoiceCancel,
     TaskWait,
     Read,
+    AppPackage(usize),
+    UploadChunk(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,18 +74,31 @@ fn independent_read_request(request: &pioneer_protocol::JsonRpcRequest) -> bool 
 
 fn connection_request_class(
     request: &pioneer_protocol::JsonRpcRequest,
+    bytes: usize,
 ) -> Option<ConnectionRequestClass> {
     use pioneer_protocol::constants::methods;
     match request.method.as_str() {
         methods::TURN_CANCEL => Some(ConnectionRequestClass::Cancel),
         methods::VOICE_SESSION_CANCEL => Some(ConnectionRequestClass::VoiceCancel),
         methods::TASK_WAIT => Some(ConnectionRequestClass::TaskWait),
+        methods::APPS_CATALOG_INSTALL => Some(ConnectionRequestClass::AppPackage(bytes)),
+        methods::SKILLS_UPLOAD_START
+            if request
+                .params
+                .as_ref()
+                .and_then(|params| params.get("purpose"))
+                .and_then(serde_json::Value::as_str)
+                == Some(pioneer_protocol::SkillUploadPurpose::App.as_str()) =>
+        {
+            Some(ConnectionRequestClass::AppPackage(bytes))
+        }
         _ => None,
     }
 }
 
-/// Exact Cancel, task/wait and the explicit-resource read allowlist. Parsing
-/// selects ownership, never authority. Serial work never overlaps a read group.
+/// Own connection-scoped handlers for control, explicit-resource reads and
+/// App package transfers. Catalog installs and App upload starts target an
+/// explicit workspace and can wait for disk without occupying ordinary ingress.
 /// JoinSet aborts on Drop (including an unpolled/unwound pump); normal terminal
 /// paths additionally drain joins before connection-owned resources are freed.
 #[derive(Default)]
@@ -92,6 +107,9 @@ pub(crate) struct ConnectionHandlers {
     voice_cancels: JoinSet<()>,
     waits: JoinSet<()>,
     reads: JoinSet<()>,
+    package_jobs: JoinSet<()>,
+    app_package_bytes: Option<Arc<tokio::sync::Semaphore>>,
+    upload_chunk_bytes: Option<Arc<tokio::sync::Semaphore>>,
     closed: bool,
     audio: Option<super::voice_ingress::VoiceIngressOwner>,
 }
@@ -126,6 +144,7 @@ impl ConnectionHandlers {
             && self.voice_cancels.is_empty()
             && self.waits.is_empty()
             && self.reads.is_empty()
+            && self.package_jobs.is_empty()
             && self.audio.is_none()
     }
 
@@ -145,6 +164,9 @@ impl ConnectionHandlers {
         while let Some(result) = self.reads.try_join_next() {
             result?;
         }
+        while let Some(result) = self.package_jobs.try_join_next() {
+            result?;
+        }
         Ok(())
     }
 
@@ -155,6 +177,7 @@ impl ConnectionHandlers {
             result = self.cancels.join_next(), if !self.cancels.is_empty() => { result.expect("active cancel")?; }
             result = self.waits.join_next(), if !self.waits.is_empty() => { result.expect("active wait")?; }
             result = self.reads.join_next(), if !self.reads.is_empty() => { result.expect("active read")?; }
+            result = self.package_jobs.join_next(), if !self.package_jobs.is_empty() => { result.expect("active package job")?; }
         }
         Ok(())
     }
@@ -165,21 +188,44 @@ impl ConnectionHandlers {
     {
         anyhow::ensure!(!self.closed, "connection control admission closed");
         self.reap()?;
+        let mut frame_space = None;
         let (tasks, capacity) = match class {
-            ConnectionRequestClass::Cancel => (&mut self.cancels, MAX_CANCEL_HANDLERS),
-            ConnectionRequestClass::VoiceCancel => (&mut self.voice_cancels, 1),
-            ConnectionRequestClass::TaskWait => (&mut self.waits, MAX_TASK_WAITERS),
-            ConnectionRequestClass::Read => (&mut self.reads, MAX_READ_HANDLERS),
+            ConnectionRequestClass::Cancel => (&mut self.cancels, Some(MAX_CANCEL_HANDLERS)),
+            ConnectionRequestClass::VoiceCancel => (&mut self.voice_cancels, Some(1)),
+            ConnectionRequestClass::TaskWait => (&mut self.waits, Some(MAX_TASK_WAITERS)),
+            ConnectionRequestClass::Read => (&mut self.reads, Some(MAX_READ_HANDLERS)),
+            ConnectionRequestClass::AppPackage(bytes) => {
+                // Charge the actual retained ingress bytes with the existing
+                // message budget. Package writes have their own disk admission.
+                anyhow::ensure!(bytes <= MAX_DEFERRED_BYTES, "app package frame too large");
+                let budget = self.app_package_bytes.get_or_insert_with(|| {
+                    Arc::new(tokio::sync::Semaphore::new(MAX_DEFERRED_BYTES))
+                });
+                frame_space = Some(budget.clone().try_acquire_many_owned(bytes as u32)?);
+                (&mut self.package_jobs, None)
+            }
+            ConnectionRequestClass::UploadChunk(bytes) => {
+                let max = super::http::header_policy::MAX_WEBSOCKET_MESSAGE_BYTES;
+                anyhow::ensure!(bytes <= max, "upload chunk frame too large");
+                let budget = self
+                    .upload_chunk_bytes
+                    .get_or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(max)));
+                frame_space = Some(budget.clone().try_acquire_many_owned(bytes as u32)?);
+                (&mut self.package_jobs, None)
+            }
         };
         anyhow::ensure!(
-            tasks.len() < capacity,
+            capacity.is_none_or(|capacity| tasks.len() < capacity),
             "connection control capacity exhausted"
         );
         tasks.spawn(pioneer_observability::work::inherit(
             pioneer_observability::work::Boundary::MessageFreshTask,
             pioneer_observability::work::WorkKind::Message,
             pioneer_observability::work::ExecutorRole::Gateway,
-            processing,
+            async move {
+                let _frame_space = frame_space;
+                processing.await;
+            },
         ));
         Ok(())
     }
@@ -193,10 +239,12 @@ impl ConnectionHandlers {
         self.cancels.abort_all();
         self.waits.abort_all();
         self.reads.abort_all();
+        self.package_jobs.abort_all();
         while self.voice_cancels.join_next().await.is_some() {}
         while self.cancels.join_next().await.is_some() {}
         while self.waits.join_next().await.is_some() {}
         while self.reads.join_next().await.is_some() {}
+        while self.package_jobs.join_next().await.is_some() {}
     }
 }
 
@@ -646,7 +694,7 @@ pub(crate) async fn run_normal_connection_inner(
         connection_id,
         outbound_tx.clone(),
     );
-    let dispatch_owned = |context: crate::request_context::ConnectionContext, payload: String| {
+    let dispatch_owned = |context: crate::request_context::ConnectionContext, message: Message| {
         let processor = message_processor.clone();
         let auth = auth_service.clone();
         let sessions = session_manager.clone();
@@ -673,9 +721,17 @@ pub(crate) async fn run_normal_connection_inner(
                     .await;
                 return;
             }
-            processor.process_request(&current, &payload).await;
+            match message {
+                Message::Text(payload) => processor.process_request(&current, &payload).await,
+                Message::Binary(payload) => {
+                    processor.process_binary_frame(&current, &payload).await
+                }
+                _ => unreachable!("only text and package chunks use this dispatch"),
+            }
         }
     };
+    let dispatch_text =
+        |context, payload: String| dispatch_owned(context, Message::Text(payload.into()));
     let mut ordinary = None;
     let read_result = std::panic::AssertUnwindSafe(async {
         loop {
@@ -738,10 +794,14 @@ pub(crate) async fn run_normal_connection_inner(
                     // This transport control request deliberately bypasses domain dispatch;
                     // auth/refresh remains restricted to credential issuance.
                     let request = serde_json::from_str::<pioneer_protocol::JsonRpcRequest>(&payload).ok();
-                    if let Some(class) = request.as_ref().and_then(connection_request_class) {
-                        if handlers.admit(class, dispatch_owned(connection_context.clone(), payload.to_string())).is_err() {
+                    if let Some(class) = request.as_ref().and_then(|request| connection_request_class(request, payload.len())) {
+                        if handlers.admit(class, dispatch_text(connection_context.clone(), payload.to_string())).is_err() {
                             if matches!(class, ConnectionRequestClass::VoiceCancel) {
                                 reject_voice_cancel_capacity(&outbound_tx, request.as_ref().expect("classified request").id.clone());
+                                continue;
+                            }
+                            if matches!(class, ConnectionRequestClass::AppPackage(_)) {
+                                reject_app_package_capacity(&outbound_tx, request.as_ref().expect("classified request").id.clone());
                                 continue;
                             }
                             send_close_bounded(&outbound_tx, 1013, "connection_control_overloaded").await;
@@ -810,7 +870,7 @@ pub(crate) async fn run_normal_connection_inner(
                                     &renewal_tx,
                                     &outbound_tx,
                                     &mut handlers,
-                                    &dispatch_owned,
+                                    &dispatch_text,
                                 )
                                 .await;
                             }
@@ -839,6 +899,15 @@ pub(crate) async fn run_normal_connection_inner(
                         break;
                     }
                 }
+                Message::Binary(payload) if MessageProcessor::is_skill_upload_frame(&payload) => {
+                    // Upload state and writes are serialized by the upload ID.
+                    // Waiting for disk must not occupy the connection's ordinary lane.
+                    let class = ConnectionRequestClass::UploadChunk(payload.len());
+                    if handlers.admit(class, dispatch_owned(connection_context.clone(), Message::Binary(payload))).is_err() {
+                        send_close_bounded(&outbound_tx, 1013, "connection_control_overloaded").await;
+                        break;
+                    }
+                }
                 Message::Binary(payload) => {
                     let processing_context = connection_context.clone();
                     let mut ingress_alive = true;
@@ -861,7 +930,7 @@ pub(crate) async fn run_normal_connection_inner(
                                 &renewal_tx,
                                 &outbound_tx,
                                 &mut handlers,
-                                &dispatch_owned,
+                                &dispatch_text,
                             )
                             .await;
                         },
@@ -1132,10 +1201,14 @@ where
                             }
                             continue;
                         }
-                        if let Some(class) = connection_request_class(&request) {
+                        if let Some(class) = connection_request_class(&request, bytes) {
                             if handlers.admit(class, dispatch(connection.clone(), payload.to_string())).is_err() {
                                 if matches!(class, ConnectionRequestClass::VoiceCancel) {
                                     reject_voice_cancel_capacity(outbound, request.id.clone());
+                                    continue;
+                                }
+                                if matches!(class, ConnectionRequestClass::AppPackage(_)) {
+                                    reject_app_package_capacity(outbound, request.id);
                                     continue;
                                 }
                                 send_close_bounded(outbound, 1013, "connection_control_overloaded").await;
@@ -1362,6 +1435,16 @@ fn reject_voice_cancel_capacity(outbound: &SessionOutbound, id: pioneer_protocol
     }
 }
 
+fn reject_app_package_capacity(outbound: &SessionOutbound, id: pioneer_protocol::RequestId) {
+    let response =
+        pioneer_protocol::JsonRpcErrorResponse::new(Some(id), -32029, "apps.install_busy");
+    if let Ok(text) = serde_json::to_string(&response)
+        && text.len() <= 8 * 1024
+    {
+        let _ = outbound.try_send_data(Message::Text(text.into()));
+    }
+}
+
 async fn send_close_bounded(sender: &SessionOutbound, code: u16, reason: &'static str) {
     if sender.capacity() == 0 {
         record_outbound_queue_saturation("close_waited");
@@ -1447,6 +1530,99 @@ mod tests {
         assert_eq!(owner.voice_cancels.len(), 1);
         owner.shutdown().await;
         assert!(owner.is_empty());
+    }
+
+    #[tokio::test]
+    async fn catalog_installs_overlap_and_release_their_ingress_budget_on_shutdown() {
+        let mut owner = ConnectionHandlers::default();
+        let mut started = Vec::new();
+        let mut dropped = Vec::new();
+        let request = pioneer_protocol::JsonRpcRequest {
+            jsonrpc: pioneer_protocol::JSONRPC_VERSION.into(),
+            id: pioneer_protocol::RequestId::new("R00000000000000000001").unwrap(),
+            method: pioneer_protocol::constants::methods::APPS_CATALOG_INSTALL.into(),
+            params: None,
+        };
+        let class = connection_request_class(&request, 1024).expect("catalog install is offloaded");
+        for _ in 0..5 {
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (drop_tx, done) = tokio::sync::oneshot::channel();
+            let notifier = DropNotifier(Some(drop_tx));
+            owner
+                .admit(class, async move {
+                    let _notifier = notifier;
+                    entered_tx.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                })
+                .unwrap();
+            started.push(entered);
+            dropped.push(done);
+        }
+        for entered in started {
+            entered.await.unwrap();
+        }
+        assert!(
+            owner
+                .admit(
+                    ConnectionRequestClass::AppPackage(MAX_DEFERRED_BYTES),
+                    async {}
+                )
+                .is_err()
+        );
+        let mut upload_start = request;
+        upload_start.method = pioneer_protocol::constants::methods::SKILLS_UPLOAD_START.into();
+        assert!(connection_request_class(&upload_start, 1024).is_none());
+        upload_start.params = Some(serde_json::json!({"purpose": "app"}));
+        let class =
+            connection_request_class(&upload_start, 1024).expect("App upload start is offloaded");
+        let (upload_started, upload_waiting) = tokio::sync::oneshot::channel();
+        let (upload_done, upload_dropped) = tokio::sync::oneshot::channel();
+        let notifier = DropNotifier(Some(upload_done));
+        owner
+            .admit(class, async move {
+                let _notifier = notifier;
+                upload_started.send(()).unwrap();
+                std::future::pending::<()>().await;
+            })
+            .unwrap();
+        upload_waiting.await.unwrap();
+        let (chunk_started, chunk_waiting) = tokio::sync::oneshot::channel();
+        let (chunk_done, chunk_dropped) = tokio::sync::oneshot::channel();
+        let notifier = DropNotifier(Some(chunk_done));
+        owner
+            .admit(ConnectionRequestClass::UploadChunk(1024), async move {
+                let _notifier = notifier;
+                chunk_started.send(()).unwrap();
+                std::future::pending::<()>().await;
+            })
+            .unwrap();
+        chunk_waiting.await.unwrap();
+        let (cancelled_tx, cancelled) = tokio::sync::oneshot::channel();
+        owner
+            .admit(ConnectionRequestClass::Cancel, async move {
+                cancelled_tx.send(()).unwrap();
+            })
+            .unwrap();
+        cancelled.await.unwrap();
+        owner.shutdown().await;
+        for done in dropped {
+            done.await.unwrap();
+        }
+        upload_dropped.await.unwrap();
+        chunk_dropped.await.unwrap();
+        assert_eq!(
+            owner
+                .upload_chunk_bytes
+                .as_ref()
+                .unwrap()
+                .available_permits(),
+            super::super::http::header_policy::MAX_WEBSOCKET_MESSAGE_BYTES,
+        );
+        assert!(owner.is_empty());
+        assert_eq!(
+            owner.app_package_bytes.unwrap().available_permits(),
+            MAX_DEFERRED_BYTES,
+        );
     }
 
     #[tokio::test]

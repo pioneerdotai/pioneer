@@ -40,6 +40,10 @@ fn classify_binary_payload(payload: &[u8]) -> Option<BinaryIngressKind> {
 }
 
 impl MessageProcessor {
+    pub(crate) fn is_skill_upload_frame(payload: &[u8]) -> bool {
+        classify_binary_payload(payload) == Some(BinaryIngressKind::SkillUploadChunk)
+    }
+
     pub(crate) async fn process_binary_frame(
         &self,
         connection: &crate::request_context::ConnectionContext,

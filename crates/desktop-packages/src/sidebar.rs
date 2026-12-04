@@ -128,7 +128,7 @@ impl Render for PluginsSidebar {
                             if registry_managed {
                                 view.select_plugin(None, cx);
                                 view.marketplace.visible = true;
-                                view.fetch_marketplace(false, cx);
+                                view.fetch_marketplace(cx);
                                 return;
                             }
                             view.pick_source(

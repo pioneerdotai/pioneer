@@ -171,6 +171,7 @@ struct ParentSelection {
 }
 
 struct FloatingChat {
+    update_fallback: Option<Entity<pioneer_desktop_update::DesktopUpdateView>>,
     client: Arc<ClientCore>,
     registrar: Arc<dyn ClientBindingRegistrar>,
     sidebar: Entity<WorkspaceNavigationView>,
@@ -256,6 +257,7 @@ impl FloatingChat {
         });
         let surface = client.create_composer_surface();
         Self {
+            update_fallback: crate::desktop_shell::new_desktop_update_banner(cx, true),
             workspace: None,
             endpoint: client.gateway_session().startup.endpoint_id.clone(),
             authorization: client.authorization_connection_generation(),
@@ -818,6 +820,7 @@ impl Render for FloatingChat {
                     }
                 },
             ))
+            .children(self.update_fallback.clone())
             .child(
                 div()
                     .flex_1()

@@ -865,7 +865,9 @@ fn marketplace_refreshes_first_page_when_inventory_changes_during_pagination(
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             view.marketplace.visible = true;
-            view.marketplace.error = Some("operation message".into());
+            view.marketplace
+                .errors
+                .insert("sheets".into(), "operation message".into());
             view.marketplace.test_page = Some(Arc::new(move |params| {
                 let pages = reader.clone();
                 let app_id = app_id.clone();
@@ -924,7 +926,7 @@ fn marketplace_refreshes_first_page_when_inventory_changes_during_pagination(
                     })
                 })
             }));
-            view.fetch_marketplace(true, cx);
+            view.fetch_marketplace(cx);
         })
     });
     cx.run_until_parked();
@@ -946,6 +948,7 @@ fn marketplace_refreshes_first_page_when_inventory_changes_during_pagination(
     assert!(view.read_with(cx, |view, _| {
         view.marketplace.loaded
             && view.marketplace.apps[0].installation == AppCatalogInstallation::Available
-            && view.marketplace.error.as_deref() == Some("operation message")
+            && view.marketplace.errors.get("sheets").map(String::as_str)
+                == Some("operation message")
     }));
 }

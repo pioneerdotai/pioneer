@@ -1,8 +1,10 @@
 use super::*;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use pioneer_protocol::{
-    AppCatalogEntry, AppCatalogInstallation, AppsCatalogInstallParams, AppsCatalogParams,
+    AppCatalogEntry, AppCatalogInstallation, AppPreviewTarget, AppsCatalogInstallParams,
+    AppsCatalogParams,
 };
+use std::collections::HashMap;
 
 #[cfg(test)]
 type TestCatalogPage = std::sync::Arc<
@@ -27,10 +29,10 @@ pub(super) struct Marketplace {
     search: Option<Entity<InputState>>,
     search_subscription: Option<Subscription>,
     request: Option<Task<()>>,
-    changing: bool,
+    changes: HashMap<String, Task<()>>,
     pub(super) refresh_queued: bool,
     pub(super) catalog_failed: bool,
-    pub(super) error: Option<String>,
+    pub(super) errors: HashMap<String, String>,
 }
 
 fn error_label(error: &anyhow::Error) -> String {
@@ -67,29 +69,32 @@ fn error_label(error: &anyhow::Error) -> String {
 impl PackageCatalogView {
     pub(super) fn invalidate_marketplace(&mut self, cx: &mut Context<Self>) {
         if self.marketplace.request.is_some()
+            || self.kind != pioneer_client::plugins::PackageKind::App
             || !self.marketplace.visible
             || self.selected.is_some()
         {
             self.marketplace.refresh_queued = true;
         } else {
-            self.fetch_marketplace(true, cx);
+            self.fetch_marketplace(cx);
         }
     }
 
-    pub(super) fn fetch_marketplace(&mut self, preserve_error: bool, cx: &mut Context<Self>) {
-        if self.marketplace.request.is_some() || !self.connected() || !self.readable() {
+    pub(super) fn fetch_marketplace(&mut self, cx: &mut Context<Self>) {
+        if self.marketplace.request.is_some()
+            || self.kind != pioneer_client::plugins::PackageKind::App
+            || !self.connected()
+            || !self.readable()
+        {
             return;
         }
         let Some(workspace) = self.workspace.clone() else {
             return;
         };
         self.marketplace.refresh_queued = false;
-        if !preserve_error {
-            self.marketplace.error = None;
-        }
         let context = (workspace.clone(), self.connection, self.authorization);
         let client = self.client.clone();
         let origin = client.plugin_command_origin();
+        let request_origin = origin.clone();
         let executor = cx.background_executor().clone();
         #[cfg(test)]
         let test_page = self.marketplace.test_page.clone();
@@ -123,13 +128,16 @@ impl PackageCatalogView {
             let _ = view.update(cx, |view, cx| {
                 if (view.workspace.as_ref(), view.connection, view.authorization)
                     != (Some(&context.0), context.1, context.2)
+                    || view.client.navigation_snapshot().workspace_id() != Some(&context.0)
+                    || view.client.plugin_command_origin() != request_origin
                 {
+                    view.sync_publications(cx);
                     return;
                 }
                 view.marketplace.request = None;
                 if view.marketplace.refresh_queued {
                     if view.marketplace.visible && view.selected.is_none() {
-                        view.fetch_marketplace(true, cx);
+                        view.fetch_marketplace(cx);
                     }
                     cx.notify();
                     return;
@@ -146,32 +154,59 @@ impl PackageCatalogView {
     }
 
     fn change_marketplace_app(&mut self, params: AppsCatalogInstallParams, cx: &mut Context<Self>) {
-        if self.marketplace.request.is_some() || !self.connected() || !self.readable() {
+        let slug = params.slug.clone();
+        if self.marketplace.changes.contains_key(&slug)
+            || !self.connected()
+            || !self.client.plugins_management_allowed(&params.workspace_id)
+        {
             return;
         }
-        let context = (
-            params.workspace_id.clone(),
-            self.connection,
-            self.authorization,
-        );
+        let workspace = params.workspace_id.clone();
         let client = self.client.clone();
         let origin = client.plugin_command_origin();
         let executor = cx.background_executor().clone();
-        self.marketplace.error = None;
-        self.marketplace.changing = true;
-        self.marketplace.request = Some(cx.spawn(async move |view, cx| {
-            let result = executor
-                .spawn(async move { client.install_app_from_catalog(&origin, &params) })
-                .await;
+        self.marketplace.errors.remove(&slug);
+        let operation_slug = slug.clone();
+        let task = cx.spawn(async move |view, cx| {
+            let result = if client.navigation_snapshot().workspace_id() == Some(&workspace) {
+                client
+                    .install_app_from_catalog_async(&origin, &params, |timeout| {
+                        executor.timer(timeout)
+                    })
+                    .await
+            } else {
+                Err(anyhow::anyhow!("app_catalog_stale"))
+            };
             let _ = view.update(cx, |view, cx| {
-                if (view.workspace.as_ref(), view.connection, view.authorization)
-                    != (Some(&context.0), context.1, context.2)
+                if view.workspace.as_deref() != Some(&workspace)
+                    || view.client.navigation_snapshot().workspace_id() != Some(&workspace)
+                    || view.client.plugin_command_origin() != origin
                 {
+                    view.sync_publications(cx);
                     return;
                 }
-                view.marketplace.request = None;
-                view.marketplace.changing = false;
-                view.marketplace.error = match result {
+                view.marketplace.changes.remove(&slug);
+                // Hide the old Install/Update action immediately on a confirmed
+                // result. A catalog refresh will reconcile the rest of the row.
+                if let Ok(app) = &result
+                    && app.state == "installed"
+                    && let Some(row) = view
+                        .marketplace
+                        .apps
+                        .iter_mut()
+                        .find(|row| row.slug == slug && row.release == params.release)
+                {
+                    row.installation = AppCatalogInstallation::Installed {
+                        target: AppPreviewTarget {
+                            app_id: app.id.clone(),
+                            expected_revision: app.revision,
+                        },
+                        version: app.version.clone(),
+                        update_available: false,
+                        partial: app.status == "partial",
+                    };
+                }
+                let error = match result {
                     Ok(app)
                         if app
                             .diagnostics
@@ -187,11 +222,17 @@ impl PackageCatalogView {
                     Ok(_) => Some(t!("marketplace.interrupted").to_string()),
                     Err(error) => Some(error_label(&error)),
                 };
-                view.refresh(cx);
-                view.fetch_marketplace(true, cx);
+                if let Some(error) = error {
+                    view.marketplace.errors.insert(slug, error);
+                }
+                view.invalidate_marketplace(cx);
+                if view.kind == pioneer_client::plugins::PackageKind::App {
+                    view.refresh(cx);
+                }
                 cx.notify();
             });
-        }));
+        });
+        self.marketplace.changes.insert(operation_slug, task);
         cx.notify();
     }
 
@@ -204,6 +245,9 @@ impl PackageCatalogView {
         let Some(workspace_id) = self.workspace.clone() else {
             return;
         };
+        if self.marketplace.changes.contains_key(&app.slug) {
+            return;
+        }
         let current = match &app.installation {
             AppCatalogInstallation::Available => None,
             AppCatalogInstallation::Manual {
@@ -270,20 +314,28 @@ impl PackageCatalogView {
             ],
             cx,
         );
-        self.restore_confirmation = Some(cx.spawn(async move |view: WeakEntity<Self>, cx| {
+        let slug = params.slug.clone();
+        let task = cx.spawn(async move |view: WeakEntity<Self>, cx| {
             let answer = answer.await;
             let _ = view.update(cx, |view, cx| {
-                view.restore_confirmation = None;
-                if matches!(answer, Ok(0))
-                    && view.workspace.as_deref() == Some(&params.workspace_id)
-                    && view.client.plugin_command_origin() == origin
+                if view.workspace.as_deref() != Some(&params.workspace_id)
+                    || view.client.navigation_snapshot().workspace_id()
+                        != Some(&params.workspace_id)
+                    || view.client.plugin_command_origin() != origin
                 {
+                    view.sync_publications(cx);
+                    return;
+                }
+                view.marketplace.changes.remove(&params.slug);
+                if matches!(answer, Ok(0)) {
                     params.confirm_component_changes = true;
                     view.change_marketplace_app(params, cx);
                 }
                 cx.notify();
             });
-        }));
+        });
+        self.marketplace.changes.insert(slug, task);
+        cx.notify();
     }
 
     pub(super) fn render_marketplace_tabs(
@@ -312,7 +364,7 @@ impl PackageCatalogView {
                         .selected(self.marketplace.visible)
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.marketplace.visible = true;
-                            view.fetch_marketplace(false, cx);
+                            view.fetch_marketplace(cx);
                             cx.notify();
                         })),
                 ),
@@ -368,7 +420,7 @@ impl PackageCatalogView {
                     Button::new("apps-store-refresh")
                         .label(t!("marketplace.refresh").to_string())
                         .disabled(pending)
-                        .on_click(cx.listener(|view, _, _, cx| view.fetch_marketplace(false, cx))),
+                        .on_click(cx.listener(|view, _, _, cx| view.fetch_marketplace(cx))),
                 ),
         );
         panel
@@ -384,14 +436,7 @@ impl PackageCatalogView {
                             .pb_6()
                             .gap_3()
                             .when(pending, |list| {
-                                list.child(
-                                    t!(if self.marketplace.changing {
-                                        "marketplace.working"
-                                    } else {
-                                        "marketplace.loading"
-                                    })
-                                    .to_string(),
-                                )
+                                list.child(t!("marketplace.loading").to_string())
                             })
                             .when(self.marketplace.catalog_failed, |list| {
                                 list.child(
@@ -399,9 +444,6 @@ impl PackageCatalogView {
                                         .text_color(cx.theme().danger)
                                         .child(t!("marketplace.catalog_failed").to_string()),
                                 )
-                            })
-                            .when_some(self.marketplace.error.clone(), |list, error| {
-                                list.child(div().text_color(cx.theme().danger).child(error))
                             })
                             .when(
                                 !pending && self.marketplace.loaded && rows.is_empty(),
@@ -418,7 +460,7 @@ impl PackageCatalogView {
             .workspace
             .as_deref()
             .is_some_and(|workspace| self.client.plugins_management_allowed(workspace));
-        let pending = self.marketplace.request.is_some() || self.restore_confirmation.is_some();
+        let pending = self.marketplace.changes.contains_key(&app.slug);
         let partial = matches!(
             app.installation,
             AppCatalogInstallation::Installed { partial: true, .. }
@@ -517,14 +559,21 @@ impl PackageCatalogView {
                             .child(metadata),
                     )
                     .child(div().text_sm().child(description))
+                    .when_some(
+                        self.marketplace.errors.get(&slug).cloned(),
+                        |view, error| {
+                            view.child(div().text_sm().text_color(cx.theme().danger).child(error))
+                        },
+                    )
                     .when_some(current_version, |view, version| {
                         view.child(div().text_sm().child(
                             t!("marketplace.current_version", version = version).to_string(),
                         ))
                     })
-                    .when_some(status, |view, status| {
-                        view.child(div().text_sm().child(t!(status).to_string()))
-                    })
+                    .when_some(
+                        pending.then_some("marketplace.working").or(status),
+                        |view, status| view.child(div().text_sm().child(t!(status).to_string())),
+                    )
                     .when(!app.compatible, |view| {
                         view.child(
                             div()
@@ -537,6 +586,7 @@ impl PackageCatalogView {
                 row.child(
                     Button::new(SharedString::from(format!("catalog-open-{slug}")))
                         .label(t!("marketplace.open").to_string())
+                        .disabled(pending)
                         .when(open_primary, |button| button.primary())
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if let Some(workspace_id) = view.workspace.clone() {
@@ -552,6 +602,7 @@ impl PackageCatalogView {
                 row.child(
                     Button::new(SharedString::from(format!("catalog-recover-{slug}")))
                         .label(t!("marketplace.open_installed").to_string())
+                        .disabled(pending)
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.marketplace.visible = false;
                             view.refresh(cx);

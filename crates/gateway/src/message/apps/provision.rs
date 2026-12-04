@@ -83,6 +83,7 @@ pub(super) fn retryable(error: &anyhow::Error) -> bool {
             use microsandbox_image::ImageError;
             use oci_client::errors::OciDistributionError;
             match error {
+                ImageError::NotCached { .. } => true,
                 ImageError::Registry(OciDistributionError::ServerError { code, .. }) => {
                     matches!(*code, 429 | 500..=599)
                 }
@@ -205,9 +206,17 @@ pub(super) async fn remove(
     deadline: tokio::time::Instant,
 ) -> Result<()> {
     anyhow::ensure!(owned_name(name), "apps.runtime_identity_mismatch");
-    let scoped: Arc<dyn microsandbox::Backend> = backend;
-    cleanup_before(
-        deadline,
+    cleanup_before(deadline, async {
+        // Queue behind a cancelled SDK insert/commit on the SDK's single
+        // SQLite writer. A reader alone could report no sandbox before that
+        // writer finishes. This barrier does not acquire the transition lock.
+        backend
+            .db()
+            .await?
+            .write()
+            .transaction(|transaction| async move { Ok::<_, MicrosandboxError>((transaction, ())) })
+            .await?;
+        let scoped: Arc<dyn microsandbox::Backend> = backend;
         microsandbox::with_backend(scoped, async {
             let handle = match microsandbox::Sandbox::get(name).await {
                 Ok(handle) => handle,
@@ -221,8 +230,9 @@ pub(super) async fn remove(
                 })
                 .await?;
             Ok(())
-        }),
-    )
+        })
+        .await
+    })
     .await
 }
 

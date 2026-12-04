@@ -210,6 +210,37 @@ impl MessageProcessor {
         skills_runtime_context_from_config(&self.tool_loop_config, workspace_id)
     }
 
+    pub(crate) async fn recover_skill_staging(&self) {
+        let workspaces = match self.workspace_manager.list_workspaces().await {
+            Ok(workspaces) => workspaces,
+            Err(error) => {
+                warn!(%error, "failed to list workspaces for Skill staging recovery");
+                return;
+            }
+        };
+        let mut roots = std::collections::BTreeSet::new();
+        let skills = &self.tool_loop_config.skills;
+        for workspace in workspaces {
+            for root in [&skills.user_roots, &skills.registry_roots]
+                .into_iter()
+                .filter_map(|roots| roots.first())
+            {
+                roots.insert(resolve_root_path(root, &workspace.id));
+            }
+        }
+        let recovered = super::super::package_delivery::prepare(move || {
+            for root in roots {
+                if let Err(error) = pioneer_skills::recover_abandoned_skill_copies(&root) {
+                    warn!(%error, "failed to recover abandoned Skill copies");
+                }
+            }
+        })
+        .await;
+        if let Err(error) = recovered {
+            warn!(%error, "Skill staging recovery failed");
+        }
+    }
+
     /// Returns application-owned skill roots that a native agent in this
     /// workspace may read. User and registry roots are workspace-scoped; the
     /// only shared roots are immutable bundled system-skill packages.

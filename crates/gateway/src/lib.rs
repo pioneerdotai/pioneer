@@ -877,6 +877,7 @@ async fn run_gateway_until_shutdown_inner(
         .await;
     message_processor.bind_agent_tool_bridges().await;
     message_processor.bind_memory_bridge_if_enabled().await;
+    message_processor.recover_skill_staging().await;
     message_processor
         .cleanup_stale_skill_uploads(now_timestamp_secs())
         .await;

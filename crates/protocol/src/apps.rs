@@ -3,6 +3,8 @@
 pub const APPS_OPEN_ADMISSION_BUSY: &str = "apps.open_admission_busy";
 /// Stable Apps admission failure for an unsupported Gateway host.
 pub const APPS_UNSUPPORTED_HOST_PLATFORM: &str = "apps.unsupported_host_platform";
+/// End-to-end request budget shared by the catalog client and Gateway admission.
+pub const APPS_CATALOG_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 use crate::{
     PluginComponentItem, PluginComponentKey, PluginDiagnostic, PluginItem, PluginMetadata,

@@ -11708,6 +11708,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pioneer-app-contract"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "icu_locale_core",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+ "url",
+]
+
+[[package]]
 name = "pioneer-app-updater"
 version = "1.4.0"
 dependencies = [
@@ -11720,20 +11734,6 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
  "zip",
-]
-
-[[package]]
-name = "pioneer-app-contract"
-version = "0.1.0"
-dependencies = [
- "hex",
- "icu_locale_core",
- "ring",
- "semver",
- "serde",
- "serde_json",
- "unicode-normalization",
- "url",
 ]
 
 [[package]]

@@ -53,6 +53,9 @@ impl SkillUploadPurpose {
     }
 }
 
+/// Request budget for creating an authenticated package upload session.
+pub const SKILLS_UPLOAD_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct SkillsUploadStartParams {
     #[serde(default)]

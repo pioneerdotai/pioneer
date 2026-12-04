@@ -109,6 +109,8 @@ impl Listing {
     }
 }
 
+const REGISTRY_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
 impl Registry {
     fn configured() -> Result<Self> {
         let base =
@@ -129,7 +131,7 @@ impl Registry {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(90))
+            .timeout(REGISTRY_REQUEST_TIMEOUT)
             .no_gzip()
             .build()?;
         Ok(Self { base, client })
@@ -178,7 +180,10 @@ impl Registry {
         (url == base).then(|| url.into())
     }
 
-    async fn archive(&self, listing: &Listing) -> Result<reqwest::Response> {
+    async fn archive(
+        &self,
+        listing: &Listing,
+    ) -> Result<(reqwest::Response, tokio::time::Instant)> {
         let Release {
             version,
             sha256,
@@ -203,8 +208,11 @@ impl Registry {
         )
         .verify(proof.as_bytes(), &hex::decode(signature.signature)?)
         .map_err(|_| anyhow::anyhow!("invalid Registry release signature"))?;
-        self.get(self.endpoint(&[&route[..], &["archive"]].concat())?)
-            .await
+        let url = self.endpoint(&[&route[..], &["archive"]].concat())?;
+        // Disk-admission waits consume the original archive GET budget.
+        let deadline = tokio::time::Instant::now() + REGISTRY_REQUEST_TIMEOUT;
+        let response = self.get(url).await?;
+        Ok((response, deadline))
     }
 }
 
@@ -430,6 +438,10 @@ impl MessageProcessor {
         if architecture().is_err() {
             return Err(fail(APPS_UNSUPPORTED_HOST_PLATFORM));
         }
+        let admission = self
+            .try_app_install(&workspace, slug)
+            .await
+            .map_err(|_| fail("apps.install_busy"))?;
         let listing: Listing = registry
             .json(
                 registry
@@ -454,11 +466,6 @@ impl MessageProcessor {
         {
             return Err(fail("apps.registry_size_limit"));
         }
-        let _slug_guard = self
-            .plugin_mutation_lock(&format!("registry:{workspace}:{slug}"))
-            .await
-            .try_lock_owned()
-            .map_err(|_| fail("apps.install_busy"))?;
         let parents = self
             .crud_store
             .list_package_installations(&workspace, PackageKind::App)
@@ -504,16 +511,20 @@ impl MessageProcessor {
             }
             _ => return Err(fail("apps.registry_installation_changed")),
         };
-        let archive = registry
+        let (archive, deadline) = registry
             .archive(&listing)
             .await
             .map_err(|_| fail("apps.registry_verification_failed"))?;
+        let deadline = context
+            .app_catalog_install_deadline()
+            .map_or(deadline, |request_deadline| deadline.min(request_deadline));
         let upload = self
             .stage_registry_upload(
                 context,
                 id,
                 &workspace,
                 archive,
+                deadline,
                 listing.release.archive_bytes,
                 &params.release.sha256,
             )
@@ -529,6 +540,7 @@ impl MessageProcessor {
                 &params.release,
                 target,
                 params.confirm_component_changes,
+                admission.clone(),
             ))
             .await
         }

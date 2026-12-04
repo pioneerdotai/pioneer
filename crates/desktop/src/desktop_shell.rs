@@ -22,6 +22,51 @@ use std::sync::Arc;
 
 struct DesktopUpdateApplyFailedNotification;
 
+pub(crate) fn new_desktop_update_banner(
+    cx: &mut App,
+    manual_fallback: bool,
+) -> Option<Entity<pioneer_desktop_update::DesktopUpdateView>> {
+    let runtime = crate::client_runtime::DesktopRuntimeCoordinator::desktop_update(cx)?;
+    let config = pioneer_desktop_update::DesktopUpdateConfig::new(
+        t!("desktop_update.ready_title").to_string().into(),
+        t!("desktop_update.downloading").to_string().into(),
+        "icons/leaf.svg".into(),
+        |details, window, cx| {
+            use gpui_kit::component::notification::{Notification, NotificationType};
+            let message = t!("desktop_update.apply_failed", error = details.as_str()).to_string();
+            window.push_notification(
+                Notification::new()
+                    .with_type(NotificationType::Warning)
+                    .id1::<DesktopUpdateApplyFailedNotification>((
+                        "desktop-update-apply-failed",
+                        0u64,
+                    ))
+                    .content(move |_, _, _| {
+                        v_flex()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .opacity(0.8)
+                                    .line_height(relative(1.4))
+                                    .whitespace_normal()
+                                    .child(message.clone()),
+                            )
+                            .into_any_element()
+                    }),
+                cx,
+            );
+        },
+    );
+    Some(cx.new(|cx| {
+        let banner = pioneer_desktop_update::DesktopUpdateView::new(runtime, config, cx);
+        if manual_fallback {
+            banner.manual_fallback()
+        } else {
+            banner
+        }
+    }))
+}
+
 fn thread_view_target(
     navigation: &DesktopNavigationStore,
     client: &pioneer_client::core::ClientCore,
@@ -70,10 +115,12 @@ pub(crate) struct DesktopShellView {
     app_panel_layout_subscription: Option<Subscription>,
     _app_catalog_events: Subscription,
     agents_document: Option<Entity<pioneer_desktop_agents_doc::AgentsDocumentEditor>>,
-    desktop_update: Option<Entity<pioneer_desktop_update::DesktopUpdateView>>,
     task_notifications: Option<Entity<pioneer_desktop_task_notifications::TaskNotificationView>>,
     action_region: FocusHandle,
+    app_menu_bar: Option<Entity<gpui_kit::component::menu::AppMenuBar>>,
+    _app_menu_subscription: Option<Subscription>,
     sidebar: Option<Entity<SidebarHostView>>,
+    update_fallback: Option<Entity<pioneer_desktop_update::DesktopUpdateView>>,
     navigation: Arc<DesktopNavigationStore>,
     layout: Entity<ShellStateStore>,
     _layout_subscription: Subscription,
@@ -307,6 +354,9 @@ impl DesktopShellView {
                         h_flex()
                             .h_full()
                             .items_center()
+                            .children(self.app_menu_bar.clone().map(|bar| {
+                                div().w(px(144.)).h_full().flex_shrink_0().child(bar)
+                            }))
                             .child(if show_gateway_switcher {
                                 self.gateway_switcher
                                     .as_ref()
@@ -539,43 +589,7 @@ impl DesktopShellView {
                 crate::client_runtime::DesktopRuntimeCoordinator::deliver_pending(cx);
                 view.mount_thread(window, cx);
             });
-        let desktop_update = crate::state::runtime_home_dir().ok().map(|runtime_home| {
-            let config = pioneer_desktop_update::DesktopUpdateConfig::new(
-                runtime_home,
-                Arc::new(pioneer_desktop_update::NativeDesktopUpdatePort),
-                t!("desktop_update.ready_title").to_string().into(),
-                t!("desktop_update.downloading").to_string().into(),
-                "icons/leaf.svg".into(),
-                |details, window, cx| {
-                    use gpui_kit::component::notification::{Notification, NotificationType};
-                    let message =
-                        t!("desktop_update.apply_failed", error = details.as_str()).to_string();
-                    window.push_notification(
-                        Notification::new()
-                            .with_type(NotificationType::Warning)
-                            .id1::<DesktopUpdateApplyFailedNotification>((
-                                "desktop-update-apply-failed",
-                                0u64,
-                            ))
-                            .content(move |_, _, _| {
-                                v_flex()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .opacity(0.8)
-                                            .line_height(relative(1.4))
-                                            .whitespace_normal()
-                                            .child(message.clone()),
-                                    )
-                                    .into_any_element()
-                            }),
-                        cx,
-                    );
-                },
-            );
-            let view = cx.new(|cx| pioneer_desktop_update::DesktopUpdateView::new(config, cx));
-            view
-        });
+        let desktop_update = new_desktop_update_banner(cx, false);
         let workspace_config = workspace_navigation_config(client.clone(), registrar.clone());
         let workspaces = cx.new(|cx| {
             pioneer_desktop_workspaces::WorkspaceNavigationView::new(workspace_config, cx)
@@ -617,7 +631,7 @@ impl DesktopShellView {
             pioneer_desktop_packages::PackageCatalogView::sidebar_surface(&plugins, cx);
         let sidebar = cx.new(|cx| SidebarHostView {
             workspaces: workspaces.clone(),
-            desktop_update: desktop_update.clone(),
+            desktop_update,
             navigation: navigation.clone(),
             settings: settings.read(cx).sidebar_surface(),
             providers: providers.read(cx).sidebar(),
@@ -681,6 +695,14 @@ impl DesktopShellView {
                 .unwrap_or(true)
         });
         let gateway_switcher = Some(onboarding.read(cx).gateway_switcher_surface());
+        let app_menu_bar = crate::menu::new_client_menu_bar(cx);
+        let app_menu_subscription = app_menu_bar.as_ref().map(|_| {
+            cx.observe_global::<crate::menu::ClientMenusChanged>(|shell, cx| {
+                if let Some(bar) = &shell.app_menu_bar {
+                    bar.update(cx, |bar, cx| bar.reload(cx));
+                }
+            })
+        });
         let mut view = Self {
             thread: None,
             thread_events: None,
@@ -708,11 +730,13 @@ impl DesktopShellView {
             app_events: None,
             _app_catalog_events: app_catalog_events,
             agents_document: None,
-            desktop_update,
             task_notifications: Some(task_notifications),
             action_region: cx.focus_handle(),
+            app_menu_bar,
+            _app_menu_subscription: app_menu_subscription,
             mounted_route: navigation.snapshot(),
             sidebar: Some(sidebar),
+            update_fallback: new_desktop_update_banner(cx, true),
             navigation,
             layout,
             _layout_subscription: layout_subscription,
@@ -836,11 +860,6 @@ impl DesktopShellView {
             },
         ));
         self.thread = Some((thread_id.to_owned(), thread));
-    }
-    pub(crate) fn start_desktop_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(update) = &self.desktop_update {
-            update.update(cx, |view, cx| view.check(window, cx));
-        }
     }
     fn open_thread_from_app(
         &mut self,
@@ -1155,9 +1174,6 @@ impl DesktopShellView {
         if let Some(view) = self.task_notifications.take() {
             view.update(cx, |view, _| view.close());
         }
-        if let Some(view) = self.desktop_update.take() {
-            view.update(cx, |view, _| view.close());
-        }
         if let Some(view) = self.workspaces.take() {
             view.update(cx, |view, cx| view.close(cx));
         }
@@ -1168,6 +1184,7 @@ impl DesktopShellView {
         self.app_view.take();
         self.navigation.close();
         self.sidebar.take();
+        self.update_fallback.take();
     }
 }
 impl Render for DesktopShellView {
@@ -1181,6 +1198,9 @@ impl Render for DesktopShellView {
         };
         let placement = self.app_view.as_ref().map(|view| view.read(cx).placement());
         let expanded = placement == Some(pioneer_desktop_apps::AppPlacement::Expanded);
+        let sidebar_visible = route.window_route() == WindowRoute::Main
+            && self.layout.read(cx).sidebar_visible()
+            && !expanded;
         let selected = if expanded {
             self.app_view.as_ref().map(|view| view.clone().into())
         } else {
@@ -1220,7 +1240,7 @@ impl Render for DesktopShellView {
                 bottom: BottomBarSurface {
                     content: crate::desktop_chrome::bottom_bar(
                         route.route(),
-                        self.layout.read(cx).sidebar_visible() && !expanded,
+                        sidebar_visible,
                         self.can_manage,
                         &self.action_region,
                         cx,
@@ -1264,14 +1284,18 @@ impl Render for DesktopShellView {
                 view.activate_navigation(MainRoute::Settings, cx)
             }))
             .child(
-                v_flex().size_full().child(title).child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .overflow_hidden()
-                        .child(body),
-                ),
+                v_flex()
+                    .size_full()
+                    .child(title)
+                    .children(self.update_fallback.clone().filter(|_| !sidebar_visible))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(body),
+                    ),
             )
             .into_any_element()
     }
@@ -1354,6 +1378,7 @@ impl Render for SidebarHostView {
                     .overflow_hidden()
                     .child(content),
             )
+            .children(self.desktop_update.clone())
             .into_any_element()
     }
 }

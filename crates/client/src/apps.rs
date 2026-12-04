@@ -931,8 +931,38 @@ impl crate::core::ClientCore {
             origin,
             pioneer_protocol::constants::methods::APPS_CATALOG_INSTALL,
             params,
-            std::time::Duration::from_secs(180),
+            pioneer_protocol::APPS_CATALOG_INSTALL_TIMEOUT,
         )
+    }
+
+    /// The shell supplies a timer on its own executor.
+    pub async fn install_app_from_catalog_async<F: std::future::Future<Output = ()>>(
+        &self,
+        origin: &crate::packages::runtime::PluginCommandOrigin,
+        params: &pioneer_protocol::AppsCatalogInstallParams,
+        timer: impl FnOnce(std::time::Duration) -> F,
+    ) -> anyhow::Result<pioneer_protocol::AppItem> {
+        anyhow::ensure!(&self.plugin_command_origin() == origin, "app_catalog_stale");
+        anyhow::ensure!(
+            self.plugins_management_allowed(&params.workspace_id),
+            "permission_denied"
+        );
+        let connection = origin
+            .connection_id
+            .ok_or_else(|| anyhow::anyhow!("gateway_not_connected"))?;
+        let sender = self.transport_runtime().ws_command_sender();
+        let bound = sender.requests_for_connection(connection);
+        let timeout = pioneer_protocol::APPS_CATALOG_INSTALL_TIMEOUT;
+        let result = crate::rpc::request::send_json_rpc_request_async(
+            &bound,
+            pioneer_protocol::constants::methods::APPS_CATALOG_INSTALL,
+            params,
+            std::time::Instant::now() + timeout,
+            timer(timeout),
+        )
+        .await?;
+        anyhow::ensure!(&self.plugin_command_origin() == origin, "app_catalog_stale");
+        Ok(result)
     }
 
     fn app_catalog_rpc<T: serde::de::DeserializeOwned>(

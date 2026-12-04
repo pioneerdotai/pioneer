@@ -140,7 +140,6 @@ impl PackageCatalogView {
         {
             if kind != self.kind {
                 self.kind = kind;
-                self.marketplace = Default::default();
                 self.completed_install = None;
                 self.demand = None;
                 self.skills_demand = None;
@@ -312,11 +311,9 @@ impl PackageCatalogView {
         } else if self.marketplace.visible
             && self.selected.is_none()
             && (self.marketplace.refresh_queued
-                || (!self.marketplace.loaded
-                    && !self.marketplace.catalog_failed
-                    && self.marketplace.error.is_none()))
+                || (!self.marketplace.loaded && !self.marketplace.catalog_failed))
         {
-            self.fetch_marketplace(true, cx);
+            self.fetch_marketplace(cx);
         }
         if self.kind == pioneer_client::plugins::PackageKind::App {
             let installed = self.upload.read(cx).publication().and_then(|upload| {

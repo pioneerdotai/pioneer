@@ -59,9 +59,10 @@ pub use installer::{
     UninstallSkillResult, UpdateSkillRequest, canonical_skill_install_path, commit_prepared_skill,
     commit_prepared_skill_admitted, finalize_prepared_skill_commit,
     finalize_reversible_skill_removals, install_skill, prepare_materialized_skill,
-    rollback_prepared_skill_commit, rollback_reversible_skill_removals, stage_app_skill_folder,
-    stage_reversible_skill_removals, stage_skill_folder, uninstall_skill, uninstall_skill_admitted,
-    uninstall_skill_reclaiming, update_skill,
+    recover_abandoned_skill_copies, rollback_prepared_skill_commit,
+    rollback_reversible_skill_removals, stage_app_skill_folder, stage_reversible_skill_removals,
+    stage_skill_folder, uninstall_skill, uninstall_skill_admitted, uninstall_skill_reclaiming,
+    update_skill,
 };
 pub use pioneer_protocol::SkillId;
 pub use policy::{

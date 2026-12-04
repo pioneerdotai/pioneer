@@ -671,6 +671,7 @@ async fn plugin_previews_and_update_require_the_full_authenticated_transfer_owne
             &RequestId::new(generate_test_request_id("transfer", "archive-control")).unwrap(),
             "plugin",
             None,
+            None,
         )
         .await
         .unwrap();
@@ -840,6 +841,7 @@ async fn plugin_previews_and_update_require_the_full_authenticated_transfer_owne
                 &runtime,
                 &request_id,
                 "plugin",
+                None,
                 None,
             )
             .await
@@ -2872,14 +2874,58 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         "workspace_id":workspace,"app_id":partial.id,"expected_revision":partial.revision,"purge_data":true
     })).await;
     latest.store(0, Ordering::SeqCst);
+    let sheets_admission = processor
+        .try_app_install(&workspace, &app.slug)
+        .await
+        .unwrap();
+    let writer = sheets_admission.clone();
+    let lock = processor.app_install_lock(&workspace, &app.slug).await;
+    let mut launch_waiter = std::pin::pin!(lock.lock_owned());
+    assert!(futures_util::poll!(launch_waiter.as_mut()).is_pending());
+    drop(sheets_admission);
+    assert_eq!(
+        install(app.clone(), None).await.unwrap_err().error.message,
+        "apps.install_busy"
+    );
+    assert!(futures_util::poll!(launch_waiter.as_mut()).is_pending());
+    drop(writer);
+    drop(launch_waiter.await);
+
+    let terminal_admission = processor
+        .try_app_install(&workspace, "terminal")
+        .await
+        .unwrap();
     let first: AppItem = serde_json::from_value(install(app, None).await.unwrap()).unwrap();
     assert_eq!(first.state, "installed");
+    drop(terminal_admission);
     let parent = harness
         .crud_store
         .find_package_installation(&first.id)
         .await
         .unwrap()
         .unwrap();
+    let mut dev_copy = parent.clone();
+    dev_copy.source_upload_id = format!("dev:{}", "a".repeat(64));
+    let store_key = crate::message::packages::app_install_key(&parent);
+    let dev_key = crate::message::packages::app_install_key(&dev_copy);
+    assert_eq!(store_key, parent.name.as_str());
+    assert_eq!(dev_key, dev_copy.source_upload_id.as_str());
+    let _store = processor
+        .try_app_install(&workspace, store_key)
+        .await
+        .unwrap();
+    let _dev = processor
+        .try_app_install(&workspace, dev_key)
+        .await
+        .unwrap();
+    assert!(
+        processor
+            .try_app_install(&workspace, dev_key)
+            .await
+            .is_err()
+    );
+    drop((_store, _dev));
+
     // Real view admission and grant lifecycle, with a fixture in place of
     // VM/image startup so this test does not depend on external image services.
     let view_grants = crate::view_grants::ViewGrantService::new(&Default::default()).unwrap();

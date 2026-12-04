@@ -2297,7 +2297,7 @@ where
         transport,
         methods::SKILLS_UPLOAD_START,
         &params,
-        RPC_REQUEST_TIMEOUT,
+        pioneer_protocol::SKILLS_UPLOAD_START_TIMEOUT,
     )
 }
 

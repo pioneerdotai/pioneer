@@ -3,104 +3,70 @@ use gpui_kit::component::{
     Icon, IconName, StyledExt, h_flex, spinner::Spinner, theme::ActiveTheme, v_flex,
 };
 use gpui_kit::{prelude::*, *};
-use std::{path::PathBuf, sync::Arc};
-actions!(
-    desktop_update,
-    [CheckForUpdate, DownloadUpdate, ApplyUpdate, CancelUpdate]
-);
-type ApplyError = Arc<dyn Fn(String, &mut Window, &mut App)>;
+actions!(desktop_update, [ApplyUpdate]);
+
 pub struct DesktopUpdateConfig {
-    runtime_home: PathBuf,
-    port: Arc<dyn DesktopUpdatePort>,
     ready: SharedString,
     downloading: SharedString,
     leaf: SharedString,
-    apply_error: ApplyError,
+    apply_error: fn(String, &mut Window, &mut App),
 }
 impl DesktopUpdateConfig {
     pub fn new(
-        runtime_home: PathBuf,
-        port: Arc<dyn DesktopUpdatePort>,
         ready: SharedString,
         downloading: SharedString,
         leaf: SharedString,
-        apply_error: impl Fn(String, &mut Window, &mut App) + 'static,
+        apply_error: fn(String, &mut Window, &mut App),
     ) -> Self {
         Self {
-            runtime_home,
-            port,
             ready,
             downloading,
             leaf,
-            apply_error: Arc::new(apply_error),
+            apply_error,
         }
     }
 }
 pub struct DesktopUpdateView {
-    controller: DesktopUpdateController,
+    runtime: Entity<DesktopUpdateRuntime>,
     config: DesktopUpdateConfig,
-    task: Option<Task<()>>,
+    _observe_runtime: Subscription,
     focus: FocusHandle,
+    manual_only: bool,
 }
 impl DesktopUpdateView {
-    pub fn new(config: DesktopUpdateConfig, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        runtime: Entity<DesktopUpdateRuntime>,
+        config: DesktopUpdateConfig,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let observe_runtime = cx.observe(&runtime, |_, _, cx| cx.notify());
         Self {
-            controller: DesktopUpdateController::new(config.runtime_home.clone()),
+            runtime,
             config,
-            task: None,
+            _observe_runtime: observe_runtime,
             focus: cx.focus_handle(),
+            manual_only: false,
         }
     }
-    pub fn check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(plan) = self.controller.check() {
-            self.execute(plan, window, cx);
-            cx.notify();
-        }
+    /// Place the existing banner outside the sidebar only for an explicit check
+    /// in this window (e.g. an expanded app or a floating chat).
+    pub fn manual_fallback(mut self) -> Self {
+        self.manual_only = true;
+        self
     }
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(plan) = self.controller.apply() {
-            self.execute(plan, window, cx);
-        }
-    }
-    fn execute(&mut self, plan: DesktopUpdatePlan, window: &mut Window, cx: &mut Context<Self>) {
-        let port = self.config.port.clone();
-        self.task = Some(cx.spawn_in(window, async move |view, cx| {
-            let completion = cx.background_spawn(async move { port.execute(plan) }).await;
-            let _ = view.update_in(cx, |view, window, cx| {
-                let transition = view.controller.complete(completion);
-                if transition.changed {
-                    cx.notify();
-                    if let Some(error) = view.controller.error() {
-                        if matches!(
-                            view.controller.snapshot().as_ref(),
-                            DesktopUpdateSnapshot::Ready { .. }
-                        ) {
-                            (view.config.apply_error)(error.to_owned(), window, cx);
-                        }
-                    }
-                }
-                if transition.relaunch {
-                    cx.quit();
-                }
-                if let Some(next) = transition.next {
-                    view.execute(next, window, cx);
-                }
-            });
-        }));
-    }
-    pub fn close(&mut self) {
-        self.controller.cancel();
-        self.task.take();
-    }
-}
-impl Drop for DesktopUpdateView {
-    fn drop(&mut self) {
-        self.close();
+        let feedback = (window.window_handle(), self.config.apply_error);
+        self.runtime
+            .update(cx, |runtime, cx| runtime.apply(feedback, cx));
     }
 }
 impl Render for DesktopUpdateView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let snapshot = self.controller.snapshot();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let runtime = self.runtime.read(cx);
+        if self.manual_only && !runtime.manual_banner_requested_in(window.window_handle()) {
+            return div().hidden().into_any_element();
+        }
+        let snapshot = runtime.snapshot();
         let panel = match snapshot.as_ref() {
             DesktopUpdateSnapshot::Ready { version, .. } => {
                 let hover_bg = cx.theme().sidebar_accent;
@@ -111,6 +77,7 @@ impl Render for DesktopUpdateView {
                 };
                 h_flex()
                     .id("desktop-update-sidebar-ready")
+                    .debug_selector(|| "desktop-update-sidebar-ready".into())
                     .w_full()
                     .items_center()
                     .gap_4()
@@ -141,6 +108,7 @@ impl Render for DesktopUpdateView {
             }
             DesktopUpdateSnapshot::Downloading { .. } => h_flex()
                 .id("desktop-update-sidebar-downloading")
+                .debug_selector(|| "desktop-update-sidebar-downloading".into())
                 .w_full()
                 .items_center()
                 .gap_2()
@@ -175,12 +143,6 @@ impl Render for DesktopUpdateView {
             .pb_2()
             .child(panel)
             .on_action(cx.listener(|view, _: &ApplyUpdate, window, cx| view.apply(window, cx)))
-            .on_action(cx.listener(|view, _: &CheckForUpdate, window, cx| view.check(window, cx)))
-            .on_action(cx.listener(|view, _: &DownloadUpdate, window, cx| view.check(window, cx)))
-            .on_action(cx.listener(|view, _: &CancelUpdate, _, cx| {
-                view.close();
-                cx.notify();
-            }))
             .into_any_element()
     }
 }
