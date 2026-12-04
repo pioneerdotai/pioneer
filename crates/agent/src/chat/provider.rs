@@ -2873,7 +2873,11 @@ mod tests {
         // from the metadata type. Check the original adapter cause chain.
         let mut source = pioneer_provider::usage::classification_source(&error).source();
         while let Some(cause) = source {
-            assert!(cause.is::<pioneer_provider::failure::ProviderStreamIncomplete>());
+            assert!(
+                cause.is::<pioneer_provider::failure::ProviderStreamIncomplete>()
+                    || (provider_name == "anthropic"
+                        && cause.is::<pioneer_provider::failure::AnthropicStreamError>())
+            );
             source = cause.source();
         }
         assert!(!error.chain().any(

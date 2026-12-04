@@ -1421,76 +1421,80 @@ impl OutboundSocket {
 #[pioneer_postgres_test::postgres_test]
 async fn sealed_normal_writer_delivers_shutdown_and_revoke_fifo_before_close() {
     use tokio_tungstenite::tungstenite::Message as ClientMessage;
-    let fixtures = [Fixture::new().await, Fixture::new().await];
-    tokio::time::timeout(Duration::from_secs(15), async {
-        for (revoke, f) in [false, true].into_iter().zip(fixtures) {
-            let (mut wire, _block, _entered) = OutboundSocket::new(&f, false).await;
-            if revoke {
-                wire.outbound
-                    .send(Message::Text("committed-revoke-response".into()))
-                    .await
-                    .unwrap();
-                f.processor
-                    .session_manager
-                    .disconnect_session(
-                        &authenticated_test_superuser().session_id,
-                        pioneer_protocol::AuthSessionTerminationReason::SessionRevoked,
-                    )
-                    .await;
-            } else {
-                wire.stop.send(true).unwrap();
-            }
-            // No writer poll has occurred. Seal must not cancel the accepted FIFO.
-            wire.outbound.closed().await;
-            assert!(
-                wire.outbound
-                    .send(Message::Text("late".into()))
-                    .await
-                    .is_err()
-            );
-            wire.start_writer.send(()).unwrap();
-            if revoke {
-                let first = wire.socket.next().await.unwrap().unwrap();
-                assert!(
-                    matches!(first, ClientMessage::Text(t) if t == "committed-revoke-response")
-                );
-                let notification = wire
-                    .socket
-                    .next()
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .into_text()
-                    .unwrap();
-                let value: JsonValue = serde_json::from_str(&notification).unwrap();
-                assert_eq!(value["method"], events::AUTH_SESSION_REVOKED);
-            }
-            let close = wire.socket.next().await.unwrap().unwrap();
-            let ClientMessage::Close(Some(close)) = close else {
-                panic!("terminal Close required: {close:?}");
-            };
-            assert_eq!(u16::from(close.code), if revoke { 4403 } else { 1012 });
-            assert_eq!(
-                close.reason.as_str(),
+    for revoke in [false, true] {
+        pioneer_postgres_test::with_test_databases(async {
+            let f = Fixture::prepare().await;
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let (mut wire, _block, _entered) = OutboundSocket::new(&f, false).await;
                 if revoke {
-                    "session_revoked"
+                    wire.outbound
+                        .send(Message::Text("committed-revoke-response".into()))
+                        .await
+                        .unwrap();
+                    f.processor
+                        .session_manager
+                        .disconnect_session(
+                            &authenticated_test_superuser().session_id,
+                            pioneer_protocol::AuthSessionTerminationReason::SessionRevoked,
+                        )
+                        .await;
                 } else {
-                    "server_shutdown"
+                    wire.stop.send(true).unwrap();
                 }
-            );
-            wire.completion.await.unwrap().unwrap();
-            assert!(
-                f.processor
-                    .session_manager
-                    .connection_principal(wire.connection)
-                    .await
-                    .is_err()
-            );
-            wire.server.abort_and_join().await;
-        }
-    })
-    .await
-    .expect("sealed writer must attempt terminal control within the existing grace");
+                // No writer poll has occurred. Seal must not cancel the accepted FIFO.
+                wire.outbound.closed().await;
+                assert!(
+                    wire.outbound
+                        .send(Message::Text("late".into()))
+                        .await
+                        .is_err()
+                );
+                wire.start_writer.send(()).unwrap();
+                if revoke {
+                    let first = wire.socket.next().await.unwrap().unwrap();
+                    assert!(
+                        matches!(first, ClientMessage::Text(t) if t == "committed-revoke-response")
+                    );
+                    let notification = wire
+                        .socket
+                        .next()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .into_text()
+                        .unwrap();
+                    let value: JsonValue = serde_json::from_str(&notification).unwrap();
+                    assert_eq!(value["method"], events::AUTH_SESSION_REVOKED);
+                }
+                let close = wire.socket.next().await.unwrap().unwrap();
+                let ClientMessage::Close(Some(close)) = close else {
+                    panic!("terminal Close required: {close:?}");
+                };
+                assert_eq!(u16::from(close.code), if revoke { 4403 } else { 1012 });
+                assert_eq!(
+                    close.reason.as_str(),
+                    if revoke {
+                        "session_revoked"
+                    } else {
+                        "server_shutdown"
+                    }
+                );
+                wire.completion.await.unwrap().unwrap();
+                assert!(
+                    f.processor
+                        .session_manager
+                        .connection_principal(wire.connection)
+                        .await
+                        .is_err()
+                );
+                wire.server.abort_and_join().await;
+            })
+            .await
+            .expect("sealed writer must attempt terminal control within the existing grace");
+        })
+        .await
+        .expect("close isolated PostgreSQL test databases");
+    }
 }
 
 #[pioneer_postgres_test::postgres_test]
