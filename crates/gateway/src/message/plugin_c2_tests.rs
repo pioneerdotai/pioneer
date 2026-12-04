@@ -2349,6 +2349,99 @@ impl SecretStore for MarketplaceFixtureSecrets {
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+async fn assert_marketplace_skills_during_cleanup(
+    processor: &MessageProcessor,
+    parent: &pioneer_crud::PackageRecord,
+    fixture: &std::path::Path,
+) {
+    use pioneer_skills::{
+        ResolvedSkill, SkillAvailability, SkillResolvedReason, SkillUnavailableReason,
+    };
+
+    let workspace = &parent.workspace_id;
+    let context = processor.skills_runtime_context(workspace).unwrap();
+    let catalog = processor
+        .load_skills_catalog(workspace, &context)
+        .await
+        .unwrap();
+    let installed = |slug| {
+        let definition = catalog
+            .skills
+            .iter()
+            .find(|skill| skill.identity.slug == slug)
+            .unwrap();
+        ResolvedSkill {
+            skill_id: definition.identity.skill_id.clone(),
+            slug: definition.identity.slug.clone(),
+            reason: SkillResolvedReason::ExplicitCapability,
+            definition: definition.clone(),
+        }
+    };
+    let active = installed("old-cell");
+    let retired = installed("retired-cell");
+    assert!(active.definition.is_available());
+    assert_eq!(
+        retired.definition.availability,
+        SkillAvailability::Unavailable {
+            reason: SkillUnavailableReason::HostPolicy
+        },
+    );
+    let capability = pioneer_protocol::package_capability(parent.kind, &parent.id, parent.revision);
+    let normalized = processor
+        .normalize_turn_skill_capabilities(workspace, &[capability])
+        .await
+        .unwrap();
+    let selected = normalized
+        .execution
+        .iter()
+        .filter_map(|capability| match &capability.kind {
+            TurnCapabilityKind::Skill { skill_id, .. } => Some(skill_id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(selected.contains(&&active.skill_id));
+    assert!(!selected.contains(&&retired.skill_id));
+
+    let runtime = processor
+        .load_cli_runtime_instances()
+        .unwrap()
+        .into_iter()
+        .find(|instance| instance.kind == pioneer_config::GatewayCliAgentRuntimeKindConfig::Codex)
+        .unwrap();
+    let receipt = fixture.join("cli-skills-receipt.json");
+    let plans = crate::cli_runtime::skills::build_cli_runtime_owned_skill_install_plans(
+        &processor.crud_store,
+        workspace,
+        &runtime,
+        CLIAgentRuntimeKind::Codex,
+        std::slice::from_ref(&active),
+        &receipt,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plans[0].skill_id, active.skill_id);
+    assert_eq!(
+        plans[0].package_owner.as_ref(),
+        Some(&pioneer_protocol::PackageIdentity {
+            kind: parent.kind,
+            id: parent.id.clone(),
+        })
+    );
+    // A preflight can hold a resolved skill while its release is being replaced.
+    let denied = crate::cli_runtime::skills::build_cli_runtime_owned_skill_install_plans(
+        &processor.crud_store,
+        workspace,
+        &runtime,
+        CLIAgentRuntimeKind::Codex,
+        &[retired],
+        &receipt,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(denied.to_string(), "plugin skill source unavailable");
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 #[pioneer_postgres_test::postgres_test]
 async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_releases() {
     use crate::message::apps::marketplace::Registry;
@@ -2406,10 +2499,10 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
             format!("---\nname: sheets\ndescription: Sheets lifecycle fixture\n---\nUse the Sheets app {version}.\n"),
         )
         .unwrap();
-        let member = if version == "1.3.0" {
-            "new-cell"
-        } else {
-            "old-cell"
+        let member = match version {
+            "1.0.0" => "retired-cell",
+            "1.3.0" => "new-cell",
+            _ => "old-cell",
         };
         std::fs::create_dir_all(package.join("skills").join(member)).unwrap();
         std::fs::write(
@@ -2964,6 +3057,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     let pending_cleanup = assert_version_opens(&mut harness, &first.id, address).await;
     assert!(pending_cleanup.registry_cleanup_pending());
     assert_eq!(pending_cleanup.revision, committed.revision);
+    assert_marketplace_skills_during_cleanup(&processor, &pending_cleanup, fixture.path()).await;
     assert!(matches!(
         catalog().await.installation,
         AppCatalogInstallation::Installed {

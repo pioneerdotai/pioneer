@@ -264,8 +264,8 @@ pub(crate) async fn build_cli_runtime_owned_skill_install_plans(
             .filter(|p| {
                 p.workspace_id == workspace
                     && p.enabled
-                    && p.state == "installed"
-                    && p.pending_json.is_none()
+                    && p.execution_committed()
+                    && owner.status == "installed"
             })
             .context("plugin skill source unavailable")?;
         plan.plugin_id =

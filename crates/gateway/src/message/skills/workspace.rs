@@ -132,8 +132,7 @@ pub(crate) async fn load_skills_catalog_from_store(
             if !parent.as_ref().is_some_and(|p| {
                 p.workspace_id == workspace_id
                     && p.enabled
-                    && p.state == "installed"
-                    && p.pending_json.is_none()
+                    && p.execution_committed()
                     && owner.status == "installed"
             }) {
                 skill.availability = pioneer_skills::SkillAvailability::Unavailable {
