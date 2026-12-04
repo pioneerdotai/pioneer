@@ -201,10 +201,10 @@ impl AppManifest {
                     .map_err(|_| ManifestError::new("invalid_ui", "app.json/ui"))
             })
             .transpose()?;
-        if let Some(ui) = &ui {
-            if runtime.is_none() || !crate::runtime::valid_http_path(&ui.path) {
-                return Err(ManifestError::new("invalid_ui", "app.json/ui/path"));
-            }
+        if let Some(ui) = &ui
+            && (runtime.is_none() || !crate::runtime::valid_http_path(&ui.path))
+        {
+            return Err(ManifestError::new("invalid_ui", "app.json/ui/path"));
         }
         Ok(Self {
             document,
