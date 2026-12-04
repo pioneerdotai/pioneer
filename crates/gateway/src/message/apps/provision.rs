@@ -77,34 +77,54 @@ pub(super) fn retryable(error: &anyhow::Error) -> bool {
                     )
                 })
         }
-        Some(MicrosandboxError::Image(microsandbox_image::ImageError::Registry(
-            oci_client::errors::OciDistributionError::ServerError { code, .. },
-        ))) => matches!(*code, 429 | 500..=599),
-        Some(
-            MicrosandboxError::Http(_) | MicrosandboxError::Io(_) | MicrosandboxError::Image(_),
-        ) => error.chain().any(|cause| {
-            cause.downcast_ref::<reqwest::Error>().is_some_and(|error| {
-                error.is_timeout()
-                    || error.is_connect()
-                    || error.is_body()
-                    || error
-                        .status()
-                        .is_some_and(|status| status.is_server_error() || status.as_u16() == 429)
-            }) || cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                use std::io::ErrorKind;
-                matches!(
-                    error.kind(),
-                    ErrorKind::TimedOut
-                        | ErrorKind::ConnectionRefused
-                        | ErrorKind::ConnectionReset
-                        | ErrorKind::ConnectionAborted
-                        | ErrorKind::WouldBlock
-                        | ErrorKind::Interrupted
-                )
-            })
-        }),
+        Some(MicrosandboxError::Http(error)) => retryable_http(error),
+        Some(MicrosandboxError::Io(error)) => retryable_io(error),
+        Some(MicrosandboxError::Image(error)) => {
+            use microsandbox_image::ImageError;
+            use oci_client::errors::OciDistributionError;
+            match error {
+                ImageError::Registry(OciDistributionError::ServerError { code, .. }) => {
+                    matches!(*code, 429 | 500..=599)
+                }
+                ImageError::Registry(OciDistributionError::RequestError(error)) => {
+                    retryable_http(error)
+                }
+                ImageError::Registry(OciDistributionError::IoError(error))
+                | ImageError::Io(error)
+                | ImageError::Cache { source: error, .. } => retryable_io(error),
+                ImageError::Materialize {
+                    source: Some(error),
+                    ..
+                } => error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(retryable_io),
+                _ => false,
+            }
+        }
         _ => false,
     }
+}
+
+fn retryable_http(error: &reqwest::Error) -> bool {
+    error.is_timeout()
+        || error.is_connect()
+        || error.is_body()
+        || error
+            .status()
+            .is_some_and(|status| status.is_server_error() || status.as_u16() == 429)
+}
+
+fn retryable_io(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::TimedOut
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+    )
 }
 
 pub(super) fn failure_detail(error: &anyhow::Error) -> &'static str {

@@ -3,7 +3,7 @@ use crate::{ManifestError, canonical_package_path};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 
 pub fn fits_budget(previous: u64, file: u64) -> bool {

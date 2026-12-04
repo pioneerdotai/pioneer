@@ -86,7 +86,7 @@ impl MessageProcessor {
                     .plugin_mutation_lock(&params.app_id)
                     .await
                     .try_lock_owned()
-                    .map_err(|_| anyhow::anyhow!("apps.not_ready"))?;
+                    .map_err(|_| anyhow::anyhow!(pioneer_protocol::APPS_OPEN_ADMISSION_BUSY))?;
                 (Some(guard), find_parent().await?)
             };
             let manifest = pioneer_apps::AppManifest::parse(
@@ -225,10 +225,15 @@ impl MessageProcessor {
                 response.error.data = Some(serde_json::json!({"code": code}));
                 self.send_error(context.connection_id(), response).await;
             }
-            Err(error) if error.to_string() == "apps.not_ready" => {
+            Err(error)
+                if matches!(
+                    error.to_string().as_str(),
+                    "apps.not_ready" | pioneer_protocol::APPS_OPEN_ADMISSION_BUSY
+                ) =>
+            {
                 let mut response =
                     super::super::packages::plugin_error(&id, "apps.view_unavailable");
-                response.error.data = Some(serde_json::json!({"code": "apps.not_ready"}));
+                response.error.data = Some(serde_json::json!({"code": error.to_string()}));
                 self.send_error(context.connection_id(), response).await;
             }
             Err(error) if error.to_string() == "apps.view_denied" => {

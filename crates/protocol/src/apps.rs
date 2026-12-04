@@ -1,4 +1,6 @@
 //! Installed Apps are a product domain distinct from provider-facing RuntimeAppInfo.
+/// The open request has not acquired the package lock and can be retried.
+pub const APPS_OPEN_ADMISSION_BUSY: &str = "apps.open_admission_busy";
 /// Stable Apps admission failure for an unsupported Gateway host.
 pub const APPS_UNSUPPORTED_HOST_PLATFORM: &str = "apps.unsupported_host_platform";
 

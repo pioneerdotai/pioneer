@@ -543,6 +543,18 @@ impl crate::core::ClientCore {
                     Err(error)
                         if crate::rpc::json_rpc_response_error(&error)
                             .and_then(|response| response.machine_code())
+                            == Some(pioneer_protocol::APPS_OPEN_ADMISSION_BUSY) =>
+                    {
+                        // This ticket has not entered admission. Retry the same
+                        // opening instead of interpreting stale runtime state.
+                        std::thread::park_timeout(
+                            std::time::Duration::from_millis(100).min(remaining()),
+                        );
+                        continue;
+                    }
+                    Err(error)
+                        if crate::rpc::json_rpc_response_error(&error)
+                            .and_then(|response| response.machine_code())
                             == Some("apps.not_ready") => {}
                     Err(error) => return Err(error),
                 }
