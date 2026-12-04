@@ -3,6 +3,9 @@ use std::collections::{HashMap, hash_map::Entry};
 use unicode_normalization::UnicodeNormalization;
 
 pub const IMPLICIT_DIRECTORY_MODE: u32 = 0o755;
+// Gateway must be able to materialize every component, including the wrapper,
+// on filesystems with a 255-byte name limit.
+const MAX_COMPONENT_BYTES: usize = 255;
 
 /// Normalize TAR's slash-separated names before passing them to a host filesystem.
 pub fn normalize_path(path: &[u8]) -> Result<String, &'static str> {
@@ -15,6 +18,9 @@ pub fn normalize_path(path: &[u8]) -> Result<String, &'static str> {
         match part {
             "" | "." => {}
             ".." => return Err("app archive contains an invalid entry path"),
+            _ if part.len() > MAX_COMPONENT_BYTES => {
+                return Err("app archive path component exceeds 255 UTF-8 bytes");
+            }
             _ => parts.push(part),
         }
     }
@@ -49,5 +55,28 @@ impl ArchivePaths {
             path = path.rsplit_once('/').map_or("", |(parent, _)| parent);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn component_limit_includes_wrapper_and_counts_utf8_bytes() {
+        let longest = format!("{}x", "é".repeat(127));
+        let too_long = "é".repeat(128);
+        let valid = format!("{longest}/{longest}/app.json");
+        assert_eq!(normalize_path(valid.as_bytes()).unwrap(), valid);
+
+        for invalid in [
+            format!("{too_long}/app.json"),
+            format!("package/reports/{too_long}/unused.txt"),
+        ] {
+            assert_eq!(
+                normalize_path(invalid.as_bytes()),
+                Err("app archive path component exceeds 255 UTF-8 bytes")
+            );
+        }
     }
 }

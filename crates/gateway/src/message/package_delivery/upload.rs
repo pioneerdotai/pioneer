@@ -1,7 +1,7 @@
 use super::*;
 use crate::message::skills::*;
 use anyhow::{Context, Result, anyhow, bail};
-use flate2::read::GzDecoder;
+use flate2::read::{GzDecoder, MultiGzDecoder};
 use pioneer_app_contract::archive::{ArchivePaths, IMPLICIT_DIRECTORY_MODE, normalize_path};
 use pioneer_crud::SkillUploadSessionRecord;
 use pioneer_observability::app_startup::{TimedIo, measure, measure_bytes, profile};
@@ -2007,10 +2007,15 @@ fn extract_archive_with_purpose_cancellable(
         let file = fs::File::open(archive_path).with_context(|| {
             format!("failed to open skill archive `{}`", archive_path.display())
         })?;
-        let decoder = GzDecoder::new(super::preparation_reader(
-            TimedIo(file, "archive.read_compressed"),
-            cancellation,
-        ));
+        let compressed =
+            super::preparation_reader(TimedIo(file, "archive.read_compressed"), cancellation);
+        // Registry interprets App members as one continuous TAR stream.
+        // Keep the existing single-member framing for other upload purposes.
+        let decoder: Box<dyn io::Read> = if app_depth.is_some() {
+            Box::new(MultiGzDecoder::new(compressed))
+        } else {
+            Box::new(GzDecoder::new(compressed))
+        };
         // Payload budget + 512-byte header/padding per admitted logical entry +
         // 1 MiB shared metadata/trailer allowance. Ordinary archives retain their
         // payload limits; pathological hidden extension bodies are bounded too.
@@ -2493,6 +2498,50 @@ mod tests {
 
         assert!(gap.contains("does not match chunk offset"));
         assert_eq!(contents, b"hellworld");
+    }
+
+    #[test]
+    fn app_archive_reads_split_payload_and_checks_the_final_gzip_trailer() {
+        use io::Write as _;
+
+        let mut tar = Builder::new(Vec::new());
+        let payload = br#"{"name":"App"}"#;
+        append_test_entry(&mut tar, &TestEntry::file("package/app.json", payload));
+        let tar = tar.into_inner().unwrap();
+        // One 512-byte TAR header, then the payload. Split inside the payload.
+        let (first, second) = tar.split_at(515);
+        let mut gzip = Vec::new();
+        for part in [first, second] {
+            let mut member = GzBuilder::new()
+                .mtime(0)
+                .write(&mut gzip, Compression::fast());
+            member.write_all(part).unwrap();
+            member.finish().unwrap();
+        }
+        let extract = |case: &TempCase, bytes: &[u8]| {
+            let path = case.path.join("app.tar.gz");
+            fs::write(&path, bytes).unwrap();
+            extract_archive_with_purpose_cancellable(
+                &path,
+                &case.materialized,
+                4096,
+                16,
+                1024,
+                true,
+                Some(8),
+                &tokio_util::sync::CancellationToken::new(),
+                &mut None,
+            )
+        };
+
+        let valid = TempCase::new("app-multi-gzip");
+        let root = extract(&valid, &gzip).unwrap();
+        assert_eq!(fs::read(root.join("app.json")).unwrap(), payload);
+
+        let invalid = TempCase::new("app-multi-gzip-corrupt");
+        let crc = gzip.len() - 8;
+        gzip[crc] ^= 1;
+        assert!(extract(&invalid, &gzip).is_err());
     }
 
     #[cfg(unix)]
