@@ -8,7 +8,12 @@ use url::Url;
 
 const REGISTRY_BASE: &str = "https://registry.getpioneer.dev/apps/";
 const PAGE_SIZE: usize = 50;
-const MAX_REGISTRY_JSON: usize = 512 * 1024;
+const MAX_REGISTRY_METADATA_JSON: usize = 512 * 1024;
+// Registry sends the full listing for every entry, including 16,000 characters
+// each for the long description and release notes. Budget for up to six JSON
+// bytes per text character, plus the other bounded fields, URLs and categories.
+const MAX_REGISTRY_LISTING_JSON: usize = 256 * 1024;
+const MAX_REGISTRY_PAGE_JSON: usize = PAGE_SIZE * MAX_REGISTRY_LISTING_JSON + 1024;
 
 pub(in crate::message) struct Registry {
     base: Url,
@@ -145,11 +150,11 @@ impl Registry {
         Ok(response)
     }
 
-    async fn json<T: serde::de::DeserializeOwned>(&self, url: Url) -> Result<T> {
+    async fn json<T: serde::de::DeserializeOwned>(&self, url: Url, limit: usize) -> Result<T> {
         let mut response = self.get(url).await?;
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            ensure!(chunk.len() <= MAX_REGISTRY_JSON - body.len());
+            ensure!(chunk.len() <= limit - body.len());
             body.extend_from_slice(&chunk);
         }
         Ok(serde_json::from_slice(&body)?)
@@ -182,7 +187,10 @@ impl Registry {
         } = &listing.release;
         let route = ["v1", "apps", &listing.slug, "releases", version];
         let signature: Signature = self
-            .json(self.endpoint(&[&route[..], &["signature"]].concat())?)
+            .json(
+                self.endpoint(&[&route[..], &["signature"]].concat())?,
+                MAX_REGISTRY_METADATA_JSON,
+            )
             .await?;
         ensure!(signature.scheme == "pas-release-v1");
         let proof = format!(
@@ -342,7 +350,7 @@ impl MessageProcessor {
                 url.query_pairs_mut().append_pair("after", after);
             }
             let page: RegistryPage = registry
-                .json(url)
+                .json(url, MAX_REGISTRY_PAGE_JSON)
                 .await
                 .map_err(|_| fail("apps.registry_unavailable"))?;
             let parents = self
@@ -427,6 +435,7 @@ impl MessageProcessor {
                 registry
                     .endpoint(&["v1", "apps", slug, "releases", version])
                     .map_err(|_| invalid())?,
+                MAX_REGISTRY_METADATA_JSON,
             )
             .await
             .map_err(|_| fail("apps.registry_unavailable"))?;

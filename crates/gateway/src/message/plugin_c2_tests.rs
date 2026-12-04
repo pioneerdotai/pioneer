@@ -2445,6 +2445,7 @@ async fn assert_marketplace_skills_during_cleanup(
 #[pioneer_postgres_test::postgres_test]
 async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_releases() {
     use crate::message::apps::marketplace::Registry;
+    use axum::response::IntoResponse;
     use pioneer_protocol::{
         AppCatalogInstallation, AppItem, AppPreviewTarget, AppsCatalogInstallParams,
         AppsCatalogPage, JsonRpcRequest,
@@ -2586,6 +2587,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     let publisher_changed = Arc::new(AtomicBool::new(false));
     let wrong_signature = Arc::new(AtomicBool::new(false));
     let archive_requests = Arc::new(AtomicUsize::new(0));
+    let extra_apps = Arc::new(AtomicUsize::new(56));
     fn publisher(mut listing: serde_json::Value, changed: bool) -> serde_json::Value {
         if changed {
             listing["developer"]["id"] = json!("0982a576-209e-44b4-b222-0ad71a651a54");
@@ -2596,23 +2598,60 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         .route(
             "/apps/v1/apps",
             axum::routing::get({
-                let (releases, latest, changed) =
-                    (releases.clone(), latest.clone(), publisher_changed.clone());
+                let (releases, latest, changed, extra_apps) = (
+                    releases.clone(),
+                    latest.clone(),
+                    publisher_changed.clone(),
+                    extra_apps.clone(),
+                );
                 move |axum::extract::Query(query): axum::extract::Query<
                     std::collections::BTreeMap<String, String>,
                 >| {
-                    let item = publisher(
+                    let sheets = publisher(
                         releases[latest.load(Ordering::SeqCst)].1.clone(),
                         changed.load(Ordering::SeqCst),
                     );
+                    let extra_apps = extra_apps.load(Ordering::SeqCst);
                     async move {
-                        assert_eq!(query.get("limit").map(String::as_str), Some("50"));
-                        if query.get("after").is_some() {
-                            assert_eq!(query.get("after").map(String::as_str), Some("sheets"));
-                            axum::Json(json!({"apps":[],"next_after":null}))
-                        } else {
-                            axum::Json(json!({"apps":[item],"next_after":"sheets"}))
+                        let limit = query["limit"].parse::<usize>().unwrap();
+                        let after = query.get("after").map(String::as_str);
+                        if after == Some("oversized-catalog") {
+                            // Valid JSON with trailing whitespace, streamed without a
+                            // Content-Length and well beyond the catalog's byte budget.
+                            use axum::body::{Body, Bytes};
+                            let padding = Bytes::from(vec![b' '; 1024 * 1024]);
+                            let chunks = std::iter::once(Bytes::from_static(
+                                br#"{"apps":[],"next_after":null}"#,
+                            ))
+                            .chain(std::iter::repeat_n(padding, 13))
+                            .map(Ok::<_, std::convert::Infallible>);
+                            return Body::from_stream(futures_util::stream::iter(chunks))
+                                .into_response();
                         }
+                        let apps =
+                            std::iter::once(sheets.clone()).chain((0..extra_apps).map(|i| {
+                                let mut app = sheets.clone();
+                                app["id"] = json!(format!("e6d488cb-d1ae-4a63-a3db-{i:012x}"));
+                                app["slug"] = json!(format!("sheets-fixture-{i:03}"));
+                                app["long_description"] = json!("a".repeat(16_000));
+                                app
+                            }));
+                        let mut apps = apps
+                            .filter(|app| {
+                                after.is_none_or(|after| app["slug"].as_str().unwrap() > after)
+                            })
+                            .take(limit + 1)
+                            .collect::<Vec<_>>();
+                        // Use the Registry's limit+1 contract and last slug cursor.
+                        let next_after = if apps.len() > limit {
+                            apps.truncate(limit);
+                            apps.last()
+                                .and_then(|app| app["slug"].as_str())
+                                .map(str::to_owned)
+                        } else {
+                            None
+                        };
+                        axum::Json(json!({"apps":apps,"next_after":next_after})).into_response()
                     }
                 }
             }),
@@ -2745,19 +2784,51 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
             params,
         )
     };
-    let tail: AppsCatalogPage = serde_json::from_value(
-        request(
-            &processor,
-            &registry,
-            &connection,
-            methods::APPS_CATALOG,
-            json!({"workspace_id":workspace,"after":"sheets"}),
+    let mut after = None;
+    let mut slugs = Vec::new();
+    loop {
+        let page: AppsCatalogPage = serde_json::from_value(
+            request(
+                &processor,
+                &registry,
+                &connection,
+                methods::APPS_CATALOG,
+                json!({"workspace_id":workspace,"after":after}),
+            )
+            .await
+            .unwrap(),
         )
-        .await
-        .unwrap(),
+        .unwrap();
+        if after.is_none() {
+            assert_eq!(page.apps.len(), 50);
+            // The first page carries 49 ASCII descriptions of 16,000 bytes
+            // each, so it crossed the old 512 KiB ceiling on this field alone.
+            assert_eq!(page.next_after.as_deref(), Some("sheets-fixture-048"));
+        }
+        slugs.extend(page.apps.into_iter().map(|app| app.slug));
+        let Some(next_after) = page.next_after else {
+            break;
+        };
+        assert!(after.as_ref().is_none_or(|after| after < &next_after));
+        after = Some(next_after);
+    }
+    assert_eq!(
+        slugs,
+        std::iter::once("sheets".to_owned())
+            .chain((0..56).map(|i| format!("sheets-fixture-{i:03}")))
+            .collect::<Vec<_>>(),
+    );
+    let oversized = request(
+        &processor,
+        &registry,
+        &connection,
+        methods::APPS_CATALOG,
+        json!({"workspace_id":workspace,"after":"oversized-catalog"}),
     )
-    .unwrap();
-    assert!(tail.apps.is_empty() && tail.next_after.is_none());
+    .await
+    .unwrap_err();
+    assert_eq!(oversized.error.message, "apps.registry_unavailable");
+    extra_apps.store(0, Ordering::SeqCst);
     let app = catalog().await;
     assert_eq!(app.installation, AppCatalogInstallation::Available);
     wrong_signature.store(true, Ordering::SeqCst);
