@@ -2919,8 +2919,12 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     let obsolete = tool("sheets-obsolete").await.unwrap();
     let obsolete_refs: Vec<pioneer_mcp::McpSecretRef> =
         serde_json::from_str(&obsolete.secret_refs_json).unwrap();
+    let obsolete_token = obsolete_refs
+        .iter()
+        .find(|reference| reference.name == "TOKEN")
+        .unwrap();
     *secrets.fail_delete.lock().unwrap() =
-        Some(SecretId::mcp_secret(&obsolete_refs[0].ref_id).unwrap());
+        Some(SecretId::mcp_secret(&obsolete_token.ref_id).unwrap());
     let committed: AppItem = serde_json::from_value(
         install(
             catalog().await,
@@ -3064,7 +3068,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         harness
             .processor
             .gateway_secrets
-            .get_mcp_secret(&obsolete_refs[0].ref_id)
+            .get_mcp_secret(&obsolete_token.ref_id)
             .unwrap()
             .as_deref(),
         Some("reclaimed-value")
