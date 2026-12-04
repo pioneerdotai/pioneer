@@ -233,7 +233,13 @@ impl MessageProcessor {
             {
                 let mut response =
                     super::super::packages::plugin_error(&id, "apps.view_unavailable");
-                response.error.data = Some(serde_json::json!({"code": error.to_string()}));
+                response.error.data = Some(
+                    if error.to_string() == pioneer_protocol::APPS_OPEN_ADMISSION_BUSY {
+                        serde_json::json!({"code": "apps.not_ready", "open_admission_busy": true})
+                    } else {
+                        serde_json::json!({"code": "apps.not_ready"})
+                    },
+                );
                 self.send_error(context.connection_id(), response).await;
             }
             Err(error) if error.to_string() == "apps.view_denied" => {

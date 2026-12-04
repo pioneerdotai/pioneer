@@ -697,6 +697,11 @@ pub fn decode_json_rpc_response_value(
             .unwrap_or(JSON_RPC_REQUEST_FAILED_MESSAGE);
         let code = error.get("code").and_then(serde_json::Value::as_i64);
         let machine_code = error.get("data").and_then(|data| {
+            if data.get("code").and_then(JsonValue::as_str) == Some("apps.not_ready")
+                && data.get("open_admission_busy").and_then(JsonValue::as_bool) == Some(true)
+            {
+                return Some(pioneer_protocol::APPS_OPEN_ADMISSION_BUSY.to_owned());
+            }
             (data
                 .get("turn_start_not_committed")
                 .or_else(|| data.get("turn_start_rejected_before_write"))
@@ -1064,6 +1069,28 @@ mod tests {
                 ))
             ))
         );
+        for (data, expected) in [
+            (json!({"code": "apps.not_ready"}), "apps.not_ready"),
+            (
+                json!({"code": "apps.not_ready", "open_admission_busy": true}),
+                pioneer_protocol::APPS_OPEN_ADMISSION_BUSY,
+            ),
+        ] {
+            assert_eq!(
+                decode_json_rpc_response_value(&json!({
+                    "id": "request-1",
+                    "error": {"code": -32600, "message": "apps.view_unavailable", "data": data}
+                })),
+                Some((
+                    "request-1".to_owned(),
+                    Err(JsonRpcResponseError::server(
+                        Some(-32600),
+                        "apps.view_unavailable",
+                        Some(expected.to_owned())
+                    ))
+                ))
+            );
+        }
         assert_eq!(
             decode_json_rpc_response_value(&json!({
                 "id": "request-1",
