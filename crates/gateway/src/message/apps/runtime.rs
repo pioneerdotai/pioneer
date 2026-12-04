@@ -128,12 +128,19 @@ impl AppRuntime {
             .map(|execution| execution.startup.clone())
     }
 
-    pub(super) async fn is_stopping(&self, app: &str) -> bool {
-        self.executions
-            .lock()
-            .await
-            .get(app)
-            .is_some_and(|execution| execution.cancel.is_cancelled())
+    pub(super) async fn is_cleaning_up(&self, app: &str) -> bool {
+        let execution = self.executions.lock().await.get(app).map(|execution| {
+            (
+                execution.cancel.is_cancelled(),
+                execution.status.clone(),
+                execution.vm_pending.clone(),
+            )
+        });
+        if let Some((stopping, status, pending)) = execution {
+            return stopping
+                || (status.read().await.state == "failed" && pending.load(Ordering::Acquire));
+        }
+        false
     }
 
     pub(crate) async fn status(&self, app: &str) -> RuntimeStatus {

@@ -77,6 +77,9 @@ pub(super) fn retryable(error: &anyhow::Error) -> bool {
                     )
                 })
         }
+        Some(MicrosandboxError::Image(microsandbox_image::ImageError::Registry(
+            oci_client::errors::OciDistributionError::ServerError { code, .. },
+        ))) => matches!(*code, 429 | 500..=599),
         Some(
             MicrosandboxError::Http(_) | MicrosandboxError::Io(_) | MicrosandboxError::Image(_),
         ) => error.chain().any(|cause| {

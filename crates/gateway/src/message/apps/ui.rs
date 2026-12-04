@@ -105,14 +105,20 @@ impl MessageProcessor {
             } else {
                 // A stopped execution still owns the barrier until the lifecycle
                 // worker finishes cleanup. Let this opening retry on its ticket.
-                anyhow::ensure!(
-                    !self.app_runtime.is_stopping(&parent.id).await,
-                    "apps.not_ready"
-                );
+                if self.app_runtime.is_cleaning_up(&parent.id).await {
+                    service.finish_pending_app(connection, &params.app_id, params.opening_id);
+                    anyhow::bail!("apps.not_ready");
+                }
                 // Only a new opening may replace a failed execution. Polls
                 // for an existing ticket must observe its terminal failure.
-                let retry_failed =
-                    !service.has_pending_app(connection, &params.app_id, params.opening_id);
+                let retry_failed = service
+                    .claim_app_opening(
+                        connection,
+                        &params.app_id,
+                        &principal.session_id,
+                        params.opening_id,
+                    )
+                    .map_err(|_| anyhow::anyhow!("apps.view_unavailable"))?;
                 self.admit_app_use_locked(&parent, retry_failed).await?
             };
             let mut status_trace = trace.stage("gateway.open_view_status");
@@ -131,9 +137,9 @@ impl MessageProcessor {
                 _ => None,
             };
             if execution_id.is_none() || (!development && attempt.is_none()) {
-                if !matches!(status.state.as_str(), "failed" | "unavailable")
-                    && let Some(hold) = hold
-                {
+                if matches!(status.state.as_str(), "failed" | "unavailable") {
+                    service.finish_pending_app(connection, &params.app_id, params.opening_id);
+                } else if let Some(hold) = hold {
                     service
                         .retain_pending_app(
                             connection,

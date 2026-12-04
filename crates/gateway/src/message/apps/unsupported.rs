@@ -22,7 +22,7 @@ impl AppRuntime {
         None
     }
 
-    pub(super) async fn is_stopping(&self, _: &str) -> bool {
+    pub(super) async fn is_cleaning_up(&self, _: &str) -> bool {
         false
     }
 

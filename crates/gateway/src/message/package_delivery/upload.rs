@@ -2,6 +2,7 @@ use super::*;
 use crate::message::skills::*;
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::GzDecoder;
+use pioneer_app_contract::archive::{ArchivePaths, IMPLICIT_DIRECTORY_MODE, normalize_path};
 use pioneer_crud::SkillUploadSessionRecord;
 use pioneer_observability::app_startup::{TimedIo, measure, measure_bytes, profile};
 use pioneer_protocol::{
@@ -1955,7 +1956,7 @@ impl ArchiveIndex {
             return Ok(());
         }
         #[cfg(unix)]
-        let mode = {
+        {
             use std::os::unix::fs::MetadataExt;
             let metadata = path.metadata()?;
             let previous = self
@@ -1963,10 +1964,8 @@ impl ArchiveIndex {
                 .entry((metadata.dev(), metadata.ino()))
                 .or_insert_with(|| relative.to_owned());
             anyhow::ensure!(previous == relative, "ambiguous App archive directory");
-            mode.unwrap_or(metadata.mode() & 0o777)
-        };
-        #[cfg(not(unix))]
-        let mode = mode.unwrap_or(0o755);
+        }
+        let mode = mode.unwrap_or(IMPLICIT_DIRECTORY_MODE);
         if key.is_empty() {
             self.root_mode = mode;
         } else {
@@ -2035,7 +2034,8 @@ fn extract_archive_with_purpose_cancellable(
         ));
         let mut root_name: Option<std::ffi::OsString> = None;
         let mut seen_paths = HashSet::new();
-        let mut app_paths = HashSet::new();
+        let mut app_paths = ArchivePaths::default();
+        let mut saw_dot_root = false;
         let mut total_uncompressed = 0usize;
         let mut entry_count = 0usize;
         let cleanup_root = fs::canonicalize(cleanup_root).with_context(|| {
@@ -2060,12 +2060,22 @@ fn extract_archive_with_purpose_cancellable(
                 bail!("archive has more than {max_entries} entries");
             }
 
-            let raw_path = entry.path().context("failed to read archive entry path")?;
             let normalized = measure("archive.normalize_path", || {
-                normalize_archive_path(raw_path.as_ref())
+                if app_depth.is_some() {
+                    let path = normalize_path(&entry.path_bytes()).map_err(anyhow::Error::msg)?;
+                    Ok(PathBuf::from(path))
+                } else {
+                    let path = entry.path().context("failed to read archive entry path")?;
+                    normalize_archive_path(path.as_ref())
+                }
             })?;
             if normalized.as_os_str().is_empty() {
                 if app_depth.is_some() {
+                    anyhow::ensure!(
+                        entry.header().entry_type().is_dir() && !saw_dot_root,
+                        "app archive root must be a single directory"
+                    );
+                    saw_dot_root = true;
                     io::copy(&mut entry, &mut io::sink())?;
                 }
                 continue;
@@ -2085,19 +2095,13 @@ fn extract_archive_with_purpose_cancellable(
                                 <= 4096,
                         "App archive path exceeds the package limit"
                     );
-                    for path in normalized
-                        .ancestors()
-                        .filter(|path| !path.as_os_str().is_empty())
-                    {
-                        if !app_paths.insert(path.to_owned()) {
-                            break;
-                        }
-                        // The wrapper directory is not one of the package entries.
-                        anyhow::ensure!(
-                            app_paths.len() <= max_entries + 1,
-                            "App archive path count exceeds the package limit"
-                        );
-                    }
+                    // Count the wrapper separately from package entries.
+                    app_paths
+                        .record(
+                            normalized.to_str().context("invalid_path")?,
+                            max_entries + 1,
+                        )
+                        .map_err(anyhow::Error::msg)?;
                 }
                 let root_component = first_component.as_os_str().to_os_string();
                 match root_name.as_ref() {
@@ -2122,6 +2126,9 @@ fn extract_archive_with_purpose_cancellable(
             let entry_type = entry.header().entry_type();
             let relative = normalized.strip_prefix(Path::new(first_component.as_os_str()))?;
             let target_path = cleanup_root.join(normalized.as_path());
+            if app_depth.is_some() && relative.as_os_str().is_empty() {
+                anyhow::ensure!(entry_type.is_dir(), "App archive root must be a directory");
+            }
             if entry_type.is_dir() {
                 if app_depth.is_some() {
                     io::copy(&mut entry, &mut io::sink())?;
@@ -2129,10 +2136,15 @@ fn extract_archive_with_purpose_cancellable(
                 if plugin {
                     directory_modes.push((
                         target_path.clone(),
-                        entry.header().mode().unwrap_or(0o755) & 0o777,
+                        entry.header().mode().unwrap_or(IMPLICIT_DIRECTORY_MODE) & 0o777,
                     ));
                 }
-                create_archive_directory(&target_path, &cleanup_root, &mut created_directories)?;
+                create_archive_directory(
+                    &target_path,
+                    &cleanup_root,
+                    &mut created_directories,
+                    app_depth.is_some(),
+                )?;
                 if let Some(index) = index {
                     for parent in relative
                         .ancestors()
@@ -2148,7 +2160,7 @@ fn extract_archive_with_purpose_cancellable(
                     index.directory(
                         &target_path,
                         relative,
-                        Some(entry.header().mode().unwrap_or(0o755) & 0o777),
+                        Some(entry.header().mode().unwrap_or(IMPLICIT_DIRECTORY_MODE) & 0o777),
                     )?;
                 }
                 continue;
@@ -2174,7 +2186,12 @@ fn extract_archive_with_purpose_cancellable(
             }
 
             if let Some(parent) = target_path.parent() {
-                create_archive_directory(parent, &cleanup_root, &mut created_directories)?;
+                create_archive_directory(
+                    parent,
+                    &cleanup_root,
+                    &mut created_directories,
+                    app_depth.is_some(),
+                )?;
             }
             if index
                 .as_ref()
@@ -2289,10 +2306,27 @@ fn create_archive_directory(
     path: &Path,
     root: &Path,
     created: &mut HashSet<PathBuf>,
+    app: bool,
 ) -> Result<()> {
-    if !created.contains(path) {
-        measure("archive.mkdir", || fs::create_dir_all(path))
-            .with_context(|| format!("failed to create archive directory `{}`", path.display()))?;
+    if path != root && !created.contains(path) {
+        if app {
+            let parent = path.parent().context("archive directory has no parent")?;
+            create_archive_directory(parent, root, created, app)?;
+        }
+        measure("archive.mkdir", || {
+            if app {
+                fs::create_dir(path)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(path, fs::Permissions::from_mode(IMPLICIT_DIRECTORY_MODE))?;
+                }
+                Ok(())
+            } else {
+                fs::create_dir_all(path)
+            }
+        })
+        .with_context(|| format!("failed to create archive directory `{}`", path.display()))?;
         measure("archive.check_containment", || {
             ensure_materialized_path_contained(root, path)
         })?;

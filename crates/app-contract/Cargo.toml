@@ -15,3 +15,4 @@ ring = { version = "0.17.14", optional = true }
 hex = { version = "0.4", optional = true }
 semver = "1"
 url = "2"
+unicode-normalization = "0.1"

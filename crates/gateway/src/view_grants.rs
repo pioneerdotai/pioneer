@@ -312,6 +312,7 @@ struct PendingAppOpen {
 
 struct ViewGrantState {
     pending_apps: HashMap<PendingAppKey, PendingAppOpen>,
+    latest_app_openings: HashMap<(crate::session::ConnectionId, String), (AuthSessionId, u64)>,
     accepting: bool,
     grants: HashMap<ViewGrantHash, StoredViewGrant>,
     by_session: HashMap<AuthSessionId, HashSet<ViewGrantHash>>,
@@ -320,6 +321,7 @@ struct ViewGrantState {
 impl Default for ViewGrantState {
     fn default() -> Self {
         Self {
+            latest_app_openings: HashMap::new(),
             accepting: true,
             pending_apps: HashMap::new(),
             grants: HashMap::new(),
@@ -482,15 +484,43 @@ impl ViewGrantService {
         Ok(())
     }
 
-    pub(crate) fn has_pending_app(
+    /// Clients allocate increasing tickets on a connection. Keep a single
+    /// watermark per App independently of pending holds and their expiry.
+    pub(crate) fn claim_app_opening(
         &self,
         connection: crate::session::ConnectionId,
         app: &str,
+        session: &AuthSessionId,
         opening_id: Option<u64>,
-    ) -> bool {
-        self.lock_state()
-            .pending_apps
-            .contains_key(&(connection, app.to_owned(), opening_id))
+    ) -> Result<bool, ViewGrantError> {
+        let mut state = self.lock_state();
+        if !state.accepting {
+            return Err(ViewGrantError::ShuttingDown);
+        }
+        let Some(ticket) = opening_id else {
+            return Ok(false);
+        };
+        use std::collections::hash_map::Entry;
+        match state
+            .latest_app_openings
+            .entry((connection, app.to_owned()))
+        {
+            Entry::Vacant(record) => {
+                record.insert((session.clone(), ticket));
+                Ok(true)
+            }
+            Entry::Occupied(mut record) => {
+                let (owner, latest) = record.get_mut();
+                if &*owner != session {
+                    return Err(ViewGrantError::InvalidScope);
+                }
+                if ticket <= *latest {
+                    return Ok(false);
+                }
+                *latest = ticket;
+                Ok(true)
+            }
+        }
     }
 
     pub(crate) fn finish_pending_app(
@@ -796,6 +826,9 @@ impl ViewGrantService {
         state
             .pending_apps
             .retain(|_, pending| &pending.session != session_id);
+        state
+            .latest_app_openings
+            .retain(|_, (owner, _)| owner != session_id);
         let Some(hashes) = state.by_session.remove(session_id) else {
             return 0;
         };
@@ -843,6 +876,7 @@ impl ViewGrantService {
         let mut state = self.lock_state();
         state.accepting = false;
         state.pending_apps.clear();
+        state.latest_app_openings.clear();
         let grants = std::mem::take(&mut state.grants);
         state.by_session.clear();
         let count = grants.len();
@@ -857,6 +891,9 @@ impl ViewGrantService {
         state
             .pending_apps
             .retain(|(owner, _, _), _| *owner != connection);
+        state
+            .latest_app_openings
+            .retain(|(owner, _), _| *owner != connection);
         let closed: Vec<_> = state
             .grants
             .iter()
@@ -1002,6 +1039,49 @@ mod tests {
             .strip_prefix("/storage/views/")
             .unwrap()
             .to_owned()
+    }
+
+    #[test]
+    fn opening_ticket_survives_releasing_pending_activity() {
+        let service = service(&config(), Arc::new(TestClock::new(1_000)), 7);
+        let session = scope("1").auth_session_id;
+        assert!(
+            service
+                .claim_app_opening(1, "app-a", &session, Some(4))
+                .unwrap()
+        );
+        service.finish_pending_app(1, "app-a", Some(4));
+        assert!(
+            !service
+                .claim_app_opening(1, "app-a", &session, Some(4))
+                .unwrap()
+        );
+        assert!(
+            !service
+                .claim_app_opening(1, "app-a", &session, None)
+                .unwrap()
+        );
+        assert!(
+            service
+                .claim_app_opening(1, "app-b", &session, Some(3))
+                .unwrap()
+        );
+        assert!(
+            service
+                .claim_app_opening(1, "app-a", &session, Some(5))
+                .unwrap()
+        );
+        assert!(
+            !service
+                .claim_app_opening(1, "app-a", &session, Some(4))
+                .unwrap()
+        );
+        service.invalidate_app_connection(1);
+        assert!(
+            service
+                .claim_app_opening(1, "app-a", &session, Some(4))
+                .unwrap()
+        );
     }
 
     #[test]

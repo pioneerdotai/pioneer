@@ -11732,6 +11732,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "unicode-normalization",
  "url",
 ]
 
@@ -12563,8 +12564,10 @@ dependencies = [
  "microsandbox-metrics",
  "mime_guess",
  "notify 8.2.0",
+ "oci-client",
  "ort",
  "pioneer-agent",
+ "pioneer-app-contract",
  "pioneer-apps",
  "pioneer-artifacts",
  "pioneer-call-service",
