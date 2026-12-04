@@ -86520,6 +86520,216 @@ async fn check_native_overflow_twice(with_tool: bool, cli_summary: bool) {
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn stream_finalization_falls_back_once_and_reuses_the_recorded_tool_outcome() {
+    use axum::{Json, Router, http::header::CONTENT_TYPE, response::IntoResponse, routing::post};
+    use pioneer_provider::providers::{AuthStyle, ChatCompletionsApiCompatibleProvider};
+
+    const THREAD: &str = "protocol-fallback-thread";
+    const TURN: &str = "protocol-fallback-turn";
+    const CALL: &str = "protocol-fallback-tool";
+    let tool_fixture = tempfile::tempdir().unwrap();
+    let executions = tool_fixture.path().join("executions");
+    let arguments = json!({
+        "command": ["/bin/sh", "-c", "printf x >> \"$1\"; printf retained-output",
+            "fixture", executions.display().to_string()],
+        "workdir": tool_fixture.path().display().to_string(),
+        "timeout_ms": 10000, "max_output_tokens": 1000, "tty": false,
+    });
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = requests.clone();
+    let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<JsonValue>| {
+        let captured = captured.clone();
+        let arguments = arguments.clone();
+        async move {
+            let number = {
+                let mut requests = captured.lock().unwrap();
+                requests.push(body);
+                requests.len()
+            };
+            match number {
+                1 => {
+                    let chunk = json!({"choices":[{"delta":{"tool_calls":[{
+                        "index":0, "id":CALL, "type":"function",
+                        "function":{"name":"exec_command","arguments":arguments.to_string()}
+                    }]},"finish_reason":"tool_calls"}]});
+                    ([(CONTENT_TYPE, "text/event-stream")],
+                        format!("data: {chunk}\n\ndata: [DONE]\n\n")).into_response()
+                }
+                2 => {
+                    // A complete transport envelope with an inconsistent
+                    // semantic termination must fail at Finalize.
+                    ([(CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n").into_response()
+                }
+                3 => Json(json!({"choices":[{
+                    "message":{"role":"assistant","content":"recovered normally"},
+                    "finish_reason":"stop",
+                }]})).into_response(),
+                _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (tx, mut rx) = crate::session::test_support::outbound_channel(256);
+    let sessions = Arc::new(SessionManager::new());
+    let connection = register_authenticated_test_connection(sessions.as_ref(), tx).await;
+    let threads = Arc::new(ThreadManager::new("test-model", "openai"));
+    let (workspaces, store, workspace) = setup_workspace_manager().await;
+    sessions
+        .set_connection_workspace(connection, Some(workspace.clone()))
+        .await;
+    let registry = Arc::new(pioneer_provider::ProviderRegistry::with_provider(
+        "openai",
+        Arc::new(ChatCompletionsApiCompatibleProvider::new(
+            "openai",
+            endpoint,
+            "fixture",
+            AuthStyle::Bearer,
+        )),
+    ));
+    let processor = Arc::new(MessageProcessor::new(
+        threads.clone(),
+        registry,
+        sessions.clone(),
+        workspaces,
+        store.clone(),
+        test_gateway_secrets(),
+        test_summary_config(),
+        test_tool_loop_config(),
+    ));
+    let recovery_processor = Arc::downgrade(&processor);
+    processor
+        .recovery_coordinator
+        .set_listener_starter(Arc::new(move |thread_id| {
+            let recovery_processor = recovery_processor.clone();
+            Box::pin(async move {
+                recovery_processor
+                    .upgrade()
+                    .ok_or_else(|| "fixture processor stopped".to_owned())?
+                    .ensure_agent_listener_task(&thread_id)
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        }))
+        .await;
+    let started = threads
+        .thread_start_seeded(
+            connection,
+            workspace.clone(),
+            ThreadStartParams {
+                thread_id: THREAD.into(),
+                workspace_id: workspace.clone(),
+                name: Some("Response protocol fallback fixture".into()),
+                model: Some("test-model".into()),
+                model_provider: Some("openai".into()),
+                sandbox: Some(SandboxMode::FullAccess),
+                mode: Some(ThreadMode::Agent),
+                origin_kind: Some(ThreadOriginKind::User),
+                sidebar_visibility: Some(ThreadSidebarVisibility::Visible),
+                visibility: None,
+                agent_nickname: None,
+                agent_role: None,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .upsert_thread_model(
+            &started.response.thread,
+            pioneer_protocol::PersistedActorRef::System,
+        )
+        .await
+        .unwrap();
+    let request_id = generate_test_request_id("protocol-fallback", "start");
+    let context = sessions.connection_context(connection).await.unwrap();
+    processor
+        .clone()
+        .process_owned_request(
+            context,
+            json!({
+                "jsonrpc":"2.0", "id":request_id, "method":"turn/start",
+                "params": {"thread_id":THREAD,"turn_id":TURN,"mode":"Agent",
+                    "model":"test-model","model_provider":"openai",
+                    "input":[{"type":"text","text":"protocol fallback fixture"}]}
+            })
+            .to_string(),
+        )
+        .await;
+    let response = recv_response_by_id(&mut rx, &request_id).await;
+    let _: TurnStartResponse = serde_json::from_value(response.result).unwrap();
+
+    let (status, jobs) = timeout(Duration::from_secs(30), async {
+        loop {
+            let now = chrono::Utc::now().timestamp();
+            for event in processor
+                .recovery_coordinator
+                .run_ready_jobs(now, 8)
+                .await
+                .unwrap()
+            {
+                processor.handle_recovery_event(event, now).await;
+            }
+            let (_, turn) = store.get_turn(THREAD, TURN).await.unwrap().unwrap();
+            if matches!(turn.status, TurnStatus::Failed | TurnStatus::Blocked) {
+                break (turn.status, Vec::new());
+            }
+            if turn.status == TurnStatus::Completed {
+                let jobs = store
+                    .find_recovery_jobs_by_turn_and_status(TURN, RecoveryJobStatus::Succeeded)
+                    .await
+                    .unwrap();
+                if !jobs.is_empty() {
+                    break (turn.status, jobs);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the malformed terminal round must resolve");
+    assert_eq!(status, TurnStatus::Completed);
+    server.abort();
+    assert_eq!(std::fs::read_to_string(&executions).unwrap(), "x");
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request["stream"].as_bool().unwrap_or(false))
+            .collect::<Vec<_>>(),
+        [true, true, false],
+    );
+    for request in &requests[1..] {
+        assert!(
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| {
+                    message["role"] == "tool"
+                        && message["tool_call_id"] == CALL
+                        && message["content"].to_string().contains("retained-output")
+                })
+        );
+    }
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].action, RecoveryAction::DisableStreaming);
+    assert_eq!(jobs[0].run_count, 1);
+    assert_eq!(
+        jobs[0].error_class,
+        Some(pioneer_protocol::ProviderFailureClass::ResponseProtocol)
+    );
+    assert_eq!(
+        jobs[0].transport_stage,
+        Some(pioneer_protocol::ProviderFailureStage::Finalize)
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn compaction_lifecycle_observer_uses_the_operation_scope_for_started_and_terminal() {
     use crate::compaction::CompactionObserver;
     use pioneer_compaction::{

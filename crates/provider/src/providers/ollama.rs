@@ -2,6 +2,7 @@ use crate::attachments::{
     PreparedProviderMessages, attachment_bytes, ensure_no_unrendered_attachments,
     prepare_messages_for_provider_async,
 };
+use crate::failure::ResponseProtocolError;
 use crate::tools::stream::IncrementalLineDecoder;
 use crate::types::{
     ChatRequest, ChatResponse, InputContentType, InputTypeSupport, ProviderCapabilities,
@@ -129,12 +130,17 @@ impl OllamaThinking {
 // ── Ollama API response types ──────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
-struct OllamaChatResponse {
-    message: OllamaResponseMessage,
+struct OllamaResponse<M> {
+    #[serde(default, rename = "type")]
+    event_type: OllamaEventType,
     #[serde(default)]
-    done: bool,
+    message: crate::tools::parse::DeferredResponseField<M>,
     #[serde(default)]
-    done_reason: Option<String>,
+    error: Option<String>,
+    #[serde(default)]
+    done: crate::tools::parse::DeferredResponseField<bool>,
+    #[serde(default)]
+    done_reason: crate::tools::parse::DeferredResponseField<Option<String>>,
     #[serde(default)]
     prompt_eval_count: Option<u64>,
     #[serde(default)]
@@ -142,6 +148,9 @@ struct OllamaChatResponse {
     #[serde(default)]
     eval_count: Option<u64>,
 }
+
+type OllamaChatResponse = OllamaResponse<Option<OllamaResponseMessage>>;
+type OllamaStreamChunk = OllamaResponse<OllamaResponseMessage>;
 
 #[derive(Debug, Default, Deserialize)]
 struct OllamaResponseMessage {
@@ -266,22 +275,51 @@ fn apply_show_input(model: &mut ProviderModelInfo, response: OllamaShowResponse)
 
 // ── Streaming response types ───────────────────────────────────────────────
 
-#[derive(Debug, Deserialize)]
-struct OllamaStreamChunk {
-    #[serde(default)]
-    message: OllamaResponseMessage,
-    #[serde(default)]
-    error: Option<String>,
-    #[serde(default)]
-    done: bool,
-    #[serde(default)]
-    done_reason: Option<String>,
-    #[serde(default)]
-    prompt_eval_count: Option<u64>,
-    #[serde(default)]
-    prompt_eval_cached_count: Option<u64>,
-    #[serde(default)]
-    eval_count: Option<u64>,
+#[derive(Debug, Default, Deserialize)]
+enum OllamaEventType {
+    #[default]
+    #[serde(skip)]
+    Unspecified,
+    #[serde(rename = "error")]
+    Error,
+}
+
+impl OllamaEventType {
+    fn validate_outcome(&self, error: Option<&str>) -> Result<()> {
+        crate::failure::require_error_payload(
+            matches!(self, Self::Error) || error.is_some(),
+            error.is_some_and(|message| !message.trim().is_empty()),
+        )?;
+        if error.is_some() {
+            return Err(crate::failure::NativeResponseStatusError::new("Ollama", None).into());
+        }
+        Ok(())
+    }
+}
+
+impl<M: serde::de::DeserializeOwned + Default> OllamaResponse<M> {
+    fn usage(&self) -> Option<TokenUsage> {
+        OllamaProvider::token_usage(
+            self.prompt_eval_count,
+            self.prompt_eval_cached_count,
+            self.eval_count,
+        )
+    }
+
+    fn decode(&self) -> Result<(M, bool, Option<String>)> {
+        let outcome = || -> Result<_> {
+            self.event_type.validate_outcome(self.error.as_deref())?;
+            Ok((
+                self.message.decode()?,
+                self.done.decode()?,
+                self.done_reason.decode()?,
+            ))
+        };
+        outcome().map_err(|error| match self.usage() {
+            Some(usage) => crate::usage::with_error_usage(error, &usage),
+            None => error,
+        })
+    }
 }
 
 // ── Implementation ─────────────────────────────────────────────────────────
@@ -650,20 +688,18 @@ impl OllamaProvider {
         })
     }
     fn normalize_chat_response(api_response: OllamaChatResponse) -> Result<ChatResponse> {
-        if !api_response.done {
-            return Err(crate::failure::ProviderStreamIncomplete::EofWithoutTerminalMarker.into());
+        let (message, done, done_reason) = api_response.decode()?;
+        if !done {
+            return Err(ResponseProtocolError("Ollama JSON response is missing done: true").into());
         }
-        let usage = Self::token_usage(
-            api_response.prompt_eval_count,
-            api_response.prompt_eval_cached_count,
-            api_response.eval_count,
-        );
+        let message = message.ok_or(ResponseProtocolError(
+            "Ollama JSON response is missing its message",
+        ))?;
+        let usage = api_response.usage();
 
-        let reasoning_content = api_response.message.thinking.filter(|t| !t.is_empty());
-        let tool_calls =
-            Self::convert_tool_calls(api_response.message.tool_calls.unwrap_or_default());
-        let mut termination = api_response
-            .done_reason
+        let reasoning_content = message.thinking.filter(|t| !t.is_empty());
+        let tool_calls = Self::convert_tool_calls(message.tool_calls.unwrap_or_default());
+        let mut termination = done_reason
             .as_deref()
             .map(ProviderTermination::from_openai_reason)
             .unwrap_or_else(|| {
@@ -676,7 +712,7 @@ impl OllamaProvider {
         if !tool_calls.is_empty() && termination == ProviderTermination::Complete {
             termination = ProviderTermination::ToolCalls;
         }
-        let text = api_response.message.content.unwrap_or_default();
+        let text = message.content.unwrap_or_default();
 
         if text.is_empty()
             && tool_calls.is_empty()
@@ -749,21 +785,18 @@ impl OllamaProvider {
 
                     match serde_json::from_str::<OllamaStreamChunk>(&line) {
                         Ok(chunk) => {
-                            if chunk.error.is_some() {
-                                let _ = tx
-                                    .send(Err(crate::failure::NativeStreamStatusError::new(
-                                        "Ollama", None,
-                                    )
-                                    .into()))
-                                    .await;
-                                return;
-                            }
-
+                            let (message, done, done_reason) = match chunk.decode() {
+                                Ok(result) => result,
+                                Err(error) => {
+                                    let _ = tx.send(Err(error)).await;
+                                    return;
+                                }
+                            };
                             let OllamaResponseMessage {
                                 content,
                                 thinking,
                                 tool_calls,
-                            } = chunk.message;
+                            } = message;
 
                             if let Some(tool_calls) = tool_calls {
                                 let count = tool_calls.len();
@@ -806,9 +839,8 @@ impl OllamaProvider {
                                     }
                                 }
                             }
-                            if chunk.done {
-                                let mut termination = chunk
-                                    .done_reason
+                            if done {
+                                let mut termination = done_reason
                                     .as_deref()
                                     .map(ProviderTermination::from_openai_reason)
                                     .unwrap_or_else(|| {
@@ -823,11 +855,7 @@ impl OllamaProvider {
                                 }
                                 if tx
                                     .send(Ok(StreamChunk::final_chunk_with(termination)
-                                        .with_usage(Self::token_usage(
-                                            chunk.prompt_eval_count,
-                                            chunk.prompt_eval_cached_count,
-                                            chunk.eval_count,
-                                        ))))
+                                        .with_usage(chunk.usage())))
                                     .await
                                     .is_err()
                                 {
@@ -838,7 +866,9 @@ impl OllamaProvider {
                         }
                         Err(_) => {
                             if tx
-                                .send(Err(anyhow!("malformed Ollama NDJSON frame")))
+                                .send(Err(
+                                    ResponseProtocolError("malformed Ollama NDJSON frame").into()
+                                ))
                                 .await
                                 .is_err()
                             {
@@ -891,6 +921,10 @@ impl crate::traits::Provider for OllamaProvider {
                 video: InputTypeSupport::disabled(),
             },
         }
+    }
+
+    fn supports_non_stream_recovery(&self) -> bool {
+        true
     }
 
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
@@ -1535,7 +1569,13 @@ mod tests {
         }"#;
         let response: OllamaChatResponse = serde_json::from_str(json).unwrap();
         assert_eq!(
-            response.message.content.as_deref(),
+            response
+                .message
+                .decode()
+                .unwrap()
+                .unwrap()
+                .content
+                .as_deref(),
             Some("Hello from Ollama")
         );
         assert_eq!(response.prompt_eval_count, Some(25));
@@ -1546,7 +1586,16 @@ mod tests {
     fn response_deserializes_without_token_counts() {
         let json = r#"{"message": {"content": "Hi"}}"#;
         let response: OllamaChatResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(response.message.content.as_deref(), Some("Hi"));
+        assert_eq!(
+            response
+                .message
+                .decode()
+                .unwrap()
+                .unwrap()
+                .content
+                .as_deref(),
+            Some("Hi")
+        );
         assert!(response.prompt_eval_count.is_none());
         assert!(response.eval_count.is_none());
     }

@@ -614,7 +614,9 @@ async fn request_agent_round_observed(
             )
         }
         .await;
-        let termination = match received {
+        let termination = match received
+            .map_err(|error| admit_response_protocol_fallback(error, provider.as_ref()))
+        {
             Ok(termination) => termination,
             Err(error) => {
                 persist_failed_provider_observation(
@@ -1050,7 +1052,9 @@ async fn stream_provider_response_observed(
         Ok(())
     }
     .await;
-    if let Err(error) = received {
+    if let Err(error) =
+        received.map_err(|error| admit_response_protocol_fallback(error, provider.as_ref()))
+    {
         persist_failed_provider_observation(
             event_tx,
             thread_id,
@@ -1446,7 +1450,7 @@ fn adapter_error_for_target(
         ),
         stage,
     );
-    provider_failure_error_with_classification(
+    let error = provider_failure_error_with_classification(
         target.item_id,
         target.item_type,
         provider.name(),
@@ -1455,7 +1459,25 @@ fn adapter_error_for_target(
         stage,
         format!("{prefix}: {error}"),
         Some(merge_failure_classification(classification, inferred)),
-    )
+    );
+    admit_response_protocol_fallback(error, provider)
+}
+
+fn admit_response_protocol_fallback(
+    mut error: ChatTurnError,
+    provider: &dyn Provider,
+) -> ChatTurnError {
+    if let ChatTurnError::ProviderFailure { failure, .. } = &mut error
+        && failure.class == ProviderFailureClass::ResponseProtocol
+    {
+        failure.is_recoverable_hint = failure.transport == ProviderTransportKind::Stream
+            && matches!(
+                failure.stage,
+                ProviderFailureStage::MidStream | ProviderFailureStage::Finalize
+            )
+            && provider.supports_non_stream_recovery();
+    }
+    error
 }
 
 fn provider_response_limit_error(
@@ -1517,6 +1539,17 @@ fn require_round_termination(
     transport: ProviderTransportKind,
 ) -> Result<ProviderTermination, ChatTurnError> {
     let termination = termination.ok_or_else(|| {
+        let (class, message) = if transport == ProviderTransportKind::Stream {
+            (
+                ProviderFailureClass::StreamTruncated,
+                "provider stream ended without a terminal marker",
+            )
+        } else {
+            (
+                ProviderFailureClass::ResponseProtocol,
+                "provider response is missing its terminal state",
+            )
+        };
         provider_failure_error_with_classification(
             target.item_id,
             target.item_type,
@@ -1524,10 +1557,8 @@ fn require_round_termination(
             model,
             transport,
             ProviderFailureStage::Finalize,
-            "provider response ended without a terminal marker".to_owned(),
-            Some(ProviderFailureClassification::new(
-                ProviderFailureClass::StreamTruncated,
-            )),
+            message.to_owned(),
+            Some(ProviderFailureClassification::new(class)),
         )
     })?;
 
@@ -1535,11 +1566,11 @@ fn require_round_termination(
 
     let failure = match &termination {
         ProviderTermination::Complete if !tool_calls.is_empty() => Some((
-            ProviderFailureClass::MalformedProviderRequest,
+            ProviderFailureClass::ResponseProtocol,
             "provider declared a complete text response while returning tool calls".to_owned(),
         )),
         ProviderTermination::ToolCalls if tool_calls.is_empty() => Some((
-            ProviderFailureClass::MalformedProviderRequest,
+            ProviderFailureClass::ResponseProtocol,
             "provider declared tool calls but returned no complete tool call".to_owned(),
         )),
         ProviderTermination::Complete | ProviderTermination::ToolCalls => None,
@@ -1559,9 +1590,9 @@ fn require_round_termination(
             ProviderFailureClass::Provider5xx,
             "provider terminated the response with an error".to_owned(),
         )),
-        ProviderTermination::Unknown(reason) => Some((
-            ProviderFailureClass::Unknown,
-            format!("provider returned an unknown terminal reason `{reason}`"),
+        ProviderTermination::Unknown(_) => Some((
+            ProviderFailureClass::ResponseProtocol,
+            "provider returned an unknown terminal reason".to_owned(),
         )),
     };
 
@@ -1604,7 +1635,7 @@ fn validate_provider_tool_calls(
                 ProviderFailureStage::Finalize,
                 "provider returned an incomplete or duplicate tool-call identity".to_owned(),
                 Some(ProviderFailureClassification::new(
-                    ProviderFailureClass::MalformedProviderRequest,
+                    ProviderFailureClass::ResponseProtocol,
                 )),
             ));
         }
@@ -2295,6 +2326,158 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_response_protocol_failures_only_offer_fallback_for_streams() {
+        for (provider, stream_body, non_stream_body) in [
+            ("openai", "data: {\"type\":\"unknown\"}\n\n", "{invalid}"),
+            (
+                "anthropic",
+                "data: {\"type\":\"ping\",\"usage\":{}}\n\n",
+                "{invalid}",
+            ),
+            ("vllm", "data: {invalid}\n\n", "{invalid}"),
+            ("ollama", "{invalid}\n", "{invalid}"),
+            ("openrouter", "data: {invalid}\n\n", "{invalid}"),
+        ] {
+            for (stream, body) in [(true, stream_body), (false, non_stream_body)] {
+                let failure = failure_from_local_endpoint(
+                    provider,
+                    200,
+                    "",
+                    stream,
+                    Some(body.into()),
+                    true,
+                    "",
+                    false,
+                )
+                .await;
+                assert_eq!(
+                    failure.class,
+                    ProviderFailureClass::ResponseProtocol,
+                    "{provider}"
+                );
+                assert_eq!(failure.is_recoverable_hint, stream, "{provider}");
+                assert_eq!(failure.http_status, None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_native_error_takes_precedence_on_successful_http_status() {
+        use ProviderFailureClass::{ProviderRejected, RateLimit, ResponseProtocol};
+
+        for (stream, body, expected, code) in [
+            (
+                true,
+                "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"private_fixture\"},\"delta\":[]}\n\n",
+                ProviderRejected,
+                Some("invalid_request_error"),
+            ),
+            (
+                false,
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"private_fixture"}}"#,
+                RateLimit,
+                Some("rate_limit_error"),
+            ),
+            (
+                false,
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"private_fixture"},"content":[{"type":"text","text":"ignored"},{"type":"tool_use","id":"call_1","name":"read","input":{}}],"stop_reason":"tool_use"}"#,
+                RateLimit,
+                Some("rate_limit_error"),
+            ),
+            (
+                false,
+                r#"{"type":"error","error":{},"content":[{"type":"text","text":"ignored"}],"stop_reason":"end_turn"}"#,
+                ResponseProtocol,
+                None,
+            ),
+            (
+                false,
+                r#"{"type":"error","error":{"type":"rate_limit_error"},"content":[}"#,
+                ResponseProtocol,
+                None,
+            ),
+        ] {
+            let failure = failure_from_local_endpoint(
+                "anthropic",
+                200,
+                "",
+                stream,
+                Some(body.into()),
+                true,
+                "Request-Id: req-anthropic-fixture\r\n",
+                false,
+            )
+            .await;
+            assert_eq!(failure.class, expected, "stream={stream}");
+            assert_eq!(failure.http_status, None);
+            assert_eq!(failure.provider_code.as_deref(), code);
+            if expected != RateLimit {
+                assert!(!failure.is_recoverable_hint);
+            }
+            if !stream {
+                assert_eq!(
+                    failure.request_id.map(String::from).as_deref(),
+                    Some("req-anthropic-fixture")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_stream_and_json_preserve_native_error_and_prompt_block() {
+        for (body, expected) in [
+            (
+                r#"{"type":"error","error":{"code":429},"candidates":[null]}"#,
+                ProviderFailureClass::RateLimit,
+            ),
+            (
+                r#"{"candidates":[null]}"#,
+                ProviderFailureClass::ResponseProtocol,
+            ),
+            (
+                r#"{"type":"error","error":{}}"#,
+                ProviderFailureClass::ResponseProtocol,
+            ),
+            (
+                r#"{"error":{"status":"FUTURE_ERROR"}}"#,
+                ProviderFailureClass::ProviderRejected,
+            ),
+            (
+                r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#,
+                ProviderFailureClass::ProviderRejected,
+            ),
+            (
+                r#"{"type":"error"}"#,
+                ProviderFailureClass::ResponseProtocol,
+            ),
+        ] {
+            for stream in [false, true] {
+                let body = if stream {
+                    format!("data: {body}\n\n")
+                } else {
+                    body.to_owned()
+                };
+                let failure = failure_from_local_endpoint(
+                    "gemini",
+                    200,
+                    "",
+                    stream,
+                    Some(body),
+                    true,
+                    "",
+                    false,
+                )
+                .await;
+                assert_eq!(failure.class, expected, "stream={stream}");
+                assert_eq!(failure.http_status, None);
+                if !stream && expected == ProviderFailureClass::ResponseProtocol {
+                    assert!(!failure.is_recoverable_hint);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn responses_failures_retain_original_responses_separately_from_public_messages() {
         use pioneer_protocol::{ProviderErrorReason as Reason, RecoveryDiagnostic};
         for (code, message, reason) in [
@@ -2614,7 +2797,24 @@ mod tests {
             |_, _| Ok("key".into()), |_, _| Ok(None),
             move |_, _| Ok(Some(url.clone())), ProviderTimeoutPolicy::default(),
         );
-        let provider: Arc<dyn Provider> = if redacted {
+        let provider: Arc<dyn Provider> = if provider_name == "azure-openai" {
+            // Use an explicit deployment so this fixture does not depend on
+            // process environment or production Azure credentials.
+            pioneer_provider::ProviderRegistry::with_provider(
+                provider_name,
+                Arc::new(
+                    pioneer_provider::providers::AzureOpenAiProvider::with_base_url_and_timeout_policy(
+                        "key",
+                        "fixture-resource",
+                        "fixture-deployment",
+                        format!("http://{listener_address}"),
+                        ProviderTimeoutPolicy::default(),
+                    ),
+                ),
+            )
+            .get_or_create(provider_name)
+            .unwrap()
+        } else if redacted {
             registry
                 .get_or_create_for_workspace("fixture-workspace", provider_name)
                 .unwrap()
@@ -2962,20 +3162,36 @@ mod tests {
                 assert_eq!(last.retry_after_ms, Some(3000));
                 assert_eq!(last.http_status, Some(502));
             }
-            for (body, expected_id) in [
-                ("private_fixture invalid JSON", "gen-header"),
+            for (body, expected_id, class) in [
+                (
+                    "private_fixture invalid JSON",
+                    "gen-header",
+                    ProviderFailureClass::ResponseProtocol,
+                ),
                 (
                     r#"{"id":"gen-body","choices":"private_fixture"}"#,
                     "gen-body",
+                    ProviderFailureClass::ResponseProtocol,
+                ),
+                (
+                    r#"{"id":"gen-body","choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"id":"call-1","function":{"arguments":{"text":"private_fixture"}}}]}}]}"#,
+                    "gen-body",
+                    ProviderFailureClass::ResponseProtocol,
                 ),
                 (
                     r#"{"id":"https://private_fixture","choices":[]}"#,
                     "gen-header",
+                    ProviderFailureClass::Unknown,
                 ),
-                (r#"{"id":"gen-body","choices":[]}"#, "gen-body"),
+                (
+                    r#"{"id":"gen-body","choices":[]}"#,
+                    "gen-body",
+                    ProviderFailureClass::Unknown,
+                ),
                 (
                     r#"{"id":"gen-body","choices":[{"message":{"content":""}}]}"#,
                     "gen-body",
+                    ProviderFailureClass::Unknown,
                 ),
             ] {
                 let failure = failure_from_local_response(
@@ -2990,7 +3206,7 @@ mod tests {
                     false,
                 )
                 .await;
-                assert_eq!(failure.class, ProviderFailureClass::Unknown);
+                assert_eq!(failure.class, class);
                 assert_eq!(failure.http_status, None);
                 assert!(failure.error_reason.is_none());
                 assert_eq!(failure.retry_after_ms, Some(3000));
@@ -3003,6 +3219,91 @@ mod tests {
                 );
                 assert_eq!(last.http_status, None);
                 assert_eq!(last.retry_after_ms, Some(3000));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_chat_checks_native_error_before_normalizing_success() {
+        use serde_json::json;
+
+        let choices = json!([{"message":{"content":"visible"},"finish_reason":"stop"}]);
+        let rate_limit = json!({"code":429,"message":"rate limit private_fixture"});
+        for (provider, model) in [
+            ("openai", "gpt-audio"),
+            ("azure-openai", "fixture"),
+            ("copilot", "fixture"),
+            ("glm", "fixture"),
+            ("telnyx", "fixture"),
+            ("vllm", "fixture"),
+            ("openrouter", "fixture"),
+        ] {
+            for (body, expected) in [
+                (json!({"error":rate_limit}), ProviderFailureClass::RateLimit),
+                (
+                    json!({"error":rate_limit,"choices":choices}),
+                    ProviderFailureClass::RateLimit,
+                ),
+                (
+                    json!({"choices":[{"message":null}],"error":rate_limit}),
+                    ProviderFailureClass::RateLimit,
+                ),
+                (
+                    json!({"choices":[{"message":null}]}),
+                    ProviderFailureClass::ResponseProtocol,
+                ),
+                (
+                    json!({"type":"error","choices":choices}),
+                    ProviderFailureClass::ResponseProtocol,
+                ),
+                (
+                    json!({"object":"error","choices":choices}),
+                    ProviderFailureClass::ResponseProtocol,
+                ),
+                (
+                    json!({"object":"error","error":null,"choices":choices}),
+                    ProviderFailureClass::ResponseProtocol,
+                ),
+                (
+                    json!({"type":"error","error":{},"choices":choices}),
+                    ProviderFailureClass::ResponseProtocol,
+                ),
+                (
+                    json!({"error":{"type":"future_error"},"choices":choices}),
+                    ProviderFailureClass::ProviderRejected,
+                ),
+                (
+                    json!({"object":"error","error":rate_limit,"choices":choices}),
+                    ProviderFailureClass::RateLimit,
+                ),
+                (
+                    json!({"choices":[{"finish_reason":"tool_calls","message":{
+                        "tool_calls":[{"id":"call-1","type":"function","function":{
+                            "arguments":{"text":"private_fixture"}
+                        }}]
+                    }}]}),
+                    ProviderFailureClass::ResponseProtocol,
+                ),
+            ] {
+                let failure = failure_from_local_response(
+                    provider,
+                    model,
+                    200,
+                    "",
+                    false,
+                    Some(body.to_string().into_bytes()),
+                    true,
+                    "",
+                    false,
+                )
+                .await;
+                assert_eq!(failure.class, expected, "{provider}");
+                assert_eq!(failure.http_status, None, "{provider}");
+                assert_eq!(failure.transport, ProviderTransportKind::NonStream);
+                assert_eq!(failure.stage, ProviderFailureStage::Connect);
+                if expected == ProviderFailureClass::ResponseProtocol {
+                    assert!(!failure.is_recoverable_hint, "{provider}");
+                }
             }
         }
     }
@@ -3072,44 +3373,50 @@ mod tests {
                 }
             }
         }
-        let choice_error = serde_json::json!({"id":"gen-fixture", "choices":[{"error":{
-            "code":403,"metadata":{"error_type":"provider_unavailable"}
-        }}]})
-        .to_string();
-        for stream in [false, true] {
-            let body = if stream {
-                format!("data: {choice_error}\n\n")
-            } else {
-                choice_error.clone()
-            };
-            let failure = failure_from_local_endpoint(
-                "openrouter",
-                200,
-                "",
-                stream,
-                Some(body),
-                true,
-                "",
-                false,
-            )
-            .await;
-            assert_eq!(failure.class, ProviderFailureClass::AuthOrPermission);
-            assert_eq!(failure.http_status, None);
-            assert_eq!(
-                RecoveryDiagnostic::provider(&failure)
-                    .last_failure
-                    .as_ref()
-                    .unwrap()
-                    .http_status,
-                None
-            );
-            assert_eq!(
-                RecoveryDiagnostic::provider(&failure)
-                    .last_failure
-                    .unwrap()
-                    .error_reason,
-                Some(ProviderErrorReason::ProviderUnavailable)
-            );
+        let unavailable = serde_json::json!({"error_type":"provider_unavailable"});
+        for (payload, expected_class, expected_reason) in [
+            (
+                serde_json::json!({"code":403,"metadata":unavailable}),
+                ProviderFailureClass::AuthOrPermission,
+                Some(ProviderErrorReason::ProviderUnavailable),
+            ),
+            (
+                serde_json::json!({"metadata":unavailable}),
+                ProviderFailureClass::ProviderRejected,
+                Some(ProviderErrorReason::ProviderUnavailable),
+            ),
+            (
+                serde_json::json!({"metadata":{"error_type":"future_code"}}),
+                ProviderFailureClass::ResponseProtocol,
+                None,
+            ),
+        ] {
+            let choice_error = serde_json::json!({
+                "id":"gen-fixture", "object":"error", "choices":[{"error":payload}],
+            });
+            for stream in [false, true] {
+                let body = if stream {
+                    format!("data: {choice_error}\n\n")
+                } else {
+                    choice_error.to_string()
+                };
+                let failure = failure_from_local_endpoint(
+                    "openrouter",
+                    200,
+                    "",
+                    stream,
+                    Some(body),
+                    true,
+                    "",
+                    false,
+                )
+                .await;
+                assert_eq!(failure.class, expected_class, "stream={stream}");
+                assert_eq!(failure.http_status, None);
+                let last = RecoveryDiagnostic::provider(&failure).last_failure.unwrap();
+                assert_eq!(last.http_status, None);
+                assert_eq!(last.error_reason, expected_reason);
+            }
         }
     }
 
@@ -3156,17 +3463,19 @@ mod tests {
                 Some(expected)
             );
         }
-        for (suffix, truncated_transport) in [
-            ("", false),
-            ("", true),
-            ("data: {", false),
+        for (suffix, truncated_transport, class) in [
+            ("", false, ProviderFailureClass::StreamTruncated),
+            ("", true, ProviderFailureClass::StreamTruncated),
+            ("data: {", false, ProviderFailureClass::StreamTruncated),
             (
                 "data: {\"id\":\"https://private_fixture\",\"choices\":[]}\n\n",
                 false,
+                ProviderFailureClass::StreamTruncated,
             ),
             (
                 "data: {\"id\": \"private_fixture\", \"choices\": \"private_fixture\"}\n\n",
                 false,
+                ProviderFailureClass::ResponseProtocol,
             ),
         ] {
             let body = format!("data: {{\"id\":\"gen-body\",\"choices\":[]}}\n\n{suffix}");
@@ -3181,7 +3490,7 @@ mod tests {
                 truncated_transport,
             )
             .await;
-            assert_eq!(failure.class, ProviderFailureClass::StreamStall);
+            assert_eq!(failure.class, class);
             assert_eq!(failure.http_status, None);
             let diagnostic = RecoveryDiagnostic::provider(&failure);
             assert_eq!(
@@ -3814,10 +4123,7 @@ mod tests {
         let ChatTurnError::ProviderFailure { failure, .. } = error else {
             panic!("expected provider failure");
         };
-        assert_eq!(
-            failure.class,
-            ProviderFailureClass::MalformedProviderRequest
-        );
+        assert_eq!(failure.class, ProviderFailureClass::ResponseProtocol);
     }
 
     #[test]
@@ -3853,10 +4159,7 @@ mod tests {
             let ChatTurnError::ProviderFailure { failure, .. } = error else {
                 panic!("expected provider failure");
             };
-            assert_eq!(
-                failure.class,
-                ProviderFailureClass::MalformedProviderRequest
-            );
+            assert_eq!(failure.class, ProviderFailureClass::ResponseProtocol);
         }
     }
 

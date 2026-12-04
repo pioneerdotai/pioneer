@@ -2,6 +2,24 @@ use crate::attachments::prepare_messages_for_provider;
 use crate::traits::Provider;
 use crate::types::ChatMessage;
 
+trait FixtureChoices<T> {
+    fn fixture_choices(self) -> Vec<T>;
+}
+
+impl<T> FixtureChoices<T> for Option<Vec<T>> {
+    fn fixture_choices(self) -> Vec<T> {
+        self.unwrap()
+    }
+}
+
+impl<T: serde::de::DeserializeOwned> FixtureChoices<T>
+    for crate::tools::parse::DeferredResponseField<Option<Vec<T>>>
+{
+    fn fixture_choices(self) -> Vec<T> {
+        self.decode().unwrap().unwrap()
+    }
+}
+
 #[test]
 fn canonical_chat_rounds_parse_and_render_native_messages() {
     let provider = wire_provider();
@@ -17,7 +35,8 @@ fn canonical_chat_rounds_parse_and_render_native_messages() {
     .enumerate()
     {
         let response: ApiChatResponse = serde_json::from_str(fixture).unwrap();
-        let message = &response.choices[0].message;
+        let choices = response.choices.fixture_choices();
+        let message = &choices[0].message;
         let calls =
             parse_tool_calls(message.tool_calls.as_ref(), message.function_call.as_ref()).unwrap();
         assert_eq!(calls.len(), 1);
@@ -58,19 +77,25 @@ fn canonical_chat_rounds_parse_and_render_native_messages() {
     }
 }
 
-#[test]
-fn canonical_error_accepts_numeric_and_string_codes() {
-    for code in [
-        serde_json::json!(429),
-        serde_json::json!("rate_limit_exceeded"),
+#[tokio::test]
+async fn canonical_error_accepts_numeric_and_string_codes() {
+    use futures_util::{StreamExt, stream};
+    use pioneer_protocol::ProviderFailureClass::RateLimit;
+
+    let provider = wire_provider();
+    for (code, message) in [
+        (serde_json::json!(429), "Request rejected"),
+        (serde_json::json!("rate_limit_exceeded"), "rate limit reached"),
     ] {
-        let event: StreamResponse = serde_json::from_value(serde_json::json!({
-            "error":{"message":"Request rejected", "type":"rate_limit_error", "code":code}
-        }))
-        .unwrap();
-        let description = event.error.unwrap().description();
-        assert!(description.contains("Request rejected"));
-        assert!(description.contains("rate_limit_error"));
-        assert!(description.contains("code="));
+        let event = serde_json::json!({
+            "error":{"message":message, "type":"rate_limit_error", "code":code}
+        });
+        let input = bytes::Bytes::from(format!("data: {event}\n\n"));
+        let mut chunks = WireProvider::decode_stream(stream::iter([Ok(input)]).boxed());
+        let error = chunks.next().await.unwrap().unwrap_err();
+        let failure = provider.classify_failure(&error).unwrap();
+        assert_eq!(failure.class, RateLimit);
+        assert!(failure.http_status.is_none());
+        assert!(chunks.next().await.is_none());
     }
 }

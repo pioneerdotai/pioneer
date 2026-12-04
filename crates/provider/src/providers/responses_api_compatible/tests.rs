@@ -615,10 +615,117 @@ fn unknown_content_events_snapshots_and_outer_type_conflicts_fail_closed() {
     );
 }
 #[tokio::test]
+async fn responses_keepalive_preserves_completion_and_only_accepts_control_payloads() {
+    use pioneer_protocol::ProviderFailureClass;
+
+    let start = json!({"type":"response.created","response":{}});
+    let terminal = json!({
+        "type":"response.completed",
+        "response": snapshot(vec![message("m",json!("final_answer"),"answer")]),
+    });
+    let keepalive = r#"{"type":"keepalive","sequence_number":5}"#;
+    let valid = format!(
+        "data: {start}\n\ndata: {keepalive}\n\nevent: keepalive\ndata: {keepalive}\n\ndata: {terminal}\n\n"
+    );
+    for name in ["openai", "vercel-ai-gateway", "synthetic-responses"] {
+        let chunks = ResponsesApiCompatibleProvider::decode(
+            futures_util::stream::iter([Ok(bytes::Bytes::from(valid.clone()))]).boxed(),
+            reducer_for(name),
+        )
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.delta.as_str())
+                .collect::<String>(),
+            "answer"
+        );
+        assert!(chunks.last().unwrap().is_final);
+
+        for (frame, expected) in [
+            (
+                "data: {\"type\":\"keepalive\"}\n\n",
+                ProviderFailureClass::StreamTruncated,
+            ),
+            (
+                "data: {\"type\":\"keepalive\",\"delta\":\"lost\"}\n\n",
+                ProviderFailureClass::ResponseProtocol,
+            ),
+            (
+                "data: {\"type\":\"keepalive\",\"sequence_number\":\"5\"}\n\n",
+                ProviderFailureClass::ResponseProtocol,
+            ),
+            (
+                "event: keepalive\ndata: {\"type\":\"response.output_text.delta\"}\n\n",
+                ProviderFailureClass::ResponseProtocol,
+            ),
+            (
+                "data: {\"type\":\"response.unknown\"}\n\n",
+                ProviderFailureClass::ResponseProtocol,
+            ),
+            (
+                "event: error\ndata: {\"type\":\"error\"}\n\n",
+                ProviderFailureClass::ResponseProtocol,
+            ),
+            (
+                "data: {\"type\":\"error\",\"code\":null,\"message\":\" \"}\n\n",
+                ProviderFailureClass::ResponseProtocol,
+            ),
+            (
+                "event: error\ndata: {\"type\":\"error\",\"code\":\"future_limit\",\"message\":\"rate limit reached\"}\n\n",
+                ProviderFailureClass::RateLimit,
+            ),
+        ] {
+            let chunks = ResponsesApiCompatibleProvider::decode(
+                futures_util::stream::iter([Ok(bytes::Bytes::from_static(frame.as_bytes()))])
+                    .boxed(),
+                reducer_for(name),
+            )
+            .collect::<Vec<_>>()
+            .await;
+            assert_eq!(chunks.len(), 1, "{name}: {frame}");
+            assert_eq!(
+                super::classify_failure(chunks[0].as_ref().unwrap_err())
+                    .unwrap()
+                    .class,
+                expected
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn truncated_streams_and_every_byte_split_use_existing_sse_framing() {
+    use pioneer_protocol::ProviderFailureClass::{ResponseProtocol, StreamTruncated};
+
+    for name in ["openai", "vercel-ai-gateway"] {
+        for (prefix, expected) in [
+            ("", StreamTruncated),
+            ("event:\n", StreamTruncated),
+            ("event: message\n", StreamTruncated),
+            ("event: error\n", ResponseProtocol),
+            ("event: response.completed\n", ResponseProtocol),
+        ] {
+            let wire = format!("{prefix}data: [DONE]\n\n");
+            let stream = futures_util::stream::iter([Ok(bytes::Bytes::from(wire.clone()))]).boxed();
+            let chunks = ResponsesApiCompatibleProvider::decode(stream, reducer_for(name))
+                .collect::<Vec<_>>()
+                .await;
+            assert_eq!(chunks.len(), 1, "{name}: {wire}");
+            let error = chunks[0].as_ref().unwrap_err();
+            assert_eq!(super::classify_failure(error).unwrap().class, expected);
+            assert_eq!(
+                crate::failure::provider_stream_incomplete(error).is_some(),
+                expected == StreamTruncated,
+            );
+        }
+    }
     for wire in [
         "",
-        "data: [DONE]\n\n",
         "data: {\"type\":\"response.created\",\"response\":{}}\n\n",
     ] {
         let stream =
@@ -630,10 +737,7 @@ async fn truncated_streams_and_every_byte_split_use_existing_sse_framing() {
         let error = chunks.last().unwrap().as_ref().unwrap_err();
         assert!(crate::failure::provider_stream_incomplete(error).is_some());
         let facts = super::classify_failure(error).unwrap();
-        assert_eq!(
-            facts.class,
-            pioneer_protocol::ProviderFailureClass::StreamTruncated
-        );
+        assert_eq!(facts.class, StreamTruncated);
         let raw = facts.raw_response.unwrap();
         assert_eq!(raw.stream_context.as_deref(), Some(wire));
         assert!(raw.truncated);
@@ -2401,7 +2505,7 @@ async fn conflicting_completed_identity_is_safe_protocol_failure_with_usage_and_
         let classification = provider.classify_failure(&error).unwrap();
         assert_eq!(
             classification.class,
-            pioneer_protocol::ProviderFailureClass::MalformedProviderRequest
+            pioneer_protocol::ProviderFailureClass::ResponseProtocol
         );
         assert_eq!(classification.http_status, None);
         let raw = classification.raw_response.as_ref().unwrap();

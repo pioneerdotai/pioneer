@@ -285,7 +285,9 @@ pub(crate) async fn read_response_json_bounded<T: DeserializeOwned>(
     component: &'static str,
 ) -> Result<T> {
     let body = read_response_bytes_bounded(response, limits.max_transport_bytes, component).await?;
-    serde_json::from_slice(body.as_slice()).context("provider response body was not valid JSON")
+    serde_json::from_slice(body.as_slice()).map_err(|_| {
+        crate::failure::ResponseProtocolError("provider response body was not valid JSON").into()
+    })
 }
 
 /// Wrap a provider stream with the same hard byte limit used for non-stream
@@ -332,7 +334,10 @@ pub(crate) fn bounded_response_stream(
                         Some((Ok(chunk), Some((byte_stream, observed, observation))))
                     }
                 }
-                Some(Err(error)) => Some((Err(error.into()), None)),
+                Some(Err(_)) => Some((
+                    Err(crate::failure::ProviderStreamIncomplete::BodyInterrupted.into()),
+                    None,
+                )),
                 None => {
                     if let Some(observation) = observation {
                         // The binding travels with the actual body into spawned

@@ -1585,6 +1585,7 @@ fn memory_provider_failure_class_name(class: ProviderFailureClass) -> &'static s
         ProviderFailureClass::MaxOutputTokens => "max_output_tokens",
         ProviderFailureClass::StreamStall => "stream_stall",
         ProviderFailureClass::StreamTruncated => "stream_truncated",
+        ProviderFailureClass::ResponseProtocol => "response_protocol",
         ProviderFailureClass::EmptyResponse => "empty_response",
         ProviderFailureClass::ProviderRejected => "provider_rejected",
         ProviderFailureClass::UnsupportedParameter => "unsupported_parameter",

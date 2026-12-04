@@ -2,6 +2,7 @@ use crate::attachments::{
     PreparedAttachmentSource, PreparedProviderMessages, attachment_bytes,
     ensure_no_unrendered_attachments, prepare_messages_for_provider_async,
 };
+use crate::failure::ResponseProtocolError;
 use crate::tools::stream::IncrementalSseDecoder;
 use crate::types::{
     ChatRequest, ChatResponse, InputContentType, InputTypeSupport, ProviderCapabilities,
@@ -269,13 +270,73 @@ struct StreamEvent {
     #[serde(default)]
     content_block: Option<StreamContentBlock>,
     #[serde(default)]
-    error: Option<StreamNativeError>,
+    error: Option<NativeErrorPayload>,
 }
 
 #[derive(Debug, Deserialize)]
-struct StreamNativeError {
+struct NativeErrorPayload {
     #[serde(default, rename = "type")]
     error_type: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+impl NativeErrorPayload {
+    fn outcome(error: Option<&Self>) -> anyhow::Error {
+        let error_type = error
+            .and_then(|error| error.error_type.as_deref())
+            .filter(|kind| !kind.trim().is_empty());
+        let has_message = error
+            .and_then(|error| error.message.as_deref())
+            .is_some_and(|text| !text.trim().is_empty());
+        match crate::failure::require_error_payload(true, error_type.is_some() || has_message) {
+            Ok(()) => crate::failure::AnthropicStreamError::from_type(error_type).into(),
+            Err(error) => error,
+        }
+    }
+}
+
+/// Inspect the typed discriminator before deserializing the success DTO.
+/// Serde checks the whole JSON document and skips unrelated fields without a value tree.
+fn decode_anthropic_envelope<T: serde::de::DeserializeOwned>(
+    data: &[u8],
+    sse_event: Option<&str>,
+    malformed: &'static str,
+) -> Result<T> {
+    #[derive(Deserialize)]
+    struct Envelope<'a> {
+        #[serde(rename = "type")]
+        event_type: Option<String>,
+        #[serde(borrow)]
+        error: Option<&'a serde_json::value::RawValue>,
+    }
+
+    if data
+        .iter()
+        .copied()
+        .find(|byte| !byte.is_ascii_whitespace())
+        != Some(b'{')
+    {
+        return Err(ResponseProtocolError(malformed).into());
+    }
+    let envelope = serde_json::from_slice::<Envelope<'_>>(data)
+        .map_err(|_| ResponseProtocolError(malformed))?;
+    let kind = envelope.event_type.as_deref();
+    if sse_event.is_some_and(|name| Some(name) != kind) {
+        return Err(ResponseProtocolError("Anthropic outer event/type conflict").into());
+    }
+    if kind == Some("error") {
+        let error = match envelope.error {
+            Some(raw) if raw.get().starts_with('{') => Some(
+                serde_json::from_str(raw.get())
+                    .map_err(|_| ResponseProtocolError("invalid Anthropic error payload"))?,
+            ),
+            Some(_) => return Err(ResponseProtocolError("invalid Anthropic error payload").into()),
+            None => None,
+        };
+        return Err(NativeErrorPayload::outcome(error.as_ref()));
+    }
+    serde_json::from_slice(data).map_err(|_| ResponseProtocolError(malformed).into())
 }
 
 #[derive(Debug, Deserialize)]
@@ -308,6 +369,17 @@ struct StreamDelta {
     /// Present on tool use deltas (`input_json_delta`).
     #[serde(default)]
     partial_json: Option<String>,
+}
+
+impl StreamDelta {
+    fn content_block_type(&self) -> Option<&'static str> {
+        match self.delta_type.as_deref() {
+            Some("text_delta") => Some("text"),
+            Some("input_json_delta") => Some("tool_use"),
+            Some("thinking_delta" | "signature_delta") => Some("thinking"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -468,8 +540,6 @@ impl AnthropicProvider {
                 .with_native_id(api_response.id.as_deref())
                 .with_reported_model(api_response.model.as_deref()),
         );
-        let usage = Some(normalized);
-
         let mut text_parts = Vec::new();
         let mut thinking_parts = Vec::new();
         let mut tool_calls = Vec::new();
@@ -491,16 +561,10 @@ impl AnthropicProvider {
                 }
                 "redacted_thinking" => {}
                 "tool_use" => {
-                    let input = require_tool_input(block.input.ok_or_else(|| {
-                        anyhow!("Anthropic tool_use input must be a JSON object")
-                    })?)?;
-                    if let (Some(id), Some(name)) = (block.id, block.name) {
-                        tool_calls.push(ProviderToolCall {
-                            id,
-                            name,
-                            arguments: serde_json::to_string(&input)?,
-                        });
-                    }
+                    tool_calls.push(
+                        decode_response_tool_use(block)
+                            .map_err(|error| crate::usage::with_error_usage(error, &normalized))?,
+                    );
                 }
                 _ => {}
             }
@@ -531,7 +595,7 @@ impl AnthropicProvider {
         Ok(ChatResponse {
             messages: Vec::new(),
             text,
-            usage,
+            usage: Some(normalized),
             termination,
             reasoning_content,
             tool_calls,
@@ -607,16 +671,19 @@ impl AnthropicProvider {
         native_request_id: Option<&str>,
     ) -> Result<ChatResponse> {
         let diagnostics = api_response.diagnostics.clone();
-        let mut response = Self::parse_response(api_response)?;
-        // Retain request opt-in state even if the server omits diagnostics.
-        response
-            .usage
-            .get_or_insert_with(Default::default)
-            .update(&cache_diagnostic_usage(comparison, diagnostics.as_ref()));
-        response
-            .usage
-            .get_or_insert_with(Default::default)
-            .request_id = crate::usage::native_id(native_request_id);
+        let record_request_usage = |usage: &mut crate::TokenUsage| {
+            // Retain request opt-in state even if the server omits diagnostics.
+            usage.update(&cache_diagnostic_usage(comparison, diagnostics.as_ref()));
+            usage.request_id = crate::usage::native_id(native_request_id);
+        };
+        let mut response = Self::parse_response(api_response).map_err(|error| {
+            let mut observed = crate::usage::error_usage(&error)
+                .cloned()
+                .unwrap_or_default();
+            record_request_usage(&mut observed);
+            crate::usage::with_error_usage(error, &observed)
+        })?;
+        record_request_usage(response.usage.get_or_insert_with(Default::default));
         if let Some(state) = response.provider_replay_state.as_mut() {
             crate::continuation::bind_prefix(
                 state,
@@ -881,6 +948,35 @@ impl AnthropicProvider {
     }
 }
 
+fn decode_response_tool_use(block: ContentBlock) -> Result<ProviderToolCall> {
+    let nonempty_identity = |value: &String| !value.trim().is_empty();
+    let id = block
+        .id
+        .filter(nonempty_identity)
+        .ok_or(ResponseProtocolError(
+            "Anthropic tool_use is missing a non-empty id",
+        ))?;
+    let name = block
+        .name
+        .filter(nonempty_identity)
+        .ok_or(ResponseProtocolError(
+            "Anthropic tool_use is missing a non-empty name",
+        ))?;
+    let input = block
+        .input
+        .filter(serde_json::Value::is_object)
+        .ok_or(ResponseProtocolError(
+            "Anthropic tool_use input must be a JSON object",
+        ))?;
+    let arguments = serde_json::to_string(&input)
+        .map_err(|_| ResponseProtocolError("could not serialize Anthropic tool_use input"))?;
+    Ok(ProviderToolCall {
+        id,
+        name,
+        arguments,
+    })
+}
+
 // ToolUseBlockParam/ToolUseBlock.input is an object. Do not expose argument
 // contents or serde diagnostics in errors from this protocol boundary.
 fn require_tool_input(input: serde_json::Value) -> Result<serde_json::Value> {
@@ -918,8 +1014,13 @@ struct PendingToolUse {
 impl PendingToolUse {
     fn finalize(self) -> Result<ProviderToolCall> {
         // Validate only the completed argument buffer, never partial_json fragments.
-        let value = parse_tool_input(self.arguments.as_str())?;
-        let arguments = serde_json::to_string(&value)?;
+        let value = parse_tool_input(self.arguments.as_str()).map_err(|_| {
+            ResponseProtocolError(
+                "Anthropic tool_use input must be valid JSON containing an object",
+            )
+        })?;
+        let arguments = serde_json::to_string(&value)
+            .map_err(|_| ResponseProtocolError("could not serialize Anthropic tool_use input"))?;
 
         Ok(ProviderToolCall {
             id: self.id,
@@ -1008,25 +1109,65 @@ impl AnthropicProvider {
                 for frame in lines {
                     let data = frame.data.as_str();
 
-                    match serde_json::from_str::<StreamEvent>(data) {
+                    match decode_anthropic_envelope::<StreamEvent>(
+                        data.as_bytes(),
+                        frame.event.as_deref(),
+                        "malformed Anthropic SSE frame",
+                    ) {
                         Ok(event) => {
-                            if event.event_type == "error"
-                                || frame.event.as_deref() == Some("error")
-                            {
-                                let error = crate::failure::AnthropicStreamError::from_type(
-                                    event
-                                        .error
-                                        .as_ref()
-                                        .and_then(|error| error.error_type.as_deref()),
-                                );
-                                let _ = tx.send(Err(error.into())).await;
-                                return;
+                            if event.event_type == "ping" {
+                                // Only the documented control envelope can be skipped.
+                                #[derive(Deserialize)]
+                                #[serde(deny_unknown_fields)]
+                                struct Ping {
+                                    #[serde(rename = "type")]
+                                    _kind: String,
+                                }
+                                if serde_json::from_str::<Ping>(data).is_err() {
+                                    let _ = tx
+                                        .send(Err(
+                                            ResponseProtocolError("invalid Anthropic ping").into()
+                                        ))
+                                        .await;
+                                    return;
+                                }
+                                continue;
                             }
-
+                            if !matches!(
+                                event.event_type.as_str(),
+                                "message_start"
+                                    | "message_delta"
+                                    | "message_stop"
+                                    | "content_block_start"
+                                    | "content_block_delta"
+                                    | "content_block_stop"
+                            ) {
+                                // Anthropic reserves future event types. Accept opaque
+                                // extensions, but never drop fields used by Messages.
+                                if event.index.is_some()
+                                    || event.message.is_some()
+                                    || event.delta.is_some()
+                                    || event.content_block.is_some()
+                                    || event.usage.is_some()
+                                    || event.error.is_some()
+                                {
+                                    let _ = tx
+                                        .send(Err(ResponseProtocolError(
+                                            "unsupported Anthropic event with semantic payload",
+                                        )
+                                        .into()))
+                                        .await;
+                                    return;
+                                }
+                                continue;
+                            }
                             if event.event_type == "message_start" {
                                 if message_started {
                                     let _ = tx
-                                        .send(Err(anyhow!("duplicate Anthropic message_start")))
+                                        .send(Err(ResponseProtocolError(
+                                            "duplicate Anthropic message_start",
+                                        )
+                                        .into()))
                                         .await;
                                     return;
                                 }
@@ -1059,9 +1200,10 @@ impl AnthropicProvider {
                             ) {
                                 let Some(index) = event.index else {
                                     let _ = tx
-                                        .send(Err(anyhow!(
-                                            "Anthropic block event is missing its index"
-                                        )))
+                                        .send(Err(ResponseProtocolError(
+                                            "Anthropic block event is missing its index",
+                                        )
+                                        .into()))
                                         .await;
                                     return;
                                 };
@@ -1076,9 +1218,10 @@ impl AnthropicProvider {
                                     };
                                 if !valid {
                                     let _ = tx
-                                        .send(Err(anyhow!(
-                                            "invalid Anthropic content block lifecycle"
-                                        )))
+                                        .send(Err(ResponseProtocolError(
+                                            "invalid Anthropic content block lifecycle",
+                                        )
+                                        .into()))
                                         .await;
                                     return;
                                 }
@@ -1086,21 +1229,29 @@ impl AnthropicProvider {
                             if event.event_type == "content_block_start" {
                                 let Some(block) = event.content_block.as_ref() else {
                                     let _ = tx
-                                        .send(Err(anyhow!(
-                                            "Anthropic block start is missing its payload"
-                                        )))
+                                        .send(Err(ResponseProtocolError(
+                                            "Anthropic block start is missing its payload",
+                                        )
+                                        .into()))
                                         .await;
                                     return;
                                 };
                                 if block.block_type == "tool_use"
-                                    && (block.id.as_deref().is_none_or(str::is_empty)
-                                        || block.name.as_deref().is_none_or(str::is_empty)
-                                        || block.input.is_none())
+                                    && (block.id.as_deref().is_none_or(|id| id.trim().is_empty())
+                                        || block
+                                            .name
+                                            .as_deref()
+                                            .is_none_or(|name| name.trim().is_empty())
+                                        || block
+                                            .input
+                                            .as_ref()
+                                            .is_none_or(|input| !input.is_object()))
                                 {
                                     let _ = tx
-                                        .send(Err(anyhow!(
-                                            "incomplete Anthropic tool block identity or input"
-                                        )))
+                                        .send(Err(ResponseProtocolError(
+                                            "incomplete Anthropic tool block identity or input",
+                                        )
+                                        .into()))
                                         .await;
                                     return;
                                 }
@@ -1109,62 +1260,80 @@ impl AnthropicProvider {
                             if event.event_type == "content_block_delta" {
                                 let Some(delta) = event.delta.as_ref() else {
                                     let _ = tx
-                                        .send(Err(anyhow!(
-                                            "Anthropic block delta is missing its payload"
-                                        )))
+                                        .send(Err(ResponseProtocolError(
+                                            "Anthropic block delta is missing its payload",
+                                        )
+                                        .into()))
                                         .await;
                                     return;
                                 };
                                 let block_type =
                                     block_types.get(&event.index.unwrap()).map(String::as_str);
-                                if delta.delta_type.is_none() {
+                                let Some(delta_type) = delta.delta_type.as_deref() else {
                                     let _ = tx
-                                        .send(Err(anyhow!(
-                                            "Anthropic block delta is missing its type"
-                                        )))
+                                        .send(Err(ResponseProtocolError(
+                                            "Anthropic block delta is missing its type",
+                                        )
+                                        .into()))
                                         .await;
                                     return;
-                                }
-                                let expected = match delta.delta_type.as_deref() {
-                                    Some("text_delta") => Some("text"),
-                                    Some("input_json_delta") => Some("tool_use"),
-                                    Some("thinking_delta" | "signature_delta") => Some("thinking"),
-                                    _ => None,
                                 };
+                                let expected = delta.content_block_type();
                                 if !matches!(
                                     block_type,
                                     Some("text" | "tool_use" | "thinking" | "redacted_thinking")
                                 ) {
                                     continue;
                                 }
-                                let missing_payload = match delta.delta_type.as_deref() {
-                                    Some("text_delta") => delta.text.is_none(),
-                                    Some("input_json_delta") => delta.partial_json.is_none(),
-                                    Some("thinking_delta") => delta.thinking.is_none(),
-                                    Some("signature_delta") => delta.signature.is_none(),
-                                    _ => false,
-                                };
-                                if missing_payload || (expected.is_some() && expected != block_type)
+                                let matches_fields = delta.text.is_some()
+                                    == (delta_type == "text_delta")
+                                    && delta.partial_json.is_some()
+                                        == (delta_type == "input_json_delta")
+                                    && delta.thinking.is_some() == (delta_type == "thinking_delta")
+                                    && delta.signature.is_some()
+                                        == (delta_type == "signature_delta")
+                                    && delta.stop_reason.is_none();
+                                if !matches_fields || (expected.is_some() && expected != block_type)
                                 {
                                     let _ = tx
-                                        .send(Err(anyhow!(
-                                            "Anthropic delta contradicts its block type"
-                                        )))
+                                        .send(Err(ResponseProtocolError(
+                                            "Anthropic block delta has incompatible type or payload",
+                                        )
+                                        .into()))
                                         .await;
                                     return;
                                 }
-                                // Future delta types are ignored rather than interpreted as executable data.
                                 if expected.is_none() {
                                     continue;
                                 }
                             }
                             if event.event_type == "message_delta" {
-                                if !message_started
-                                    || !active_blocks.is_empty()
-                                    || event.delta.is_none()
+                                let Some(delta) = event
+                                    .delta
+                                    .as_ref()
+                                    .filter(|_| message_started && active_blocks.is_empty())
+                                else {
+                                    let _ = tx
+                                        .send(Err(ResponseProtocolError(
+                                            "invalid Anthropic message delta phase",
+                                        )
+                                        .into()))
+                                        .await;
+                                    return;
+                                };
+                                if delta.content_block_type().is_some()
+                                    || event.index.is_some()
+                                    || event.content_block.is_some()
+                                    || delta.text.is_some()
+                                    || delta.thinking.is_some()
+                                    || delta.signature.is_some()
+                                    || delta.partial_json.is_some()
                                 {
                                     let _ = tx
-                                        .send(Err(anyhow!("invalid Anthropic message delta phase")))
+                                        .send(Err(ResponseProtocolError(
+                                            "Anthropic message delta contains content block data",
+                                        )
+                                        .into()))
                                         .await;
                                     return;
                                 }
@@ -1190,7 +1359,12 @@ impl AnthropicProvider {
                                     || !message_delta_started
                                     || !active_blocks.is_empty()
                                 {
-                                    let _ = tx.send(Err(crate::failure::ProviderStreamIncomplete::EofWithoutTerminalMarker.into())).await;
+                                    let _ = tx
+                                        .send(Err(ResponseProtocolError(
+                                            "Anthropic message_stop arrived before message phases and content blocks completed",
+                                        )
+                                        .into()))
+                                        .await;
                                     return;
                                 }
 
@@ -1278,9 +1452,10 @@ impl AnthropicProvider {
                                         .is_some_and(|previous| previous != reason)
                                     {
                                         let _ = tx
-                                            .send(Err(anyhow!(
-                                                "contradictory Anthropic stop reason"
-                                            )))
+                                            .send(Err(ResponseProtocolError(
+                                                "contradictory Anthropic stop reason",
+                                            )
+                                            .into()))
                                             .await;
                                         return;
                                     }
@@ -1444,14 +1619,8 @@ impl AnthropicProvider {
                                 }
                             }
                         }
-                        Err(_) => {
-                            if tx
-                                .send(Err(anyhow!("malformed Anthropic SSE frame")))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
+                        Err(error) => {
+                            let _ = tx.send(Err(error)).await;
                             return;
                         }
                     }
@@ -1505,6 +1674,10 @@ impl crate::traits::Provider for AnthropicProvider {
         }
     }
 
+    fn supports_non_stream_recovery(&self) -> bool {
+        true
+    }
+
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
         let request = crate::tools::policy::prepare_request(self.name(), request)?;
         let mut prepared = prepare_messages_for_provider_async(
@@ -1549,12 +1722,21 @@ impl crate::traits::Provider for AnthropicProvider {
                 .get("request-id")
                 .and_then(|v| v.to_str().ok()),
         );
-        let api_response: ApiChatResponse = crate::http::read_response_json_bounded(
+        let body = crate::http::read_response_bytes_bounded(
             response,
-            Default::default(),
+            crate::types::ProviderResponseLimits::default().max_transport_bytes,
             "provider_response",
         )
         .await?;
+        let api_response =
+            decode_anthropic_envelope(&body, None, "provider response body was not valid JSON")
+                .map_err(|error| match native_request_id.as_deref() {
+                    Some(id) => {
+                        let usage = TokenUsage::default().with_request_id(Some(id));
+                        crate::usage::with_error_usage(error, &usage)
+                    }
+                    None => error,
+                })?;
         self.finish_native_response(
             api_response,
             &request.model,

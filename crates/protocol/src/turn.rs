@@ -4846,6 +4846,7 @@ pub enum ProviderFailureClass {
     MaxOutputTokens,
     StreamStall,
     StreamTruncated,
+    ResponseProtocol,
     EmptyResponse,
     ProviderRejected,
     UnsupportedParameter,

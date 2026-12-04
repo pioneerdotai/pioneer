@@ -4,10 +4,11 @@
 use crate::types::ProviderFailureClassification;
 use pioneer_protocol::{ProviderFailureClass, ProviderFailureStage};
 
-/// Confirmed protocol completion failure, detected by a stream decoder.
+/// Confirmed interruption or missing completion of a provider stream.
 /// This contains no response, endpoint or provider-controlled detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderStreamIncomplete {
+    BodyInterrupted,
     EofWithoutTerminalMarker,
     DoneWithoutFinishReason,
 }
@@ -15,6 +16,7 @@ pub enum ProviderStreamIncomplete {
 impl std::fmt::Display for ProviderStreamIncomplete {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::BodyInterrupted => "provider stream body was interrupted",
             Self::EofWithoutTerminalMarker => "provider stream ended before a terminal marker",
             Self::DoneWithoutFinishReason => "provider stream ended without a finish_reason",
         })
@@ -101,13 +103,13 @@ pub fn classify_stream_error(error: &anyhow::Error) -> Option<ProviderFailureCla
     }
     if let Some(native) = error
         .chain()
-        .find_map(|cause| cause.downcast_ref::<NativeChatStreamError>())
+        .find_map(|cause| cause.downcast_ref::<ClassifiedNativeChatError>())
     {
         return Some(ProviderFailureClassification::new(native.class));
     }
     if let Some(native) = error
         .chain()
-        .find_map(|cause| cause.downcast_ref::<NativeStreamStatusError>())
+        .find_map(|cause| cause.downcast_ref::<NativeResponseStatusError>())
     {
         return Some(ProviderFailureClassification::new(match native.status {
             Some(429) => ProviderFailureClass::RateLimit,
@@ -116,20 +118,118 @@ pub fn classify_stream_error(error: &anyhow::Error) -> Option<ProviderFailureCla
             _ => ProviderFailureClass::ProviderRejected,
         }));
     }
-    provider_stream_incomplete(error)
-        .map(|_| ProviderFailureClassification::new(ProviderFailureClass::StreamTruncated))
+    if provider_stream_incomplete(error).is_some() {
+        return Some(ProviderFailureClassification::new(
+            ProviderFailureClass::StreamTruncated,
+        ));
+    }
+    error
+        .downcast_ref::<ResponseProtocolError>()
+        .map(|_| ProviderFailureClassification::new(ProviderFailureClass::ResponseProtocol))
+}
+
+/// Carries a local diagnostic without retaining arbitrary wire content.
+#[derive(Debug)]
+pub(crate) struct ResponseProtocolError(pub(crate) &'static str);
+
+impl std::fmt::Display for ResponseProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for ResponseProtocolError {}
+
+pub(crate) fn require_error_payload(is_error: bool, has_error: bool) -> anyhow::Result<()> {
+    if is_error && !has_error {
+        return Err(
+            ResponseProtocolError("provider error event is missing its error payload").into(),
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct NativeChatError {
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    code: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default, rename = "type")]
+    error_type: Option<String>,
+}
+
+impl NativeChatError {
+    pub(crate) fn into_error(self) -> anyhow::Error {
+        // Codes are scalar hints. A nonstandard object or array should
+        // neither expand into a JSON tree nor supply classification text.
+        let code = self.code.as_deref().and_then(|code| {
+            let code = code.get();
+            if code.starts_with('"') {
+                serde_json::from_str::<String>(code).ok()
+            } else if code.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+                Some(code.to_owned())
+            } else {
+                None
+            }
+        });
+        let native_status = code.as_deref().and_then(|code| code.parse().ok());
+        let mut parts = Vec::new();
+        if let Some(message) = self.message.filter(|message| !message.trim().is_empty()) {
+            parts.push(message);
+        }
+        if let Some(error_type) = self
+            .error_type
+            .filter(|error_type| !error_type.trim().is_empty())
+        {
+            parts.push(format!("type={error_type}"));
+        }
+        if let Some(code) = code.filter(|code| !code.trim().is_empty()) {
+            parts.push(format!("code={code}"));
+        }
+        match require_error_payload(true, !parts.is_empty()) {
+            Ok(()) => native_chat_error(&parts.join(", "), native_status),
+            Err(error) => error,
+        }
+    }
+}
+
+pub(crate) fn require_buffered_chat_error_payload(
+    event_type: Option<&str>,
+    object: Option<&str>,
+    has_error: bool,
+) -> anyhow::Result<()> {
+    require_error_payload(
+        event_type == Some("error") || object == Some("error"),
+        has_error,
+    )
+}
+
+pub(crate) fn buffered_chat_choices<T: serde::de::DeserializeOwned>(
+    event_type: Option<&str>,
+    object: Option<&str>,
+    error: Option<NativeChatError>,
+    choices: crate::tools::parse::DeferredResponseField<Option<Vec<T>>>,
+) -> anyhow::Result<Vec<T>> {
+    require_buffered_chat_error_payload(event_type, object, error.is_some())?;
+    if let Some(error) = error {
+        return Err(error.into_error());
+    }
+    choices
+        .decode()?
+        .ok_or_else(|| ResponseProtocolError("Chat Completions response is missing choices").into())
 }
 
 /// Classify native Chat error details once, then discard all provider-controlled
 /// text. Numeric event codes are classification hints, never HTTP status metadata.
-pub(crate) fn native_chat_stream_error(detail: &str, native_status: Option<u16>) -> anyhow::Error {
+fn native_chat_error(detail: &str, native_status: Option<u16>) -> anyhow::Error {
     let class = classify_provider_failure_class(
         &detail.to_ascii_lowercase(),
         ProviderFailureStage::Connect,
         native_status.filter(|status| (100..600).contains(status)),
         None,
     );
-    NativeChatStreamError {
+    ClassifiedNativeChatError {
         class: if class == ProviderFailureClass::Unknown {
             ProviderFailureClass::ProviderRejected
         } else {
@@ -140,25 +240,25 @@ pub(crate) fn native_chat_stream_error(detail: &str, native_status: Option<u16>)
 }
 
 #[derive(Debug)]
-struct NativeChatStreamError {
+struct ClassifiedNativeChatError {
     class: ProviderFailureClass,
 }
-impl std::fmt::Display for NativeChatStreamError {
+impl std::fmt::Display for ClassifiedNativeChatError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Chat Completions stream failed ({:?})", self.class)
+        write!(f, "Chat Completions request failed ({:?})", self.class)
     }
 }
-impl std::error::Error for NativeChatStreamError {}
+impl std::error::Error for ClassifiedNativeChatError {}
 
 /// Numeric native status, without raw provider text or payloads. This is an
-/// event outcome, not the status of the already accepted HTTP response.
+/// native outcome, not the status of the already accepted HTTP response.
 #[derive(Debug)]
-pub(crate) struct NativeStreamStatusError {
+pub(crate) struct NativeResponseStatusError {
     protocol: &'static str,
     status: Option<u16>,
 }
 
-impl NativeStreamStatusError {
+impl NativeResponseStatusError {
     pub(crate) fn new(protocol: &'static str, status: Option<u16>) -> Self {
         Self {
             protocol,
@@ -167,9 +267,9 @@ impl NativeStreamStatusError {
     }
 }
 
-impl std::fmt::Display for NativeStreamStatusError {
+impl std::fmt::Display for NativeResponseStatusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} stream failed", self.protocol)?;
+        write!(f, "{} response failed", self.protocol)?;
         if let Some(status) = self.status {
             write!(f, " (native status {status})")?;
         }
@@ -177,7 +277,7 @@ impl std::fmt::Display for NativeStreamStatusError {
     }
 }
 
-impl std::error::Error for NativeStreamStatusError {}
+impl std::error::Error for NativeResponseStatusError {}
 
 /// Endpoint redaction retains only this safe typed source, never the raw error.
 pub fn provider_stream_incomplete(error: &anyhow::Error) -> Option<ProviderStreamIncomplete> {
@@ -504,7 +604,7 @@ mod native_stream_privacy_tests {
         assert!(classification.provider_code.is_none());
         assert!(classification.http_status.is_none());
         assert!(!format!("{error:?}").contains("secret"));
-        let chat = native_chat_stream_error("unrecognized private payload", None);
+        let chat = native_chat_error("unrecognized private payload", None);
         assert_eq!(
             classify_stream_error(&chat).unwrap().class,
             ProviderFailureClass::ProviderRejected

@@ -168,6 +168,12 @@ pub trait Provider: Send + Sync {
             .await
     }
 
+    /// Whether this adapter can repeat the same model request without streaming.
+    /// The caller still owns replay safety and the retry budget.
+    fn supports_non_stream_recovery(&self) -> bool {
+        false
+    }
+
     /// Send a chat request and receive the complete response.
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse>;
 

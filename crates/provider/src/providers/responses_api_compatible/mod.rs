@@ -158,7 +158,7 @@ impl SafeError {
         } else if crate::failure::provider_stream_incomplete(&error).is_some() {
             Class::StreamTruncated
         } else {
-            Class::MalformedProviderRequest
+            Class::ResponseProtocol
         };
         let mut facts = ProviderFailureClassification::new(class);
         if !preserve_source {
@@ -597,6 +597,12 @@ impl ResponsesApiCompatibleProvider {
                         }
                         tokio::task::consume_budget().await;
                         if event.data.trim() == "[DONE]" {
+                            if let Err(error) = event.validate_done_event_name() {
+                                return Err(SafeError::with_response(
+                                    SafeError::protocol(error),
+                                    event.data.as_bytes(),
+                                ));
+                            }
                             return Err(
                                 crate::failure::ProviderStreamIncomplete::EofWithoutTerminalMarker
                                     .into(),
@@ -714,6 +720,10 @@ impl Provider for ResponsesApiCompatibleProvider {
         )
         .await
     }
+    fn supports_non_stream_recovery(&self) -> bool {
+        true
+    }
+
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
         let prepared = self.prepare(request, &self.capabilities()).await?;
         self.execute_chat(prepared).await

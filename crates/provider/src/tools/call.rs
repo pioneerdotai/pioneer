@@ -1,5 +1,6 @@
+use crate::failure::ResponseProtocolError;
 use crate::types::{ProviderResponseLimits, ProviderResponseTooLarge, ProviderToolCall};
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -132,10 +133,9 @@ impl StreamToolCallAccumulator {
         std::mem::take(&mut self.pending)
             .into_iter()
             .map(|(index, partial)| {
-                let name = partial
-                    .name
-                    .filter(|name| !name.trim().is_empty())
-                    .with_context(|| format!("provider tool call {index} is missing its name"))?;
+                let name = partial.name.filter(|name| !name.trim().is_empty()).ok_or(
+                    ResponseProtocolError("provider tool call is missing its name"),
+                )?;
                 Ok(ProviderToolCall {
                     id: partial.id.unwrap_or_else(|| format!("call_{}", index + 1)),
                     name,
@@ -147,15 +147,12 @@ impl StreamToolCallAccumulator {
 }
 
 fn normalize_arguments(arguments: String) -> Result<String> {
-    if arguments.trim().is_empty() {
-        bail!("provider tool call is missing arguments");
-    }
-
-    match serde_json::from_str::<Value>(arguments.as_str()) {
-        Ok(value) => serde_json::to_string(&value)
-            .context("provider tool call arguments cannot be serialized"),
-        Err(error) => Err(error).context("provider tool call arguments are incomplete or invalid"),
-    }
+    let value = serde_json::from_str::<Value>(&arguments).map_err(|_| {
+        ResponseProtocolError("provider tool call arguments are incomplete or invalid")
+    })?;
+    serde_json::to_string(&value).map_err(|_| {
+        ResponseProtocolError("provider tool call arguments cannot be serialized").into()
+    })
 }
 
 fn deserialize_argument_fragment<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
