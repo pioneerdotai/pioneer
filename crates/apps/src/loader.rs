@@ -1,5 +1,6 @@
 //! App-only preparation over shared component primitives. No vendor discovery.
 use super::{AppManifest, ManifestError, SelectionPlan, canonical_package_path as path};
+use pioneer_app_contract::metadata::ReleaseMetadata;
 use pioneer_observability::app_startup::measure;
 use pioneer_packages::package_mcp::{PackageRootKind, load_mcp, validate_snapshot_paths_for};
 use pioneer_packages::{Boundary, ComponentPlan, Diagnostic, Entry, Snapshot};
@@ -34,49 +35,34 @@ pub fn capture_release(
         .file("app.json")
         .ok_or_else(|| ManifestError::new("missing_manifest", "app.json"))?;
     let manifest = measure("app.parse_manifest", || AppManifest::parse(manifest_bytes))?;
-    let document = manifest.document();
-    let mut retain = std::collections::BTreeSet::from(["app.json".to_owned()]);
-    retain.extend(manifest.locales().values().cloned());
-    for reference in [
-        document.get("icon"),
-        document.get("composerIcon"),
-        document["developer"].get("logo"),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for theme in ["light", "dark"] {
-            retain.insert(path(
-                reference[theme].as_str().expect("validated path"),
-                "image",
-            )?);
-        }
-    }
-    if let Some(config) = document["mcp"]["config"].as_str() {
-        retain.insert(path(config, "app.json/mcp/config")?);
-    }
-    let skills = document["skills"]
-        .as_str()
-        .map(|directory| path(directory, "app.json/skills").map(|key| format!("{key}/")))
-        .transpose()?;
-    let snapshot = Snapshot::capture_file_backed(
-        root,
-        limits,
-        |key| {
-            retain.contains(key)
-                || skills.as_ref().is_some_and(|prefix| {
-                    key.strip_prefix(prefix)
-                        .and_then(|relative| relative.split_once('/'))
-                        .is_some_and(|(_, file)| file == "SKILL.md")
-                })
-        },
-        cancelled,
-    )?;
+    let metadata = ReleaseMetadata::from_document(manifest.document())?;
+    let snapshot =
+        Snapshot::capture_file_backed(root, limits, |key| metadata.retains(key), cancelled)?;
     anyhow::ensure!(
         snapshot.file("app.json") == Some(manifest_bytes),
         "source_changed"
     );
     Ok(snapshot)
+}
+
+/// Enforce the file-backed metadata budget on an in-memory archive index.
+pub fn validate_indexed_release_metadata(snapshot: &Snapshot) -> anyhow::Result<()> {
+    let manifest = AppManifest::parse(
+        snapshot
+            .file("app.json")
+            .ok_or_else(|| ManifestError::new("missing_manifest", "app.json"))?,
+    )?;
+    ReleaseMetadata::from_document(manifest.document())?
+        .validate_sizes(
+            snapshot
+                .entries()
+                .iter()
+                .filter_map(|(key, entry)| match entry {
+                    Entry::File { bytes, .. } => Some((key.as_str(), bytes.len() as u64)),
+                    _ => None,
+                }),
+        )
+        .map_err(anyhow::Error::msg)
 }
 
 pub fn load(snapshot: &Snapshot) -> Result<LoadedAppPackage, ManifestError> {

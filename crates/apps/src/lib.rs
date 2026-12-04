@@ -12,6 +12,7 @@ pub use loader::load_source;
 pub use loader::{
     LoadedAppPackage, capture_release, load, load_for_architecture,
     load_for_architecture_cancellable, select_registry_release, select_release,
+    validate_indexed_release_metadata,
 };
 
 /// App delivery includes prebuilt backend libraries, independently of Skill limits.

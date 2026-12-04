@@ -552,8 +552,10 @@ fn visit(
                     // Preserve the previous App metadata envelope while allowing
                     // substantially larger uninterpreted payloads.
                     anyhow::ensure!(
-                        size <= 64 * 1024 * 1024
-                            && backing.retained_bytes.saturating_add(size) <= 256 * 1024 * 1024,
+                        pioneer_app_contract::metadata::fits_budget(
+                            backing.retained_bytes as u64,
+                            size as u64
+                        ),
                         "package_metadata_limit"
                     );
                 }

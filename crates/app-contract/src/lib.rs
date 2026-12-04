@@ -2,6 +2,7 @@
 pub mod archive;
 mod json;
 mod manifest;
+pub mod metadata;
 pub mod runtime;
 mod selection;
 

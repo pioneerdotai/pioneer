@@ -357,7 +357,12 @@ async fn load_uploaded_plugin(
                 "plugins.upload_purpose_mismatch"
             );
             let snapshot = match source.archive_snapshot.take() {
-                Some(snapshot) => snapshot,
+                Some(snapshot) => {
+                    if kind == PackageKind::App {
+                        pioneer_apps::validate_indexed_release_metadata(&snapshot)?;
+                    }
+                    snapshot
+                }
                 None => capture_package(&source.source_dir, source.package_limits, kind, || {
                     cancellation.is_cancelled()
                 })?,

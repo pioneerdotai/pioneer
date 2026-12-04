@@ -27,6 +27,19 @@ pub fn normalize_path(path: &[u8]) -> Result<String, &'static str> {
     Ok(parts.join("/"))
 }
 
+/// The package owner must be able to enumerate/traverse directories and
+/// read files during full-tree capture and after publication.
+pub fn validate_mode(kind: crate::EntryKind, mode: u32) -> Result<(), &'static str> {
+    let required = match kind {
+        crate::EntryKind::Directory => 0o500,
+        crate::EntryKind::File => 0o400,
+    };
+    if mode & required != required {
+        return Err("app archive entry lacks required owner access");
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct ArchivePaths(HashMap<String, String>);
 
@@ -61,6 +74,16 @@ impl ArchivePaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archived_owner_can_read_files_and_walk_directories() {
+        use crate::EntryKind::{Directory, File};
+        assert!(validate_mode(Directory, 0o500).is_ok());
+        assert!(validate_mode(Directory, 0o400).is_err());
+        assert!(validate_mode(Directory, 0o100).is_err());
+        assert!(validate_mode(File, 0o400).is_ok());
+        assert!(validate_mode(File, 0o004).is_err());
+    }
 
     #[test]
     fn component_limit_includes_wrapper_and_counts_utf8_bytes() {

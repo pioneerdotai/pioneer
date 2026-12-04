@@ -2,7 +2,9 @@ use super::*;
 use crate::message::skills::*;
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::{GzDecoder, MultiGzDecoder};
-use pioneer_app_contract::archive::{ArchivePaths, IMPLICIT_DIRECTORY_MODE, normalize_path};
+use pioneer_app_contract::archive::{
+    ArchivePaths, IMPLICIT_DIRECTORY_MODE, normalize_path, validate_mode,
+};
 use pioneer_crud::SkillUploadSessionRecord;
 use pioneer_observability::app_startup::{TimedIo, measure, measure_bytes, profile};
 use pioneer_protocol::{
@@ -2138,11 +2140,13 @@ fn extract_archive_with_purpose_cancellable(
                 if app_depth.is_some() {
                     io::copy(&mut entry, &mut io::sink())?;
                 }
+                let mode = entry.header().mode().unwrap_or(IMPLICIT_DIRECTORY_MODE) & 0o777;
+                if app_depth.is_some() {
+                    validate_mode(pioneer_app_contract::EntryKind::Directory, mode)
+                        .map_err(anyhow::Error::msg)?;
+                }
                 if plugin {
-                    directory_modes.push((
-                        target_path.clone(),
-                        entry.header().mode().unwrap_or(IMPLICIT_DIRECTORY_MODE) & 0o777,
-                    ));
+                    directory_modes.push((target_path.clone(), mode));
                 }
                 create_archive_directory(
                     &target_path,
@@ -2162,11 +2166,7 @@ fn extract_archive_with_purpose_cancellable(
                             None,
                         )?;
                     }
-                    index.directory(
-                        &target_path,
-                        relative,
-                        Some(entry.header().mode().unwrap_or(IMPLICIT_DIRECTORY_MODE) & 0o777),
-                    )?;
+                    index.directory(&target_path, relative, Some(mode))?;
                 }
                 continue;
             }
@@ -2178,6 +2178,11 @@ fn extract_archive_with_purpose_cancellable(
                 );
             }
 
+            let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
+            if app_depth.is_some() {
+                validate_mode(pioneer_app_contract::EntryKind::File, mode)
+                    .map_err(anyhow::Error::msg)?;
+            }
             let file_size = usize::try_from(entry.size()).unwrap_or(usize::MAX);
             if file_size > max_file_bytes {
                 bail!(
@@ -2216,7 +2221,6 @@ fn extract_archive_with_purpose_cancellable(
             })
             .with_context(|| format!("failed to create `{}`", target_path.display()))?;
             let mut output = TimedIo(output, "archive.write_payload");
-            let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
             measure("archive.copy_payload", || -> Result<u64> {
                 let reader = super::preparation_reader(&mut entry, cancellation);
                 if let Some(index) = index.as_mut() {
@@ -2263,11 +2267,14 @@ fn extract_archive_with_purpose_cancellable(
                 } else {
                     0o644
                 };
-                let _ = measure("archive.file_permissions", || {
+                let permissions_result = measure("archive.file_permissions", || {
                     output
                         .0
                         .set_permissions(fs::Permissions::from_mode(permissions))
                 });
+                if app_depth.is_some() {
+                    permissions_result?;
+                }
             }
             // App files are created exclusively inside verified directories in
             // the private staging tree. Other upload kinds still open by path.
