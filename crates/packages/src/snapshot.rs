@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use pioneer_app_contract::digest::TreeDigest;
 use pioneer_observability::app_startup::{measure, measure_bytes};
 use ring::digest::{self, Context as Sha256};
 use std::{
@@ -8,12 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SelectionKind {
-    File,
-    Directory,
-    FileOrDirectory,
-}
+pub use pioneer_app_contract::SelectionKind;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -206,6 +202,17 @@ impl Snapshot {
                 entries.remove(&key);
             }
         }
+        self.with_entries(entries)
+    }
+
+    pub fn retaining_entries(mut self, keep: impl Fn(&str, &Entry) -> bool) -> Self {
+        self.entries.retain(|path, entry| keep(path, entry));
+        self.file_backing
+            .retain(|path, _| self.entries.contains_key(path));
+        self
+    }
+
+    fn with_entries(&self, entries: BTreeMap<String, Entry>) -> Result<Self> {
         let mut selected = Self::from_entries(entries, self.limits)?;
         selected.root_mode = self.root_mode;
         selected.file_backing = self
@@ -336,36 +343,27 @@ impl Snapshot {
         entries: impl Iterator<Item = (&'a str, &'a str, &'a Entry)>,
         cancelled: &impl Fn() -> bool,
     ) -> Result<String> {
-        let mut hash = Sha256::new(&digest::SHA256);
-        hash.update(b"pioneer-plugin-tree-v1\0");
+        let mut hash = TreeDigest::default();
         for (name, key, entry) in entries {
             anyhow::ensure!(!cancelled(), "cancelled");
-            hash.update(&(name.len() as u64).to_le_bytes());
-            hash.update(name.as_bytes());
             match entry {
-                Entry::Directory { mode } => {
-                    hash.update(b"d");
-                    hash.update(&mode.to_le_bytes());
-                }
+                Entry::Directory { mode } => hash.entry(name, b'd', Some(*mode)),
                 Entry::File { bytes, mode } => {
-                    hash.update(b"f");
-                    hash.update(&mode.to_le_bytes());
+                    hash.entry(name, b'f', Some(*mode));
                     let len = self
                         .file_backing
                         .get(key)
                         .map_or(bytes.len() as u64, |file| file.metadata.len());
-                    hash.update(&len.to_le_bytes());
+                    hash.file_len(len);
                     self.stream_file(key, cancelled, |chunk| {
-                        measure_bytes("digest.tree_sha256", chunk.len(), || hash.update(chunk));
+                        measure_bytes("digest.tree_sha256", chunk.len(), || hash.file_bytes(chunk));
                         Ok(())
                     })?;
                 }
-                Entry::Denied => hash.update(b"x"),
+                Entry::Denied => hash.entry(name, b'x', None),
             }
         }
-        Ok(measure("digest.tree_sha256", || {
-            hex::encode(hash.finish().as_ref())
-        }))
+        Ok(measure("digest.tree_sha256", || hash.finish()))
     }
 }
 

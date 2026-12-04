@@ -1,158 +1,44 @@
-use super::{AppManifest, ManifestError, manifest::path};
+use super::{AppManifest, ManifestError, canonical_package_path as path};
+use pioneer_app_contract::{EntryKind, SelectionPlan as ContractPlan};
 use pioneer_observability::app_startup::measure;
 use pioneer_packages::{Entry, Limits, Snapshot};
-use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
 pub use pioneer_packages::SelectionKind;
+
 #[derive(Debug, Clone)]
-pub struct SelectionPlan {
-    entries: BTreeMap<String, SelectionKind>,
-}
+pub struct SelectionPlan(ContractPlan);
+
 impl SelectionPlan {
     pub fn from_manifest(manifest: &AppManifest) -> Result<Self, ManifestError> {
-        Self::plan(manifest, true)
+        ContractPlan::from_manifest(manifest).map(Self)
     }
 
-    /// Authoring inputs exclude the managed runtime and release payloads.
-    /// Paths also declared as component inputs remain selected.
     pub fn for_source(manifest: &AppManifest) -> Result<Self, ManifestError> {
-        Self::plan(manifest, false)
+        ContractPlan::for_source(manifest).map(Self)
     }
 
-    fn plan(manifest: &AppManifest, release: bool) -> Result<Self, ManifestError> {
-        let mut entries = BTreeMap::from([("app.json".into(), SelectionKind::File)]);
-        let mut add = |value: &Value, field: &str, kind| -> Result<(), ManifestError> {
-            let p = path(value.as_str().expect("validated path"), field)?;
-            if let Some(old) = entries.get(&p) {
-                if *old != kind
-                    && *old != SelectionKind::FileOrDirectory
-                    && kind != SelectionKind::FileOrDirectory
-                {
-                    return Err(ManifestError::new("conflicting_path_kind", field));
-                }
-                if kind == SelectionKind::FileOrDirectory {
-                    return Ok(());
-                }
-            }
-            entries.insert(p, kind);
-            Ok(())
-        };
-        let m = manifest.document();
-        for (value, field) in [
-            (m.get("icon"), "icon"),
-            (m.get("composerIcon"), "composerIcon"),
-            (m["developer"].get("logo"), "developer/logo"),
-        ] {
-            if let Some(value) = value {
-                for theme in ["light", "dark"] {
-                    add(
-                        &value[theme],
-                        &format!("app.json/{field}/{theme}"),
-                        SelectionKind::File,
-                    )?;
-                }
-            }
-        }
-        if let Some(v) = m.get("skills") {
-            add(v, "app.json/skills", SelectionKind::Directory)?;
-        }
-        if let Some(v) = m.get("mcp") {
-            add(&v["config"], "app.json/mcp/config", SelectionKind::File)?;
-            if let Some(include) = v.get("include").and_then(Value::as_array) {
-                for (i, v) in include.iter().enumerate() {
-                    add(
-                        v,
-                        &format!("app.json/mcp/include/{i}"),
-                        SelectionKind::FileOrDirectory,
-                    )?;
-                }
-            }
-        }
-        for (locale, p) in manifest.locales() {
-            add(
-                &Value::String(p.clone()),
-                &format!("app.json/locales/{locale}"),
-                SelectionKind::File,
-            )?;
-        }
-        if let Some(runtime) = manifest.runtime().filter(|_| release) {
-            add(
-                &Value::String(runtime.cwd.clone()),
-                "app.json/runtime/cwd",
-                SelectionKind::Directory,
-            )?;
-            for artifact in runtime.artifacts.values() {
-                add(
-                    &Value::String(artifact.path.clone()),
-                    "app.json/runtime/artifacts/path",
-                    SelectionKind::Directory,
-                )?;
-            }
-        }
-        Ok(Self { entries })
-    }
     pub fn entries(&self) -> &BTreeMap<String, SelectionKind> {
-        &self.entries
+        self.0.entries()
     }
-    /// Independent validation of immutable archive entries, after bounded extraction.
-    /// A caller must still validate images and native component documents before install.
+
     pub fn validate_snapshot(&self, snapshot: &Snapshot) -> Result<(), ManifestError> {
-        for (p, kind) in &self.entries {
-            let valid = matches!(
-                (kind, snapshot.entries().get(p)),
-                (SelectionKind::File, Some(Entry::File { .. }))
-                    | (SelectionKind::Directory, Some(Entry::Directory { .. }))
-                    | (
-                        SelectionKind::FileOrDirectory,
-                        Some(Entry::File { .. } | Entry::Directory { .. })
-                    )
-            );
-            if !valid {
-                return Err(ManifestError::new("selected_path_kind", p));
-            }
-        }
-        for (p, entry) in snapshot.entries() {
-            if matches!(entry, Entry::Denied) {
-                return Err(ManifestError::new("denied_entry", p));
-            }
-            let allowed = self.entries.iter().any(|(selected, _)| {
-                p == selected
-                    || (matches!(
-                        snapshot.entries().get(selected),
-                        Some(Entry::Directory { .. })
-                    ) && p.starts_with(&format!("{selected}/")))
-                    || (matches!(entry, Entry::Directory { .. })
-                        && selected.starts_with(&format!("{p}/")))
-            });
-            if !allowed {
-                return Err(ManifestError::new("unselected_entry", p));
+        self.0
+            .validate_required(|path| snapshot.entries().get(path).and_then(entry_kind))?;
+        for (path, entry) in snapshot.entries() {
+            let kind = entry_kind(entry).ok_or_else(|| ManifestError::new("denied_entry", path))?;
+            if !self.0.selects(path, kind) {
+                return Err(ManifestError::new("unselected_entry", path));
             }
         }
         Ok(())
     }
-    /// Parse the captured manifest again: a caller-provided plan is never authority.
+
     pub fn validate_package(snapshot: &Snapshot) -> Result<AppManifest, ManifestError> {
-        let manifest = AppManifest::parse(
-            snapshot
-                .file("app.json")
-                .ok_or_else(|| ManifestError::new("missing_manifest", "app.json"))?,
-        )?;
-        Self::from_manifest(&manifest)?.validate_snapshot(snapshot)?;
-        manifest.load_localizations(|p| snapshot.file(p))?;
-        if let Some(runtime) = manifest.runtime() {
-            runtime.validate_executable(snapshot, None)?;
-            for artifact in runtime.artifacts.values() {
-                let key = path(&artifact.path, "app.json/runtime/artifacts/path")?;
-                if snapshot.checked_member_digest(&key).as_ref().ok() != Some(&artifact.sha256) {
-                    return Err(ManifestError::new("artifact_checksum_mismatch", &key));
-                }
-            }
-        }
-        Ok(manifest)
+        Self::validate_release(snapshot, None, || false)
     }
-    /// Validate the installed guest payload. Excluded variants are not required
-    /// or admitted; portable packages keep their one common cwd tree.
+
+    /// Validate the installed guest payload. Excluded variants are not admitted.
     pub fn validate_package_for_architecture(
         snapshot: &Snapshot,
         architecture: &str,
@@ -165,34 +51,33 @@ impl SelectionPlan {
         architecture: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<AppManifest, ManifestError> {
-        let manifest = AppManifest::parse(
-            snapshot
-                .file("app.json")
-                .ok_or_else(|| ManifestError::new("missing_manifest", "app.json"))?,
-        )?;
-        let mut plan = Self::from_manifest(&manifest)?;
-        if let Some(runtime) = manifest.runtime() {
-            runtime.artifact(architecture)?;
-            runtime.validate_executable(snapshot, Some(architecture))?;
-            for (arch, artifact) in &runtime.artifacts {
-                let key = path(&artifact.path, "app.json/runtime/artifacts/path")?;
-                if arch != architecture {
-                    plan.entries.remove(&key);
-                } else if measure("app.digest_runtime_artifact", || {
-                    snapshot.checked_member_digest_cancellable(&key, &cancelled)
-                })
-                .as_ref()
-                .ok()
-                    != Some(&artifact.sha256)
-                {
-                    return Err(ManifestError::new("artifact_checksum_mismatch", &key));
-                }
-            }
-        }
-        plan.validate_snapshot(snapshot)?;
+        Self::validate_release(snapshot, Some(architecture), cancelled)
+    }
+
+    fn validate_release(
+        snapshot: &Snapshot,
+        architecture: Option<&str>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<AppManifest, ManifestError> {
+        let manifest = read_manifest(snapshot)?;
+        let plan = ContractPlan::from_manifest_for_architecture(&manifest, architecture)?;
+        Self(plan).validate_snapshot(snapshot)?;
         manifest.load_localizations(|p| snapshot.file(p))?;
+        ContractPlan::validate_artifacts(
+            &manifest,
+            architecture,
+            |key| matches!(snapshot.entries().get(key), Some(Entry::File { mode, .. }) if mode & 0o500 == 0o500),
+            |key| {
+                measure("app.digest_runtime_artifact", || {
+                    snapshot
+                        .checked_member_digest_cancellable(key, &cancelled)
+                        .ok()
+                })
+            },
+        )?;
         Ok(manifest)
     }
+
     /// Select only the Gateway guest architecture before publishing a package.
     pub fn select_architecture(
         snapshot: &Snapshot,
@@ -207,11 +92,7 @@ impl SelectionPlan {
         snapshot: &Snapshot,
         architecture: &str,
     ) -> anyhow::Result<Snapshot> {
-        let manifest = AppManifest::parse(
-            snapshot
-                .file("app.json")
-                .ok_or_else(|| ManifestError::new("missing_manifest", "app.json"))?,
-        )?;
+        let manifest = read_manifest(snapshot)?;
         let mut excluded = Vec::new();
         if let Some(runtime) = manifest.runtime() {
             runtime.artifact(architecture)?;
@@ -221,8 +102,30 @@ impl SelectionPlan {
                 }
             }
         }
+        if excluded.is_empty() {
+            return Ok(snapshot.clone());
+        }
         snapshot.excluding_subtrees(&excluded)
     }
+
+    pub(crate) fn project_registry_release(
+        snapshot: Snapshot,
+        architecture: &str,
+    ) -> anyhow::Result<Snapshot> {
+        let manifest = read_manifest(&snapshot)?;
+        let plan = ContractPlan::from_manifest_for_architecture(&manifest, Some(architecture))?;
+        anyhow::ensure!(
+            snapshot
+                .entries()
+                .values()
+                .all(|entry| entry_kind(entry).is_some()),
+            "denied_entry"
+        );
+        Ok(snapshot.retaining_entries(|path, entry| {
+            entry_kind(entry).is_some_and(|kind| plan.selects(path, kind))
+        }))
+    }
+
     /// Only selected paths and their ancestors are visited. Excluded siblings are never scanned.
     pub fn capture(
         root: &Path,
@@ -260,8 +163,12 @@ impl SelectionPlan {
         )?;
         let bytes = first.file("app.json").expect("selected manifest");
         let manifest = AppManifest::parse(bytes)?;
-        let plan = Self::plan(&manifest, release)?;
-        let snapshot = Snapshot::capture_selected(root, limits, &plan.entries, &cancelled)?;
+        let plan = if release {
+            Self::from_manifest(&manifest)?
+        } else {
+            Self::for_source(&manifest)?
+        };
+        let snapshot = Snapshot::capture_selected(root, limits, plan.entries(), &cancelled)?;
         // The manifest used for planning must be byte-for-byte the captured manifest.
         if snapshot.file("app.json") != Some(bytes) {
             anyhow::bail!("source_changed: app.json");
@@ -269,5 +176,21 @@ impl SelectionPlan {
         plan.validate_snapshot(&snapshot)?;
         manifest.load_localizations(|p| snapshot.file(p))?;
         Ok((manifest, snapshot))
+    }
+}
+
+fn read_manifest(snapshot: &Snapshot) -> Result<AppManifest, ManifestError> {
+    AppManifest::parse(
+        snapshot
+            .file("app.json")
+            .ok_or_else(|| ManifestError::new("missing_manifest", "app.json"))?,
+    )
+}
+
+fn entry_kind(entry: &Entry) -> Option<EntryKind> {
+    match entry {
+        Entry::Directory { .. } => Some(EntryKind::Directory),
+        Entry::File { .. } => Some(EntryKind::File),
+        Entry::Denied => None,
     }
 }

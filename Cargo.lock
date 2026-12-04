@@ -11723,19 +11723,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "pioneer-app-contract"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "icu_locale_core",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "pioneer-apps"
 version = "1.4.0"
 dependencies = [
  "anyhow",
  "image",
+ "pioneer-app-contract",
  "pioneer-observability",
  "pioneer-packages",
  "pioneer-protocol",
- "semver",
  "serde",
  "serde_json",
  "tempfile",
- "url",
 ]
 
 [[package]]
@@ -12772,6 +12784,7 @@ dependencies = [
  "hex",
  "image",
  "libc",
+ "pioneer-app-contract",
  "pioneer-mcp",
  "pioneer-observability",
  "pioneer-protocol",
@@ -12886,8 +12899,8 @@ version = "1.4.0"
 dependencies = [
  "base64 0.23.1",
  "hex",
- "icu_locale_core",
  "nanoid",
+ "pioneer-app-contract",
  "schemars 1.2.3",
  "serde",
  "serde_json",

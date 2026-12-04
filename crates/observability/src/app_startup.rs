@@ -39,6 +39,12 @@ impl AppTrace {
         self.observation.annotate("app.detail", detail);
     }
 
+    /// Attach the opaque, Gateway-generated execution ID to a failed span.
+    pub fn execution_id(&self, id: &str) {
+        self.observation
+            .attribute("app.execution_id", id.to_owned());
+    }
+
     pub fn count(&self, key: &'static str, value: u32) {
         self.observation.attribute(key, i64::from(value));
     }

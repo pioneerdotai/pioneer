@@ -66,39 +66,79 @@ pub(super) async fn prepare(
 }
 pub(super) fn retryable(error: &anyhow::Error) -> bool {
     match error.downcast_ref::<MicrosandboxError>() {
-        Some(MicrosandboxError::Http(error)) => {
-            error.is_timeout()
-                || error.is_connect()
-                || error.is_body()
-                || error
-                    .status()
-                    .is_some_and(|s| s.is_server_error() || s.as_u16() == 429)
+        Some(MicrosandboxError::BootStart { err, .. }) => {
+            err.reason.is_none()
+                && cfg!(unix)
+                && err.errno.is_some_and(|errno| {
+                    use std::io::ErrorKind;
+                    matches!(
+                        std::io::Error::from_raw_os_error(errno).kind(),
+                        ErrorKind::AddrInUse | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                    )
+                })
         }
-        Some(MicrosandboxError::Io(error)) => matches!(
-            error.kind(),
-            std::io::ErrorKind::TimedOut
-                | std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::ConnectionAborted
-        ),
+        Some(
+            MicrosandboxError::Http(_) | MicrosandboxError::Io(_) | MicrosandboxError::Image(_),
+        ) => error.chain().any(|cause| {
+            cause.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+                error.is_timeout()
+                    || error.is_connect()
+                    || error.is_body()
+                    || error
+                        .status()
+                        .is_some_and(|status| status.is_server_error() || status.as_u16() == 429)
+            }) || cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                use std::io::ErrorKind;
+                matches!(
+                    error.kind(),
+                    ErrorKind::TimedOut
+                        | ErrorKind::ConnectionRefused
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::WouldBlock
+                        | ErrorKind::Interrupted
+                )
+            })
+        }),
         _ => false,
     }
 }
 
 pub(super) fn failure_detail(error: &anyhow::Error) -> &'static str {
+    match error.to_string().as_str() {
+        "apps.cancelled" => return "apps.cancelled",
+        "apps.startup_timeout" => return "apps.startup_timeout",
+        "apps.gateway_endpoint_unavailable" => return "apps.gateway_endpoint_unavailable",
+        _ => {}
+    }
     match error.downcast_ref::<MicrosandboxError>() {
-        Some(MicrosandboxError::BootStart { .. }) => "sandbox_boot",
+        Some(MicrosandboxError::BootStart { err, .. }) => {
+            if err.reason.is_some() {
+                "sandbox_guest_initialization"
+            } else {
+                "sandbox_boot"
+            }
+        }
+        Some(MicrosandboxError::Image(microsandbox_image::ImageError::Cache { .. })) => {
+            "image_cache"
+        }
+        Some(MicrosandboxError::Image(microsandbox_image::ImageError::Registry(_))) => {
+            "image_registry"
+        }
         Some(MicrosandboxError::Image(_) | MicrosandboxError::ImageNotFound(_)) => "image",
         Some(
             MicrosandboxError::RuntimeNotInstalled(_) | MicrosandboxError::RuntimeIncomplete(_),
         ) => "runtime_installation",
-        Some(MicrosandboxError::Io(_)) => "io",
-        Some(MicrosandboxError::Http(_)) => "http",
+        Some(MicrosandboxError::Io(_)) => "sdk_io",
+        Some(MicrosandboxError::Http(_)) => "sdk_http",
         Some(MicrosandboxError::InvalidConfig(_)) => "invalid_config",
         Some(MicrosandboxError::ControlClient(_) | MicrosandboxError::AgentClient(_)) => {
             "runtime_control"
         }
-        _ => "sdk_error",
+        Some(MicrosandboxError::Database(_)) => "sdk_catalog",
+        _ if error.is::<std::io::Error>() => "host_io",
+        _ if error.is::<tokio::task::JoinError>() => "sdk_task",
+        _ => "startup_error",
     }
 }
 pub(super) fn image(environment: pioneer_apps::runtime::Environment) -> Result<String> {

@@ -1,5 +1,5 @@
 //! App-only preparation over shared component primitives. No vendor discovery.
-use super::{AppManifest, ManifestError, SelectionPlan, manifest::path};
+use super::{AppManifest, ManifestError, SelectionPlan, canonical_package_path as path};
 use pioneer_observability::app_startup::measure;
 use pioneer_packages::package_mcp::{PackageRootKind, load_mcp, validate_snapshot_paths_for};
 use pioneer_packages::{Boundary, ComponentPlan, Diagnostic, Entry, Snapshot};
@@ -130,6 +130,17 @@ pub fn select_release(
     cancelled: impl Fn() -> bool,
 ) -> anyhow::Result<(Snapshot, LoadedAppPackage)> {
     let selected = SelectionPlan::prune_other_architectures(snapshot, architecture)?;
+    let plan = load_for_architecture_cancellable(&selected, architecture, cancelled)?;
+    Ok((selected, plan))
+}
+
+/// Use only for archives verified against the Registry release identity.
+pub fn select_registry_release(
+    snapshot: Snapshot,
+    architecture: &str,
+    cancelled: impl Fn() -> bool,
+) -> anyhow::Result<(Snapshot, LoadedAppPackage)> {
+    let selected = SelectionPlan::project_registry_release(snapshot, architecture)?;
     let plan = load_for_architecture_cancellable(&selected, architecture, cancelled)?;
     Ok((selected, plan))
 }

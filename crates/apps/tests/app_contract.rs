@@ -407,6 +407,52 @@ fn selected_guest_payload_is_checked_and_other_architectures_are_not_published()
     );
 }
 #[test]
+fn registry_projection_keeps_only_declared_common_files_and_the_selected_payload() {
+    let document = runtime_manifest();
+    let mut entries = runtime_entries(&document);
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(1, 1)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    entries.insert(
+        "icon.png".into(),
+        Entry::File {
+            bytes: png.into_inner(),
+            mode: 0o644,
+        },
+    );
+    entries.insert(
+        "report.txt".into(),
+        Entry::File {
+            bytes: vec![1],
+            mode: 0o644,
+        },
+    );
+    entries.insert("reports".into(), Entry::Directory { mode: 0o755 });
+    let snapshot = Snapshot::from_entries(entries, limits()).unwrap();
+
+    assert!(SelectionPlan::select_architecture(&snapshot, "linux/arm64").is_err());
+    let (selected, loaded) =
+        pioneer_apps::select_registry_release(snapshot, "linux/arm64", || false).unwrap();
+    assert_eq!(
+        selected
+            .entries()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "app.json",
+            "icon.png",
+            "payloads",
+            "payloads/arm64",
+            "payloads/arm64/run",
+            "src"
+        ]
+    );
+    assert_eq!(loaded.tree_digest, selected.tree_digest());
+}
+
+#[test]
 fn portable_runtime_has_one_payload_and_cannot_assign_images_or_authority() {
     let mut document = runtime_manifest();
     document["runtime"]["environment"] = json!("node");

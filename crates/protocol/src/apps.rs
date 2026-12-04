@@ -301,12 +301,7 @@ mod tests {
 }
 
 /// One locale parser for App manifests, stored snapshots and client presentation.
-pub fn canonical_app_locale(value: &str) -> Result<String, &'static str> {
-    value
-        .parse::<icu_locale_core::LanguageIdentifier>()
-        .map(|locale| locale.to_string())
-        .map_err(|_| "invalid_locale")
-}
+pub use pioneer_app_contract::canonical_app_locale;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

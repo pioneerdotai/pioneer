@@ -392,6 +392,7 @@ impl MessageProcessor {
             guard.parent.kind,
             "update_preview.verification_work",
             source,
+            false,
         )
         .await
         .map_err(|error| package_parse_error(request, error))?;
@@ -770,10 +771,14 @@ impl MessageProcessor {
                         Some(&Path::new(&guard.parent.package_path).with_file_name("package-next")),
                     )
                     .await?;
-                let (mut source, snapshot, plan) =
-                    load_uploaded_plugin(guard.parent.kind, "update.verification_work", source)
-                        .await
-                        .map_err(|error| package_parse_error(request, error))?;
+                let (mut source, snapshot, plan) = load_uploaded_plugin(
+                    guard.parent.kind,
+                    "update.verification_work",
+                    source,
+                    registry_release.is_some(),
+                )
+                .await
+                .map_err(|error| package_parse_error(request, error))?;
                 if let Some((slug, release)) = registry_release {
                     validate_registry_package(request, slug, release, &source, &plan)?;
                 } else if plan.tree_digest != expected_fingerprint

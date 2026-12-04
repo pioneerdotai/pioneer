@@ -109,7 +109,11 @@ impl MessageProcessor {
                     !self.app_runtime.is_stopping(&parent.id).await,
                     "apps.not_ready"
                 );
-                self.admit_app_use_locked(&parent).await?
+                // Only a new opening may replace a failed execution. Polls
+                // for an existing ticket must observe its terminal failure.
+                let retry_failed =
+                    !service.has_pending_app(connection, &params.app_id, params.opening_id);
+                self.admit_app_use_locked(&parent, retry_failed).await?
             };
             let mut status_trace = trace.stage("gateway.open_view_status");
             let status = if development {
@@ -127,9 +131,9 @@ impl MessageProcessor {
                 _ => None,
             };
             if execution_id.is_none() || (!development && attempt.is_none()) {
-                if matches!(status.state.as_str(), "failed" | "unavailable") {
-                    service.finish_pending_app(connection, &params.app_id, params.opening_id);
-                } else if let Some(hold) = hold {
+                if !matches!(status.state.as_str(), "failed" | "unavailable")
+                    && let Some(hold) = hold
+                {
                     service
                         .retain_pending_app(
                             connection,

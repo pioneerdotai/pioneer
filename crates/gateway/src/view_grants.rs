@@ -482,6 +482,17 @@ impl ViewGrantService {
         Ok(())
     }
 
+    pub(crate) fn has_pending_app(
+        &self,
+        connection: crate::session::ConnectionId,
+        app: &str,
+        opening_id: Option<u64>,
+    ) -> bool {
+        self.lock_state()
+            .pending_apps
+            .contains_key(&(connection, app.to_owned(), opening_id))
+    }
+
     pub(crate) fn finish_pending_app(
         &self,
         connection: crate::session::ConnectionId,

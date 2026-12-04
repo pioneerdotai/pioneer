@@ -11,7 +11,7 @@ pub struct ManifestError {
     pub field: String,
 }
 impl ManifestError {
-    pub(super) fn new(code: &'static str, field: &str) -> Self {
+    pub fn new(code: &'static str, field: &str) -> Self {
         Self {
             code,
             field: field.into(),
@@ -397,5 +397,12 @@ pub fn path(s: &str, p: &str) -> Result<String> {
     Ok(s.into())
 }
 fn locale(s: &str, p: &str) -> Result<String> {
-    pioneer_protocol::canonical_app_locale(s).map_err(|_| ManifestError::new("invalid_locale", p))
+    canonical_app_locale(s).map_err(|_| ManifestError::new("invalid_locale", p))
+}
+
+pub fn canonical_app_locale(value: &str) -> Result<String, &'static str> {
+    value
+        .parse::<icu_locale_core::LanguageIdentifier>()
+        .map(|locale| locale.to_string())
+        .map_err(|_| "invalid_locale")
 }

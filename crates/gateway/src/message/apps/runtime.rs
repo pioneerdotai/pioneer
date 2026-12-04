@@ -227,13 +227,16 @@ impl MessageProcessor {
     pub(super) async fn admit_app_use_locked(
         &self,
         parent: &pioneer_crud::PackageRecord,
+        retry_failed: bool,
     ) -> Result<Option<AppActivityHold>> {
         anyhow::ensure!(parent.execution_committed(), "apps.unavailable");
         if super::dev::is_dev(parent) {
             return Ok(None);
         }
         super::architecture()?;
-        if let Some(hold) = self.app_runtime.hold(parent).await {
+        let retry_failed =
+            retry_failed && self.app_runtime.status(&parent.id).await.state == "failed";
+        if !retry_failed && let Some(hold) = self.app_runtime.hold(parent).await {
             return Ok(Some(hold));
         }
         if self.app_runtime.recovered.load(Ordering::Acquire) {
@@ -246,7 +249,7 @@ impl MessageProcessor {
                 .map(|(token, _)| token.clone());
             if let Some(token) = token {
                 self.scoped_with_database_class(PostgresWriteClass::Maintenance)
-                    .reconcile_app_with_parent_guard(parent.clone(), &token, true)
+                    .reconcile_app_with_parent_guard(parent.clone(), &token, true, retry_failed)
                     .await?;
             }
         }
@@ -637,7 +640,7 @@ impl MessageProcessor {
         if let Some(current) =
             current.filter(|record| record.kind == pioneer_protocol::PackageKind::App)
         {
-            self.reconcile_app_with_parent_guard(current, shutdown, false)
+            self.reconcile_app_with_parent_guard(current, shutdown, false, false)
                 .await
         } else {
             let _ = self.stop_app_runtime(&parent.id).await;
@@ -672,7 +675,7 @@ impl MessageProcessor {
             let runtime = self.scoped_with_database_class(PostgresWriteClass::Maintenance);
             let result = launch
                 .correlation()
-                .scope(runtime.reconcile_app_with_parent_guard(parent.clone(), &token, true))
+                .scope(runtime.reconcile_app_with_parent_guard(parent.clone(), &token, true, false))
                 .await;
             launch.result(&result);
         }
@@ -683,6 +686,7 @@ impl MessageProcessor {
         parent: pioneer_crud::PackageRecord,
         shutdown: &CancellationToken,
         demand: bool,
+        retry_failed: bool,
     ) -> Result<()> {
         if shutdown.is_cancelled() {
             return Ok(());
@@ -722,8 +726,14 @@ impl MessageProcessor {
             .lock()
             .await
             .get(&parent.id)
-            .is_some_and(|e| e.revision == parent.revision && !e.cancel.is_cancelled());
-        if active && same {
+            .filter(|e| e.revision == parent.revision && !e.cancel.is_cancelled())
+            .map(|e| (e.status.clone(), e.vm_pending.clone()));
+        if active
+            && let Some((status, pending)) = same
+            && (!retry_failed
+                || status.read().await.state != "failed"
+                || pending.load(Ordering::Acquire))
+        {
             return Ok(());
         }
         if self.stop_app_runtime(&parent.id).await.is_err() {
@@ -1217,8 +1227,7 @@ impl MessageProcessor {
                 let (_, preparation_failures) = prepare_with_recovery(cancel, status, || async {
                     let setup = trace.stage("startup.runtime_setup");
                     let result = provision::prepare(&backend, cancel).await;
-                    setup.result(&result);
-                    result
+                    startup_result(setup, "startup.runtime_setup", None, result)
                 })
                 .await?;
                 attempts += preparation_failures;
@@ -1244,7 +1253,7 @@ impl MessageProcessor {
             attempts += 1;
             let mut attempt_trace = trace.stage("startup.attempt");
             attempt_trace.count("app.attempt", attempt + 1);
-            let mut bootstrap_trace = attempt_trace.stage("startup.bootstrap");
+            let bootstrap_trace = attempt_trace.stage("startup.bootstrap");
             let execution_id = pioneer_protocol::generate_id(21);
             *status.write().await = RuntimeStatus {
                 state: "starting".into(),
@@ -1252,115 +1261,142 @@ impl MessageProcessor {
                 execution_id: Some(execution_id.clone()),
             };
             self.publish_app_runtime_changed(&parent, None).await;
-            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-            let address = listener.local_addr()?;
-            drop(listener);
-            let bootstrap_root = self
-                .artifact_runtime_home
-                .join("app-executions")
-                .join(&execution_id);
-            tokio::fs::create_dir_all(bootstrap_root.parent().context("apps.invalid_path")?)
-                .await?;
-            tokio::fs::create_dir(&bootstrap_root).await?;
-            let mut bootstrap_cleanup = super::super::package_delivery::TemporaryDirectory::new()?;
-            bootstrap_cleanup.remove_on_drop(bootstrap_root.clone());
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                tokio::fs::set_permissions(&bootstrap_root, std::fs::Permissions::from_mode(0o700))
+            let bootstrap_result = async {
+                let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+                let address = listener.local_addr()?;
+                drop(listener);
+                let mut bootstrap_cleanup = super::super::package_delivery::TemporaryDirectory::new()?;
+                let bootstrap_root = self
+                    .artifact_runtime_home
+                    .join("app-executions")
+                    .join(&execution_id);
+                tokio::fs::create_dir_all(bootstrap_root.parent().context("apps.invalid_path")?)
                     .await?;
-            }
-            let port = self
-                .gateway_listen_addr
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .context("apps.gateway_endpoint_unavailable")?
-                .port();
-            let (credential, _) = self.host_api.issue(
-                parent.id.clone(),
-                parent.workspace_id.clone(),
-                execution_id.clone(),
-                cancel.child_token(),
-            );
-            let lease = HostLease {
-                api: self.host_api.clone(),
-                execution: execution_id.clone(),
-            };
-            let secret = credential.clone();
-            let host = serde_json::json!({"endpoint":format!("ws://host.microsandbox.internal:{port}/apps/host"),"credential":credential,"capabilities":["host.pty","host.render"]});
-            let proxy_credential =
-                pioneer_protocol::AuthSecretString::new(hex::encode(rand::random::<[u8; 32]>()));
-            let bootstrap = serde_json::json!({"execution_id":execution_id,"host_api":host,"ui_base_path":"/","ui_proxy":{"credential":proxy_credential}});
-            let bootstrap_path = bootstrap_root.join("bootstrap.json");
-            let mut options = tokio::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                options.mode(0o600);
-            }
-            use tokio::io::AsyncWriteExt;
-            let mut file = options.open(&bootstrap_path).await?;
-            file.write_all(&serde_json::to_vec(&bootstrap)?).await?;
-            file.sync_all().await?;
-            drop(file);
-            let mut policy =
-                microsandbox::NetworkPolicy::from_profiles([microsandbox::NetworkProfile::Public]);
-            let mut host_policy = microsandbox::NetworkPolicy::builder()
-                .egress(|rule| rule.tcp().port(port).allow_host())
-                .build()?;
-            host_policy.rules.extend(policy.rules);
-            policy.rules = host_policy.rules;
-            let mut builder = microsandbox::Sandbox::builder(&name)
-                .image(image.as_str())
-                .pull_policy(microsandbox::sandbox::PullPolicy::IfMissing)
-                .memory(limits.memory_mib)
-                .cpus(limits.cpus)
-                .max_cpus(limits.cpus)
-                .root_disk(ROOT_DISK_MIB)
-                .metrics_sample_interval(Duration::from_secs(1))
-                .user("65532:65532")
-                .label("pioneer.apps", "true")
-                .workdir(format!("/app/{cwd}"))
-                .entrypoint(runtime.command.clone())
-                .cmd(Vec::<String>::new())
-                .volume("/data", |m| {
-                    m.bind(&data_root).quota(data_quota_mib).owner(65532, 65532)
-                })
-                .volume("/pioneer", |m| {
-                    m.bind(&bootstrap_root).readonly().owner(65532, 65532)
-                })
-                .env("PIONEER_BOOTSTRAP", "/pioneer/bootstrap.json")
-                .env("APP_ROOT", "/app")
-                .env("APP_DATA", "/data")
-                .network(|network| network.enabled(true).policy(policy))
-                .port_bind(
-                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                    address.port(),
-                    runtime.port,
+                tokio::fs::create_dir(&bootstrap_root).await?;
+                bootstrap_cleanup.remove_on_drop(bootstrap_root.clone());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    tokio::fs::set_permissions(&bootstrap_root, std::fs::Permissions::from_mode(0o700))
+                        .await?;
+                }
+                let port = self
+                    .gateway_listen_addr
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .context("apps.gateway_endpoint_unavailable")?
+                    .port();
+                let (credential, _) = self.host_api.issue(
+                    parent.id.clone(),
+                    parent.workspace_id.clone(),
+                    execution_id.clone(),
+                    cancel.child_token(),
                 );
-            builder = builder.volume("/app", |m| {
-                m.bind(&package_root).readonly().owner(65532, 65532)
-            });
-            if let Some(artifact) = artifact {
-                let path = pioneer_packages::containment::resolve_contained(
-                    &package_root,
-                    &package_root.join(&artifact.path),
-                )?;
-                builder =
-                    builder.volume("/payload", |m| m.bind(path).readonly().owner(65532, 65532));
+                let lease = HostLease {
+                    api: self.host_api.clone(),
+                    execution: execution_id.clone(),
+                };
+                let secret = credential.clone();
+                let host = serde_json::json!({"endpoint":format!("ws://host.microsandbox.internal:{port}/apps/host"),"credential":credential,"capabilities":["host.pty","host.render"]});
+                let proxy_credential =
+                    pioneer_protocol::AuthSecretString::new(hex::encode(rand::random::<[u8; 32]>()));
+                let bootstrap = serde_json::json!({"execution_id":execution_id,"host_api":host,"ui_base_path":"/","ui_proxy":{"credential":proxy_credential}});
+                let bootstrap_path = bootstrap_root.join("bootstrap.json");
+                let mut options = tokio::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    options.mode(0o600);
+                }
+                use tokio::io::AsyncWriteExt;
+                let mut file = options.open(&bootstrap_path).await?;
+                file.write_all(&serde_json::to_vec(&bootstrap)?).await?;
+                file.sync_all().await?;
+                drop(file);
+                let mut policy =
+                    microsandbox::NetworkPolicy::from_profiles([microsandbox::NetworkProfile::Public]);
+                let mut host_policy = microsandbox::NetworkPolicy::builder()
+                    .egress(|rule| rule.tcp().port(port).allow_host())
+                    .build()?;
+                host_policy.rules.extend(policy.rules);
+                policy.rules = host_policy.rules;
+                let mut builder = microsandbox::Sandbox::builder(&name)
+                    .image(image.as_str())
+                    .pull_policy(microsandbox::sandbox::PullPolicy::IfMissing)
+                    .memory(limits.memory_mib)
+                    .cpus(limits.cpus)
+                    .max_cpus(limits.cpus)
+                    .root_disk(ROOT_DISK_MIB)
+                    .metrics_sample_interval(Duration::from_secs(1))
+                    .user("65532:65532")
+                    .label("pioneer.apps", "true")
+                    .workdir(format!("/app/{cwd}"))
+                    .entrypoint(runtime.command.clone())
+                    .cmd(Vec::<String>::new())
+                    .volume("/data", |m| {
+                        m.bind(&data_root).quota(data_quota_mib).owner(65532, 65532)
+                    })
+                    .volume("/pioneer", |m| {
+                        m.bind(&bootstrap_root).readonly().owner(65532, 65532)
+                    })
+                    .env("PIONEER_BOOTSTRAP", "/pioneer/bootstrap.json")
+                    .env("APP_ROOT", "/app")
+                    .env("APP_DATA", "/data")
+                    .network(|network| network.enabled(true).policy(policy))
+                    .port_bind(
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        address.port(),
+                        runtime.port,
+                    );
+                builder = builder.volume("/app", |m| {
+                    m.bind(&package_root).readonly().owner(65532, 65532)
+                });
+                if let Some(artifact) = artifact {
+                    let path = pioneer_packages::containment::resolve_contained(
+                        &package_root,
+                        &package_root.join(&artifact.path),
+                    )?;
+                    builder =
+                        builder.volume("/payload", |m| m.bind(path).readonly().owner(65532, 65532));
+                }
+                Ok::<_, anyhow::Error>((
+                    address,
+                    builder,
+                    bootstrap_cleanup,
+                    lease,
+                    secret,
+                    proxy_credential,
+                ))
             }
-            bootstrap_trace.finish(Outcome::Confirmed);
-            let mut creation_trace = attempt_trace.stage("startup.sandbox_create");
+            .await;
+            let (address, builder, _bootstrap_cleanup, lease, secret, proxy_credential) =
+                startup_result(
+                    bootstrap_trace,
+                    "startup.bootstrap",
+                    Some(&execution_id),
+                    bootstrap_result,
+                )?;
+            let creation_trace = attempt_trace.stage("startup.sandbox_create");
             // The SDK's public creation job supports cancellation by abort.
             // Retain that SDK handle in the existing execution owner and await
             // settlement before attempting catalog cleanup or replacement.
-            pending.store(true, Ordering::Release);
             let mut creating = creation_slot.lock().await;
             let scoped: Arc<dyn microsandbox::Backend> = backend.clone();
-            let (mut progress, task) =
-                microsandbox::with_backend(scoped, async { builder.create_with_progress() })
-                    .await?;
+            let dispatched =
+                microsandbox::with_backend(scoped, async { builder.create_with_progress() }).await;
+            let (mut progress, task) = match dispatched {
+                Ok(job) => job,
+                Err(error) => {
+                    return startup_result(
+                        creation_trace,
+                        "startup.sandbox_create",
+                        Some(&execution_id),
+                        Err(error.into()),
+                    );
+                }
+            };
+            pending.store(true, Ordering::Release);
             let progress_trace = creation_trace.correlation();
             let record_progress = creation_trace.is_recording();
             let progress_task = tokio::spawn(async move {
@@ -1487,15 +1523,15 @@ impl MessageProcessor {
                 )),
                 Err(error) => Err(error.into()),
             };
-            if let Some(reason) = interrupted {
-                creation_trace.detail(reason);
-            } else if let Err(error) = &created {
-                creation_trace.detail(provision::failure_detail(error));
-            }
             if let Some(trace) = activation {
                 trace.result(&created);
             }
-            creation_trace.result(&created);
+            let created = startup_result(
+                creation_trace,
+                "startup.sandbox_create",
+                Some(&execution_id),
+                created,
+            );
             drop(image_guard);
             let sandbox = match created {
                 Ok(sandbox) => Arc::new(sandbox),
@@ -1507,10 +1543,10 @@ impl MessageProcessor {
                     if cancel.is_cancelled() {
                         return Ok(());
                     }
-                    let error: anyhow::Error = error.into();
                     attempt_trace.detail("sandbox_create_failed");
                     attempt_trace.finish(Outcome::Failed);
                     if provision::retryable(&error) && attempt < 4 {
+                        status.write().await.state = "backoff".into();
                         let mut backoff = trace.stage("startup.retry_backoff");
                         tokio::select! { _ = cancel.cancelled() => return Ok(()), _ = tokio::time::sleep(Duration::from_secs(1u64 << attempt)) => {} }
                         backoff.finish(Outcome::Confirmed);
@@ -1732,6 +1768,28 @@ impl MessageProcessor {
         bail!("apps.crash_budget_exhausted")
     }
 }
+fn startup_result<T>(
+    mut trace: AppTrace,
+    stage: &'static str,
+    execution_id: Option<&str>,
+    result: Result<T>,
+) -> Result<T> {
+    if let Err(error) = &result {
+        let detail = provision::failure_detail(error);
+        trace.detail(detail);
+        if detail == "apps.cancelled" {
+            trace.finish(Outcome::CancelledWaiter);
+            return result;
+        }
+        if let Some(execution_id) = execution_id {
+            trace.execution_id(execution_id);
+        }
+        tracing::warn!(stage, detail, execution_id, "App startup stage failed");
+    }
+    trace.result(&result);
+    result
+}
+
 // Preparation failures consume the same finite execution-attempt budget as VM
 // failures. Retained failed entries are deliberately not restarted by self-wakes.
 async fn prepare_with_recovery<T, F, Fut>(

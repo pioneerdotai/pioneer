@@ -102,9 +102,9 @@ impl Runtime {
         }
         Ok(())
     }
-    pub(crate) fn validate_executable(
+    pub fn validate_executable(
         &self,
-        snapshot: &pioneer_packages::Snapshot,
+        executable: impl Fn(&str) -> bool,
         architecture: Option<&str>,
     ) -> Result<(), ManifestError> {
         let command = &self.command[0];
@@ -139,8 +139,7 @@ impl Runtime {
             ));
         }
         for key in files {
-            if !matches!(snapshot.entries().get(&key), Some(pioneer_packages::Entry::File { mode, .. }) if mode & 0o100 != 0 && mode & 0o400 != 0)
-            {
+            if !executable(&key) {
                 return Err(ManifestError::new(
                     "runtime_executable_mode",
                     "app.json/runtime/command",

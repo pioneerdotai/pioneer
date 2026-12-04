@@ -336,10 +336,18 @@ fn capture_package(
     }
 }
 
+#[derive(Clone, Copy)]
+enum PackageUploadMode {
+    Preview,
+    Install,
+    RegistryInstall,
+}
+
 async fn load_uploaded_plugin(
     kind: PackageKind,
     phase: &'static str,
     mut source: MaterializedSkillSource,
+    registry: bool,
 ) -> anyhow::Result<(MaterializedSkillSource, Snapshot, PackagePlan)> {
     let parent = pioneer_observability::scenario::Correlation::capture();
     super::package_delivery::prepare_cancellable(move |cancellation| {
@@ -362,8 +370,19 @@ async fn load_uploaded_plugin(
                     .any(|entry| matches!(entry, Entry::Denied)),
                 "plugins.package_rejected"
             );
-            let (snapshot, plan) =
-                prepare_package_plan(snapshot, kind, || cancellation.is_cancelled())?;
+            let original_entries = snapshot.entries().len();
+            let cancelled = || cancellation.is_cancelled();
+            let (snapshot, plan) = if registry {
+                anyhow::ensure!(kind == PackageKind::App, "plugins.upload_purpose_mismatch");
+                let architecture = super::apps::architecture()?;
+                let (selected, app) =
+                    pioneer_apps::select_registry_release(snapshot, architecture, cancelled)?;
+                (selected, package_plan::source_app_plan(app)?)
+            } else {
+                prepare_package_plan(snapshot, kind, cancelled)?
+            };
+            // Renaming the extracted tree is only valid if projection kept every entry.
+            source.indexed_archive &= snapshot.entries().len() == original_entries;
             Ok((source, snapshot, plan))
         };
         if kind == PackageKind::App {
@@ -805,7 +824,11 @@ impl MessageProcessor {
                             &upload_id,
                             id,
                             kind,
-                            expected.is_some(),
+                            if expected.is_some() {
+                                PackageUploadMode::Install
+                            } else {
+                                PackageUploadMode::Preview
+                            },
                         )
                         .await?
                     };
@@ -919,7 +942,7 @@ impl MessageProcessor {
                 &upload.upload_id,
                 id,
                 PackageKind::App,
-                true,
+                PackageUploadMode::RegistryInstall,
             )
             .await?;
         validate_registry_package(id, slug, release, &source, &plan)?;
@@ -958,8 +981,10 @@ impl MessageProcessor {
         upload_id: &str,
         id: &RequestId,
         kind: PackageKind,
-        install: bool,
+        mode: PackageUploadMode,
     ) -> Result<(MaterializedSkillSource, Snapshot, PackagePlan), JsonRpcErrorResponse> {
+        let install = !matches!(mode, PackageUploadMode::Preview);
+        let registry = matches!(mode, PackageUploadMode::RegistryInstall);
         let runtime = self.package_delivery_context();
         let storage_root = self.package_storage_root(workspace, kind);
         let trace = (kind == PackageKind::App).then(|| {
@@ -1002,12 +1027,12 @@ impl MessageProcessor {
             let trace = AppTrace::start(validation);
             let loaded = trace
                 .correlation()
-                .scope(load_uploaded_plugin(kind, phase, source))
+                .scope(load_uploaded_plugin(kind, phase, source, registry))
                 .await;
             trace.result(&loaded);
             loaded
         } else {
-            load_uploaded_plugin(kind, phase, source).await
+            load_uploaded_plugin(kind, phase, source, registry).await
         };
         loaded.map_err(|error| package_parse_error(id, error))
     }

@@ -254,7 +254,7 @@ impl MessageProcessor {
         if dev::is_dev(&parent) {
             return Ok(None);
         }
-        self.admit_app_use_locked(&parent)
+        self.admit_app_use_locked(&parent, false)
             .await?
             .map(Some)
             .context("apps.not_ready")
