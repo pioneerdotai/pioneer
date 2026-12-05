@@ -2450,8 +2450,8 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     use crate::session::test_support::OutboundTestReceiver;
     use axum::response::IntoResponse;
     use pioneer_protocol::{
-        AppCatalogEntry, AppCatalogInstallation, AppItem, AppPreviewTarget, AppsCatalogInstallParams,
-        AppsCatalogPage, JsonRpcRequest,
+        AppCatalogEntry, AppCatalogInstallation, AppItem, AppPreviewTarget,
+        AppsCatalogInstallParams, AppsCatalogPage, JsonRpcRequest,
     };
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2866,7 +2866,9 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     let app = catalog().await;
     assert_eq!(app.installation, AppCatalogInstallation::Available);
     wrong_signature.store(true, Ordering::SeqCst);
-    let wrong = install(&mut harness.rx, app.clone(), None).await.unwrap_err();
+    let wrong = install(&mut harness.rx, app.clone(), None)
+        .await
+        .unwrap_err();
     assert_eq!(wrong.error.message, "apps.registry_verification_failed");
     assert_eq!(archive_requests.load(Ordering::SeqCst), 0);
     wrong_signature.store(false, Ordering::SeqCst);
@@ -3556,15 +3558,23 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         other_publisher.installation,
         AppCatalogInstallation::Unavailable
     );
-    let rejected = install(&mut harness.rx, other_publisher, Some(retained_target.clone()))
-        .await
-        .unwrap_err();
+    let rejected = install(
+        &mut harness.rx,
+        other_publisher,
+        Some(retained_target.clone()),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(rejected.error.message, "apps.registry_installation_changed");
     publisher_changed.store(false, Ordering::SeqCst);
     let restored: AppItem = serde_json::from_value(
-        install(&mut harness.rx, retained.clone(), Some(retained_target.clone()))
-            .await
-            .unwrap(),
+        install(
+            &mut harness.rx,
+            retained.clone(),
+            Some(retained_target.clone()),
+        )
+        .await
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(restored.id, first.id);
@@ -3763,7 +3773,9 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
                "confirm_component_changes":false}),
     ).await.unwrap_err();
     assert_eq!(refused.error.message, "apps.registry_installation_changed");
-    let refused = install(&mut harness.rx, app.clone(), None).await.unwrap_err();
+    let refused = install(&mut harness.rx, app.clone(), None)
+        .await
+        .unwrap_err();
     assert_eq!(refused.error.message, "apps.registry_installation_changed");
     assert_eq!(std::fs::read_to_string(&data).unwrap(), "manual document");
     let adopt_target = retained_target.clone();
