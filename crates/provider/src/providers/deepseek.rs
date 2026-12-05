@@ -270,10 +270,14 @@ impl Provider for DeepSeekProvider {
             .is_some()
         {
             return Some(ProviderFailureClassification::new(
-                ProviderFailureClass::ProviderRejected,
+                ProviderFailureClass::ResponseProtocol,
             ));
         }
         self.transport.classify_failure(error)
+    }
+
+    fn supports_non_stream_recovery(&self) -> bool {
+        self.transport.supports_non_stream_recovery()
     }
 
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
@@ -1437,7 +1441,7 @@ mod tests {
                 .classify_failure(error)
                 .expect("adapter must classify an incomplete response")
                 .class,
-            ProviderFailureClass::ProviderRejected
+            ProviderFailureClass::ResponseProtocol
         );
     }
 

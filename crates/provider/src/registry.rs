@@ -308,7 +308,12 @@ fn redacted_endpoint_error(
     } else if status.is_some() {
         "provider HTTP request failed"
     } else {
-        "provider request failed"
+        match classification.class {
+            ProviderFailureClass::ResponseProtocol => {
+                "provider response did not match the protocol"
+            }
+            _ => "provider request failed",
+        }
     };
     let observed = crate::usage::error_usage(&error).cloned();
     let redacted: anyhow::Error = RedactedEndpointError {
@@ -559,6 +564,10 @@ impl AuthorityBoundProvider {
 
 #[async_trait]
 impl Provider for AuthorityBoundProvider {
+    fn supports_non_stream_recovery(&self) -> bool {
+        self.inner.supports_non_stream_recovery()
+    }
+
     fn embedding_usage_profile(&self) -> crate::ProviderUsageProfile {
         self.inner.embedding_usage_profile()
     }
@@ -4407,7 +4416,7 @@ mod tests {
                     })
                 );
                 let classification = provider.classify_failure(&error).unwrap();
-                assert_eq!(classification.class, ProviderFailureClass::StreamStall);
+                assert_eq!(classification.class, ProviderFailureClass::StreamTruncated);
                 assert_eq!(classification.http_status, None);
                 assert_eq!(classification.error_reason, None);
                 assert_eq!(

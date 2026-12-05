@@ -2,6 +2,7 @@
 use super::embedding::ordered_vectors;
 use super::embedding::validate_input;
 use crate::failure::ProviderStreamIncomplete;
+use crate::failure::ResponseProtocolError;
 use crate::{
     attachments::{
         PreparedAttachmentSource, PreparedProviderMessages, attachment_bytes, attachment_data_url,
@@ -9,7 +10,7 @@ use crate::{
     },
     tools::call::{StreamToolCallAccumulator, StreamToolCallDelta, StreamToolFunctionDelta},
     tools::parse::parse_tool_calls,
-    tools::stream::IncrementalSseDecoder,
+    tools::stream::{ChatEventType, IncrementalSseDecoder},
     types::{
         ChatRequest, ChatResponse, EmbeddingRequest, EmbeddingResponse, InputContentType,
         InputTypeSupport, ProviderCapabilities, ProviderInputCapabilities, ProviderReplayState,
@@ -190,7 +191,8 @@ struct ApiChatResponse {
     _model: Option<String>,
     #[serde(default, rename = "id")]
     _id: Option<String>,
-    choices: Vec<ApiChoice>,
+    #[serde(default)]
+    choices: Option<Vec<ApiChoice>>,
     #[serde(default, rename = "usage")]
     _usage: Option<ApiUsage>,
 }
@@ -240,6 +242,10 @@ type ApiEmbeddingResponse = super::embedding::IndexedEmbeddingResponse;
 
 #[derive(Debug, Deserialize)]
 struct StreamResponse {
+    #[serde(default, rename = "type")]
+    event_type: ChatEventType,
+    #[serde(default)]
+    object: Option<crate::tools::stream::ChatStreamObject>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -247,7 +253,7 @@ struct StreamResponse {
     #[serde(default)]
     usage: Option<ApiUsage>,
     #[serde(default)]
-    choices: Vec<StreamChoice>,
+    choices: crate::tools::parse::DeferredResponseField<Vec<StreamChoice>>,
     #[serde(default)]
     error: Option<StreamError>,
 }
@@ -260,6 +266,49 @@ struct StreamChoice {
     delta: StreamDelta,
     #[serde(default)]
     finish_reason: Option<String>,
+}
+
+#[derive(Default)]
+struct ChoiceErrors(Option<StreamError>);
+
+impl<'de> Deserialize<'de> for ChoiceErrors {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, SeqAccess, Visitor};
+        use serde_json::value::RawValue;
+
+        #[derive(Deserialize)]
+        struct ErrorField {
+            #[serde(default)]
+            error: Option<StreamError>,
+        }
+
+        struct ChoiceErrorVisitor;
+
+        impl<'de> Visitor<'de> for ChoiceErrorVisitor {
+            type Value = ChoiceErrors;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a list of Chat Completions choices")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while let Some(raw) = seq.next_element::<&RawValue>()? {
+                    if let Ok(ErrorField { error: Some(error) }) = serde_json::from_str(raw.get()) {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        return Ok(ChoiceErrors(Some(error)));
+                    }
+                }
+                Ok(ChoiceErrors(None))
+            }
+        }
+
+        deserializer.deserialize_seq(ChoiceErrorVisitor)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -397,6 +446,10 @@ impl ResponseFailureFacts {
             failure.classification.class =
                 crate::failure::classify_http_error_body_too_large(oversized.status).class;
             failure.classification.http_status = Some(oversized.status);
+        } else if self.http_status.is_none()
+            && (error.is::<ResponseProtocolError>() || error.is::<serde_json::Error>())
+        {
+            failure.classification.class = pioneer_protocol::ProviderFailureClass::ResponseProtocol;
         } else if error.is::<crate::types::ProviderResponseTooLarge>() {
             failure.classification.class = pioneer_protocol::ProviderFailureClass::ProviderRejected;
         }
@@ -464,15 +517,10 @@ impl OpenRouterFailure {
     }
 
     fn stream(error: StreamError, id: Option<String>) -> Self {
-        Self::generation(error, id, ProviderFailureStage::MidStream, None)
+        Self::generation(error, id, None)
     }
 
-    fn generation(
-        error: StreamError,
-        id: Option<String>,
-        stage: ProviderFailureStage,
-        retry_after_ms: Option<u64>,
-    ) -> Self {
+    fn generation(error: StreamError, id: Option<String>, retry_after_ms: Option<u64>) -> Self {
         let native_status = error
             .code
             .as_ref()
@@ -483,14 +531,27 @@ impl OpenRouterFailure {
             .and_then(|code| u16::try_from(code).ok())
             .filter(|code| (100..=599).contains(code));
         let description = error.description();
+        let has_detail = !description.is_empty()
+            || error
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.error_type.is_some());
         let mut failure = Self::from_envelope(
             Some(error),
             id,
             native_status,
             retry_after_ms,
             &description,
-            stage,
+            // Native payloads carry their own outcome. Mid-stream transport
+            // heuristics would otherwise classify an unknown native error as a stall.
+            ProviderFailureStage::Connect,
         );
+        use pioneer_protocol::ProviderFailureClass as Class;
+        if !has_detail {
+            failure.classification.class = Class::ResponseProtocol;
+        } else if failure.classification.class == Class::Unknown {
+            failure.classification.class = Class::ProviderRejected;
+        }
         // A native event code retains its established classification meaning,
         // but is not an HTTP failure status: generation runs after HTTP success.
         failure.classification.http_status = None;
@@ -516,6 +577,9 @@ impl OpenRouterFailure {
         );
         if error.is::<crate::types::ProviderResponseTooLarge>() {
             failure.classification.class = pioneer_protocol::ProviderFailureClass::ProviderRejected;
+        }
+        if let Some(typed) = crate::failure::classify_stream_error(&error) {
+            failure.classification.class = typed.class;
         }
         failure.incomplete = incomplete;
         failure.into()
@@ -554,30 +618,34 @@ impl OpenRouterFailure {
 impl StreamError {
     fn description(&self) -> String {
         let mut parts = Vec::new();
-        if let Some(message) = self.message.as_ref().filter(|message| !message.is_empty()) {
+        if let Some(message) = self
+            .message
+            .as_ref()
+            .filter(|message| !message.trim().is_empty())
+        {
             parts.push(message.clone());
         }
         if let Some(error_type) = self
             .error_type
             .as_ref()
-            .filter(|error_type| !error_type.is_empty())
+            .filter(|error_type| !error_type.trim().is_empty())
         {
             parts.push(format!("type={error_type}"));
         }
-        if let Some(code) = &self.code {
+        if let Some(code) = self
+            .code
+            .as_ref()
+            .filter(|code| code.is_number() || code.is_string())
+        {
             let code = code
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| code.to_string());
-            if !code.is_empty() {
+            if !code.trim().is_empty() {
                 parts.push(format!("code={code}"));
             }
         }
-        if parts.is_empty() {
-            "unknown stream error".to_owned()
-        } else {
-            parts.join(", ")
-        }
+        parts.join(", ")
     }
 }
 
@@ -1250,6 +1318,15 @@ impl OpenRouterProvider {
                     }
                 };
                 for frame in lines {
+                    if let Err(error) = frame.validate_json_event(Some("chat.completion.chunk")) {
+                        let _ = tx
+                            .send(Err(OpenRouterFailure::stream_transport(
+                                error,
+                                generation_id.clone(),
+                            )))
+                            .await;
+                        return;
+                    }
                     let data = frame.data.as_str();
 
                     if data.trim() == "[DONE]" {
@@ -1270,7 +1347,7 @@ impl OpenRouterProvider {
                     }
 
                     match serde_json::from_str::<StreamResponse>(data) {
-                        Ok(mut resp) => {
+                        Ok(resp) => {
                             if let Some(id) = resp
                                 .id
                                 .clone()
@@ -1281,12 +1358,32 @@ impl OpenRouterProvider {
                                 );
                                 generation_id = Some(id);
                             }
-                            if terminal_reason.is_some()
-                                && resp.choices.iter().any(|choice| choice.delta.has_payload())
-                            {
+                            let (choices, native_error) = match resp.error {
+                                Some(error) => (Ok(Vec::new()), Some(error)),
+                                None => {
+                                    let mut choices = resp.choices.decode();
+                                    let error = match &mut choices {
+                                        Ok(choices) => choices
+                                            .iter_mut()
+                                            .find_map(|choice| choice.error.take()),
+                                        // A native choice error can accompany a malformed delta.
+                                        Err(_) => resp
+                                            .choices
+                                            .decode_as::<ChoiceErrors>()
+                                            .ok()
+                                            .and_then(|errors| errors.0),
+                                    };
+                                    (choices, error)
+                                }
+                            };
+                            if let Err(error) = frame.require_chat_error_payload(
+                                resp.event_type,
+                                resp.object,
+                                native_error.is_some(),
+                            ) {
                                 let _ = tx
                                     .send(Err(OpenRouterFailure::stream_transport(
-                                        anyhow!("provider sent payload after finish_reason"),
+                                        error,
                                         generation_id.clone(),
                                     )))
                                     .await;
@@ -1308,11 +1405,7 @@ impl OpenRouterProvider {
                                     return;
                                 }
                             }
-                            if let Some(error) = resp.error.take().or_else(|| {
-                                resp.choices
-                                    .iter_mut()
-                                    .find_map(|choice| choice.error.take())
-                            }) {
+                            if let Some(error) = native_error {
                                 if tx
                                     .send(Err(OpenRouterFailure::stream(
                                         error,
@@ -1326,14 +1419,40 @@ impl OpenRouterProvider {
                                 }
                                 return;
                             }
-                            for choice in resp.choices {
+                            let choices = match choices {
+                                Ok(choices) => choices,
+                                Err(error) => {
+                                    let _ = tx
+                                        .send(Err(OpenRouterFailure::stream_transport(
+                                            error,
+                                            generation_id.clone(),
+                                        )))
+                                        .await;
+                                    return;
+                                }
+                            };
+                            if terminal_reason.is_some()
+                                && choices.iter().any(|choice| choice.delta.has_payload())
+                            {
+                                let _ = tx
+                                    .send(Err(OpenRouterFailure::stream_transport(
+                                        ResponseProtocolError(
+                                            "provider sent payload after finish_reason",
+                                        )
+                                        .into(),
+                                        generation_id.clone(),
+                                    )))
+                                    .await;
+                                return;
+                            }
+                            for choice in choices {
                                 if terminal_reason.is_some() {
                                     if choice.finish_reason.as_deref().is_some_and(|reason| {
                                         Some(ProviderTermination::from_openai_reason(reason))
                                             != terminal_reason
                                     }) {
                                         let _ = tx.send(Err(OpenRouterFailure::stream_transport(
-                                            anyhow!("provider changed finish_reason after completion"),
+                                            ResponseProtocolError("provider changed finish_reason after completion").into(),
                                             generation_id.clone(),
                                         ))).await;
                                         return;
@@ -1341,9 +1460,10 @@ impl OpenRouterProvider {
                                     if choice.delta.has_payload() {
                                         let _ = tx
                                             .send(Err(OpenRouterFailure::stream_transport(
-                                                anyhow!(
-                                                    "provider sent payload after finish_reason"
-                                                ),
+                                                ResponseProtocolError(
+                                                    "provider sent payload after finish_reason",
+                                                )
+                                                .into(),
                                                 generation_id.clone(),
                                             )))
                                             .await;
@@ -1428,7 +1548,7 @@ impl OpenRouterProvider {
                         Err(_) => {
                             if tx
                                 .send(Err(OpenRouterFailure::stream_transport(
-                                    anyhow!("malformed OpenRouter SSE frame"),
+                                    ResponseProtocolError("malformed OpenRouter SSE frame").into(),
                                     generation_id.clone(),
                                 )))
                                 .await
@@ -1486,6 +1606,7 @@ impl crate::traits::Provider for OpenRouterProvider {
         error
             .downcast_ref::<OpenRouterFailure>()
             .map(|failure| failure.classification.clone())
+            .or_else(|| crate::failure::classify_stream_error(error))
             .or_else(|| crate::failure::classify_http_error(error))
     }
 
@@ -1536,6 +1657,10 @@ impl crate::traits::Provider for OpenRouterProvider {
             .await?
             .error_for_status()?;
         Ok(crate::ProviderWarmupOutcome::Completed)
+    }
+
+    fn supports_non_stream_recovery(&self) -> bool {
+        true
     }
 
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
@@ -1604,7 +1729,7 @@ impl crate::traits::Provider for OpenRouterProvider {
             // Chat Completions can report generation failure inside HTTP 200,
             // either at the top level or in a choice. Its native code is a
             // classification hint, never an HTTP failure status.
-            if let Some(error) = body
+            let native_error = body
                 .get("error")
                 .filter(|error| !error.is_null())
                 .or_else(|| {
@@ -1615,14 +1740,19 @@ impl crate::traits::Provider for OpenRouterProvider {
                                 choice.get("error").filter(|error| !error.is_null())
                             })
                         })
-                })
-            {
+                });
+            crate::failure::require_buffered_chat_error_payload(
+                body.get("type").and_then(serde_json::Value::as_str),
+                body.get("object").and_then(serde_json::Value::as_str),
+                native_error.is_some(),
+            )
+            .map_err(|error| facts.failure(error, ProviderFailureStage::Connect))?;
+            if let Some(error) = native_error {
                 let error: StreamError = serde_json::from_value(error.clone())
                     .map_err(|error| facts.failure(error.into(), ProviderFailureStage::Connect))?;
                 return Err(OpenRouterFailure::generation(
                     error,
                     facts.request_id,
-                    ProviderFailureStage::Connect,
                     facts.retry_after_ms,
                 )
                 .into());
@@ -1631,7 +1761,16 @@ impl crate::traits::Provider for OpenRouterProvider {
                 .map_err(|error| facts.failure(error.into(), ProviderFailureStage::Connect))?;
             let usage = Some(usage);
 
-            let choice = api_response.choices.into_iter().next().ok_or_else(|| {
+            let choices = api_response.choices.ok_or_else(|| {
+                facts.failure(
+                    crate::failure::ResponseProtocolError(
+                        "Chat Completions response is missing choices",
+                    )
+                    .into(),
+                    ProviderFailureStage::Connect,
+                )
+            })?;
+            let choice = choices.into_iter().next().ok_or_else(|| {
                 facts.failure(
                     anyhow!("no response from OpenRouter"),
                     ProviderFailureStage::Connect,
@@ -2747,7 +2886,7 @@ mod tests {
             }}]
         }))
         .unwrap();
-        let message = &native.choices[0].message;
+        let message = &native.choices.as_deref().unwrap()[0].message;
         let details = message.reasoning_details.clone().unwrap();
         let mut state = OpenRouterProvider::reasoning_details_state(details.clone()).unwrap();
         state.model = native._model.clone();
@@ -3063,7 +3202,7 @@ mod tests {
             }]
         }"#;
         let response: ApiChatResponse = serde_json::from_str(json).unwrap();
-        let details = response.choices[0]
+        let details = response.choices.unwrap()[0]
             .message
             .reasoning_details
             .clone()
@@ -3083,7 +3222,10 @@ mod tests {
             r#"{"choices":[{"delta":{"content":"","reasoning":"","tool_calls":[],"function_call":{}},"finish_reason":"stop"}]}"#,
         ] {
             let response: StreamResponse = serde_json::from_str(json).unwrap();
-            assert!(!response.choices[0].delta.has_payload(), "{json}");
+            assert!(
+                !response.choices.decode().unwrap()[0].delta.has_payload(),
+                "{json}"
+            );
         }
 
         for json in [
@@ -3093,7 +3235,10 @@ mod tests {
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"late"}}]},"finish_reason":null}]}"#,
         ] {
             let response: StreamResponse = serde_json::from_str(json).unwrap();
-            assert!(response.choices[0].delta.has_payload(), "{json}");
+            assert!(
+                response.choices.decode().unwrap()[0].delta.has_payload(),
+                "{json}"
+            );
         }
     }
 
@@ -3153,17 +3298,17 @@ mod tests {
             ),
             (
                 ProviderStreamIncomplete::EofWithoutTerminalMarker.into(),
-                ProviderFailureClass::StreamStall,
+                ProviderFailureClass::StreamTruncated,
             ),
             (
                 ProviderStreamIncomplete::DoneWithoutFinishReason.into(),
-                ProviderFailureClass::StreamStall,
+                ProviderFailureClass::StreamTruncated,
             ),
             (
                 IncrementalLineDecoder::default()
                     .push(&[0xff, b'\n'])
                     .unwrap_err(),
-                ProviderFailureClass::StreamStall,
+                ProviderFailureClass::ResponseProtocol,
             ),
             (
                 crate::types::ProviderResponseTooLarge::new("provider_stream", 10, 11).into(),
@@ -3241,8 +3386,18 @@ mod tests {
             r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.summary","summary":"second"}]},"finish_reason":"tool_calls"}]}"#,
         )
         .unwrap();
-        let mut details = first.choices[0].delta.reasoning_details.clone().unwrap();
-        details.extend(second.choices[0].delta.reasoning_details.clone().unwrap());
+        let mut details = first.choices.decode().unwrap()[0]
+            .delta
+            .reasoning_details
+            .clone()
+            .unwrap();
+        details.extend(
+            second.choices.decode().unwrap()[0]
+                .delta
+                .reasoning_details
+                .clone()
+                .unwrap(),
+        );
 
         assert_eq!(
             details,
@@ -3278,6 +3433,8 @@ mod tests {
             let response: ApiChatResponse = serde_json::from_str(json).unwrap();
             let actual = response
                 .choices
+                .as_deref()
+                .unwrap()
                 .iter()
                 .map(|choice| {
                     (
@@ -3314,8 +3471,8 @@ mod tests {
             let response: StreamResponse = serde_json::from_str(json).unwrap();
             let error = response.error.as_ref().map(StreamError::description);
             assert_eq!(error.as_deref(), expected_error, "{json}");
-            let choices = response
-                .choices
+            let decoded = response.choices.decode().unwrap();
+            let choices = decoded
                 .iter()
                 .map(|choice| {
                     (
@@ -3854,13 +4011,17 @@ mod merged_stream_boundary_tests {
         let prefix = "data: {\"id\":\"gen-body\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
         for native_error in [false, true] {
             let suffix = if native_error {
-                "data: {\"choices\":[{\"delta\":{},\"error\":{\"code\":503,\"message\":\"private payload\",\"metadata\":{\"error_type\":\"provider_unavailable\"}}}]}\n\ndata: [DONE]\n\n"
+                "data: {\"choices\":[{\"delta\":null},{\"delta\":null,\"error\":{\"code\":503,\"message\":\"private payload\",\"metadata\":{\"error_type\":\"provider_unavailable\"}}}]}\n\ndata: [DONE]\n\n"
             } else {
                 ""
             };
             let response = decode(&(prefix.to_owned() + suffix));
             let chunks = response.stream.collect::<Vec<_>>().await;
-            assert!(!chunks.iter().any(|c| c.as_ref().is_ok_and(|c| c.is_final)));
+            assert!(
+                !chunks
+                    .iter()
+                    .any(|c| { c.as_ref().is_ok_and(|c| c.is_final || !c.delta.is_empty()) })
+            );
             let error = chunks.iter().find_map(|c| c.as_ref().err()).unwrap();
             let facts = OpenRouterProvider::new("fixture")
                 .classify_failure(error)
