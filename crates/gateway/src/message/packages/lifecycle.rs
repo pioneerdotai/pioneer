@@ -2212,12 +2212,12 @@ impl MessageProcessor {
                         &ownership,
                         super::super::apps::dev::is_dev(&guard.parent),
                     )?;
-                    self.install_mcp_plan(
+                    self.install_package_mcp_plan(
                         context,
                         request.clone(),
                         &guard.parent.workspace_id,
                         plan,
-                        Some(&ownership),
+                        &ownership,
                         None,
                         true,
                         action.registry_previous.is_some(),

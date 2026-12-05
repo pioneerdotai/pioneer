@@ -1407,12 +1407,12 @@ impl MessageProcessor {
                         super::apps::dev::is_dev(&parent),
                     ) {
                         Ok(native) => self
-                            .install_mcp_plan(
+                            .install_package_mcp_plan(
                                 context,
                                 request_id.clone(),
                                 workspace,
                                 native,
-                                Some(&ownership),
+                                &ownership,
                                 None,
                                 true,
                                 false,

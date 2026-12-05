@@ -112,14 +112,15 @@ impl MessageProcessor {
         }
     }
 
-    /// Plugin operations publish native changes before returning to their parent.
-    pub(crate) async fn install_mcp_plan(
+    /// Publish this member's change. The package lifecycle reloads the
+    /// workspace after all members have been applied.
+    pub(crate) async fn install_package_mcp_plan(
         &self,
         request_context: &RequestContext,
         request_id: RequestId,
         workspace_id: &str,
         plan: pioneer_mcp::McpInstallPlan,
-        ownership: Option<&pioneer_crud::PluginOwnershipWrite>,
+        ownership: &pioneer_crud::PluginOwnershipWrite,
         oauth_redirect_uri: Option<&str>,
         oauth_callback_unavailable: bool,
         preserve_oauth_identity: bool,
@@ -130,13 +131,14 @@ impl MessageProcessor {
                 request_id,
                 workspace_id,
                 plan,
-                ownership,
+                Some(ownership),
                 oauth_redirect_uri,
                 oauth_callback_unavailable,
                 preserve_oauth_identity,
             )
             .await?;
-        self.publish_mcp_changes(workspace_id, changed).await;
+        self.notify_mcp_changed(workspace_id, changed, now_timestamp_secs())
+            .await;
         Ok(response)
     }
 
