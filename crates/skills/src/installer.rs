@@ -1994,11 +1994,16 @@ installed_at=1
 
         assert!(result.is_err());
         assert!(!lock_path.exists());
-        let install_entries = fs::read_dir(install_root.as_path())
-            .ok()
-            .map(|entries| entries.count())
-            .unwrap_or_default();
-        assert_eq!(install_entries, 0);
+        let entries = |path: &Path| {
+            fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>()
+        };
+        let staging = std::ffi::OsString::from(".staging");
+        let lease = std::ffi::OsString::from(super::SKILL_COPY_LOCK);
+        assert_eq!(entries(&install_root.join(&staging)), [lease]);
+        assert_eq!(entries(&install_root), [staging]);
 
         let _ = fs::remove_dir_all(root);
     }

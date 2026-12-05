@@ -207,7 +207,7 @@ impl Render for PackageCatalogView {
                 || !self.marketplace.visible)
                 .then(|| self.render_list(cx));
             if self.kind == pioneer_client::plugins::PackageKind::App {
-                self.render_marketplace_tabs(installed, window, cx)
+                self.render_marketplace_tabs(installed, cx)
             } else {
                 installed.expect("Plugin list")
             }

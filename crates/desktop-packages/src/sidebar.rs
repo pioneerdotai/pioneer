@@ -123,12 +123,11 @@ impl Render for PluginsSidebar {
                         busy || view.applying_update.is_some(),
                         cx,
                     )
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         let _ = update_owner.update(cx, |view, cx| {
                             if registry_managed {
                                 view.select_plugin(None, cx);
-                                view.marketplace.visible = true;
-                                view.fetch_marketplace(cx);
+                                view.open_marketplace(window, cx);
                                 return;
                             }
                             view.pick_source(

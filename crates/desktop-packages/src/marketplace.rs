@@ -338,10 +338,29 @@ impl PackageCatalogView {
         cx.notify();
     }
 
+    pub(super) fn open_marketplace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marketplace.search.is_none() {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx).placeholder(t!("marketplace.search").to_string())
+            });
+            self.marketplace.search_subscription = Some(cx.subscribe(
+                &input,
+                |_: &mut Self, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ));
+            self.marketplace.search = Some(input);
+        }
+        self.marketplace.visible = true;
+        self.fetch_marketplace(cx);
+        cx.notify();
+    }
+
     pub(super) fn render_marketplace_tabs(
-        &mut self,
+        &self,
         installed: Option<AnyElement>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut panel = v_flex().size_full().min_h_0().child(
@@ -362,10 +381,8 @@ impl PackageCatalogView {
                     Button::new("apps-store-tab")
                         .label(t!("marketplace.store_tab").to_string())
                         .selected(self.marketplace.visible)
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.marketplace.visible = true;
-                            view.fetch_marketplace(cx);
-                            cx.notify();
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_marketplace(window, cx);
                         })),
                 ),
         );
@@ -383,22 +400,10 @@ impl PackageCatalogView {
                 }))
                 .into_any_element();
         }
-        if self.marketplace.search.is_none() {
-            let input = cx.new(|cx| {
-                InputState::new(window, cx).placeholder(t!("marketplace.search").to_string())
-            });
-            self.marketplace.search_subscription = Some(cx.subscribe(
-                &input,
-                |_: &mut Self, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        cx.notify();
-                    }
-                },
-            ));
-            self.marketplace.search = Some(input);
-        }
-        let search = self.marketplace.search.as_ref().expect("search input");
-        let query = search.read(cx).value().trim().to_lowercase();
+        let search = self.marketplace.search.as_ref();
+        let query = search
+            .map(|search| search.read(cx).value().trim().to_lowercase())
+            .unwrap_or_default();
         let rows = self
             .marketplace
             .apps
@@ -415,7 +420,7 @@ impl PackageCatalogView {
                 .gap_3()
                 .px_6()
                 .py_4()
-                .child(div().flex_1().child(Input::new(search)))
+                .child(div().flex_1().children(search.map(Input::new)))
                 .child(
                     Button::new("apps-store-refresh")
                         .label(t!("marketplace.refresh").to_string())

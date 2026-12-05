@@ -2447,9 +2447,10 @@ async fn assert_marketplace_skills_during_cleanup(
 #[pioneer_postgres_test::postgres_test]
 async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_releases() {
     use crate::message::apps::marketplace::Registry;
+    use crate::session::test_support::OutboundTestReceiver;
     use axum::response::IntoResponse;
     use pioneer_protocol::{
-        AppCatalogInstallation, AppItem, AppPreviewTarget, AppsCatalogInstallParams,
+        AppCatalogEntry, AppCatalogInstallation, AppItem, AppPreviewTarget, AppsCatalogInstallParams,
         AppsCatalogPage, JsonRpcRequest,
     };
     use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -2466,14 +2467,27 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         let connection = harness.connection_id;
         // Poll the RPC as its own runtime task, just as the WebSocket does.
         // The fixture itself holds several earlier RPC results and plans.
-        tokio::spawn(async move {
+        let mut operation = tokio::spawn(async move {
             processor
                 .process_request_for_connection(connection, &payload)
                 .await;
-        })
-        .await
-        .unwrap();
-        recv_response_by_id(&mut harness.rx, &id).await.result
+        });
+        let response = tokio::select! {
+            response = harness.rx.recv_response(&id) => {
+                operation.await.unwrap();
+                response
+            }
+            completed = &mut operation => {
+                completed.unwrap();
+                return recv_response_by_id(&mut harness.rx, &id).await.result;
+            }
+        };
+        let Some(Message::Text(payload)) = response else {
+            panic!("missing response for {method}");
+        };
+        serde_json::from_str::<JsonRpcResponse>(&payload)
+            .unwrap_or_else(|error| panic!("invalid response for {method}: {error}; {payload}"))
+            .result
     }
 
     let secrets = Arc::new(MarketplaceFixtureSecrets::default());
@@ -2769,7 +2783,21 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         .unwrap();
         page.apps.into_iter().next().unwrap()
     };
-    let install = |app: pioneer_protocol::AppCatalogEntry, target: Option<AppPreviewTarget>| {
+    // Drain notifications while in-process mutations are still publishing.
+    async fn with_notifications<T>(
+        rx: &mut OutboundTestReceiver,
+        operation: impl std::future::Future<Output = T>,
+    ) -> T {
+        tokio::pin!(operation);
+        loop {
+            tokio::select! {
+                result = &mut operation => return result,
+                frame = rx.recv() => assert!(frame.is_some(), "test websocket closed"),
+            }
+        }
+    }
+
+    let install = async |rx: &mut OutboundTestReceiver, app: AppCatalogEntry, target| {
         let params = serde_json::to_value(AppsCatalogInstallParams {
             workspace_id: workspace.clone(),
             slug: app.slug,
@@ -2778,13 +2806,17 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
             confirm_component_changes: true,
         })
         .unwrap();
-        request(
-            &processor,
-            &registry,
-            &connection,
-            methods::APPS_CATALOG_INSTALL,
-            params,
+        with_notifications(
+            rx,
+            request(
+                &processor,
+                &registry,
+                &connection,
+                methods::APPS_CATALOG_INSTALL,
+                params,
+            ),
         )
+        .await
     };
     let mut after = None;
     let mut slugs = Vec::new();
@@ -2834,7 +2866,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     let app = catalog().await;
     assert_eq!(app.installation, AppCatalogInstallation::Available);
     wrong_signature.store(true, Ordering::SeqCst);
-    let wrong = install(app.clone(), None).await.unwrap_err();
+    let wrong = install(&mut harness.rx, app.clone(), None).await.unwrap_err();
     assert_eq!(wrong.error.message, "apps.registry_verification_failed");
     assert_eq!(archive_requests.load(Ordering::SeqCst), 0);
     wrong_signature.store(false, Ordering::SeqCst);
@@ -2856,8 +2888,12 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         pioneer_protocol::McpInstallResultStatus::Installed
     );
     latest.store(3, Ordering::SeqCst);
-    let partial: AppItem =
-        serde_json::from_value(install(catalog().await, None).await.unwrap()).unwrap();
+    let partial: AppItem = serde_json::from_value(
+        install(&mut harness.rx, catalog().await, None)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(partial.state, "installed");
     assert_eq!(partial.status, "partial");
     assert!(
@@ -2884,18 +2920,26 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     assert!(futures_util::poll!(launch_waiter.as_mut()).is_pending());
     drop(sheets_admission);
     assert_eq!(
-        install(app.clone(), None).await.unwrap_err().error.message,
+        install(&mut harness.rx, app.clone(), None)
+            .await
+            .unwrap_err()
+            .error
+            .message,
         "apps.install_busy"
     );
     assert!(futures_util::poll!(launch_waiter.as_mut()).is_pending());
     drop(writer);
-    drop(launch_waiter.await);
+    let std::task::Poll::Ready(launch_guard) = futures_util::poll!(launch_waiter.as_mut()) else {
+        panic!("App launch admission was not released by the last owner");
+    };
+    drop(launch_guard);
 
     let terminal_admission = processor
         .try_app_install(&workspace, "terminal")
         .await
         .unwrap();
-    let first: AppItem = serde_json::from_value(install(app, None).await.unwrap()).unwrap();
+    let first: AppItem =
+        serde_json::from_value(install(&mut harness.rx, app, None).await.unwrap()).unwrap();
     assert_eq!(first.state, "installed");
     drop(terminal_admission);
     let parent = harness
@@ -3091,6 +3135,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         SecretId::mcp_secret(&second_ref).unwrap(),
     ));
     let rejected = install(
+        &mut harness.rx,
         app,
         Some(AppPreviewTarget {
             app_id: first.id.clone(),
@@ -3137,6 +3182,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         Some(SecretId::mcp_secret(&obsolete_token.ref_id).unwrap());
     let committed: AppItem = serde_json::from_value(
         install(
+            &mut harness.rx,
             catalog().await,
             Some(AppPreviewTarget {
                 app_id: first.id.clone(),
@@ -3286,7 +3332,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     );
 
     latest.store(2, Ordering::SeqCst);
-    let rejected = install(catalog().await, target(&updated))
+    let rejected = install(&mut harness.rx, catalog().await, target(&updated))
         .await
         .unwrap_err();
     assert_eq!(rejected.error.message, "apps.registry_verification_failed");
@@ -3315,7 +3361,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         .await
         .unwrap();
     latest.store(3, Ordering::SeqCst);
-    let failed = install(catalog().await, target(&updated))
+    let failed = install(&mut harness.rx, catalog().await, target(&updated))
         .await
         .unwrap_err();
     assert_eq!(failed.error.message, "apps.registry_previous_restored");
@@ -3428,8 +3474,9 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         Some(continue_id.clone()),
         crate::request_context::CanonicalMethod::rpc(methods::APPS_CONTINUE),
     );
-    let failed = processor
-        .mutate_plugin(
+    let failed = with_notifications(
+        &mut harness.rx,
+        processor.mutate_plugin(
             &context,
             &continue_id,
             pioneer_protocol::PluginsMutateParams {
@@ -3438,9 +3485,10 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
                 expected_revision: interrupted.revision,
                 intent: pioneer_protocol::PluginManagementIntent::Continue,
             },
-        )
-        .await
-        .unwrap_err();
+        ),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(failed.error.message, "apps.registry_previous_restored");
     let recovered = assert_previous(recovered).await;
     let trial_audit = harness
@@ -3508,13 +3556,13 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         other_publisher.installation,
         AppCatalogInstallation::Unavailable
     );
-    let rejected = install(other_publisher, Some(retained_target.clone()))
+    let rejected = install(&mut harness.rx, other_publisher, Some(retained_target.clone()))
         .await
         .unwrap_err();
     assert_eq!(rejected.error.message, "apps.registry_installation_changed");
     publisher_changed.store(false, Ordering::SeqCst);
     let restored: AppItem = serde_json::from_value(
-        install(retained.clone(), Some(retained_target.clone()))
+        install(&mut harness.rx, retained.clone(), Some(retained_target.clone()))
             .await
             .unwrap(),
     )
@@ -3625,7 +3673,9 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         matches!(app.installation, AppCatalogInstallation::Manual { ref version, .. } if version.as_deref() == Some("1.0.0"))
     );
     latest.store(3, Ordering::SeqCst);
-    let failed = install(catalog().await, target(&manual)).await.unwrap_err();
+    let failed = install(&mut harness.rx, catalog().await, target(&manual))
+        .await
+        .unwrap_err();
     assert_eq!(failed.error.message, "apps.registry_previous_restored");
     let recovered_manual = harness
         .crud_store
@@ -3687,7 +3737,9 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         app_id: manual.id.clone(),
         expected_revision: removal.revision,
     });
-    let refused = install(catalog().await, still_removing).await.unwrap_err();
+    let refused = install(&mut harness.rx, catalog().await, still_removing)
+        .await
+        .unwrap_err();
     assert_eq!(refused.error.message, "apps.registry_installation_changed");
     // Resume removal, then use only the catalog target and explicit consent.
     let removal: pioneer_protocol::AppsMutationResponse = serde_json::from_value(marketplace_fixture_rpc(
@@ -3711,12 +3763,16 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
                "confirm_component_changes":false}),
     ).await.unwrap_err();
     assert_eq!(refused.error.message, "apps.registry_installation_changed");
-    let refused = install(app.clone(), None).await.unwrap_err();
+    let refused = install(&mut harness.rx, app.clone(), None).await.unwrap_err();
     assert_eq!(refused.error.message, "apps.registry_installation_changed");
     assert_eq!(std::fs::read_to_string(&data).unwrap(), "manual document");
     let adopt_target = retained_target.clone();
-    let adopted: AppItem =
-        serde_json::from_value(install(app, Some(adopt_target)).await.unwrap()).unwrap();
+    let adopted: AppItem = serde_json::from_value(
+        install(&mut harness.rx, app, Some(adopt_target))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(adopted.id, manual.id);
     assert_eq!(adopted.version.as_deref(), Some("1.1.0"));
     assert_eq!(std::fs::read_to_string(&data).unwrap(), "manual document");
@@ -3746,7 +3802,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     let data = std::path::Path::new(&parent.data_path).join("active-manual.txt");
     std::fs::write(&data, "another document").unwrap();
     let transitioned: AppItem = serde_json::from_value(
-        install(catalog().await, target(&active_manual))
+        install(&mut harness.rx, catalog().await, target(&active_manual))
             .await
             .unwrap(),
     )
@@ -3754,28 +3810,11 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     assert_eq!(transitioned.id, active_manual.id);
     assert_eq!(transitioned.version.as_deref(), Some("1.1.0"));
     assert_eq!(std::fs::read_to_string(data).unwrap(), "another document");
-    // These are in-process calls, so their reply is returned directly. Drain
-    // websocket notifications concurrently as Desktop does for large updates.
-    async fn with_notifications<T>(
-        rx: &mut crate::session::test_support::OutboundTestReceiver,
-        operation: impl std::future::Future<Output = T>,
-    ) -> T {
-        tokio::pin!(operation);
-        loop {
-            tokio::select! {
-                result = &mut operation => return result,
-                frame = rx.recv() => assert!(frame.is_some(), "test websocket closed"),
-            }
-        }
-    }
     latest.store(5, Ordering::SeqCst);
     let at_limit: AppItem = serde_json::from_value(
-        with_notifications(
-            &mut harness.rx,
-            install(catalog().await, target(&transitioned)),
-        )
-        .await
-        .unwrap(),
+        install(&mut harness.rx, catalog().await, target(&transitioned))
+            .await
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(at_limit.status, "installed");
@@ -3783,7 +3822,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     let retiring = tool("sheets-limit-0").await.unwrap();
     latest.store(6, Ordering::SeqCst);
     let replaced: AppItem = serde_json::from_value(
-        with_notifications(&mut harness.rx, install(catalog().await, target(&at_limit)))
+        install(&mut harness.rx, catalog().await, target(&at_limit))
             .await
             .unwrap(),
     )
