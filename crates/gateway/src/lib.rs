@@ -28,6 +28,7 @@ mod database;
 mod windows_shutdown;
 #[cfg(windows)]
 pub use windows_shutdown::signal_windows_gateway_shutdown;
+mod app_view_origin;
 mod epic5_observability;
 mod helpers;
 mod hook_run_store;

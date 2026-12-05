@@ -211,7 +211,11 @@ impl GatewayHttpState {
         session_manager: Arc<SessionManager>,
     ) -> Result<Self, GatewayHttpStateError> {
         let http_streams = HttpStreamRegistry::new(&config.gateway.artifacts)?;
-        let view_grants = ViewGrantService::new(&config.gateway.artifacts)?;
+        let view_grants = ViewGrantService::new_with_app_origins(
+            &config.gateway.artifacts,
+            config.gateway.app_view_domain.as_deref(),
+            message_processor.app_view_local_port(),
+        )?;
         auth_service.add_disconnect_hook(http_streams.clone());
         auth_service.add_disconnect_hook(view_grants.clone());
         message_processor.set_artifact_stream_invalidation(http_streams.clone());

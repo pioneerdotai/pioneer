@@ -311,6 +311,23 @@ pub fn canonical_app_locale(value: &str) -> Result<String, &'static str> {
         .map_err(|_| "invalid_locale")
 }
 
+/// Encode the case-sensitive installation ID as a single DNS label.
+pub fn app_view_host_label(id: &str) -> Option<String> {
+    if id.is_empty() || id.len() > 63 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    if id.bytes().any(|b| b.is_ascii_uppercase()) {
+        // '-' is absent from stored installation IDs. The escape marker keeps
+        // encoded mixed-case IDs distinct from every lower-case ID.
+        (id.len() <= 30).then(|| format!("0-{}", hex::encode(id)))
+    } else {
+        Some(id.to_owned())
+    }
+}
+
+/// The Gateway-owned entry point on a dedicated app origin.
+pub const APP_VIEW_BOOTSTRAP_PATH: &str = "/_pioneer/view-bootstrap/";
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AppViewParams {
@@ -319,6 +336,10 @@ pub struct AppViewParams {
     /// Connection-local identity for retries of a single AppView opening.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening_id: Option<u64>,
+    /// False requests the configured HTTPS apps zone. True requests loopback HTTP.
+    /// Omit for clients that only support the legacy path-based view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_origin: Option<bool>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct AppViewBootstrap {
@@ -328,6 +349,10 @@ pub struct AppViewBootstrap {
     /// lease handle for dev views and must never be loaded into their browser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev_url: Option<String>,
+    /// One-time browser entry on a dedicated app origin. With this field set,
+    /// relative_url is a native lease handle and cannot serve browser requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_url: Option<crate::AuthSecretString>,
     pub package_revision: i64,
     pub relative_url: crate::AuthSecretString,
     pub expires_at: u64,

@@ -26,6 +26,13 @@
       "format": "uint64",
       "minimum": 0
     },
+    "origin_url": {
+      "description": "One-time browser entry on a dedicated app origin. With this field set,\nrelative_url is a native lease handle and cannot serve browser requests.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "package_revision": {
       "type": "integer",
       "format": "int64"

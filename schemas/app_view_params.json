@@ -6,6 +6,13 @@
     "app_id": {
       "type": "string"
     },
+    "local_origin": {
+      "description": "False requests the configured HTTPS apps zone. True requests loopback HTTP.\nOmit for clients that only support the legacy path-based view.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "opening_id": {
       "description": "Connection-local identity for retries of a single AppView opening.",
       "type": [

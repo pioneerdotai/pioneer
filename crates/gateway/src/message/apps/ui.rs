@@ -1,7 +1,7 @@
 //! App UI admission and execution-scoped view grants.
 use super::super::*;
 use crate::view_grants::{
-    AppViewGrantScope, ViewGrantDisposition, ViewGrantScope, ViewGrantSubject,
+    AppBrowserView, AppViewGrantScope, ViewGrantDisposition, ViewGrantScope, ViewGrantSubject,
 };
 use anyhow::{Context, Result};
 use pioneer_observability::{
@@ -9,6 +9,13 @@ use pioneer_observability::{
     scenario::{Correlation, Outcome},
 };
 impl MessageProcessor {
+    pub(crate) fn app_view_local_port(&self) -> Option<u16> {
+        self.gateway_listen_addr
+            .read()
+            .ok()?
+            .map(|address| address.port())
+    }
+
     pub(crate) async fn app_ui_endpoint(
         &self,
         context: &crate::request_context::AuthenticatedRequestContext,
@@ -61,6 +68,12 @@ impl MessageProcessor {
     }
     pub(super) async fn app_open_view(&self, context: &RequestContext, request: JsonRpcRequest) {
         let id = request.id;
+        let origin_requested = request
+            .params
+            .as_ref()
+            .and_then(|params| params.get("local_origin"))
+            .and_then(serde_json::Value::as_bool)
+            .is_some();
         let trace = AppTrace::start("gateway.open_view");
         let result: Result<pioneer_protocol::AppViewBootstrap> = async {
             let params: pioneer_protocol::AppViewParams =
@@ -159,6 +172,17 @@ impl MessageProcessor {
             } else {
                 None
             };
+            let origin = if development {
+                None
+            } else {
+                params
+                    .local_origin
+                    .and_then(|local| service.app_origins.origin(&parent.id, local))
+            };
+            let browser = origin.as_ref().map(|origin| AppBrowserView {
+                origin: origin.clone(),
+                entry_path: ui.path.clone(),
+            });
             let scope = ViewGrantScope {
                 gateway_id: principal.gateway_id.clone(),
                 principal_id: principal.principal_id.clone(),
@@ -178,22 +202,36 @@ impl MessageProcessor {
                     connection,
                     hold.context("apps.not_ready")?,
                     &attempt.context("apps.not_ready")?,
+                    browser,
                 );
                 service.finish_pending_app(connection, &params.app_id, params.opening_id);
                 issued
             }
             .map_err(|_| anyhow::anyhow!("apps.view_unavailable"))?;
-            let base = issued.secret.into_relative_url().replacen(
-                "/storage/views/",
-                "/storage/app-views/",
-                1,
-            );
+            let issued_url = issued.secret.into_relative_url();
+            let token = issued_url
+                .strip_prefix("/storage/views/")
+                .context("apps.view_unavailable")?;
+            let origin_url = origin.map(|origin| {
+                pioneer_protocol::AuthSecretString::new(format!(
+                    "{origin}{}{token}",
+                    pioneer_protocol::APP_VIEW_BOOTSTRAP_PATH,
+                ))
+            });
+            let entry = if origin_url.is_some() {
+                "/"
+            } else {
+                ui.path.as_str()
+            };
             grant.finish(Outcome::Confirmed);
             Ok(pioneer_protocol::AppViewBootstrap {
                 development,
                 dev_url,
+                origin_url,
                 package_revision: parent.revision,
-                relative_url: pioneer_protocol::AuthSecretString::new(format!("{base}{}", ui.path)),
+                relative_url: pioneer_protocol::AuthSecretString::new(format!(
+                    "/storage/app-views/{token}{entry}"
+                )),
                 expires_at: issued.expires_at_unix,
                 execution_id,
                 title: manifest.presentation("", &Default::default()).name,
@@ -233,11 +271,15 @@ impl MessageProcessor {
                 .await
             }
             Err(_) => {
-                self.send_error(
-                    context.connection_id(),
-                    super::super::packages::plugin_error(&id, "apps.view_unavailable"),
-                )
-                .await
+                let mut response =
+                    super::super::packages::plugin_error(&id, "apps.view_unavailable");
+                if origin_requested {
+                    // Distinguish a handled origin-capable open from an
+                    // older Gateway rejecting its unknown request field.
+                    response.error.data =
+                        Some(serde_json::json!({"code": "apps.origin_open_failed"}));
+                }
+                self.send_error(context.connection_id(), response).await;
             }
         }
     }
