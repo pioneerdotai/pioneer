@@ -14,9 +14,9 @@ use pioneer_protocol::{
     EXECUTION_CHECKPOINT_DEFAULT_TOOL_DETAIL_LIMIT, ExecutionCheckpointPayload,
     ExecutionCheckpointProviderBudgetInput, ExecutionCheckpointWindowSummary,
     ExecutionWindowExhaustionReason, ExecutionWindowStatus, ProviderFailureClass,
-    ProviderFailureDetails, RecoveryAction, RecoveryAttemptContext, RecoveryJobStatus,
-    RecoveryTrigger, ToolMetadata, ToolRecoveryIdempotencyMode, ToolRecoveryPolicySnapshot,
-    ToolRecoveryRetryClass, TurnItemType, TurnStatus, UserInput,
+    ProviderFailureDetails, ProviderFailureStage, RecoveryAction, RecoveryAttemptContext,
+    RecoveryJobStatus, RecoveryTrigger, ToolMetadata, ToolRecoveryIdempotencyMode,
+    ToolRecoveryPolicySnapshot, ToolRecoveryRetryClass, TurnItemType, TurnStatus, UserInput,
     build_execution_checkpoint_original_request_summary, build_execution_checkpoint_payload,
     build_execution_checkpoint_provider_budget_summary, build_execution_checkpoint_tool_summary,
     generate_id,
@@ -331,16 +331,21 @@ impl Default for RecoveryPolicyRegistry {
                 no_progress_limit: 1,
             },
         );
-        by_provider_failure_class.insert(
+        for class in [
             ProviderFailureClass::UnsupportedStreaming,
-            ProviderRecoveryPolicy {
-                action: DisableStreaming,
-                max_attempts: 1,
-                base_backoff_secs: 1,
-                max_wall_clock_secs: 120,
-                no_progress_limit: 1,
-            },
-        );
+            ProviderFailureClass::ResponseProtocol,
+        ] {
+            by_provider_failure_class.insert(
+                class,
+                ProviderRecoveryPolicy {
+                    action: DisableStreaming,
+                    max_attempts: 1,
+                    base_backoff_secs: 1,
+                    max_wall_clock_secs: 120,
+                    no_progress_limit: 1,
+                },
+            );
+        }
         by_provider_failure_class.insert(
             ProviderFailureClass::UnsupportedParameter,
             non_retryable_provider_failure_policy(),
@@ -871,6 +876,15 @@ impl RecoveryCoordinator {
                 .policy_registry
                 .policy_for_provider_failure(ProviderFailureClass::NetworkTransient);
         }
+        if failure.class == ProviderFailureClass::ResponseProtocol
+            && (failure.transport != pioneer_protocol::ProviderTransportKind::Stream
+                || !matches!(
+                    failure.stage,
+                    ProviderFailureStage::MidStream | ProviderFailureStage::Finalize
+                ))
+        {
+            return non_retryable_provider_failure_policy();
+        }
         if !failure.is_recoverable_hint {
             return non_retryable_provider_failure_policy();
         }
@@ -1057,7 +1071,11 @@ impl RecoveryCoordinator {
             return Ok(Vec::new());
         }
 
-        if self.provider_recovery_policy(&failure).action == RecoveryAction::MarkFailed {
+        if self.provider_recovery_policy(&failure).action == RecoveryAction::MarkFailed
+            || failure.class == ProviderFailureClass::ResponseProtocol
+        {
+            // A running recovery has a fixed policy and budget. A protocol
+            // failure here must not start another stream under the old policy.
             return self
                 .terminalize_active_non_retryable_provider_failure(
                     job,
@@ -5149,6 +5167,22 @@ impl RecoveryCoordinator {
                     plan.force_non_stream = true;
                 }
             }
+            ProviderFailureClass::ResponseProtocol => {
+                if attempt_number == 1
+                    && job.action == RecoveryAction::DisableStreaming
+                    && matches!(
+                        job.transport_stage,
+                        Some(ProviderFailureStage::MidStream | ProviderFailureStage::Finalize)
+                    )
+                    && provider_snapshot_field(job, "transport") == Some("stream")
+                    && job.policy_snapshot["is_recoverable_hint"].as_bool() == Some(true)
+                {
+                    plan.force_non_stream = true;
+                } else {
+                    plan.terminal_reason =
+                        Some("provider response protocol fallback is unavailable".to_owned());
+                }
+            }
             ProviderFailureClass::UnsupportedStreaming => {
                 if provider_snapshot_field(job, "transport") == Some("stream") {
                     plan.force_non_stream = true;
@@ -5932,6 +5966,7 @@ pub(crate) fn provider_failure_class_name(class: ProviderFailureClass) -> &'stat
         ProviderFailureClass::MaxOutputTokens => "max_output_tokens",
         ProviderFailureClass::StreamStall => "stream_stall",
         ProviderFailureClass::StreamTruncated => "stream_truncated",
+        ProviderFailureClass::ResponseProtocol => "response_protocol",
         ProviderFailureClass::EmptyResponse => "empty_response",
         ProviderFailureClass::ProviderRejected => "provider_rejected",
         ProviderFailureClass::UnsupportedParameter => "unsupported_parameter",
@@ -12919,6 +12954,91 @@ mod tests {
                 policy.max_attempts, 1,
                 "{class:?} must get exactly one changed-request attempt"
             );
+        }
+    }
+
+    #[pioneer_postgres_test::postgres_test]
+    async fn response_protocol_recovery_admits_one_non_stream_attempt_and_persists_class() {
+        let (store, coordinator) = setup_coordinator().await;
+        for (index, transport, hint) in [
+            (0, ProviderTransportKind::Stream, true),
+            (1, ProviderTransportKind::Stream, false),
+            (2, ProviderTransportKind::NonStream, true),
+        ] {
+            let mut failure = provider_failure(
+                ProviderFailureClass::ResponseProtocol,
+                "unexpected provider response event",
+            );
+            failure.transport = transport;
+            failure.stage = ProviderFailureStage::MidStream;
+            failure.is_recoverable_hint = hint;
+            let turn_id = format!("turn_response_protocol_{index}");
+            let job = coordinator
+                .enqueue_provider_failure_job(
+                    &ProviderFailureCandidate {
+                        turn_id,
+                        item_id: "reasoning".into(),
+                        item_type: TurnItemType::Reasoning,
+                        failure,
+                    },
+                    1_700_000_000,
+                )
+                .await
+                .unwrap()
+                .into_job();
+            let reloaded = store.get_recovery_job(&job.id).await.unwrap().unwrap();
+            assert_eq!(
+                reloaded.error_class,
+                Some(ProviderFailureClass::ResponseProtocol)
+            );
+            assert!(
+                reloaded
+                    .diagnostic
+                    .as_ref()
+                    .unwrap()
+                    .public_message()
+                    .contains("received a response that did not match the provider protocol")
+            );
+            let admitted = index == 0;
+            assert_eq!(reloaded.max_attempts, i64::from(admitted));
+            assert_eq!(
+                reloaded.action,
+                if admitted {
+                    RecoveryAction::DisableStreaming
+                } else {
+                    RecoveryAction::MarkFailed
+                }
+            );
+            let first = coordinator.build_attempt_plan(&reloaded, 1).await.unwrap();
+            assert_eq!(first.force_non_stream, admitted);
+            assert_eq!(first.terminal_reason.is_none(), admitted);
+            let second = coordinator.build_attempt_plan(&reloaded, 2).await.unwrap();
+            assert!(!second.force_non_stream);
+            assert!(second.terminal_reason.is_some());
+
+            if admitted {
+                let active_attempt = claim_and_activate(&store, &job.id).await;
+                let final_failure = provider_failure(
+                    ProviderFailureClass::ResponseProtocol,
+                    "invalid non-stream response",
+                );
+                coordinator
+                    .record_recovery_provider_failure(
+                        &job.id,
+                        &active_attempt,
+                        final_failure,
+                        1_700_000_002,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let final_job = store.get_recovery_job(&job.id).await.unwrap().unwrap();
+                assert_eq!(final_job.status, RecoveryJobStatus::Failed);
+                let final_diagnostic = final_job.diagnostic.unwrap();
+                let last = final_diagnostic.last_failure.unwrap();
+                assert_eq!(last.transport, ProviderTransportKind::NonStream);
+                assert_eq!(last.class, ProviderFailureClass::ResponseProtocol);
+            }
         }
     }
 

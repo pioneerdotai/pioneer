@@ -2,6 +2,7 @@ use crate::attachments::{
     PreparedAttachmentSource, PreparedProviderMessages, attachment_bytes,
     ensure_no_unrendered_attachments, prepare_messages_for_provider_async,
 };
+use crate::failure::ResponseProtocolError;
 
 #[cfg(test)]
 use crate::attachments::{prepare_messages_for_provider, prepare_messages_for_provider_model};
@@ -194,21 +195,81 @@ struct ApiThinkingConfig {
 
 // ── Gemini API response types ───────────────────────────────────────────────
 
+#[derive(Debug, Default, Deserialize)]
+enum GeminiEventType {
+    #[default]
+    #[serde(skip)]
+    Unspecified,
+    #[serde(rename = "error")]
+    Error,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ApiGenerateResponse {
+struct ApiGenerateResponse<C = Vec<ApiCandidate>> {
+    #[serde(default, rename = "type")]
+    event_type: GeminiEventType,
     #[serde(default)]
     response_id: Option<String>,
     #[serde(default)]
     model_version: Option<String>,
     #[serde(default)]
-    candidates: Vec<ApiCandidate>,
+    candidates: C,
     #[serde(default)]
     usage_metadata: Option<ApiUsageMetadata>,
     #[serde(default)]
-    error: Option<GeminiStreamError>,
+    error: Option<GeminiResponseError>,
     #[serde(default)]
-    prompt_feedback: Option<ApiPromptFeedback>,
+    prompt_feedback: crate::tools::parse::DeferredResponseField<Option<ApiPromptFeedback>>,
+}
+
+type ApiGenerateWireResponse =
+    ApiGenerateResponse<crate::tools::parse::DeferredResponseField<Vec<ApiCandidate>>>;
+
+impl<C> ApiGenerateResponse<C> {
+    fn validate_outcome(&self, named_error: bool) -> Result<()> {
+        crate::failure::require_error_payload(
+            named_error || matches!(self.event_type, GeminiEventType::Error),
+            self.error.is_some(),
+        )?;
+        if let Some(error) = &self.error {
+            return Err(error.outcome());
+        }
+        if let Some(reason) = self
+            .prompt_feedback
+            .decode()?
+            .and_then(|feedback| feedback.block_reason)
+        {
+            crate::failure::require_error_payload(true, !reason.trim().is_empty())?;
+            return Err(crate::failure::NativeResponseStatusError::new(
+                "Gemini blocked prompt",
+                None,
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+impl ApiGenerateWireResponse {
+    fn decode(self, named_error: bool) -> Result<ApiGenerateResponse> {
+        let candidates = self
+            .validate_outcome(named_error)
+            .and_then(|()| self.candidates.decode())
+            .map_err(|error| match GeminiProvider::extract_usage(&self) {
+                Some(usage) => crate::usage::with_error_usage(error, &usage),
+                None => error,
+            })?;
+        Ok(ApiGenerateResponse {
+            candidates,
+            event_type: self.event_type,
+            response_id: self.response_id,
+            model_version: self.model_version,
+            usage_metadata: self.usage_metadata,
+            error: self.error,
+            prompt_feedback: self.prompt_feedback,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -219,14 +280,26 @@ struct ApiPromptFeedback {
 }
 
 #[derive(Debug, Deserialize)]
-struct GeminiStreamError {
+struct GeminiResponseError {
     #[serde(default)]
     code: Option<u16>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
 }
 
-impl GeminiStreamError {
+impl GeminiResponseError {
     fn outcome(&self) -> anyhow::Error {
-        crate::failure::NativeStreamStatusError::new("Gemini", self.code).into()
+        let code = self.code.filter(|code| *code != 0);
+        let has_detail = code.is_some()
+            || [&self.status, &self.message]
+                .iter()
+                .any(|field| field.as_deref().is_some_and(|text| !text.trim().is_empty()));
+        match crate::failure::require_error_payload(true, has_detail) {
+            Ok(()) => crate::failure::NativeResponseStatusError::new("Gemini", code).into(),
+            Err(error) => error,
+        }
     }
 }
 
@@ -736,7 +809,7 @@ impl GeminiProvider {
         }
     }
 
-    fn extract_usage(response: &ApiGenerateResponse) -> Option<TokenUsage> {
+    fn extract_usage<C>(response: &ApiGenerateResponse<C>) -> Option<TokenUsage> {
         (response.usage_metadata.is_some()
             || response.response_id.is_some()
             || response.model_version.is_some())
@@ -891,28 +964,17 @@ impl GeminiProvider {
                     }
                 };
                 for frame in lines {
+                    if let Err(error) = frame.validate_json_event(None) {
+                        let _ = tx.send(Err(error)).await;
+                        return;
+                    }
                     let data = frame.data.as_str();
 
-                    match serde_json::from_str::<ApiGenerateResponse>(data) {
+                    let resp = serde_json::from_str::<ApiGenerateWireResponse>(data)
+                        .map_err(|_| ResponseProtocolError("malformed Gemini SSE frame").into())
+                        .and_then(|resp| resp.decode(frame.is_named_error()));
+                    match resp {
                         Ok(mut resp) => {
-                            if let Some(error) = &resp.error {
-                                let _ = tx.send(Err(error.outcome())).await;
-                                return;
-                            }
-                            if resp
-                                .prompt_feedback
-                                .as_ref()
-                                .is_some_and(|feedback| feedback.block_reason.is_some())
-                            {
-                                let _ = tx
-                                    .send(Err(crate::failure::NativeStreamStatusError::new(
-                                        "Gemini blocked prompt",
-                                        None,
-                                    )
-                                    .into()))
-                                    .await;
-                                return;
-                            }
                             if terminal_reason.is_some()
                                 && resp.candidates.iter().any(|candidate| {
                                     candidate
@@ -922,7 +984,10 @@ impl GeminiProvider {
                                 })
                             {
                                 let _ = tx
-                                    .send(Err(anyhow!("Gemini sent content after finishReason")))
+                                    .send(Err(ResponseProtocolError(
+                                        "Gemini sent content after finishReason",
+                                    )
+                                    .into()))
                                     .await;
                                 return;
                             }
@@ -982,7 +1047,10 @@ impl GeminiProvider {
                                     .is_some_and(|previous| previous != reason)
                                 {
                                     let _ = tx
-                                        .send(Err(anyhow!("contradictory Gemini finish reason")))
+                                        .send(Err(ResponseProtocolError(
+                                            "contradictory Gemini finish reason",
+                                        )
+                                        .into()))
                                         .await;
                                     return;
                                 }
@@ -997,12 +1065,8 @@ impl GeminiProvider {
                                 terminal_reason = Some(termination);
                             }
                         }
-                        Err(_) => {
-                            if tx
-                                .send(Err(anyhow!("malformed Gemini SSE frame")))
-                                .await
-                                .is_err()
-                            {
+                        Err(error) => {
+                            if tx.send(Err(error)).await.is_err() {
                                 return;
                             }
                             return;
@@ -1069,6 +1133,10 @@ impl crate::traits::Provider for GeminiProvider {
         }
     }
 
+    fn supports_non_stream_recovery(&self) -> bool {
+        true
+    }
+
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
         let request = crate::tools::policy::prepare_request(self.name(), request)?;
         let model = request.model.clone();
@@ -1097,12 +1165,13 @@ impl crate::traits::Provider for GeminiProvider {
             return Err(Self::api_error(response).await);
         }
 
-        let api_response: ApiGenerateResponse = crate::http::read_response_json_bounded(
+        let api_response: ApiGenerateWireResponse = crate::http::read_response_json_bounded(
             response,
             Default::default(),
             "provider_response",
         )
         .await?;
+        let api_response = api_response.decode(false)?;
         let usage = Self::extract_usage(&api_response);
 
         let text = Self::extract_text(&api_response).unwrap_or_default();

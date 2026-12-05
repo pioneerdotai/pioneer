@@ -1,5 +1,6 @@
 #[cfg(test)]
 use crate::attachments::prepare_messages_for_request;
+use crate::failure::ResponseProtocolError;
 use crate::{
     attachments::{
         PreparedAttachmentSource, PreparedProviderMessages, attachment_bytes, attachment_data_url,
@@ -7,7 +8,7 @@ use crate::{
     },
     tools::call::{StreamToolCallAccumulator, StreamToolCallDelta, StreamToolFunctionDelta},
     tools::parse::parse_tool_calls,
-    tools::stream::IncrementalSseDecoder,
+    tools::stream::{ChatEventType, IncrementalSseDecoder},
     types::{
         ChatMessage, ChatRequest, ChatResponse, InputContentType, InputTypeSupport,
         ProviderCapabilities, ProviderInputCapabilities, ProviderReplayState, ProviderTermination,
@@ -211,7 +212,14 @@ struct ApiChatResponse {
     model: Option<String>,
     #[serde(default)]
     id: Option<String>,
-    choices: Vec<ApiChoice>,
+    #[serde(default)]
+    choices: crate::tools::parse::DeferredResponseField<Option<Vec<ApiChoice>>>,
+    #[serde(default, rename = "type")]
+    event_type: Option<String>,
+    #[serde(default)]
+    object: Option<String>,
+    #[serde(default)]
+    error: Option<crate::failure::NativeChatError>,
     #[serde(default)]
     usage: Option<ApiUsage>,
 }
@@ -254,6 +262,10 @@ type ApiUsage = crate::usage::ChatUsage;
 
 #[derive(Debug, Deserialize)]
 struct StreamResponse {
+    #[serde(default, rename = "type")]
+    event_type: ChatEventType,
+    #[serde(default)]
+    object: Option<crate::tools::stream::ChatStreamObject>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -261,9 +273,9 @@ struct StreamResponse {
     #[serde(default)]
     usage: Option<ApiUsage>,
     #[serde(default)]
-    choices: Vec<StreamChoice>,
+    choices: crate::tools::parse::DeferredResponseField<Vec<StreamChoice>>,
     #[serde(default)]
-    error: Option<StreamError>,
+    error: Option<crate::failure::NativeChatError>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -313,42 +325,6 @@ impl StreamDelta {
                 .function_call
                 .as_ref()
                 .is_some_and(StreamToolFunctionDelta::has_payload)
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct StreamError {
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
-    code: Option<serde_json::Value>,
-    #[serde(default, rename = "type")]
-    error_type: Option<String>,
-}
-
-impl StreamError {
-    fn description(self) -> String {
-        let mut parts = Vec::new();
-        if let Some(message) = self.message.filter(|message| !message.is_empty()) {
-            parts.push(message);
-        }
-        if let Some(error_type) = self.error_type.filter(|error_type| !error_type.is_empty()) {
-            parts.push(format!("type={error_type}"));
-        }
-        if let Some(code) = self.code {
-            let code = code
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| code.to_string());
-            if !code.is_empty() {
-                parts.push(format!("code={code}"));
-            }
-        }
-        if parts.is_empty() {
-            "unknown stream error".to_owned()
-        } else {
-            parts.join(", ")
-        }
     }
 }
 
@@ -1397,11 +1373,15 @@ impl ChatCompletionsApiCompatibleProvider {
         );
         let usage = Some(combined_usage.clone());
         (|| {
-            let choice = api_response
-                .choices
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow!("no response from {}", self.name))?;
+            let choice = crate::failure::buffered_chat_choices(
+                api_response.event_type.as_deref(),
+                api_response.object.as_deref(),
+                api_response.error,
+                api_response.choices,
+            )?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("no response from {}", self.name))?;
             let termination = choice
                 .finish_reason
                 .as_deref()
@@ -1527,9 +1507,9 @@ fn merge_aihubmix_reasoning_details(
     accumulated: &mut Option<serde_json::Value>,
     delta: serde_json::Value,
 ) -> Result<()> {
-    let fields = delta
-        .as_object()
-        .ok_or_else(|| anyhow!("invalid AIHubMix reasoning_details delta"))?;
+    let fields = delta.as_object().ok_or(ResponseProtocolError(
+        "invalid AIHubMix reasoning_details delta",
+    ))?;
     let target = accumulated
         .get_or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
@@ -1542,18 +1522,25 @@ fn merge_aihubmix_reasoning_details(
                 .entry(key.clone())
                 .or_insert_with(|| serde_json::json!(""));
             let serde_json::Value::String(previous) = entry else {
-                return Err(anyhow!("conflicting AIHubMix reasoning_details field"));
+                return Err(
+                    ResponseProtocolError("conflicting AIHubMix reasoning_details field").into(),
+                );
             };
             previous.push_str(text);
         } else if !value.is_null() {
             target.insert(key.clone(), value.clone());
         }
     }
-    anyhow::ensure!(
-        serde_json::to_vec(accumulated)?.len()
-            <= crate::ProviderResponseLimits::default().max_replay_bytes,
-        "AIHubMix reasoning_details limit"
-    );
+    let observed = serde_json::to_vec(accumulated)?.len();
+    let limit = crate::ProviderResponseLimits::default().max_replay_bytes;
+    if observed > limit {
+        return Err(crate::ProviderResponseTooLarge::new(
+            "aihubmix_reasoning_details",
+            limit,
+            observed,
+        )
+        .into());
+    }
     Ok(())
 }
 
@@ -1626,6 +1613,10 @@ impl ChatCompletionsApiCompatibleProvider {
                     }
                 };
                 for frame in lines {
+                    if let Err(error) = frame.validate_json_event(Some("chat.completion.chunk")) {
+                        let _ = tx.send(Err(error)).await;
+                        return;
+                    }
                     let data = frame.data.as_str();
 
                     if data.trim() == "[DONE]" {
@@ -1642,14 +1633,12 @@ impl ChatCompletionsApiCompatibleProvider {
 
                     match serde_json::from_str::<StreamResponse>(data) {
                         Ok(resp) => {
-                            if terminal_reason.is_some()
-                                && resp.choices.iter().any(|choice| {
-                                    choice.delta.has_payload(details_authority.is_some())
-                                })
-                            {
-                                let _ = tx
-                                    .send(Err(anyhow!("provider sent payload after finish_reason")))
-                                    .await;
+                            if let Err(error) = frame.require_chat_error_payload(
+                                resp.event_type,
+                                resp.object,
+                                resp.error.is_some(),
+                            ) {
+                                let _ = tx.send(Err(error)).await;
                                 return;
                             }
                             if resp.usage.is_some() || resp.id.is_some() {
@@ -1669,36 +1658,49 @@ impl ChatCompletionsApiCompatibleProvider {
                                 }
                             }
                             if let Some(error) = resp.error {
-                                let status = error
-                                    .code
-                                    .as_ref()
-                                    .and_then(serde_json::Value::as_u64)
-                                    .and_then(|code| u16::try_from(code).ok());
-                                let outcome = crate::failure::native_chat_stream_error(
-                                    &error.description(),
-                                    status,
-                                );
-                                let _ = tx.send(Err(outcome)).await;
+                                let _ = tx.send(Err(error.into_error())).await;
                                 return;
                             }
-                            for choice in resp.choices {
+                            let choices = match resp.choices.decode() {
+                                Ok(choices) => choices,
+                                Err(error) => {
+                                    let _ = tx.send(Err(error)).await;
+                                    return;
+                                }
+                            };
+                            if terminal_reason.is_some()
+                                && choices.iter().any(|choice| {
+                                    choice.delta.has_payload(details_authority.is_some())
+                                })
+                            {
+                                let _ = tx
+                                    .send(Err(ResponseProtocolError(
+                                        "provider sent payload after finish_reason",
+                                    )
+                                    .into()))
+                                    .await;
+                                return;
+                            }
+                            for choice in choices {
                                 if terminal_reason.is_some() {
                                     if choice.finish_reason.as_deref().is_some_and(|reason| {
                                         Some(ProviderTermination::from_openai_reason(reason))
                                             != terminal_reason
                                     }) {
                                         let _ = tx
-                                            .send(Err(anyhow!(
-                                                "provider changed finish_reason after completion"
-                                            )))
+                                            .send(Err(ResponseProtocolError(
+                                                "provider changed finish_reason after completion",
+                                            )
+                                            .into()))
                                             .await;
                                         return;
                                     }
                                     if choice.delta.has_payload(details_authority.is_some()) {
                                         let _ = tx
-                                            .send(Err(anyhow!(
-                                                "provider sent payload after finish_reason"
-                                            )))
+                                            .send(Err(ResponseProtocolError(
+                                                "provider sent payload after finish_reason",
+                                            )
+                                            .into()))
                                             .await;
                                         return;
                                     }
@@ -1780,7 +1782,10 @@ impl ChatCompletionsApiCompatibleProvider {
                         }
                         Err(_) => {
                             if tx
-                                .send(Err(anyhow!("malformed {} SSE frame", provider_name)))
+                                .send(Err(ResponseProtocolError(
+                                    "malformed Chat Completions SSE frame",
+                                )
+                                .into()))
                                 .await
                                 .is_err()
                             {
@@ -1832,6 +1837,10 @@ impl crate::traits::Provider for ChatCompletionsApiCompatibleProvider {
             transcription: false,
             input_types: self.input_types.clone(),
         }
+    }
+
+    fn supports_non_stream_recovery(&self) -> bool {
+        true
     }
 
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
@@ -3630,20 +3639,28 @@ mod tests {
     fn api_response_empty_choices() {
         let json = r#"{"choices":[]}"#;
         let response: ApiChatResponse = serde_json::from_str(json).unwrap();
-        assert!(response.choices.is_empty());
+        assert!(response.choices.decode().unwrap().unwrap().is_empty());
     }
 
     #[test]
     fn stream_response_deserializes_error_envelope_without_delta() {
-        let json = r#"{"error":{"message":"upstream failed","type":"provider_error","code":"overloaded"},"choices":[{"finish_reason":"error"}]}"#;
-        let response: StreamResponse = serde_json::from_str(json).unwrap();
-
-        assert_eq!(
-            response.error.unwrap().description(),
-            "upstream failed, type=provider_error, code=overloaded"
-        );
-        assert_eq!(response.choices[0].finish_reason.as_deref(), Some("error"));
-        assert!(response.choices[0].delta.content.is_none());
+        use pioneer_protocol::ProviderFailureClass::{ProviderRejected, RateLimit};
+        for (code, expected) in [
+            (r#""429""#, RateLimit),
+            (r#"["rate limit"]"#, ProviderRejected),
+        ] {
+            let json = format!(
+                r#"{{"error":{{"message":"upstream failed","type":"provider_error","code":{code}}},"choices":[{{"finish_reason":"error"}}]}}"#
+            );
+            let response: StreamResponse = serde_json::from_str(&json).unwrap();
+            let error = response.error.unwrap().into_error();
+            let failure = crate::failure::classify_stream_error(&error).unwrap();
+            assert_eq!(failure.class, expected);
+            assert_eq!(failure.http_status, None);
+            let choices = response.choices.decode().unwrap();
+            assert_eq!(choices[0].finish_reason.as_deref(), Some("error"));
+            assert!(choices[0].delta.content.is_none());
+        }
     }
 
     #[test]
@@ -4341,6 +4358,30 @@ mod cache_extension_regressions {
                 .cache_read_input_tokens,
             Some(80)
         );
+        let native_error: ApiChatResponse = serde_json::from_value(json!({
+            "id": "chatcmpl-fixture",
+            "object": "error",
+            "choices": [{"message":null}],
+            "error": {"code":429,"message":"rate limit"},
+            "usage": {"completion_tokens":9},
+        }))
+        .unwrap();
+        let error = p
+            .response_from_api(native_error, Some(observed.clone()))
+            .unwrap_err();
+        let failure = crate::failure::classify_stream_error(&error).unwrap();
+        assert_eq!(
+            failure.class,
+            pioneer_protocol::ProviderFailureClass::RateLimit
+        );
+        assert_eq!(failure.http_status, None);
+        let failure_usage = crate::usage::error_usage(&error).unwrap();
+        assert_eq!(
+            failure_usage.generation_id.as_deref(),
+            Some("chatcmpl-fixture")
+        );
+        assert_eq!(failure_usage.cache_read_input_tokens, Some(80));
+        assert_eq!(failure_usage.output_tokens, Some(9));
         let api: ApiChatResponse = serde_json::from_value(json!({"choices":[{"message":{"content":"answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"prompt_tokens_details":{"cached_tokens":0}}})).unwrap();
         let usage = p
             .response_from_api(api, Some(observed.clone()))

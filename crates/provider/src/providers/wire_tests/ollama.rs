@@ -33,10 +33,13 @@ fn tool_rounds(native_ids: bool) {
     for (round, fixture) in fixtures.iter().enumerate() {
         let response: OllamaChatResponse = serde_json::from_str(fixture).unwrap();
         let stream: OllamaStreamChunk = serde_json::from_str(fixture).unwrap();
-        let calls = OllamaProvider::convert_tool_calls(response.message.tool_calls.unwrap());
+        let calls = OllamaProvider::normalize_chat_response(response)
+            .unwrap()
+            .tool_calls;
+        let (stream_message, _, _) = stream.decode().unwrap();
         assert_eq!(
             calls,
-            OllamaProvider::convert_tool_calls(stream.message.tool_calls.unwrap())
+            OllamaProvider::convert_tool_calls(stream_message.tool_calls.unwrap())
         );
         assert_eq!(calls[0].name, ["forecast", "clock"][round]);
         assert_eq!(
@@ -146,54 +149,37 @@ fn invalid_arguments_fail_on_actual_prepared_outgoing_converter() {
 #[test]
 fn ordinary_and_ndjson_reject_invalid_missing_or_null_arguments_without_defaults() {
     for arguments in [
-        serde_json::json!([]),
-        serde_json::json!(42),
-        serde_json::json!(true),
-        serde_json::Value::Null,
-        serde_json::json!("secret"),
+        Some(serde_json::json!([])),
+        Some(serde_json::json!(42)),
+        Some(serde_json::json!(true)),
+        Some(serde_json::Value::Null),
+        Some(serde_json::json!("secret")),
+        None,
     ] {
-        let fixture = serde_json::json!({"message":{"tool_calls":[{"id":"native_1", "function":{"name":"clock", "arguments":arguments}}]}, "done":true}).to_string();
-        let ordinary = serde_json::from_str::<OllamaChatResponse>(&fixture).map(|response| {
-            OllamaProvider::convert_tool_calls(response.message.tool_calls.unwrap())
-        });
-        let stream = serde_json::from_str::<OllamaStreamChunk>(&fixture).map(|response| {
-            OllamaProvider::convert_tool_calls(response.message.tool_calls.unwrap())
-        });
-        assert!(
-            ordinary
-                .as_ref()
-                .unwrap_err()
-                .to_string()
-                .contains("Ollama function arguments must be a JSON object")
-        );
-        assert!(
-            stream
-                .as_ref()
-                .unwrap_err()
-                .to_string()
-                .contains("Ollama function arguments must be a JSON object")
-        );
-        assert!(!ordinary.unwrap_err().to_string().contains("secret"));
+        let mut function = serde_json::json!({"name":"clock"});
+        if let Some(arguments) = arguments {
+            function["arguments"] = arguments;
+        }
+        let fixture = serde_json::json!({
+            "message":{"tool_calls":[{"id":"native_1","function":function}]},
+            "done":true,
+        })
+        .to_string();
+        let ordinary: OllamaChatResponse = serde_json::from_str(&fixture).unwrap();
+        let stream: OllamaStreamChunk = serde_json::from_str(&fixture).unwrap();
+        for error in [
+            OllamaProvider::normalize_chat_response(ordinary).unwrap_err(),
+            stream.decode().unwrap_err(),
+        ] {
+            assert!(error.is::<ResponseProtocolError>());
+            assert!(!format!("{error:#} {error:#?}").contains("secret"));
+        }
     }
-    for raw in [
-        r#"{"message":{"tool_calls":[{"function":{"name":"clock"}}]}}"#,
-        r#"{"message":{"tool_calls":[{"function":{"name":"clock","arguments":{secret}}}]}}"#,
-    ] {
-        assert!(
-            serde_json::from_str::<OllamaChatResponse>(raw)
-                .map(|response| OllamaProvider::convert_tool_calls(
-                    response.message.tool_calls.unwrap()
-                ))
-                .is_err()
-        );
-        assert!(
-            serde_json::from_str::<OllamaStreamChunk>(raw)
-                .map(|response| OllamaProvider::convert_tool_calls(
-                    response.message.tool_calls.unwrap()
-                ))
-                .is_err()
-        );
-    }
+
+    let malformed =
+        r#"{"message":{"tool_calls":[{"function":{"name":"clock","arguments":{secret}}}]}}"#;
+    assert!(serde_json::from_str::<OllamaChatResponse>(malformed).is_err());
+    assert!(serde_json::from_str::<OllamaStreamChunk>(malformed).is_err());
 }
 
 #[test]

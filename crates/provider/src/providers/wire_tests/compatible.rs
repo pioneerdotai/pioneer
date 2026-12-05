@@ -43,7 +43,8 @@ fn canonical_chat_rounds_keep_nested_arguments_and_ids_for_each_profile() {
         .enumerate()
         {
             let response: ApiChatResponse = serde_json::from_str(fixture).unwrap();
-            let message = &response.choices[0].message;
+            let choices = response.choices.decode().unwrap().unwrap();
+            let message = &choices[0].message;
             let calls =
                 parse_tool_calls(message.tool_calls.as_ref(), message.function_call.as_ref())
                     .unwrap();

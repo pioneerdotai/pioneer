@@ -195,10 +195,13 @@ fn invalid_ordinary_inputs_and_missing_input_fail_in_production_normalization() 
         serde_json::json!("secret"),
     ] {
         let raw = serde_json::json!({"content":[{"type":"tool_use", "id":"call_1", "name":"clock", "input":input}],"stop_reason":"tool_use"});
-        let error = AnthropicProvider::parse_response(serde_json::from_value(raw).unwrap())
-            .unwrap_err()
-            .to_string();
-        assert_eq!(error, "Anthropic tool_use input must be a JSON object");
+        let error =
+            AnthropicProvider::parse_response(serde_json::from_value(raw).unwrap()).unwrap_err();
+        assert!(error.is::<ResponseProtocolError>());
+        assert_eq!(
+            crate::usage::classification_source(&error).to_string(),
+            "Anthropic tool_use input must be a JSON object"
+        );
     }
     let missing = r#"{"content":[{"type":"text","text":"do not hide invalid call"},{"type":"tool_use","id":"call_1","name":"clock"}]}"#;
     assert!(AnthropicProvider::parse_response(serde_json::from_str(missing).unwrap()).is_err());
@@ -208,6 +211,36 @@ fn invalid_ordinary_inputs_and_missing_input_fail_in_production_normalization() 
         .map_err(anyhow::Error::from)
         .and_then(AnthropicProvider::parse_response);
     assert!(response.is_err());
+
+    let provider = AnthropicProvider::new("fixture");
+    for invalid in [
+        serde_json::json!({"type":"tool_use","name":"clock","input":{}}),
+        serde_json::json!({"type":"tool_use","id":"call_2","input":{}}),
+        serde_json::json!({"type":"tool_use","id":"call_2","name":" ","input":{}}),
+        serde_json::json!({"type":"tool_use","id":"call_2","name":"clock","input":["secret"]}),
+    ] {
+        let raw = serde_json::json!({
+            "id":"msg_fixture",
+            "content":[{"type":"tool_use","id":"call_1","name":"clock","input":{}}, invalid],
+            "stop_reason":"tool_use",
+            "usage":{"input_tokens":7,"output_tokens":2},
+        });
+        let error = provider
+            .finish_native_response(
+                serde_json::from_value(raw).unwrap(),
+                "fixture",
+                &serde_json::Value::Null,
+                None,
+                Some("req-anthropic-fixture"),
+            )
+            .unwrap_err();
+        assert!(error.is::<ResponseProtocolError>());
+        assert!(!format!("{error:#?}").contains("secret"));
+        let usage = crate::usage::error_usage(&error).unwrap();
+        assert_eq!(usage.request_id.as_deref(), Some("req-anthropic-fixture"));
+        assert_eq!(usage.generation_id.as_deref(), Some("msg_fixture"));
+        assert_eq!(usage.output_tokens, Some(2));
+    }
 }
 
 #[test]

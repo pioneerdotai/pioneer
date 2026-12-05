@@ -719,6 +719,17 @@ impl Reducer {
         );
         ensure!(self.terminal.is_none(), "Responses event after terminal");
         match kind {
+            "keepalive" => {
+                let fields = v.as_object().expect("an event with a type is an object");
+                ensure!(
+                    fields
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "type" | "sequence_number"))
+                        && v.get("sequence_number").is_none_or(|value| value.is_u64()),
+                    "invalid Responses keepalive"
+                );
+                return Ok(Vec::new());
+            }
             "response.created" | "response.in_progress" | "response.queued" => {
                 self.observe(&v["response"])?;
                 return Ok(Vec::new());
@@ -731,7 +742,18 @@ impl Reducer {
                 );
                 return self.snapshot(&v["response"]);
             }
-            "error" => return Err(SafeError::native(v, None).into()),
+            "error" => {
+                let has_detail = |field: &str| {
+                    v[field]
+                        .as_str()
+                        .is_some_and(|value| !value.trim().is_empty())
+                };
+                ensure!(
+                    has_detail("code") || has_detail("message"),
+                    "Responses error event is missing its code and message"
+                );
+                return Err(SafeError::native(v, None).into());
+            }
             "response.output_item.added" | "response.output_item.done" => {
                 self.merge_item(
                     Self::index(v, "output_index")?,

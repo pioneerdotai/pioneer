@@ -756,6 +756,10 @@ impl Provider for VercelAiGatewayProvider {
         self.scoped(self.adapter.prepare_input_budget(request))
             .await
     }
+    fn supports_non_stream_recovery(&self) -> bool {
+        self.adapter.supports_non_stream_recovery()
+    }
+
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
         self.ensure_operation(&request.model, false).await?;
         self.scoped(self.adapter.chat(request)).await
