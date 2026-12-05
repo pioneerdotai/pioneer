@@ -30,7 +30,7 @@ impl MessageProcessor {
             parent.kind == pioneer_protocol::PackageKind::App
                 && parent.workspace_id == scope.workspace_id
                 && parent.enabled
-                && parent.state == "installed",
+                && parent.execution_committed(),
             "apps.unavailable"
         );
         if super::dev::is_dev(&parent) {
@@ -73,22 +73,25 @@ impl MessageProcessor {
                         parent.kind == pioneer_protocol::PackageKind::App
                             && parent.workspace_id == params.workspace_id
                             && parent.enabled
-                            && parent.state == "installed"
+                            && parent.execution_committed()
                     })
                     .context("apps.unavailable")
             };
             let parent = find_parent().await?;
             let development = super::dev::is_dev(&parent);
-            let (_guard, parent) = if development {
-                (None, parent)
+            let lock = if development {
+                self.app_install_lock(
+                    &parent.workspace_id,
+                    super::super::packages::app_install_key(&parent),
+                )
+                .await
             } else {
-                let guard = self
-                    .plugin_mutation_lock(&params.app_id)
-                    .await
-                    .try_lock_owned()
-                    .map_err(|_| anyhow::anyhow!("apps.not_ready"))?;
-                (Some(guard), find_parent().await?)
+                self.plugin_mutation_lock(&params.app_id).await
             };
+            let _guard = lock
+                .try_lock_owned()
+                .map_err(|_| anyhow::anyhow!(pioneer_protocol::APPS_OPEN_ADMISSION_BUSY))?;
+            let parent = find_parent().await?;
             let manifest = pioneer_apps::AppManifest::parse(
                 parent
                     .app_manifest_json
@@ -105,11 +108,21 @@ impl MessageProcessor {
             } else {
                 // A stopped execution still owns the barrier until the lifecycle
                 // worker finishes cleanup. Let this opening retry on its ticket.
-                anyhow::ensure!(
-                    !self.app_runtime.is_stopping(&parent.id).await,
-                    "apps.not_ready"
-                );
-                self.admit_app_use_locked(&parent).await?
+                if self.app_runtime.is_cleaning_up(&parent.id).await {
+                    service.finish_pending_app(connection, &params.app_id, params.opening_id);
+                    anyhow::bail!("apps.not_ready");
+                }
+                // Only a new opening may replace a failed execution. Polls
+                // for an existing ticket must observe its terminal failure.
+                let retry_failed = service
+                    .claim_app_opening(
+                        connection,
+                        &params.app_id,
+                        &principal.session_id,
+                        params.opening_id,
+                    )
+                    .map_err(|_| anyhow::anyhow!("apps.view_unavailable"))?;
+                self.admit_app_use_locked(&parent, retry_failed).await?
             };
             let mut status_trace = trace.stage("gateway.open_view_status");
             let status = if development {
@@ -215,10 +228,21 @@ impl MessageProcessor {
                 response.error.data = Some(serde_json::json!({"code": code}));
                 self.send_error(context.connection_id(), response).await;
             }
-            Err(error) if error.to_string() == "apps.not_ready" => {
+            Err(error)
+                if matches!(
+                    error.to_string().as_str(),
+                    "apps.not_ready" | pioneer_protocol::APPS_OPEN_ADMISSION_BUSY
+                ) =>
+            {
                 let mut response =
                     super::super::packages::plugin_error(&id, "apps.view_unavailable");
-                response.error.data = Some(serde_json::json!({"code": "apps.not_ready"}));
+                response.error.data = Some(
+                    if error.to_string() == pioneer_protocol::APPS_OPEN_ADMISSION_BUSY {
+                        serde_json::json!({"code": "apps.not_ready", "open_admission_busy": true})
+                    } else {
+                        serde_json::json!({"code": "apps.not_ready"})
+                    },
+                );
                 self.send_error(context.connection_id(), response).await;
             }
             Err(error) if error.to_string() == "apps.view_denied" => {
@@ -344,7 +368,7 @@ impl MessageProcessor {
                 .context("apps.unavailable")?;
             anyhow::ensure!(
                 parent.enabled
-                    && parent.state == "installed"
+                    && parent.execution_committed()
                     && parent.workspace_id == app.workspace_id,
                 "apps.unavailable"
             );

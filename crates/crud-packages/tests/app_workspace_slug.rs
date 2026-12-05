@@ -47,6 +47,7 @@ async fn install(
                     r#"{ "slug": "terminal", "name": "Terminal", "version": "1.0.0" }"#.into(),
                 ),
                 localizations_json: Set(r#"{"ru":{"name":"Терминал"}}"#.into()),
+                registry_origin_json: Set(None),
             }
             .insert(tx)
             .await

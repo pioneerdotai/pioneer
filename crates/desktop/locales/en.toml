@@ -157,6 +157,9 @@ save = "Save"
 dismiss = "Dismiss"
 
 [desktop_update]
+check_for_updates = "Check for Updates…"
+up_to_date = "You already have the latest version of Pioneer"
+check_failed = "Could not check for updates. Try again later."
 ready_title = "Relaunch to update"
 downloading = "Downloading update..."
 apply_failed = "Failed to start updater: %{error}"

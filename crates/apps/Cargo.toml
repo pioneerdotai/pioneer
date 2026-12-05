@@ -6,12 +6,11 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+pioneer-app-contract.workspace = true
 pioneer-observability.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-semver.workspace = true
-url.workspace = true
 pioneer-packages.workspace = true
 pioneer-protocol.workspace = true
 

@@ -1643,8 +1643,7 @@ impl MessageProcessor {
                 let key = pioneer_protocol::package_capability(kind, &parent.id, parent.revision);
                 if parent.enabled
                     && parent.allow_implicit_invocation
-                    && parent.state == "installed"
-                    && parent.pending_json.is_none()
+                    && parent.execution_committed()
                     && !selected.iter().any(|cap| cap.id == key.id)
                 {
                     selected.push(key);
@@ -1699,8 +1698,7 @@ impl MessageProcessor {
                             p.kind == owner_kind
                                 && p.workspace_id == workspace_id
                                 && p.enabled
-                                && p.state == "installed"
-                                && p.pending_json.is_none()
+                                && p.execution_committed()
                                 && p.revision == *expected_revision
                         })
                         .ok_or_else(|| {

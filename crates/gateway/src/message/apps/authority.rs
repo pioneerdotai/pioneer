@@ -22,7 +22,7 @@ impl MessageProcessor {
         anyhow::ensure!(
             parent.kind == pioneer_protocol::PackageKind::App
                 && parent.enabled
-                && parent.state == "installed"
+                && parent.execution_committed()
                 && parent.workspace_id == scope.workspace_id,
             "host.revoked"
         );

@@ -22,7 +22,7 @@ impl AppRuntime {
         None
     }
 
-    pub(super) async fn is_stopping(&self, _: &str) -> bool {
+    pub(super) async fn is_cleaning_up(&self, _: &str) -> bool {
         false
     }
 
@@ -60,6 +60,7 @@ impl MessageProcessor {
     pub(super) async fn admit_app_use_locked(
         &self,
         _: &pioneer_crud::PackageRecord,
+        _: bool,
     ) -> anyhow::Result<Option<super::idle::AppActivityHold>> {
         anyhow::bail!(APPS_UNSUPPORTED_HOST_PLATFORM)
     }

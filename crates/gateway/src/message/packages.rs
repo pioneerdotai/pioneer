@@ -1,5 +1,5 @@
 //! Bounded package delivery and sequential calls to the native installers.
-use super::apps::storage::AppStorage;
+use super::apps::storage::{AppInstallAdmission, AppStorage};
 use super::package_delivery::upload::MaterializedSkillSource;
 use super::*;
 use anyhow::Context;
@@ -8,6 +8,7 @@ use pioneer_observability::app_startup::{TimedIo, measure, profile};
 use pioneer_observability::scenario::Outcome as AppTraceOutcome;
 mod lifecycle;
 pub(super) use lifecycle::dev_update_wait_reason;
+pub(super) use lifecycle::retained_app;
 use pioneer_crud::PluginOwnershipWrite;
 use pioneer_packages::{ComponentPlan, Entry, Snapshot};
 pub(super) mod package_plan;
@@ -52,6 +53,23 @@ struct ReservedChild {
 pub(super) fn plugin_error(id: &RequestId, message: &str) -> JsonRpcErrorResponse {
     JsonRpcErrorResponse::new(Some(id.clone()), INVALID_REQUEST_CODE, message)
 }
+fn validate_registry_package(
+    id: &RequestId,
+    slug: &str,
+    release: &AppRegistryRelease,
+    source: &MaterializedSkillSource,
+    plan: &PackagePlan,
+) -> Result<(), JsonRpcErrorResponse> {
+    if plan.kind != PackageKind::App
+        || plan.presentation.name != slug
+        || plan.presentation.version.as_deref() != Some(&release.version)
+        || source.upload.sha256 != release.sha256
+    {
+        return Err(plugin_error(id, "apps.registry_verification_failed"));
+    }
+    Ok(())
+}
+
 fn package_parse_error(id: &RequestId, error: anyhow::Error) -> JsonRpcErrorResponse {
     if let Some(detail) = error.downcast_ref::<pioneer_apps::ManifestError>() {
         let mut response = plugin_error(id, "apps.package_rejected");
@@ -60,8 +78,8 @@ fn package_parse_error(id: &RequestId, error: anyhow::Error) -> JsonRpcErrorResp
     }
     plugin_error(id, "plugins.package_rejected")
 }
-fn upload_preview_response(plan: &PackagePlan) -> serde_json::Value {
-    json!(PluginsPreviewResponse {
+fn upload_preview_response(plan: &PackagePlan) -> PluginsPreviewResponse {
+    PluginsPreviewResponse {
         name: plan
             .presentation
             .metadata
@@ -74,7 +92,7 @@ fn upload_preview_response(plan: &PackagePlan) -> serde_json::Value {
         fingerprint: plan.tree_digest.clone(),
         components: plan.components.iter().map(component_preview).collect(),
         diagnostics: public_diagnostics(plan),
-    })
+    }
 }
 
 fn public_diagnostics(plan: &PackagePlan) -> Vec<PluginDiagnostic> {
@@ -113,7 +131,7 @@ fn public_description(plan: &PackagePlan) -> Option<String> {
         })
         .filter(|text| !text.trim().is_empty())
 }
-fn diagnostic_affects_status(diagnostic: &PluginDiagnostic) -> bool {
+pub(super) fn diagnostic_affects_status(diagnostic: &PluginDiagnostic) -> bool {
     !matches!(
         diagnostic.code.as_str(),
         "unknown_manifest_field"
@@ -121,6 +139,7 @@ fn diagnostic_affects_status(diagnostic: &PluginDiagnostic) -> bool {
             | "vendor_subset_import"
             | "ignored_vendor_manifest"
             | "ignored_vendor_feature"
+            | "registry_cleanup_pending"
     )
 }
 
@@ -247,10 +266,7 @@ impl MessageProcessor {
         let guard = self
             .acquire_plugin_mutation(workspace, plugin_id, parent.revision)
             .await?;
-        anyhow::ensure!(
-            guard.parent.state == "installed" && guard.parent.pending_json.is_none(),
-            "plugins.not_found"
-        );
+        anyhow::ensure!(guard.parent.execution_committed(), "plugins.not_found");
         let revision = revision.to_owned();
         let limits = guard.limits;
         let result = guard
@@ -320,10 +336,18 @@ fn capture_package(
     }
 }
 
+#[derive(Clone, Copy)]
+enum PackageUploadMode {
+    Preview,
+    Install,
+    RegistryInstall,
+}
+
 async fn load_uploaded_plugin(
     kind: PackageKind,
     phase: &'static str,
     mut source: MaterializedSkillSource,
+    registry: bool,
 ) -> anyhow::Result<(MaterializedSkillSource, Snapshot, PackagePlan)> {
     let parent = pioneer_observability::scenario::Correlation::capture();
     super::package_delivery::prepare_cancellable(move |cancellation| {
@@ -333,7 +357,12 @@ async fn load_uploaded_plugin(
                 "plugins.upload_purpose_mismatch"
             );
             let snapshot = match source.archive_snapshot.take() {
-                Some(snapshot) => snapshot,
+                Some(snapshot) => {
+                    if kind == PackageKind::App {
+                        pioneer_apps::validate_indexed_release_metadata(&snapshot)?;
+                    }
+                    snapshot
+                }
                 None => capture_package(&source.source_dir, source.package_limits, kind, || {
                     cancellation.is_cancelled()
                 })?,
@@ -346,8 +375,19 @@ async fn load_uploaded_plugin(
                     .any(|entry| matches!(entry, Entry::Denied)),
                 "plugins.package_rejected"
             );
-            let (snapshot, plan) =
-                prepare_package_plan(snapshot, kind, || cancellation.is_cancelled())?;
+            let original_entries = snapshot.entries().len();
+            let cancelled = || cancellation.is_cancelled();
+            let (snapshot, plan) = if registry {
+                anyhow::ensure!(kind == PackageKind::App, "plugins.upload_purpose_mismatch");
+                let architecture = super::apps::architecture()?;
+                let (selected, app) =
+                    pioneer_apps::select_registry_release(snapshot, architecture, cancelled)?;
+                (selected, package_plan::source_app_plan(app)?)
+            } else {
+                prepare_package_plan(snapshot, kind, cancelled)?
+            };
+            // Renaming the extracted tree is only valid if projection kept every entry.
+            source.indexed_archive &= snapshot.entries().len() == original_entries;
             Ok((source, snapshot, plan))
         };
         if kind == PackageKind::App {
@@ -437,7 +477,7 @@ fn publish_package_cancellable(
 }
 
 impl MessageProcessor {
-    async fn plugin_admit(
+    pub(super) async fn plugin_admit(
         &self,
         context: &RequestContext,
         id: &RequestId,
@@ -753,7 +793,7 @@ impl MessageProcessor {
                     if expected.is_none()
                         && let Some(cached) = preview_slot.as_ref().and_then(|slot| slot.as_ref())
                     {
-                        return Ok(upload_preview_response(&cached.plan));
+                        return Ok(json!(upload_preview_response(&cached.plan)));
                     }
                 }
                 let storage_root = self.package_storage_root(&workspace, kind);
@@ -765,7 +805,12 @@ impl MessageProcessor {
                         let reuse = AppTrace::start("install.reuse_preview");
                         let writes = self
                             .app_storage
-                            .admit_install(None, &storage_root, cached.source.package_limits)
+                            .reserve_package(
+                                None,
+                                &storage_root,
+                                cached.source.package_limits,
+                                self.agent_manager.control_operation_deadline(),
+                            )
                             .await
                             .map_err(|error| plugin_error(id, AppStorage::error_code(&error)));
                         reuse.result(&writes);
@@ -779,7 +824,6 @@ impl MessageProcessor {
                             .as_mut()
                             .and_then(|slot| slot.take())
                             .expect("locked prepared preview");
-                        source.app_install = Some(writes.admission);
                         source.publication_space = Some(writes.publication);
                         (source, snapshot, plan)
                     } else {
@@ -789,7 +833,12 @@ impl MessageProcessor {
                             &upload_id,
                             id,
                             kind,
-                            expected.is_some(),
+                            if expected.is_some() {
+                                PackageUploadMode::Install
+                            } else {
+                                PackageUploadMode::Preview
+                            },
+                            None,
                         )
                         .await?
                     };
@@ -821,6 +870,8 @@ impl MessageProcessor {
                             &workspace,
                             Some(&mut source),
                             None,
+                            None,
+                            None,
                             &storage_root,
                             snapshot,
                             plan,
@@ -848,12 +899,11 @@ impl MessageProcessor {
                     let _upload_guard = self.acquire_skill_upload_lock(&upload_id).await;
                     self.revalidate_package_upload(&owner, &workspace, &upload_id, id, kind)
                         .await?;
-                    let response = upload_preview_response(&plan);
+                    let response = json!(upload_preview_response(&plan));
                     if let Some(slot) = preview_slot.as_mut()
                         && let Ok(permit) =
                             self.app_upload_preview_slots.clone().try_acquire_owned()
                     {
-                        drop(source.app_install.take());
                         drop(source.publication_space.take());
                         **slot = Some(PreparedAppUpload {
                             source,
@@ -869,6 +919,75 @@ impl MessageProcessor {
         }
     }
 
+    pub(super) async fn install_registry_upload(
+        &self,
+        context: &RequestContext,
+        id: &RequestId,
+        workspace: &str,
+        upload: &pioneer_crud::SkillUploadSessionRecord,
+        slug: &str,
+        release: &AppRegistryRelease,
+        target: Option<AppPreviewTarget>,
+        confirm_changes: bool,
+        admission: Arc<AppInstallAdmission>,
+    ) -> Result<PluginItem, JsonRpcErrorResponse> {
+        if let Some(target) = target {
+            return self
+                .update_from_registry(
+                    context,
+                    id,
+                    workspace,
+                    &upload.upload_id,
+                    slug,
+                    release,
+                    target,
+                    confirm_changes,
+                    admission,
+                )
+                .await;
+        }
+        let owner = AuthenticatedTransferOwner::from_request_context(context);
+        let (mut source, snapshot, plan) = self
+            .prepare_uploaded_package(
+                &owner,
+                workspace,
+                &upload.upload_id,
+                id,
+                PackageKind::App,
+                PackageUploadMode::RegistryInstall,
+                context.app_catalog_install_deadline(),
+            )
+            .await?;
+        validate_registry_package(id, slug, release, &source, &plan)?;
+        let _upload_lock = self.acquire_skill_upload_lock(&upload.upload_id).await;
+        let root = self.package_storage_root(workspace, PackageKind::App);
+        let result = self
+            .install_plugin(
+                context,
+                id,
+                workspace,
+                Some(&mut source),
+                None,
+                Some(&release.identity),
+                Some(admission),
+                &root,
+                snapshot,
+                plan,
+            )
+            .await;
+        if self
+            .crud_store
+            .find_plugin_by_upload(&upload.upload_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            let _ = self.cleanup_upload_artifacts(upload).await;
+        }
+        result
+    }
+
     async fn prepare_uploaded_package(
         &self,
         owner: &AuthenticatedTransferOwner,
@@ -876,10 +995,20 @@ impl MessageProcessor {
         upload_id: &str,
         id: &RequestId,
         kind: PackageKind,
-        install: bool,
+        mode: PackageUploadMode,
+        request_deadline: Option<tokio::time::Instant>,
     ) -> Result<(MaterializedSkillSource, Snapshot, PackagePlan), JsonRpcErrorResponse> {
+        let install = !matches!(mode, PackageUploadMode::Preview);
+        let registry = matches!(mode, PackageUploadMode::RegistryInstall);
         let runtime = self.package_delivery_context();
         let storage_root = self.package_storage_root(workspace, kind);
+        // Generated App IDs are 21 bytes. Reserve the same path prefix as
+        // the eventual package even before a fresh installation has its ID.
+        let publication = if kind == PackageKind::App {
+            storage_root.join("0".repeat(21)).join("package")
+        } else {
+            storage_root
+        };
         let trace = (kind == PackageKind::App).then(|| {
             AppTrace::start(if install {
                 "install.archive_extract"
@@ -894,7 +1023,8 @@ impl MessageProcessor {
             &runtime,
             id,
             kind.as_str(),
-            Some(&storage_root),
+            Some(&publication),
+            request_deadline,
         );
         let source = match &trace {
             Some(trace) => trace.correlation().scope(materialize).await,
@@ -908,7 +1038,8 @@ impl MessageProcessor {
             "apps.disk_capacity"
             | "apps.disk_capacity_unavailable"
             | "apps.storage_recovering"
-            | "apps.install_busy" => error,
+            | "apps.install_busy"
+            | "apps.package_root_too_long" => error,
             _ => plugin_error(id, "plugins.upload_unavailable_or_invalid_archive"),
         })?;
         let (validation, phase) = if install {
@@ -920,12 +1051,12 @@ impl MessageProcessor {
             let trace = AppTrace::start(validation);
             let loaded = trace
                 .correlation()
-                .scope(load_uploaded_plugin(kind, phase, source))
+                .scope(load_uploaded_plugin(kind, phase, source, registry))
                 .await;
             trace.result(&loaded);
             loaded
         } else {
-            load_uploaded_plugin(kind, phase, source).await
+            load_uploaded_plugin(kind, phase, source, registry).await
         };
         loaded.map_err(|error| package_parse_error(id, error))
     }
@@ -937,21 +1068,21 @@ impl MessageProcessor {
         workspace: &str,
         uploaded: Option<&mut MaterializedSkillSource>,
         dev: Option<super::apps::dev::DevSource>,
+        registry_origin: Option<&AppRegistryIdentity>,
+        mut app_install: Option<Arc<AppInstallAdmission>>,
         runtime_root: &Path,
         snapshot: Snapshot,
         plan: PackagePlan,
     ) -> Result<PluginItem, JsonRpcErrorResponse> {
-        let (upload, source_cleanup, uploaded_admission, uploaded_publication, staged_source) =
-            match uploaded {
-                Some(source) => (
-                    Some(&source.upload),
-                    Some(source.cleanup.clone()),
-                    source.app_install.clone(),
-                    source.publication_space.take(),
-                    source.indexed_archive.then(|| source.source_dir.clone()),
-                ),
-                None => (None, None, None, None, None),
-            };
+        let (upload, source_cleanup, uploaded_publication, staged_source) = match uploaded {
+            Some(source) => (
+                Some(&source.upload),
+                Some(source.cleanup.clone()),
+                source.publication_space.take(),
+                source.indexed_archive.then(|| source.source_dir.clone()),
+            ),
+            None => (None, None, None, None),
+        };
         let error = || plugin_error(request_id, "plugins.install_failed");
         let plugin_id = pioneer_protocol::generate_id(21);
         let root = runtime_root.join(&plugin_id);
@@ -963,10 +1094,29 @@ impl MessageProcessor {
             (None, Some(source)) if plan.kind == PackageKind::App => source.identity(workspace),
             _ => return Err(plugin_error(request_id, "plugins.invalid_prepared_source")),
         };
-        let (app_install, publication_space) = if dev.is_some() {
+        if plan.kind == PackageKind::App && app_install.is_none() {
+            // An untrusted upload has no App identity until its manifest is
+            // validated. Preparation uses an isolated, disk-budgeted scratch tree.
+            let key = if dev.is_some() {
+                &source_id
+            } else {
+                &plan.presentation.name
+            };
+            app_install = Some(
+                self.try_app_install(workspace, key)
+                    .await
+                    .map_err(|error| plugin_error(request_id, AppStorage::error_code(&error)))?,
+            );
+        }
+        let publication_space = if dev.is_some() {
             let writes = self
                 .app_storage
-                .admit_install(None, runtime_root, pioneer_apps::SOURCE_LIMITS)
+                .reserve_package(
+                    None,
+                    runtime_root,
+                    pioneer_apps::SOURCE_LIMITS,
+                    self.agent_manager.control_operation_deadline(),
+                )
                 .await
                 .map_err(|error| {
                     plugin_error(
@@ -974,9 +1124,9 @@ impl MessageProcessor {
                         super::apps::storage::AppStorage::error_code(&error),
                     )
                 })?;
-            (Some(writes.admission), Some(writes.publication))
+            Some(writes.publication)
         } else {
-            (uploaded_admission, uploaded_publication)
+            uploaded_publication
         };
         let adopt = plan.kind == PackageKind::App
             && staged_source.is_some()
@@ -1076,6 +1226,10 @@ impl MessageProcessor {
             .map_err(|_| error())?;
         let parent = pioneer_crud::PackageRecord {
             kind: plan.kind,
+            app_registry_origin_json: registry_origin
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|_| error())?,
             app_manifest_json: plan
                 .app
                 .as_ref()
@@ -1253,14 +1407,15 @@ impl MessageProcessor {
                         super::apps::dev::is_dev(&parent),
                     ) {
                         Ok(native) => self
-                            .install_mcp_plan(
+                            .install_package_mcp_plan(
                                 context,
                                 request_id.clone(),
                                 workspace,
                                 native,
-                                Some(&ownership),
+                                &ownership,
                                 None,
                                 true,
+                                false,
                             )
                             .await
                             .and_then(|response| {
@@ -1392,7 +1547,7 @@ impl MessageProcessor {
         }
     }
 
-    async fn plugin_item(
+    pub(super) async fn plugin_item(
         &self,
         context: &RequestContext,
         parent: &pioneer_crud::PackageRecord,
@@ -1510,6 +1665,9 @@ impl MessageProcessor {
         let mut components = Vec::with_capacity(links.len());
         let mut hidden = false;
         for link in links {
+            if link.diagnostic.as_deref() == Some(lifecycle::REGISTRY_RETIRED_COMPONENT) {
+                continue;
+            }
             let visible = match link.kind.as_str() {
                 "skill" => link
                     .skill_id
@@ -1609,6 +1767,15 @@ impl MessageProcessor {
                 });
             }
         }
+        let registry_cleanup = parent.registry_cleanup_pending();
+        if registry_cleanup {
+            diagnostics.push(PluginDiagnostic {
+                code: "registry_cleanup_pending".into(),
+                path: String::new(),
+                message: "The active release is ready. Continue to remove retired resources."
+                    .into(),
+            });
+        }
         let app_manifest = if parent.kind == PackageKind::App {
             Some(pioneer_apps::AppManifest::parse(
                 parent
@@ -1635,7 +1802,7 @@ impl MessageProcessor {
                         .as_bytes(),
                 )?,
             );
-            if parent.state == "installed" && parent.pending_json.is_none() {
+            if parent.execution_committed() {
                 let stored = parent.clone();
                 let limits = self
                     .package_delivery_context()
@@ -1669,8 +1836,7 @@ impl MessageProcessor {
                             && current.revision == parent.revision
                             && current.package_fingerprint == parent.package_fingerprint
                             && current.enabled == parent.enabled
-                            && current.state == "installed"
-                            && current.pending_json.is_none()),
+                            && current.execution_committed()),
                     "packages.stale"
                 );
                 match prepared {
@@ -1711,6 +1877,9 @@ impl MessageProcessor {
         };
         let partial = diagnostics.iter().any(diagnostic_affects_status)
             || components.iter().any(|c| c.status != "installed");
+        if let Some(app) = &mut metadata.app {
+            app.registry_managed = parent.app_registry_origin_json.is_some();
+        }
         if super::apps::dev::is_dev(parent) {
             if let Some(name) = &mut metadata.display_name {
                 name.push_str(" (dev)");
@@ -1746,7 +1915,10 @@ impl MessageProcessor {
                 .then(|| self.app_auto_unload_enabled(&parent.workspace_id, &parent.id)),
             state: if parent.last_error.as_deref() == Some("plugins.data_retained") {
                 "retained".into()
-            } else if parent.pending_json.is_some() && parent.state == "installed" {
+            } else if parent.pending_json.is_some()
+                && parent.state == "installed"
+                && !registry_cleanup
+            {
                 "updating".into()
             } else {
                 parent.state.clone()
@@ -1754,7 +1926,10 @@ impl MessageProcessor {
             revision: parent.revision,
             status: if parent.last_error.as_deref() == Some("plugins.data_retained") {
                 "retained".into()
-            } else if parent.state == "installed" && parent.pending_json.is_some() {
+            } else if parent.state == "installed"
+                && parent.pending_json.is_some()
+                && !registry_cleanup
+            {
                 "updating".into()
             } else if parent.state != "installed" {
                 parent.state.clone()
@@ -1818,12 +1993,46 @@ impl PluginMutationGuard {
     }
 }
 
+pub(super) fn app_install_key(parent: &pioneer_crud::PackageRecord) -> &str {
+    if super::apps::dev::is_dev(parent) {
+        &parent.source_upload_id
+    } else {
+        &parent.name
+    }
+}
+
 impl MessageProcessor {
     pub(in crate::message) async fn plugin_mutation_lock(
         &self,
         id: &str,
     ) -> Arc<tokio::sync::Mutex<()>> {
         plugin_mutex(&self.plugin_mutation_locks, id).await
+    }
+
+    pub(super) async fn app_install_lock(
+        &self,
+        workspace: &str,
+        key: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        // App slugs cannot contain colons. Dev sources have their own
+        // identities and can coexist with a packaged App of the same slug.
+        self.plugin_mutation_lock(&format!("app-install:{workspace}:{key}"))
+            .await
+    }
+
+    pub(super) async fn try_app_install(
+        &self,
+        workspace: &str,
+        key: &str,
+    ) -> anyhow::Result<Arc<AppInstallAdmission>> {
+        // Some callers already own the package ID lock. Never wait here:
+        // a catalog update can acquire its slug before checking the ID.
+        Ok(Arc::new(
+            self.app_install_lock(workspace, key)
+                .await
+                .try_lock_owned()
+                .context("apps.install_busy")?,
+        ))
     }
 
     pub(super) async fn acquire_plugin_mutation(
@@ -2779,8 +2988,7 @@ pub(super) async fn acquire_plugin_selection_admission(
             parent.kind == selected.kind
                 && parent.workspace_id == workspace
                 && parent.enabled
-                && parent.state == "installed"
-                && parent.pending_json.is_none()
+                && parent.execution_committed()
                 && parent.revision == selected.revision,
             "plugins.stale_or_disabled"
         );
@@ -2833,8 +3041,7 @@ pub(super) async fn validate_cli_plugin_selection(
                 && parent.workspace_id == workspace
                 && parent.revision == selected.revision
                 && parent.enabled
-                && parent.state == "installed"
-                && parent.pending_json.is_none(),
+                && parent.execution_committed(),
             "plugins.stale_or_disabled"
         );
     }

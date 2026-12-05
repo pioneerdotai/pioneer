@@ -1,6 +1,10 @@
 //! Installed Apps are a product domain distinct from provider-facing RuntimeAppInfo.
+/// The open request has not acquired the package lock and can be retried.
+pub const APPS_OPEN_ADMISSION_BUSY: &str = "apps.open_admission_busy";
 /// Stable Apps admission failure for an unsupported Gateway host.
 pub const APPS_UNSUPPORTED_HOST_PLATFORM: &str = "apps.unsupported_host_platform";
+/// End-to-end request budget shared by the catalog client and Gateway admission.
+pub const APPS_CATALOG_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 use crate::{
     PluginComponentItem, PluginComponentKey, PluginDiagnostic, PluginItem, PluginMetadata,
@@ -229,6 +233,8 @@ pub struct AppLocalization {
 /// Verified presentation snapshot only; native authority remains in components.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct AppMetadata {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub registry_managed: bool,
     #[serde(default)]
     pub has_ui: bool,
     #[serde(default)]
@@ -304,12 +310,7 @@ mod tests {
 }
 
 /// One locale parser for App manifests, stored snapshots and client presentation.
-pub fn canonical_app_locale(value: &str) -> Result<String, &'static str> {
-    value
-        .parse::<icu_locale_core::LanguageIdentifier>()
-        .map(|locale| locale.to_string())
-        .map_err(|_| "invalid_locale")
-}
+pub use pioneer_app_contract::canonical_app_locale;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -378,4 +379,86 @@ pub enum DevAppOperation {
     Add(AppsDevAddParams),
     List(AppsListParams),
     Remove(AppsDetailsParams),
+}
+
+/// Identity attested by the configured Registry. Signing keys can rotate
+/// independently of either of these identifiers.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppRegistryIdentity {
+    pub registry: String,
+    pub app_id: String,
+    pub developer_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AppsCatalogParams {
+    pub workspace_id: String,
+    pub after: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppsCatalogPage {
+    pub apps: Vec<AppCatalogEntry>,
+    pub next_after: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppCatalogEntry {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub developer: String,
+    pub icon_url: Option<String>,
+    pub release: AppRegistryRelease,
+    pub compatible: bool,
+    pub installation: AppCatalogInstallation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AppRegistryRelease {
+    pub identity: AppRegistryIdentity,
+    pub version: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AppCatalogInstallation {
+    Available,
+    Manual {
+        target: AppPreviewTarget,
+        version: Option<String>,
+        downgrade: bool,
+    },
+    Installed {
+        target: AppPreviewTarget,
+        version: Option<String>,
+        update_available: bool,
+        #[serde(default)]
+        partial: bool,
+    },
+    Retained {
+        target: AppPreviewTarget,
+    },
+    RetainedManual {
+        target: AppPreviewTarget,
+        version: Option<String>,
+        downgrade: bool,
+    },
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AppsCatalogInstallParams {
+    pub workspace_id: String,
+    pub slug: String,
+    pub release: AppRegistryRelease,
+    /// For updates, reinstalls and explicit adoption. Revision binds the
+    /// confirmation to the installation that was shown in the catalog.
+    pub target: Option<AppPreviewTarget>,
+    #[serde(default)]
+    pub confirm_component_changes: bool,
 }

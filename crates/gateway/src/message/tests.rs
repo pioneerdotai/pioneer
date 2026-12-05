@@ -1718,6 +1718,15 @@ async fn setup_cli_runtime_security_harness_for_principal(
     runtime_kind: Option<CLIAgentRuntimeKind>,
     principal: Option<Arc<crate::auth::AuthenticatedSessionPrincipal>>,
 ) -> CliRuntimeSecurityHarness {
+    setup_cli_runtime_security_harness_with_secrets(runtime_kind, principal, test_gateway_secrets())
+        .await
+}
+
+async fn setup_cli_runtime_security_harness_with_secrets(
+    runtime_kind: Option<CLIAgentRuntimeKind>,
+    principal: Option<Arc<crate::auth::AuthenticatedSessionPrincipal>>,
+    gateway_secrets: Arc<GatewaySecrets>,
+) -> CliRuntimeSecurityHarness {
     // Security tests normally consume each response immediately, while the
     // self-improvement vertical E2E intentionally leaves several real
     // Composer children running at once. Keep the test transport bounded but
@@ -1770,7 +1779,7 @@ async fn setup_cli_runtime_security_harness_for_principal(
         session_manager,
         workspace_manager.clone(),
         crud_store.clone(),
-        test_gateway_secrets(),
+        gateway_secrets,
         test_summary_config(),
         tool_loop_config,
     )
@@ -1846,6 +1855,7 @@ fn plugin_turn_normalization_keeps_parent_and_rejects_raw_owned_skill() {
             let now = chrono::Utc::now().fixed_offset();
             harness.crud_store.insert_plugin_installation(&pioneer_crud::PackageRecord {
                 kind: pioneer_crud::PackageKind::Plugin,
+                app_registry_origin_json: None,
                 app_manifest_json: None,
                 app_localizations_json: None,
                     operation_error_json: None,
@@ -1922,6 +1932,7 @@ async fn plugins_list_and_details_preserve_native_member_disclosure() {
     let now = chrono::Utc::now().fixed_offset();
     let parent = pioneer_crud::PackageRecord {
         kind: pioneer_crud::PackageKind::Plugin,
+        app_registry_origin_json: None,
         app_manifest_json: None,
         app_localizations_json: None,
         operation_error_json: None,
@@ -93348,6 +93359,7 @@ async fn failed_drained_selected_plugin_task_child(tool_calling: bool) {
     store
         .insert_plugin_installation(&pioneer_crud::PackageRecord {
             kind: pioneer_crud::PackageKind::Plugin,
+            app_registry_origin_json: None,
             app_manifest_json: None,
             app_localizations_json: None,
             operation_error_json: None,
@@ -93685,6 +93697,7 @@ async fn plugin_mutation_and_final_native_start_share_the_parent_admission_barri
     let now = chrono::Utc::now().fixed_offset();
     let parent = pioneer_crud::PackageRecord {
         kind: pioneer_crud::PackageKind::Plugin,
+        app_registry_origin_json: None,
         app_manifest_json: None,
         app_localizations_json: None,
         operation_error_json: None,

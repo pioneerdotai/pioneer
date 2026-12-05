@@ -222,6 +222,7 @@ impl std::fmt::Debug for AuthenticatedRequestContext {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RequestContext {
+    started_at: tokio::time::Instant,
     connection: ConnectionContext,
     authenticated: AuthenticatedRequestContext,
 }
@@ -240,9 +241,20 @@ impl RequestContext {
             method,
         );
         Self {
+            started_at: tokio::time::Instant::now(),
             connection: connection.clone(),
             authenticated,
         }
+    }
+
+    pub(crate) fn app_catalog_install_deadline(&self) -> Option<tokio::time::Instant> {
+        (self.canonical_method().as_str()
+            == pioneer_protocol::constants::methods::APPS_CATALOG_INSTALL)
+            .then(|| self.deadline_after(pioneer_protocol::APPS_CATALOG_INSTALL_TIMEOUT))
+    }
+
+    pub(crate) fn deadline_after(&self, budget: std::time::Duration) -> tokio::time::Instant {
+        self.started_at + budget
     }
 
     pub(crate) const fn connection_id(&self) -> ConnectionId {

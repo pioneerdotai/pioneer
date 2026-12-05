@@ -157,6 +157,9 @@ save = "保存"
 dismiss = "关闭"
 
 [desktop_update]
+check_for_updates = "检查更新…"
+up_to_date = "你已安装最新版本的 Pioneer"
+check_failed = "无法检查更新，请稍后重试。"
 ready_title = "重新启动以更新"
 downloading = "正在下载更新..."
 apply_failed = "无法启动更新程序：%{error}"

@@ -324,11 +324,17 @@ impl MessageProcessor {
             ));
         }
 
-        if native.is_none()
-            && let Err(error) = self.mcp_service.oauth().disconnect(&server_id).await
-        {
-            warn!(reason=%error.message,"MCP OAuth cleanup deferred");
+        if native.is_none() {
+            if let Err(error) = self.mcp_service.oauth().disconnect(&server_id).await {
+                warn!(reason=%error.message, "MCP OAuth cleanup deferred");
+            }
+            let cleanup = self
+                .gateway_secrets
+                .delete_mcp_secrets(secret_ref_ids.iter().map(String::as_str));
+            warn_mcp_secret_delete_report("mcp_uninstall", &cleanup);
         }
+        // Package-owned refs were deleted before unlink. Never delete them
+        // after releasing the name: a new install may reuse deterministic refs.
         drop(lifecycle);
         let response_payload = McpUninstallResponse {
             removed: true,
@@ -344,10 +350,6 @@ impl MessageProcessor {
             action: McpChangedAction::Uninstall,
         }];
 
-        let cleanup_report = self
-            .gateway_secrets
-            .delete_mcp_secrets(secret_ref_ids.iter().map(String::as_str));
-        warn_mcp_secret_delete_report("mcp_uninstall", &cleanup_report);
         Ok((response_payload, workspace_id, changed))
     }
 }

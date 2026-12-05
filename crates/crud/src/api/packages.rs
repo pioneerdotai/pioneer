@@ -1,6 +1,7 @@
 pub use crate::store::packages::plugins::{
     PackageNativeWrite, PackageOwnershipWrite, PluginNativeWrite, PluginOwnershipWrite,
 };
+pub use pioneer_crud_packages::plugins::REGISTRY_RETIRED_COMPONENT;
 
 pub use pioneer_crud_packages::agent_skill::{
     AgentSkillVersionRecord, AgentSkillVersionSnapshotRecord,

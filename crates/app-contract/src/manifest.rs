@@ -11,7 +11,7 @@ pub struct ManifestError {
     pub field: String,
 }
 impl ManifestError {
-    pub(super) fn new(code: &'static str, field: &str) -> Self {
+    pub fn new(code: &'static str, field: &str) -> Self {
         Self {
             code,
             field: field.into(),
@@ -201,10 +201,10 @@ impl AppManifest {
                     .map_err(|_| ManifestError::new("invalid_ui", "app.json/ui"))
             })
             .transpose()?;
-        if let Some(ui) = &ui {
-            if runtime.is_none() || !crate::runtime::valid_http_path(&ui.path) {
-                return Err(ManifestError::new("invalid_ui", "app.json/ui/path"));
-            }
+        if let Some(ui) = &ui
+            && (runtime.is_none() || !crate::runtime::valid_http_path(&ui.path))
+        {
+            return Err(ManifestError::new("invalid_ui", "app.json/ui/path"));
         }
         Ok(Self {
             document,
@@ -397,5 +397,12 @@ pub fn path(s: &str, p: &str) -> Result<String> {
     Ok(s.into())
 }
 fn locale(s: &str, p: &str) -> Result<String> {
-    pioneer_protocol::canonical_app_locale(s).map_err(|_| ManifestError::new("invalid_locale", p))
+    canonical_app_locale(s).map_err(|_| ManifestError::new("invalid_locale", p))
+}
+
+pub fn canonical_app_locale(value: &str) -> std::result::Result<String, &'static str> {
+    value
+        .parse::<icu_locale_core::LanguageIdentifier>()
+        .map(|locale| locale.to_string())
+        .map_err(|_| "invalid_locale")
 }

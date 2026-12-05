@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+pioneer-app-contract = { workspace = true, features = ["tree-digest"] }
 pioneer-observability.workspace = true
 anyhow.workspace = true
 serde.workspace = true

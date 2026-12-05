@@ -39,6 +39,7 @@ impl SettingsPlatform for DesktopSettingsPlatform {
     fn set_language(&self, value: AppLanguagePreference, cx: &mut App) -> anyhow::Result<()> {
         settings::set_app_language(cx, value)?;
         rust_i18n::set_locale(&settings::resolve_language_locale(value));
+        crate::menu::refresh_client_menus(cx);
         cx.refresh_windows();
         Ok(())
     }

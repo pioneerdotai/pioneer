@@ -2,6 +2,7 @@
 //! The native parser owns transport, OAuth, secret and settings validation.
 use crate::{Boundary, Diagnostic, Snapshot};
 use anyhow::{Context, bail};
+use pioneer_app_contract::components::{McpDocumentError, parse_mcp_document};
 use pioneer_mcp::{InstallParseContext, McpScopeKind, parse_install_config};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -64,20 +65,16 @@ pub fn load_mcp(
             "Invalid native MCP configuration document",
         )
     };
-    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
-    let document: Value = serde_json::from_str(text).map_err(|_| invalid())?;
-    if document
-        .get("mcpServers")
-        .and_then(Value::as_object)
-        .is_some_and(|servers| servers.len() > max_servers)
-    {
-        return Err(Diagnostic::new(
+    let (document, _) = parse_mcp_document(bytes, max_servers).map_err(|error| match error {
+        McpDocumentError::InvalidDocument => invalid(),
+        McpDocumentError::ComponentLimit => Diagnostic::new(
             "component_limit",
             Boundary::HostEffect,
             "mcp.json",
             "Package exceeds the host component limit",
-        ));
-    }
+        ),
+    })?;
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
     let plan = parse_install_config(
         text,
         InstallParseContext {

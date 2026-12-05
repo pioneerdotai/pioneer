@@ -41,6 +41,7 @@ pioneer-promt.workspace = true
 pioneer-runtime-events.workspace = true
 pioneer-tunnel.workspace = true
 pioneer-skills.workspace = true
+pioneer-app-contract.workspace = true
 pioneer-apps.workspace = true
 pioneer-packages.workspace = true
 pioneer-plugins.workspace = true
@@ -77,6 +78,7 @@ tokenizers.workspace = true
 flate2.workspace = true
 tar.workspace = true
 sha2.workspace = true
+semver.workspace = true
 zstd.workspace = true
 subtle.workspace = true
 hex.workspace = true
@@ -97,6 +99,7 @@ tokio-tungstenite.workspace = true
 microsandbox.workspace = true
 microsandbox-image = "=0.7.15"
 microsandbox-metrics.workspace = true
+oci-client = { version = "=0.18.0", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_Security", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }

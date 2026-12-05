@@ -394,10 +394,7 @@ fn parse_persisted_trust_level(value: &str) -> Result<pioneer_skills::SkillTrust
 }
 
 #[derive(Clone, Copy)]
-enum AppSkillLockWrite {
-    Budgeted,
-    RemovePackage,
-}
+struct AppSkillLockWrite;
 
 impl AppSkillLockWrite {
     fn reserve(
@@ -406,7 +403,7 @@ impl AppSkillLockWrite {
         path: &Path,
         bytes: usize,
     ) -> Result<super::apps::storage::DiskReservation> {
-        storage.reserve_skill_lock(path, bytes, matches!(self, Self::RemovePackage))
+        storage.reserve_skill_lock(path, bytes, None)
     }
 }
 

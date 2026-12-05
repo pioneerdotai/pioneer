@@ -42,6 +42,7 @@ async fn seed_owned_c2_package(
     store
         .insert_package_installation(&pioneer_crud::PackageRecord {
             kind,
+            app_registry_origin_json: None,
             app_manifest_json:app.then(||serde_json::json!({"slug":"authoritative-app","name":"Authoritative App","version":"1.0.0","shortDescription":"App regression","developer":{"name":"Author"},"icon":{"light":"icon.png","dark":"icon.png"},"skills":"skills"}).to_string()),
             app_localizations_json:app.then(||"{}".into()),
             operation_error_json: None,
@@ -595,6 +596,7 @@ async fn plugin_previews_and_update_require_the_full_authenticated_transfer_owne
         .crud_store
         .insert_plugin_installation(&pioneer_crud::PackageRecord {
             kind: pioneer_crud::PackageKind::Plugin,
+            app_registry_origin_json: None,
             app_manifest_json: None,
             app_localizations_json: None,
             operation_error_json: None,
@@ -668,6 +670,7 @@ async fn plugin_previews_and_update_require_the_full_authenticated_transfer_owne
             &runtime,
             &RequestId::new(generate_test_request_id("transfer", "archive-control")).unwrap(),
             "plugin",
+            None,
             None,
         )
         .await
@@ -838,6 +841,7 @@ async fn plugin_previews_and_update_require_the_full_authenticated_transfer_owne
                 &runtime,
                 &request_id,
                 "plugin",
+                None,
                 None,
             )
             .await
@@ -2287,4 +2291,1581 @@ async fn dev_app_observes_repairs_of_invalid_nested_skills_after_restart_and_cre
     );
     endpoint.abort();
     harness.processor.shutdown_dev_apps().await;
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+#[derive(Default)]
+struct MarketplaceFixtureSecrets {
+    inner: MemorySecretStore,
+    fail_write_after: std::sync::Mutex<Option<(SecretId, SecretId)>>,
+    fail_delete: std::sync::Mutex<Option<SecretId>>,
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+impl SecretStore for MarketplaceFixtureSecrets {
+    fn get_string(&self, id: &SecretId) -> pioneer_keystore::Result<Option<String>> {
+        self.inner.get_string(id)
+    }
+
+    fn put_string(
+        &self,
+        id: &SecretId,
+        value: &str,
+        meta: pioneer_keystore::SecretMeta,
+    ) -> pioneer_keystore::Result<()> {
+        let mut fail = self.fail_write_after.lock().unwrap();
+        if fail.as_ref().is_some_and(|(_, second)| second == id) {
+            let (first, _) = fail.take().unwrap();
+            assert_eq!(
+                self.inner.get_string(&first)?.as_deref(),
+                Some("new-first-value")
+            );
+            return Err(pioneer_keystore::KeystoreError::WriteFailed(
+                "fixture write failure".into(),
+            ));
+        }
+        self.inner.put_string(id, value, meta)
+    }
+
+    fn delete(&self, id: &SecretId) -> pioneer_keystore::Result<bool> {
+        let mut fail = self.fail_delete.lock().unwrap();
+        if fail.as_ref() == Some(id) {
+            fail.take();
+            return Err(pioneer_keystore::KeystoreError::DeleteFailed(
+                "fixture retirement failure".into(),
+            ));
+        }
+        self.inner.delete(id)
+    }
+
+    fn exists(&self, id: &SecretId) -> pioneer_keystore::Result<bool> {
+        self.inner.exists(id)
+    }
+
+    fn list(
+        &self,
+        filter: SecretFilter,
+    ) -> pioneer_keystore::Result<Vec<pioneer_keystore::SecretEntryMeta>> {
+        self.inner.list(filter)
+    }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+async fn assert_marketplace_skills_during_cleanup(
+    processor: &MessageProcessor,
+    parent: &pioneer_crud::PackageRecord,
+    fixture: &std::path::Path,
+) {
+    use pioneer_skills::{
+        ResolvedSkill, SkillAvailability, SkillResolvedReason, SkillUnavailableReason,
+    };
+
+    let workspace = &parent.workspace_id;
+    let context = processor.skills_runtime_context(workspace).unwrap();
+    let catalog = processor
+        .load_skills_catalog(workspace, &context)
+        .await
+        .unwrap();
+    let installed = |slug| {
+        let definition = catalog
+            .skills
+            .iter()
+            .find(|skill| skill.identity.slug == slug)
+            .unwrap();
+        ResolvedSkill {
+            skill_id: definition.identity.skill_id.clone(),
+            slug: definition.identity.slug.clone(),
+            reason: SkillResolvedReason::ExplicitCapability,
+            definition: definition.clone(),
+        }
+    };
+    let active = installed("old-cell");
+    let retired = installed("retired-cell");
+    assert!(active.definition.is_available());
+    assert_eq!(
+        retired.definition.availability,
+        SkillAvailability::Unavailable {
+            reason: SkillUnavailableReason::HostPolicy
+        },
+    );
+    let capability = pioneer_protocol::package_capability(parent.kind, &parent.id, parent.revision);
+    let normalized = processor
+        .normalize_turn_skill_capabilities(workspace, &[capability])
+        .await
+        .unwrap();
+    let selected = normalized
+        .execution
+        .iter()
+        .filter_map(|capability| match &capability.kind {
+            TurnCapabilityKind::Skill { skill_id, .. } => Some(skill_id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(selected.contains(&&active.skill_id));
+    assert!(!selected.contains(&&retired.skill_id));
+
+    let runtime = processor
+        .load_cli_runtime_instances()
+        .unwrap()
+        .into_iter()
+        .find(|instance| instance.kind == pioneer_config::GatewayCliAgentRuntimeKindConfig::Codex)
+        .unwrap();
+    let receipt = fixture.join("cli-skills-receipt.json");
+    let plans = crate::cli_runtime::skills::build_cli_runtime_owned_skill_install_plans(
+        &processor.crud_store,
+        workspace,
+        &runtime,
+        CLIAgentRuntimeKind::Codex,
+        std::slice::from_ref(&active),
+        &receipt,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plans[0].skill_id, active.skill_id);
+    assert_eq!(
+        plans[0].package_owner.as_ref(),
+        Some(&pioneer_protocol::PackageIdentity {
+            kind: parent.kind,
+            id: parent.id.clone(),
+        })
+    );
+    // A preflight can hold a resolved skill while its release is being replaced.
+    let denied = crate::cli_runtime::skills::build_cli_runtime_owned_skill_install_plans(
+        &processor.crud_store,
+        workspace,
+        &runtime,
+        CLIAgentRuntimeKind::Codex,
+        &[retired],
+        &receipt,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(denied.to_string(), "plugin skill source unavailable");
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+#[pioneer_postgres_test::postgres_test]
+async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_releases() {
+    use crate::message::apps::marketplace::Registry;
+    use crate::session::test_support::OutboundTestReceiver;
+    use axum::response::IntoResponse;
+    use pioneer_protocol::{
+        AppCatalogEntry, AppCatalogInstallation, AppItem, AppPreviewTarget,
+        AppsCatalogInstallParams, AppsCatalogPage, JsonRpcRequest,
+    };
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    async fn marketplace_fixture_rpc(
+        harness: &mut CliRuntimeSecurityHarness,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        let id = pioneer_protocol::generate_id(21);
+        let payload = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string();
+        let processor = harness.processor.clone();
+        let connection = harness.connection_id;
+        // Poll the RPC as its own runtime task, just as the WebSocket does.
+        // The fixture itself holds several earlier RPC results and plans.
+        let mut operation = tokio::spawn(async move {
+            processor
+                .process_request_for_connection(connection, &payload)
+                .await;
+        });
+        let response = tokio::select! {
+            response = harness.rx.recv_response(&id) => {
+                operation.await.unwrap();
+                response
+            }
+            completed = &mut operation => {
+                completed.unwrap();
+                return recv_response_by_id(&mut harness.rx, &id).await.result;
+            }
+        };
+        let Some(Message::Text(payload)) = response else {
+            panic!("missing response for {method}");
+        };
+        serde_json::from_str::<JsonRpcResponse>(&payload)
+            .unwrap_or_else(|error| panic!("invalid response for {method}: {error}; {payload}"))
+            .result
+    }
+
+    let secrets = Arc::new(MarketplaceFixtureSecrets::default());
+    let mut harness = setup_cli_runtime_security_harness_with_secrets(
+        None,
+        None,
+        Arc::new(GatewaySecrets::new(secrets.clone())),
+    )
+    .await;
+    let fixture = tempfile::tempdir().unwrap();
+    let mut releases = Vec::new();
+    let key = Ed25519KeyPair::from_seed_unchecked(&[72; 32]).unwrap();
+    for version in [
+        "1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0",
+    ] {
+        let package = fixture.path().join(version);
+        std::fs::create_dir(&package).unwrap();
+        image::DynamicImage::new_rgba8(1, 1)
+            .save(package.join("icon.png"))
+            .unwrap();
+        std::fs::create_dir(package.join("runtime")).unwrap();
+        std::fs::write(package.join("runtime/server.js"), "/* Lifecycle fixture */").unwrap();
+        std::fs::create_dir_all(package.join("skills/sheets")).unwrap();
+        std::fs::write(
+            package.join("skills/sheets/SKILL.md"),
+            format!("---\nname: sheets\ndescription: Sheets lifecycle fixture\n---\nUse the Sheets app {version}.\n"),
+        )
+        .unwrap();
+        let member = match version {
+            "1.0.0" => "retired-cell",
+            "1.3.0" => "new-cell",
+            _ => "old-cell",
+        };
+        std::fs::create_dir_all(package.join("skills").join(member)).unwrap();
+        std::fs::write(
+            package.join("skills").join(member).join("SKILL.md"),
+            format!("---\nname: {member}\ndescription: Sheets fixture member\n---\nUse the Sheets app.\n"),
+        )
+        .unwrap();
+        let url = if version == "1.0.0" {
+            "https://old-sheets.invalid/mcp"
+        } else {
+            "https://new-sheets.invalid/mcp"
+        };
+        let mut tools = json!({
+            "sheets-settings":{"command":"disabled-fixture","disabled":true,
+                "env":{"TOKEN":"bundled-sheets-token"}},
+            "sheets-http":{"url":url,"disabled":true, "headers":{
+                "X-Sheets-First": if version == "1.0.0" { "old-first-value" } else { "new-first-value" },
+                "X-Sheets-Second": if version == "1.0.0" { "old-second-value" } else { "new-second-value" },
+            }}
+        });
+        if version == "1.4.0" {
+            tools["sheets-settings"]["startup_timeout_sec"] = json!(9);
+        }
+        if version == "1.0.0" {
+            tools["sheets-obsolete"] = json!({"command":"disabled-fixture","disabled":true,
+                "env":{"TOKEN":"retired-value"}});
+        }
+        if version == "1.3.0" {
+            tools["sheets-conflict"] = json!({"command":"disabled-fixture","disabled":true});
+        }
+        if matches!(version, "1.5.0" | "1.6.0") {
+            // Two skills, two ordinary MCP servers, and 252 disabled servers
+            // fill the actual package limit without starting extra processes.
+            for index in 0..252 {
+                let name = if version == "1.6.0" && index == 0 {
+                    "sheets-limit-added".to_owned()
+                } else {
+                    format!("sheets-limit-{index}")
+                };
+                tools[&name] = json!({"command":"disabled-fixture","disabled":true});
+            }
+        }
+        std::fs::write(
+            package.join("mcp.json"),
+            json!({"mcpServers":tools}).to_string(),
+        )
+        .unwrap();
+        let manifest = json!({
+            "slug":"sheets", "name":"Sheets", "version":version, "shortDescription":"Sheets fixture",
+            "developer":{"name":"Pioneer"}, "icon":{"light":"icon.png", "dark":"icon.png"},
+            "runtime":{"environment":"node","cwd":"runtime","command":["node","server.js"],"port":3000,"readiness":{"path":"/"}},
+            "ui":{"path":"/"}, "skills":"skills", "mcp":{"config":"mcp.json"}
+        });
+        std::fs::write(package.join("app.json"), manifest.to_string()).unwrap();
+        let archive = build_test_directory_archive(&package);
+        let digest = hex::encode(Sha256::digest(&archive));
+        let size = archive.len();
+        let developer_proof = format!("pas-release-v1\npioneer\n{digest}\n{size}");
+        let app_proof = format!("pas-release-v1\nsheets\n{digest}\n{size}");
+        let signature = json!({
+            "scheme":"pas-release-v1",
+            "public_key":hex::encode(key.public_key()),
+            "signature":hex::encode(key.sign(developer_proof.as_bytes()))
+        });
+        let listing = json!({
+            "id":"2f63758d-df67-49a3-8a8d-0d344572c5cc", "slug":"sheets",
+            "name":"Sheets", "description":"Sheets fixture",
+            "developer":{"id":"e54ad3f1-f904-4592-a837-7e8c522962b9","slug":"pioneer","name":"Pioneer"},
+            "release":{"version":version,"sha256":digest,"archive_bytes":size}
+        });
+        releases.push((
+            version,
+            listing,
+            signature,
+            archive,
+            hex::encode(key.sign(app_proof.as_bytes())),
+        ));
+    }
+    let releases = Arc::new(releases);
+    let latest = Arc::new(AtomicUsize::new(0));
+    let publisher_changed = Arc::new(AtomicBool::new(false));
+    let wrong_signature = Arc::new(AtomicBool::new(false));
+    let archive_requests = Arc::new(AtomicUsize::new(0));
+    let extra_apps = Arc::new(AtomicUsize::new(56));
+    fn publisher(mut listing: serde_json::Value, changed: bool) -> serde_json::Value {
+        if changed {
+            listing["developer"]["id"] = json!("0982a576-209e-44b4-b222-0ad71a651a54");
+        }
+        listing
+    }
+    let router = axum::Router::new()
+        .route(
+            "/apps/v1/apps",
+            axum::routing::get({
+                let (releases, latest, changed, extra_apps) = (
+                    releases.clone(),
+                    latest.clone(),
+                    publisher_changed.clone(),
+                    extra_apps.clone(),
+                );
+                move |axum::extract::Query(query): axum::extract::Query<
+                    std::collections::BTreeMap<String, String>,
+                >| {
+                    let sheets = publisher(
+                        releases[latest.load(Ordering::SeqCst)].1.clone(),
+                        changed.load(Ordering::SeqCst),
+                    );
+                    let extra_apps = extra_apps.load(Ordering::SeqCst);
+                    async move {
+                        let limit = query["limit"].parse::<usize>().unwrap();
+                        let after = query.get("after").map(String::as_str);
+                        if after == Some("oversized-catalog") {
+                            // Valid JSON with trailing whitespace, streamed without a
+                            // Content-Length and well beyond the catalog's byte budget.
+                            use axum::body::{Body, Bytes};
+                            let padding = Bytes::from(vec![b' '; 1024 * 1024]);
+                            let chunks = std::iter::once(Bytes::from_static(
+                                br#"{"apps":[],"next_after":null}"#,
+                            ))
+                            .chain(std::iter::repeat_n(padding, 13))
+                            .map(Ok::<_, std::convert::Infallible>);
+                            return Body::from_stream(futures_util::stream::iter(chunks))
+                                .into_response();
+                        }
+                        let apps =
+                            std::iter::once(sheets.clone()).chain((0..extra_apps).map(|i| {
+                                let mut app = sheets.clone();
+                                app["id"] = json!(format!("e6d488cb-d1ae-4a63-a3db-{i:012x}"));
+                                app["slug"] = json!(format!("sheets-fixture-{i:03}"));
+                                app["long_description"] = json!("a".repeat(16_000));
+                                app
+                            }));
+                        let mut apps = apps
+                            .filter(|app| {
+                                after.is_none_or(|after| app["slug"].as_str().unwrap() > after)
+                            })
+                            .take(limit + 1)
+                            .collect::<Vec<_>>();
+                        // Use the Registry's limit+1 contract and last slug cursor.
+                        let next_after = if apps.len() > limit {
+                            apps.truncate(limit);
+                            apps.last()
+                                .and_then(|app| app["slug"].as_str())
+                                .map(str::to_owned)
+                        } else {
+                            None
+                        };
+                        axum::Json(json!({"apps":apps,"next_after":next_after})).into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/apps/v1/apps/sheets/releases/{version}",
+            axum::routing::get({
+                let (releases, changed) = (releases.clone(), publisher_changed.clone());
+                move |axum::extract::Path(version): axum::extract::Path<String>| {
+                    let release = releases
+                        .iter()
+                        .find(|release| release.0 == version)
+                        .unwrap();
+                    let listing = publisher(release.1.clone(), changed.load(Ordering::SeqCst));
+                    async move { axum::Json(listing) }
+                }
+            }),
+        )
+        .route(
+            "/apps/v1/apps/sheets/releases/{version}/signature",
+            axum::routing::get({
+                let (releases, wrong_signature) = (releases.clone(), wrong_signature.clone());
+                move |axum::extract::Path(version): axum::extract::Path<String>| {
+                    let release = releases
+                        .iter()
+                        .find(|release| release.0 == version)
+                        .unwrap();
+                    let mut proof = release.2.clone();
+                    if wrong_signature.load(Ordering::SeqCst) {
+                        proof["signature"] = json!(release.4);
+                    }
+                    async move { axum::Json(proof) }
+                }
+            }),
+        )
+        .route(
+            "/apps/v1/apps/sheets/releases/{version}/archive",
+            axum::routing::get({
+                let (releases, archive_requests) = (releases.clone(), archive_requests.clone());
+                move |axum::extract::Path(version): axum::extract::Path<String>| {
+                    archive_requests.fetch_add(1, Ordering::SeqCst);
+                    let mut archive = releases
+                        .iter()
+                        .find(|release| release.0 == version)
+                        .unwrap()
+                        .3
+                        .clone();
+                    if version == "1.2.0" {
+                        archive[0] ^= 1;
+                    }
+                    async move { archive }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let registry = Arc::new(Registry::from_base(&format!("http://{address}/apps/")).unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let connection = harness
+        .processor
+        .session_manager
+        .connection_context(harness.connection_id)
+        .await
+        .unwrap();
+    let workspace = harness.workspace_id.clone();
+    async fn request(
+        processor: &Arc<MessageProcessor>,
+        registry: &Arc<Registry>,
+        connection: &crate::request_context::ConnectionContext,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, JsonRpcErrorResponse> {
+        let processor = processor.clone();
+        let registry = registry.clone();
+        let connection = connection.clone();
+        let method = method.to_owned();
+        tokio::spawn(async move {
+            let id = RequestId::new(pioneer_protocol::generate_id(21)).unwrap();
+            let context = crate::request_context::RequestContext::new(
+                &connection,
+                Some(id.clone()),
+                crate::request_context::CanonicalMethod::rpc(&method),
+            );
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id,
+                method,
+                params: Some(params),
+            };
+            processor
+                .authorize_normal_request(&context, &request)
+                .await?;
+            processor
+                .app_marketplace_result(&context, &request, &registry)
+                .await
+        })
+        .await
+        .unwrap()
+    }
+    let processor = harness.processor.clone();
+    let catalog = || async {
+        let page: AppsCatalogPage = serde_json::from_value(
+            request(
+                &processor,
+                &registry,
+                &connection,
+                methods::APPS_CATALOG,
+                json!({"workspace_id":workspace}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        page.apps.into_iter().next().unwrap()
+    };
+    // Drain notifications while in-process mutations are still publishing.
+    async fn with_notifications<T>(
+        rx: &mut OutboundTestReceiver,
+        operation: impl std::future::Future<Output = T>,
+    ) -> T {
+        tokio::pin!(operation);
+        loop {
+            tokio::select! {
+                result = &mut operation => return result,
+                frame = rx.recv() => assert!(frame.is_some(), "test websocket closed"),
+            }
+        }
+    }
+
+    let install = async |rx: &mut OutboundTestReceiver, app: AppCatalogEntry, target| {
+        let params = serde_json::to_value(AppsCatalogInstallParams {
+            workspace_id: workspace.clone(),
+            slug: app.slug,
+            release: app.release,
+            target,
+            confirm_component_changes: true,
+        })
+        .unwrap();
+        with_notifications(
+            rx,
+            request(
+                &processor,
+                &registry,
+                &connection,
+                methods::APPS_CATALOG_INSTALL,
+                params,
+            ),
+        )
+        .await
+    };
+    let mut after = None;
+    let mut slugs = Vec::new();
+    loop {
+        let page: AppsCatalogPage = serde_json::from_value(
+            request(
+                &processor,
+                &registry,
+                &connection,
+                methods::APPS_CATALOG,
+                json!({"workspace_id":workspace,"after":after}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        if after.is_none() {
+            assert_eq!(page.apps.len(), 50);
+            // The first page carries 49 ASCII descriptions of 16,000 bytes
+            // each, so it crossed the old 512 KiB ceiling on this field alone.
+            assert_eq!(page.next_after.as_deref(), Some("sheets-fixture-048"));
+        }
+        slugs.extend(page.apps.into_iter().map(|app| app.slug));
+        let Some(next_after) = page.next_after else {
+            break;
+        };
+        assert!(after.as_ref().is_none_or(|after| after < &next_after));
+        after = Some(next_after);
+    }
+    assert_eq!(
+        slugs,
+        std::iter::once("sheets".to_owned())
+            .chain((0..56).map(|i| format!("sheets-fixture-{i:03}")))
+            .collect::<Vec<_>>(),
+    );
+    let oversized = request(
+        &processor,
+        &registry,
+        &connection,
+        methods::APPS_CATALOG,
+        json!({"workspace_id":workspace,"after":"oversized-catalog"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(oversized.error.message, "apps.registry_unavailable");
+    extra_apps.store(0, Ordering::SeqCst);
+    let app = catalog().await;
+    assert_eq!(app.installation, AppCatalogInstallation::Available);
+    wrong_signature.store(true, Ordering::SeqCst);
+    let wrong = install(&mut harness.rx, app.clone(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(wrong.error.message, "apps.registry_verification_failed");
+    assert_eq!(archive_requests.load(Ordering::SeqCst), 0);
+    wrong_signature.store(false, Ordering::SeqCst);
+    let mcp: pioneer_protocol::McpInstallResponse = serde_json::from_value(
+        marketplace_fixture_rpc(
+            &mut harness,
+            methods::MCP_INSTALL,
+            json!({"workspace_id":workspace,
+                "config_json":json!({"mcpServers":{
+                    "sheets-conflict":{"command":"disabled-fixture","disabled":true}
+                }}).to_string()
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        mcp.servers[0].status,
+        pioneer_protocol::McpInstallResultStatus::Installed
+    );
+    latest.store(3, Ordering::SeqCst);
+    let partial: AppItem = serde_json::from_value(
+        install(&mut harness.rx, catalog().await, None)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(partial.state, "installed");
+    assert_eq!(partial.status, "partial");
+    assert!(
+        partial
+            .components
+            .iter()
+            .any(|link| link.member_key == "sheets-conflict" && link.status == "failed")
+    );
+    assert!(matches!(
+        catalog().await.installation,
+        AppCatalogInstallation::Installed { partial: true, .. }
+    ));
+    marketplace_fixture_rpc(&mut harness, methods::APPS_REMOVE, json!({
+        "workspace_id":workspace,"app_id":partial.id,"expected_revision":partial.revision,"purge_data":true
+    })).await;
+    latest.store(0, Ordering::SeqCst);
+    let sheets_admission = processor
+        .try_app_install(&workspace, &app.slug)
+        .await
+        .unwrap();
+    let writer = sheets_admission.clone();
+    let lock = processor.app_install_lock(&workspace, &app.slug).await;
+    let mut launch_waiter = std::pin::pin!(lock.lock_owned());
+    assert!(futures_util::poll!(launch_waiter.as_mut()).is_pending());
+    drop(sheets_admission);
+    assert_eq!(
+        install(&mut harness.rx, app.clone(), None)
+            .await
+            .unwrap_err()
+            .error
+            .message,
+        "apps.install_busy"
+    );
+    assert!(futures_util::poll!(launch_waiter.as_mut()).is_pending());
+    drop(writer);
+    let std::task::Poll::Ready(launch_guard) = futures_util::poll!(launch_waiter.as_mut()) else {
+        panic!("App launch admission was not released by the last owner");
+    };
+    drop(launch_guard);
+
+    let terminal_admission = processor
+        .try_app_install(&workspace, "terminal")
+        .await
+        .unwrap();
+    let first: AppItem =
+        serde_json::from_value(install(&mut harness.rx, app, None).await.unwrap()).unwrap();
+    assert_eq!(first.state, "installed");
+    drop(terminal_admission);
+    let parent = harness
+        .crud_store
+        .find_package_installation(&first.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut dev_copy = parent.clone();
+    dev_copy.source_upload_id = format!("dev:{}", "a".repeat(64));
+    let store_key = crate::message::packages::app_install_key(&parent);
+    let dev_key = crate::message::packages::app_install_key(&dev_copy);
+    assert_eq!(store_key, parent.name.as_str());
+    assert_eq!(dev_key, dev_copy.source_upload_id.as_str());
+    let _store = processor
+        .try_app_install(&workspace, store_key)
+        .await
+        .unwrap();
+    let _dev = processor
+        .try_app_install(&workspace, dev_key)
+        .await
+        .unwrap();
+    assert!(
+        processor
+            .try_app_install(&workspace, dev_key)
+            .await
+            .is_err()
+    );
+    drop((_store, _dev));
+
+    // Real view admission and grant lifecycle, with a fixture in place of
+    // VM/image startup so this test does not depend on external image services.
+    let view_grants = crate::view_grants::ViewGrantService::new(&Default::default()).unwrap();
+    harness
+        .processor
+        .set_view_grant_service(view_grants.clone());
+    let (execution, _) = harness
+        .processor
+        .app_runtime
+        .seed_ready_for_app_test(&parent, Some(address))
+        .await;
+    let opened: pioneer_protocol::AppViewBootstrap = serde_json::from_value(
+        marketplace_fixture_rpc(
+            &mut harness,
+            methods::APPS_OPEN_VIEW,
+            json!({"workspace_id":workspace,"app_id":first.id}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(opened.execution_id, execution);
+    assert_eq!(opened.package_revision, first.revision);
+    marketplace_fixture_rpc(
+        &mut harness,
+        methods::APPS_CLOSE_VIEW,
+        json!({"relative_url":opened.relative_url}),
+    )
+    .await;
+    let configured: AppItem = serde_json::from_value(
+        marketplace_fixture_rpc(
+            &mut harness,
+            methods::APPS_SET_ENABLED,
+            json!({
+                "workspace_id":workspace,"app_id":first.id,"expected_revision":first.revision,
+                "enabled":true,"auto_unload":false,
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(configured.auto_unload, Some(false));
+    assert_eq!(configured.components.len(), 5);
+    let override_result: pioneer_protocol::McpInstallResponse = serde_json::from_value(marketplace_fixture_rpc(
+        &mut harness, methods::MCP_INSTALL, json!({"workspace_id":workspace,
+            "config_json":json!({"mcpServers":{"sheets-settings":{
+                "command":"disabled-fixture","disabled":true,"env":{"TOKEN":"sheets-user-canary"}
+            }}}).to_string()
+        }),
+    ).await).unwrap();
+    assert_eq!(
+        override_result.servers[0].status,
+        pioneer_protocol::McpInstallResultStatus::Updated
+    );
+    let policy: pioneer_protocol::McpPolicySetResponse = serde_json::from_value(
+        marketplace_fixture_rpc(
+            &mut harness,
+            methods::MCP_POLICY_SET,
+            json!({"workspace_id":workspace,"name":"sheets-settings",
+            "enabled":false,"allow_implicit_invocation":true}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(!policy.server.policy.enabled && policy.server.policy.allow_implicit_invocation);
+    let store = harness.crud_store.clone();
+    let tool = |name: &'static str| {
+        let store = store.clone();
+        let workspace = workspace.clone();
+        async move {
+            store
+                .find_mcp_server_installation("workspace", &workspace, name)
+                .await
+                .unwrap()
+        }
+    };
+    let saved_tool = tool("sheets-settings").await.unwrap();
+    let saved_plan = crate::mcp_service::installation_from_record(&saved_tool).unwrap();
+    let pioneer_mcp::McpTransportConfig::Stdio { env, .. } = &saved_plan.transport else {
+        panic!("expected fixture stdio");
+    };
+    let pioneer_mcp::McpConfigValue::SecretRef { ref_id } = &env["TOKEN"] else {
+        panic!("expected native secret reference");
+    };
+    let settings_revision = harness
+        .crud_store
+        .find_package_installation(&first.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    assert!(settings_revision >= configured.revision);
+    let data = std::path::Path::new(&parent.data_path).join("saved.txt");
+    std::fs::write(&data, "user document").unwrap();
+
+    latest.store(1, Ordering::SeqCst);
+    let app = catalog().await;
+    assert!(matches!(
+        app.installation,
+        AppCatalogInstallation::Installed {
+            update_available: true,
+            ..
+        }
+    ));
+    let target = |item: &AppItem| {
+        Some(AppPreviewTarget {
+            app_id: item.id.clone(),
+            expected_revision: item.revision,
+        })
+    };
+    async fn assert_version_opens(
+        harness: &mut CliRuntimeSecurityHarness,
+        id: &str,
+        address: std::net::SocketAddr,
+    ) -> pioneer_crud::PackageRecord {
+        let parent = harness
+            .crud_store
+            .find_package_installation(id)
+            .await
+            .unwrap()
+            .unwrap();
+        let (execution, _) = harness
+            .processor
+            .app_runtime
+            .seed_ready_for_app_test(&parent, Some(address))
+            .await;
+        let opened: pioneer_protocol::AppViewBootstrap = serde_json::from_value(
+            marketplace_fixture_rpc(
+                harness,
+                methods::APPS_OPEN_VIEW,
+                json!({"workspace_id":parent.workspace_id,"app_id":id}),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(opened.execution_id, execution);
+        assert_eq!(opened.package_revision, parent.revision);
+        marketplace_fixture_rpc(
+            harness,
+            methods::APPS_CLOSE_VIEW,
+            json!({"relative_url":opened.relative_url}),
+        )
+        .await;
+        parent
+    }
+
+    let old_http = tool("sheets-http").await.unwrap();
+    let http_refs: Vec<pioneer_mcp::McpSecretRef> =
+        serde_json::from_str(&old_http.secret_refs_json).unwrap();
+    let first_ref = http_refs
+        .iter()
+        .find(|r| r.name == "x-sheets-first")
+        .unwrap()
+        .ref_id
+        .clone();
+    let second_ref = http_refs
+        .iter()
+        .find(|r| r.name == "x-sheets-second")
+        .unwrap()
+        .ref_id
+        .clone();
+    *secrets.fail_write_after.lock().unwrap() = Some((
+        SecretId::mcp_secret(&first_ref).unwrap(),
+        SecretId::mcp_secret(&second_ref).unwrap(),
+    ));
+    let rejected = install(
+        &mut harness.rx,
+        app,
+        Some(AppPreviewTarget {
+            app_id: first.id.clone(),
+            expected_revision: settings_revision,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rejected.error.message, "apps.registry_previous_restored");
+    assert!(secrets.fail_write_after.lock().unwrap().is_none());
+    let rolled_back_http = tool("sheets-http").await.unwrap();
+    assert_eq!(rolled_back_http.id, old_http.id);
+    assert_eq!(rolled_back_http.secret_refs_json, old_http.secret_refs_json);
+    assert_eq!(rolled_back_http.transport_json, old_http.transport_json);
+    assert_eq!(
+        harness
+            .processor
+            .gateway_secrets
+            .get_mcp_secret(&first_ref)
+            .unwrap()
+            .as_deref(),
+        Some("old-first-value")
+    );
+    assert_eq!(
+        harness
+            .processor
+            .gateway_secrets
+            .get_mcp_secret(&second_ref)
+            .unwrap()
+            .as_deref(),
+        Some("old-second-value")
+    );
+    let rolled_back = assert_version_opens(&mut harness, &first.id, address).await;
+    assert_eq!(rolled_back.app_manifest_json, parent.app_manifest_json);
+
+    let obsolete = tool("sheets-obsolete").await.unwrap();
+    let obsolete_refs: Vec<pioneer_mcp::McpSecretRef> =
+        serde_json::from_str(&obsolete.secret_refs_json).unwrap();
+    let obsolete_token = obsolete_refs
+        .iter()
+        .find(|reference| reference.name == "TOKEN")
+        .unwrap();
+    *secrets.fail_delete.lock().unwrap() =
+        Some(SecretId::mcp_secret(&obsolete_token.ref_id).unwrap());
+    let committed: AppItem = serde_json::from_value(
+        install(
+            &mut harness.rx,
+            catalog().await,
+            Some(AppPreviewTarget {
+                app_id: first.id.clone(),
+                expected_revision: rolled_back.revision,
+            }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(secrets.fail_delete.lock().unwrap().is_none());
+    assert_eq!(committed.state, "installed");
+    assert_eq!(committed.version.as_deref(), Some("1.1.0"));
+    assert!(
+        committed
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "registry_cleanup_pending")
+    );
+    assert!(tool("sheets-obsolete").await.is_some());
+    assert!(
+        !store
+            .plugin_child_available("mcp", obsolete.id.as_deref().unwrap(), &workspace)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .plugin_child_available("mcp", old_http.id.as_deref().unwrap(), &workspace)
+            .await
+            .unwrap()
+    );
+    // The normal restart sweep must preserve the newly committed release.
+    store.interrupt_unfinished_plugins().await.unwrap();
+    let pending_cleanup = assert_version_opens(&mut harness, &first.id, address).await;
+    assert!(pending_cleanup.registry_cleanup_pending());
+    assert_eq!(pending_cleanup.revision, committed.revision);
+    assert_marketplace_skills_during_cleanup(&processor, &pending_cleanup, fixture.path()).await;
+    assert!(matches!(
+        catalog().await.installation,
+        AppCatalogInstallation::Installed {
+            update_available: false,
+            ..
+        }
+    ));
+    let running = harness
+        .processor
+        .app_runtime
+        .status(&first.id)
+        .await
+        .execution_id;
+    let pending = pending_cleanup.pending_json.as_ref().unwrap();
+    let plan: serde_json::Value = serde_json::from_str(pending).unwrap();
+    let snapshot_id = plan["registry_secret_snapshot"].as_str().unwrap();
+    let snapshot = harness
+        .processor
+        .gateway_secrets
+        .get_mcp_secret(snapshot_id)
+        .unwrap()
+        .unwrap();
+    for value in [
+        "old-first-value",
+        "new-first-value",
+        "retired-value",
+        "sheets-user-canary",
+    ] {
+        assert!(!pending.contains(value) && !snapshot.contains(value));
+    }
+    let outcome: pioneer_protocol::AppsMutationResponse = serde_json::from_value(
+        marketplace_fixture_rpc(&mut harness, methods::APPS_CONTINUE,
+            json!({"workspace_id":workspace,"app_id":first.id,"expected_revision":committed.revision})).await,
+    ).unwrap();
+    let updated = outcome.app.unwrap();
+    assert_eq!(
+        harness
+            .processor
+            .app_runtime
+            .status(&first.id)
+            .await
+            .execution_id,
+        running
+    );
+    assert!(
+        harness
+            .processor
+            .gateway_secrets
+            .get_mcp_secret(snapshot_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(updated.revision, committed.revision);
+    assert!(
+        !updated
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "registry_cleanup_pending")
+    );
+    assert!(
+        store
+            .find_package_installation(&first.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending_json
+            .is_none()
+    );
+    assert_eq!(updated.id, first.id);
+    assert_eq!(updated.auto_unload, Some(false));
+    assert_eq!(updated.version.as_deref(), Some("1.1.0"));
+    let http = tool("sheets-http").await.unwrap();
+    assert!(!http.enabled);
+    assert!(
+        http.transport_json
+            .contains("https://new-sheets.invalid/mcp")
+    );
+    assert_eq!(
+        http.auth_json,
+        serde_json::to_string(&pioneer_mcp::McpAuthConfig::default()).unwrap()
+    );
+    assert!(tool("sheets-obsolete").await.is_none());
+    let independent: pioneer_protocol::McpInstallResponse = serde_json::from_value(
+        marketplace_fixture_rpc(
+            &mut harness,
+            methods::MCP_INSTALL,
+            json!({"workspace_id":workspace,
+                "config_json":json!({"mcpServers":{
+                    "sheets-obsolete":{"command":"disabled-independent","disabled":true,
+                        "env":{"TOKEN":"reclaimed-value"}}
+                }}).to_string()
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        independent.servers[0].status,
+        pioneer_protocol::McpInstallResultStatus::Installed
+    );
+    assert_eq!(
+        harness
+            .processor
+            .gateway_secrets
+            .get_mcp_secret(&obsolete_token.ref_id)
+            .unwrap()
+            .as_deref(),
+        Some("reclaimed-value")
+    );
+
+    latest.store(2, Ordering::SeqCst);
+    let rejected = install(&mut harness.rx, catalog().await, target(&updated))
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.error.message, "apps.registry_verification_failed");
+    let working: AppItem = serde_json::from_value(
+        marketplace_fixture_rpc(
+            &mut harness,
+            methods::APPS_DETAILS,
+            json!({"workspace_id":workspace,"app_id":updated.id}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(working, updated);
+
+    // A target accepted and swapped by the package lifecycle fails in the
+    // native installer because an unrelated installation owns its MCP name.
+    let before = harness
+        .crud_store
+        .find_package_installation(&first.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let before_links = harness
+        .crud_store
+        .list_plugin_components(&first.id)
+        .await
+        .unwrap();
+    latest.store(3, Ordering::SeqCst);
+    let failed = install(&mut harness.rx, catalog().await, target(&updated))
+        .await
+        .unwrap_err();
+    assert_eq!(failed.error.message, "apps.registry_previous_restored");
+    let assert_previous = |old: pioneer_crud::PackageRecord| {
+        let id = old.id.clone();
+        let store = harness.crud_store.clone();
+        let links = before_links.clone();
+        let data = data.clone();
+        async move {
+            let current = store.find_package_installation(&id).await.unwrap().unwrap();
+            assert_eq!(current.state, "installed");
+            assert_eq!(current.pending_json, None);
+            assert!(current.revision > old.revision);
+            assert_eq!(current.package_fingerprint, old.package_fingerprint);
+            assert_eq!(current.source_upload_id, old.source_upload_id);
+            assert_eq!(current.app_manifest_json, old.app_manifest_json);
+            assert_eq!(current.app_localizations_json, old.app_localizations_json);
+            assert_eq!(
+                current.app_registry_origin_json,
+                old.app_registry_origin_json
+            );
+            let package = std::path::Path::new(&current.package_path);
+            assert!(package.join("skills/old-cell/SKILL.md").exists());
+            assert!(!package.join("skills/new-cell").exists());
+            assert!(
+                std::fs::read_to_string(package.join("skills/sheets/SKILL.md"))
+                    .unwrap()
+                    .contains("Sheets app 1.1.0")
+            );
+            assert_eq!(store.list_plugin_components(&id).await.unwrap(), links);
+            let native_id = links
+                .iter()
+                .find(|member| member.member_key == "sheets")
+                .and_then(|member| member.skill_id.clone())
+                .unwrap();
+            let native = store
+                .find_skill_installation(&SkillId::new(native_id).unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                std::fs::read_to_string(
+                    std::path::Path::new(&native.install_path).join("SKILL.md")
+                )
+                .unwrap()
+                .contains("Sheets app 1.1.0")
+            );
+            assert_eq!(std::fs::read_to_string(data).unwrap(), "user document");
+            current
+        }
+    };
+    let recovered = assert_previous(before.clone()).await;
+    // Simulate restart after the verified package was swapped while the
+    // forward plan was still pending. Continue hits the same late failure.
+    let package = std::path::Path::new(&recovered.package_path);
+    let staged = package.with_file_name("package-next");
+    let candidate = fixture.path().join("1.3.0");
+    std::fs::create_dir(&staged).unwrap();
+    for name in [
+        "app.json",
+        "icon.png",
+        "mcp.json",
+        "runtime/server.js",
+        "skills/new-cell/SKILL.md",
+        "skills/sheets/SKILL.md",
+    ] {
+        let dest = staged.join(name);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::copy(candidate.join(name), dest).unwrap();
+    }
+    let snapshot =
+        pioneer_apps::capture_release(&staged, pioneer_apps::SOURCE_LIMITS, || false).unwrap();
+    let next = pioneer_apps::load_for_architecture(
+        &snapshot,
+        crate::message::apps::architecture().unwrap(),
+    )
+    .unwrap();
+    let new_cell_id = SkillId::new(pioneer_protocol::generate_id(21)).unwrap();
+    let interrupted = harness.crud_store.begin_plugin_mutation(
+        &workspace, &first.id, recovered.revision, "updating", recovered.enabled,
+        &json!({
+            "kind":"update", "target_fingerprint":next.tree_digest,
+            "children":[
+                {"kind":"skill","key":"new-cell","id":new_cell_id},
+                {"kind":"skill","key":"sheets","id":before_links.iter().find(|link| link.member_key=="sheets").unwrap().skill_id},
+                {"kind":"mcp","key":"sheets-conflict","id":pioneer_protocol::generate_id(21)},
+                {"kind":"mcp","key":"sheets-settings","id":before_links.iter().find(|link| link.member_key=="sheets-settings").unwrap().mcp_installation_id},
+                {"kind":"mcp","key":"sheets-http","id":before_links.iter().find(|link| link.member_key=="sheets-http").unwrap().mcp_installation_id}
+            ],
+            "source_upload_id":"interrupted-fixture",
+            "registry_origin":catalog().await.release.identity,
+            "registry_previous":{
+                "fingerprint":before.package_fingerprint,
+                "upload_id":before.source_upload_id,
+                "components":before_links,
+            },
+        }).to_string(),
+    ).await.unwrap();
+    drop(snapshot);
+    std::fs::rename(package, package.with_file_name("package-backup")).unwrap();
+    std::fs::rename(staged, package).unwrap();
+    harness
+        .crud_store
+        .interrupt_unfinished_plugins()
+        .await
+        .unwrap();
+    let continue_id = RequestId::new(pioneer_protocol::generate_id(21)).unwrap();
+    let context = crate::request_context::RequestContext::new(
+        &connection,
+        Some(continue_id.clone()),
+        crate::request_context::CanonicalMethod::rpc(methods::APPS_CONTINUE),
+    );
+    let failed = with_notifications(
+        &mut harness.rx,
+        processor.mutate_plugin(
+            &context,
+            &continue_id,
+            pioneer_protocol::PluginsMutateParams {
+                workspace_id: workspace.clone(),
+                plugin_id: first.id.clone(),
+                expected_revision: interrupted.revision,
+                intent: pioneer_protocol::PluginManagementIntent::Continue,
+            },
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failed.error.message, "apps.registry_previous_restored");
+    let recovered = assert_previous(recovered).await;
+    let trial_audit = harness
+        .crud_store
+        .list_skill_audit_event_records(&new_cell_id, 16)
+        .await
+        .unwrap();
+    assert!(trial_audit.iter().any(|event| event.action == "install"));
+    assert!(trial_audit.iter().any(|event| event.action == "uninstall"));
+    let (execution, _) = harness
+        .processor
+        .app_runtime
+        .seed_ready_for_app_test(&recovered, Some(address))
+        .await;
+    let opened: pioneer_protocol::AppViewBootstrap = serde_json::from_value(
+        marketplace_fixture_rpc(
+            &mut harness,
+            methods::APPS_OPEN_VIEW,
+            json!({"workspace_id":workspace,"app_id":recovered.id}),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(opened.execution_id, execution);
+    assert_eq!(opened.package_revision, recovered.revision);
+    marketplace_fixture_rpc(
+        &mut harness,
+        methods::APPS_CLOSE_VIEW,
+        json!({"relative_url":opened.relative_url}),
+    )
+    .await;
+    let updated = AppItem {
+        revision: recovered.revision,
+        ..updated
+    };
+
+    latest.store(1, Ordering::SeqCst);
+    marketplace_fixture_rpc(&mut harness, methods::APPS_REMOVE, json!({
+        "workspace_id":workspace, "app_id":updated.id, "expected_revision":updated.revision, "purge_data":false,
+    })).await;
+    let removed_tool = tool("sheets-settings").await.unwrap();
+    assert_eq!(removed_tool.id, saved_tool.id);
+    assert_eq!(removed_tool.transport_json, saved_tool.transport_json);
+    assert!(!removed_tool.enabled && removed_tool.allow_implicit_invocation);
+    assert!(
+        !harness
+            .crud_store
+            .plugin_child_available("mcp", removed_tool.id.as_deref().unwrap(), &workspace,)
+            .await
+            .unwrap()
+    );
+    // The verified authored MCP configuration still matches even though the
+    // Store offers a different app archive after removal.
+    latest.store(4, Ordering::SeqCst);
+    let retained = catalog().await;
+    let AppCatalogInstallation::Retained {
+        target: retained_target,
+    } = &retained.installation
+    else {
+        panic!("expected retained installation");
+    };
+    publisher_changed.store(true, Ordering::SeqCst);
+    let other_publisher = catalog().await;
+    assert_eq!(
+        other_publisher.installation,
+        AppCatalogInstallation::Unavailable
+    );
+    let rejected = install(
+        &mut harness.rx,
+        other_publisher,
+        Some(retained_target.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rejected.error.message, "apps.registry_installation_changed");
+    publisher_changed.store(false, Ordering::SeqCst);
+    let restored: AppItem = serde_json::from_value(
+        install(
+            &mut harness.rx,
+            retained.clone(),
+            Some(retained_target.clone()),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored.id, first.id);
+    assert_eq!(restored.state, "installed");
+    assert_eq!(restored.version.as_deref(), Some("1.4.0"));
+    assert_eq!(restored.auto_unload, Some(false));
+    assert_eq!(restored.components.len(), 4);
+    assert!(
+        restored
+            .components
+            .iter()
+            .any(|component| component.skill_id.is_some())
+    );
+    let restored_tool = tool("sheets-settings").await.unwrap();
+    assert_eq!(restored_tool.id, saved_tool.id);
+    assert_eq!(restored_tool.transport_json, saved_tool.transport_json);
+    assert_eq!(restored_tool.secret_refs_json, saved_tool.secret_refs_json);
+    assert!(!restored_tool.enabled && restored_tool.allow_implicit_invocation);
+    assert_eq!(
+        harness
+            .processor
+            .gateway_secrets
+            .get_mcp_secret(ref_id)
+            .unwrap()
+            .as_deref(),
+        Some("sheets-user-canary")
+    );
+    assert_eq!(std::fs::read_to_string(&data).unwrap(), "user document");
+
+    marketplace_fixture_rpc(&mut harness, methods::APPS_REMOVE, json!({
+        "workspace_id":workspace, "app_id":restored.id, "expected_revision":restored.revision, "purge_data":true,
+    })).await;
+    assert!(!data.exists());
+    assert!(tool("sheets-settings").await.is_none());
+    assert!(
+        harness
+            .processor
+            .gateway_secrets
+            .get_mcp_secret(ref_id)
+            .unwrap()
+            .is_none()
+    );
+    marketplace_fixture_rpc(
+        &mut harness,
+        methods::MCP_UNINSTALL,
+        json!({
+            "workspace_id":workspace, "name":"sheets-obsolete", "scope_kind":"workspace"
+        }),
+    )
+    .await;
+    latest.store(1, Ordering::SeqCst);
+    async fn install_manual(
+        harness: &mut CliRuntimeSecurityHarness,
+        workspace: &str,
+        archive: Vec<u8>,
+    ) -> AppItem {
+        let processor = harness.processor.clone();
+        let connection = harness.connection_id;
+        let workspace_id = workspace.to_owned();
+        let mut rx = std::mem::replace(
+            &mut harness.rx,
+            crate::session::test_support::outbound_channel(2).1,
+        );
+        let (upload, rx) = tokio::spawn(async move {
+            let upload = create_finalized_archive_upload_with_purpose(
+                &processor,
+                &mut rx,
+                connection,
+                &workspace_id,
+                archive,
+                "local-sheets.tar.gz".into(),
+                "sheets",
+                pioneer_protocol::SkillUploadPurpose::App,
+            )
+            .await;
+            (upload, rx)
+        })
+        .await
+        .unwrap();
+        harness.rx = rx;
+        let preview: pioneer_protocol::AppsPreviewResponse = serde_json::from_value(
+            marketplace_fixture_rpc(
+                harness,
+                methods::APPS_PREVIEW,
+                json!({"workspace_id":workspace,"upload_id":upload}),
+            )
+            .await,
+        )
+        .unwrap();
+        serde_json::from_value(marketplace_fixture_rpc(harness, methods::APPS_INSTALL, json!({
+        "workspace_id":workspace, "upload_id":upload, "expected_fingerprint":preview.fingerprint,
+    })).await).unwrap()
+    }
+    let manual = install_manual(&mut harness, &workspace, releases[0].3.clone()).await;
+    let parent = harness
+        .crud_store
+        .find_package_installation(&manual.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(parent.app_registry_origin_json.is_none());
+    let data = std::path::Path::new(&parent.data_path).join("manual-document.txt");
+    std::fs::write(&data, "manual document").unwrap();
+    let app = catalog().await;
+    assert!(
+        matches!(app.installation, AppCatalogInstallation::Manual { ref version, .. } if version.as_deref() == Some("1.0.0"))
+    );
+    latest.store(3, Ordering::SeqCst);
+    let failed = install(&mut harness.rx, catalog().await, target(&manual))
+        .await
+        .unwrap_err();
+    assert_eq!(failed.error.message, "apps.registry_previous_restored");
+    let recovered_manual = harness
+        .crud_store
+        .find_package_installation(&manual.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered_manual.state, "installed");
+    assert_eq!(recovered_manual.pending_json, None);
+    assert_eq!(
+        recovered_manual.package_fingerprint,
+        parent.package_fingerprint
+    );
+    assert_eq!(recovered_manual.app_registry_origin_json, None);
+    assert_eq!(std::fs::read_to_string(&data).unwrap(), "manual document");
+
+    marketplace_fixture_rpc(
+        &mut harness,
+        methods::APPS_REMOVE,
+        json!({
+            "workspace_id":workspace, "app_id":manual.id,
+            "expected_revision":recovered_manual.revision, "purge_data":false,
+        }),
+    )
+    .await;
+    let removed = harness
+        .crud_store
+        .find_package_installation(&manual.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let retained_pending = removed.pending_json.as_deref().unwrap();
+    assert_eq!(removed.state, "interrupted");
+    assert!(!std::path::Path::new(&removed.package_path).exists());
+    assert!(matches!(
+        catalog().await.installation,
+        AppCatalogInstallation::RetainedManual { .. }
+    ));
+    // Model the old write boundary after filesystem removal and before the
+    // state became interrupted.
+    let removal = harness
+        .crud_store
+        .resume_plugin_mutation(
+            &workspace,
+            &manual.id,
+            removed.revision,
+            retained_pending,
+            retained_pending,
+            "removing",
+        )
+        .await
+        .unwrap();
+    latest.store(1, Ordering::SeqCst);
+    assert_eq!(
+        catalog().await.installation,
+        AppCatalogInstallation::Unavailable
+    );
+    let still_removing = Some(AppPreviewTarget {
+        app_id: manual.id.clone(),
+        expected_revision: removal.revision,
+    });
+    let refused = install(&mut harness.rx, catalog().await, still_removing)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.error.message, "apps.registry_installation_changed");
+    // Resume removal, then use only the catalog target and explicit consent.
+    let removal: pioneer_protocol::AppsMutationResponse = serde_json::from_value(marketplace_fixture_rpc(
+        &mut harness, methods::APPS_CONTINUE,
+        json!({"workspace_id":workspace,"app_id":manual.id,"expected_revision":removal.revision}),
+    ).await).unwrap();
+    assert_eq!(removal.app.as_ref().unwrap().state, "retained");
+    let app = catalog().await;
+    let AppCatalogInstallation::RetainedManual {
+        target: retained_target,
+        version,
+        downgrade,
+    } = &app.installation
+    else {
+        panic!("expected retained manual installation");
+    };
+    assert_eq!(version.as_deref(), Some("1.0.0"));
+    assert!(!downgrade);
+    let refused = request(&processor, &registry, &connection, methods::APPS_CATALOG_INSTALL,
+        json!({"workspace_id":workspace,"slug":app.slug,"release":app.release,"target":retained_target,
+               "confirm_component_changes":false}),
+    ).await.unwrap_err();
+    assert_eq!(refused.error.message, "apps.registry_installation_changed");
+    let refused = install(&mut harness.rx, app.clone(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.error.message, "apps.registry_installation_changed");
+    assert_eq!(std::fs::read_to_string(&data).unwrap(), "manual document");
+    let adopt_target = retained_target.clone();
+    let adopted: AppItem = serde_json::from_value(
+        install(&mut harness.rx, app, Some(adopt_target))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(adopted.id, manual.id);
+    assert_eq!(adopted.version.as_deref(), Some("1.1.0"));
+    assert_eq!(std::fs::read_to_string(&data).unwrap(), "manual document");
+    assert!(matches!(
+        catalog().await.installation,
+        AppCatalogInstallation::Installed {
+            update_available: false,
+            ..
+        }
+    ));
+    marketplace_fixture_rpc(
+        &mut harness,
+        methods::APPS_REMOVE,
+        json!({
+            "workspace_id":workspace, "app_id":adopted.id, "expected_revision":adopted.revision,
+            "purge_data":true,
+        }),
+    )
+    .await;
+    let active_manual = install_manual(&mut harness, &workspace, releases[0].3.clone()).await;
+    let parent = harness
+        .crud_store
+        .find_package_installation(&active_manual.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let data = std::path::Path::new(&parent.data_path).join("active-manual.txt");
+    std::fs::write(&data, "another document").unwrap();
+    let transitioned: AppItem = serde_json::from_value(
+        install(&mut harness.rx, catalog().await, target(&active_manual))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(transitioned.id, active_manual.id);
+    assert_eq!(transitioned.version.as_deref(), Some("1.1.0"));
+    assert_eq!(std::fs::read_to_string(data).unwrap(), "another document");
+    latest.store(5, Ordering::SeqCst);
+    let at_limit: AppItem = serde_json::from_value(
+        install(&mut harness.rx, catalog().await, target(&transitioned))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(at_limit.status, "installed");
+    assert_eq!(at_limit.components.len(), 256);
+    let retiring = tool("sheets-limit-0").await.unwrap();
+    latest.store(6, Ordering::SeqCst);
+    let replaced: AppItem = serde_json::from_value(
+        install(&mut harness.rx, catalog().await, target(&at_limit))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replaced.status, "installed");
+    assert_eq!(replaced.version.as_deref(), Some("1.6.0"));
+    assert_eq!(replaced.components.len(), 256);
+    assert!(
+        replaced
+            .components
+            .iter()
+            .any(|link| link.member_key == "sheets-limit-added")
+    );
+    assert!(tool("sheets-limit-0").await.is_none());
+    let reclaimed: pioneer_protocol::McpInstallResponse = serde_json::from_value(
+        marketplace_fixture_rpc(
+            &mut harness,
+            methods::MCP_INSTALL,
+            json!({"workspace_id":workspace,
+                "config_json":json!({"mcpServers":{
+                    "sheets-limit-0":{"command":"disabled-independent","disabled":true}
+                }}).to_string()
+            }),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(
+        reclaimed.servers[0].status,
+        pioneer_protocol::McpInstallResultStatus::Installed
+    );
+    assert_ne!(tool("sheets-limit-0").await.unwrap().id, retiring.id);
+    server.abort();
 }

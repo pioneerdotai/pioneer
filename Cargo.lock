@@ -11708,6 +11708,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pioneer-app-contract"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "icu_locale_core",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+ "url",
+]
+
+[[package]]
 name = "pioneer-app-updater"
 version = "1.4.0"
 dependencies = [
@@ -11728,14 +11742,13 @@ version = "1.4.0"
 dependencies = [
  "anyhow",
  "image",
+ "pioneer-app-contract",
  "pioneer-observability",
  "pioneer-packages",
  "pioneer-protocol",
- "semver",
  "serde",
  "serde_json",
  "tempfile",
- "url",
 ]
 
 [[package]]
@@ -12394,6 +12407,7 @@ dependencies = [
 name = "pioneer-desktop-packages"
 version = "1.4.0"
 dependencies = [
+ "anyhow",
  "gpui-kit",
  "pioneer-client",
  "pioneer-desktop-foundation",
@@ -12550,8 +12564,10 @@ dependencies = [
  "microsandbox-metrics",
  "mime_guess",
  "notify 8.2.0",
+ "oci-client",
  "ort",
  "pioneer-agent",
+ "pioneer-app-contract",
  "pioneer-apps",
  "pioneer-artifacts",
  "pioneer-call-service",
@@ -12594,6 +12610,7 @@ dependencies = [
  "same-file",
  "schemars 1.2.3",
  "sea-orm",
+ "semver",
  "sentry",
  "serde",
  "serde_json",
@@ -12770,6 +12787,7 @@ dependencies = [
  "hex",
  "image",
  "libc",
+ "pioneer-app-contract",
  "pioneer-mcp",
  "pioneer-observability",
  "pioneer-protocol",
@@ -12884,8 +12902,8 @@ version = "1.4.0"
 dependencies = [
  "base64 0.23.1",
  "hex",
- "icu_locale_core",
  "nanoid",
+ "pioneer-app-contract",
  "schemars 1.2.3",
  "serde",
  "serde_json",
