@@ -354,9 +354,11 @@ impl DesktopShellView {
                         h_flex()
                             .h_full()
                             .items_center()
-                            .children(self.app_menu_bar.clone().map(|bar| {
-                                div().w(px(144.)).h_full().flex_shrink_0().child(bar)
-                            }))
+                            .children(
+                                self.app_menu_bar.clone().map(|bar| {
+                                    div().w(px(144.)).h_full().flex_shrink_0().child(bar)
+                                }),
+                            )
                             .child(if show_gateway_switcher {
                                 self.gateway_switcher
                                     .as_ref()

@@ -71,12 +71,14 @@ impl Global for ClientMenusChanged {}
 fn uses_client_menu_bar(cx: &App) -> bool {
     let platform = cx.platform_info();
     platform.target == PlatformTarget::Native
-        && matches!(platform.os, OperatingSystem::Windows | OperatingSystem::Linux)
+        && matches!(
+            platform.os,
+            OperatingSystem::Windows | OperatingSystem::Linux
+        )
 }
 
 pub(crate) fn new_client_menu_bar(cx: &mut App) -> Option<Entity<AppMenuBar>> {
-    (uses_client_menu_bar(cx) && cx.has_global::<ClientMenusChanged>())
-        .then(|| AppMenuBar::new(cx))
+    (uses_client_menu_bar(cx) && cx.has_global::<ClientMenusChanged>()).then(|| AppMenuBar::new(cx))
 }
 
 pub(crate) fn refresh_client_menus(cx: &mut App) {
@@ -139,7 +141,12 @@ fn menu_model(show_update: bool, client: bool) -> Vec<Menu> {
                 edit_item(t!("menu.edit.copy"), Copy, OsAction::Copy, client),
                 edit_item(t!("menu.edit.paste"), Paste, OsAction::Paste, client),
                 MenuItem::separator(),
-                edit_item(t!("menu.edit.select_all"), SelectAll, OsAction::SelectAll, client),
+                edit_item(
+                    t!("menu.edit.select_all"),
+                    SelectAll,
+                    OsAction::SelectAll,
+                    client,
+                ),
             ],
         },
     ]
@@ -155,7 +162,11 @@ fn show_about(_: &ShowAbout, cx: &mut App) {
     let copy_payload = format!("{}\n{}", t!("menu.app.name"), about_details);
 
     let client_menu = uses_client_menu_bar(cx);
-    let origin = if client_menu { cx.active_window() } else { None };
+    let origin = if client_menu {
+        cx.active_window()
+    } else {
+        None
+    };
     cx.defer(move |cx| {
         let Some(active_window) = (if client_menu {
             origin
@@ -352,7 +363,9 @@ mod tests {
                         .iter()
                         .map(|item| match item {
                             OwnedMenuItem::Action {
-                                action, os_action: None, ..
+                                action,
+                                os_action: None,
+                                ..
                             } => Some(action.name()),
                             OwnedMenuItem::Separator => None,
                             _ => panic!("portable menu contains a platform-specific item"),
@@ -361,11 +374,22 @@ mod tests {
                 };
                 assert_eq!(
                     commands(&menus[0].items),
-                    [Some(ShowAbout.name()), Some(CheckForUpdates.name()), None, Some(QuitApp.name())]
+                    [
+                        Some(ShowAbout.name()),
+                        Some(CheckForUpdates.name()),
+                        None,
+                        Some(QuitApp.name())
+                    ]
                 );
                 assert_eq!(
                     commands(&menus[1].items),
-                    [Some(Cut.name()), Some(Copy.name()), Some(Paste.name()), None, Some(SelectAll.name())]
+                    [
+                        Some(Cut.name()),
+                        Some(Copy.name()),
+                        Some(Paste.name()),
+                        None,
+                        Some(SelectAll.name())
+                    ]
                 );
             });
         }
