@@ -1599,7 +1599,7 @@ mod tests {
     use crate::provenance::{find_lock_entry, read_skills_lock};
     use pioneer_protocol::SkillId;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     // Stage A coverage. NOT_RUN; no test compilation has been authorized.
     #[test]
