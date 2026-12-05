@@ -47,7 +47,7 @@ async fn concurrent_package_mutations_cannot_reuse_the_same_revision() -> Result
         assert_eq!(waiter.await??.expect_err("stale mutation was admitted").to_string(), "plugins.stale");
 
         let tx = db.begin().await?;
-        finish_mutation(&tx, "package", 2, "installed", None).await?;
+        finish_mutation(&tx, "package", 2, "installed", None, None, None).await?;
         tx.commit().await?;
         let saved = find(db, "package").await?.context("package missing after commit")?;
         assert_eq!(saved.revision, 2);
