@@ -10,7 +10,7 @@ use super::plugins::{app_icon_route, plugin_icon_route};
 use super::views::view_grant_route;
 
 pub(crate) fn gateway_router(state: GatewayHttpState) -> Router {
-    operational_router::<GatewayHttpState>(
+    let gateway = operational_router::<GatewayHttpState>(
         state.readiness(),
         Some(state.message_processor.clone()),
     )
@@ -60,7 +60,13 @@ pub(crate) fn gateway_router(state: GatewayHttpState) -> Router {
                 )
                 .layer(middleware::from_fn(super::header_policy::enforce_webhook)),
         )
-        .with_state(state)
+        .with_state(state.clone());
+    Router::new()
+        .fallback_service(gateway)
+        .layer(middleware::from_fn_with_state(
+            state,
+            super::apps::route_origin,
+        ))
 }
 
 fn operational_router<S>(

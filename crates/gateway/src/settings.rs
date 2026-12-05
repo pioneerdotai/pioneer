@@ -5230,6 +5230,7 @@ stderr_ring_lines = 73
             legacy_service_names: Vec::new(),
             listen_addr: "0.0.0.0:17878".to_owned(),
             trusted_proxy_peers: Vec::new(),
+            app_view_domain: None,
             outbound_queue_capacity: 128,
             outbound: Default::default(),
             keepawake,

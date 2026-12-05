@@ -31,19 +31,7 @@ async fn enforce_policy(request: Request<Body>, next: Next, allow_body: bool) ->
     let is_view_grant_request = request.uri().path().starts_with(VIEW_GRANT_PATH_PREFIX)
         || request.uri().path().starts_with("/webhooks/tasks/")
         || request.uri().path().starts_with("/storage/app-views/");
-    // Count the serialized `name: value\r\n` representation plus the final
-    // empty line. Hyper also bounds header count; this limit owns aggregate
-    // bytes and must not omit per-field framing overhead.
-    let bytes = request
-        .headers()
-        .iter()
-        .try_fold(2usize, |total, (name, value)| {
-            total
-                .checked_add(name.as_str().len())?
-                .checked_add(value.as_bytes().len())
-                .and_then(|total| total.checked_add(4))
-        });
-    let response = if bytes.is_none_or(|bytes| bytes > MAX_REQUEST_HEADER_BYTES) {
+    let response = if !headers_within_limit(request.headers()) {
         HttpError::bad_request(new_request_id()).into_response()
     } else {
         let mut content_lengths = request.headers().get_all(header::CONTENT_LENGTH).iter();
@@ -63,6 +51,21 @@ async fn enforce_policy(request: Request<Body>, next: Next, allow_body: bool) ->
     };
 
     protect_view_grant_referrer(response, is_view_grant_request)
+}
+
+pub(super) fn headers_within_limit(headers: &axum::http::HeaderMap) -> bool {
+    // Count the serialized `name: value\r\n` representation plus the final
+    // empty line. Hyper also bounds header count; this limit owns aggregate
+    // bytes and must not omit per-field framing overhead.
+    headers
+        .iter()
+        .try_fold(2usize, |total, (name, value)| {
+            total
+                .checked_add(name.as_str().len())?
+                .checked_add(value.as_bytes().len())
+                .and_then(|total| total.checked_add(4))
+        })
+        .is_some_and(|bytes| bytes <= MAX_REQUEST_HEADER_BYTES)
 }
 
 fn protect_view_grant_referrer(mut response: Response, is_view_grant_request: bool) -> Response {

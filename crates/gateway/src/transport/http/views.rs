@@ -69,8 +69,7 @@ pub(super) async fn view_grant_route(
         &state,
         peer_addr,
         &headers,
-        path.opaque_grant.as_str(),
-        false,
+        state.view_grants.resolve(path.opaque_grant.as_str()),
         request_id.clone(),
     )
     .await?;
@@ -383,15 +382,9 @@ pub(super) async fn admit_view_grant(
     state: &GatewayHttpState,
     peer_addr: SocketAddr,
     headers: &HeaderMap,
-    presented: &str,
-    app_resource: bool,
+    resolved: Result<ViewGrantLease, ViewGrantError>,
     request_id: RequestId,
 ) -> Result<(AuthenticatedRequestContext, ViewGrantLease), HttpError> {
-    let resolved = if app_resource {
-        state.view_grants.resolve_app(presented).await
-    } else {
-        state.view_grants.resolve(presented)
-    };
     let lease = match resolved {
         Ok(lease) => lease,
         Err(ViewGrantError::Concurrency) => {
