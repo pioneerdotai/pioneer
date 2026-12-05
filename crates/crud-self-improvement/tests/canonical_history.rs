@@ -266,12 +266,12 @@ async fn fail(store: &HistoryFixture, thread: &Thread, mut turn: Turn, timestamp
     turn.status = TurnStatus::Failed;
     turn.error = Some("visible failure".to_owned());
     store
-        .seed_turn_failed(
-            TurnFailedNotification {
+        .seed_terminal(
+            CanonicalTurnEventPayload::TurnFailed(TurnFailedNotification {
                 workspace_id: thread.workspace_id.clone(),
                 thread_id: thread.id.clone(),
                 turn,
-            },
+            }),
             timestamp,
         )
         .await

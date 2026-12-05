@@ -81,7 +81,7 @@ fn test_turn_mcp_binding(index: usize) -> TurnMcpBindingRecord {
 #[tokio::test]
 async fn turn_mcp_projection_atomic_projection_replace_handles_zero_one_many_and_invalid_inputs() {
     pioneer_postgres_test::with_database(async |fixture| {
-        let (db, store) = projection_fixture(
+        let (_, store) = projection_fixture(
             fixture,
             "workspace_projection_replace",
             "thread_projection_replace",

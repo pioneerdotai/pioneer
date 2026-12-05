@@ -387,7 +387,8 @@ impl MessageProcessor {
         }
     }
 
-    pub(in crate::message) async fn stop_app_runtime(&self, app: &str) -> Result<()> {
+    /// Returns whether a previously unconfirmed VM cleanup was completed.
+    pub(in crate::message) async fn stop_app_runtime(&self, app: &str) -> Result<bool> {
         self.stop_dev_view(app).await;
         self.host_api.fence_app(app);
         let execution = self.app_runtime.executions.lock().await.get(app).map(|e| {
@@ -400,7 +401,7 @@ impl MessageProcessor {
         });
         let Some((cancel, pending, task, status)) = execution else {
             self.app_runtime.failures.lock().await.remove(app);
-            return Ok(());
+            return Ok(false);
         };
         cancel.cancel();
         // Independent callers share the same stop barrier; none can publish
@@ -412,7 +413,8 @@ impl MessageProcessor {
             joining.take();
         }
         join.finish(Outcome::Returned);
-        if pending.load(Ordering::Acquire) {
+        let retried_cleanup = pending.load(Ordering::Acquire);
+        if retried_cleanup {
             let trace = AppTrace::start("stop.cleanup_pending_vm");
             let cleanup = self.cleanup_app_vm(app).await;
             trace.result(&cleanup);
@@ -436,7 +438,7 @@ impl MessageProcessor {
         drop(executions);
         drop(joining);
         self.app_runtime.failures.lock().await.remove(app);
-        Ok(())
+        Ok(retried_cleanup)
     }
     pub(crate) async fn start_app_runtimes(&self) {
         let mut worker = self.app_runtime.worker.lock().await;
@@ -787,9 +789,9 @@ impl MessageProcessor {
         {
             return Ok(());
         }
-        if self.stop_app_runtime(&parent.id).await.is_err() {
+        let Ok(retried_cleanup) = self.stop_app_runtime(&parent.id).await else {
             return Ok(());
-        }
+        };
         let suspended = {
             let mut suspended = self.app_runtime.suspended.lock().await;
             if !active || suspended.get(&parent.id) != Some(&parent.revision) {
@@ -799,11 +801,13 @@ impl MessageProcessor {
                 true
             }
         };
-        if !active
-            || (suspended
-                && !demand
-                && self.app_auto_unload_enabled(&parent.workspace_id, &parent.id))
-        {
+        if !active {
+            return Ok(());
+        }
+        if suspended && !demand && self.app_auto_unload_enabled(&parent.workspace_id, &parent.id) {
+            if retried_cleanup {
+                self.publish_app_runtime_changed(&parent, None).await;
+            }
             return Ok(());
         }
         let mut startup = if let Some(mut trigger) = trigger {
@@ -904,13 +908,9 @@ impl MessageProcessor {
                     .into(),
                 );
             }
-            let hierarchy_unavailable =
-                state.failure.as_deref() == Some(MEMORY_HIERARCHY_UNAVAILABLE);
             drop(state);
             owner.app_runtime.changed.send_replace(());
-            if hierarchy_unavailable {
-                owner.publish_app_runtime_changed(&record, None).await;
-            }
+            owner.publish_app_runtime_changed(&record, None).await;
             // A failed SDK stop does not prove the VM is gone. Keep its
             // charge and retry cleanup without respawning the application.
             while pending.load(Ordering::Acquire) {
@@ -1880,12 +1880,12 @@ impl MessageProcessor {
             cleanup?;
             pending.store(false, Ordering::Release);
             drop(launch);
-            self.publish_app_runtime_changed(&parent, None).await;
             if cancel.is_cancelled() {
                 return Ok(());
             }
             attempt_trace.finish(Outcome::Failed);
             status.write().await.state = "backoff".into();
+            self.publish_app_runtime_changed(&parent, None).await;
             let mut backoff = trace.stage("startup.retry_backoff");
             tokio::select! { _ = cancel.cancelled() => return Ok(()), _ = tokio::time::sleep(Duration::from_secs(1u64 << attempt)) => {} }
             backoff.finish(Outcome::Confirmed);

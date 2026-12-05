@@ -314,7 +314,7 @@ async fn lifecycle_running_missing_binding_retries_without_creating_sources() {
 #[pioneer_postgres_test::postgres_test]
 async fn lifecycle_maintenance_routes_clock_after_writer_and_cancellation_preserve_claim() {
     use pioneer_postgres_pools::{PostgresReadClass, PostgresReadEvent, PostgresWriteEvent};
-    use pioneer_postgres_test::TestDatabase;
+
     let (file, store, writer) = fixture().await;
     operation(&store, "op", "running", NOW + 60_000).await;
     expand_all(&store, NOW).await;

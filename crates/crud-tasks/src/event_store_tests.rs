@@ -13,14 +13,14 @@ use pioneer_entity::{
     task_event_fanout_sequence as sequence,
 };
 use pioneer_protocol::{
-    Task, TaskAttachmentMode, TaskCompletionBehavior, TaskError, TaskErrorClass,
-    TaskLifecyclePolicy, TaskParentTerminalAction, TaskResult, TaskRunStatus, TaskStatus,
-    TaskTriggerSpec, TaskTriggerStatus, TaskValue,
+    Task, TaskAttachmentMode, TaskCompletionBehavior, TaskLifecyclePolicy,
+    TaskParentTerminalAction, TaskResult, TaskRunStatus, TaskStatus, TaskTriggerSpec,
+    TaskTriggerStatus,
 };
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DbBackend, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, Set, Statement,
+    TransactionTrait,
 };
 use sha2::{Digest, Sha256};
 use std::sync::Arc;

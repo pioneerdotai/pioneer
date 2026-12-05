@@ -127,7 +127,6 @@ async fn assert_native_kick_database_scope(terminal_effects: bool) {
     };
     use sea_orm::{DbBackend, Statement};
 
-    let temp = tempfile::tempdir().unwrap();
     let postgres_fixture = pioneer_postgres_test::scoped_database().await.unwrap();
     let (_, _, workspace) = setup_postgres_workspace_manager(&postgres_fixture).await;
     let writer = postgres_fixture.connect_with_limit(1).await.unwrap();

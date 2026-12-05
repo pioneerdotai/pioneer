@@ -1,18 +1,13 @@
 use super::{insert_thread_membership, insert_workspace_membership};
 use pioneer_crud_access::membership::*;
 use pioneer_crud_access::test_support::membership_fixture;
-use pioneer_entity::{gateway_principal, thread, turn_event, workspace};
+use pioneer_entity::{gateway_principal, thread, turn_event};
 use pioneer_protocol::{
-    AUTH_DOMAIN_ID_LEN, GatewayId, PRINCIPAL_ID_LEN, PersistedActorRef, PrincipalId, PrincipalKind,
-    PrincipalStatus, RoleKey, SandboxMode, Thread, ThreadMode, ThreadOriginKind,
-    ThreadSidebarVisibility, ThreadStatus, ThreadVisibility, Turn, TurnPermissionAuditEvent,
-    TurnPermissionAuditEventKind, TurnStatus, generate_id,
+    AUTH_DOMAIN_ID_LEN, PRINCIPAL_ID_LEN, PersistedActorRef, PrincipalId, SandboxMode, Thread,
+    ThreadMode, ThreadOriginKind, ThreadSidebarVisibility, ThreadStatus, ThreadVisibility, Turn,
+    TurnPermissionAuditEvent, TurnPermissionAuditEventKind, TurnStatus, generate_id,
 };
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
-};
-use std::collections::BTreeSet;
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
 
 #[tokio::test]
 async fn member_thread_creation_is_private_and_rolls_back_without_parent_membership() {

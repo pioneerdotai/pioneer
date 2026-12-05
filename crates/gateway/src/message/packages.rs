@@ -1893,6 +1893,16 @@ impl MessageProcessor {
             }
         }
         plugin_icon_links(&mut metadata, parent);
+        let has_managed_runtime = !super::apps::dev::is_dev(parent)
+            && app_manifest
+                .as_ref()
+                .is_some_and(|manifest| manifest.runtime().is_some());
+        let runtime_status = if has_managed_runtime && parent.enabled && parent.state == "installed"
+        {
+            Some(self.app_runtime.status(&parent.id).await.state)
+        } else {
+            None
+        };
         Ok(PluginItem {
             id: parent.id.clone(),
             name: parent.name.clone(),
@@ -1901,12 +1911,8 @@ impl MessageProcessor {
             metadata,
             enabled: parent.enabled,
             allow_implicit_invocation: parent.allow_implicit_invocation,
-            auto_unload: (super::apps::architecture().is_ok()
-                && !super::apps::dev::is_dev(parent)
-                && app_manifest
-                    .as_ref()
-                    .is_some_and(|manifest| manifest.runtime().is_some()))
-            .then(|| self.app_auto_unload_enabled(&parent.workspace_id, &parent.id)),
+            auto_unload: (has_managed_runtime && super::apps::architecture().is_ok())
+                .then(|| self.app_auto_unload_enabled(&parent.workspace_id, &parent.id)),
             state: if parent.last_error.as_deref() == Some("plugins.data_retained") {
                 "retained".into()
             } else if parent.pending_json.is_some()
@@ -1932,6 +1938,7 @@ impl MessageProcessor {
             } else {
                 "installed".into()
             },
+            runtime_status,
             components,
             diagnostics,
         })

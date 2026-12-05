@@ -306,6 +306,7 @@ impl RecoveryDiagnostic {
                 MaxOutputTokens => "exceeded the output token limit",
                 StreamStall => "stalled while streaming",
                 StreamTruncated => "ended with an incomplete stream",
+                ResponseProtocol => "received a response that did not match the provider protocol",
                 EmptyResponse => "returned an empty response",
                 ProviderRejected => "was rejected",
                 UnsupportedParameter

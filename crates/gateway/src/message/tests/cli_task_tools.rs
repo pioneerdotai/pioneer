@@ -6567,13 +6567,15 @@ fn task_resume_preserves_persisted_admission_but_constrains_a_new_legacy_seed() 
 
 #[test]
 fn ordinary_cli_delegated_root_dispatch_uses_cli_attempt_and_replays_without_native_actor() {
-    run_standard_stack_message_test("CLI Threads first root dispatch", async {
-        for kind in [
-            CLIAgentRuntimeKind::Codex,
-            CLIAgentRuntimeKind::Claude,
-            CLIAgentRuntimeKind::OpenCode,
-        ] {
-            for proof_fault in ["none", "lease", "context", "catalog"] {
+    for kind in [
+        CLIAgentRuntimeKind::Codex,
+        CLIAgentRuntimeKind::Claude,
+        CLIAgentRuntimeKind::OpenCode,
+    ] {
+        for proof_fault in ["none", "lease", "context", "catalog"] {
+            // Close the fixture's database pools and stop its runtime before
+            // starting another proof case.
+            run_standard_stack_message_test("CLI Threads first root dispatch", async move {
                 let (harness, processor, turn) = start_task_cli_fixture(kind).await;
                 let facade = ThreadsFacade::new(&processor, &turn, kind).await;
                 let options = facade
@@ -6789,12 +6791,12 @@ fn ordinary_cli_delegated_root_dispatch_uses_cli_attempt_and_replays_without_nat
                         );
                         sleep(Duration::from_millis(100)).await;
                     }
-                    wait_for_recorded_cli_runtime_turn_count(&harness.cli_session, 2).await;
                 })
                 .await
                 .unwrap_or_else(|_| {
                     panic!("{kind:?}/{proof_fault}: outbox delivery timed out: {last_delivery:?}")
                 });
+                wait_for_recorded_cli_runtime_turn_count(&harness.cli_session, 2).await;
                 wait_for_task_cli_activation(&processor, &params.turn_id).await;
                 assert!(
                     processor
@@ -6826,9 +6828,9 @@ fn ordinary_cli_delegated_root_dispatch_uses_cli_attempt_and_replays_without_nat
                 pending.update(&db).await.unwrap();
                 process_cli_fixture_outbox(&processor).await.unwrap();
                 assert_eq!(harness.cli_session.turn_starts.lock().await.len(), 2);
-            }
+            });
         }
-    });
+    }
 }
 
 #[test]

@@ -73,9 +73,9 @@ impl MessageProcessor {
     ) {
     }
 
-    pub(in crate::message) async fn stop_app_runtime(&self, app: &str) -> anyhow::Result<()> {
+    pub(in crate::message) async fn stop_app_runtime(&self, app: &str) -> anyhow::Result<bool> {
         self.stop_dev_view(app).await;
         self.host_api.fence_app(app);
-        Ok(())
+        Ok(false)
     }
 }

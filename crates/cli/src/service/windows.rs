@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::process::{Command, Output};
 use tracing::info;
 
@@ -50,7 +50,7 @@ pub fn start_gateway_service(
         run_powershell(&script)
     })?;
     if !output.status.success() {
-        bail!(
+        anyhow::bail!(
             "failed to create/start Windows logon task `{task_name}`: {}",
             output_details(&output)
         );

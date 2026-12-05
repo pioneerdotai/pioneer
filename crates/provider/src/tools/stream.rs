@@ -1,4 +1,6 @@
-use anyhow::{Result, anyhow};
+use anyhow::Result;
+
+use crate::failure::ResponseProtocolError;
 
 fn incomplete(detail: &'static str) -> anyhow::Error {
     anyhow::Error::from(crate::failure::ProviderStreamIncomplete::EofWithoutTerminalMarker)
@@ -29,7 +31,7 @@ impl IncrementalLineDecoder {
             if byte == b'\r' || byte == b'\n' {
                 let raw = std::mem::take(&mut self.pending);
                 let line = String::from_utf8(raw)
-                    .map_err(|_| anyhow!("provider stream contains invalid UTF-8"))?;
+                    .map_err(|_| ResponseProtocolError("provider stream contains invalid UTF-8"))?;
                 lines.push(line);
                 self.skip_lf = byte == b'\r';
             } else {
@@ -71,6 +73,73 @@ pub(crate) struct IncrementalSseDecoder {
 pub(crate) struct SseEvent {
     pub(crate) event: Option<String>,
     pub(crate) data: String,
+}
+
+/// Chat Completions chunks normally use `object` and omit `type`.
+/// Compatible endpoints that send an explicit event type must use the Chat
+/// envelope. In particular, a Responses delta cannot stand in for a choice.
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) enum ChatEventType {
+    #[default]
+    #[serde(skip)]
+    Unspecified,
+    #[serde(rename = "chat.completion.chunk")]
+    Chunk,
+    #[serde(rename = "error")]
+    Error,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub(crate) enum ChatStreamObject {
+    #[serde(rename = "chat.completion.chunk", alias = "chat.completion")]
+    Chunk,
+    // Azure content-filter annotations may carry an empty object name.
+    #[serde(rename = "")]
+    Unspecified,
+    #[serde(rename = "error")]
+    Error,
+}
+
+impl SseEvent {
+    pub(crate) fn validate_json_event(&self, native_chunk: Option<&str>) -> Result<()> {
+        if self.data.trim() == "[DONE]" {
+            return self.validate_done_event_name();
+        }
+        if let Some(event) = self.event.as_deref()
+            && !matches!(event, "" | "message" | "error")
+            && Some(event) != native_chunk
+        {
+            return Err(ResponseProtocolError("unexpected provider SSE event name").into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_done_event_name(&self) -> Result<()> {
+        if !matches!(self.event.as_deref(), None | Some("" | "message")) {
+            return Err(
+                ResponseProtocolError("provider SSE event name conflicts with [DONE]").into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_named_error(&self) -> bool {
+        self.event.as_deref() == Some("error")
+    }
+
+    pub(crate) fn require_chat_error_payload(
+        &self,
+        event_type: ChatEventType,
+        object: Option<ChatStreamObject>,
+        has_error: bool,
+    ) -> Result<()> {
+        crate::failure::require_error_payload(
+            self.is_named_error()
+                || matches!(event_type, ChatEventType::Error)
+                || matches!(object, Some(ChatStreamObject::Error)),
+            has_error,
+        )
+    }
 }
 
 impl IncrementalSseDecoder {

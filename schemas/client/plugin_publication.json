@@ -938,6 +938,13 @@
           "type": "integer",
           "format": "int64"
         },
+        "runtime_status": {
+          "description": "Live VM state for managed Apps.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "state": {
           "type": "string"
         },

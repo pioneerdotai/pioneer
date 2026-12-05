@@ -1,9 +1,9 @@
 use pioneer_crud::CrudStore;
 use pioneer_protocol::{
     AgentMessagePhase, ItemCompletedNotification, ItemStartedNotification, SandboxMode,
-    SystemEventLevel, TaskComposerWork, TaskMetadata, Thread, ThreadMode, ThreadOriginKind,
-    ThreadSidebarVisibility, ThreadStatus, Turn, TurnCompletedNotification, TurnFailedNotification,
-    TurnItem, TurnKind, TurnOrigin, TurnStartParams, TurnStatus,
+    TaskComposerWork, TaskMetadata, Thread, ThreadMode, ThreadOriginKind, ThreadSidebarVisibility,
+    ThreadStatus, Turn, TurnCompletedNotification, TurnFailedNotification, TurnItem, TurnKind,
+    TurnOrigin, TurnStartParams, TurnStatus,
 };
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 

@@ -1,21 +1,13 @@
 //! PostgreSQL regressions for preview retention and its I/O queue.
 use super::{CrudStore, HtmlPreviewRetentionProgress, index_quantum};
 use futures_util::FutureExt;
-use pioneer_compaction::SourceRef;
 use pioneer_compaction::frozen::FrozenMessageRef;
-use pioneer_crud_artifacts::html_preview::find_frozen_result;
-use pioneer_crud_artifacts::html_preview_io::{
-    HtmlPreviewIoFamily, HtmlPreviewIoLocator, find_work,
-};
 use pioneer_crud_artifacts::html_preview_retention_queries as queries;
 use pioneer_crud_artifacts::html_preview_retention_queries::col;
 use pioneer_crud_artifacts::visibility::temporary_preview_predicate;
 use pioneer_crud_compaction::accepted_import::FrozenImportRecord;
 use pioneer_crud_compaction::preview_frozen_index::unowned;
-use pioneer_entity::{
-    artifact, artifact_binding, artifact_blob, html_preview_frozen_index as frozen_index,
-    turn_input,
-};
+use pioneer_entity::{artifact, artifact_binding, artifact_blob, turn_input};
 use pioneer_postgres_pools::{
     PostgresDatabase, PostgresReadClass, PostgresReadEvent, PostgresReadObserver,
     PostgresWriteClass, PostgresWriteEvent, PostgresWriteExecutor, PostgresWriteObserver,
@@ -23,10 +15,8 @@ use pioneer_postgres_pools::{
 use pioneer_postgres_test::TestDatabase;
 use sea_orm::sea_query::{ExprTrait, Query};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryFilter,
-    Statement, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, Statement, TransactionTrait,
 };
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
@@ -97,65 +87,27 @@ impl Routes {
         )
     }
 }
-struct Fixture<'db> {
+struct Fixture {
     store: CrudStore,
-    reader: DatabaseConnection,
-    writer: PostgresWriteExecutor,
     routes: Arc<Routes>,
-    database: &'db TestDatabase,
 }
-impl Fixture<'_> {
-    async fn request_repair(&self, families: &[HtmlPreviewIoFamily]) {
-        let transaction = self.store.connection.begin().await.unwrap();
-        self.store
-            .request_html_preview_io_resync(
-                &transaction,
-                &HtmlPreviewIoLocator::new("ws"),
-                families,
-            )
-            .await
-            .unwrap();
-        transaction.commit().await.unwrap();
-    }
-
-    async fn reopen_reader(&mut self) {
-        self.reader = self.database.connect_read_only().await.unwrap();
-        self.store = CrudStore::new(PostgresDatabase::from_executor_with_read_observer(
-            self.reader.clone(),
-            self.writer.clone(),
-            self.routes.clone(),
-        ))
-        .with_maintenance_access();
-    }
+impl Fixture {
     async fn sql(&self, sql: &str) {
         self.store.connection.execute_unprepared(sql).await.unwrap();
     }
-    async fn marker(&self, id: &str) -> frozen_index::Model {
-        frozen_index::Entity::find_by_id(id)
-            .one(&self.store.connection)
-            .await
-            .unwrap()
-            .unwrap()
-    }
 }
-async fn fixture(database: &TestDatabase) -> Fixture<'_> {
+async fn fixture(database: &TestDatabase) -> Fixture {
     let connection = database.connect_with_limit(1).await.unwrap();
     let routes = Arc::new(Routes::default());
     let writer = PostgresWriteExecutor::with_observer(connection, routes.clone());
     let reader = database.connect_read_only().await.unwrap();
     let store = CrudStore::new(PostgresDatabase::from_executor_with_read_observer(
-        reader.clone(),
-        writer.clone(),
+        reader,
+        writer,
         routes.clone(),
     ))
     .with_maintenance_access();
-    let f = Fixture {
-        store,
-        reader,
-        writer,
-        routes,
-        database,
-    };
+    let f = Fixture { store, routes };
     for sql in [
         "INSERT INTO workspace(id,name,is_active,is_current) VALUES('ws','fixture',TRUE,FALSE)",
         "INSERT INTO thread(id,workspace_id,preview,mode,model,model_provider,status,origin_kind,access_class,created_at,updated_at) VALUES('parent','ws','','agent','m','p','active','user','workspace',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),('child','ws','','agent','m','p','active','task_run','internal',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
@@ -189,14 +141,6 @@ async fn fixture(database: &TestDatabase) -> Fixture<'_> {
     assert!(f.store.connection.reader_is_read_only().await.unwrap());
     f
 }
-fn reference(source: SourceRef, thread: &str, context: Option<&str>) -> FrozenMessageRef {
-    serde_json::from_value(json!({
-        "source_thread":thread,"context_thread":context,"unit_id":"fixture-unit",
-        "sources":[source],"inherited":false,"complete":true,"protected_input":false,
-        "wire_sha256":"a".repeat(64),"replay_source":null,"tool_call_id":null,"tool_name":null
-    }))
-    .unwrap()
-}
 fn import_digest(proofs: &[FrozenImportRecord]) -> Sha256 {
     let mut digest = Sha256::new();
     for proof in proofs {
@@ -207,7 +151,7 @@ fn import_digest(proofs: &[FrozenImportRecord]) -> Sha256 {
     digest
 }
 async fn manifest(
-    f: &Fixture<'_>,
+    f: &Fixture,
     id: &str,
     owner: &str,
     messages: &[FrozenMessageRef],
@@ -241,7 +185,7 @@ async fn manifest(
     }
 }
 
-async fn preview_input_fixture(f: &Fixture<'_>) {
+async fn preview_input_fixture(f: &Fixture) {
     // Real artifact/version/blob prerequisites; two versions share the same blob.
     for sql in [
         "INSERT INTO artifact_blob(id,workspace_id,sha256,size_bytes,storage_backend,storage_key) VALUES('blob','ws','fixture-sha',1,'local','fixture-key')",
@@ -254,7 +198,7 @@ async fn preview_input_fixture(f: &Fixture<'_>) {
     }
     assert!(preview_is_temporary(f).await);
 }
-async fn preview_is_temporary(f: &Fixture<'_>) -> bool {
+async fn preview_is_temporary(f: &Fixture) -> bool {
     let query = Query::select()
         .expr_as(temporary_preview_predicate("a"), "temporary")
         .from_as(artifact::Entity, "a")
@@ -423,13 +367,7 @@ async fn concurrent_reader_sees_new_input_and_adoption_only_after_the_same_commi
 }
 
 // These cases exercise the read-only reader and the scoped write path.
-fn io_queue_key(id: &str) -> String {
-    pioneer_crud_artifacts::html_preview_io::HtmlPreviewIoLocator::new(id)
-        .key()
-        .to_owned()
-}
-
-async fn io_copy_source(f: &Fixture<'_>, id: &str, metadata: &str) {
+async fn io_copy_source(f: &Fixture, id: &str, metadata: &str) {
     f.store.connection.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
         "INSERT INTO artifact(id,workspace_id,display_name,kind,mime_type,status,created_by_kind,created_by_actor_id,created_at,updated_at,metadata_json) VALUES($1,'ws','preview','image','image/png','deleted','tool','html_preview',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,$2)",
         [id.into(),metadata.into()])).await.unwrap();

@@ -131,12 +131,15 @@ impl PackageCatalogView {
             plugin.version.as_deref().unwrap_or("-"),
             t!("plugins.component_count", count = plugin.components.len())
         ))
-        .when_some(crate::details::summary_status(plugin), |card, status| {
-            card.status(
-                status_label(status),
-                crate::details::status_color(status, cx),
-            )
-        });
+        .when_some(
+            crate::details::summary_status(plugin, self.kind),
+            |card, status| {
+                card.status(
+                    status_label(status),
+                    crate::details::status_color(status, cx),
+                )
+            },
+        );
         v_flex()
             .w_full()
             .pb_2p5()

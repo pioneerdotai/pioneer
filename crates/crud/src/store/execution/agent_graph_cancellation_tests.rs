@@ -1,16 +1,11 @@
 use super::*;
 use pioneer_crud_execution::time::utc_now;
-use pioneer_entity::thread;
 use pioneer_entity::{
-    agent_execution, agent_execution_resource_state, agent_identity, agent_presentation_snapshot,
-    agent_running_permit, agent_turn_response_execution, agent_work_queue,
-    agent_work_resource_scope, turn,
+    agent_execution, agent_execution_resource_state, agent_running_permit,
+    agent_turn_response_execution, agent_work_queue, agent_work_resource_scope, turn,
 };
 use sea_orm::TransactionTrait;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, ExprTrait, FromQueryResult,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TryGetable,
-};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, Set};
 
 #[pioneer_postgres_test::postgres_test]
 async fn root_graph_cancellation_fences_only_the_exact_graph_and_releases_resources() {

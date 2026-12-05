@@ -392,17 +392,6 @@ impl CrudStore {
             .await
     }
 
-    #[cfg(test)]
-    async fn attach_latest_thread_turn_snapshots(
-        &self,
-        threads: &mut [Thread],
-        creator_executions: &std::collections::HashMap<String, String>,
-    ) -> Result<()> {
-        pioneer_crud_timeline::thread_display::ThreadDisplayStore::new(&self.connection)
-            .attach_latest_thread_turn_snapshots(threads, creator_executions)
-            .await
-    }
-
     pub async fn list_thread_folders(&self, workspace_id: &str) -> Result<Vec<ThreadFolder>> {
         thread_tree::list_thread_folders(&self.connection, workspace_id).await
     }

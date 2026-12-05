@@ -15,10 +15,9 @@ use pioneer_protocol::*;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveModelTrait, IntoActiveModel};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseBackend, DbBackend, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, Statement,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, QuerySelect, Set,
+    Statement,
 };
-use sha2::{Digest, Sha256};
 use std::sync::{Arc, atomic::Ordering};
 
 const NOW: i64 = 4_000_000_000;

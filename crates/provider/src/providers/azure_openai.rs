@@ -1,3 +1,4 @@
+use crate::failure::ResponseProtocolError;
 use crate::{
     attachments::{
         PreparedAttachmentSource, PreparedProviderMessages, attachment_bytes, attachment_data_url,
@@ -5,7 +6,7 @@ use crate::{
     },
     tools::call::{StreamToolCallAccumulator, StreamToolCallDelta, StreamToolFunctionDelta},
     tools::parse::parse_tool_calls,
-    tools::stream::IncrementalSseDecoder,
+    tools::stream::{ChatEventType, IncrementalSseDecoder},
     types::{
         ChatRequest, ChatResponse, InputContentType, InputTypeSupport, ProviderCapabilities,
         ProviderInputCapabilities, ProviderTermination, ProviderTimeoutPolicy, Role, StreamChunk,
@@ -177,7 +178,14 @@ struct ApiChatResponse {
     model: Option<String>,
     #[serde(default)]
     id: Option<String>,
-    choices: Vec<ApiChoice>,
+    #[serde(default)]
+    choices: crate::tools::parse::DeferredResponseField<Option<Vec<ApiChoice>>>,
+    #[serde(default, rename = "type")]
+    event_type: Option<String>,
+    #[serde(default)]
+    object: Option<String>,
+    #[serde(default)]
+    error: Option<crate::failure::NativeChatError>,
     #[serde(default)]
     usage: Option<ApiUsage>,
 }
@@ -215,6 +223,10 @@ type ApiUsage = crate::usage::ChatUsage;
 
 #[derive(Debug, Deserialize)]
 struct StreamResponse {
+    #[serde(default, rename = "type")]
+    event_type: ChatEventType,
+    #[serde(default)]
+    object: Option<crate::tools::stream::ChatStreamObject>,
     #[serde(default)]
     service_tier: Option<String>,
     #[serde(default)]
@@ -224,9 +236,9 @@ struct StreamResponse {
     #[serde(default)]
     usage: Option<ApiUsage>,
     #[serde(default)]
-    choices: Vec<StreamChoice>,
+    choices: crate::tools::parse::DeferredResponseField<Vec<StreamChoice>>,
     #[serde(default)]
-    error: Option<StreamError>,
+    error: Option<crate::failure::NativeChatError>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -272,42 +284,6 @@ impl StreamDelta {
                 .function_call
                 .as_ref()
                 .is_some_and(StreamToolFunctionDelta::has_payload)
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct StreamError {
-    #[serde(default)]
-    message: Option<String>,
-    #[serde(default)]
-    code: Option<serde_json::Value>,
-    #[serde(default, rename = "type")]
-    error_type: Option<String>,
-}
-
-impl StreamError {
-    fn description(self) -> String {
-        let mut parts = Vec::new();
-        if let Some(message) = self.message.filter(|message| !message.is_empty()) {
-            parts.push(message);
-        }
-        if let Some(error_type) = self.error_type.filter(|error_type| !error_type.is_empty()) {
-            parts.push(format!("type={error_type}"));
-        }
-        if let Some(code) = self.code {
-            let code = code
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| code.to_string());
-            if !code.is_empty() {
-                parts.push(format!("code={code}"));
-            }
-        }
-        if parts.is_empty() {
-            "unknown stream error".to_owned()
-        } else {
-            parts.join(", ")
-        }
     }
 }
 
@@ -921,6 +897,10 @@ impl AzureOpenAiProvider {
                     }
                 };
                 for frame in lines {
+                    if let Err(error) = frame.validate_json_event(Some("chat.completion.chunk")) {
+                        let _ = tx.send(Err(error)).await;
+                        return;
+                    }
                     let data = frame.data.as_str();
 
                     if data.trim() == "[DONE]" {
@@ -937,12 +917,12 @@ impl AzureOpenAiProvider {
 
                     match serde_json::from_str::<StreamResponse>(data) {
                         Ok(resp) => {
-                            if terminal_reason.is_some()
-                                && resp.choices.iter().any(|choice| choice.delta.has_payload())
-                            {
-                                let _ = tx
-                                    .send(Err(anyhow!("provider sent payload after finish_reason")))
-                                    .await;
+                            if let Err(error) = frame.require_chat_error_payload(
+                                resp.event_type,
+                                resp.object,
+                                resp.error.is_some(),
+                            ) {
+                                let _ = tx.send(Err(error)).await;
                                 return;
                             }
                             if resp.usage.is_some() || resp.id.is_some() {
@@ -958,36 +938,47 @@ impl AzureOpenAiProvider {
                                 }
                             }
                             if let Some(error) = resp.error {
-                                let status = error
-                                    .code
-                                    .as_ref()
-                                    .and_then(serde_json::Value::as_u64)
-                                    .and_then(|code| u16::try_from(code).ok());
-                                let outcome = crate::failure::native_chat_stream_error(
-                                    &error.description(),
-                                    status,
-                                );
-                                let _ = tx.send(Err(outcome)).await;
+                                let _ = tx.send(Err(error.into_error())).await;
                                 return;
                             }
-                            for choice in resp.choices {
+                            let choices = match resp.choices.decode() {
+                                Ok(choices) => choices,
+                                Err(error) => {
+                                    let _ = tx.send(Err(error)).await;
+                                    return;
+                                }
+                            };
+                            if terminal_reason.is_some()
+                                && choices.iter().any(|choice| choice.delta.has_payload())
+                            {
+                                let _ = tx
+                                    .send(Err(ResponseProtocolError(
+                                        "provider sent payload after finish_reason",
+                                    )
+                                    .into()))
+                                    .await;
+                                return;
+                            }
+                            for choice in choices {
                                 if terminal_reason.is_some() {
                                     if choice.finish_reason.as_deref().is_some_and(|reason| {
                                         Some(ProviderTermination::from_openai_reason(reason))
                                             != terminal_reason
                                     }) {
                                         let _ = tx
-                                            .send(Err(anyhow!(
-                                                "provider changed finish_reason after completion"
-                                            )))
+                                            .send(Err(ResponseProtocolError(
+                                                "provider changed finish_reason after completion",
+                                            )
+                                            .into()))
                                             .await;
                                         return;
                                     }
                                     if choice.delta.has_payload() {
                                         let _ = tx
-                                            .send(Err(anyhow!(
-                                                "provider sent payload after finish_reason"
-                                            )))
+                                            .send(Err(ResponseProtocolError(
+                                                "provider sent payload after finish_reason",
+                                            )
+                                            .into()))
                                             .await;
                                         return;
                                     }
@@ -1053,7 +1044,10 @@ impl AzureOpenAiProvider {
                         }
                         Err(_) => {
                             if tx
-                                .send(Err(anyhow!("malformed Azure OpenAI SSE frame")))
+                                .send(Err(ResponseProtocolError(
+                                    "malformed Azure OpenAI SSE frame",
+                                )
+                                .into()))
                                 .await
                                 .is_err()
                             {
@@ -1127,6 +1121,10 @@ impl crate::traits::Provider for AzureOpenAiProvider {
         }
     }
 
+    fn supports_non_stream_recovery(&self) -> bool {
+        true
+    }
+
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
         let request = crate::tools::policy::prepare_request(self.name(), request)?;
         self.validate_connection(true)?;
@@ -1164,22 +1162,25 @@ impl crate::traits::Provider for AzureOpenAiProvider {
             "provider_response",
         )
         .await?;
-        let usage = Some(
-            api_response
-                .usage
-                .map(|u| u.normalized())
-                .unwrap_or_default()
-                .with_native_id(api_response.id.as_deref())
-                .with_reported_model(api_response.model.as_deref())
-                .with_service_tier(api_response.service_tier.as_deref())
-                .with_request_id(native_request_id.as_deref()),
-        );
+        let usage = api_response
+            .usage
+            .map(|u| u.normalized())
+            .unwrap_or_default()
+            .with_native_id(api_response.id.as_deref())
+            .with_reported_model(api_response.model.as_deref())
+            .with_service_tier(api_response.service_tier.as_deref())
+            .with_request_id(native_request_id.as_deref());
 
-        let choice = api_response
-            .choices
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("no response from Azure OpenAI"))?;
+        let choice = crate::failure::buffered_chat_choices(
+            api_response.event_type.as_deref(),
+            api_response.object.as_deref(),
+            api_response.error,
+            api_response.choices,
+        )
+        .map_err(|error| crate::usage::with_error_usage(error, &usage))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("no response from Azure OpenAI"))?;
         let termination = choice
             .finish_reason
             .as_deref()
@@ -1188,7 +1189,8 @@ impl crate::traits::Provider for AzureOpenAiProvider {
         let message = choice.message;
         let text = message.effective_content();
         let tool_calls =
-            parse_tool_calls(message.tool_calls.as_ref(), message.function_call.as_ref())?;
+            parse_tool_calls(message.tool_calls.as_ref(), message.function_call.as_ref())
+                .map_err(|error| crate::usage::with_error_usage(error, &usage))?;
         let reasoning_content = message.reasoning_content.or(message.reasoning);
 
         if text.is_empty()
@@ -1201,7 +1203,7 @@ impl crate::traits::Provider for AzureOpenAiProvider {
         Ok(ChatResponse {
             messages: Vec::new(),
             text,
-            usage,
+            usage: Some(usage),
             termination,
             reasoning_content,
             tool_calls,

@@ -1,6 +1,6 @@
 use pioneer_compaction::*;
 use pioneer_crud::{CrudStore, compaction::*};
-use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
+use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
 async fn store() -> CrudStore {
     let fixture = pioneer_postgres_test::scoped_database().await.unwrap();
