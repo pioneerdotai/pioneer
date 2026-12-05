@@ -1421,9 +1421,12 @@ impl OutboundSocket {
 #[pioneer_postgres_test::postgres_test]
 async fn sealed_normal_writer_delivers_shutdown_and_revoke_fifo_before_close() {
     use tokio_tungstenite::tungstenite::Message as ClientMessage;
-    let fixtures = [Fixture::new().await, Fixture::new().await];
+    // Let the test runner bound database setup separately from the socket
+    // assertions. Shutdown retires only its connection, so revoke can reuse
+    // the same fixture after the first connection has closed.
+    let f = Fixture::prepare().await;
     tokio::time::timeout(Duration::from_secs(15), async {
-        for (revoke, f) in [false, true].into_iter().zip(fixtures) {
+        for revoke in [false, true] {
             let (mut wire, _block, _entered) = OutboundSocket::new(&f, false).await;
             if revoke {
                 wire.outbound
