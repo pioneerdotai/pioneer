@@ -48,6 +48,9 @@ jsonschema = { version = "0.61", default-features = false }
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 nono.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 pioneer-migration.workspace = true
 pioneer-postgres-test.workspace = true

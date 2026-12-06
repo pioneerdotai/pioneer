@@ -17,5 +17,8 @@ tokio.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+process-wrap.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
