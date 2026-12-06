@@ -1,4 +1,8 @@
-use crate::{check, snapshot::DesktopUpdateSnapshot, updater};
+use crate::{
+    check::{self, CheckMode},
+    snapshot::DesktopUpdateSnapshot,
+    updater,
+};
 use std::{
     path::PathBuf,
     sync::{
@@ -30,6 +34,7 @@ enum Work {
     Check {
         runtime_home: PathBuf,
         config: updater::state::DesktopUpdateConfig,
+        mode: CheckMode,
     },
     Download(check::DesktopUpdateDownload),
     Stage {
@@ -52,6 +57,7 @@ pub struct DesktopUpdateCompletion {
 }
 enum Outcome {
     State(DesktopUpdateSnapshot),
+    Cooldown(DesktopUpdateSnapshot),
     Download(check::DesktopUpdateDownload),
     Staged(updater::plan::PreparedDesktopUpdateApply),
     Applied,
@@ -67,6 +73,54 @@ impl DesktopUpdateCompletion {
         Self {
             operation,
             result: Err(error),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic_cooldown(plan: DesktopUpdatePlan) -> Self {
+        assert!(matches!(
+            plan.work,
+            Work::Check {
+                mode: CheckMode::Automatic,
+                ..
+            }
+        ));
+        Self {
+            operation: plan.operation,
+            result: Ok(Outcome::Cooldown(DesktopUpdateSnapshot::FailedSilent {
+                checked_at_unix: 0,
+                error_code: "release_fetch".into(),
+            })),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic_update_available(operation: DesktopUpdateOperation) -> Self {
+        assert_eq!(operation.step, UpdateStep::Check);
+        Self {
+            operation,
+            result: Ok(Outcome::Download(check::synthetic_download())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic_update_ready(operation: DesktopUpdateOperation) -> Self {
+        assert_eq!(operation.step, UpdateStep::Download);
+        Self {
+            operation,
+            result: Ok(Outcome::State(DesktopUpdateSnapshot::Ready {
+                version: "99.99.99".into(),
+                current_version: "1.0.0".into(),
+                tag: "v99.99.99".into(),
+                asset_path: PathBuf::from("/synthetic/Pioneer-aarch64.app.zip"),
+                asset_name: "Pioneer-aarch64.app.zip".into(),
+                sha256: "a".repeat(64),
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                kind: "macos_app_zip".into(),
+                size_bytes: 123,
+                style_preview: false,
+            })),
         }
     }
 }
@@ -85,8 +139,10 @@ impl DesktopUpdatePort for NativeDesktopUpdatePort {
             Work::Check {
                 runtime_home,
                 config,
-            } => match check::run_desktop_update_check(config, runtime_home) {
+                mode,
+            } => match check::run_desktop_update_check(config, runtime_home, mode) {
                 check::DesktopUpdateCheckResult::Done(state) => Ok(Outcome::State(state)),
+                check::DesktopUpdateCheckResult::Cooldown(state) => Ok(Outcome::Cooldown(state)),
                 check::DesktopUpdateCheckResult::Download(download) => {
                     Ok(Outcome::Download(download))
                 }
@@ -148,7 +204,23 @@ pub struct DesktopUpdateTransition {
     pub next: Option<DesktopUpdatePlan>,
     pub relaunch: bool,
     pub changed: bool,
+    pub check_finished: Option<CheckFinished>,
 }
+
+pub(crate) enum CheckRequest {
+    Start(DesktopUpdatePlan),
+    InProgress,
+    Skip,
+    Unavailable,
+}
+
+pub(crate) enum CheckFinished {
+    UpToDate,
+    Ready,
+    Failed,
+    Cooldown,
+}
+
 impl DesktopUpdateController {
     pub fn new(runtime_home: PathBuf) -> Self {
         Self {
@@ -188,27 +260,41 @@ impl DesktopUpdateController {
             work,
         }
     }
-    pub fn check(&mut self) -> Option<DesktopUpdatePlan> {
-        if self.store.active.is_some() || self.store.snapshot.is_style_preview() {
-            return None;
+    pub(crate) fn check(&mut self, mode: CheckMode) -> CheckRequest {
+        if self.store.snapshot.is_style_preview() {
+            return CheckRequest::Unavailable;
+        }
+        if let Some((operation, _)) = &self.store.active {
+            return match operation.step {
+                UpdateStep::Check | UpdateStep::Download => CheckRequest::InProgress,
+                UpdateStep::Stage | UpdateStep::Apply => CheckRequest::Skip,
+            };
+        }
+        if matches!(
+            self.store.snapshot.as_ref(),
+            DesktopUpdateSnapshot::Ready { .. } | DesktopUpdateSnapshot::Applying { .. }
+        ) {
+            return CheckRequest::Skip;
         }
         let config = updater::desktop_update_config_from_env();
         if config.disabled || !self.runtime_home.is_absolute() {
-            return None;
+            return CheckRequest::Unavailable;
         }
         for value in [&config.release_api_base, &config.release_download_base] {
-            let url = reqwest::Url::parse(value).ok()?;
-            if !matches!(url.scheme(), "https" | "http") || url.host_str().is_none() {
-                return None;
+            if !reqwest::Url::parse(value).is_ok_and(|url| {
+                matches!(url.scheme(), "https" | "http") && url.host_str().is_some()
+            }) {
+                return CheckRequest::Unavailable;
             }
         }
         self.store.error = None;
         self.state(DesktopUpdateSnapshot::Checking);
-        Some(self.issue(
+        CheckRequest::Start(self.issue(
             UpdateStep::Check,
             Work::Check {
                 runtime_home: self.runtime_home.clone(),
                 config,
+                mode,
             },
         ))
     }
@@ -264,6 +350,7 @@ impl DesktopUpdateController {
             next: None,
             relaunch: false,
             changed: false,
+            check_finished: None,
         };
         if !self
             .store
@@ -281,7 +368,7 @@ impl DesktopUpdateController {
             (Err(_), _) => true,
             (Ok(Outcome::Applied), UpdateStep::Apply) => true,
             (Ok(Outcome::Staged(_)), UpdateStep::Stage) => true,
-            (Ok(Outcome::Download(_)), UpdateStep::Check) => true,
+            (Ok(Outcome::Download(_) | Outcome::Cooldown(_)), UpdateStep::Check) => true,
             (Ok(Outcome::State(_)), UpdateStep::Check | UpdateStep::Download) => true,
             _ => false,
         };
@@ -291,7 +378,22 @@ impl DesktopUpdateController {
         self.store.active.take();
         let before = self.store.revision;
         match completion.result {
-            Ok(Outcome::State(state)) => self.state(state),
+            Ok(Outcome::Cooldown(state)) => {
+                self.state(state);
+                transition.check_finished = Some(CheckFinished::Cooldown);
+            }
+            Ok(Outcome::State(state)) => {
+                transition.check_finished = Some(match &state {
+                    DesktopUpdateSnapshot::Idle
+                        if completion.operation.step == UpdateStep::Check =>
+                    {
+                        CheckFinished::UpToDate
+                    }
+                    DesktopUpdateSnapshot::Ready { .. } => CheckFinished::Ready,
+                    _ => CheckFinished::Failed,
+                });
+                self.state(state);
+            }
             Ok(Outcome::Download(download)) => {
                 self.state(DesktopUpdateSnapshot::Downloading {
                     style_preview: false,
@@ -316,6 +418,7 @@ impl DesktopUpdateController {
                     completion.operation.step,
                     UpdateStep::Stage | UpdateStep::Apply
                 ) {
+                    transition.check_finished = Some(CheckFinished::Failed);
                     self.state(DesktopUpdateSnapshot::FailedSilent {
                         checked_at_unix: 0,
                         error_code: "operation".into(),
@@ -354,6 +457,7 @@ mod tests {
             Work::Check {
                 runtime_home: PathBuf::from("/synthetic"),
                 config: updater::state::DesktopUpdateConfig::from_lookup(|_| None),
+                mode: CheckMode::Automatic,
             },
         )
     }

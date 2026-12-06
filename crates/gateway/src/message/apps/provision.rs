@@ -66,39 +66,103 @@ pub(super) async fn prepare(
 }
 pub(super) fn retryable(error: &anyhow::Error) -> bool {
     match error.downcast_ref::<MicrosandboxError>() {
-        Some(MicrosandboxError::Http(error)) => {
-            error.is_timeout()
-                || error.is_connect()
-                || error.is_body()
-                || error
-                    .status()
-                    .is_some_and(|s| s.is_server_error() || s.as_u16() == 429)
+        Some(MicrosandboxError::BootStart { err, .. }) => {
+            err.reason.is_none()
+                && cfg!(unix)
+                && err.errno.is_some_and(|errno| {
+                    use std::io::ErrorKind;
+                    matches!(
+                        std::io::Error::from_raw_os_error(errno).kind(),
+                        ErrorKind::AddrInUse | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                    )
+                })
         }
-        Some(MicrosandboxError::Io(error)) => matches!(
-            error.kind(),
-            std::io::ErrorKind::TimedOut
-                | std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::ConnectionAborted
-        ),
+        Some(MicrosandboxError::Http(error)) => retryable_http(error),
+        Some(MicrosandboxError::Io(error)) => retryable_io(error),
+        Some(MicrosandboxError::Image(error)) => {
+            use microsandbox_image::ImageError;
+            use oci_client::errors::OciDistributionError;
+            match error {
+                ImageError::NotCached { .. } => true,
+                ImageError::Registry(OciDistributionError::ServerError { code, .. }) => {
+                    matches!(*code, 429 | 500..=599)
+                }
+                ImageError::Registry(OciDistributionError::RequestError(error)) => {
+                    retryable_http(error)
+                }
+                ImageError::Registry(OciDistributionError::IoError(error))
+                | ImageError::Io(error)
+                | ImageError::Cache { source: error, .. } => retryable_io(error),
+                ImageError::Materialize {
+                    source: Some(error),
+                    ..
+                } => error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(retryable_io),
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
 
+fn retryable_http(error: &reqwest::Error) -> bool {
+    error.is_timeout()
+        || error.is_connect()
+        || error.is_body()
+        || error
+            .status()
+            .is_some_and(|status| status.is_server_error() || status.as_u16() == 429)
+}
+
+fn retryable_io(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::TimedOut
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+    )
+}
+
 pub(super) fn failure_detail(error: &anyhow::Error) -> &'static str {
+    match error.to_string().as_str() {
+        "apps.cancelled" => return "apps.cancelled",
+        "apps.startup_timeout" => return "apps.startup_timeout",
+        "apps.gateway_endpoint_unavailable" => return "apps.gateway_endpoint_unavailable",
+        _ => {}
+    }
     match error.downcast_ref::<MicrosandboxError>() {
-        Some(MicrosandboxError::BootStart { .. }) => "sandbox_boot",
+        Some(MicrosandboxError::BootStart { err, .. }) => {
+            if err.reason.is_some() {
+                "sandbox_guest_initialization"
+            } else {
+                "sandbox_boot"
+            }
+        }
+        Some(MicrosandboxError::Image(microsandbox_image::ImageError::Cache { .. })) => {
+            "image_cache"
+        }
+        Some(MicrosandboxError::Image(microsandbox_image::ImageError::Registry(_))) => {
+            "image_registry"
+        }
         Some(MicrosandboxError::Image(_) | MicrosandboxError::ImageNotFound(_)) => "image",
         Some(
             MicrosandboxError::RuntimeNotInstalled(_) | MicrosandboxError::RuntimeIncomplete(_),
         ) => "runtime_installation",
-        Some(MicrosandboxError::Io(_)) => "io",
-        Some(MicrosandboxError::Http(_)) => "http",
+        Some(MicrosandboxError::Io(_)) => "sdk_io",
+        Some(MicrosandboxError::Http(_)) => "sdk_http",
         Some(MicrosandboxError::InvalidConfig(_)) => "invalid_config",
         Some(MicrosandboxError::ControlClient(_) | MicrosandboxError::AgentClient(_)) => {
             "runtime_control"
         }
-        _ => "sdk_error",
+        Some(MicrosandboxError::Database(_)) => "sdk_catalog",
+        _ if error.is::<std::io::Error>() => "host_io",
+        _ if error.is::<tokio::task::JoinError>() => "sdk_task",
+        _ => "startup_error",
     }
 }
 pub(super) fn image(environment: pioneer_apps::runtime::Environment) -> Result<String> {
@@ -142,9 +206,17 @@ pub(super) async fn remove(
     deadline: tokio::time::Instant,
 ) -> Result<()> {
     anyhow::ensure!(owned_name(name), "apps.runtime_identity_mismatch");
-    let scoped: Arc<dyn microsandbox::Backend> = backend;
-    cleanup_before(
-        deadline,
+    cleanup_before(deadline, async {
+        // Queue behind a cancelled SDK insert/commit on the SDK's single
+        // SQLite writer. A reader alone could report no sandbox before that
+        // writer finishes. This barrier does not acquire the transition lock.
+        backend
+            .db()
+            .await?
+            .write()
+            .transaction(|transaction| async move { Ok::<_, MicrosandboxError>((transaction, ())) })
+            .await?;
+        let scoped: Arc<dyn microsandbox::Backend> = backend;
         microsandbox::with_backend(scoped, async {
             let handle = match microsandbox::Sandbox::get(name).await {
                 Ok(handle) => handle,
@@ -158,8 +230,9 @@ pub(super) async fn remove(
                 })
                 .await?;
             Ok(())
-        }),
-    )
+        })
+        .await
+    })
     .await
 }
 

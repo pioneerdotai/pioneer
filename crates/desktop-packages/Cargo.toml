@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 pioneer-protocol.workspace = true
+anyhow.workspace = true
+
 gpui-kit = { workspace = true, features = ["component", "assets"] }
 pioneer-client.workspace = true
 rust-i18n.workspace = true

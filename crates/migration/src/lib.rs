@@ -16,6 +16,8 @@ mod m20261125_000013_compact_observation_turn_cleanup;
 mod m20261125_000014_thread_calls;
 mod m20261201_000015_task_subscriptions;
 mod m20261201_000015_thread_activity_sections;
+mod m20261203_000016_app_marketplace_origin;
+mod m20261204_000017_marketplace_component_capacity;
 
 pub struct Migrator;
 
@@ -39,6 +41,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261125_000014_thread_calls::Migration),
             Box::new(m20261201_000015_task_subscriptions::Migration),
             Box::new(m20261201_000015_thread_activity_sections::Migration),
+            Box::new(m20261203_000016_app_marketplace_origin::Migration),
+            Box::new(m20261204_000017_marketplace_component_capacity::Migration),
         ]
     }
 }

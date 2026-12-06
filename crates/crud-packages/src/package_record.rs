@@ -9,6 +9,7 @@ pub struct PackageRecord {
     pub kind: PackageKind,
     /// Validated App metadata snapshot, interpreted outside database capacity.
     pub app_manifest_json: Option<String>,
+    pub app_registry_origin_json: Option<String>,
     pub app_localizations_json: Option<String>,
     pub id: String,
     pub workspace_id: String,
@@ -51,12 +52,30 @@ pub struct PackageRecord {
     pub updated_at: DateTimeWithTimeZone,
 }
 impl PackageRecord {
+    /// The release is active while its retired resources remain fenced by their links.
+    pub fn registry_cleanup_pending(&self) -> bool {
+        self.kind == PackageKind::App
+            && self.state == "installed"
+            && self.pending_json.as_deref().is_some_and(|pending| {
+                serde_json::from_str::<serde_json::Value>(pending).is_ok_and(|plan| {
+                    plan["kind"] == "registry_cleanup" && plan["activation_committed"] == true
+                })
+            })
+    }
+
+    pub fn execution_committed(&self) -> bool {
+        self.state == "installed"
+            && (self.pending_json.is_none() || self.registry_cleanup_pending())
+    }
+
     /// Prepare before entering database capacity. The commit revalidates scope,
     /// kind, revision and unique identity through generated Entities and constraints.
     pub fn validate_domain(&self) -> anyhow::Result<()> {
         match self.kind {
             PackageKind::Plugin => anyhow::ensure!(
-                self.app_manifest_json.is_none() && self.app_localizations_json.is_none(),
+                self.app_manifest_json.is_none()
+                    && self.app_localizations_json.is_none()
+                    && self.app_registry_origin_json.is_none(),
                 "Plugin cannot contain App extension"
             ),
             PackageKind::App => {
@@ -94,6 +113,7 @@ impl PackageRecord {
         let app_slug = app.as_ref().map(|a| a.slug.clone());
         let mut row = Self {
             kind,
+            app_registry_origin_json: app.as_ref().and_then(|a| a.registry_origin_json.clone()),
             app_manifest_json: app.as_ref().map(|a| a.manifest_json.clone()),
             app_localizations_json: app.map(|a| a.localizations_json),
             id: parent.id,

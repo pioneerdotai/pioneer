@@ -157,6 +157,9 @@ save = "Guardar"
 dismiss = "Cerrar"
 
 [desktop_update]
+check_for_updates = "Buscar actualizaciones…"
+up_to_date = "Ya tienes la última versión de Pioneer"
+check_failed = "No se pudo buscar actualizaciones. Inténtalo más tarde."
 ready_title = "Reiniciar para actualizar"
 downloading = "Descargando actualización..."
 apply_failed = "No se pudo iniciar el actualizador: %{error}"

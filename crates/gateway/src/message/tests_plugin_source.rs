@@ -42,6 +42,7 @@ async fn owned_skill_keeps_native_installation_and_native_source_override() {
     store
         .insert_plugin_installation(&pioneer_crud::PackageRecord {
             kind: pioneer_crud::PackageKind::Plugin,
+            app_registry_origin_json: None,
             app_manifest_json: None,
             app_localizations_json: None,
             operation_error_json: None,

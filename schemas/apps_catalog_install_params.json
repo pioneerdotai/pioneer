@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AppsCatalogInstallParams",
+  "type": "object",
+  "properties": {
+    "confirm_component_changes": {
+      "type": "boolean",
+      "default": false
+    },
+    "release": {
+      "$ref": "#/$defs/AppRegistryRelease"
+    },
+    "slug": {
+      "type": "string"
+    },
+    "target": {
+      "description": "For updates, reinstalls and explicit adoption. Revision binds the\nconfirmation to the installation that was shown in the catalog.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AppPreviewTarget"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "workspace_id": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "workspace_id",
+    "slug",
+    "release"
+  ],
+  "$defs": {
+    "AppPreviewTarget": {
+      "type": "object",
+      "properties": {
+        "app_id": {
+          "type": "string"
+        },
+        "expected_revision": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "app_id",
+        "expected_revision"
+      ]
+    },
+    "AppRegistryIdentity": {
+      "description": "Identity attested by the configured Registry. Signing keys can rotate\nindependently of either of these identifiers.",
+      "type": "object",
+      "properties": {
+        "app_id": {
+          "type": "string"
+        },
+        "developer_id": {
+          "type": "string"
+        },
+        "registry": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "registry",
+        "app_id",
+        "developer_id"
+      ]
+    },
+    "AppRegistryRelease": {
+      "type": "object",
+      "properties": {
+        "identity": {
+          "$ref": "#/$defs/AppRegistryIdentity"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "identity",
+        "version",
+        "sha256"
+      ]
+    }
+  }
+}

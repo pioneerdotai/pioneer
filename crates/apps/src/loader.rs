@@ -1,5 +1,10 @@
 //! App-only preparation over shared component primitives. No vendor discovery.
-use super::{AppManifest, ManifestError, SelectionPlan, manifest::path};
+use super::{AppManifest, ManifestError, SelectionPlan, canonical_package_path as path};
+use pioneer_app_contract::{
+    EntryKind,
+    components::{remaining_slots, skill_member},
+    metadata::ReleaseMetadata,
+};
 use pioneer_observability::app_startup::measure;
 use pioneer_packages::package_mcp::{PackageRootKind, load_mcp, validate_snapshot_paths_for};
 use pioneer_packages::{Boundary, ComponentPlan, Diagnostic, Entry, Snapshot};
@@ -34,49 +39,34 @@ pub fn capture_release(
         .file("app.json")
         .ok_or_else(|| ManifestError::new("missing_manifest", "app.json"))?;
     let manifest = measure("app.parse_manifest", || AppManifest::parse(manifest_bytes))?;
-    let document = manifest.document();
-    let mut retain = std::collections::BTreeSet::from(["app.json".to_owned()]);
-    retain.extend(manifest.locales().values().cloned());
-    for reference in [
-        document.get("icon"),
-        document.get("composerIcon"),
-        document["developer"].get("logo"),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for theme in ["light", "dark"] {
-            retain.insert(path(
-                reference[theme].as_str().expect("validated path"),
-                "image",
-            )?);
-        }
-    }
-    if let Some(config) = document["mcp"]["config"].as_str() {
-        retain.insert(path(config, "app.json/mcp/config")?);
-    }
-    let skills = document["skills"]
-        .as_str()
-        .map(|directory| path(directory, "app.json/skills").map(|key| format!("{key}/")))
-        .transpose()?;
-    let snapshot = Snapshot::capture_file_backed(
-        root,
-        limits,
-        |key| {
-            retain.contains(key)
-                || skills.as_ref().is_some_and(|prefix| {
-                    key.strip_prefix(prefix)
-                        .and_then(|relative| relative.split_once('/'))
-                        .is_some_and(|(_, file)| file == "SKILL.md")
-                })
-        },
-        cancelled,
-    )?;
+    let metadata = ReleaseMetadata::from_document(manifest.document())?;
+    let snapshot =
+        Snapshot::capture_file_backed(root, limits, |key| metadata.retains(key), cancelled)?;
     anyhow::ensure!(
         snapshot.file("app.json") == Some(manifest_bytes),
         "source_changed"
     );
     Ok(snapshot)
+}
+
+/// Enforce the file-backed metadata budget on an in-memory archive index.
+pub fn validate_indexed_release_metadata(snapshot: &Snapshot) -> anyhow::Result<()> {
+    let manifest = AppManifest::parse(
+        snapshot
+            .file("app.json")
+            .ok_or_else(|| ManifestError::new("missing_manifest", "app.json"))?,
+    )?;
+    ReleaseMetadata::from_document(manifest.document())?
+        .validate_sizes(
+            snapshot
+                .entries()
+                .iter()
+                .filter_map(|(key, entry)| match entry {
+                    Entry::File { bytes, .. } => Some((key.as_str(), bytes.len() as u64)),
+                    _ => None,
+                }),
+        )
+        .map_err(anyhow::Error::msg)
 }
 
 pub fn load(snapshot: &Snapshot) -> Result<LoadedAppPackage, ManifestError> {
@@ -134,6 +124,17 @@ pub fn select_release(
     Ok((selected, plan))
 }
 
+/// Use only for archives verified against the Registry release identity.
+pub fn select_registry_release(
+    snapshot: Snapshot,
+    architecture: &str,
+    cancelled: impl Fn() -> bool,
+) -> anyhow::Result<(Snapshot, LoadedAppPackage)> {
+    let selected = SelectionPlan::project_registry_release(snapshot, architecture)?;
+    let plan = load_for_architecture_cancellable(&selected, architecture, cancelled)?;
+    Ok((selected, plan))
+}
+
 fn load_validated(
     snapshot: &Snapshot,
     manifest: AppManifest,
@@ -175,23 +176,23 @@ fn load_validated(
         }
     }
     let mut examined = 0usize;
-    let limit = snapshot.limits().components.min(256);
+    let limit = snapshot.limits().components;
     if let Some(directory) = document.get("skills").and_then(Value::as_str) {
         let directory = path(directory, "app.json/skills")?;
         let prefix = format!("{directory}/");
         for (key, entry) in snapshot.entries() {
-            let Some(name) = key.strip_prefix(&prefix).filter(|s| !s.contains('/')) else {
-                continue;
-            };
             if !matches!(entry, Entry::Directory { .. }) {
                 continue;
             }
-            let skill_file = format!("{key}/SKILL.md");
-            if !snapshot.entries().contains_key(&skill_file) {
+            let Some((name, skill_file)) =
+                skill_member(&prefix, key, EntryKind::Directory, |file| {
+                    snapshot.entries().contains_key(file)
+                })
+            else {
                 continue;
-            }
+            };
             examined += 1;
-            if examined > limit {
+            if remaining_slots(limit, examined).is_none() {
                 return Err(ManifestError::new("component_limit", "app.json/skills"));
             }
             if snapshot
@@ -230,7 +231,10 @@ fn load_validated(
             .file(&config)
             .ok_or_else(|| ManifestError::new("missing_mcp_config", "app.json/mcp/config"))?;
         let servers = measure("app.parse_mcp", || {
-            load_mcp(bytes, limit.saturating_sub(examined))
+            load_mcp(
+                bytes,
+                remaining_slots(limit, examined).expect("checked skill budget"),
+            )
         })
         .map_err(|d| {
             let code = if d.code == "component_limit" {

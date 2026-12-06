@@ -2116,6 +2116,16 @@ impl McpOAuthService {
             || (event.state == OAuthState::Recovered && status == OAuthState::Authorized)
     }
 
+    /// Dynamic OAuth can persist a connection even without authored OAuth settings.
+    pub async fn has_saved_connection(&self, id: &str) -> Result<bool, McpRuntimeError> {
+        self.inner
+            .persistence
+            .read(id)
+            .await
+            .map(|record| record.is_some())
+            .map_err(|error| oauth_runtime_error(&error))
+    }
+
     pub async fn synchronize(
         &self,
         id: &str,

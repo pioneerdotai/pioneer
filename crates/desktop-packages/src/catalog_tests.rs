@@ -788,3 +788,171 @@ fn apps_navigation_uses_its_live_scope_and_ignores_retired_app_publications(
         plugin.id
     );
 }
+
+#[gpui_kit::test]
+fn marketplace_refreshes_first_page_when_inventory_changes_during_pagination(
+    cx: &mut TestAppContext,
+) {
+    use pioneer_protocol::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::{Poll, Waker};
+
+    cx.update(gpui_kit::init);
+    let client = pioneer_client::catalog_test_support::client();
+    set_origin(&client);
+    set_connected(&client);
+    select_workspace(&client);
+    workspace_access(&client, true);
+    client.navigate(
+        NavigationIntent::Navigate {
+            destination: SemanticDestination::Apps,
+        },
+        None,
+    );
+    let scope = ClientScope::Apps {
+        workspace_id: "workspace".into(),
+    };
+    let app_id = "S".repeat(21);
+    let item = PluginItem {
+        id: app_id.clone(),
+        name: "sheets".into(),
+        version: Some("1.0.0".into()),
+        description: None,
+        metadata: Default::default(),
+        enabled: true,
+        allow_implicit_invocation: false,
+        auto_unload: None,
+        state: "installed".into(),
+        revision: 1,
+        status: "installed".into(),
+        runtime_status: None,
+        components: vec![],
+        diagnostics: vec![],
+    };
+    let mut input = PluginPublication {
+        loaded: true,
+        connection_id: Some(7),
+        revision: 1,
+        plugins: vec![item],
+        ..Default::default()
+    };
+    publish(&client, &scope, input.clone());
+    let registrar = Arc::new(Registrar {
+        client: client.clone(),
+        sinks: Rc::default(),
+    });
+    let (root, cx) = cx.add_window_view(|window, cx| {
+        let view = PackageCatalogView::new(
+            client.clone(),
+            registrar.clone(),
+            Box::new(|_, _, _, _, _, _| None),
+            window,
+            cx,
+        );
+        gpui_kit::component::Root::new(view, window, cx)
+    });
+    let view = root.read_with(cx, |root, _| {
+        root.view()
+            .clone()
+            .downcast::<PackageCatalogView>()
+            .unwrap()
+    });
+    #[derive(Default)]
+    struct Pages {
+        first_requests: AtomicUsize,
+        second_page: Mutex<Option<Waker>>,
+        unlocked: AtomicBool,
+    }
+    let pages = Arc::new(Pages::default());
+    let reader = pages.clone();
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.marketplace.visible = true;
+            view.marketplace
+                .errors
+                .insert("sheets".into(), "operation message".into());
+            view.marketplace.test_page = Some(Arc::new(move |params| {
+                let pages = reader.clone();
+                let app_id = app_id.clone();
+                Box::pin(async move {
+                    assert_eq!(params.workspace_id, "workspace");
+                    if let Some(cursor) = params.after {
+                        assert_eq!(cursor, "sheets");
+                        std::future::poll_fn(|cx| {
+                            if pages.unlocked.load(Ordering::SeqCst) {
+                                Poll::Ready(())
+                            } else {
+                                *pages.second_page.lock().unwrap() = Some(cx.waker().clone());
+                                Poll::Pending
+                            }
+                        })
+                        .await;
+                        return Ok(AppsCatalogPage {
+                            apps: vec![],
+                            next_after: None,
+                        });
+                    }
+                    let request = pages.first_requests.fetch_add(1, Ordering::SeqCst);
+                    let installation = if request == 0 {
+                        AppCatalogInstallation::Installed {
+                            target: AppPreviewTarget {
+                                app_id,
+                                expected_revision: 1,
+                            },
+                            version: Some("1.0.0".into()),
+                            update_available: false,
+                            partial: false,
+                        }
+                    } else {
+                        AppCatalogInstallation::Available
+                    };
+                    Ok(AppsCatalogPage {
+                        apps: vec![AppCatalogEntry {
+                            slug: "sheets".into(),
+                            name: "Sheets".into(),
+                            description: String::new(),
+                            developer: "Pioneer".into(),
+                            icon_url: None,
+                            release: AppRegistryRelease {
+                                identity: AppRegistryIdentity {
+                                    registry: "fixture".into(),
+                                    app_id: "sheets-id".into(),
+                                    developer_id: "pioneer-id".into(),
+                                },
+                                version: "1.0.0".into(),
+                                sha256: "0".repeat(64),
+                            },
+                            compatible: true,
+                            installation,
+                        }],
+                        next_after: Some("sheets".into()),
+                    })
+                })
+            }));
+            view.fetch_marketplace(cx);
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(pages.first_requests.load(Ordering::SeqCst), 1);
+    assert!(pages.second_page.lock().unwrap().is_some());
+
+    input.revision += 1;
+    input.plugins.clear();
+    publish(&client, &scope, input);
+    registrar.deliver(&scope);
+    cx.run_until_parked();
+    assert_eq!(pages.first_requests.load(Ordering::SeqCst), 1);
+    assert!(view.read_with(cx, |view, _| view.input.plugins.is_empty()));
+
+    pages.unlocked.store(true, Ordering::SeqCst);
+    pages.second_page.lock().unwrap().take().unwrap().wake();
+    cx.run_until_parked();
+    assert_eq!(pages.first_requests.load(Ordering::SeqCst), 2);
+    assert!(view.read_with(cx, |view, _| {
+        view.marketplace.loaded
+            && view.marketplace.apps[0].installation == AppCatalogInstallation::Available
+            && view.marketplace.errors.get("sheets").map(String::as_str)
+                == Some("operation message")
+    }));
+}

@@ -1,0 +1,248 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AppsCatalogPage",
+  "type": "object",
+  "properties": {
+    "apps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/AppCatalogEntry"
+      }
+    },
+    "next_after": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "apps"
+  ],
+  "$defs": {
+    "AppCatalogEntry": {
+      "type": "object",
+      "properties": {
+        "compatible": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string"
+        },
+        "developer": {
+          "type": "string"
+        },
+        "icon_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "installation": {
+          "$ref": "#/$defs/AppCatalogInstallation"
+        },
+        "name": {
+          "type": "string"
+        },
+        "release": {
+          "$ref": "#/$defs/AppRegistryRelease"
+        },
+        "slug": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "slug",
+        "name",
+        "description",
+        "developer",
+        "release",
+        "compatible",
+        "installation"
+      ]
+    },
+    "AppCatalogInstallation": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "available"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "downgrade": {
+              "type": "boolean"
+            },
+            "state": {
+              "type": "string",
+              "const": "manual"
+            },
+            "target": {
+              "$ref": "#/$defs/AppPreviewTarget"
+            },
+            "version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "state",
+            "target",
+            "downgrade"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "partial": {
+              "type": "boolean",
+              "default": false
+            },
+            "state": {
+              "type": "string",
+              "const": "installed"
+            },
+            "target": {
+              "$ref": "#/$defs/AppPreviewTarget"
+            },
+            "update_available": {
+              "type": "boolean"
+            },
+            "version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "state",
+            "target",
+            "update_available"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "retained"
+            },
+            "target": {
+              "$ref": "#/$defs/AppPreviewTarget"
+            }
+          },
+          "required": [
+            "state",
+            "target"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "downgrade": {
+              "type": "boolean"
+            },
+            "state": {
+              "type": "string",
+              "const": "retained_manual"
+            },
+            "target": {
+              "$ref": "#/$defs/AppPreviewTarget"
+            },
+            "version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "state",
+            "target",
+            "downgrade"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "const": "unavailable"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        }
+      ]
+    },
+    "AppPreviewTarget": {
+      "type": "object",
+      "properties": {
+        "app_id": {
+          "type": "string"
+        },
+        "expected_revision": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "app_id",
+        "expected_revision"
+      ]
+    },
+    "AppRegistryIdentity": {
+      "description": "Identity attested by the configured Registry. Signing keys can rotate\nindependently of either of these identifiers.",
+      "type": "object",
+      "properties": {
+        "app_id": {
+          "type": "string"
+        },
+        "developer_id": {
+          "type": "string"
+        },
+        "registry": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "registry",
+        "app_id",
+        "developer_id"
+      ]
+    },
+    "AppRegistryRelease": {
+      "type": "object",
+      "properties": {
+        "identity": {
+          "$ref": "#/$defs/AppRegistryIdentity"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "identity",
+        "version",
+        "sha256"
+      ]
+    }
+  }
+}

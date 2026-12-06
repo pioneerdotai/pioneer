@@ -157,6 +157,9 @@ save = "保存"
 dismiss = "閉じる"
 
 [desktop_update]
+check_for_updates = "アップデートを確認…"
+up_to_date = "すでに最新バージョンの Pioneer をお使いです"
+check_failed = "アップデートを確認できませんでした。しばらくしてからもう一度お試しください。"
 ready_title = "更新するには再起動"
 downloading = "アップデートをダウンロード中..."
 apply_failed = "アップデーターを起動できませんでした: %{error}"

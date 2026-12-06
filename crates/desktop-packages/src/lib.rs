@@ -7,6 +7,7 @@ mod catalog;
 mod details;
 mod list;
 mod management;
+mod marketplace;
 mod policy_settings;
 mod sidebar;
 mod upload;
@@ -106,6 +107,7 @@ fn diagnostic_label(code: &str) -> String {
         "fresh_package_required" => t!("plugins.fresh_package_required"),
         "reapply_native_change" => t!("plugins.reapply_native_change"),
         "operation_interrupted" => t!("plugins.repair_notice"),
+        "registry_cleanup_pending" => t!("plugins.registry_cleanup_pending"),
         "components_unavailable" => t!("plugins.components_unavailable"),
         _ => t!("plugins.package_attention"),
     }
@@ -144,6 +146,7 @@ pub type PluginComponentDetailsFactory = Box<
 
 pub struct PackageCatalogView {
     kind: pioneer_client::plugins::PackageKind,
+    marketplace: marketplace::Marketplace,
     completed_install: Option<u64>,
     client: Arc<ClientCore>,
     binding: Arc<CatalogBinding>,
@@ -200,7 +203,14 @@ impl Render for PackageCatalogView {
         if self.selected.is_some() {
             self.render_details(window, cx)
         } else {
-            self.render_list(cx)
+            let installed = (self.kind != pioneer_client::plugins::PackageKind::App
+                || !self.marketplace.visible)
+                .then(|| self.render_list(cx));
+            if self.kind == pioneer_client::plugins::PackageKind::App {
+                self.render_marketplace_tabs(installed, cx)
+            } else {
+                installed.expect("Plugin list")
+            }
         }
     }
 }

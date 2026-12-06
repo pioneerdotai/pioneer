@@ -61,6 +61,7 @@ members = [
   "crates/plugins",
   "crates/packages",
   "crates/apps",
+  "crates/app-contract",
   "crates/postgres-pools",
   "crates/tasks",
   "crates/tools",
@@ -137,6 +138,7 @@ pioneer-skills = { path = "crates/skills" }
 pioneer-plugins = { path = "crates/plugins" }
 pioneer-packages = { path = "crates/packages" }
 pioneer-apps = { path = "crates/apps" }
+pioneer-app-contract = { path = "crates/app-contract" }
 pioneer-tasks = { path = "crates/tasks" }
 pioneer-tools = { path = "crates/tools" }
 pioneer-postgres-pools = { path = "crates/postgres-pools" }

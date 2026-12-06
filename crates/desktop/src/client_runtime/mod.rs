@@ -9,10 +9,12 @@ use binding_router::DesktopClientBindingRouter;
 use gpui_kit::{App, AppContext, Entity, Global, Subscription};
 use pioneer_client::core::ClientCore;
 use pioneer_desktop_foundation::ClientBindingRegistrar;
+use pioneer_desktop_update::{DesktopUpdateRuntime, ManualUpdateResult, NativeDesktopUpdatePort};
 use std::sync::Arc;
 
 pub(crate) struct DesktopRuntimeCoordinator {
     startup: Option<startup::DesktopStartupCoordinator>,
+    desktop_update: Option<Entity<DesktopUpdateRuntime>>,
     core: Arc<ClientCore>,
     binding_router: Entity<DesktopClientBindingRouter>,
     registrar: Arc<dyn ClientBindingRegistrar>,
@@ -44,10 +46,17 @@ impl DesktopRuntimeCoordinator {
                 let shell = cx.new(|cx| {
                     crate::desktop_shell::DesktopShellView::new(navigation, layout, window, cx)
                 });
-                shell.update(cx, |shell, cx| shell.start_desktop_update(window, cx));
+                if let Some(updater) = Self::desktop_update(cx) {
+                    updater.update(cx, DesktopUpdateRuntime::start);
+                }
                 shell
             })
         })?;
+        cx.update(|cx| {
+            if cx.platform_info().is_mac() {
+                crate::menu::refresh_system_menus(cx);
+            }
+        });
         Ok((handle, desktop.downgrade()))
     }
 
@@ -61,6 +70,7 @@ impl DesktopRuntimeCoordinator {
         let quit = cx.on_app_quit(|_| async {});
         cx.set_global(Self {
             startup: None,
+            desktop_update: None,
             core,
             binding_router,
             registrar,
@@ -105,7 +115,13 @@ impl DesktopRuntimeCoordinator {
         let registrar = DesktopClientBindingRouter::registrar(&binding_router, &core, cx);
         let session_demand =
             session_demand::DesktopSessionDemand::new(core.clone(), registrar.as_ref(), cx);
+        let desktop_update = crate::state::runtime_home_dir().ok().map(|runtime_home| {
+            cx.new(|_| DesktopUpdateRuntime::new(runtime_home, Arc::new(NativeDesktopUpdatePort)))
+        });
         let quit = cx.on_app_quit(|cx| {
+            if let Some(updater) = Self::desktop_update(cx) {
+                updater.update(cx, |updater, _| updater.shutdown());
+            }
             for handle in cx.windows() {
                 let _ = handle.update(cx, |root, window, cx| {
                     if let Ok(root) = root.clone().downcast::<gpui_kit::component::Root>() {
@@ -158,6 +174,7 @@ impl DesktopRuntimeCoordinator {
         let startup_core = core.clone();
         cx.set_global(Self {
             startup: None,
+            desktop_update,
             core,
             binding_router,
             registrar,
@@ -170,6 +187,24 @@ impl DesktopRuntimeCoordinator {
         startup_core.onboarding_intent(
             pioneer_client::gateway::onboarding_runtime::OnboardingIntent::Initialize,
         );
+    }
+
+    pub(crate) fn desktop_update(cx: &App) -> Option<Entity<DesktopUpdateRuntime>> {
+        cx.try_global::<Self>()?.desktop_update.clone()
+    }
+
+    pub(crate) fn check_for_desktop_updates(handle: gpui_kit::AnyWindowHandle, cx: &mut App) {
+        // The action is app-wide, but feedback belongs to the exact window
+        // captured at dispatch. Do not substitute another window after deferral.
+        let _ = handle.update(cx, |_, window, cx| {
+            if let Some(updater) = Self::desktop_update(cx) {
+                updater.update(cx, |updater, cx| {
+                    updater.check_from_menu(handle, crate::menu::show_update_result, cx);
+                });
+            } else {
+                crate::menu::show_update_result(ManualUpdateResult::Failed, window, cx);
+            }
+        });
     }
 
     pub(crate) fn observe_startup(trace: pioneer_observability::DesktopStartupTrace, cx: &mut App) {
@@ -231,5 +266,86 @@ impl DesktopRuntimeCoordinator {
     }
     pub(crate) fn registrar(&self) -> Arc<dyn ClientBindingRegistrar> {
         self.registrar.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{
+        Context, IntoElement, OperatingSystem, OwnedMenuItem, PlatformInfo, PlatformTarget, Render,
+        TestAppContext, Window, div,
+    };
+    use pioneer_desktop_update::{DesktopUpdateCompletion, DesktopUpdatePlan, DesktopUpdatePort};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct CountChecks(AtomicUsize);
+
+    impl DesktopUpdatePort for CountChecks {
+        fn execute(&self, plan: DesktopUpdatePlan) -> DesktopUpdateCompletion {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            DesktopUpdateCompletion::no_update(plan.operation())
+        }
+    }
+
+    #[gpui_kit::test]
+    fn system_menu_update_action_reaches_app_updater_without_a_focused_sidebar(
+        cx: &mut TestAppContext,
+    ) {
+        struct StandaloneWindow;
+        impl Render for StandaloneWindow {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        fn menu_has_update_action(cx: &App) -> bool {
+            cx.get_menus().unwrap()[0].items.iter().any(|item| {
+                matches!(item, OwnedMenuItem::Action { action, .. } if action.as_any().is::<crate::menu::CheckForUpdates>())
+            })
+        }
+
+        let mut app = cx.new_app();
+        app.set_platform_info(PlatformInfo {
+            os: OperatingSystem::Mac,
+            target: PlatformTarget::Native,
+        });
+        let port = Arc::new(CountChecks::default());
+        app.update(|cx| {
+            DesktopRuntimeCoordinator::install_for_test(cx);
+            let updater = cx.new(|_| DesktopUpdateRuntime::new(std::env::temp_dir(), port.clone()));
+            cx.global_mut::<DesktopRuntimeCoordinator>().desktop_update = Some(updater);
+            crate::menu::init_system_menus(cx);
+            assert!(!menu_has_update_action(cx));
+            cx.dispatch_action(&crate::menu::CheckForUpdates);
+        });
+        app.run_until_parked();
+        assert_eq!(port.0.load(Ordering::Relaxed), 0);
+
+        let window = app.update(|cx| {
+            let window = cx
+                .open_window(Default::default(), |_, cx| cx.new(|_| StandaloneWindow))
+                .unwrap();
+            crate::menu::refresh_system_menus(cx);
+            assert!(menu_has_update_action(cx));
+            cx.dispatch_action(&crate::menu::CheckForUpdates);
+            window
+        });
+        app.run_until_parked();
+        assert_eq!(port.0.load(Ordering::Relaxed), 1);
+
+        app.update(|cx| {
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap()
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            assert!(!menu_has_update_action(cx));
+            cx.dispatch_action(&crate::menu::CheckForUpdates);
+        });
+        app.run_until_parked();
+        assert_eq!(port.0.load(Ordering::Relaxed), 1);
     }
 }

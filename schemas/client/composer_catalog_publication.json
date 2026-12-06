@@ -1360,6 +1360,9 @@
     "AppMetadata": {
       "type": "object",
       "properties": {
+        "registry_managed": {
+          "type": "boolean"
+        },
         "has_ui": {
           "type": "boolean",
           "default": false

@@ -168,6 +168,9 @@ impl MessageProcessor {
                 ));
             }
         };
+        let disk_deadline = request_context
+            .app_catalog_install_deadline()
+            .unwrap_or_else(|| self.agent_manager.control_operation_deadline());
         let materialized = self
             .materialize_install_source(
                 request_context,
@@ -176,6 +179,7 @@ impl MessageProcessor {
                 &context,
                 target_source_kind,
                 &request_id,
+                disk_deadline,
             )
             .await?;
 
@@ -252,106 +256,132 @@ impl MessageProcessor {
             ));
         };
         let now = now_timestamp_secs();
-        let upload_guard = match materialized.upload_id() {
-            Some(id) => Some(self.acquire_skill_upload_lock(id).await),
-            None => None,
-        };
-        let write_guard = self.acquire_skills_write_lock().await;
-        if let Some(id) = materialized.upload_id() {
+        let (install_result, _lock_space, write_guard, upload_guard) = loop {
+            let upload_guard = match materialized.upload_id() {
+                Some(id) => Some(self.acquire_skill_upload_lock(id).await),
+                None => None,
+            };
+            let write_guard = self.acquire_skills_write_lock().await;
+            if let Some(id) = materialized.upload_id() {
+                if let Err(error) = self
+                    .revalidate_finalized_upload_locked(
+                        &authenticated_owner,
+                        &workspace_id,
+                        id,
+                        &request_id,
+                    )
+                    .await
+                {
+                    drop(write_guard);
+                    drop(upload_guard);
+                    return Err(error);
+                }
+            }
             if let Err(error) = self
-                .revalidate_finalized_upload_locked(
-                    &authenticated_owner,
-                    &workspace_id,
-                    id,
-                    &request_id,
+                .ensure_skills_lock_for_write(
+                    location.lock_path.as_path(),
+                    target_source_kind,
+                    workspace_id.as_str(),
+                    materialized.is_app_member().then_some(AppSkillLockWrite),
                 )
                 .await
             {
-                drop(write_guard);
-                drop(upload_guard);
-                return Err(error);
-            }
-        }
-        if let Err(error) = self
-            .ensure_skills_lock_for_write(
-                location.lock_path.as_path(),
-                target_source_kind,
-                workspace_id.as_str(),
-                materialized
-                    .is_app_member()
-                    .then_some(AppSkillLockWrite::Budgeted),
-            )
-            .await
-        {
-            if let Some(response) = super::source::app_skill_capacity_error(&request_id, &error) {
-                return Err(response);
-            }
-            return Err(skills_error(
-                Some(request_id),
-                INVALID_REQUEST_CODE,
-                SKILLS_ERROR_INTERNAL,
-                "failed to convert skills lock",
-                json!({"error": format!("{error:#}")}),
-            ));
-        }
-        let identity_collision = context
-            .catalog_params
-            .bundled
-            .iter()
-            .any(|entry| entry.skill_id == skill_id)
-            || match self.crud_store.find_skill_installation(&skill_id).await {
-                Ok(existing) => existing.is_some(),
-                Err(error) => {
-                    return Err(skills_error(
-                        Some(request_id),
-                        INVALID_REQUEST_CODE,
-                        SKILLS_ERROR_INTERNAL,
-                        "failed to verify allocated skill identity",
-                        json!({"error": format!("{error:#}")}),
-                    ));
-                }
-            };
-        if identity_collision {
-            return Err(skills_error(
-                Some(request_id),
-                INVALID_REQUEST_CODE,
-                SKILLS_ERROR_INTERNAL,
-                "allocated skill identity became unavailable; retry installation",
-                json!({"skill_id": skill_id}),
-            ));
-        }
-        let (committed, _lock_space) = materialized.commit(
-            &self.app_storage,
-            pioneer_skills::CommitPreparedSkillRequest {
-                operation: pioneer_skills::InstallOperation::Install,
-                prepared,
-                install_root: location.install_root.clone(),
-                lock_path: location.lock_path.clone(),
-                previous: None,
-                expected_previous_fingerprint: None,
-                now_unix: now,
-                policy: installer_policy(&context),
-            },
-        );
-        let install_result = match committed {
-            Ok(result) => result,
-            Err(error) => {
+                let error =
+                    match error.downcast::<crate::message::apps::storage::DiskWritePending>() {
+                        Ok(pending) => {
+                            drop(write_guard);
+                            drop(upload_guard);
+                            super::source::wait_for_skill_disk(&request_id, pending, disk_deadline)
+                                .await?;
+                            continue;
+                        }
+                        Err(error) => error,
+                    };
                 if let Some(response) = super::source::app_skill_capacity_error(&request_id, &error)
                 {
                     return Err(response);
                 }
-                let mapped = map_lifecycle_error(&error, methods::SKILLS_INSTALL);
-                let (message, details) =
-                    lifecycle_error_payload(&error, &mapped, None, &context.validation_policy);
-
                 return Err(skills_error(
                     Some(request_id),
-                    mapped.jsonrpc_code,
-                    mapped.code,
-                    message,
-                    details,
+                    INVALID_REQUEST_CODE,
+                    SKILLS_ERROR_INTERNAL,
+                    "failed to convert skills lock",
+                    json!({"error": format!("{error:#}")}),
                 ));
             }
+            let identity_collision = context
+                .catalog_params
+                .bundled
+                .iter()
+                .any(|entry| entry.skill_id == skill_id)
+                || match self.crud_store.find_skill_installation(&skill_id).await {
+                    Ok(existing) => existing.is_some(),
+                    Err(error) => {
+                        return Err(skills_error(
+                            Some(request_id),
+                            INVALID_REQUEST_CODE,
+                            SKILLS_ERROR_INTERNAL,
+                            "failed to verify allocated skill identity",
+                            json!({"error": format!("{error:#}")}),
+                        ));
+                    }
+                };
+            if identity_collision {
+                return Err(skills_error(
+                    Some(request_id),
+                    INVALID_REQUEST_CODE,
+                    SKILLS_ERROR_INTERNAL,
+                    "allocated skill identity became unavailable; retry installation",
+                    json!({"skill_id": skill_id}),
+                ));
+            }
+            let (committed, _lock_space) = materialized.commit(
+                &self.app_storage,
+                pioneer_skills::CommitPreparedSkillRequest {
+                    operation: pioneer_skills::InstallOperation::Install,
+                    prepared: prepared.clone(),
+                    install_root: location.install_root.clone(),
+                    lock_path: location.lock_path.clone(),
+                    previous: None,
+                    expected_previous_fingerprint: None,
+                    now_unix: now,
+                    policy: installer_policy(&context),
+                },
+            );
+            let install_result = match committed {
+                Ok(result) => result,
+                Err(error) => {
+                    let error = match error
+                        .downcast::<crate::message::apps::storage::DiskWritePending>()
+                    {
+                        Ok(pending) => {
+                            drop(write_guard);
+                            drop(upload_guard);
+                            super::source::wait_for_skill_disk(&request_id, pending, disk_deadline)
+                                .await?;
+                            continue;
+                        }
+                        Err(error) => error,
+                    };
+                    if let Some(response) =
+                        super::source::app_skill_capacity_error(&request_id, &error)
+                    {
+                        return Err(response);
+                    }
+                    let mapped = map_lifecycle_error(&error, methods::SKILLS_INSTALL);
+                    let (message, details) =
+                        lifecycle_error_payload(&error, &mapped, None, &context.validation_policy);
+
+                    return Err(skills_error(
+                        Some(request_id),
+                        mapped.jsonrpc_code,
+                        mapped.code,
+                        message,
+                        details,
+                    ));
+                }
+            };
+            break (install_result, _lock_space, write_guard, upload_guard);
         };
         let install_path = install_result.install_path.display().to_string();
         let installation_record = SkillInstallationRecord {

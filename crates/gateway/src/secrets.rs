@@ -1016,6 +1016,55 @@ impl GatewaySecrets {
             .context("failed to delete gateway remote access secret from keystore")
     }
 
+    fn registry_snapshot_key(&self) -> Result<ring::aead::LessSafeKey> {
+        let material = self.load_or_create_auth_credential_hmac_key(32)?;
+        let root = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, material.as_bytes());
+        let derived = ring::hmac::sign(&root, b"pioneer/registry-mcp-snapshot/v1");
+        let key = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, derived.as_ref())
+            .map_err(|_| anyhow::anyhow!("failed to derive Registry snapshot key"))?;
+        Ok(ring::aead::LessSafeKey::new(key))
+    }
+
+    pub(crate) fn put_registry_mcp_snapshot(&self, id: &str, json: &mut Vec<u8>) -> Result<()> {
+        use ring::rand::SecureRandom as _;
+        let mut nonce = [0; ring::aead::NONCE_LEN];
+        ring::rand::SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| anyhow::anyhow!("failed to generate Registry snapshot nonce"))?;
+        self.registry_snapshot_key()?
+            .seal_in_place_append_tag(
+                ring::aead::Nonce::assume_unique_for_key(nonce),
+                ring::aead::Aad::from(id),
+                json,
+            )
+            .map_err(|_| anyhow::anyhow!("failed to seal Registry snapshot"))?;
+        let envelope = format!("{}{}", hex::encode(nonce), hex::encode(json));
+        self.put_mcp_secret(id, &envelope, Some("App update recovery".into()))
+    }
+
+    pub(crate) fn read_registry_mcp_snapshot(&self, id: &str) -> Result<Zeroizing<Vec<u8>>> {
+        let envelope = self
+            .get_mcp_secret(id)?
+            .context("Registry snapshot missing")?;
+        let mut bytes = Zeroizing::new(hex::decode(envelope)?);
+        let nonce: [u8; ring::aead::NONCE_LEN] = bytes
+            .get(..ring::aead::NONCE_LEN)
+            .context("invalid Registry snapshot")?
+            .try_into()?;
+        let size = self
+            .registry_snapshot_key()?
+            .open_in_place(
+                ring::aead::Nonce::assume_unique_for_key(nonce),
+                ring::aead::Aad::from(id),
+                &mut bytes[ring::aead::NONCE_LEN..],
+            )
+            .map_err(|_| anyhow::anyhow!("failed to open Registry snapshot"))?
+            .len();
+        bytes.drain(..ring::aead::NONCE_LEN);
+        bytes.truncate(size);
+        Ok(bytes)
+    }
+
     pub(crate) fn get_mcp_secret(&self, ref_id: &str) -> Result<Option<String>> {
         let id = SecretId::mcp_secret(ref_id).context("invalid MCP secret ref id")?;
         self.store

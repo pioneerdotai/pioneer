@@ -543,6 +543,18 @@ impl crate::core::ClientCore {
                     Err(error)
                         if crate::rpc::json_rpc_response_error(&error)
                             .and_then(|response| response.machine_code())
+                            == Some(pioneer_protocol::APPS_OPEN_ADMISSION_BUSY) =>
+                    {
+                        // This ticket has not entered admission. Retry the same
+                        // opening instead of interpreting stale runtime state.
+                        std::thread::park_timeout(
+                            std::time::Duration::from_millis(100).min(remaining()),
+                        );
+                        continue;
+                    }
+                    Err(error)
+                        if crate::rpc::json_rpc_response_error(&error)
+                            .and_then(|response| response.machine_code())
                             == Some("apps.not_ready") => {}
                     Err(error) => return Err(error),
                 }
@@ -889,5 +901,85 @@ mod view_tests {
         }
         core.retire_app_views();
         assert!(core.app_view_publication(1).is_none());
+    }
+}
+
+impl crate::core::ClientCore {
+    pub fn app_catalog_page(
+        &self,
+        origin: &crate::packages::runtime::PluginCommandOrigin,
+        params: &pioneer_protocol::AppsCatalogParams,
+    ) -> anyhow::Result<pioneer_protocol::AppsCatalogPage> {
+        self.app_catalog_rpc(
+            origin,
+            pioneer_protocol::constants::methods::APPS_CATALOG,
+            params,
+            crate::rpc::RPC_REQUEST_TIMEOUT,
+        )
+    }
+
+    pub fn install_app_from_catalog(
+        &self,
+        origin: &crate::packages::runtime::PluginCommandOrigin,
+        params: &pioneer_protocol::AppsCatalogInstallParams,
+    ) -> anyhow::Result<pioneer_protocol::AppItem> {
+        anyhow::ensure!(
+            self.plugins_management_allowed(&params.workspace_id),
+            "permission_denied"
+        );
+        self.app_catalog_rpc(
+            origin,
+            pioneer_protocol::constants::methods::APPS_CATALOG_INSTALL,
+            params,
+            pioneer_protocol::APPS_CATALOG_INSTALL_TIMEOUT,
+        )
+    }
+
+    /// The shell supplies a timer on its own executor.
+    pub async fn install_app_from_catalog_async<F: std::future::Future<Output = ()>>(
+        &self,
+        origin: &crate::packages::runtime::PluginCommandOrigin,
+        params: &pioneer_protocol::AppsCatalogInstallParams,
+        timer: impl FnOnce(std::time::Duration) -> F,
+    ) -> anyhow::Result<pioneer_protocol::AppItem> {
+        anyhow::ensure!(&self.plugin_command_origin() == origin, "app_catalog_stale");
+        anyhow::ensure!(
+            self.plugins_management_allowed(&params.workspace_id),
+            "permission_denied"
+        );
+        let connection = origin
+            .connection_id
+            .ok_or_else(|| anyhow::anyhow!("gateway_not_connected"))?;
+        let sender = self.transport_runtime().ws_command_sender();
+        let bound = sender.requests_for_connection(connection);
+        let timeout = pioneer_protocol::APPS_CATALOG_INSTALL_TIMEOUT;
+        let result = crate::rpc::request::send_json_rpc_request_async(
+            &bound,
+            pioneer_protocol::constants::methods::APPS_CATALOG_INSTALL,
+            params,
+            std::time::Instant::now() + timeout,
+            timer(timeout),
+        )
+        .await?;
+        anyhow::ensure!(&self.plugin_command_origin() == origin, "app_catalog_stale");
+        Ok(result)
+    }
+
+    fn app_catalog_rpc<T: serde::de::DeserializeOwned>(
+        &self,
+        origin: &crate::packages::runtime::PluginCommandOrigin,
+        method: &str,
+        params: &impl serde::Serialize,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<T> {
+        anyhow::ensure!(&self.plugin_command_origin() == origin, "app_catalog_stale");
+        let connection = origin
+            .connection_id
+            .ok_or_else(|| anyhow::anyhow!("gateway_not_connected"))?;
+        let sender = self.transport_runtime().ws_command_sender();
+        let bound = sender.requests_for_connection(connection);
+        let result = crate::rpc::send_json_rpc_request_typed(&bound, method, params, timeout)?;
+        anyhow::ensure!(&self.plugin_command_origin() == origin, "app_catalog_stale");
+        Ok(result)
     }
 }

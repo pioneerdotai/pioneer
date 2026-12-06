@@ -64,6 +64,12 @@ pub(crate) async fn garbage_collection_orphan_mcp_secrets(
                     }
                 }
             }
+            if let Some(reference) = plan
+                .get("registry_secret_snapshot")
+                .and_then(|v| v.as_str())
+            {
+                active_refs.insert(reference.to_owned());
+            }
             for field in ["cleanup_refs", "retained_refs"] {
                 for entry in plan
                     .get(field)
@@ -155,6 +161,7 @@ mod tests {
             store
                 .insert_plugin_installation(&pioneer_crud::PackageRecord {
                     kind: pioneer_crud::PackageKind::Plugin,
+                    app_registry_origin_json: None,
                     app_manifest_json: None,
                     app_localizations_json: None,
                     operation_error_json: None,

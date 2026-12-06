@@ -157,6 +157,9 @@ save = "सहेजें"
 dismiss = "बंद करें"
 
 [desktop_update]
+check_for_updates = "अपडेट की जाँच करें…"
+up_to_date = "आपके पास Pioneer का नवीनतम संस्करण पहले से है"
+check_failed = "अपडेट की जाँच नहीं हो सकी। बाद में फिर से कोशिश करें।"
 ready_title = "अपडेट के लिए रीस्टार्ट करें"
 downloading = "अपडेट डाउनलोड हो रहा है..."
 apply_failed = "अपडेटर शुरू नहीं हो सका: %{error}"

@@ -277,6 +277,40 @@ impl CrudStore {
             .await
     }
 
+    pub async fn finish_plugin_mutation_with_origin(
+        &self,
+        id: &str,
+        revision: i64,
+        state: &str,
+        error: Option<String>,
+        origin: Option<&pioneer_protocol::AppRegistryIdentity>,
+    ) -> Result<()> {
+        self.package_store()
+            .finish_plugin_mutation_with_origin(id, revision, state, error, origin)
+            .await
+    }
+
+    pub async fn commit_registry_activation(
+        &self,
+        id: &str,
+        revision: i64,
+        expected_pending: &str,
+        cleanup: &str,
+        diagnostics: String,
+        origin: &pioneer_protocol::AppRegistryIdentity,
+    ) -> Result<()> {
+        self.package_store()
+            .commit_registry_activation(
+                id,
+                revision,
+                expected_pending,
+                cleanup,
+                diagnostics,
+                origin,
+            )
+            .await
+    }
+
     pub async fn replace_plugin_pending(
         &self,
         id: &str,
@@ -422,6 +456,17 @@ impl CrudStore {
                 upload_id,
                 metadata,
             )
+            .await
+    }
+
+    pub async fn reconcile_app_components(
+        &self,
+        id: &str,
+        revision: i64,
+        links: &[package_component::Model],
+    ) -> Result<()> {
+        self.package_store()
+            .reconcile_app_components(id, revision, links)
             .await
     }
 

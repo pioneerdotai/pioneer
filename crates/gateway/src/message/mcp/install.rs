@@ -81,6 +81,7 @@ impl MessageProcessor {
                 None,
                 params.oauth_redirect_uri.as_deref(),
                 params.oauth_callback_unavailable,
+                false,
             )
             .await
         {
@@ -111,16 +112,18 @@ impl MessageProcessor {
         }
     }
 
-    /// Plugin operations publish native changes before returning to their parent.
-    pub(crate) async fn install_mcp_plan(
+    /// Publish this member's change. The package lifecycle reloads the
+    /// workspace after all members have been applied.
+    pub(crate) async fn install_package_mcp_plan(
         &self,
         request_context: &RequestContext,
         request_id: RequestId,
         workspace_id: &str,
         plan: pioneer_mcp::McpInstallPlan,
-        ownership: Option<&pioneer_crud::PluginOwnershipWrite>,
+        ownership: &pioneer_crud::PluginOwnershipWrite,
         oauth_redirect_uri: Option<&str>,
         oauth_callback_unavailable: bool,
+        preserve_oauth_identity: bool,
     ) -> std::result::Result<McpInstallResponse, JsonRpcErrorResponse> {
         let (response, changed) = self
             .install_mcp_plan_deferred(
@@ -128,12 +131,14 @@ impl MessageProcessor {
                 request_id,
                 workspace_id,
                 plan,
-                ownership,
+                Some(ownership),
                 oauth_redirect_uri,
                 oauth_callback_unavailable,
+                preserve_oauth_identity,
             )
             .await?;
-        self.publish_mcp_changes(workspace_id, changed).await;
+        self.notify_mcp_changed(workspace_id, changed, now_timestamp_secs())
+            .await;
         Ok(response)
     }
 
@@ -148,6 +153,7 @@ impl MessageProcessor {
         ownership: Option<&pioneer_crud::PluginOwnershipWrite>,
         oauth_redirect_uri: Option<&str>,
         oauth_callback_unavailable: bool,
+        preserve_oauth_identity: bool,
     ) -> std::result::Result<(McpInstallResponse, Vec<McpChangedItem>), JsonRpcErrorResponse> {
         let deadline = self.agent_manager.control_operation_deadline();
         let mut owned_id = None;
@@ -243,6 +249,7 @@ impl MessageProcessor {
             native.as_mut(),
             oauth_redirect_uri,
             oauth_callback_unavailable,
+            preserve_oauth_identity,
         );
         let result = work.await;
         match (result, native) {
@@ -285,6 +292,7 @@ impl MessageProcessor {
         mut native: Option<&mut super::super::packages::NativePluginMutation>,
         oauth_redirect_uri: Option<&str>,
         oauth_callback_unavailable: bool,
+        preserve_oauth_identity: bool,
     ) -> std::result::Result<(McpInstallResponse, Vec<McpChangedItem>), JsonRpcErrorResponse> {
         let connection_id = request_context.connection_id();
         let workspace_id = self
@@ -497,19 +505,69 @@ impl MessageProcessor {
                             )
                         })?;
                         if fields.contains("transport") {
-                            installation.transport = current.transport;
+                            installation.transport = current.transport.clone();
                         }
                         if fields.contains("auth") {
-                            installation.auth = current.auth;
+                            installation.auth = current.auth.clone();
                         }
                         if fields.contains("secret_refs") {
-                            installation.secret_refs = current.secret_refs;
+                            installation.secret_refs = current.secret_refs.clone();
                         }
                         if fields.contains("display_name") {
-                            installation.display_name = current.display_name;
+                            installation.display_name = current.display_name.clone();
                         }
                         if fields.contains("required") {
                             installation.required = current.required;
+                        }
+                    }
+                    // OAuth replacement can clear the old account's durable
+                    // credentials. A reversible package activation must keep
+                    // that account usable if a later component fails.
+                    if preserve_oauth_identity
+                        && matches!(current.transport, McpTransportConfig::StreamableHttp { .. })
+                    {
+                        let client_secret = current
+                            .auth
+                            .oauth
+                            .as_ref()
+                            .and_then(|oauth| oauth.client_secret_ref.as_deref());
+                        let changes_oauth = !pioneer_mcp_oauth::McpOAuthService::same_configuration(
+                            &current,
+                            &installation,
+                        ) || item.secrets.iter().any(|secret| {
+                            Some(secret.ref_id.as_str()) == client_secret
+                                && !self
+                                    .gateway_secrets
+                                    .get_mcp_secret(&secret.ref_id)
+                                    .is_ok_and(|current| {
+                                        current.as_deref() == Some(secret.value.as_str())
+                                    })
+                        });
+                        if changes_oauth
+                            && self
+                                .mcp_service
+                                .oauth()
+                                .has_saved_connection(
+                                    row.id.as_deref().expect("owned native MCP installation"),
+                                )
+                                .await
+                                .map_err(|_| {
+                                    mcp_error(
+                                        Some(request_id.clone()),
+                                        INVALID_REQUEST_CODE,
+                                        MCP_ERROR_INTERNAL,
+                                        "native MCP authorization is unavailable",
+                                        json!({}),
+                                    )
+                                })?
+                        {
+                            return Err(mcp_error(
+                                Some(request_id),
+                                INVALID_REQUEST_CODE,
+                                MCP_ERROR_INVALID_REQUEST,
+                                "apps.registry_oauth_identity_change",
+                                json!({}),
+                            ));
                         }
                     }
                 }
@@ -778,19 +836,25 @@ impl MessageProcessor {
             }
             events_written = events_written.saturating_add(1);
 
-            let stale_refs = old_secret_ref_ids
-                .difference(&new_secret_ref_ids)
-                .map(String::as_str);
-            let stale_delete_report = self.gateway_secrets.delete_mcp_secrets(stale_refs);
-            warn_mcp_secret_delete_report("mcp_install_stale_refs", &stale_delete_report);
-            if (ownership.is_some() || native.is_some()) && !stale_delete_report.failed.is_empty() {
-                return Err(mcp_error(
-                    Some(request_id.clone()),
-                    INVALID_REQUEST_CODE,
-                    MCP_ERROR_INTERNAL,
-                    "native MCP secret cleanup requires repair",
-                    json!({}),
-                ));
+            // The App lifecycle retires stale refs after activation commits.
+            // Keep the previous values materialized throughout reversible work.
+            if !preserve_oauth_identity {
+                let stale_refs = old_secret_ref_ids
+                    .difference(&new_secret_ref_ids)
+                    .map(String::as_str);
+                let stale_delete_report = self.gateway_secrets.delete_mcp_secrets(stale_refs);
+                warn_mcp_secret_delete_report("mcp_install_stale_refs", &stale_delete_report);
+                if (ownership.is_some() || native.is_some())
+                    && !stale_delete_report.failed.is_empty()
+                {
+                    return Err(mcp_error(
+                        Some(request_id.clone()),
+                        INVALID_REQUEST_CODE,
+                        MCP_ERROR_INTERNAL,
+                        "native MCP secret cleanup requires repair",
+                        json!({}),
+                    ));
+                }
             }
 
             changed.push(McpChangedItem {

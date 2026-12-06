@@ -104,17 +104,32 @@ impl Render for PluginsSidebar {
             if plugin.state != "removing" {
                 let update_owner = self.owner.clone();
                 let update = plugin.clone();
+                let registry_managed = plugin
+                    .metadata
+                    .app
+                    .as_ref()
+                    .is_some_and(|app| app.registry_managed);
                 actions = actions.child(
                     sidebar_action(
                         "plugin-sidebar-update",
-                        t!("plugins.update").to_string(),
+                        t!(if registry_managed {
+                            "marketplace.store_tab"
+                        } else {
+                            "plugins.update"
+                        })
+                        .to_string(),
                         SidebarIcon::RefreshCw,
                         false,
                         busy || view.applying_update.is_some(),
                         cx,
                     )
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         let _ = update_owner.update(cx, |view, cx| {
+                            if registry_managed {
+                                view.select_plugin(None, cx);
+                                view.open_marketplace(window, cx);
+                                return;
+                            }
                             view.pick_source(
                                 if view.kind == pioneer_client::plugins::PackageKind::App {
                                     SkillUploadTarget::AppUpdatePreview {
@@ -133,7 +148,12 @@ impl Render for PluginsSidebar {
                     }),
                 );
             }
-            if !matches!(plugin.state.as_str(), "installed" | "retained") {
+            if !matches!(plugin.state.as_str(), "installed" | "retained")
+                || plugin
+                    .diagnostics
+                    .iter()
+                    .any(|entry| entry.code == "registry_cleanup_pending")
+            {
                 let resume_owner = self.owner.clone();
                 let resume = plugin.clone();
                 actions = actions.child(

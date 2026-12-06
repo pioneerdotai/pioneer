@@ -35,24 +35,45 @@ pub(crate) struct DesktopUpdateDownload {
 
 pub(crate) enum DesktopUpdateCheckResult {
     Done(DesktopUpdateSnapshot),
+    Cooldown(DesktopUpdateSnapshot),
     Download(DesktopUpdateDownload),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CheckMode {
+    Automatic,
+    Manual,
+}
+
+#[cfg(test)]
+pub(crate) fn synthetic_download() -> DesktopUpdateDownload {
+    DesktopUpdateDownload {
+        runtime_home: PathBuf::from("/synthetic"),
+        checked_at_unix: 0,
+        client: Client::new(),
+        config: DesktopUpdateConfig::from_lookup(|_| None),
+        candidate: crate::updater::platform::DesktopUpdateCandidate {
+            tag: "v99.99.99".into(),
+            version: "99.99.99".into(),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            kind: "macos_app_zip".into(),
+            asset_name: "Pioneer-aarch64.app.zip".into(),
+            sha256: "a".repeat(64),
+            size_bytes: 123,
+        },
+    }
 }
 
 pub(crate) fn run_desktop_update_check(
     config: DesktopUpdateConfig,
     runtime_home: PathBuf,
+    mode: CheckMode,
 ) -> DesktopUpdateCheckResult {
     let checked_at_unix = current_unix_timestamp();
 
-    if let Some(state) = ready_ui_state_from_persisted(runtime_home.as_path(), checked_at_unix) {
-        return DesktopUpdateCheckResult::Done(state);
-    }
-    if !config.force_check {
-        if let Some(state) =
-            recent_failure_ui_state_from_persisted(runtime_home.as_path(), checked_at_unix)
-        {
-            return DesktopUpdateCheckResult::Done(state);
-        }
+    if let Some(result) = cached_check_result(&config, &runtime_home, mode, checked_at_unix) {
+        return result;
     }
 
     let client = match Client::builder()
@@ -102,6 +123,22 @@ pub(crate) fn run_desktop_update_check(
         config,
         candidate,
     })
+}
+
+fn cached_check_result(
+    config: &DesktopUpdateConfig,
+    runtime_home: &Path,
+    mode: CheckMode,
+    checked_at_unix: u64,
+) -> Option<DesktopUpdateCheckResult> {
+    if let Some(state) = ready_ui_state_from_persisted(runtime_home, checked_at_unix) {
+        return Some(DesktopUpdateCheckResult::Done(state));
+    }
+    if matches!(mode, CheckMode::Automatic) && !config.force_check {
+        return recent_failure_ui_state_from_persisted(runtime_home, checked_at_unix)
+            .map(DesktopUpdateCheckResult::Cooldown);
+    }
+    None
 }
 
 pub(crate) fn run_desktop_update_download(
@@ -304,6 +341,30 @@ mod tests {
                 && current_version == "0.25.0"
                 && asset_name == "Pioneer-aarch64.app.zip"
         ));
+    }
+
+    #[test]
+    fn manual_check_bypasses_cached_failure_without_changing_automatic_cooldown() {
+        use super::{
+            CheckMode, DesktopUpdateCheckResult, DesktopUpdateConfig, cached_check_result,
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let failed_at = 1_789_200_000;
+        write_failed_state(home.path(), "release_fetch", failed_at);
+        let mut config = DesktopUpdateConfig::from_lookup(|_| None);
+        assert!(matches!(
+            cached_check_result(&config, home.path(), CheckMode::Automatic, failed_at + 1),
+            Some(DesktopUpdateCheckResult::Cooldown(_))
+        ));
+        assert!(
+            cached_check_result(&config, home.path(), CheckMode::Manual, failed_at + 1).is_none()
+        );
+        config.force_check = true;
+        assert!(
+            cached_check_result(&config, home.path(), CheckMode::Automatic, failed_at + 1)
+                .is_none()
+        );
     }
 
     #[test]
