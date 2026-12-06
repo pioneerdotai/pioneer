@@ -12,7 +12,6 @@ gpui-kit.workspace = true
 alacritty_terminal = "0.26"
 anyhow = "1"
 portable-pty = "0.9"
-ropey = "1"
 parking_lot = "0.13"
 flume = "0.12"
 

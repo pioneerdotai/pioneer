@@ -69,7 +69,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 license = "MIT"
 authors = ["Pioneer Contributors"]
@@ -90,7 +90,6 @@ pioneer-gateway = { path = "crates/gateway" }
 pioneer-hooks = { path = "crates/hooks" }
 pioneer-observability = { path = "crates/observability" }
 pioneer-config = { path = "crates/config" }
-pioneer-desktop = { path = "crates/desktop" }
 pioneer-desktop-foundation = { path = "crates/desktop-foundation" }
 pioneer-desktop-thread = { path = "crates/desktop-thread" }
 pioneer-desktop-administration = { path = "crates/desktop-administration" }
@@ -105,8 +104,6 @@ pioneer-desktop-settings = { path = "crates/desktop-settings" }
 pioneer-desktop-workspaces = { path = "crates/desktop-workspaces" }
 pioneer-desktop-update = { path = "crates/desktop-update" }
 pioneer-desktop-task-notifications = { path = "crates/desktop-task-notifications" }
-pioneer-app-updater = { path = "crates/desktop-updater" }
-pioneer-cli = { path = "crates/cli" }
 pioneer-crud = { path = "crates/crud" }
 pioneer-call-service = { path = "crates/call-service" }
 pioneer-calls = { path = "crates/calls" }
@@ -145,7 +142,7 @@ pioneer-postgres-pools = { path = "crates/postgres-pools" }
 pioneer-promt = { path = "crates/promt" }
 
 # Native skills directory notifications (FSEvents on macOS).
-notify = { version = "=8.2.0", default-features = true }
+notify = { version = "=9.0.0", default-features = true }
 same-file = "=1.0.6"
 async-stream = "0.3"
 
@@ -183,8 +180,8 @@ opentelemetry_sdk = { version = "0.32", default-features = false, features = ["i
 opentelemetry-otlp = { version = "0.32", default-features = false, features = ["internal-logs", "metrics", "trace", "http-proto", "reqwest-blocking-client", "experimental-http-retry"] }
 
 # UI
-gpui-kit = { git = "https://github.com/longbridge/gpui-kit", rev = "af829064d4d4de48dd34d0ea0b389279b8aa4fc4", default-features = false, features = ["gpui-fast"] }
-gpui-webview = { git = "https://github.com/longbridge/gpui-kit", rev = "af829064d4d4de48dd34d0ea0b389279b8aa4fc4", features = ["gpui-fast"] }
+gpui-kit = { git = "https://github.com/longbridge/gpui-kit", default-features = false, features = ["gpui-fast"] }
+gpui-webview = { git = "https://github.com/longbridge/gpui-kit", features = ["gpui-fast"] }
 wry = "0.57.3"
 terminal = { path = "crates/terminal" }
 markdown = "1"
@@ -192,7 +189,6 @@ markdown = "1"
 # Tokenization
 syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes", "default-themes", "regex-onig", "dump-load"] }
 two-face = { version = "=0.5.1", default-features = false, features = ["syntect-onig"] }
-unicode-width = "0.2"
 webbrowser = { version = "1.2", features = ["hardened"] }
 
 # Utils

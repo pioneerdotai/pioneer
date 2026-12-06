@@ -70,7 +70,7 @@ jobs:
       - name: setup-rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.99.0"
+          toolchain: "1.100.1"
 
       - uses: ./.github/actions/prepare-postgres-runtime
         with:
@@ -163,7 +163,7 @@ jobs:
       - name: setup-rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.99.0"
+          toolchain: "1.100.1"
 
       - name: install-linux-build-dependencies
         if: runner.os == 'Linux'
@@ -276,7 +276,7 @@ jobs:
       - name: setup-rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.99.0"
+          toolchain: "1.100.1"
           targets: x86_64-pc-windows-msvc
 
       - uses: ./.github/actions/prepare-postgres-runtime
@@ -379,7 +379,7 @@ jobs:
       - name: setup-rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.99.0"
+          toolchain: "1.100.1"
 
       - name: install-linux-build-dependencies
         if: runner.os == 'Linux'
@@ -490,7 +490,7 @@ jobs:
       - name: setup-rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.99.0"
+          toolchain: "1.100.1"
           targets: x86_64-pc-windows-msvc
 
       - uses: ./.github/actions/prepare-postgres-runtime
@@ -607,7 +607,7 @@ jobs:
       - name: setup-rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.99.0"
+          toolchain: "1.100.1"
 
       - name: install-linux-build-dependencies
         if: runner.os == 'Linux'

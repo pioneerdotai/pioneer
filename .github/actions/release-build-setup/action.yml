@@ -21,7 +21,7 @@ runs:
         echo 'DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer' >> "$GITHUB_ENV"
     - uses: dtolnay/rust-toolchain@stable
       with:
-        toolchain: "1.99.0"
+        toolchain: "1.100.1"
         targets: ${{ inputs.target }}
     - name: configure-native-release-environment
       shell: bash

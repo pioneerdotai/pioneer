@@ -1510,16 +1510,16 @@ pub(crate) fn workspace_navigation_config(
             );
         },
         |builder, window, cx| {
-            window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx))
+            window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx));
         },
         |builder, window, cx| {
-            window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx))
+            window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx));
         },
         |builder, window, cx| {
-            window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx))
+            window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx));
         },
         |builder, window, cx| {
-            window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx))
+            window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx));
         },
     )
 }

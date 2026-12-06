@@ -21,7 +21,7 @@ jobs:
       - name: setup-rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.99.0"
+          toolchain: "1.100.1"
 
       - uses: Swatinem/rust-cache@v2
         with:

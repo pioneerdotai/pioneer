@@ -36,11 +36,10 @@ base64.workspace = true
 tempfile.workspace = true
 zstd.workspace = true
 sea-orm = { workspace = true, features = ["sqlx-postgres", "runtime-tokio-rustls"] }
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 scraper.workspace = true
 webclaw-core.workspace = true
 futures-util.workspace = true
-fff-search = "0.11.0"
+fff-search = { git = "https://github.com/superoskin/fff", branch = "main" }
 globset = "0.4"
 regex = "1"
 regex-syntax = "0.8"
