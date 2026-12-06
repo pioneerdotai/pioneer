@@ -39,6 +39,7 @@ pub(super) async fn route_origin(
         &state.config.gateway.trusted_proxy_peers,
         request.uri(),
         request.headers(),
+        || state.message_processor.relay_app_view_base_url(),
     ) {
         AppHost::Gateway => return next.run(request).await,
         AppHost::Rejected => Err(HttpError::not_found(new_request_id())),

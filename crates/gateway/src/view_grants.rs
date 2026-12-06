@@ -417,15 +417,16 @@ impl Drop for ViewGrantService {
 impl ViewGrantService {
     #[cfg(test)]
     pub(crate) fn new(config: &GatewayArtifactsConfig) -> Result<Arc<Self>, ViewGrantError> {
-        Self::new_with_app_origins(config, None, None)
+        Self::new_with_app_origins(config, None, None, None)
     }
 
     pub(crate) fn new_with_app_origins(
         config: &GatewayArtifactsConfig,
         domain: Option<&str>,
         port: Option<u16>,
+        relay_peer: Option<std::net::IpAddr>,
     ) -> Result<Arc<Self>, ViewGrantError> {
-        let app_origins = crate::app_view_origin::AppViewOrigins::new(domain, port)
+        let app_origins = crate::app_view_origin::AppViewOrigins::new(domain, port, relay_peer)
             .map_err(|_| ViewGrantError::InvalidConfig)?;
         let mut hash_key = [0_u8; 32];
         fill(&mut hash_key);
@@ -447,7 +448,7 @@ impl ViewGrantService {
             config,
             clock,
             hash_key,
-            crate::app_view_origin::AppViewOrigins::new(None, None).unwrap(),
+            crate::app_view_origin::AppViewOrigins::new(None, None, None).unwrap(),
         )
     }
 

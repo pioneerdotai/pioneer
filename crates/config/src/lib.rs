@@ -95,6 +95,9 @@ pub struct GatewayConfig {
     /// Dedicated wildcard HTTPS DNS zone for managed App Views.
     #[serde(default)]
     pub app_view_domain: Option<String>,
+    /// Dedicated App Views on the managed Pioneer Relay.
+    #[serde(default)]
+    pub relay_app_views: bool,
     #[serde(default = "default_gateway_keepawake")]
     pub keepawake: bool,
     #[serde(default)]

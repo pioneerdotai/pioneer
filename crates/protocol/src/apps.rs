@@ -326,6 +326,76 @@ pub fn app_view_host_label(id: &str) -> Option<String> {
     }
 }
 
+pub const RELAY_APP_VIEW_DOMAIN: &str = "apps.getpioneer.dev";
+
+/// The public Relay control URL identifies the tunnel. Keep its separator
+/// unambiguous and leave room for every 21-byte installation ID (34 base32 characters).
+pub fn relay_app_view_gateway_label(url: &url::Url) -> Option<&str> {
+    let label = url.host_str()?.strip_suffix(".getpioneer.dev")?;
+    (url.scheme() == "https" && url.port().is_none() && valid_relay_gateway_label(label))
+        .then_some(label)
+}
+
+fn valid_relay_gateway_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 27
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && !label.contains("--")
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// The namespace reserved for Relay App View authorities.
+pub fn relay_app_view_host_parts(host: &str) -> Option<(&str, &str)> {
+    let label = host
+        .strip_suffix(RELAY_APP_VIEW_DOMAIN)?
+        .strip_suffix('.')?;
+    let (gateway, installation) = label.split_once("--")?;
+    (label.len() <= 63
+        && valid_relay_gateway_label(gateway)
+        && installation.len() >= 2
+        && installation
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)))
+    .then_some((gateway, installation))
+}
+
+/// Build the app authority from the verified control URL and full installation ID.
+/// DNS case folding applies to the encoding, never to the ID itself.
+pub fn relay_app_view_host(gateway: &url::Url, app_id: &str) -> Option<String> {
+    let gateway_label = relay_app_view_gateway_label(gateway)?;
+    let installation_label = relay_installation_label(app_id)?;
+    (gateway_label.len() + 2 + installation_label.len() <= 63)
+        .then(|| format!("{gateway_label}--{installation_label}.{RELAY_APP_VIEW_DOMAIN}"))
+}
+
+pub fn relay_app_view_installation_id(gateway: &url::Url, host: &str) -> Option<String> {
+    let (gateway_label, installation_label) = relay_app_view_host_parts(host)?;
+    if gateway_label != relay_app_view_gateway_label(gateway)? {
+        return None;
+    }
+    let bytes = data_encoding::BASE32_NOPAD
+        .decode(installation_label.to_ascii_uppercase().as_bytes())
+        .ok()?;
+    let id = String::from_utf8(bytes).ok()?;
+    (relay_installation_label(&id).as_deref() == Some(installation_label)).then_some(id)
+}
+
+fn relay_installation_label(id: &str) -> Option<String> {
+    (!id.is_empty()
+        && id.len() <= 37
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    .then(|| {
+        data_encoding::BASE32_NOPAD
+            .encode(id.as_bytes())
+            .to_ascii_lowercase()
+    })
+}
+
 /// The Gateway-owned entry point on a dedicated app origin.
 pub const APP_VIEW_BOOTSTRAP_PATH: &str = "/_pioneer/view-bootstrap/";
 
@@ -341,6 +411,9 @@ pub struct AppViewParams {
     /// Omit for clients that only support the legacy path-based view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_origin: Option<bool>,
+    /// Prefer the dedicated Relay origin, with the configured HTTPS origin as fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_origin: Option<bool>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct AppViewBootstrap {
@@ -486,4 +559,40 @@ pub struct AppsCatalogInstallParams {
     pub target: Option<AppPreviewTarget>,
     #[serde(default)]
     pub confirm_component_changes: bool,
+}
+
+#[cfg(test)]
+mod relay_app_view_tests {
+    use super::*;
+
+    #[test]
+    fn relay_host_round_trips_case_and_components_within_one_dns_label() {
+        let gateway =
+            url::Url::parse(&format!("https://{}.getpioneer.dev", "g".repeat(27))).unwrap();
+        let other_gateway = url::Url::parse("https://other.getpioneer.dev").unwrap();
+        let id = "Ab12z-Cd_34EfGh56IjKl";
+        assert_eq!(id.len(), 21);
+        let host = relay_app_view_host(&gateway, id).unwrap();
+        assert_eq!(host.split('.').next().unwrap().len(), 63);
+        assert_eq!(
+            relay_app_view_installation_id(&gateway, &host).as_deref(),
+            Some(id)
+        );
+        assert_ne!(
+            relay_app_view_host(&gateway, &id.to_ascii_lowercase()).as_deref(),
+            Some(host.as_str())
+        );
+        assert!(relay_app_view_installation_id(&other_gateway, &host).is_none());
+        assert!(relay_app_view_installation_id(&gateway, &host.to_ascii_uppercase()).is_none());
+        assert!(relay_app_view_host(&gateway, &format!("{id}a")).is_none());
+        for control in [
+            "https://a--b.getpioneer.dev",
+            "https://a.b.getpioneer.dev",
+            "https://a.getpioneer.dev:8443",
+            "https://a.getpioneer.dev.example",
+            "http://a.getpioneer.dev",
+        ] {
+            assert!(relay_app_view_host(&url::Url::parse(control).unwrap(), id).is_none());
+        }
+    }
 }

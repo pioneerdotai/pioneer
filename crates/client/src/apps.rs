@@ -519,22 +519,30 @@ impl crate::core::ClientCore {
             app_id: app.into(),
             opening_id: None,
             local_origin: None,
+            relay_origin: None,
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         let mut wait = trace.stage("client.open_view_wait");
         let mut last_state = None;
         let mut polls = 0;
-        let local = self.active_gateway_endpoint().is_some_and(|endpoint| {
+        let endpoint = self.active_gateway_endpoint();
+        let local = endpoint.as_ref().is_some_and(|endpoint| {
             endpoint.kind == crate::gateway::types::GatewayEndpointKind::Local
         });
+        let relay = !local
+            && remote_origin_supported
+            && endpoint
+                .and_then(|endpoint| url::Url::parse(endpoint.gateway_base_url.as_str()).ok())
+                .is_some_and(|url| pioneer_protocol::relay_app_view_gateway_label(&url).is_some());
         let mut open_params = pioneer_protocol::AppViewParams {
             opening_id: Some(ticket),
             local_origin: (if local {
                 local_origin_supported
             } else {
-                remote_origin_supported
+                remote_origin_supported && !relay
             })
             .then_some(local),
+            relay_origin: relay.then_some(true),
             ..params.clone()
         };
         let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
@@ -591,7 +599,8 @@ impl crate::core::ClientCore {
                             .and_then(|response| response.machine_code())
                             == Some("apps.not_ready") => {}
                     Err(error)
-                        if open_params.local_origin.is_some()
+                        if (open_params.local_origin.is_some()
+                            || open_params.relay_origin.is_some())
                             && matches!(
                                 crate::rpc::json_rpc_response_error(&error),
                                 Some(crate::rpc::JsonRpcResponseError::Server {
@@ -602,7 +611,7 @@ impl crate::core::ClientCore {
                             ) =>
                     {
                         // A legacy Gateway rejects the new field before minting.
-                        open_params.local_origin = None;
+                        retry_without_app_origin_field(&mut open_params);
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -674,7 +683,14 @@ impl crate::core::ClientCore {
                 endpoint.kind == crate::gateway::types::GatewayEndpointKind::Local
                     && endpoint.gateway_base_url == access.gateway_base_url
             });
-            view_publication(&access.gateway_base_url, local, app, &bootstrap)
+            view_publication(
+                &access.gateway_base_url,
+                local,
+                open_params.local_origin,
+                open_params.relay_origin == Some(true),
+                app,
+                &bootstrap,
+            )
         })();
         presentation.result(&publication);
         match publication {
@@ -697,9 +713,17 @@ impl crate::core::ClientCore {
     }
 }
 
+fn retry_without_app_origin_field(params: &mut pioneer_protocol::AppViewParams) {
+    // Relay requests omit local_origin so #343 rejects the unknown Relay
+    // field before minting. Retry its existing HTTPS request before the iframe.
+    params.local_origin = (params.relay_origin.take() == Some(true)).then_some(false);
+}
+
 fn view_publication(
     gateway: &crate::gateway::endpoint::GatewayBaseUrl,
     local_gateway: bool,
+    local_origin_requested: Option<bool>,
+    relay_origin_requested: bool,
     app: &str,
     bootstrap: &pioneer_protocol::AppViewBootstrap,
 ) -> anyhow::Result<AppViewPublication> {
@@ -725,8 +749,33 @@ fn view_publication(
     };
     if let Some(origin_url) = &bootstrap.origin_url {
         let url = url::Url::parse(origin_url.expose_secret())?;
-        let label = pioneer_protocol::app_view_host_label(app)
-            .ok_or_else(|| anyhow::anyhow!("app_view_invalid_url"))?;
+        let relay_host = url
+            .host_str()
+            .and_then(pioneer_protocol::relay_app_view_host_parts)
+            .is_some();
+        let valid_host = if relay_host {
+            relay_origin_requested
+                && !local_gateway
+                && url.scheme() == "https"
+                && url.port().is_none()
+                && pioneer_protocol::relay_app_view_host(&gateway_url, app)
+                    .is_some_and(|host| url.host_str() == Some(host.as_str()))
+        } else {
+            (local_origin_requested == Some(local_gateway)
+                || (relay_origin_requested && !local_gateway))
+                && matches!(url.host(), Some(url::Host::Domain(host)) if host.split_once('.')
+                .is_some_and(|(first, suffix)| {
+                    pioneer_protocol::app_view_host_label(app).as_deref() == Some(first)
+                        && if local_gateway {
+                            suffix == "localhost" && url.scheme() == "http" && loopback(&gateway_url)
+                                && url.port_or_known_default() == gateway_url.port_or_known_default()
+                        } else {
+                            suffix.contains('.') && !suffix.ends_with(".localhost")
+                                && url.scheme() == "https" && url.port().is_none()
+                                && url.origin() != gateway_url.origin()
+                        }
+                }))
+        };
         anyhow::ensure!(
             !bootstrap.development
                 && bootstrap.dev_url.is_none()
@@ -738,15 +787,7 @@ fn view_publication(
                     .path()
                     .strip_prefix(pioneer_protocol::APP_VIEW_BOOTSTRAP_PATH)
                     == Some(token)
-                && matches!(url.host(), Some(url::Host::Domain(host)) if host.split_once('.')
-                .is_some_and(|(first, suffix)| first == label && if local_gateway {
-                    suffix == "localhost" && url.scheme() == "http" && loopback(&gateway_url)
-                        && url.port_or_known_default() == gateway_url.port_or_known_default()
-                } else {
-                    suffix.contains('.') && !suffix.ends_with(".localhost")
-                        && url.scheme() == "https" && url.port().is_none()
-                        && url.origin() != gateway_url.origin()
-                })),
+                && valid_host,
             "app_view_invalid_url"
         );
         let root = format!("{}/", url.origin().ascii_serialization());
@@ -873,14 +914,106 @@ mod view_tests {
             pioneer_protocol::APP_VIEW_BOOTSTRAP_PATH,
             "A".repeat(43),
         )));
-        let publication = view_publication(&gateway, false, "app", &response).unwrap();
+        let publication =
+            view_publication(&gateway, false, Some(false), false, "app", &response).unwrap();
         assert!(publication.direct());
         assert_eq!(
             publication.base_url.unwrap().expose_secret(),
             "https://app.apps.example/"
         );
-        assert!(view_publication(&gateway, false, "other", &response).is_err());
-        assert!(view_publication(&gateway, true, "app", &response).is_err());
+        assert!(view_publication(&gateway, false, Some(false), false, "other", &response).is_err());
+        assert!(view_publication(&gateway, true, Some(true), false, "app", &response).is_err());
+    }
+
+    #[test]
+    fn relay_request_preserves_configured_https_and_retries_the_old_rpc_shape() {
+        let gateway = crate::gateway::endpoint::GatewayBaseUrl::parse_presentation(
+            "https://my-relay.getpioneer.dev",
+        )
+        .unwrap();
+        let mut params = pioneer_protocol::AppViewParams {
+            workspace_id: "ws".into(),
+            app_id: "app".into(),
+            opening_id: Some(19),
+            local_origin: None,
+            relay_origin: Some(true),
+        };
+        let request = serde_json::to_value(&params).unwrap();
+        assert_eq!(request["relay_origin"], true);
+        assert!(request.get("local_origin").is_none());
+
+        let mut response = bootstrap();
+        response.development = false;
+        response.dev_url = None;
+        for host in ["app.apps.getpioneer.dev", "app.legacy.apps.getpioneer.dev"] {
+            response.origin_url = Some(pioneer_protocol::AuthSecretString::new(format!(
+                "https://{host}{}{}",
+                pioneer_protocol::APP_VIEW_BOOTSTRAP_PATH,
+                "A".repeat(43),
+            )));
+            assert!(
+                view_publication(&gateway, false, None, true, "app", &response)
+                    .unwrap()
+                    .direct()
+            );
+            assert!(
+                view_publication(&gateway, false, Some(false), false, "app", &response)
+                    .unwrap()
+                    .direct()
+            );
+            assert!(view_publication(&gateway, false, None, false, "app", &response).is_err());
+        }
+        retry_without_app_origin_field(&mut params);
+        let request = serde_json::to_value(&params).unwrap();
+        assert_eq!(request["local_origin"], false);
+        assert!(request.get("relay_origin").is_none());
+        assert_eq!(params.opening_id, Some(19));
+        retry_without_app_origin_field(&mut params);
+        assert!(params.local_origin.is_none());
+        assert!(params.relay_origin.is_none());
+    }
+
+    #[test]
+    fn relay_publication_is_bound_to_the_gateway_and_installation() {
+        let gateway = crate::gateway::endpoint::GatewayBaseUrl::parse_presentation(
+            "https://my-relay.getpioneer.dev",
+        )
+        .unwrap();
+        let other = crate::gateway::endpoint::GatewayBaseUrl::parse_presentation(
+            "https://other.getpioneer.dev",
+        )
+        .unwrap();
+        let mut response = bootstrap();
+        response.development = false;
+        response.dev_url = None;
+        let host = pioneer_protocol::relay_app_view_host(
+            &url::Url::parse(gateway.as_str()).unwrap(),
+            "App",
+        )
+        .unwrap();
+        response.origin_url = Some(pioneer_protocol::AuthSecretString::new(format!(
+            "https://{host}{}{}",
+            pioneer_protocol::APP_VIEW_BOOTSTRAP_PATH,
+            "A".repeat(43),
+        )));
+        let direct = view_publication(&gateway, false, None, true, "App", &response).unwrap();
+        assert_eq!(
+            direct.base_url.unwrap().expose_secret(),
+            format!("https://{host}/")
+        );
+        assert!(view_publication(&gateway, false, None, true, "app", &response).is_err());
+        assert!(view_publication(&other, false, None, true, "App", &response).is_err());
+        assert!(view_publication(&gateway, false, Some(false), false, "App", &response).is_err());
+        response.origin_url = None;
+        let fallback = view_publication(&gateway, false, None, true, "App", &response).unwrap();
+        assert!(!fallback.direct());
+        assert!(
+            fallback
+                .base_url
+                .unwrap()
+                .expose_secret()
+                .starts_with("https://my-relay.getpioneer.dev/storage/app-views/",)
+        );
     }
 
     #[test]
@@ -889,7 +1022,7 @@ mod view_tests {
             crate::gateway::endpoint::GatewayBaseUrl::parse_presentation("http://127.0.0.1:17878")
                 .unwrap();
         let mut bootstrap = bootstrap();
-        let first = view_publication(&gateway, true, "app", &bootstrap).unwrap();
+        let first = view_publication(&gateway, true, Some(true), false, "app", &bootstrap).unwrap();
         assert_eq!(
             first.url.as_ref().unwrap().expose_secret(),
             "http://localhost:3000"
@@ -901,14 +1034,16 @@ mod view_tests {
             "/storage/app-views/{}/",
             "B".repeat(43)
         ));
-        let second = view_publication(&gateway, true, "app", &bootstrap).unwrap();
+        let second =
+            view_publication(&gateway, true, Some(true), false, "app", &bootstrap).unwrap();
         assert_eq!(first.url, second.url);
         assert_ne!(first.base_url, second.base_url);
         // Installed Apps continue using the Gateway capability, including its
         // base prefix, even when the Gateway registry entry is remote.
         bootstrap.development = false;
         bootstrap.dev_url = None;
-        let release = view_publication(&gateway, false, "app", &bootstrap).unwrap();
+        let release =
+            view_publication(&gateway, false, Some(false), false, "app", &bootstrap).unwrap();
         assert!(
             release
                 .url
@@ -927,8 +1062,8 @@ mod view_tests {
         let remote =
             crate::gateway::endpoint::GatewayBaseUrl::parse_presentation("https://gateway.example")
                 .unwrap();
-        assert!(view_publication(&local, false, "app", &bootstrap()).is_err());
-        assert!(view_publication(&remote, true, "app", &bootstrap()).is_err());
+        assert!(view_publication(&local, false, Some(false), false, "app", &bootstrap()).is_err());
+        assert!(view_publication(&remote, true, Some(true), false, "app", &bootstrap()).is_err());
         for url in [
             None,
             Some("http://localhost:17878"),
@@ -939,7 +1074,7 @@ mod view_tests {
         ] {
             let mut bootstrap = bootstrap();
             bootstrap.dev_url = url.map(str::to_owned);
-            assert!(view_publication(&local, true, "app", &bootstrap).is_err());
+            assert!(view_publication(&local, true, Some(true), false, "app", &bootstrap).is_err());
         }
     }
 
@@ -965,7 +1100,15 @@ mod view_tests {
                     workspace: "workspace".into(),
                     app: "dev-app".into(),
                     epoch: core.provider_runtime_epoch(),
-                    publication: view_publication(&gateway, true, "app", &bootstrap()).unwrap(),
+                    publication: view_publication(
+                        &gateway,
+                        true,
+                        Some(true),
+                        false,
+                        "app",
+                        &bootstrap(),
+                    )
+                    .unwrap(),
                 },
             );
             let mut event = pioneer_protocol::AppsChangedNotification {

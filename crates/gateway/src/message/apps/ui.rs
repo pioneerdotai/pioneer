@@ -9,6 +9,13 @@ use pioneer_observability::{
     scenario::{Correlation, Outcome},
 };
 impl MessageProcessor {
+    pub(crate) fn relay_app_view_base_url(&self) -> Option<pioneer_protocol::GatewayBaseUrl> {
+        let status = self.remote_access_supervisor.as_ref()?.status_snapshot();
+        (status.state == pioneer_protocol::GatewayRemoteAccessState::Connected)
+            .then_some(status.public_base_url)
+            .flatten()
+    }
+
     pub(crate) fn app_view_local_port(&self) -> Option<u16> {
         self.gateway_listen_addr
             .read()
@@ -68,16 +75,22 @@ impl MessageProcessor {
     }
     pub(super) async fn app_open_view(&self, context: &RequestContext, request: JsonRpcRequest) {
         let id = request.id;
-        let origin_requested = request
-            .params
-            .as_ref()
-            .and_then(|params| params.get("local_origin"))
-            .and_then(serde_json::Value::as_bool)
-            .is_some();
+        let origin_requested = request.params.as_ref().is_some_and(|params| {
+            ["local_origin", "relay_origin"].iter().any(|field| {
+                params
+                    .get(*field)
+                    .and_then(serde_json::Value::as_bool)
+                    .is_some()
+            })
+        });
         let trace = AppTrace::start("gateway.open_view");
         let result: Result<pioneer_protocol::AppViewBootstrap> = async {
             let params: pioneer_protocol::AppViewParams =
                 serde_json::from_value(request.params.context("apps.invalid_request")?)?;
+            anyhow::ensure!(
+                params.relay_origin != Some(true) || params.local_origin.is_none(),
+                "apps.invalid_request"
+            );
             let find_parent = || async {
                 self.crud_store
                     .find_package_installation(&params.app_id)
@@ -187,6 +200,10 @@ impl MessageProcessor {
             };
             let origin = if development {
                 None
+            } else if params.relay_origin == Some(true) {
+                self.relay_app_view_base_url()
+                    .and_then(|base| service.app_origins.relay_origin(&base, &parent.id))
+                    .or_else(|| service.app_origins.origin(&parent.id, false))
             } else {
                 params
                     .local_origin
