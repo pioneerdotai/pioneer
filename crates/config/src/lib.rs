@@ -92,6 +92,9 @@ pub struct GatewayConfig {
     pub outbound: GatewayOutboundConfig,
     #[serde(default)]
     pub trusted_proxy_peers: Vec<IpAddr>,
+    /// Dedicated wildcard HTTPS DNS zone for managed App Views.
+    #[serde(default)]
+    pub app_view_domain: Option<String>,
     #[serde(default = "default_gateway_keepawake")]
     pub keepawake: bool,
     #[serde(default)]

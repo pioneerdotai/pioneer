@@ -16,6 +16,8 @@ pub enum PluginShellRequest {
     AppViewOpen {
         workspace_id: String,
         app_id: String,
+        #[serde(default)]
+        isolated_webview: bool,
     },
     AppViewPoll {
         ticket: u64,
@@ -387,10 +389,11 @@ pub(crate) fn execute(
         PluginShellRequest::AppViewOpen {
             workspace_id,
             app_id,
+            isolated_webview,
         } => {
             let ticket = runtime
                 .core
-                .begin_app_view(workspace_id, app_id)
+                .begin_app_view_with_origins(workspace_id, app_id, false, isolated_webview)
                 .map_err(|_| "app_view_unavailable".to_owned())?;
             Ok(PluginShellResponse {
                 view_ticket: Some(ticket),

@@ -47,6 +47,7 @@ pub struct AppView {
     locale_lang: String,
     _theme: Subscription,
     document_loaded: Arc<std::sync::atomic::AtomicBool>,
+    document_binding: Arc<std::sync::Mutex<view_bridge::DocumentBinding>>,
     page_ready: bool,
     host_requests: Option<Task<()>>,
     pending_thread_lookups: usize,
@@ -84,7 +85,12 @@ impl AppView {
         let setup = opening.stage("desktop.open_app_setup");
         let result = setup.correlation().run(|| {
             let storage = tempfile::tempdir()?;
-            let ticket = client.begin_app_view(workspace, app)?;
+            let ticket = client.begin_app_view_with_origins(
+                workspace,
+                app,
+                local_origin_supported(),
+                true,
+            )?;
             Ok::<_, anyhow::Error>((storage, ticket))
         });
         setup.result(&result);
@@ -138,6 +144,7 @@ impl AppView {
                 locale_lang: rust_i18n::locale().to_string(),
                 _theme: theme_subscription,
                 document_loaded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                document_binding: Default::default(),
                 page_ready: false,
                 host_requests: None,
                 pending_thread_lookups: 0,
@@ -239,6 +246,12 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.webview.is_none()
+            || !request.is_current(&self.document_binding.lock().unwrap())
+            || self.client.app_view_context_source(self.ticket).is_none()
+        {
+            return;
+        }
         let lookup = if lookup.is_none()
             && let Some((authorization, task)) = self.lookup_floating_thread(&request, cx)
         {
@@ -299,8 +312,7 @@ impl AppView {
                     )
                 })();
                 if let (Some(view), Some(publication)) = (&self.webview, &self.publication) {
-                    let response =
-                        request.floating_thread_response(publication.development, result);
+                    let response = request.floating_thread_response(publication.direct(), result);
                     let _ = view.read(cx).evaluate_script(&response);
                 }
                 return;
@@ -312,12 +324,12 @@ impl AppView {
             }
         }
         if let Some(view) = &self.webview {
-            let development = self
+            let direct = self
                 .publication
                 .as_ref()
                 .expect("ready publication")
-                .development;
-            if let Some(response) = request.response(development) {
+                .direct();
+            if let Some(response) = request.response(direct) {
                 let _ = view.read(cx).evaluate_script(&response);
             }
         }
@@ -327,8 +339,8 @@ impl AppView {
             let view = view.read(cx);
             apply_native_theme(view, cx);
             let publication = self.publication.as_ref().expect("ready publication");
-            let script = if publication.development {
-                dev_theme_script(
+            let script = if publication.direct() {
+                direct_theme_script(
                     &self.theme_snapshot,
                     publication.url.as_ref().expect("ready URL").expose_secret(),
                 )
@@ -341,15 +353,15 @@ impl AppView {
     fn apply_locale(&self, cx: &App) {
         if let Some(view) = &self.webview {
             let publication = self.publication.as_ref().expect("ready publication");
-            let dev_origin = publication.development.then(|| {
+            let direct_origin = publication.direct().then(|| {
                 url::Url::parse(publication.url.as_ref().expect("ready URL").expose_secret())
-                    .expect("valid dev URL")
+                    .expect("valid direct App View URL")
                     .origin()
                     .ascii_serialization()
             });
             let _ = view
                 .read(cx)
-                .evaluate_script(&locale_script(&self.locale_lang, dev_origin.as_deref()));
+                .evaluate_script(&locale_script(&self.locale_lang, direct_origin.as_deref()));
         }
     }
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -374,7 +386,9 @@ impl AppView {
         }
         if self.publication.as_ref().is_none_or(|p| p.state != "ready") {
             self.hide(cx);
-            self.webview.take();
+            if self.webview.take().is_some() {
+                self.document_binding.lock().unwrap().invalidate();
+            }
             self.page_ready = false;
             if let Some(mut wait) = self.render_wait.take() {
                 wait.finish(Outcome::Failed);
@@ -411,7 +425,7 @@ impl AppView {
                 let page = app_page(
                     &url,
                     publication.base_url.as_ref().map(|u| u.expose_secret()),
-                    publication.development,
+                    publication.direct(),
                     &t!("apps.view_title").to_string(),
                     &self.theme_snapshot,
                 );
@@ -429,21 +443,31 @@ impl AppView {
                         trace.finish(Outcome::Confirmed);
                     }
                     let document_loaded = self.document_loaded.clone();
+                    let document_binding = self.document_binding.clone();
                     let builder = page
                         .configure(
                             wry::WebViewBuilder::new_with_web_context(context),
                             publication.development,
                         )
                         .with_background_color(native_background(cx))
-                        .with_on_page_load_handler(move |event, _| {
-                            if matches!(event, wry::PageLoadEvent::Finished) {
+                        .with_on_page_load_handler(move |event, _| match event {
+                            wry::PageLoadEvent::Started => {
+                                document_binding.lock().unwrap().begin_document();
+                                document_loaded.store(false, std::sync::atomic::Ordering::Release);
+                            }
+                            wry::PageLoadEvent::Finished => {
                                 document_loaded.store(true, std::sync::atomic::Ordering::Release);
                             }
                         });
                     let bridge_trace = build
                         .as_ref()
                         .map(|trace| trace.stage("desktop.webview_bridge"));
-                    let bridge = view_bridge::install(builder, publication.development, &url);
+                    let bridge = view_bridge::install(
+                        builder,
+                        publication.direct(),
+                        &url,
+                        self.document_binding.clone(),
+                    );
                     if let Some(trace) = bridge_trace {
                         trace.result(&bridge);
                     }
@@ -474,14 +498,11 @@ impl AppView {
                         self.webview = Some(cx.new(|_| view));
                         self.host_requests = Some(cx.spawn_in(window, async move |owner, cx| {
                             while let Some(request) = host_requests.recv().await {
-                                let closing =
-                                    matches!(request.command(), view_bridge::Command::Close);
                                 if owner
                                     .update_in(cx, |view, window, cx| {
                                         view.handle_view_request(request, None, window, cx);
                                     })
                                     .is_err()
-                                    || closing
                                 {
                                     break;
                                 }
@@ -503,6 +524,17 @@ impl AppView {
         let loaded = self
             .document_loaded
             .swap(false, std::sync::atomic::Ordering::AcqRel);
+        if let Some(view) = &self.webview
+            && self
+                .publication
+                .as_ref()
+                .is_some_and(|publication| publication.direct())
+        {
+            let script = self.document_binding.lock().unwrap().challenge_script();
+            if let Some(script) = script {
+                let _ = view.read(cx).evaluate_script(&script);
+            }
+        }
         if loaded {
             self.page_ready = true;
             self.apply_theme(cx);
@@ -637,6 +669,20 @@ fn theme_snapshot(cx: &App) -> serde_json::Value {
     snapshot
 }
 
+fn local_origin_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // macOS resolves *.localhost to loopback starting in Tahoe.
+        sysinfo::System::os_version()
+            .and_then(|version| version.split('.').next()?.parse::<u32>().ok())
+            .is_some_and(|major| major >= 26)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
 enum AppDocument {
     Url(String),
     Html(String),
@@ -677,22 +723,33 @@ impl AppPage {
 fn app_page(
     url: &str,
     prefix: Option<&str>,
-    development: bool,
+    direct: bool,
     title: &str,
     palette: &serde_json::Value,
 ) -> anyhow::Result<AppPage> {
-    let (document, navigate, theme_script): (_, Box<dyn Fn(String) -> bool>, _) = if development {
+    let (document, navigate, theme_script): (_, Box<dyn Fn(String) -> bool>, _) = if direct {
         let parsed = url::Url::parse(url)?;
         anyhow::ensure!(
-            parsed.scheme() == "http" && parsed.host().is_some(),
-            "invalid dev URL"
+            matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some(),
+            "invalid direct App View URL"
         );
         let origin = parsed.origin();
+        let initial_url = parsed.clone();
+        let managed = parsed
+            .path()
+            .starts_with(pioneer_client::apps::APP_VIEW_BOOTSTRAP_PATH);
         // Top-level navigation stays on this origin. Subresources, fetch and
         // WebSockets use the browser's ordinary policies, without interception.
         let navigate = Box::new(move |candidate: String| {
             url::Url::parse(&candidate).is_ok_and(|next| {
-                next.origin() == origin && next.username().is_empty() && next.password().is_none()
+                next.origin() == origin
+                    && next.username().is_empty()
+                    && next.password().is_none()
+                    && (!managed
+                        || !next
+                            .path()
+                            .starts_with(pioneer_client::apps::APP_VIEW_BOOTSTRAP_PATH)
+                        || next == initial_url)
             })
         });
         let base = prefix.ok_or_else(|| anyhow::anyhow!("missing App view prefix"))?;
@@ -700,7 +757,7 @@ fn app_page(
         let base = serde_json::to_string(base)?;
         let script = format!(
             r#"if(window.top===window&&location.origin==={origin})Object.defineProperty(window,"__pioneerAppBaseUrl",{{value:{base}}});{}"#,
-            dev_theme_script(palette, url)
+            direct_theme_script(palette, url)
         );
         (AppDocument::Url(url.to_owned()), navigate, script)
     } else {
@@ -718,7 +775,7 @@ fn app_page(
     // Seed exact host surface colors before either the dev page or the
     // sandboxed installed App can paint its SSR/loading surface.
     let origin = url::Url::parse(url)?.origin().ascii_serialization();
-    let locale_script = locale_script(&rust_i18n::locale(), development.then_some(origin.as_str()));
+    let locale_script = locale_script(&rust_i18n::locale(), direct.then_some(origin.as_str()));
     let surface_script = include_str!("theme_surface.js")
         .replace("__PIONEER_ORIGIN__", &serde_json::to_string(&origin)?)
         .replace("__PIONEER_THEME__", &palette.to_string());
@@ -740,10 +797,10 @@ fn locale_script(lang: &str, dev_origin: Option<&str>) -> String {
         .replace("__LOCALE_MESSAGE__", &message.to_string())
 }
 
-fn dev_theme_script(palette: &serde_json::Value, url: &str) -> String {
+fn direct_theme_script(palette: &serde_json::Value, url: &str) -> String {
     let origin = serde_json::to_string(
         &url::Url::parse(url)
-            .expect("validated dev URL")
+            .expect("validated direct App View URL")
             .origin()
             .ascii_serialization(),
     )
@@ -840,6 +897,28 @@ mod tests {
         ] {
             assert!(!navigate(url.into()), "{url}");
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn managed_origin_uses_direct_navigation_and_limits_the_bootstrap_url() {
+        let base = "https://app-a.apps.example/";
+        let entry = format!(
+            "https://app-a.apps.example{}{}",
+            pioneer_client::apps::APP_VIEW_BOOTSTRAP_PATH,
+            "A".repeat(43)
+        );
+        let page = app_page(&entry, Some(base), true, "App", &palette()).unwrap();
+        assert!(matches!(page.document, AppDocument::Url(url) if url == entry));
+        assert!(page.theme_script.contains(base));
+        assert!((page.navigate)(entry.clone()));
+        assert!((page.navigate)(format!("{base}settings")));
+        assert!(!(page.navigate)(
+            entry.replace(&"A".repeat(43), &"B".repeat(43))
+        ));
+        assert!(!(page.navigate)(
+            "https://app-b.apps.example/settings".into()
+        ));
+        assert!(!(page.navigate)("about:blank".into()));
     }
 
     #[::core::prelude::v1::test]

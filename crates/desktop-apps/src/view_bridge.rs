@@ -1,9 +1,57 @@
 //! View-scoped presentation requests; never a Gateway or general native RPC bridge.
 use super::AppPlacement;
+use std::{
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
 use tokio::sync::mpsc::{Receiver, channel};
+
+/// Native issues a fresh challenge once the main document commits.
+#[derive(Default)]
+pub(super) struct DocumentBinding {
+    epoch: u64,
+    committed: bool,
+    challenge: Option<String>,
+}
+
+impl DocumentBinding {
+    pub(super) fn invalidate(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.committed = false;
+        self.challenge = None;
+    }
+
+    pub(super) fn begin_document(&mut self) {
+        self.invalidate();
+        self.committed = true;
+    }
+
+    pub(super) fn challenge_script(&mut self) -> Option<String> {
+        if !self.committed || self.challenge.is_some() {
+            return None;
+        }
+        let challenge = format!("{:032x}", rand::random::<u128>());
+        let encoded = serde_json::json!({"challenge": challenge, "epoch": self.epoch});
+        self.challenge = Some(challenge);
+        Some(format!(
+            "(()=>{{const bind=document[Symbol.for('pioneer.view.bind')], key=Symbol.for('pioneer.view.pendingBinding'), value={encoded};if(bind)bind(value);else if(!document[key]||value.epoch>document[key].epoch)document[key]=value;}})()"
+        ))
+    }
+
+    fn authenticate(&self, challenge: Option<&str>) -> Option<u64> {
+        self.challenge
+            .as_deref()
+            .filter(|expected| Some(*expected) == challenge)
+            .map(|_| self.epoch)
+    }
+}
 
 pub(super) struct Request {
     id: String,
+    document: Option<String>,
+    epoch: u64,
+    challenge: Option<String>,
+    expires_at_ms: Option<u64>,
     command: Command,
 }
 pub(super) enum Command {
@@ -15,7 +63,20 @@ impl Request {
     pub(super) fn command(&self) -> &Command {
         &self.command
     }
-    pub(super) fn response(&self, development: bool) -> Option<String> {
+    pub(super) fn is_current(&self, binding: &DocumentBinding) -> bool {
+        self.epoch == binding.epoch
+            && self
+                .challenge
+                .as_ref()
+                .is_none_or(|challenge| binding.authenticate(Some(challenge)) == Some(self.epoch))
+            && self.expires_at_ms.is_none_or(|expires| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .is_ok_and(|now| now.as_millis() < u128::from(expires))
+            })
+    }
+
+    pub(super) fn response(&self, direct: bool) -> Option<String> {
         let Command::SetPlacement(placement) = &self.command else {
             return None;
         };
@@ -26,30 +87,31 @@ impl Request {
         };
         let message =
             serde_json::json!({"type":"pioneer.view.result", "id":self.id, "placement":placement});
-        Some(reply_script(message, development))
+        Some(self.reply_script(message, direct))
     }
-}
 
-fn reply_script(message: serde_json::Value, development: bool) -> String {
-    if development {
-        format!("window.postMessage({message}, location.origin)")
-    } else {
-        format!("document.querySelector('iframe')?.contentWindow.postMessage({message}, '*')")
+    fn reply_script(&self, message: serde_json::Value, direct: bool) -> String {
+        if direct {
+            let document = serde_json::to_string(&self.document).expect("document ID JSON");
+            format!(
+                "if(document[Symbol.for('pioneer.view.document')]==={document})window.postMessage({message}, location.origin)"
+            )
+        } else {
+            format!("document.querySelector('iframe')?.contentWindow.postMessage({message}, '*')")
+        }
     }
-}
 
-impl Request {
     pub(super) fn floating_thread_response(
         &self,
-        development: bool,
+        direct: bool,
         result: Result<(), &'static str>,
     ) -> String {
-        reply_script(
+        self.reply_script(
             serde_json::json!({
                 "type": "pioneer.view.result", "id": self.id, "command": "openFloatingThread",
                 "ok": result.is_ok(), "error": result.err(),
             }),
-            development,
+            direct,
         )
     }
 }
@@ -95,25 +157,51 @@ fn floating_thread_options(
 
 pub(super) fn install<'a>(
     builder: wry::WebViewBuilder<'a>,
-    development: bool,
+    direct: bool,
     url: &str,
+    binding: Arc<Mutex<DocumentBinding>>,
 ) -> anyhow::Result<(wry::WebViewBuilder<'a>, Receiver<Request>)> {
     let token = format!("{:032x}", rand::random::<u128>());
-    let origin = if development {
-        serde_json::Value::String(url::Url::parse(url)?.origin().ascii_serialization())
-    } else {
-        serde_json::Value::Null
-    };
+    let entry = direct.then(|| url::Url::parse(url)).transpose()?;
+    let managed = entry.as_ref().is_some_and(|url| {
+        url.path()
+            .starts_with(pioneer_client::apps::APP_VIEW_BOOTSTRAP_PATH)
+    });
+    let origin = entry.as_ref().map(url::Url::origin);
+    let script_origin =
+        serde_json::to_string(&origin.as_ref().map(url::Origin::ascii_serialization))?;
     let script = include_str!("view_bridge.js")
-        .replace("__PIONEER_ORIGIN__", &origin.to_string())
+        .replace("__PIONEER_ORIGIN__", &script_origin)
         .replace("__PIONEER_TOKEN__", &serde_json::to_string(&token)?);
     let (sender, receiver) = channel(32);
     let builder = builder
         .with_initialization_script(script)
         .with_ipc_handler(move |request| {
-            if let Some(request) = parse(request.body(), &token) {
-                // The native callback never blocks or mutates GPUI reentrantly.
-                let _ = sender.try_send(request);
+            let sender_allowed = origin.as_ref().is_none_or(|origin| {
+                url::Url::parse(&request.uri().to_string()).is_ok_and(|sender| {
+                    &sender.origin() == origin
+                        && (!managed
+                            || !sender
+                                .path()
+                                .starts_with(pioneer_client::apps::APP_VIEW_BOOTSTRAP_PATH))
+                })
+            });
+            if sender_allowed && let Some(mut request) = parse(request.body(), &token) {
+                let binding = binding.lock().unwrap();
+                if direct {
+                    let Some(epoch) = binding.authenticate(request.challenge.as_deref()) else {
+                        return;
+                    };
+                    request.epoch = epoch;
+                } else if request.document.is_none() {
+                    request.epoch = binding.epoch;
+                } else {
+                    return;
+                }
+                if request.is_current(&binding) {
+                    // The native callback never blocks or mutates GPUI reentrantly.
+                    let _ = sender.try_send(request);
+                }
             }
         });
     Ok((builder, receiver))
@@ -133,11 +221,38 @@ fn parse(body: &str, token: &str) -> Option<Request> {
     {
         return None;
     }
+    let document = match value.get("document") {
+        Some(id) => {
+            let id = id.as_str()?;
+            if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            Some(id.to_owned())
+        }
+        None => None,
+    };
+    let challenge = match (document.as_ref(), value.get("challenge")) {
+        (Some(_), Some(challenge)) => {
+            let challenge = challenge.as_str()?;
+            if challenge.len() != 32 || !challenge.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            Some(challenge.to_owned())
+        }
+        (None, None) => None,
+        _ => return None,
+    };
+    let expires_at_ms = match (document.as_ref(), value.get("expiresAt")) {
+        (Some(_), Some(expires)) => Some(expires.as_u64()?),
+        (None, None) => None,
+        _ => return None,
+    };
+    let fields = value.len() - 3 * usize::from(document.is_some());
     let command = match value.get("type")?.as_str()? {
         "pioneer.view.openFloatingThread" => Command::OpenFloatingThread(
             value
                 .get("options")
-                .filter(|_| value.len() == 4)
+                .filter(|_| fields == 4)
                 .and_then(serde_json::Value::as_str)
                 .filter(|encoded| encoded.len() <= 12288)
                 .and_then(|encoded| serde_json::from_str(encoded).ok())
@@ -145,8 +260,8 @@ fn parse(body: &str, token: &str) -> Option<Request> {
                 .and_then(floating_thread_options)
                 .ok_or(()),
         ),
-        "pioneer.view.close" if value.len() == 3 => Command::Close,
-        "pioneer.view.setPlacement" if value.len() == 4 => {
+        "pioneer.view.close" if fields == 3 => Command::Close,
+        "pioneer.view.setPlacement" if fields == 4 => {
             Command::SetPlacement(match value.get("placement")?.as_str()? {
                 "bottom" => AppPlacement::Bottom,
                 "right" => AppPlacement::Right,
@@ -158,6 +273,10 @@ fn parse(body: &str, token: &str) -> Option<Request> {
     };
     Some(Request {
         id: id.to_owned(),
+        document,
+        epoch: 0,
+        challenge,
+        expires_at_ms,
         command,
     })
 }
@@ -165,6 +284,34 @@ fn parse(body: &str, token: &str) -> Option<Request> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_commands_cannot_adopt_the_next_document_epoch() {
+        let mut binding = DocumentBinding::default();
+        assert!(binding.challenge_script().is_none());
+        binding.begin_document();
+        binding.challenge_script().unwrap();
+        let old = binding.challenge.clone().unwrap();
+        let mut command = parse(
+            &serde_json::json!({
+                "type": "pioneer.view.close", "id": "request-1", "token": "view",
+                "document": "a".repeat(32), "challenge": old, "expiresAt": u64::MAX,
+            })
+            .to_string(),
+            "view",
+        )
+        .unwrap();
+        command.epoch = binding.authenticate(Some(&old)).unwrap();
+        assert!(command.is_current(&binding));
+        command.expires_at_ms = Some(0);
+        assert!(!command.is_current(&binding));
+        command.expires_at_ms = Some(u64::MAX);
+        binding.begin_document();
+        assert!(!command.is_current(&binding));
+        binding.challenge_script().unwrap();
+        assert!(binding.authenticate(Some(&old)).is_none());
+        assert!(!command.is_current(&binding));
+    }
 
     #[test]
     fn authenticates_floating_open_and_rejects_invalid_context_with_a_correlated_response() {

@@ -12362,6 +12362,7 @@ dependencies = [
  "rand 0.10.4",
  "rust-i18n",
  "serde_json",
+ "sysinfo",
  "tempfile",
  "tokio",
  "url",

@@ -2,7 +2,7 @@
 use crate::composer::capabilities::{ComposerCapability, ComposerCapabilityKind};
 use pioneer_observability::{app_startup::AppTrace, scenario::Outcome};
 use pioneer_protocol::PluginsListResponse;
-pub use pioneer_protocol::{AppContextAttachment, AppContextData};
+pub use pioneer_protocol::{APP_VIEW_BOOTSTRAP_PATH, AppContextAttachment, AppContextData};
 
 impl crate::core::ClientCore {
     pub fn read_apps(&self, workspace: &str) -> anyhow::Result<PluginsListResponse> {
@@ -68,6 +68,16 @@ pub struct AppViewPublication {
     pub expires_at: Option<u64>,
 }
 
+impl AppViewPublication {
+    /// Direct transport includes a nonce-free root on its own origin.
+    pub fn direct(&self) -> bool {
+        self.development
+            || self.base_url.as_ref().is_some_and(|base| {
+                url::Url::parse(base.expose_secret()).is_ok_and(|base| base.path() == "/")
+            })
+    }
+}
+
 pub struct AppViewContextSource {
     pub workspace_id: String,
     pub package_revision: i64,
@@ -122,6 +132,18 @@ impl crate::core::ClientCore {
     /// Both shells use this bounded asynchronous native operation. No network
     /// request runs on a GPUI render callback or the React Native JS thread.
     pub fn begin_app_view(self: &Arc<Self>, workspace: String, app: String) -> anyhow::Result<u64> {
+        self.begin_app_view_with_origins(workspace, app, true, true)
+    }
+
+    /// The shell advertises dedicated origins only where their WebViews can
+    /// isolate app storage and reach the corresponding Gateway origin.
+    pub fn begin_app_view_with_origins(
+        self: &Arc<Self>,
+        workspace: String,
+        app: String,
+        local_origin_supported: bool,
+        remote_origin_supported: bool,
+    ) -> anyhow::Result<u64> {
         let epoch = self.provider_runtime_epoch();
         anyhow::ensure!(epoch.2.is_some(), "gateway_not_connected");
         let mut views = self.app_views.lock().unwrap();
@@ -168,7 +190,7 @@ impl crate::core::ClientCore {
                 if let Some(entry) = core.app_views.lock().unwrap().entries.get_mut(&ticket) {
                     entry.opener = Some(std::thread::current());
                 }
-                let result = core.open_app_view(ticket, &workspace, &app, &trace);
+                let result = core.open_app_view(ticket, &workspace, &app, local_origin_supported, remote_origin_supported, &trace);
                 let mut publish = trace.stage("client.open_view_publish");
                 let mut published = false;
                 let current_epoch = core.provider_runtime_epoch();
@@ -481,6 +503,8 @@ impl crate::core::ClientCore {
         ticket: u64,
         workspace: &str,
         app: &str,
+        local_origin_supported: bool,
+        remote_origin_supported: bool,
         trace: &AppTrace,
     ) -> anyhow::Result<(AppViewPublication, pioneer_protocol::AppViewBootstrap)> {
         let epoch = self.provider_runtime_epoch();
@@ -494,13 +518,23 @@ impl crate::core::ClientCore {
             workspace_id: workspace.into(),
             app_id: app.into(),
             opening_id: None,
+            local_origin: None,
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         let mut wait = trace.stage("client.open_view_wait");
         let mut last_state = None;
         let mut polls = 0;
-        let open_params = pioneer_protocol::AppViewParams {
+        let local = self.active_gateway_endpoint().is_some_and(|endpoint| {
+            endpoint.kind == crate::gateway::types::GatewayEndpointKind::Local
+        });
+        let mut open_params = pioneer_protocol::AppViewParams {
             opening_id: Some(ticket),
+            local_origin: (if local {
+                local_origin_supported
+            } else {
+                remote_origin_supported
+            })
+            .then_some(local),
             ..params.clone()
         };
         let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
@@ -556,6 +590,21 @@ impl crate::core::ClientCore {
                         if crate::rpc::json_rpc_response_error(&error)
                             .and_then(|response| response.machine_code())
                             == Some("apps.not_ready") => {}
+                    Err(error)
+                        if open_params.local_origin.is_some()
+                            && matches!(
+                                crate::rpc::json_rpc_response_error(&error),
+                                Some(crate::rpc::JsonRpcResponseError::Server {
+                                    code: Some(pioneer_protocol::INVALID_REQUEST_CODE),
+                                    message,
+                                    machine_code: None,
+                                }) if message == "apps.view_unavailable"
+                            ) =>
+                    {
+                        // A legacy Gateway rejects the new field before minting.
+                        open_params.local_origin = None;
+                        continue;
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -625,7 +674,7 @@ impl crate::core::ClientCore {
                 endpoint.kind == crate::gateway::types::GatewayEndpointKind::Local
                     && endpoint.gateway_base_url == access.gateway_base_url
             });
-            view_publication(&access.gateway_base_url, local, &bootstrap)
+            view_publication(&access.gateway_base_url, local, app, &bootstrap)
         })();
         presentation.result(&publication);
         match publication {
@@ -651,6 +700,7 @@ impl crate::core::ClientCore {
 fn view_publication(
     gateway: &crate::gateway::endpoint::GatewayBaseUrl,
     local_gateway: bool,
+    app: &str,
     bootstrap: &pioneer_protocol::AppViewBootstrap,
 ) -> anyhow::Result<AppViewPublication> {
     use crate::transport::http::BrowserViewUrl;
@@ -666,20 +716,56 @@ fn view_publication(
         .ok_or_else(|| anyhow::anyhow!("app_view_invalid_url"))?;
     let base_url = BrowserViewUrl::resolve_app(gateway, &format!("/storage/app-views/{token}/"))
         .map_err(|_| anyhow::anyhow!("app_view_invalid_url"))?;
+    let gateway_url = url::Url::parse(gateway.as_str())?;
+    let loopback = |url: &url::Url| match url.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    if let Some(origin_url) = &bootstrap.origin_url {
+        let url = url::Url::parse(origin_url.expose_secret())?;
+        let label = pioneer_protocol::app_view_host_label(app)
+            .ok_or_else(|| anyhow::anyhow!("app_view_invalid_url"))?;
+        anyhow::ensure!(
+            !bootstrap.development
+                && bootstrap.dev_url.is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url
+                    .path()
+                    .strip_prefix(pioneer_protocol::APP_VIEW_BOOTSTRAP_PATH)
+                    == Some(token)
+                && matches!(url.host(), Some(url::Host::Domain(host)) if host.split_once('.')
+                .is_some_and(|(first, suffix)| first == label && if local_gateway {
+                    suffix == "localhost" && url.scheme() == "http" && loopback(&gateway_url)
+                        && url.port_or_known_default() == gateway_url.port_or_known_default()
+                } else {
+                    suffix.contains('.') && !suffix.ends_with(".localhost")
+                        && url.scheme() == "https" && url.port().is_none()
+                        && url.origin() != gateway_url.origin()
+                })),
+            "app_view_invalid_url"
+        );
+        let root = format!("{}/", url.origin().ascii_serialization());
+        return Ok(AppViewPublication {
+            development: false,
+            state: "ready".into(),
+            url: Some(origin_url.clone()),
+            base_url: Some(pioneer_protocol::AuthSecretString::new(root)),
+            title: bootstrap.title.clone(),
+            expires_at: Some(bootstrap.expires_at),
+        });
+    }
     let url = if bootstrap.development {
-        let gateway_url = url::Url::parse(gateway.as_str())?;
         let dev = url::Url::parse(
             bootstrap
                 .dev_url
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("app_view_invalid_url"))?,
         )?;
-        let loopback = |url: &url::Url| match url.host() {
-            Some(url::Host::Domain("localhost")) => true,
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            _ => false,
-        };
         anyhow::ensure!(
             local_gateway && loopback(&gateway_url),
             "apps.dev_requires_local_desktop_gateway"
@@ -762,6 +848,7 @@ mod view_tests {
         pioneer_protocol::AppViewBootstrap {
             development: true,
             dev_url: Some("http://localhost:3000".into()),
+            origin_url: None,
             package_revision: 7,
             relative_url: pioneer_protocol::AuthSecretString::new(format!(
                 "/storage/app-views/{}/ignored-release-entry",
@@ -774,12 +861,35 @@ mod view_tests {
     }
 
     #[test]
+    fn managed_view_publishes_only_the_bound_bootstrap_and_nonce_free_root() {
+        let gateway =
+            crate::gateway::endpoint::GatewayBaseUrl::parse_presentation("https://gateway.example")
+                .unwrap();
+        let mut response = bootstrap();
+        response.development = false;
+        response.dev_url = None;
+        response.origin_url = Some(pioneer_protocol::AuthSecretString::new(format!(
+            "https://app.apps.example{}{}",
+            pioneer_protocol::APP_VIEW_BOOTSTRAP_PATH,
+            "A".repeat(43),
+        )));
+        let publication = view_publication(&gateway, false, "app", &response).unwrap();
+        assert!(publication.direct());
+        assert_eq!(
+            publication.base_url.unwrap().expose_secret(),
+            "https://app.apps.example/"
+        );
+        assert!(view_publication(&gateway, false, "other", &response).is_err());
+        assert!(view_publication(&gateway, true, "app", &response).is_err());
+    }
+
+    #[test]
     fn dev_browser_location_is_the_registered_url_and_never_contains_its_lease() {
         let gateway =
             crate::gateway::endpoint::GatewayBaseUrl::parse_presentation("http://127.0.0.1:17878")
                 .unwrap();
         let mut bootstrap = bootstrap();
-        let first = view_publication(&gateway, true, &bootstrap).unwrap();
+        let first = view_publication(&gateway, true, "app", &bootstrap).unwrap();
         assert_eq!(
             first.url.as_ref().unwrap().expose_secret(),
             "http://localhost:3000"
@@ -791,14 +901,14 @@ mod view_tests {
             "/storage/app-views/{}/",
             "B".repeat(43)
         ));
-        let second = view_publication(&gateway, true, &bootstrap).unwrap();
+        let second = view_publication(&gateway, true, "app", &bootstrap).unwrap();
         assert_eq!(first.url, second.url);
         assert_ne!(first.base_url, second.base_url);
         // Installed Apps continue using the Gateway capability, including its
         // base prefix, even when the Gateway registry entry is remote.
         bootstrap.development = false;
         bootstrap.dev_url = None;
-        let release = view_publication(&gateway, false, &bootstrap).unwrap();
+        let release = view_publication(&gateway, false, "app", &bootstrap).unwrap();
         assert!(
             release
                 .url
@@ -817,8 +927,8 @@ mod view_tests {
         let remote =
             crate::gateway::endpoint::GatewayBaseUrl::parse_presentation("https://gateway.example")
                 .unwrap();
-        assert!(view_publication(&local, false, &bootstrap()).is_err());
-        assert!(view_publication(&remote, true, &bootstrap()).is_err());
+        assert!(view_publication(&local, false, "app", &bootstrap()).is_err());
+        assert!(view_publication(&remote, true, "app", &bootstrap()).is_err());
         for url in [
             None,
             Some("http://localhost:17878"),
@@ -829,7 +939,7 @@ mod view_tests {
         ] {
             let mut bootstrap = bootstrap();
             bootstrap.dev_url = url.map(str::to_owned);
-            assert!(view_publication(&local, true, &bootstrap).is_err());
+            assert!(view_publication(&local, true, "app", &bootstrap).is_err());
         }
     }
 
@@ -855,7 +965,7 @@ mod view_tests {
                     workspace: "workspace".into(),
                     app: "dev-app".into(),
                     epoch: core.provider_runtime_epoch(),
-                    publication: view_publication(&gateway, true, &bootstrap()).unwrap(),
+                    publication: view_publication(&gateway, true, "app", &bootstrap()).unwrap(),
                 },
             );
             let mut event = pioneer_protocol::AppsChangedNotification {

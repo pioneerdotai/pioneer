@@ -27,7 +27,7 @@ const VIEW_GRANT_TTL_MIN_SECS: u64 = 2 * 60;
 const VIEW_GRANT_TTL_MAX_SECS: u64 = 5 * 60;
 const MAX_SCOPE_ID_BYTES: usize = 128;
 
-type ViewGrantHash = [u8; 32];
+pub(crate) type ViewGrantHash = [u8; 32];
 
 pub(crate) trait ViewGrantClock: Send + Sync {
     fn now_unix(&self) -> Result<u64, ViewGrantError>;
@@ -238,6 +238,7 @@ pub(crate) struct ResolvedViewGrant {
 }
 
 pub(crate) struct ViewGrantLease {
+    pub(crate) key: ViewGrantHash,
     pub(crate) grant: ResolvedViewGrant,
     cancellation: CancellationToken,
     cancellation_wait: Pin<Box<dyn Future<Output = ()> + Send>>,
@@ -274,7 +275,26 @@ struct AppGrantActivity {
     _hold: crate::message::AppActivityHold,
 }
 
+pub(crate) struct AppBrowserView {
+    pub(crate) origin: String,
+    pub(crate) entry_path: String,
+}
+
+struct AppBrowserGrant {
+    view: AppBrowserView,
+    redeem_until: u64,
+    session: Option<ViewGrantHash>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AppViewCredential<'a> {
+    Legacy(&'a str),
+    Bootstrap { secret: &'a str, origin: &'a str },
+    Session { secret: &'a str, origin: &'a str },
+}
+
 struct StoredViewGrant {
+    browser: Option<AppBrowserGrant>,
     app_activity: Option<AppGrantActivity>,
     scope: ViewGrantScope,
     protocol_version: u16,
@@ -372,6 +392,7 @@ pub(crate) enum ViewGrantError {
 
 pub(crate) struct ViewGrantService {
     hash_key: [u8; 32],
+    pub(crate) app_origins: crate::app_view_origin::AppViewOrigins,
     limits: ViewGrantLimits,
     clock: Arc<dyn ViewGrantClock>,
     state: Mutex<ViewGrantState>,
@@ -394,16 +415,47 @@ impl Drop for ViewGrantService {
 }
 
 impl ViewGrantService {
+    #[cfg(test)]
     pub(crate) fn new(config: &GatewayArtifactsConfig) -> Result<Arc<Self>, ViewGrantError> {
-        let mut hash_key = [0_u8; 32];
-        fill(&mut hash_key);
-        Self::with_clock_and_key(config, Arc::new(SystemViewGrantClock), hash_key)
+        Self::new_with_app_origins(config, None, None)
     }
 
+    pub(crate) fn new_with_app_origins(
+        config: &GatewayArtifactsConfig,
+        domain: Option<&str>,
+        port: Option<u16>,
+    ) -> Result<Arc<Self>, ViewGrantError> {
+        let app_origins = crate::app_view_origin::AppViewOrigins::new(domain, port)
+            .map_err(|_| ViewGrantError::InvalidConfig)?;
+        let mut hash_key = [0_u8; 32];
+        fill(&mut hash_key);
+        Self::configured(
+            config,
+            Arc::new(SystemViewGrantClock),
+            hash_key,
+            app_origins,
+        )
+    }
+
+    #[cfg(test)]
     fn with_clock_and_key(
         config: &GatewayArtifactsConfig,
         clock: Arc<dyn ViewGrantClock>,
+        hash_key: [u8; 32],
+    ) -> Result<Arc<Self>, ViewGrantError> {
+        Self::configured(
+            config,
+            clock,
+            hash_key,
+            crate::app_view_origin::AppViewOrigins::new(None, None).unwrap(),
+        )
+    }
+
+    fn configured(
+        config: &GatewayArtifactsConfig,
+        clock: Arc<dyn ViewGrantClock>,
         mut hash_key: [u8; 32],
+        app_origins: crate::app_view_origin::AppViewOrigins,
     ) -> Result<Arc<Self>, ViewGrantError> {
         let limits = match ViewGrantLimits::from_config(config) {
             Ok(limits) => limits,
@@ -414,6 +466,7 @@ impl ViewGrantService {
         };
         Ok(Arc::new(Self {
             hash_key,
+            app_origins,
             limits,
             clock,
             state: Mutex::new(ViewGrantState::default()),
@@ -421,7 +474,7 @@ impl ViewGrantService {
     }
 
     pub(crate) fn mint(&self, scope: ViewGrantScope) -> Result<IssuedViewGrant, ViewGrantError> {
-        self.mint_with_activity(scope, None)
+        self.mint_with_activity(scope, None, None)
             .map(|(issued, _, _)| issued)
     }
 
@@ -540,6 +593,7 @@ impl ViewGrantService {
         connection: crate::session::ConnectionId,
         hold: crate::message::AppActivityHold,
         attempt: &CancellationToken,
+        browser: Option<AppBrowserView>,
     ) -> Result<IssuedViewGrant, ViewGrantError> {
         let (issued, hash, cancellation) = self.mint_with_activity(
             scope,
@@ -550,6 +604,7 @@ impl ViewGrantService {
                 },
                 attempt,
             )),
+            browser,
         )?;
         let owner = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -588,6 +643,7 @@ impl ViewGrantService {
         &self,
         scope: ViewGrantScope,
         app_activity: Option<(AppGrantActivity, &CancellationToken)>,
+        browser: Option<AppBrowserView>,
     ) -> Result<(IssuedViewGrant, ViewGrantHash, CancellationToken), ViewGrantError> {
         if let Err(error) = scope.validate() {
             record_view_grant_event("rejected", "invalid_scope");
@@ -644,6 +700,11 @@ impl ViewGrantService {
         state.grants.insert(
             hash,
             StoredViewGrant {
+                browser: browser.map(|view| AppBrowserGrant {
+                    view,
+                    redeem_until: issued_at_unix.saturating_add(60),
+                    session: None,
+                }),
                 app_activity: app_activity.map(|(activity, _)| activity),
                 scope,
                 protocol_version: pioneer_protocol::PIONEER_PROTOCOL_VERSION_NUMBER,
@@ -669,43 +730,127 @@ impl ViewGrantService {
 
     fn resolve_entry(
         &self,
-        presented: &str,
+        key: ViewGrantHash,
+        credential: Option<AppViewCredential<'_>>,
     ) -> Result<(ResolvedViewGrant, Arc<Semaphore>, CancellationToken), ViewGrantError> {
-        if !valid_presented_secret(presented) {
-            record_view_grant_event("rejected", "invalid_secret_format");
-            return Err(ViewGrantError::UnknownOrExpired);
-        }
         let now_unix = self.clock.now_unix().map_err(|error| {
             record_view_grant_event("rejected", "clock");
             error
         })?;
-        let hash = self.hash_secret(presented);
         let mut state = self.lock_state();
         if !state.accepting {
             record_view_grant_event("rejected", "shutting_down");
             return Err(ViewGrantError::ShuttingDown);
         }
         self.prune_expired_locked(&mut state, now_unix);
-        let Some(stored) = state.grants.get(&hash) else {
+        let Some(stored) = state.grants.get(&key) else {
             record_view_grant_event("rejected", "unknown_or_expired");
             return Err(ViewGrantError::UnknownOrExpired);
         };
+        match (credential, &stored.browser) {
+            (None | Some(AppViewCredential::Legacy(_)), None) => {}
+            (Some(AppViewCredential::Bootstrap { origin, .. }), Some(browser))
+                if origin == browser.view.origin
+                    && browser.session.is_none()
+                    && now_unix < browser.redeem_until => {}
+            (Some(AppViewCredential::Session { secret, origin }), Some(browser))
+                if origin == browser.view.origin
+                    && browser.session.is_some_and(|expected| {
+                        secret.split_once('.').is_some_and(|(_, token)| {
+                            valid_presented_secret(token)
+                                && self.session_mac(token).verify_slice(&expected).is_ok()
+                        })
+                    }) => {}
+            _ => return Err(ViewGrantError::UnknownOrExpired),
+        }
         let grant = ResolvedViewGrant {
             scope: stored.scope.clone(),
             protocol_version: stored.protocol_version,
             issued_at_unix: stored.issued_at_unix,
             expires_at_unix: stored.expires_at_unix,
         };
-        let cancellation = stored.cancellation.clone();
-        Ok((grant, stored.concurrency.clone(), cancellation))
+        Ok((
+            grant,
+            stored.concurrency.clone(),
+            stored.cancellation.clone(),
+        ))
     }
+
+    fn session_mac(&self, token: &str) -> Hmac<Sha256> {
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.hash_key)
+            .expect("HMAC-SHA256 accepts a 32-byte key");
+        mac.update(b"pioneer:app-view-session:v1\0");
+        mac.update(token.as_bytes());
+        mac
+    }
+
+    pub(crate) fn exchange_app_bootstrap(
+        &self,
+        key: ViewGrantHash,
+        origin: &str,
+    ) -> Result<(String, String), ViewGrantError> {
+        let now = self.clock.now_unix()?;
+        let mut state = self.lock_state();
+        if !state.accepting {
+            return Err(ViewGrantError::ShuttingDown);
+        }
+        self.prune_expired_locked(&mut state, now);
+        let browser = state
+            .grants
+            .get_mut(&key)
+            .and_then(|grant| grant.browser.as_mut())
+            .filter(|browser| {
+                browser.view.origin == origin
+                    && browser.session.is_none()
+                    && browser.redeem_until > now
+            })
+            .ok_or(ViewGrantError::UnknownOrExpired)?;
+        let mut token = generate_secret();
+        browser.session = Some(self.session_mac(&token).finalize().into_bytes().into());
+        let index = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key);
+        let cookie = format!("{index}.{token}");
+        token.zeroize();
+        Ok((cookie, browser.view.entry_path.clone()))
+    }
+
+    fn presented_key(&self, presented: &str) -> Result<ViewGrantHash, ViewGrantError> {
+        if !valid_presented_secret(presented) {
+            record_view_grant_event("rejected", "invalid_secret_format");
+            return Err(ViewGrantError::UnknownOrExpired);
+        }
+        Ok(self.hash_secret(presented))
+    }
+
+    fn app_key(&self, credential: AppViewCredential<'_>) -> Result<ViewGrantHash, ViewGrantError> {
+        match credential {
+            AppViewCredential::Legacy(secret) | AppViewCredential::Bootstrap { secret, .. } => {
+                self.presented_key(secret)
+            }
+            AppViewCredential::Session { secret, .. } => {
+                let (index, _) = secret
+                    .split_once('.')
+                    .filter(|(index, token)| {
+                        valid_presented_secret(index) && valid_presented_secret(token)
+                    })
+                    .ok_or(ViewGrantError::UnknownOrExpired)?;
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(index)
+                    .ok()
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .ok_or(ViewGrantError::UnknownOrExpired)
+            }
+        }
+    }
+
     pub(crate) fn resolve(&self, presented: &str) -> Result<ViewGrantLease, ViewGrantError> {
-        let (grant, concurrency, cancellation) = self.resolve_entry(presented)?;
+        let key = self.presented_key(presented)?;
+        let (grant, concurrency, cancellation) = self.resolve_entry(key, None)?;
         let permit = concurrency.try_acquire_owned().map_err(|_| {
             record_view_grant_event("rejected", "concurrency");
             ViewGrantError::Concurrency
         })?;
         Ok(ViewGrantLease {
+            key,
             grant,
             cancellation: cancellation.clone(),
             cancellation_wait: Box::pin(cancellation.cancelled_owned()),
@@ -717,9 +862,10 @@ impl ViewGrantService {
     /// failing ordinary browser asset bursts at four concurrent requests.
     pub(crate) async fn resolve_app(
         &self,
-        presented: &str,
+        credential: AppViewCredential<'_>,
     ) -> Result<ViewGrantLease, ViewGrantError> {
-        let (grant, concurrency, cancellation) = self.resolve_entry(presented)?;
+        let key = self.app_key(credential)?;
+        let (grant, concurrency, cancellation) = self.resolve_entry(key, Some(credential))?;
         if !matches!(&grant.scope.subject, ViewGrantSubject::App(_)) {
             return Err(ViewGrantError::InvalidScope);
         }
@@ -729,11 +875,12 @@ impl ViewGrantService {
         };
         // A queued browser request must not become authorized by a permit
         // released after expiry. Read the current lease (renewal may extend it).
-        let current = self.app_scope(presented)?;
-        if current != grant.scope || cancellation.is_cancelled() {
+        let (current, _, _) = self.resolve_entry(key, Some(credential))?;
+        if current.scope != grant.scope || cancellation.is_cancelled() {
             return Err(ViewGrantError::UnknownOrExpired);
         }
         Ok(ViewGrantLease {
+            key,
             grant,
             cancellation: cancellation.clone(),
             cancellation_wait: Box::pin(cancellation.cancelled_owned()),
@@ -803,8 +950,7 @@ impl ViewGrantService {
         Self::remove_grant_locked(&mut state, &hash);
         Ok(())
     }
-    pub(crate) async fn wait_app_expiry(&self, presented: &str) {
-        let hash = self.hash_secret(presented);
+    pub(crate) async fn wait_app_expiry(&self, key: ViewGrantHash) {
         loop {
             let now = match self.clock.now_unix() {
                 Ok(now) => now,
@@ -813,7 +959,7 @@ impl ViewGrantService {
             let expiry = self
                 .lock_state()
                 .grants
-                .get(&hash)
+                .get(&key)
                 .map(|g| g.expires_at_unix);
             let Some(expiry) = expiry.filter(|expiry| *expiry > now) else {
                 return;
@@ -1342,6 +1488,104 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn dedicated_browser_exchanges_once_and_keeps_native_revocation() {
+        let clock = Arc::new(TestClock::new(1_000));
+        let service = service(&config(), clock.clone(), 42);
+        let scope = app_scope("1", "app-a", "execution-a");
+        let origin = "https://app-a.apps.example.test";
+        let mint = || {
+            extract_secret(
+                service
+                    .mint_with_activity(
+                        scope.clone(),
+                        None,
+                        Some(AppBrowserView {
+                            origin: origin.to_owned(),
+                            entry_path: "/ui/pages/".to_owned(),
+                        }),
+                    )
+                    .unwrap()
+                    .0,
+            )
+        };
+        let secret = mint();
+        let credential = AppViewCredential::Bootstrap {
+            secret: &secret,
+            origin,
+        };
+        assert!(
+            service
+                .resolve_app(AppViewCredential::Legacy(&secret))
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .resolve_app(AppViewCredential::Bootstrap {
+                    secret: &secret,
+                    origin: "https://app-b.apps.example.test",
+                })
+                .await
+                .is_err()
+        );
+        let bootstrap = service.resolve_app(credential).await.unwrap();
+        let (cookie, entry) = service
+            .exchange_app_bootstrap(bootstrap.key, origin)
+            .unwrap();
+        assert_eq!(entry, "/ui/pages/");
+        assert!(
+            service
+                .exchange_app_bootstrap(bootstrap.key, origin)
+                .is_err()
+        );
+        drop(bootstrap);
+        assert!(service.resolve_app(credential).await.is_err());
+        let session = AppViewCredential::Session {
+            secret: &cookie,
+            origin,
+        };
+        assert!(
+            service
+                .resolve_app(AppViewCredential::Session {
+                    secret: &cookie,
+                    origin: "https://app-b.apps.example.test",
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .resolve_app(AppViewCredential::Session {
+                    secret: &secret,
+                    origin,
+                })
+                .await
+                .is_err()
+        );
+        let active = service.resolve_app(session).await.unwrap();
+        clock.advance(60);
+        service.renew_app(&secret, &scope).unwrap();
+        service.close_app(&secret, &scope).unwrap();
+        assert!(active.invalidated());
+        assert!(service.resolve_app(session).await.is_err());
+
+        let expired = mint();
+        // Renewing the native lease cannot extend the URL redemption window.
+        clock.advance(59);
+        service.renew_app(&expired, &scope).unwrap();
+        clock.advance(1);
+        assert!(
+            service
+                .resolve_app(AppViewCredential::Bootstrap {
+                    secret: &expired,
+                    origin,
+                })
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn app_asset_bursts_wait_for_capacity_and_queued_resources_are_revoked() {
         use futures_util::FutureExt;
         let mut config = config();
@@ -1350,15 +1594,18 @@ mod tests {
         let service = service(&config, clock.clone(), 32);
         let scope = app_scope("1", "app-a", "execution-a");
         let issued = extract_secret(service.mint(scope.clone()).unwrap());
-        let active = service.resolve_app(issued.as_str()).await.unwrap();
-        let mut waiting = Box::pin(service.resolve_app(issued.as_str()));
+        let active = service
+            .resolve_app(AppViewCredential::Legacy(issued.as_str()))
+            .await
+            .unwrap();
+        let mut waiting = Box::pin(service.resolve_app(AppViewCredential::Legacy(issued.as_str())));
         assert!(waiting.as_mut().now_or_never().is_none());
         drop(active);
         let active = tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
             .await
             .unwrap()
             .unwrap();
-        let mut revoked = Box::pin(service.resolve_app(issued.as_str()));
+        let mut revoked = Box::pin(service.resolve_app(AppViewCredential::Legacy(issued.as_str())));
         assert!(revoked.as_mut().now_or_never().is_none());
         service.close_app(issued.as_str(), &scope).unwrap();
         assert!(active.invalidated());
@@ -1369,8 +1616,12 @@ mod tests {
                 .is_err()
         );
         let expires = extract_secret(service.mint(scope).unwrap());
-        let held = service.resolve_app(expires.as_str()).await.unwrap();
-        let mut waiting = Box::pin(service.resolve_app(expires.as_str()));
+        let held = service
+            .resolve_app(AppViewCredential::Legacy(expires.as_str()))
+            .await
+            .unwrap();
+        let mut waiting =
+            Box::pin(service.resolve_app(AppViewCredential::Legacy(expires.as_str())));
         assert!(waiting.as_mut().now_or_never().is_none());
         clock.advance(config.view_grant_ttl_secs + 1);
         drop(held);
@@ -1382,7 +1633,9 @@ mod tests {
         );
         let artifact = extract_secret(service.mint(super::tests::scope("2")).unwrap());
         assert!(matches!(
-            service.resolve_app(artifact.as_str()).await,
+            service
+                .resolve_app(AppViewCredential::Legacy(artifact.as_str()))
+                .await,
             Err(ViewGrantError::InvalidScope)
         ));
     }

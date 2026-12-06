@@ -25,6 +25,14 @@ outbound_queue_capacity = 128
 # listed here. Keep empty for direct/LAN use. A trusted edge must replace (not
 # append to) Forwarded/X-Forwarded-For with one client IP.
 trusted_proxy_peers = []
+# Remote managed App Views use HTTPS on one host per installation.
+# Point *.apps.example.net at a wildcard TLS edge on port 443. Preserve HTTP
+# and WebSocket paths from /, replace X-Forwarded-Host and X-Forwarded-Proto
+# with the verified external authority and "https", and trust only that edge.
+# Keep Gateway/control routes and parent-domain credentials off the apps zone.
+# Exclude /_pioneer/view-bootstrap/ URLs and Cookie headers from edge logs.
+# When this domain is omitted, remote clients use the legacy App View transport.
+# app_view_domain = "apps.example.net"
 keepawake = false
 
 [gateway.telemetry]
