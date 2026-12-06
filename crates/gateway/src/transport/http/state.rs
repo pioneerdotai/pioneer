@@ -211,10 +211,25 @@ impl GatewayHttpState {
         session_manager: Arc<SessionManager>,
     ) -> Result<Self, GatewayHttpStateError> {
         let http_streams = HttpStreamRegistry::new(&config.gateway.artifacts)?;
+        let local_port = message_processor.app_view_local_port();
+        let relay_peer = config
+            .gateway
+            .remote_access
+            .local_addr
+            .parse::<std::net::SocketAddr>()
+            .ok()
+            .filter(|target| {
+                config.gateway.relay_app_views
+                    && target.ip().is_loopback()
+                    && Some(target.port()) == local_port
+                    && config.gateway.trusted_proxy_peers.contains(&target.ip())
+            })
+            .map(|target| target.ip());
         let view_grants = ViewGrantService::new_with_app_origins(
             &config.gateway.artifacts,
             config.gateway.app_view_domain.as_deref(),
-            message_processor.app_view_local_port(),
+            local_port,
+            relay_peer,
         )?;
         auth_service.add_disconnect_hook(http_streams.clone());
         auth_service.add_disconnect_hook(view_grants.clone());

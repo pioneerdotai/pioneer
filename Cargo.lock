@@ -12902,6 +12902,7 @@ name = "pioneer-protocol"
 version = "1.4.0"
 dependencies = [
  "base64 0.23.1",
+ "data-encoding",
  "hex",
  "nanoid",
  "pioneer-app-contract",

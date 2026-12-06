@@ -33,6 +33,11 @@ trusted_proxy_peers = []
 # Exclude /_pioneer/view-bootstrap/ URLs and Cookie headers from edge logs.
 # When this domain is omitted, remote clients use the legacy App View transport.
 # app_view_domain = "apps.example.net"
+# Enable managed Relay App Views after the Relay and its TLS edge serve
+# *.apps.getpioneer.dev. Set the tunnel target to this Gateway's literal
+# loopback address and port, add its IP to trusted_proxy_peers (127.0.0.1
+# by default), and sanitize forwarding headers on the edge.
+relay_app_views = false
 keepawake = false
 
 [gateway.telemetry]

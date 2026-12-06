@@ -22,6 +22,13 @@
       "format": "uint64",
       "minimum": 0
     },
+    "relay_origin": {
+      "description": "Prefer the dedicated Relay origin, with the configured HTTPS origin as fallback.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "workspace_id": {
       "type": "string"
     }

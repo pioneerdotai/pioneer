@@ -731,6 +731,7 @@ mod tests {
                 listen_addr: "0.0.0.0:17878".to_owned(),
                 trusted_proxy_peers: Vec::new(),
                 app_view_domain: None,
+                relay_app_views: false,
                 outbound_queue_capacity: 128,
                 outbound: Default::default(),
                 keepawake: false,
