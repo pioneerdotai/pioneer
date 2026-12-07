@@ -6,7 +6,7 @@ use crate::store::events::event_preparation::{
 use crate::store::events::projection_receipts;
 use crate::{CrudStore, TurnExecutionStatus, UnactivatedTurnPhaseChanged, terminal_cleanup};
 use anyhow::{Context, Result, bail};
-use pioneer_crud_conversations::turn_event_delivery;
+use pioneer_crud_conversations::{event_projection, turn_event_delivery};
 use pioneer_crud_execution::cli_mcp_completion::cli_mcp_observation_is_superseded;
 use pioneer_crud_execution::event_storage_validation::{
     validate_turn_event_durable_owner, validate_turn_event_execution_owner,
@@ -463,7 +463,26 @@ impl CrudStore {
             }
 
             if !appended_event.was_inserted {
-                let projected = pioneer_crud_conversations::event_projection::is_projected(
+                // Keep the stricter ACK classification local to permission audits.
+                // Read the receipt before the watermark so a concurrent completion
+                // (including receipt compaction) can still take the success path.
+                let audit_can_wait = if matches!(&appended_event.payload, TurnEventPayload::TurnPermissionAudit(_)) {
+                    event_projection::find_by_event_id(&transaction, &appended_event.id)
+                        .await?
+                        .is_some_and(|receipt| {
+                            receipt.turn_id == appended_event.turn_id
+                                && receipt.sequence == appended_event.sequence
+                                && receipt.last_error.is_none()
+                                && matches!(
+                                    receipt.status.as_str(),
+                                    event_projection::PROJECTION_STATUS_PENDING
+                                        | event_projection::PROJECTION_STATUS_PROJECTING
+                                )
+                        })
+                } else {
+                    true
+                };
+                let projected = event_projection::is_projected(
                     &transaction,
                     appended_event.id.as_str(),
                     appended_event.turn_id.as_str(),
@@ -476,6 +495,16 @@ impl CrudStore {
                     .context("failed to rollback idempotent turn event lookup")?;
                 if projected || projection_context.native_cancellation.is_some() {
                     return Ok(Some(appended_event));
+                }
+                if !audit_can_wait {
+                    return Err(TurnEventProjectionAfterAppendError::new(
+                        appended_event.id,
+                        appended_event.turn_id,
+                        appended_event.sequence,
+                        "idempotent permission audit has no pending projection".to_owned(),
+                        None,
+                    )
+                    .into());
                 }
                 // Another producer may have committed this exact canonical event
                 // and still be projecting it. Its durable append is just as

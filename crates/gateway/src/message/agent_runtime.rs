@@ -5587,6 +5587,14 @@ impl MessageProcessor {
                     .materialize_turn_permission_audit(event.clone(), event_timestamp)
                     .await
                 {
+                    if error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<pioneer_crud::TurnEventProjectionAfterAppendError>()
+                            .is_some_and(|projection| projection.is_pending())
+                    }) {
+                        // The audit is durable; ordered projection still belongs to replay.
+                        return true;
+                    }
                     warn!(
                         thread_id = event.thread_id,
                         turn_id = event.turn_id,
