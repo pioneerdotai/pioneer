@@ -675,7 +675,8 @@ async fn permission_audit_ack_distinguishes_failed_and_deferred_projection() {
         TurnPermissionMode, TurnPermissionProfileSource,
     };
 
-    let (processor, store, workspace) = fixture().await;
+    // Unlike the delivery-worker fixture, this starts an authorized, in-progress turn.
+    let (processor, store, workspace) = setup_execution_window_terminal_turn(THREAD, TURN).await;
     let db = store.database_connection();
     let audit = TurnPermissionAuditEvent {
         workspace_id: workspace,
@@ -712,24 +713,15 @@ async fn permission_audit_ack_distinguishes_failed_and_deferred_projection() {
     )
     .await
     .unwrap();
-    assert!(
-        processor
+    for attempt in ["first projection failure", "retry after projection failure"] {
+        let rejection = processor
             .commit_durable_agent_event(AgentDurableEvent::TurnPermissionAudit {
                 event: audit.clone(),
             })
             .await
-            .is_err(),
-        "a real projection failure must reject the ACK despite a durable append"
-    );
-    assert!(
-        processor
-            .commit_durable_agent_event(AgentDurableEvent::TurnPermissionAudit {
-                event: audit.clone(),
-            })
-            .await
-            .is_err(),
-        "an idempotent retry must not ACK a persisted projection failure"
-    );
+            .expect_err(attempt);
+        assert_eq!(rejection.code(), "projection_failed", "{attempt}");
+    }
     for _ in 0..2 {
         processor
             .commit_durable_agent_event(AgentDurableEvent::TurnPermissionAudit {
