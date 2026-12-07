@@ -575,28 +575,18 @@ impl PackageCatalogView {
             AppCatalogInstallation::Available
             | AppCatalogInstallation::Retained { .. }
             | AppCatalogInstallation::RetainedManual { .. } => (None, Some("marketplace.install")),
-            AppCatalogInstallation::Manual { target, .. } => {
-                (Some(target), Some("marketplace.adopt"))
-            }
+            AppCatalogInstallation::Manual { target, .. } => (Some(target), Some("plugins.update")),
             AppCatalogInstallation::Installed {
                 target,
                 update_available,
                 ..
-            } => (
-                Some(target),
-                update_available.then_some("marketplace.update"),
-            ),
+            } => (Some(target), update_available.then_some("plugins.update")),
             AppCatalogInstallation::Unavailable => (None, None),
         };
-        let open_primary = matches!(
-            app.installation,
-            AppCatalogInstallation::Manual {
-                downgrade: true,
-                ..
-            }
-        ) || action.is_none()
-            || !app.compatible
-            || !manage;
+        let action = action.filter(|_| app.compatible && manage);
+        let replacing_manual_install =
+            action.is_some() && matches!(app.installation, AppCatalogInstallation::Manual { .. });
+        let open_primary = action.is_none();
         let title = app.name.clone();
         let description = app.description.clone();
         let slug = app.slug.clone();
@@ -647,6 +637,7 @@ impl PackageCatalogView {
             (None, None) => fallback_icon(),
         };
         let open = open
+            .filter(|_| !replacing_manual_install)
             .filter(|target| {
                 self.input.plugins.iter().any(|app| {
                     app.id == target.app_id
@@ -731,7 +722,6 @@ impl PackageCatalogView {
                 .label(label)
                 .disabled(pending)
         };
-        let action = action.filter(|_| app.compatible && manage);
         let has_actions = open.is_some() || partial || action.is_some();
         let actions = v_flex()
             .flex_shrink_0()
@@ -768,7 +758,7 @@ impl PackageCatalogView {
             })
             .when_some(action, |row, action_key| {
                 let label = t!(action_key).to_string();
-                let button = if pending && action_key == "marketplace.install" {
+                let button = if pending {
                     let foreground = cx.theme().button_primary_foreground;
                     Button::new(SharedString::from(format!("catalog-change-{slug}")))
                         .small()
