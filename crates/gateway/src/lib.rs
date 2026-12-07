@@ -46,6 +46,7 @@ mod member;
 mod memory_runtime;
 mod memory_tools;
 mod message;
+mod onnx_environment;
 mod operations;
 mod patch_history_observer;
 mod permissions;

@@ -211,7 +211,7 @@ shell-words = "1.1"
 keepawake = "0.6"
 cpal = "0.18"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
-transcribe-rs = { version = "0.3.12", features = ["onnx", "whisper-cpp"] }
+transcribe-rs = { git = "https://github.com/superoskin/transcribe-rs", rev = "5747c92586970611b99d3914387d7405048070ac", features = ["onnx", "whisper-cpp"] }
 
 # Embed
 rust-embed = "8"

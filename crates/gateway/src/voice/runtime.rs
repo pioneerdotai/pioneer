@@ -233,6 +233,15 @@ fn cohere_params() -> CohereParams {
     }
 }
 
+fn onnx_environment() -> Result<&'static ort::environment::Environment, VoiceTranscriptionError> {
+    crate::onnx_environment::environment().map_err(|error| {
+        transcription_error(
+            VoiceTranscriptionErrorKind::ModelUnavailable,
+            format!("failed to initialize ONNX Runtime: {error}"),
+        )
+    })
+}
+
 fn load_cohere(
     entry: &VoiceModelCatalogEntry,
     layout: &VoiceModelInstallLayout,
@@ -244,18 +253,21 @@ fn load_cohere(
         ));
     }
 
-    let model = CohereModel::load(layout.model_data_dir.as_path(), &Quantization::Int8).map_err(
-        |error| {
-            transcription_error(
-                VoiceTranscriptionErrorKind::ModelUnavailable,
-                format!(
-                    "failed to eagerly load local Cohere model `{}` from {}: {error}",
-                    entry.id,
-                    layout.model_data_dir.display()
-                ),
-            )
-        },
-    )?;
+    let model = CohereModel::load_with_environment(
+        onnx_environment()?,
+        layout.model_data_dir.as_path(),
+        &Quantization::Int8,
+    )
+    .map_err(|error| {
+        transcription_error(
+            VoiceTranscriptionErrorKind::ModelUnavailable,
+            format!(
+                "failed to eagerly load local Cohere model `{}` from {}: {error}",
+                entry.id,
+                layout.model_data_dir.display()
+            ),
+        )
+    })?;
     Ok(LoadedVoiceEngine::Cohere(model))
 }
 
@@ -307,18 +319,21 @@ fn load_canary(
         ));
     };
 
-    let model = CanaryModel::load(layout.model_data_dir.as_path(), &Quantization::Int8).map_err(
-        |error| {
-            transcription_error(
-                VoiceTranscriptionErrorKind::ModelUnavailable,
-                format!(
-                    "failed to eagerly load local Canary model `{}` from {}: {error}",
-                    entry.id,
-                    layout.model_data_dir.display()
-                ),
-            )
-        },
-    )?;
+    let model = CanaryModel::load_with_environment(
+        onnx_environment()?,
+        layout.model_data_dir.as_path(),
+        &Quantization::Int8,
+    )
+    .map_err(|error| {
+        transcription_error(
+            VoiceTranscriptionErrorKind::ModelUnavailable,
+            format!(
+                "failed to eagerly load local Canary model `{}` from {}: {error}",
+                entry.id,
+                layout.model_data_dir.display()
+            ),
+        )
+    })?;
     Ok(LoadedVoiceEngine::Canary(model))
 }
 
@@ -356,18 +371,21 @@ fn load_gigaam(
         ));
     }
 
-    let model = GigaAMModel::load(layout.model_data_dir.as_path(), &Quantization::Int8).map_err(
-        |error| {
-            transcription_error(
-                VoiceTranscriptionErrorKind::ModelUnavailable,
-                format!(
-                    "failed to eagerly load local GigaAM model `{}` from {}: {error}",
-                    entry.id,
-                    layout.model_data_dir.display()
-                ),
-            )
-        },
-    )?;
+    let model = GigaAMModel::load_with_environment(
+        onnx_environment()?,
+        layout.model_data_dir.as_path(),
+        &Quantization::Int8,
+    )
+    .map_err(|error| {
+        transcription_error(
+            VoiceTranscriptionErrorKind::ModelUnavailable,
+            format!(
+                "failed to eagerly load local GigaAM model `{}` from {}: {error}",
+                entry.id,
+                layout.model_data_dir.display()
+            ),
+        )
+    })?;
     Ok(LoadedVoiceEngine::GigaAm(model))
 }
 
@@ -412,17 +430,21 @@ fn load_sense_voice(
         ));
     }
 
-    let model = SenseVoiceModel::load(layout.model_data_dir.as_path(), &Quantization::Int8)
-        .map_err(|error| {
-            transcription_error(
-                VoiceTranscriptionErrorKind::ModelUnavailable,
-                format!(
-                    "failed to eagerly load local SenseVoice model `{}` from {}: {error}",
-                    entry.id,
-                    layout.model_data_dir.display()
-                ),
-            )
-        })?;
+    let model = SenseVoiceModel::load_with_environment(
+        onnx_environment()?,
+        layout.model_data_dir.as_path(),
+        &Quantization::Int8,
+    )
+    .map_err(|error| {
+        transcription_error(
+            VoiceTranscriptionErrorKind::ModelUnavailable,
+            format!(
+                "failed to eagerly load local SenseVoice model `{}` from {}: {error}",
+                entry.id,
+                layout.model_data_dir.display()
+            ),
+        )
+    })?;
     Ok(LoadedVoiceEngine::SenseVoice(model))
 }
 
@@ -472,17 +494,22 @@ fn load_moonshine_streaming(
         ));
     };
 
-    let model = StreamingModel::load(layout.model_data_dir.as_path(), 0, &Quantization::Int8)
-        .map_err(|error| {
-            transcription_error(
-                VoiceTranscriptionErrorKind::ModelUnavailable,
-                format!(
-                    "failed to eagerly load local Moonshine streaming model `{}` from {}: {error}",
-                    entry.id,
-                    layout.model_data_dir.display()
-                ),
-            )
-        })?;
+    let model = StreamingModel::load_with_environment(
+        onnx_environment()?,
+        layout.model_data_dir.as_path(),
+        0,
+        &Quantization::Int8,
+    )
+    .map_err(|error| {
+        transcription_error(
+            VoiceTranscriptionErrorKind::ModelUnavailable,
+            format!(
+                "failed to eagerly load local Moonshine streaming model `{}` from {}: {error}",
+                entry.id,
+                layout.model_data_dir.display()
+            ),
+        )
+    })?;
     Ok(LoadedVoiceEngine::MoonshineStreaming(model))
 }
 
@@ -523,7 +550,8 @@ fn load_moonshine_base(
         ));
     }
 
-    let model = MoonshineModel::load(
+    let model = MoonshineModel::load_with_environment(
+        onnx_environment()?,
         layout.model_data_dir.as_path(),
         MoonshineVariant::Base,
         &Quantization::Int8,
@@ -585,18 +613,21 @@ fn load_parakeet(
         ));
     };
 
-    let model = ParakeetModel::load(layout.model_data_dir.as_path(), &Quantization::Int8).map_err(
-        |error| {
-            transcription_error(
-                VoiceTranscriptionErrorKind::ModelUnavailable,
-                format!(
-                    "failed to eagerly load local Parakeet model `{}` from {}: {error}",
-                    entry.id,
-                    layout.model_data_dir.display()
-                ),
-            )
-        },
-    )?;
+    let model = ParakeetModel::load_with_environment(
+        onnx_environment()?,
+        layout.model_data_dir.as_path(),
+        &Quantization::Int8,
+    )
+    .map_err(|error| {
+        transcription_error(
+            VoiceTranscriptionErrorKind::ModelUnavailable,
+            format!(
+                "failed to eagerly load local Parakeet model `{}` from {}: {error}",
+                entry.id,
+                layout.model_data_dir.display()
+            ),
+        )
+    })?;
     Ok(LoadedVoiceEngine::Parakeet(model))
 }
 

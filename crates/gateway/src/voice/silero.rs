@@ -36,7 +36,7 @@ struct SileroV4Session {
 
 impl SileroV4Session {
     fn new(path: &Path) -> Result<Self> {
-        let session = Session::builder()?
+        let session = Session::builder(crate::onnx_environment::environment()?)?
             // Drop the recoverable builder before converting errors to anyhow.
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(ort::Error::<()>::from)?
@@ -186,6 +186,40 @@ pub(super) fn check_asset_failure_for_test(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires installed Parakeet v3 and BGE Small models in PIONEER_ONNX_SMOKE_HOME"]
+    fn gateway_onnx_models_share_one_environment() {
+        use crate::thread_episodic_embedding::LocalEmbeddingProvider;
+        use crate::voice::{
+            model_catalog::{parakeet_v3_int8_catalog_entry, voice_model_install_layout},
+            runtime::LoadedVoiceEngine,
+        };
+        use pioneer_memory::ThreadEpisodicEmbeddingProvider;
+        use std::path::PathBuf;
+
+        let home = PathBuf::from(
+            std::env::var_os("PIONEER_ONNX_SMOKE_HOME")
+                .expect("runtime home with installed models"),
+        );
+        let config = pioneer_config::AppConfig::load().expect("Gateway configuration");
+        let entry = parakeet_v3_int8_catalog_entry();
+        let layout = voice_model_install_layout(&entry, &config, &home).expect("Parakeet layout");
+        let _asr = LoadedVoiceEngine::load(&entry, &layout).expect("all Parakeet sessions");
+
+        let mut vad = create_voice_detector(&CancellationToken::new()).expect("bundled Silero");
+        vad.speech_probability(&[0.0; VOICE_VAD_FRAME_SAMPLES])
+            .expect("Silero inference");
+
+        let embedding =
+            LocalEmbeddingProvider::from_runtime_home(&home, "bge-small-en-v1.5", true, false)
+                .expect("local embedding provider");
+        let vector = embedding
+            .embed_text("Pioneer ONNX smoke test")
+            .expect("embedding inference");
+        assert_eq!(vector.len(), embedding.dimension());
+        assert!(vector.iter().all(|value| value.is_finite()));
+    }
 
     #[test]
     fn missing_truncated_and_same_size_corrupt_asset_fail_before_native_load() {

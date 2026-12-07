@@ -88,7 +88,7 @@ impl OnnxLocalEmbeddingRuntime {
                 direction: TruncationDirection::Right,
             }))
             .map_err(|error| anyhow::anyhow!("failed to configure embedding tokenizer: {error}"))?;
-        let session = Session::builder()?
+        let session = Session::builder(crate::onnx_environment::environment()?)?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(ort::Error::<()>::from)?
             .with_intra_threads(4)
