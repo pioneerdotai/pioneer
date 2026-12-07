@@ -771,7 +771,7 @@ async fn permission_audit_ack_distinguishes_failed_and_deferred_projection() {
         .await
         .unwrap();
     let turn_ids = [TURN.to_owned()];
-    let now = first.next_run_at.max(second.next_run_at).timestamp() + 1;
+    let now = std::cmp::max(first.next_run_at, second.next_run_at).timestamp() + 1;
     for successor_status in ["pending", "projected"] {
         let replay = store
             .replay_turn_event_projection_frontier(now, 1, Some(&turn_ids), now)
