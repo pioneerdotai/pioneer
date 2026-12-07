@@ -1183,8 +1183,12 @@ impl ThreadSidebarView {
     }
 
     fn toggle_sidebar_section(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.collapsed_sections.remove(id) {
+        let collapsed = !self.collapsed_sections.remove(id);
+        if collapsed {
             self.collapsed_sections.insert(id.to_owned());
+        }
+        if let Some(workspace) = self.active_workspace_id() {
+            (self.save_section_collapse)(workspace, id, collapsed, cx);
         }
         self.refresh_sidebar_tree_state(true, false, cx);
         cx.notify();

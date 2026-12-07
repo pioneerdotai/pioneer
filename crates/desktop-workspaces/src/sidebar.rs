@@ -42,6 +42,8 @@ pub(super) struct ThreadSidebarView {
     pub client: Arc<ClientCore>,
     load_expansion: Rc<dyn Fn(&str, &mut App) -> HashMap<String, bool>>,
     save_expansion: Rc<dyn Fn(&str, &str, bool, &mut App)>,
+    load_collapsed_sections: crate::LoadCollapsedSections,
+    pub(super) save_section_collapse: crate::SaveSectionCollapse,
     bootstrap_connection: Option<u64>,
     bootstrap_authorization: Option<(u64, u64)>,
     pub rename_thread_dialog: crate::DialogPresenter,
@@ -156,6 +158,8 @@ impl ThreadSidebarView {
         let mut view = Self {
             load_expansion: config.load_expansion,
             save_expansion: config.save_expansion,
+            load_collapsed_sections: config.load_collapsed_sections,
+            save_section_collapse: config.save_section_collapse,
             bootstrap_connection: None,
             bootstrap_authorization: None,
             rename_thread_dialog: config.rename_thread_dialog,
@@ -300,7 +304,10 @@ impl ThreadSidebarView {
             self.tree_structure.clear();
             self.sidebar_list.reset(0);
             self.sidebar_blocks = Rc::default();
-            self.collapsed_sections.clear();
+            self.collapsed_sections = navigation
+                .workspace_id()
+                .map(|id| (self.load_collapsed_sections)(id, cx))
+                .unwrap_or_default();
             self.sidebar_row_heights.borrow_mut().clear();
             self.retained_sidebar_rows.clear();
             self.prepared_sidebar = Default::default();

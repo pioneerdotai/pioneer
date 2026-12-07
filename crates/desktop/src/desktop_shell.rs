@@ -1561,6 +1561,16 @@ pub(crate) fn workspace_navigation_config(
             window.open_dialog(cx, move |dialog, window, cx| builder(dialog, window, cx));
         },
     )
+    .with_section_collapse_persistence(
+        |workspace, cx| crate::state::collapsed_thread_sections_for_workspace(cx, workspace),
+        |workspace, section, collapsed, cx| {
+            if let Err(error) = crate::state::set_thread_section_collapsed_for_workspace(
+                cx, workspace, section, collapsed,
+            ) {
+                tracing::warn!(%error, "failed to save desktop sidebar section state");
+            }
+        },
+    )
 }
 
 pub(crate) fn thread_view_config(
