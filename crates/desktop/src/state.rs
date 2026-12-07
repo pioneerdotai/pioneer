@@ -4,7 +4,11 @@ use gpui_kit::{App, Global};
 #[cfg(not(test))]
 use pioneer_config::AppConfig;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::PathBuf,
+};
 use tracing::warn;
 
 const DESKTOP_STATE_FILE_NAME: &str = "desktop-state.toml";
@@ -43,6 +47,8 @@ struct ThreadsState {
     folders: ThreadFoldersState,
     #[serde(default)]
     workspaces: HashMap<String, WorkspaceThreadsState>,
+    #[serde(default)]
+    collapsed_sections: HashMap<String, HashSet<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -151,6 +157,52 @@ pub(crate) fn set_thread_folder_expanded_for_workspace(
 
     write_state_file(path.as_path(), serialized)?;
     Ok(())
+}
+
+pub(crate) fn collapsed_thread_sections_for_workspace(
+    cx: &mut App,
+    workspace_id: &str,
+) -> HashSet<String> {
+    if let Err(error) = ensure_loaded(cx) {
+        warn!(%error, "failed to load desktop state for sidebar sections");
+        return HashSet::new();
+    }
+
+    cx.global::<DesktopStateStore>()
+        .state
+        .sidebar
+        .threads
+        .collapsed_sections
+        .get(workspace_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub(crate) fn set_thread_section_collapsed_for_workspace(
+    cx: &mut App,
+    workspace_id: &str,
+    section_id: &str,
+    collapsed: bool,
+) -> Result<()> {
+    ensure_loaded(cx)?;
+    let (path, serialized) = {
+        let store = cx.global_mut::<DesktopStateStore>();
+        let sections = &mut store.state.sidebar.threads.collapsed_sections;
+        if collapsed {
+            sections
+                .entry(workspace_id.to_owned())
+                .or_default()
+                .insert(section_id.to_owned());
+        } else if let Some(workspace) = sections.get_mut(workspace_id) {
+            workspace.remove(section_id);
+            if workspace.is_empty() {
+                sections.remove(workspace_id);
+            }
+        }
+        (store.path.clone(), serialize_state(&store.state)?)
+    };
+
+    write_state_file(&path, serialized)
 }
 
 fn thread_folders_expanded_from_state(

@@ -14,16 +14,6 @@ impl PackageCatalogView {
         })
         .into()
     }
-    pub(super) fn begin_install(&mut self, cx: &mut Context<Self>) {
-        self.pick_source(
-            if self.kind == pioneer_client::plugins::PackageKind::App {
-                SkillUploadTarget::AppPreview
-            } else {
-                SkillUploadTarget::PluginInstall
-            },
-            cx,
-        );
-    }
 }
 impl Render for PluginsSidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -43,8 +33,6 @@ impl Render for PluginsSidebar {
         let selected = view.selected_plugin().cloned();
         let component = view.child_details.clone();
         let back_owner = self.owner.clone();
-        let refresh_owner = self.owner.clone();
-        let install_owner = self.owner.clone();
         let mut back = v_flex().pt_4().px_2().gap_1();
         let mut actions = v_flex().pt_4().px_2().gap_1();
         if view.selected.is_some() {
@@ -101,23 +89,18 @@ impl Render for PluginsSidebar {
                     })
             });
         if let Some(plugin) = selected.filter(|_| manage) {
-            if plugin.state != "removing" {
+            let registry_managed = plugin
+                .metadata
+                .app
+                .as_ref()
+                .is_some_and(|app| app.registry_managed);
+            if plugin.state != "removing" && !registry_managed {
                 let update_owner = self.owner.clone();
                 let update = plugin.clone();
-                let registry_managed = plugin
-                    .metadata
-                    .app
-                    .as_ref()
-                    .is_some_and(|app| app.registry_managed);
                 actions = actions.child(
                     sidebar_action(
                         "plugin-sidebar-update",
-                        t!(if registry_managed {
-                            "marketplace.store_tab"
-                        } else {
-                            "plugins.update"
-                        })
-                        .to_string(),
+                        t!("plugins.update").to_string(),
                         SidebarIcon::RefreshCw,
                         false,
                         busy || view.applying_update.is_some(),
@@ -125,11 +108,6 @@ impl Render for PluginsSidebar {
                     )
                     .on_click(move |_, window, cx| {
                         let _ = update_owner.update(cx, |view, cx| {
-                            if registry_managed {
-                                view.select_plugin(None, cx);
-                                view.open_marketplace(window, cx);
-                                return;
-                            }
                             view.pick_source(
                                 if view.kind == pioneer_client::plugins::PackageKind::App {
                                     SkillUploadTarget::AppUpdatePreview {
@@ -191,36 +169,6 @@ impl Render for PluginsSidebar {
                     let _ = remove_owner.update(cx, |view, cx| {
                         view.confirm_remove(remove_target.clone(), window, cx)
                     });
-                }),
-            );
-        } else if view.selected.is_none() && manage {
-            actions = actions.child(
-                sidebar_action(
-                    "plugins-sidebar-install",
-                    t!("plugins.install").to_string(),
-                    SidebarIcon::Plus,
-                    true,
-                    !available || busy || view.applying_update.is_some(),
-                    cx,
-                )
-                .on_click(move |_, _, cx| {
-                    let _ = install_owner.update(cx, |view, cx| view.begin_install(cx));
-                }),
-            );
-        }
-        if view.selected.is_none() {
-            actions = actions.child(
-                sidebar_action(
-                    "plugins-sidebar-refresh",
-                    t!("plugins.refresh").to_string(),
-                    SidebarIcon::RefreshCw,
-                    false,
-                    !available || view.input.busy,
-                    cx,
-                )
-                .loading(view.input.busy)
-                .on_click(move |_, _, cx| {
-                    let _ = refresh_owner.update(cx, |view, cx| view.refresh(cx));
                 }),
             );
         }

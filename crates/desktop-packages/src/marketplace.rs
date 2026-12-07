@@ -1,5 +1,9 @@
 use super::*;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{
+    input::{Input, InputEvent, InputState},
+    spinner::Spinner,
+    tab::TabBar,
+};
 use pioneer_protocol::{
     AppCatalogEntry, AppCatalogInstallation, AppPreviewTarget, AppsCatalogInstallParams,
     AppsCatalogParams,
@@ -22,6 +26,8 @@ type TestCatalogPage = std::sync::Arc<
 #[derive(Default)]
 pub(super) struct Marketplace {
     pub(super) visible: bool,
+    pub(super) in_apps: bool,
+    pub(super) tab_selected: bool,
     pub(super) loaded: bool,
     pub(super) apps: Vec<AppCatalogEntry>,
     #[cfg(test)]
@@ -33,6 +39,13 @@ pub(super) struct Marketplace {
     pub(super) refresh_queued: bool,
     pub(super) catalog_failed: bool,
     pub(super) errors: HashMap<String, String>,
+}
+
+impl Marketplace {
+    pub(super) fn select_tab(&mut self, store: bool) {
+        self.visible = store;
+        self.tab_selected = true;
+    }
 }
 
 fn error_label(error: &anyhow::Error) -> String {
@@ -338,7 +351,13 @@ impl PackageCatalogView {
         cx.notify();
     }
 
-    pub(super) fn open_marketplace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_marketplace(&mut self, cx: &mut Context<Self>) {
+        self.marketplace.select_tab(true);
+        self.fetch_marketplace(cx);
+        cx.notify();
+    }
+
+    fn ensure_marketplace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.marketplace.search.is_none() {
             let input = cx.new(|cx| {
                 InputState::new(window, cx).placeholder(t!("marketplace.search").to_string())
@@ -353,42 +372,63 @@ impl PackageCatalogView {
             ));
             self.marketplace.search = Some(input);
         }
-        self.marketplace.visible = true;
-        self.fetch_marketplace(cx);
-        cx.notify();
     }
 
     pub(super) fn render_marketplace_tabs(
-        &self,
-        installed: Option<AnyElement>,
+        &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut panel = v_flex().size_full().min_h_0().child(
+        let tabs = TabBar::new("apps-catalog-tabs")
+            .pill()
+            .when(self.marketplace.tab_selected, |tabs| {
+                tabs.selected_index(usize::from(self.marketplace.visible))
+            })
+            .child(t!("marketplace.installed_tab").to_string())
+            .child(t!("marketplace.store_tab").to_string())
+            .on_click(cx.listener(|view, &index, _, cx| {
+                if index == 0 {
+                    view.marketplace.select_tab(false);
+                    cx.notify();
+                } else {
+                    view.open_marketplace(cx);
+                }
+            }));
+        let panel = v_flex().size_full().min_h_0().child(
             h_flex()
+                .flex_shrink_0()
                 .px_6()
-                .pt_4()
-                .gap_2()
-                .child(
-                    Button::new("apps-installed-tab")
-                        .label(t!("marketplace.installed_tab").to_string())
-                        .selected(!self.marketplace.visible)
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.marketplace.visible = false;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("apps-store-tab")
-                        .label(t!("marketplace.store_tab").to_string())
-                        .selected(self.marketplace.visible)
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.open_marketplace(window, cx);
-                        })),
-                ),
+                .py_2()
+                .justify_center()
+                .child(tabs),
         );
-        if let Some(installed) = installed {
+        if !self.marketplace.tab_selected {
+            let loading = self.connected() && self.readable() && self.input.error.is_none();
+            let status = if loading {
+                t!("apps.loading").to_string()
+            } else {
+                self.missing_parent_label()
+            };
             return panel
-                .child(div().flex_1().min_h_0().child(installed))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .p_6()
+                        .text_sm()
+                        .text_center()
+                        .text_color(cx.theme().muted_foreground)
+                        .when(loading, |view| view.child(Spinner::new().small()))
+                        .child(status),
+                )
+                .into_any_element();
+        }
+        if !self.marketplace.visible {
+            return panel
+                .child(div().flex_1().min_h_0().child(self.render_list(window, cx)))
                 .into_any_element();
         }
         if !self.connected() || !self.readable() {
@@ -400,6 +440,7 @@ impl PackageCatalogView {
                 }))
                 .into_any_element();
         }
+        self.ensure_marketplace_search(window, cx);
         let search = self.marketplace.search.as_ref();
         let query = search
             .map(|search| search.read(cx).value().trim().to_lowercase())
@@ -414,53 +455,113 @@ impl PackageCatalogView {
             })
             .cloned()
             .collect::<Vec<_>>();
+        let gap = window.rem_size() * 1.5;
+        let width = window.viewport_size().width - self.sidebar_width - gap * 2.;
+        let columns = ((width + gap) / (px(280.) + gap)).floor().clamp(1., 4.) as u16;
         let pending = self.marketplace.request.is_some();
-        panel = panel.child(
-            h_flex()
-                .gap_3()
-                .px_6()
-                .py_4()
-                .child(div().flex_1().children(search.map(Input::new)))
-                .child(
-                    Button::new("apps-store-refresh")
-                        .label(t!("marketplace.refresh").to_string())
-                        .disabled(pending)
-                        .on_click(cx.listener(|view, _, _, cx| view.fetch_marketplace(cx))),
+        let no_rows = rows.is_empty();
+        let status = if pending {
+            Some(("marketplace.loading", cx.theme().muted_foreground))
+        } else if self.marketplace.catalog_failed {
+            Some(("marketplace.catalog_failed", cx.theme().danger))
+        } else if self.marketplace.loaded && no_rows {
+            Some(("marketplace.empty", cx.theme().muted_foreground))
+        } else {
+            None
+        };
+        let refresh_label = t!("marketplace.refresh").to_string();
+        let search_bar = h_flex()
+            .absolute()
+            .bottom_4()
+            .left_0()
+            .right_0()
+            .justify_center()
+            .child(
+                div().w_full().max_w(px(800.)).px_6().child(
+                    h_flex()
+                        .occlude()
+                        .w_full()
+                        .h_10()
+                        .items_center()
+                        .gap_2()
+                        .pl_2()
+                        .pr_2()
+                        .bg(cx.theme().background)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded_2xl()
+                        .shadow_xs()
+                        .child(div().flex_1().min_w_0().children(
+                            search.map(|input| {
+                                Input::new(input).appearance(false).w_full().min_w_0()
+                            }),
+                        ))
+                        .child(
+                            Button::new("apps-store-refresh")
+                                .ghost()
+                                .small()
+                                .icon(Icon::new(IconName::RefreshCw).path("icons/refresh-cw.svg"))
+                                .accessibility_label(refresh_label)
+                                .disabled(pending)
+                                .on_click(cx.listener(|view, _, _, cx| view.fetch_marketplace(cx))),
+                        ),
                 ),
-        );
+            );
         panel
             .child(
-                v_flex()
-                    .id("apps-store-results")
+                div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
                     .child(
                         v_flex()
-                            .px_6()
-                            .pb_6()
-                            .gap_3()
-                            .when(pending, |list| {
-                                list.child(t!("marketplace.loading").to_string())
-                            })
-                            .when(self.marketplace.catalog_failed, |list| {
-                                list.child(
-                                    div()
-                                        .text_color(cx.theme().danger)
-                                        .child(t!("marketplace.catalog_failed").to_string()),
-                                )
-                            })
-                            .when(
-                                !pending && self.marketplace.loaded && rows.is_empty(),
-                                |list| list.child(t!("marketplace.empty").to_string()),
-                            )
-                            .children(rows.into_iter().map(|app| self.marketplace_row(app, cx))),
-                    ),
+                            .id("apps-store-results")
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .child(
+                                v_flex()
+                                    .px_6()
+                                    .pt_4()
+                                    .pb_20()
+                                    .gap_3()
+                                    .when(no_rows, |view| view.min_h(relative(1.)).justify_center())
+                                    .when(!no_rows, |view| {
+                                        view.child(
+                                            div()
+                                                .grid()
+                                                .w_full()
+                                                .grid_cols(columns)
+                                                .gap_6()
+                                                .children(
+                                                    rows.into_iter()
+                                                        .map(|app| self.marketplace_cell(app, cx)),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(status, |view, (label, color)| {
+                                        view.child(
+                                            v_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .gap_2()
+                                                .py_4()
+                                                .text_sm()
+                                                .text_center()
+                                                .text_color(color)
+                                                .when(pending, |status| {
+                                                    status.child(Spinner::new().small())
+                                                })
+                                                .child(t!(label).to_string()),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(search_bar),
             )
             .into_any_element()
     }
 
-    fn marketplace_row(&self, app: AppCatalogEntry, cx: &mut Context<Self>) -> AnyElement {
+    fn marketplace_cell(&self, app: AppCatalogEntry, cx: &mut Context<Self>) -> AnyElement {
         let manage = self
             .workspace
             .as_deref()
@@ -470,67 +571,73 @@ impl PackageCatalogView {
             app.installation,
             AppCatalogInstallation::Installed { partial: true, .. }
         );
-        let (open, action, status) = match &app.installation {
-            AppCatalogInstallation::Available => (None, Some("marketplace.install"), None),
-            AppCatalogInstallation::Manual {
-                target, downgrade, ..
-            } => (
-                Some(target),
-                Some("marketplace.adopt"),
-                Some(if *downgrade {
-                    "marketplace.manual_newer"
-                } else {
-                    "marketplace.manual"
-                }),
-            ),
+        let (open, action) = match &app.installation {
+            AppCatalogInstallation::Available
+            | AppCatalogInstallation::Retained { .. }
+            | AppCatalogInstallation::RetainedManual { .. } => (None, Some("marketplace.install")),
+            AppCatalogInstallation::Manual { target, .. } => (Some(target), Some("plugins.update")),
             AppCatalogInstallation::Installed {
                 target,
                 update_available,
                 ..
-            } => (
-                Some(target),
-                update_available.then_some("marketplace.update"),
-                Some(if partial {
-                    "marketplace.partial"
-                } else {
-                    "marketplace.installed_tab"
-                }),
-            ),
-            AppCatalogInstallation::Retained { .. }
-            | AppCatalogInstallation::RetainedManual { .. } => (
-                None,
-                Some("marketplace.install"),
-                Some("marketplace.retained"),
-            ),
-            AppCatalogInstallation::Unavailable => (None, None, Some("marketplace.unavailable")),
+            } => (Some(target), update_available.then_some("plugins.update")),
+            AppCatalogInstallation::Unavailable => (None, None),
         };
-        let open_primary = matches!(
-            app.installation,
-            AppCatalogInstallation::Manual {
-                downgrade: true,
-                ..
-            }
-        ) || action.is_none()
-            || !app.compatible
-            || !manage;
-        let current_version = match &app.installation {
-            AppCatalogInstallation::Manual { version, .. }
-            | AppCatalogInstallation::RetainedManual { version, .. }
-            | AppCatalogInstallation::Installed { version, .. } => version.as_deref(),
-            _ => None,
-        };
+        let action = action.filter(|_| app.compatible && manage);
+        let replacing_manual_install =
+            action.is_some() && matches!(app.installation, AppCatalogInstallation::Manual { .. });
+        let open_primary = action.is_none();
         let title = app.name.clone();
         let description = app.description.clone();
-        let metadata = format!("{} · {}", app.developer, app.release.version);
         let slug = app.slug.clone();
-        let icon = app
+        let error = self.marketplace.errors.get(&slug).cloned();
+        let icon_background = cx.theme().secondary;
+        let icon_foreground = cx.theme().muted_foreground;
+        let fallback_icon = move || {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(icon_background)
+                .text_color(icon_foreground)
+                .child(Icon::new(IconName::Globe).size_6())
+                .into_any_element()
+        };
+        let light_icon = app
             .icon_url
-            .as_ref()
-            .filter(|url| url.starts_with("https://"))
-            .cloned()
-            .map(|url| img(url).size_10().rounded_md().into_any_element())
-            .unwrap_or_else(|| Icon::new(IconName::Globe).size_10().into_any_element());
+            .clone()
+            .filter(|url| url.starts_with("https://"));
+        let dark_icon = app
+            .icon_dark_url
+            .clone()
+            .filter(|url| url.starts_with("https://"));
+        let (preferred_icon, other_icon) = if cx.theme().mode.is_dark() {
+            (dark_icon, light_icon)
+        } else {
+            (light_icon, dark_icon)
+        };
+        let icon = match (preferred_icon, other_icon) {
+            (Some(url), Some(other)) if url != other => img(url)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .with_fallback(move || {
+                    img(other.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .with_fallback(fallback_icon)
+                        .into_any_element()
+                })
+                .into_any_element(),
+            (Some(url), _) | (None, Some(url)) => img(url)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .with_fallback(fallback_icon)
+                .into_any_element(),
+            (None, None) => fallback_icon(),
+        };
         let open = open
+            .filter(|_| !replacing_manual_install)
             .filter(|target| {
                 self.input.plugins.iter().any(|app| {
                     app.id == target.app_id
@@ -544,88 +651,164 @@ impl PackageCatalogView {
                 })
             })
             .map(|target| target.app_id.clone());
-        h_flex()
-            .gap_3()
-            .p_3()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(div().size_10().flex_none().child(icon))
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .gap_1()
-                    .child(div().font_semibold().child(title))
+        let app_text = canvas(
+            move |bounds, window, cx| {
+                let mut title_run = window.text_style().to_run(title.len());
+                title_run.font.weight = FontWeight::SEMIBOLD;
+                let title_wraps = title.contains('\n')
+                    || window
+                        .text_system()
+                        .layout_line(title.clone(), window.rem_size() * 0.875, &[title_run], None)
+                        .width
+                        > bounds.size.width;
+                let description_lines = if title_wraps { 1 } else { 2 };
+
+                let show_description = error.is_none() && !description.trim().is_empty();
+                let mut content = v_flex()
+                    .w(bounds.size.width)
+                    .h(bounds.size.height)
+                    .justify_center()
+                    .gap_0p5()
                     .child(
                         div()
                             .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(metadata),
+                            .font_semibold()
+                            .line_height(rems(1.))
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .child(title),
                     )
-                    .child(div().text_sm().child(description))
-                    .when_some(
-                        self.marketplace.errors.get(&slug).cloned(),
-                        |view, error| {
-                            view.child(div().text_sm().text_color(cx.theme().danger).child(error))
-                        },
-                    )
-                    .when_some(current_version, |view, version| {
-                        view.child(div().text_sm().child(
-                            t!("marketplace.current_version", version = version).to_string(),
-                        ))
-                    })
-                    .when_some(
-                        pending.then_some("marketplace.working").or(status),
-                        |view, status| view.child(div().text_sm().child(t!(status).to_string())),
-                    )
-                    .when(!app.compatible, |view| {
+                    .when_some(error, |view, error| {
                         view.child(
                             div()
-                                .text_sm()
-                                .child(t!("marketplace.incompatible").to_string()),
+                                .text_xs()
+                                .line_height(rems(0.875))
+                                .truncate()
+                                .text_color(cx.theme().danger)
+                                .child(error),
                         )
-                    }),
-            )
+                    })
+                    .when(show_description, |view| {
+                        view.child(
+                            div()
+                                .text_xs()
+                                .line_height(rems(0.875))
+                                .line_clamp(description_lines)
+                                .text_ellipsis()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(description),
+                        )
+                    })
+                    .into_any_element();
+                content.prepaint_as_root(
+                    bounds.origin,
+                    size(
+                        AvailableSpace::Definite(bounds.size.width),
+                        AvailableSpace::Definite(bounds.size.height),
+                    ),
+                    window,
+                    cx,
+                );
+                content
+            },
+            |_, mut content, window, cx| content.paint(window, cx),
+        )
+        .size_full();
+        let action_button = |id: SharedString, label: String| {
+            Button::new(id)
+                .small()
+                .w_full()
+                .rounded_full()
+                .label(label)
+                .disabled(pending)
+        };
+        let has_actions = open.is_some() || partial || action.is_some();
+        let actions = v_flex()
+            .flex_shrink_0()
+            .gap_1()
             .when_some(open, |row, app_id| {
                 row.child(
-                    Button::new(SharedString::from(format!("catalog-open-{slug}")))
-                        .label(t!("marketplace.open").to_string())
-                        .disabled(pending)
-                        .when(open_primary, |button| button.primary())
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if let Some(workspace_id) = view.workspace.clone() {
-                                cx.emit(PackageCatalogEvent::OpenApp {
-                                    workspace_id,
-                                    app_id: app_id.clone(),
-                                });
-                            }
-                        })),
+                    action_button(
+                        format!("catalog-open-{slug}").into(),
+                        t!("marketplace.open").to_string(),
+                    )
+                    .when(open_primary, |button| button.primary())
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if let Some(workspace_id) = view.workspace.clone() {
+                            cx.emit(PackageCatalogEvent::OpenApp {
+                                workspace_id,
+                                app_id: app_id.clone(),
+                            });
+                        }
+                    })),
                 )
             })
             .when(partial, |row| {
                 row.child(
-                    Button::new(SharedString::from(format!("catalog-recover-{slug}")))
-                        .label(t!("marketplace.open_installed").to_string())
-                        .disabled(pending)
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.marketplace.visible = false;
-                            view.refresh(cx);
-                            cx.notify();
-                        })),
+                    action_button(
+                        format!("catalog-recover-{slug}").into(),
+                        t!("marketplace.open_installed").to_string(),
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.marketplace.select_tab(false);
+                        view.refresh(cx);
+                        cx.notify();
+                    })),
                 )
             })
-            .when_some(action.filter(|_| app.compatible && manage), |row, label| {
-                row.child(
+            .when_some(action, |row, action_key| {
+                let label = t!(action_key).to_string();
+                let button = if pending {
+                    let foreground = cx.theme().button_primary_foreground;
                     Button::new(SharedString::from(format!("catalog-change-{slug}")))
-                        .label(t!(label).to_string())
+                        .small()
+                        .w_full()
+                        .rounded_full()
+                        .primary()
+                        .disabled(true)
+                        .bg(cx.theme().tokens.button_primary)
+                        .text_color(foreground)
+                        .accessibility_label(t!("marketplace.working").to_string())
+                        .child(
+                            div()
+                                .relative()
+                                .min_w_0()
+                                .child(div().truncate().opacity(0.).child(label))
+                                .child(
+                                    h_flex()
+                                        .absolute()
+                                        .inset_0()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(Spinner::new().small().color(foreground)),
+                                ),
+                        )
+                } else {
+                    action_button(format!("catalog-change-{slug}").into(), label)
                         .when(!open_primary, |button| button.primary())
-                        .disabled(pending)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.confirm_marketplace_change(app.clone(), window, cx);
-                        })),
-                )
-            })
+                };
+                row.child(button.on_click(cx.listener(move |view, _, window, cx| {
+                    view.confirm_marketplace_change(app.clone(), window, cx);
+                })))
+            });
+
+        h_flex()
+            .id(SharedString::from(format!("marketplace-app-{slug}")))
+            .h(rems(3.))
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .overflow_hidden()
+            .child(pioneer_desktop_foundation::catalog_icon(icon, rems(3.)))
+            .child(
+                div()
+                    .id("marketplace-app-text")
+                    .min_w_0()
+                    .h_full()
+                    .flex_1()
+                    .child(app_text),
+            )
+            .when(has_actions, |cell| cell.child(actions))
             .into_any_element()
     }
 }

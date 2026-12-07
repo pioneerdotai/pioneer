@@ -14,7 +14,14 @@ use gpui_kit::component::dialog::Dialog;
 use gpui_kit::{prelude::*, *};
 use pioneer_client::{agents_doc::scope::AgentsDocEditorScope, core::ClientCore};
 use pioneer_desktop_foundation::ClientBindingRegistrar;
-use std::{collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+};
+type LoadCollapsedSections = Rc<dyn Fn(&str, &mut App) -> HashSet<String>>;
+type SaveSectionCollapse = Rc<dyn Fn(&str, &str, bool, &mut App)>;
+
 type DialogBuilder = Rc<dyn Fn(Dialog, &mut Window, &mut App) -> Dialog>;
 type DialogPresenter = Rc<dyn Fn(DialogBuilder, &mut Window, &mut App)>;
 
@@ -37,6 +44,8 @@ pub struct WorkspaceNavigationConfig {
     registrar: Arc<dyn ClientBindingRegistrar>,
     load_expansion: Rc<dyn Fn(&str, &mut App) -> HashMap<String, bool>>,
     save_expansion: Rc<dyn Fn(&str, &str, bool, &mut App)>,
+    load_collapsed_sections: LoadCollapsedSections,
+    save_section_collapse: SaveSectionCollapse,
     rename_thread_dialog: DialogPresenter,
     rename_folder_dialog: DialogPresenter,
     rename_workspace_dialog: DialogPresenter,
@@ -59,12 +68,24 @@ impl WorkspaceNavigationConfig {
             registrar,
             load_expansion: Rc::new(load_expansion),
             save_expansion: Rc::new(save_expansion),
+            load_collapsed_sections: Rc::new(|_, _| HashSet::new()),
+            save_section_collapse: Rc::new(|_, _, _, _| {}),
             rename_thread_dialog: Rc::new(rename_thread_dialog),
             rename_folder_dialog: Rc::new(rename_folder_dialog),
             rename_workspace_dialog: Rc::new(rename_workspace_dialog),
             create_workspace_dialog: Rc::new(create_workspace_dialog),
         }
     }
+    pub fn with_section_collapse_persistence(
+        mut self,
+        load: impl Fn(&str, &mut App) -> HashSet<String> + 'static,
+        save: impl Fn(&str, &str, bool, &mut App) + 'static,
+    ) -> Self {
+        self.load_collapsed_sections = Rc::new(load);
+        self.save_section_collapse = Rc::new(save);
+        self
+    }
+
     pub fn with_independent_selection(mut self) -> Self {
         self.independent_selection = true;
         self

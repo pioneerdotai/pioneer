@@ -393,7 +393,17 @@ impl PackageCatalogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy(cx) {
+        let origin = self.client.navigation_snapshot();
+        let from_installed = matches!(
+            origin.destination(),
+            pioneer_client::navigation::SemanticDestination::Apps
+        );
+        let available = if from_installed {
+            self.can_remove_installed_app(&parent.id, cx)
+        } else {
+            !self.busy(cx)
+        };
+        if !available {
             return;
         }
         // A native prompt can deactivate its parent window. Retain an explicit
@@ -431,17 +441,24 @@ impl PackageCatalogView {
             let _confirmation_demand = confirmation_demand;
             let answer = answer.await;
             let _ = view.update(cx, |view, cx| {
-                if view.workspace != workspace
+                view.restore_confirmation = None;
+                if view.client.navigation_snapshot().destination() != origin.destination()
+                    || view.workspace != workspace
                     || view.connection != connection
                     || view.client.authorization_permissions_epoch() != authorization
                 {
+                    cx.notify();
                     return;
                 }
-                view.restore_confirmation = None;
                 if let Ok(choice @ (0 | 1)) = answer {
-                    if view
-                        .selected_plugin()
-                        .is_some_and(|p| p.id == parent.id && p.revision == parent.revision)
+                    let current = if from_installed {
+                        view.input.plugins.iter().find(|app| app.id == parent.id)
+                    } else {
+                        view.selected_plugin()
+                    };
+                    if current.is_some_and(|item| {
+                        item.id == parent.id && item.revision == parent.revision
+                    }) && (!from_installed || view.can_remove_installed_app(&parent.id, cx))
                     {
                         view.mutate(
                             parent,
@@ -450,7 +467,8 @@ impl PackageCatalogView {
                             },
                             cx,
                         );
-                    } else if view.selected.as_deref() == Some(parent.id.as_str()) {
+                    } else if from_installed || view.selected.as_deref() == Some(parent.id.as_str())
+                    {
                         view.set_presentation_error(Some(t!("plugins.change_failed").to_string()));
                     }
                 }

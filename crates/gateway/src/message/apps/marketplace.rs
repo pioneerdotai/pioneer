@@ -27,6 +27,7 @@ struct Listing {
     name: String,
     description: String,
     icon_url: Option<String>,
+    icon_dark_url: Option<String>,
     developer: Developer,
     release: Release,
 }
@@ -162,7 +163,12 @@ impl Registry {
         Ok(serde_json::from_slice(&body)?)
     }
 
-    fn icon(&self, listing: &Listing) -> Option<String> {
+    fn icon(&self, listing: &Listing, dark: bool) -> Option<String> {
+        let (slot, url) = if dark {
+            ("icon-dark", listing.icon_dark_url.as_deref()?)
+        } else {
+            ("icon-light", listing.icon_url.as_deref()?)
+        };
         // Only render Registry-hosted artwork. A catalog entry must not cause
         // the desktop to contact a host selected by an app publisher.
         let base = self
@@ -173,10 +179,10 @@ impl Registry {
                 "releases",
                 &listing.release.version,
                 "media",
-                "icon-light",
+                slot,
             ])
             .ok()?;
-        let url = self.base.join(listing.icon_url.as_deref()?).ok()?;
+        let url = self.base.join(url).ok()?;
         (url == base).then(|| url.into())
     }
 
@@ -410,13 +416,15 @@ impl MessageProcessor {
                     &parents,
                     &incomplete_components,
                 );
-                let icon_url = registry.icon(&listing);
+                let icon_url = registry.icon(&listing, false);
+                let icon_dark_url = registry.icon(&listing, true);
                 apps.push(AppCatalogEntry {
                     slug: listing.slug,
                     name: listing.name,
                     description: listing.description,
                     developer: format!("{} (@{})", listing.developer.name, listing.developer.slug),
                     icon_url,
+                    icon_dark_url,
                     release,
                     compatible,
                     installation,

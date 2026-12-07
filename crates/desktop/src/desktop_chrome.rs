@@ -2,7 +2,7 @@ use crate::assets::PioneerIconName;
 use crate::desktop_navigation::MainRoute;
 use crate::desktop_navigation::{
     OpenAdministration, OpenApps, OpenMcp, OpenPlugins, OpenProviders, OpenSettings, OpenSkills,
-    OpenThreads,
+    OpenThreads, ToggleCatalog,
 };
 use gpui_kit::component::{Icon, button::*, separator::Separator, theme::ActiveTheme, *};
 use gpui_kit::{prelude::*, *};
@@ -45,9 +45,7 @@ pub(crate) fn bottom_bar(
     let is_providers_view_active = route == MainRoute::Providers;
     let is_administration_view_active = route == MainRoute::Administration;
     let is_settings_view_active = route == MainRoute::Settings;
-    let is_plugins_view_active = route == MainRoute::Plugins;
-    let is_mcp_view_active = matches!(route, MainRoute::Mcp | MainRoute::McpDetails);
-    let is_skills_view_active = matches!(route, MainRoute::Skills | MainRoute::SkillDetails);
+    let is_catalog_active = route.catalog_section().is_some();
     bottom_bar_frame(cx)
         .child(
             h_flex()
@@ -90,82 +88,18 @@ pub(crate) fn bottom_bar(
                                 Icon::new(PioneerIconName::LayoutGridCircles)
                                     .size_3p5()
                                     .opacity(0.6)
-                                    .when(route == MainRoute::Apps, |this| {
-                                        this.opacity(1.0).text_color(cx.theme().blue)
-                                    }),
-                            )
-                            .on_click({
-                                let target = action_region.clone();
-                                move |_, window, cx| target.dispatch_action(&OpenApps, window, cx)
-                            }),
-                    )
-                })
-                .when(can_manage_capabilities, |this| {
-                    this.child(
-                        Button::new("bottom-bar-open-plugins")
-                            .debug_selector(|| "bottom-bar-open-plugins".into())
-                            .accessibility_label(t!("plugins.title").to_string())
-                            .tooltip(t!("plugins.title").to_string())
-                            .ghost()
-                            .small()
-                            .compact()
-                            .child(
-                                Icon::new(PioneerIconName::Plugin)
-                                    .size_3p5()
-                                    .opacity(0.6)
-                                    .when(is_plugins_view_active, |this| {
+                                    .when(is_catalog_active, |this| {
                                         this.opacity(1.0).text_color(cx.theme().blue)
                                     }),
                             )
                             .on_click({
                                 let target = action_region.clone();
                                 move |_, window, cx| {
-                                    target.dispatch_action(&OpenPlugins, window, cx)
+                                    target.dispatch_action(&ToggleCatalog, window, cx)
                                 }
                             }),
                     )
                 })
-                .when(can_manage_capabilities, |this| {
-                    this.child(
-                        Button::new("bottom-bar-open-mcp")
-                            .debug_selector(|| "bottom-bar-open-mcp".into())
-                            .ghost()
-                            .small()
-                            .compact()
-                            .child(
-                                Icon::new(PioneerIconName::Mcp)
-                                    .size_3p5()
-                                    .opacity(0.6)
-                                    .when(is_mcp_view_active, |this| {
-                                        this.opacity(1.0).text_color(cx.theme().blue)
-                                    }),
-                            )
-                            .on_click({
-                                let target = action_region.clone();
-                                move |_, window, cx| target.dispatch_action(&OpenMcp, window, cx)
-                            }),
-                    )
-                })
-                .child(
-                    Button::new("bottom-bar-open-skills")
-                        .debug_selector(|| "bottom-bar-open-skills".into())
-                        .ghost()
-                        .small()
-                        .compact()
-                        .child(
-                            Icon::new(PioneerIconName::Zap)
-                                .size_3p5()
-                                .opacity(0.6)
-                                .when(is_skills_view_active, |this| {
-                                    this.opacity(1.0).text_color(cx.theme().blue)
-                                }),
-                        )
-                        .on_click({
-                            let target = action_region.clone();
-                            move |_, window, cx| target.dispatch_action(&OpenSkills, window, cx)
-                        }),
-                )
-                .child(Separator::vertical().h_4().mx_0p5())
                 .child(
                     Button::new("bottom-bar-open-administration")
                         .ghost()
@@ -186,6 +120,7 @@ pub(crate) fn bottom_bar(
                             }
                         }),
                 )
+                .child(Separator::vertical().h_4().mx_0p5())
                 .child(
                     Button::new("bottom-bar-open-settings")
                         .ghost()
@@ -206,4 +141,70 @@ pub(crate) fn bottom_bar(
                 ),
         )
         .into_any_element()
+}
+
+pub(crate) fn catalog_sidebar_navigation(
+    section: MainRoute,
+    action_region: &FocusHandle,
+    cx: &App,
+) -> Div {
+    v_flex().flex_shrink_0().pt_4().px_2().gap_1().children(
+        [
+            (
+                "catalog-sidebar-apps",
+                MainRoute::Apps,
+                PioneerIconName::LayoutGridCircles,
+                t!("apps.title"),
+            ),
+            (
+                "catalog-sidebar-plugins",
+                MainRoute::Plugins,
+                PioneerIconName::Plugin,
+                t!("plugins.title"),
+            ),
+            (
+                "catalog-sidebar-mcp",
+                MainRoute::Mcp,
+                PioneerIconName::Mcp,
+                t!("mcp.screen.title"),
+            ),
+            (
+                "catalog-sidebar-skills",
+                MainRoute::Skills,
+                PioneerIconName::Zap,
+                t!("skills.screen.title"),
+            ),
+        ]
+        .into_iter()
+        .map(|(id, route, icon, label)| {
+            let target = action_region.clone();
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .ghost()
+                .justify_start()
+                .px_2()
+                .selected(section == route)
+                .when(section == route, |button| {
+                    button.bg(cx.theme().sidebar_accent)
+                })
+                .accessibility_label(label.to_string())
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(pioneer_desktop_foundation::catalog_sidebar_menu_icon(icon))
+                        .child(pioneer_desktop_foundation::catalog_sidebar_label(
+                            label.to_string(),
+                        )),
+                )
+                .on_click(move |_, window, cx| match route {
+                    MainRoute::Apps => target.dispatch_action(&OpenApps, window, cx),
+                    MainRoute::Plugins => target.dispatch_action(&OpenPlugins, window, cx),
+                    MainRoute::Mcp => target.dispatch_action(&OpenMcp, window, cx),
+                    MainRoute::Skills => target.dispatch_action(&OpenSkills, window, cx),
+                    _ => unreachable!(),
+                })
+        }),
+    )
 }

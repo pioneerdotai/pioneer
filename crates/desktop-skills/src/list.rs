@@ -158,21 +158,30 @@ impl SkillsCatalogView {
             .clone()
             .or_else(|| self.presentation_error.clone());
         let management_rows = self.management_rows.clone();
-        let installed_count = self.input.skills_management.standalone.len()
-            + self.input.skills_management.packs.len();
+        let connected = self.input.gateway.connection_state == GatewayConnectionState::Connected;
+        let install = can_manage.then(|| {
+            pioneer_desktop_foundation::catalog_header_install_button(
+                "skills-header-install",
+                t!("skills.button.install").to_string(),
+                !connected,
+                cx,
+            )
+            .tooltip(t!("skills.button.install").to_string())
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.open_skill_install_dialog(window, cx);
+                cx.notify();
+            }))
+        });
 
         v_flex()
             .size_full()
             .bg(cx.theme().background)
             .child(pioneer_desktop_foundation::catalog_list_header(
                 t!("skills.screen.title").to_string(),
-                t!("skills.screen.description").to_string(),
-                format!(
-                    "{} {}",
-                    t!("skills.screen.installed_count"),
-                    installed_count
-                ),
-                cx,
+                install,
+                t!("skills.button.update").to_string(),
+                false,
+                cx.listener(|view, _, _, cx| view.refresh_installed_skills(cx)),
             ))
             .child(
                 v_flex()
@@ -180,6 +189,7 @@ impl SkillsCatalogView {
                     .flex_1()
                     .overflow_hidden()
                     .p_6()
+                    .pt_2()
                     .child(
                         v_flex()
                             .w_full()

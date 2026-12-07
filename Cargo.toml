@@ -252,3 +252,7 @@ zstd = { version = "0.14", features = ["experimental"] }
 # MCP
 rmcp = { version = "3", default-features = false, features = ["auth", "client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
 process-wrap = { version = "10", features = ["tokio1"] }
+
+[patch.crates-io]
+# Remove once ort releases the fix for automatic CoreML selection (ort#662).
+ort = { git = "https://github.com/pykeio/ort", rev = "b0c5ee0967abcdf6d29dcc4a45ae7f3d590ef019" }
