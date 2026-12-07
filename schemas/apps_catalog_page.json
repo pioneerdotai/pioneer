@@ -32,6 +32,12 @@
         "developer": {
           "type": "string"
         },
+        "icon_dark_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "icon_url": {
           "type": [
             "string",

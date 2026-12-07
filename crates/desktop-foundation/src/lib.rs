@@ -44,10 +44,13 @@ pub use catalog_presentation::{
 mod catalog_details_header;
 mod catalog_icon;
 pub use catalog_details_header::CatalogDetailsHeader;
+pub use catalog_icon::catalog_icon;
 
 mod catalog_card;
 pub use catalog_card::CatalogCard;
-pub use catalog_presentation::{catalog_empty_state, catalog_list_header};
+pub use catalog_presentation::{
+    catalog_empty_state, catalog_header_install_button, catalog_list_header,
+};
 
 mod image_views;
 pub use image_views::{ImageViewConfig, ImageViewPort, ImageViews};

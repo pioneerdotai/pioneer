@@ -1,22 +1,37 @@
-use crate::catalog::McpCatalogView;
+use crate::catalog::{GatewayConnectionState, McpCatalogView};
 use gpui_kit::component::{button::*, scroll::Scrollbar, theme::ActiveTheme, *};
 use gpui_kit::{prelude::*, *};
-use pioneer_client::mcp::presentation as mcp_presentation;
 use pioneer_client::mcp::types::{McpListItem, McpServerStatus};
+use pioneer_client::mcp::{list::MCP_INSTALL_PENDING_KEY, presentation as mcp_presentation};
 
 impl McpCatalogView {
     pub(crate) fn render_mcp(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let desktop_entity = cx.entity().clone();
         let servers = &self.input.mcp_servers;
+        let connected = self.input.gateway.connection_state == GatewayConnectionState::Connected;
+        let install_pending = self.is_mcp_pending(MCP_INSTALL_PENDING_KEY);
+        let install = pioneer_desktop_foundation::catalog_header_install_button(
+            "mcp-header-install",
+            t!("mcp.sidebar.install").to_string(),
+            !connected || install_pending,
+            cx,
+        )
+        .tooltip(t!("mcp.sidebar.install").to_string())
+        .loading(install_pending)
+        .on_click(cx.listener(|view, _, window, cx| {
+            view.open_mcp_config_dialog(None, window, cx);
+            cx.notify();
+        }));
 
         v_flex()
             .size_full()
             .bg(cx.theme().background)
             .child(pioneer_desktop_foundation::catalog_list_header(
                 t!("mcp.screen.title").to_string(),
-                t!("mcp.screen.description").to_string(),
-                format!("{} {}", t!("mcp.screen.found_count"), servers.len()),
-                cx,
+                Some(install),
+                t!("mcp.sidebar.refresh").to_string(),
+                !connected || self.input.mcp_loading,
+                cx.listener(|view, _, _, cx| view.refresh_mcp_servers(cx)),
             ))
             .child(
                 v_flex()
@@ -24,6 +39,7 @@ impl McpCatalogView {
                     .flex_1()
                     .overflow_hidden()
                     .p_6()
+                    .pt_2()
                     .child(
                         v_flex()
                             .w_full()

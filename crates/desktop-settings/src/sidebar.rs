@@ -3,14 +3,12 @@ use crate::screen::{
     SETTINGS_CONTENT_MEMORY_NODE_ID, SETTINGS_CONTENT_SELF_IMPROVEMENT_NODE_ID,
 };
 use crate::screen::{SettingsContentView, SettingsSidebarView};
-use gpui_kit::component::{list::ListItem, theme::ActiveTheme, tree::tree, *};
+use gpui_kit::component::{button::*, list::ListItem, theme::ActiveTheme, tree::tree, *};
 use gpui_kit::{ClickEvent, prelude::*, *};
 
 const TREE_ROW_HEIGHT_PX: f32 = 32.0;
 const TREE_ROW_CONTENT_HEIGHT_PX: f32 = 28.0;
-const TREE_ROW_GAP_PX: f32 = 6.0;
 const TREE_ROW_CONTENT_PADDING_X_PX: f32 = 8.0;
-const SIDEBAR_MENU_ITEM_OPACITY: f32 = 0.8;
 
 enum SettingsSidebarNodeKey {
     Content(SettingsContentView),
@@ -23,82 +21,56 @@ impl SettingsSidebarView {
 
         let desktop_entity = cx.entity().clone();
 
-        let tree_view = tree(
-            &settings_tree_state,
-            move |_ix, entry, selected, window, cx| {
-                let item_id = entry.item().id.as_ref();
+        let active_route = Some(self.config.client.navigation_snapshot().settings_route());
+        let tree_view = tree(&settings_tree_state, move |_ix, entry, _, window, cx| {
+            let item_id = entry.item().id.as_ref();
 
-                match parse_settings_sidebar_node_key(item_id) {
-                    SettingsSidebarNodeKey::Content(content_view) => {
-                        let open_listener = window.listener_for(
-                            &desktop_entity,
-                            move |view, _: &ClickEvent, _window, cx| {
-                                view.open_settings_content_from_sidebar(content_view, cx);
-                                cx.notify();
-                            },
-                        );
+            match parse_settings_sidebar_node_key(item_id) {
+                SettingsSidebarNodeKey::Content(content_view) => {
+                    let label = settings_sidebar_content_label(content_view);
+                    let open_listener = window.listener_for(
+                        &desktop_entity,
+                        move |view, _: &ClickEvent, _window, cx| {
+                            view.open_settings_content_from_sidebar(content_view, cx);
+                            cx.notify();
+                        },
+                    );
 
-                        ListItem::new((
-                            ElementId::Name("settings-tree-row".into()),
-                            entry.item().id.clone(),
-                        ))
-                        .separator()
-                        .h(px(TREE_ROW_HEIGHT_PX))
-                        .px_2()
-                        .py_0()
-                        .child(
-                            div()
-                                .id((
-                                    ElementId::Name("settings-tree-row-click".into()),
-                                    entry.item().id.clone(),
-                                ))
-                                .w_full()
-                                .h(px(TREE_ROW_HEIGHT_PX))
-                                .on_click(open_listener)
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .h(px(TREE_ROW_HEIGHT_PX))
-                                        .items_center()
-                                        .child(
-                                            h_flex()
-                                                .w_full()
-                                                .h(px(TREE_ROW_CONTENT_HEIGHT_PX))
-                                                .px(px(TREE_ROW_CONTENT_PADDING_X_PX))
-                                                .items_center()
-                                                .gap(px(TREE_ROW_GAP_PX))
-                                                .rounded_md()
-                                                .hover(|this| this.bg(cx.theme().sidebar_accent))
-                                                .when(selected, |this| {
-                                                    this.bg(cx.theme().sidebar_accent)
-                                                })
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .text_color(cx.theme().foreground)
-                                                        .line_height(relative(1.0))
-                                                        .font_normal()
-                                                        .opacity(SIDEBAR_MENU_ITEM_OPACITY)
-                                                        .when(selected, |this| this.opacity(1.0))
-                                                        .child(settings_sidebar_content_label(
-                                                            content_view,
-                                                        )),
-                                                ),
-                                        ),
-                                ),
-                        )
-                    }
-                    SettingsSidebarNodeKey::Unknown => ListItem::new((
+                    ListItem::new((
                         ElementId::Name("settings-tree-row".into()),
                         entry.item().id.clone(),
                     ))
                     .separator()
                     .h(px(TREE_ROW_HEIGHT_PX))
-                    .px_2()
-                    .py_0(),
+                    .px_0()
+                    .py_0()
+                    .child(
+                        Button::new(SharedString::from(item_id.to_owned()))
+                            .ghost()
+                            .w_full()
+                            .h(px(TREE_ROW_CONTENT_HEIGHT_PX))
+                            .justify_start()
+                            .pl(px(TREE_ROW_CONTENT_PADDING_X_PX))
+                            .pr(px(TREE_ROW_CONTENT_PADDING_X_PX))
+                            .selected(active_route == Some(content_view))
+                            .when(active_route == Some(content_view), |button| {
+                                button.bg(cx.theme().sidebar_accent)
+                            })
+                            .accessibility_label(label.clone())
+                            .child(h_flex().w_full().child(div().text_sm().child(label)))
+                            .on_click(open_listener),
+                    )
                 }
-            },
-        );
+                SettingsSidebarNodeKey::Unknown => ListItem::new((
+                    ElementId::Name("settings-tree-row".into()),
+                    entry.item().id.clone(),
+                ))
+                .separator()
+                .h(px(TREE_ROW_HEIGHT_PX))
+                .px_2()
+                .py_0(),
+            }
+        });
 
         v_flex()
             .size_full()
@@ -108,7 +80,7 @@ impl SettingsSidebarView {
                 v_flex().size_full().pt_4().child(
                     v_flex()
                         .size_full()
-                        .child(div().size_full().child(tree_view)),
+                        .child(div().size_full().px_2().child(tree_view)),
                 ),
             )
             .into_any_element()

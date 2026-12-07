@@ -72,7 +72,10 @@ impl PackageCatalogView {
     }
 
     pub fn set_sidebar_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
-        self.sidebar_width = width;
+        if self.sidebar_width != width {
+            self.sidebar_width = width;
+            cx.notify();
+        }
         if let Some(child) = &self.child_details {
             (child.set_sidebar_width)(width, self.window_active, cx);
         }
@@ -162,6 +165,7 @@ impl PackageCatalogView {
                 if kind == pioneer_client::plugins::PackageKind::Plugin {
                     self.plugin_images = self.plugin_images.clone().placeholder("icons/box.svg");
                 }
+                cx.notify();
             }
         }
         let workspace = self
@@ -225,6 +229,13 @@ impl PackageCatalogView {
         }
         self.binding.set_scopes(&scopes);
         let navigation = self.client.navigation_snapshot();
+        let in_apps = navigation.destination().package_kind()
+            == Some(pioneer_client::plugins::PackageKind::App);
+        if in_apps != self.marketplace.in_apps {
+            self.marketplace.in_apps = in_apps;
+            self.marketplace.visible = false;
+            self.marketplace.tab_selected = false;
+        }
         let (selected, child) = navigation
             .destination()
             .package_details()
@@ -280,6 +291,14 @@ impl PackageCatalogView {
             || self.input.managing != next.managing
             || self.input.error != next.error
             || self.input.operations != next.operations;
+        if matches!(navigation.destination(), SemanticDestination::Apps)
+            && !self.marketplace.tab_selected
+            && next.loaded
+            && next.error.is_none()
+        {
+            self.marketplace.select_tab(next.plugins.is_empty());
+            cx.notify();
+        }
         let refresh_store = self.kind == pioneer_client::plugins::PackageKind::App
             && next.loaded
             && next.error.is_none()
@@ -709,6 +728,17 @@ impl PackageCatalogView {
             .or_else(|| self.upload.read(cx).error())
     }
 
+    pub(super) fn begin_install(&mut self, cx: &mut Context<Self>) {
+        self.pick_source(
+            if self.kind == pioneer_client::plugins::PackageKind::App {
+                SkillUploadTarget::AppPreview
+            } else {
+                SkillUploadTarget::PluginInstall
+            },
+            cx,
+        );
+    }
+
     pub(super) fn pick_source(&mut self, target: SkillUploadTarget, cx: &mut Context<Self>) {
         if self.busy(cx)
             || self.applying_update.is_some()
@@ -756,6 +786,9 @@ impl PackageCatalogView {
                 };
                 if !view.connected() || !view.client.plugins_management_allowed(&workspace) {
                     return;
+                }
+                if target == SkillUploadTarget::AppPreview {
+                    view.marketplace.select_tab(false);
                 }
                 view.preview_dismissed = false;
                 let result = view

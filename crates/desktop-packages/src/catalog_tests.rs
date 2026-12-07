@@ -914,6 +914,7 @@ fn marketplace_refreshes_first_page_when_inventory_changes_during_pagination(
                             description: String::new(),
                             developer: "Pioneer".into(),
                             icon_url: None,
+                            icon_dark_url: None,
                             release: AppRegistryRelease {
                                 identity: AppRegistryIdentity {
                                     registry: "fixture".into(),

@@ -508,6 +508,8 @@ pub struct AppCatalogEntry {
     pub description: String,
     pub developer: String,
     pub icon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_dark_url: Option<String>,
     pub release: AppRegistryRelease,
     pub compatible: bool,
     pub installation: AppCatalogInstallation,

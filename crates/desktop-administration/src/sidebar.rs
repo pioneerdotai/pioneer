@@ -72,15 +72,13 @@ impl Render for AdministrationSidebar {
 }
 
 use crate::administration::AdministrationView;
-use gpui_kit::component::{list::ListItem, theme::ActiveTheme, tree::tree, *};
+use gpui_kit::component::{button::*, list::ListItem, theme::ActiveTheme, tree::tree, *};
 use gpui_kit::{ClickEvent, prelude::*, *};
 use pioneer_client::navigation::AdministrationRoute as AdministrationContentView;
 
 const TREE_ROW_HEIGHT_PX: f32 = 32.0;
 const TREE_ROW_CONTENT_HEIGHT_PX: f32 = 28.0;
-const TREE_ROW_GAP_PX: f32 = 6.0;
 const TREE_ROW_CONTENT_PADDING_X_PX: f32 = 8.0;
-const SIDEBAR_MENU_ITEM_OPACITY: f32 = 0.8;
 
 enum AdminSidebarNodeKey {
     Content(AdministrationContentView),
@@ -94,14 +92,16 @@ impl AdministrationSidebar {
         let mount = self.mount;
         let scope = self.scope.clone();
 
+        let active_route = self.selection.map(|(route, _, _)| route);
         let tree_view = tree(
             &administration_tree_state,
-            move |_ix, entry, selected, _window, cx| {
+            move |_ix, entry, _, _window, cx| {
                 let item_id = entry.item().id.as_ref();
 
                 match parse_admin_sidebar_node_key(item_id) {
                     AdminSidebarNodeKey::Content(content_view) => {
                         let owner = desktop_entity.clone();
+                        let label = admin_sidebar_content_label(content_view);
                         let open_listener = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                             let _ = owner.update(cx, |view, cx| {
                                 view.open_administration_content(content_view, cx)
@@ -111,42 +111,25 @@ impl AdministrationSidebar {
                         ListItem::new(SharedString::from(format!(
                             "administration:{mount}:{scope}:sidebar:{item_id}:row"
                         )))
+                        .separator()
                         .h(px(TREE_ROW_HEIGHT_PX))
-                        .px_2()
+                        .px_0()
                         .py_0()
-                        .on_click(open_listener)
                         .child(
-                            div().w_full().h(px(TREE_ROW_HEIGHT_PX)).child(
-                                h_flex()
-                                    .w_full()
-                                    .h(px(TREE_ROW_HEIGHT_PX))
-                                    .items_center()
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .h(px(TREE_ROW_CONTENT_HEIGHT_PX))
-                                            .px(px(TREE_ROW_CONTENT_PADDING_X_PX))
-                                            .items_center()
-                                            .gap(px(TREE_ROW_GAP_PX))
-                                            .rounded_md()
-                                            .hover(|this| this.bg(cx.theme().sidebar_accent))
-                                            .when(selected, |this| {
-                                                this.bg(cx.theme().sidebar_accent)
-                                            })
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(cx.theme().foreground)
-                                                    .line_height(relative(1.0))
-                                                    .font_normal()
-                                                    .opacity(SIDEBAR_MENU_ITEM_OPACITY)
-                                                    .when(selected, |this| this.opacity(1.0))
-                                                    .child(admin_sidebar_content_label(
-                                                        content_view,
-                                                    )),
-                                            ),
-                                    ),
-                            ),
+                            Button::new(SharedString::from(item_id.to_owned()))
+                                .ghost()
+                                .w_full()
+                                .h(px(TREE_ROW_CONTENT_HEIGHT_PX))
+                                .justify_start()
+                                .pl(px(TREE_ROW_CONTENT_PADDING_X_PX))
+                                .pr(px(TREE_ROW_CONTENT_PADDING_X_PX))
+                                .selected(active_route == Some(content_view))
+                                .when(active_route == Some(content_view), |button| {
+                                    button.bg(cx.theme().sidebar_accent)
+                                })
+                                .accessibility_label(label.clone())
+                                .child(h_flex().w_full().child(div().text_sm().child(label)))
+                                .on_click(open_listener),
                         )
                     }
                     AdminSidebarNodeKey::Unknown => ListItem::new(SharedString::from(format!(
@@ -168,7 +151,7 @@ impl AdministrationSidebar {
                 v_flex().size_full().pt_4().child(
                     v_flex()
                         .size_full()
-                        .child(div().size_full().child(tree_view)),
+                        .child(div().size_full().px_2().child(tree_view)),
                 ),
             )
             .into_any_element()

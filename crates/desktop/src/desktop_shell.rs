@@ -631,7 +631,9 @@ impl DesktopShellView {
         );
         let plugins_sidebar =
             pioneer_desktop_packages::PackageCatalogView::sidebar_surface(&plugins, cx);
+        let action_region = cx.focus_handle();
         let sidebar = cx.new(|cx| SidebarHostView {
+            action_region: action_region.clone(),
             workspaces: workspaces.clone(),
             desktop_update,
             navigation: navigation.clone(),
@@ -733,7 +735,7 @@ impl DesktopShellView {
             _app_catalog_events: app_catalog_events,
             agents_document: None,
             task_notifications: Some(task_notifications),
-            action_region: cx.focus_handle(),
+            action_region,
             app_menu_bar,
             _app_menu_subscription: app_menu_subscription,
             mounted_route: navigation.snapshot(),
@@ -1054,8 +1056,9 @@ impl DesktopShellView {
     fn activate_navigation(&mut self, route: MainRoute, cx: &mut Context<Self>) {
         use pioneer_client::navigation::{NavigationIntent, SemanticDestination, SettingsRoute};
         let current = self.navigation.snapshot();
-        if current.route() == route
-            || (route == MainRoute::Threads && current.route() == MainRoute::AgentsDoc)
+        if route.catalog_section().is_none()
+            && (current.route() == route
+                || (route == MainRoute::Threads && current.route() == MainRoute::AgentsDoc))
         {
             self.layout
                 .update(cx, |layout, cx| layout.toggle_sidebar(cx));
@@ -1078,6 +1081,10 @@ impl DesktopShellView {
             MainRoute::Skills if self.can_manage => SemanticDestination::Skills { skill_id: None },
             _ => return,
         };
+        if route.catalog_section().is_some() && !self.layout.read(cx).sidebar_visible() {
+            self.layout
+                .update(cx, |layout, cx| layout.toggle_sidebar(cx));
+        }
         cx.global::<crate::client_runtime::DesktopRuntimeCoordinator>()
             .core()
             .navigate(NavigationIntent::Navigate { destination }, None);
@@ -1270,6 +1277,20 @@ impl Render for DesktopShellView {
                     view.activate_navigation(MainRoute::Mcp, cx)
                 }),
             )
+            .on_action(cx.listener(|view, _: &ToggleCatalog, _, cx| {
+                if view
+                    .navigation
+                    .snapshot()
+                    .route()
+                    .catalog_section()
+                    .is_some()
+                {
+                    view.layout
+                        .update(cx, |layout, cx| layout.toggle_sidebar(cx));
+                } else {
+                    view.activate_navigation(MainRoute::Apps, cx);
+                }
+            }))
             .on_action(cx.listener(|view, _: &OpenApps, _, cx| {
                 view.activate_navigation(MainRoute::Apps, cx)
             }))
@@ -1330,6 +1351,7 @@ impl RenderOnce for ScreenHostView {
     }
 }
 struct SidebarHostView {
+    action_region: FocusHandle,
     workspaces: Entity<pioneer_desktop_workspaces::WorkspaceNavigationView>,
     desktop_update: Option<Entity<pioneer_desktop_update::DesktopUpdateView>>,
     navigation: Arc<DesktopNavigationStore>,
@@ -1359,16 +1381,33 @@ impl Render for SidebarHostView {
                 .children(self.desktop_update.clone())
                 .into_any_element();
         }
-        let content = match route.route() {
-            MainRoute::Settings => &self.settings,
-            MainRoute::Providers => &self.providers,
-            MainRoute::Administration => &self.administration,
-            MainRoute::Mcp | MainRoute::McpDetails => &self.mcp,
-            MainRoute::Plugins | MainRoute::Apps => &self.plugins_sidebar,
-            MainRoute::Skills | MainRoute::SkillDetails => &self.skills,
-            MainRoute::Threads | MainRoute::AgentsDoc => unreachable!(),
-        }
-        .clone();
+        use pioneer_client::navigation::SemanticDestination;
+        let content = match route.navigation().destination() {
+            SemanticDestination::Apps
+            | SemanticDestination::Plugins
+            | SemanticDestination::Mcp { server_id: None }
+            | SemanticDestination::Skills { skill_id: None } => {
+                crate::desktop_chrome::catalog_sidebar_navigation(
+                    route.route(),
+                    &self.action_region,
+                    cx,
+                )
+                .into_any_element()
+            }
+            SemanticDestination::App { .. } | SemanticDestination::Plugin { .. } => {
+                self.plugins_sidebar.clone().into_any_element()
+            }
+            SemanticDestination::Mcp { server_id: Some(_) } => self.mcp.clone().into_any_element(),
+            SemanticDestination::Skills { skill_id: Some(_) } => {
+                self.skills.clone().into_any_element()
+            }
+            SemanticDestination::Settings { .. } => self.settings.clone().into_any_element(),
+            SemanticDestination::Providers { .. } => self.providers.clone().into_any_element(),
+            SemanticDestination::Administration { .. } => {
+                self.administration.clone().into_any_element()
+            }
+            SemanticDestination::Threads | SemanticDestination::AgentsDocument => unreachable!(),
+        };
         v_flex()
             .size_full()
             .bg(cx.theme().sidebar)

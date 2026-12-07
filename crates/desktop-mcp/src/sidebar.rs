@@ -2,79 +2,11 @@ use crate::catalog::GatewayConnectionState;
 use crate::{assets::PioneerIconName, catalog::McpCatalogView};
 use gpui_kit::component::{button::*, theme::ActiveTheme, *};
 use gpui_kit::{prelude::*, *};
-use pioneer_client::mcp::{details as mcp_details, list::MCP_INSTALL_PENDING_KEY};
+use pioneer_client::mcp::details as mcp_details;
 
 const SIDEBAR_MENU_ITEM_OPACITY: f32 = 0.8;
 
 impl CatalogSidebar {
-    pub(crate) fn render_mcp_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let desktop_entity = self.owner.clone();
-        let is_connected = self.gateway.connection_state == GatewayConnectionState::Connected;
-        let install_pending = self.is_mcp_pending(MCP_INSTALL_PENDING_KEY);
-
-        v_flex()
-            .size_full()
-            .bg(cx.theme().sidebar)
-            .p_0()
-            .gap_1()
-            .child(
-                v_flex()
-                    .pt_4()
-                    .px_2()
-                    .gap_1()
-                    .child(
-                        Button::new("mcp-sidebar-install")
-                            .ghost()
-                            .justify_start()
-                            .px_2()
-                            .disabled(!is_connected || install_pending)
-                            .loading(install_pending)
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_start()
-                                    .gap_2()
-                                    .child(sidebar_icon(IconName::Plus, cx))
-                                    .child(sidebar_label(t!("mcp.sidebar.install").to_string())),
-                            )
-                            .on_click({
-                                let desktop_entity = desktop_entity.clone();
-                                move |_, window, cx| {
-                                    let _ = desktop_entity.update(cx, |view, cx| {
-                                        view.open_mcp_config_dialog(None, window, cx);
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        Button::new("mcp-sidebar-refresh")
-                            .ghost()
-                            .justify_start()
-                            .px_2()
-                            .disabled(!is_connected)
-                            .loading(self.mcp_loading)
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_start()
-                                    .gap_2()
-                                    .child(sidebar_menu_icon(PioneerIconName::RefreshCw))
-                                    .child(sidebar_label(t!("mcp.sidebar.refresh").to_string())),
-                            )
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                let _ = view
-                                    .owner
-                                    .update(cx, |owner, cx| owner.refresh_mcp_servers(cx));
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .into_any_element()
-    }
-
     pub(crate) fn render_mcp_details_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let embedded = self
             .owner
@@ -270,10 +202,6 @@ impl CatalogSidebar {
     }
 }
 
-fn sidebar_icon(icon: impl Into<Icon>, cx: &App) -> AnyElement {
-    pioneer_desktop_foundation::catalog_sidebar_icon(icon, true, cx).into_any_element()
-}
-
 pub(crate) fn sidebar_menu_icon(icon: impl Into<Icon>) -> AnyElement {
     pioneer_desktop_foundation::catalog_sidebar_menu_icon(icon).into_any_element()
 }
@@ -301,7 +229,7 @@ impl Render for CatalogSidebar {
         ) {
             self.render_mcp_details_sidebar(cx)
         } else {
-            self.render_mcp_sidebar(cx)
+            div().size_full().bg(cx.theme().sidebar).into_any_element()
         }
     }
 }

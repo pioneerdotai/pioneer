@@ -533,7 +533,7 @@ fn every_production_route_retains_its_feature_and_window_close_releases_it(
 }
 
 #[gpui_kit::test]
-fn late_capabilities_enable_real_mcp_and_skills_buttons_and_revocation_closes_access(
+fn late_capabilities_enable_catalog_navigation_and_revocation_closes_access(
     cx: &mut TestAppContext,
 ) {
     use pioneer_client::navigation::{NavigationIntent, SemanticDestination};
@@ -554,14 +554,7 @@ fn late_capabilities_enable_real_mcp_and_skills_buttons_and_revocation_closes_ac
         Root::new(shell, window, cx)
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("bottom-bar-open-mcp").is_none());
-    let skills = cx.debug_bounds("bottom-bar-open-skills").unwrap();
-    cx.simulate_click(skills.center(), gpui_kit::Modifiers::default());
-    cx.run_until_parked();
-    assert_eq!(
-        core.navigation_snapshot().destination(),
-        &SemanticDestination::Threads
-    );
+    assert!(cx.debug_bounds("bottom-bar-open-apps").is_none());
     let mut capabilities = AuthorizationCapabilitySnapshot {
         schema_version: AUTHORIZATION_CAPABILITY_SNAPSHOT_SCHEMA_VERSION,
         authorization_revision: 1,
@@ -587,12 +580,14 @@ fn late_capabilities_enable_real_mcp_and_skills_buttons_and_revocation_closes_ac
     );
     cx.run_until_parked();
     for (selector, expected) in [
+        ("bottom-bar-open-apps", SemanticDestination::Apps),
+        ("catalog-sidebar-plugins", SemanticDestination::Plugins),
         (
-            "bottom-bar-open-mcp",
+            "catalog-sidebar-mcp",
             SemanticDestination::Mcp { server_id: None },
         ),
         (
-            "bottom-bar-open-skills",
+            "catalog-sidebar-skills",
             SemanticDestination::Skills { skill_id: None },
         ),
     ] {
@@ -611,6 +606,9 @@ fn late_capabilities_enable_real_mcp_and_skills_buttons_and_revocation_closes_ac
                 .unwrap();
             let shell = shell.read(cx);
             let feature = match expected {
+                SemanticDestination::Apps | SemanticDestination::Plugins => {
+                    shell.plugins.as_ref().unwrap().entity_id()
+                }
                 SemanticDestination::Mcp { .. } => shell.mcp.as_ref().unwrap().entity_id(),
                 SemanticDestination::Skills { .. } => shell.skills.as_ref().unwrap().entity_id(),
                 _ => unreachable!(),
@@ -618,6 +616,76 @@ fn late_capabilities_enable_real_mcp_and_skills_buttons_and_revocation_closes_ac
             assert_eq!(shell.selected_screen().unwrap().entity_id(), feature);
         });
     }
+    for visible in [false, true] {
+        let apps = cx.debug_bounds("bottom-bar-open-apps").unwrap();
+        cx.simulate_click(apps.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            core.navigation_snapshot().destination(),
+            &SemanticDestination::Skills { skill_id: None }
+        );
+        cx.update(|_, cx| {
+            let shell = root
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<super::DesktopShellView>()
+                .unwrap();
+            assert_eq!(shell.read(cx).layout.read(cx).sidebar_visible(), visible);
+        });
+    }
+
+    for (details, catalog) in [
+        (
+            SemanticDestination::App {
+                app_id: "synthetic-app".into(),
+                component: None,
+            },
+            SemanticDestination::Apps,
+        ),
+        (
+            SemanticDestination::Plugin {
+                plugin_id: "synthetic-plugin".into(),
+                component: None,
+            },
+            SemanticDestination::Plugins,
+        ),
+        (
+            SemanticDestination::Mcp {
+                server_id: Some("synthetic-server".into()),
+            },
+            SemanticDestination::Mcp { server_id: None },
+        ),
+        (
+            SemanticDestination::Skills {
+                skill_id: Some(SkillId::new("S00000000000000000001").unwrap()),
+            },
+            SemanticDestination::Skills { skill_id: None },
+        ),
+    ] {
+        core.navigate(
+            NavigationIntent::Navigate {
+                destination: details.clone(),
+            },
+            None,
+        );
+        cx.run_until_parked();
+        assert_eq!(core.navigation_snapshot().destination(), &details);
+        // Retained rendering can preserve diagnostic bounds from the previous frame.
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("catalog-sidebar-apps").is_none());
+
+        core.navigate(
+            NavigationIntent::Navigate {
+                destination: catalog,
+            },
+            None,
+        );
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("catalog-sidebar-apps").is_some());
+    }
+
     core.navigate(
         NavigationIntent::Navigate {
             destination: SemanticDestination::Threads,
@@ -651,14 +719,7 @@ fn late_capabilities_enable_real_mcp_and_skills_buttons_and_revocation_closes_ac
     // absence assertion needs a full frame, not that retained diagnostic map.
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
-    assert!(cx.debug_bounds("bottom-bar-open-mcp").is_none());
-    let skills = cx.debug_bounds("bottom-bar-open-skills").unwrap();
-    cx.simulate_click(skills.center(), gpui_kit::Modifiers::default());
-    cx.run_until_parked();
-    assert_eq!(
-        core.navigation_snapshot().destination(),
-        &SemanticDestination::Threads
-    );
+    assert!(cx.debug_bounds("bottom-bar-open-apps").is_none());
 }
 
 #[gpui_kit::test]

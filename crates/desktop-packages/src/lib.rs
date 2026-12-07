@@ -203,14 +203,20 @@ impl Render for PackageCatalogView {
         if self.selected.is_some() {
             self.render_details(window, cx)
         } else {
-            let installed = (self.kind != pioneer_client::plugins::PackageKind::App
-                || !self.marketplace.visible)
-                .then(|| self.render_list(cx));
-            if self.kind == pioneer_client::plugins::PackageKind::App {
-                self.render_marketplace_tabs(installed, cx)
+            let header = self.render_catalog_header(cx);
+            let content = if self.kind == pioneer_client::plugins::PackageKind::App {
+                self.render_marketplace_tabs(window, cx)
             } else {
-                installed.expect("Plugin list")
-            }
+                self.render_list(window, cx)
+            };
+            v_flex()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .bg(cx.theme().background)
+                .child(header)
+                .child(div().flex_1().min_h_0().child(content))
+                .into_any_element()
         }
     }
 }
