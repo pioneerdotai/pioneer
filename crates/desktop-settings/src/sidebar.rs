@@ -21,7 +21,7 @@ impl SettingsSidebarView {
 
         let desktop_entity = cx.entity().clone();
 
-        let active_route = Some(self.config.client.navigation_snapshot().settings_route());
+        let active_route = self.route;
         let tree_view = tree(&settings_tree_state, move |_ix, entry, _, window, cx| {
             let item_id = entry.item().id.as_ref();
 
@@ -52,8 +52,8 @@ impl SettingsSidebarView {
                             .justify_start()
                             .pl(px(TREE_ROW_CONTENT_PADDING_X_PX))
                             .pr(px(TREE_ROW_CONTENT_PADDING_X_PX))
-                            .selected(active_route == Some(content_view))
-                            .when(active_route == Some(content_view), |button| {
+                            .selected(active_route == content_view)
+                            .when(active_route == content_view, |button| {
                                 button.bg(cx.theme().sidebar_accent)
                             })
                             .accessibility_label(label.clone())
