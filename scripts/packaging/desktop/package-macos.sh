@@ -365,6 +365,20 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
   </array>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
+  <!-- The local Gateway serves installed App Views over HTTP on per-app localhost subdomains. -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSExceptionDomains</key>
+    <dict>
+      <key>localhost</key>
+      <dict>
+        <key>NSIncludesSubdomains</key>
+        <true/>
+        <key>NSExceptionAllowsInsecureHTTPLoads</key>
+        <true/>
+      </dict>
+    </dict>
+  </dict>
   <key>NSMicrophoneUsageDescription</key>
   <string>Pioneer uses your microphone for calls and voice input.</string>
   <key>NSCameraUsageDescription</key>
