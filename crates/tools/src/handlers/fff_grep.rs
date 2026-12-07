@@ -118,7 +118,7 @@ fn search_blocking(
     // FFF falls back to literal text for an invalid expression. Keep the
     // tool's regex contract by rejecting it before searching.
     let regex_pattern = request.pattern.replace("\\n", "\n");
-    RegexBuilder::new(regex_pattern.as_str())
+    let regex = RegexBuilder::new(regex_pattern.as_str())
         .case_insensitive(!request.case_sensitive)
         .multi_line(true)
         .unicode(false)
@@ -177,7 +177,7 @@ fn search_blocking(
         });
     }
 
-    search_fff(&request, &picker, glob.as_ref(), cancelled)
+    search_fff(&request, &picker, glob.as_ref(), &regex, cancelled)
 }
 
 fn cached_picker(request: &SearchRequest, single_file: bool) -> Result<Arc<FilePicker>, ToolError> {
@@ -250,8 +250,27 @@ fn search_fff(
     request: &SearchRequest,
     picker: &FilePicker,
     glob: Option<&GlobMatcher>,
+    regex: &regex::bytes::Regex,
     cancelled: &Arc<AtomicBool>,
 ) -> Result<SearchOutcome, ToolError> {
+    let (needs_region, needs_origin) = regex_source_needs(regex.as_str(), request.case_sensitive)?;
+    // FFF only switches to multiline when the query contains a real \n escape.
+    let mut slashes = 0usize;
+    let has_newline_escape = request.pattern.bytes().any(|byte| {
+        let newline_escape = byte == b'n' && slashes % 2 == 1;
+        slashes = if byte == b'\\' { slashes + 1 } else { 0 };
+        newline_escape
+    });
+    let backend_multiline = needs_region || has_newline_escape;
+    let multiline_pattern;
+    let backend_pattern = if needs_region && !has_newline_escape {
+        // This alternative cannot match. It enables multiline search for
+        // newline-consuming expressions such as \s or a dot in dot-all mode.
+        multiline_pattern = format!(r"(?:\b\B[\n])|{}", request.pattern);
+        multiline_pattern.as_str()
+    } else {
+        request.pattern.as_str()
+    };
     let constraints = request
         .glob
         .as_deref()
@@ -260,7 +279,7 @@ fn search_fff(
     let query = FFFQuery {
         raw_query: request.pattern.as_str(),
         constraints,
-        fuzzy_query: FuzzyQuery::Text(request.pattern.as_str()),
+        fuzzy_query: FuzzyQuery::Text(backend_pattern),
         location: None,
     };
     let result = picker.grep(
@@ -295,21 +314,6 @@ fn search_fff(
     } else {
         result.matches.as_slice()
     };
-    let regex = RegexBuilder::new(&request.pattern.replace("\\n", "\n"))
-        .case_insensitive(!request.case_sensitive)
-        .multi_line(true)
-        .unicode(false)
-        .build()
-        .map_err(|error| ToolError::invalid_arguments(error.to_string()))?;
-    let (needs_region, needs_origin) = regex_source_needs(regex.as_str(), request.case_sensitive)?;
-    // Match FFF's strategy switch, not whether the regex alphabet includes LF:
-    // replace_newline_escapes selects MultiLine only for an odd slash run + n.
-    let mut slashes = 0usize;
-    let backend_multiline = request.pattern.bytes().any(|byte| {
-        let newline_escape = byte == b'n' && slashes % 2 == 1;
-        slashes = if byte == b'\\' { slashes + 1 } else { 0 };
-        newline_escape
-    });
     let mut output = BoundedOutput::new(request.max_results, request.max_output_bytes);
     // FFF only falls back after the constrained search found no matches.
     // Discarding the unconstrained retry does not truncate that original search.
@@ -352,7 +356,7 @@ fn search_fff(
         };
         let found = if needs_origin {
             backend_span_at_row(
-                &regex,
+                regex,
                 backing.as_bytes(),
                 row_offset,
                 backend_multiline,
