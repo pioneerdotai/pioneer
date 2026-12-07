@@ -24,6 +24,14 @@ use pioneer_protocol::*;
 use serde_json::json;
 
 pub(in crate::message) fn architecture() -> anyhow::Result<&'static str> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    anyhow::ensure!(
+        sysinfo::System::os_version()
+            .and_then(|version| version.split('.').next()?.parse::<u32>().ok())
+            .is_some_and(|major| major >= 26),
+        APPS_UNSUPPORTED_HOST_PLATFORM
+    );
+
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") | ("linux", "aarch64") | ("windows", "aarch64") => Ok("linux/arm64"),
         ("linux", "x86_64") | ("windows", "x86_64") => Ok("linux/amd64"),

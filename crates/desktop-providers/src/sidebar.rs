@@ -2,16 +2,14 @@ const PROVIDERS_FILTER_API_NODE_ID: &str = "providers:api";
 const PROVIDERS_FILTER_CLI_NODE_ID: &str = "providers:cli";
 const PROVIDERS_FILTER_CONNECTED_NODE_ID: &str = "providers:connected";
 use crate::providers::{ProviderCatalogView, ProviderFilter};
-use gpui_kit::component::{list::ListItem, theme::ActiveTheme, tree::tree, *};
+use gpui_kit::component::{button::*, list::ListItem, theme::ActiveTheme, tree::tree, *};
 use gpui_kit::{prelude::*, *};
 use pioneer_client::providers::selectors;
 
 const TREE_ROW_HEIGHT_PX: f32 = 32.0;
 const TREE_ROW_CONTENT_HEIGHT_PX: f32 = 28.0;
-const TREE_ROW_GAP_PX: f32 = 6.0;
 const TREE_ROW_CONTENT_PADDING_X_PX: f32 = 8.0;
 const TREE_ROW_CHILD_INDENT_PX: f32 = 20.0;
-const SIDEBAR_MENU_ITEM_OPACITY: f32 = 0.8;
 
 enum ProvidersSidebarNodeKey {
     Filter(ProviderFilter),
@@ -29,72 +27,55 @@ impl ProviderSidebar {
             .map(|p| p.scope.clone())
             .unwrap_or_default();
 
-        let tree_view = tree(
-            &provider_tree_state,
-            move |_ix, entry, selected, _window, cx| {
-                let item_id = entry.item().id.as_ref();
+        let active_route = self.selection.as_ref().map(|selection| selection.filter);
+        let tree_view = tree(&provider_tree_state, move |_ix, entry, _, _window, cx| {
+            let item_id = entry.item().id.as_ref();
 
-                match parse_providers_sidebar_node_key(item_id) {
-                    ProvidersSidebarNodeKey::Filter(filter) => {
-                        let label = provider_filter_label(filter);
-                        let content_padding_left = provider_filter_content_padding_left(filter);
+            match parse_providers_sidebar_node_key(item_id) {
+                ProvidersSidebarNodeKey::Filter(filter) => {
+                    let label = provider_filter_label(filter);
+                    let content_padding_left = provider_filter_content_padding_left(filter);
 
-                        ListItem::new(SharedString::from(format!(
-                            "providers:{mount}:{scope}:sidebar:{item_id}:row"
-                        )))
-                        .on_click({
-                            let owner = desktop_entity.clone();
-                            move |_, _, cx| {
-                                let _ = owner
-                                    .update(cx, |view, cx| view.set_provider_filter(filter, cx));
-                            }
-                        })
-                        .h(px(TREE_ROW_HEIGHT_PX))
-                        .px_2()
-                        .py_0()
-                        .child(
-                            div().w_full().h(px(TREE_ROW_HEIGHT_PX)).child(
-                                h_flex()
-                                    .w_full()
-                                    .h(px(TREE_ROW_HEIGHT_PX))
-                                    .items_center()
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .h(px(TREE_ROW_CONTENT_HEIGHT_PX))
-                                            .pl(px(content_padding_left))
-                                            .pr(px(TREE_ROW_CONTENT_PADDING_X_PX))
-                                            .items_center()
-                                            .gap(px(TREE_ROW_GAP_PX))
-                                            .rounded_md()
-                                            .hover(|this| this.bg(cx.theme().sidebar_accent))
-                                            .when(selected, |this| {
-                                                this.bg(cx.theme().sidebar_accent)
-                                            })
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(cx.theme().foreground)
-                                                    .line_height(relative(1.0))
-                                                    .font_normal()
-                                                    .opacity(SIDEBAR_MENU_ITEM_OPACITY)
-                                                    .when(selected, |this| this.opacity(1.0))
-                                                    .child(label),
-                                            ),
-                                    ),
-                            ),
-                        )
-                    }
-                    ProvidersSidebarNodeKey::Unknown => ListItem::new(SharedString::from(format!(
+                    ListItem::new(SharedString::from(format!(
                         "providers:{mount}:{scope}:sidebar:{item_id}:row"
                     )))
                     .separator()
                     .h(px(TREE_ROW_HEIGHT_PX))
-                    .px_2()
-                    .py_0(),
+                    .px_0()
+                    .py_0()
+                    .child(
+                        Button::new(SharedString::from(item_id.to_owned()))
+                            .ghost()
+                            .w_full()
+                            .h(px(TREE_ROW_CONTENT_HEIGHT_PX))
+                            .justify_start()
+                            .pl(px(content_padding_left))
+                            .pr(px(TREE_ROW_CONTENT_PADDING_X_PX))
+                            .selected(active_route == Some(filter))
+                            .when(active_route == Some(filter), |button| {
+                                button.bg(cx.theme().sidebar_accent)
+                            })
+                            .accessibility_label(label.clone())
+                            .child(h_flex().w_full().child(div().text_sm().child(label)))
+                            .on_click({
+                                let owner = desktop_entity.clone();
+                                move |_, _, cx| {
+                                    let _ = owner.update(cx, |view, cx| {
+                                        view.set_provider_filter(filter, cx)
+                                    });
+                                }
+                            }),
+                    )
                 }
-            },
-        );
+                ProvidersSidebarNodeKey::Unknown => ListItem::new(SharedString::from(format!(
+                    "providers:{mount}:{scope}:sidebar:{item_id}:row"
+                )))
+                .separator()
+                .h(px(TREE_ROW_HEIGHT_PX))
+                .px_2()
+                .py_0(),
+            }
+        });
 
         v_flex()
             .size_full()
@@ -104,7 +85,7 @@ impl ProviderSidebar {
                 v_flex().size_full().pt_4().child(
                     v_flex()
                         .size_full()
-                        .child(div().size_full().child(tree_view)),
+                        .child(div().size_full().px_2().child(tree_view)),
                 ),
             )
             .into_any_element()

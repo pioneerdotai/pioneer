@@ -1,4 +1,9 @@
-use gpui_kit::component::{theme::ActiveTheme, *};
+use gpui_kit::component::{
+    button::{Button, ButtonCustomVariant, ButtonVariants},
+    menu::{DropdownMenu, PopupMenuItem},
+    theme::ActiveTheme,
+    *,
+};
 use gpui_kit::{prelude::*, *};
 
 /// Shared unfilled native sidebar icon slot. Domain commands stay with callers.
@@ -21,15 +26,9 @@ pub fn catalog_sidebar_label(label: String) -> Div {
     div().line_height(relative(1.)).opacity(0.8).child(label)
 }
 
-pub fn catalog_heading(title: String, description: String, cx: &App) -> AnyElement {
+pub fn catalog_heading(title: String) -> AnyElement {
     v_flex()
         .child(div().text_xl().font_semibold().child(title))
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(description),
-        )
         .into_any_element()
 }
 
@@ -48,26 +47,71 @@ pub fn catalog_status_badge(label: String, color: Hsla) -> Div {
         .child(label)
 }
 
-/// Shared list heading and summary band, with the original Skills catalogue styles.
+pub fn catalog_header_install_button(
+    id: &'static str,
+    label: String,
+    disabled: bool,
+    cx: &App,
+) -> Button {
+    let fill = cx.theme().foreground;
+    let foreground = cx.theme().primary_foreground;
+    Button::new(id)
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(foreground)
+                .hover(fill.opacity(0.85))
+                .active(fill.opacity(0.75)),
+        )
+        .size_8()
+        .rounded_full()
+        .bg(if disabled { fill.opacity(0.35) } else { fill })
+        .text_color(foreground)
+        .icon(Icon::new(IconName::Plus))
+        .disabled(disabled)
+        .accessibility_label(label)
+}
+
+/// Shared catalog title and actions. Callers own permissions and commands.
 pub fn catalog_list_header(
     title: String,
-    description: String,
-    count: String,
-    cx: &App,
+    install: Option<Button>,
+    refresh_label: String,
+    refresh_disabled: bool,
+    on_refresh: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    v_flex()
-        .pt_3()
+    let on_refresh = std::rc::Rc::new(on_refresh);
+
+    let menu = Button::new("catalog-header-menu")
+        .ghost()
+        .size_8()
+        .rounded_full()
+        .accessibility_label(refresh_label.clone())
+        .icon(Icon::new(IconName::Ellipsis))
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            let on_refresh = on_refresh.clone();
+            menu.item(
+                PopupMenuItem::new(refresh_label.clone())
+                    .icon(Icon::new(IconName::RefreshCw).path("icons/refresh-cw.svg"))
+                    .disabled(refresh_disabled)
+                    .on_click(move |event, window, cx| on_refresh(event, window, cx)),
+            )
+        });
+
+    h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .items_center()
+        .justify_between()
+        .py_4()
         .px_6()
-        .pb_3()
-        .gap_2()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .child(catalog_heading(title, description, cx))
+        .gap_5()
+        .child(catalog_heading(title))
         .child(
             h_flex()
-                .items_center()
+                .flex_shrink_0()
                 .gap_2()
-                .child(div().text_xs().opacity(0.6).child(count)),
+                .children(install)
+                .child(menu),
         )
         .into_any_element()
 }

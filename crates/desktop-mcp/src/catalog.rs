@@ -73,6 +73,8 @@ impl CatalogInput {
                     .map(|s| &s.id)
                     .eq(other.mcp_servers.iter().map(|s| &s.id))
                     && self.mcp_loading == other.mcp_loading
+                    && self.is_mcp_pending(pioneer_client::mcp::list::MCP_INSTALL_PENDING_KEY)
+                        == other.is_mcp_pending(pioneer_client::mcp::list::MCP_INSTALL_PENDING_KEY)
                     && self.mcp_error == other.mcp_error
             }
     }

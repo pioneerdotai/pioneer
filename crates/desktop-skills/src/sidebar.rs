@@ -11,101 +11,6 @@ use pioneer_client::skills::catalog as skill_catalog;
 const SIDEBAR_MENU_ITEM_OPACITY: f32 = 0.8;
 
 impl CatalogSidebar {
-    pub(crate) fn render_skills_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let desktop_entity = self.owner.clone();
-        let is_connected = self.gateway.connection_state == GatewayConnectionState::Connected;
-        let can_manage = self
-            .principal_presentation_capabilities()
-            .can_manage_capabilities;
-
-        v_flex()
-            .size_full()
-            .bg(cx.theme().sidebar)
-            .p_0()
-            .gap_1()
-            .child(
-                v_flex()
-                    .pt_4()
-                    .px_2()
-                    .gap_1()
-                    .when(can_manage, |this| {
-                        this.child(
-                            Button::new("skills-sidebar-install")
-                                .ghost()
-                                .justify_start()
-                                .px_2()
-                                .group("skills-sidebar-install-btn")
-                                .disabled(!is_connected)
-                                .child({
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_start()
-                                        .gap_2()
-                                        .child({
-                                            let icon_bg_hover = cx.theme().foreground.opacity(0.1);
-                                            pioneer_desktop_foundation::catalog_sidebar_icon(
-                                                IconName::Plus,
-                                                true,
-                                                cx,
-                                            )
-                                            .id("skills-sidebar-install-icon")
-                                            .group_hover(
-                                                "skills-sidebar-install-btn",
-                                                move |style| style.bg(icon_bg_hover),
-                                            )
-                                        })
-                                        .child(pioneer_desktop_foundation::catalog_sidebar_label(
-                                            t!("skills.button.install").to_string(),
-                                        ))
-                                })
-                                .on_click({
-                                    let desktop_entity = desktop_entity.clone();
-                                    move |_, window, cx| {
-                                        let _ = desktop_entity.update(cx, |view, cx| {
-                                            view.open_skill_install_dialog(window, cx);
-                                            cx.notify();
-                                        });
-                                    }
-                                }),
-                        )
-                    })
-                    .child(
-                        Button::new("skills-sidebar-update")
-                            .ghost()
-                            .justify_start()
-                            .px_2()
-                            .group("skills-sidebar-update-btn")
-                            .child({
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_start()
-                                    .gap_2()
-                                    .child(
-                                        pioneer_desktop_foundation::catalog_sidebar_menu_icon(
-                                            PioneerIconName::RefreshCw,
-                                        )
-                                        .id("skills-sidebar-update-icon"),
-                                    )
-                                    .child(
-                                        pioneer_desktop_foundation::catalog_sidebar_label(
-                                            t!("skills.button.update").to_string(),
-                                        )
-                                        .flex_none(),
-                                    )
-                            })
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                let _ = view
-                                    .owner
-                                    .update(cx, |owner, cx| owner.refresh_installed_skills(cx));
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .into_any_element()
-    }
-
     pub(crate) fn render_skill_details_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let embedded = self
             .owner
@@ -298,7 +203,7 @@ impl Render for CatalogSidebar {
         ) {
             self.render_skill_details_sidebar(cx)
         } else {
-            self.render_skills_sidebar(cx)
+            div().size_full().bg(cx.theme().sidebar).into_any_element()
         }
     }
 }

@@ -26,6 +26,16 @@ pub(crate) enum MainRoute {
     Settings,
 }
 impl MainRoute {
+    pub(crate) fn catalog_section(self) -> Option<Self> {
+        match self {
+            Self::Apps => Some(Self::Apps),
+            Self::Plugins => Some(Self::Plugins),
+            Self::Mcp | Self::McpDetails => Some(Self::Mcp),
+            Self::Skills | Self::SkillDetails => Some(Self::Skills),
+            _ => None,
+        }
+    }
+
     fn from_destination(destination: &SemanticDestination) -> Self {
         match destination {
             SemanticDestination::Apps | SemanticDestination::App { .. } => Self::Apps,
@@ -194,6 +204,7 @@ gpui_kit::actions!(
         OpenSkills,
         OpenPlugins,
         OpenApps,
+        ToggleCatalog,
         OpenAdministration,
         OpenSettings
     ]

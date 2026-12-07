@@ -544,7 +544,7 @@ impl Render for SettingsScreenView {
 pub(crate) struct SettingsSidebarView {
     pub config: SettingsConfig,
     pub settings_tree_state: Entity<TreeState>,
-    route: SettingsContentView,
+    pub(super) route: SettingsContentView,
     allowed: bool,
     initialized: bool,
     _binding: Arc<SettingsBinding>,
