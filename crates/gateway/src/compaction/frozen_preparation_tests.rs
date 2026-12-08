@@ -214,6 +214,113 @@ async fn frozen_restore_rejects_missing_authoritative_revisions_without_repair()
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn two_payload_batches_keep_the_whole_page_second_validation_boundary() {
+    let payloads = ["first".repeat(60_000), "second".to_owned()].map(|text| {
+        serde_json::to_string(&pioneer_crud::CanonicalTurnEventPayload::ItemCompleted(
+            pioneer_protocol::ItemCompletedNotification {
+                workspace_id: "ws".into(),
+                thread_id: "thread".into(),
+                turn_id: "turn".into(),
+                item: pioneer_protocol::TurnItem::AgentMessage {
+                    id: text[..1].into(),
+                    text,
+                    phase: Default::default(),
+                    markdown: None,
+                    markdown_version: None,
+                },
+            },
+        ))
+        .unwrap()
+    });
+    let f = fixture_with_canonical_payloads(payloads.to_vec(), vec![], true, false).await;
+    let sources = f
+        .store
+        .compaction_source_metadata_page("ws", "thread", "turn", PagedSource::Event, 0)
+        .await
+        .unwrap()
+        .entries;
+    let references: Vec<_> = sources
+        .into_iter()
+        .zip(&payloads)
+        .map(|(entry, wire)| {
+            let message = history::event_message(serde_json::from_str(wire).unwrap())
+                .unwrap()
+                .unwrap();
+            reference(entry.reference, &message)
+        })
+        .collect();
+    assert_eq!(references.len(), 2);
+    let ((literal, execution), stats) = history::with_payload_batch_stats(async {
+        frozen::restore_both_entries_page_for_test(&f.store, "ws", &references)
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(
+        stats.calls, 4,
+        "two complete passes over two batches without re-reading the first batch"
+    );
+    let prior_literal = frozen::restore_entries_page_for_test(&f.store, "ws", &references, false)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(Option::unwrap)
+        .collect::<Vec<_>>();
+    let prior_execution = frozen::restore_entries_page_for_test(&f.store, "ws", &references, true)
+        .await
+        .unwrap();
+    assert_eq!(literal, prior_literal);
+    assert_eq!(execution, prior_execution);
+
+    let ids = |messages: &[ChatMessage]| {
+        messages
+            .iter()
+            .enumerate()
+            .map(|(ordinal, message)| {
+                (
+                    ordinal,
+                    message.provenance.as_ref().unwrap().sources[0].id.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = references
+        .iter()
+        .enumerate()
+        .map(|(ordinal, entry)| (ordinal, entry.sources[0].id.clone()))
+        .collect::<Vec<_>>();
+    assert_eq!(ids(&literal), expected);
+    let execution: Vec<_> = execution.into_iter().map(Option::unwrap).collect();
+    assert_eq!(ids(&execution), expected);
+    assert_eq!(literal, execution);
+
+    let (reached, observed) = tokio::sync::oneshot::channel();
+    let (resume, released) = tokio::sync::oneshot::channel();
+    let restore = frozen::with_preparation_batch_pause(
+        frozen::restore_both_entries_page_for_test(&f.store, "ws", &references),
+        1,
+        reached,
+        released,
+    );
+    let edit = async {
+        observed.await.unwrap();
+        f.store.database_connection().execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE turn_event SET payload=replace(payload::text,'first','edited')::json WHERE id=$1",
+            [references[0].sources[0].id.clone().into()],
+        )).await.unwrap();
+        resume.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(restore, edit);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("selected history source disappeared")
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn frozen_precheck_keeps_exact_reads_and_fallback_rejects_stale_sources() {
     for change in ["edit", "delete-reinsert", "tombstone", "replay"] {
         let (f, observer, references) = scenario().await;

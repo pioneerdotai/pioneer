@@ -105,6 +105,32 @@ impl CrudStore {
     }
 
     /// Apply the historical cutoff during metadata discovery, before payloads.
+    pub async fn compaction_source_metadata_turn_batch(
+        &self,
+        workspace: &str,
+        thread: &str,
+        turns: &[(&str, i64)],
+        kind: PagedSource,
+        capture_order: i64,
+        before: Option<sea_orm::prelude::DateTimeWithTimeZone>,
+    ) -> Result<
+        std::collections::BTreeMap<
+            String,
+            Vec<pioneer_crud_compaction::canonical_history::SourceRecord>,
+        >,
+    > {
+        self.compaction_store()
+            .compaction_source_metadata_turn_batch(
+                workspace,
+                thread,
+                turns,
+                kind,
+                capture_order,
+                before,
+            )
+            .await
+    }
+
     pub async fn compaction_source_metadata_page_before(
         &self,
         workspace: &str,

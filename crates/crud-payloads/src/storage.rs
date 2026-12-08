@@ -156,6 +156,47 @@ pub struct CapturedPayload {
 }
 
 impl CapturedPayload {
+    /// Reassemble a full value captured with its frames in a single statement.
+    pub fn from_full_frames(
+        bytes: i64,
+        chars: i64,
+        sha256: Vec<u8>,
+        frames: Vec<(i64, i64, i64, Vec<u8>, i16, Vec<u8>)>,
+    ) -> Result<Self> {
+        let metadata = decode_metadata(bytes, chars, sha256)?;
+        let range = 0..metadata.original_bytes;
+        let mut next = 0usize;
+        let mut parts = Vec::with_capacity(frames.len());
+        for (offset, bytes, chars, sha256, codec, body) in frames {
+            let offset = usize::try_from(offset)?;
+            let frame = decode_metadata(bytes, chars, sha256)?;
+            ensure!(offset == next, "portable payload blocks are not contiguous");
+            next = offset
+                .checked_add(frame.original_bytes)
+                .context("block end overflow")?;
+            parts.push(Part {
+                offset,
+                frame: Frame {
+                    encoding: codec.try_into()?,
+                    bytes: body,
+                    original_bytes: frame.original_bytes,
+                    original_chars: frame.original_chars,
+                    sha256: frame.sha256,
+                },
+            });
+        }
+        ensure!(
+            range.is_empty() || !parts.is_empty(),
+            "portable payload range has no initial block"
+        );
+        Ok(Self {
+            metadata,
+            range,
+            by_characters: false,
+            parts,
+        })
+    }
+
     /// Decode after releasing the database snapshot. Byte ranges can cut through
     /// a code point, so the common result type is a byte vector.
     pub fn into_bytes(self) -> Result<Vec<u8>> {

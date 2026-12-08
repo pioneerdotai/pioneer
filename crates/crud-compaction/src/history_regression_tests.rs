@@ -18,14 +18,22 @@ async fn store() -> CompactionStore {
 }
 
 async fn store_recording_statements(statements: Option<RecordedStatements>) -> CompactionStore {
+    store_recording_physical_statements(statements.clone(), statements).await
+}
+
+async fn store_recording_physical_statements(
+    reader_statements: Option<RecordedStatements>,
+    writer_statements: Option<RecordedStatements>,
+) -> CompactionStore {
     let fixture = pioneer_postgres_test::scoped_database().await.unwrap();
     let mut writer = fixture.connection().clone();
     let mut reader = fixture.connect_read_only().await.unwrap();
-    if let Some(statements) = statements {
-        let reads = statements.clone();
+    if let Some(statements) = reader_statements {
         reader.set_metric_callback(move |info| {
-            reads.lock().unwrap().push(info.statement.clone());
+            statements.lock().unwrap().push(info.statement.clone());
         });
+    }
+    if let Some(statements) = writer_statements {
         writer.set_metric_callback(move |info| {
             statements.lock().unwrap().push(info.statement.clone());
         });
@@ -948,6 +956,175 @@ async fn metadata_projection_keeps_exact_sources_without_loading_covered_payload
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn metadata_turn_batch_matches_scoped_point_reads_at_the_capture_fence() {
+    let statements = RecordedStatements::default();
+    let store = store_recording_statements(Some(statements.clone())).await;
+    let db = store.database_connection();
+    db.execute_unprepared(
+        "INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at)
+         VALUES ('second-turn','thread','completed','conversation','user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+    ).await.unwrap();
+    source(&store, "event-a", 1, "initial").await;
+    source(
+        &store,
+        "event-over-high-water",
+        2,
+        "outside the chosen prefix",
+    )
+    .await;
+    db.execute_unprepared("UPDATE turn_event SET created_at='2025-01-01' WHERE id IN ('event-a','event-over-high-water')").await.unwrap();
+    db.execute_unprepared(
+        "INSERT INTO turn_event(id,thread_id,turn_id,sequence,event_type,payload,created_at)
+         VALUES ('event-b','thread','second-turn',1,'fixture','null','2025-01-01'),
+                ('event-after-date','thread','second-turn',2,'fixture','null','2025-01-03')",
+    )
+    .await
+    .unwrap();
+    let fence = store.compaction_history_read_fence().await.unwrap();
+    // Deterministic append after capture, on an independent operation.
+    db.execute_unprepared(
+        "INSERT INTO turn_event(id,thread_id,turn_id,sequence,event_type,payload,created_at)
+         VALUES ('event-too-late','thread','second-turn',3,'fixture','null','2025-01-01')",
+    )
+    .await
+    .unwrap();
+    let before = chrono::DateTime::parse_from_rfc3339("2025-01-02T00:00:00Z").unwrap();
+    let captures = [("turn", 1), ("second-turn", 3)];
+    statements.lock().unwrap().clear();
+    let batch = store
+        .compaction_source_metadata_turn_batch(
+            "ws",
+            "thread",
+            &captures,
+            PagedSource::Event,
+            fence.event_order,
+            Some(before),
+        )
+        .await
+        .unwrap();
+    assert_eq!(statements.lock().unwrap().len(), 1);
+    for (turn, high) in captures {
+        let baseline = store
+            .compaction_source_metadata_page_before(
+                "ws",
+                "thread",
+                turn,
+                PagedSource::Event,
+                0,
+                fence.event_order,
+                Some(before),
+            )
+            .await
+            .unwrap();
+        let expected = baseline
+            .entries
+            .into_iter()
+            .filter(|row| row.sequence <= high)
+            .map(|row| {
+                (
+                    row.sequence,
+                    row.reference,
+                    row.projection_kind,
+                    row.item_id,
+                )
+            })
+            .collect::<Vec<_>>();
+        let actual = batch[turn]
+            .iter()
+            .map(|row| {
+                (
+                    row.sequence,
+                    row.reference.clone(),
+                    row.projection_kind.clone(),
+                    row.item_id.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 1);
+        assert!(
+            batch[turn]
+                .iter()
+                .all(|row| row.payload.is_none() && row.incomplete)
+        );
+    }
+    assert!(
+        store
+            .compaction_source_metadata_turn_batch(
+                "other",
+                "thread",
+                &captures,
+                PagedSource::Event,
+                fence.event_order,
+                Some(before),
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn portable_event_page_reads_frames_in_one_statement_and_validates_the_unadmitted_tail() {
+    let statements = RecordedStatements::default();
+    let store = store_recording_statements(Some(statements.clone())).await;
+    let oversized = "history 🧪".repeat(SOURCE_PAGE_BYTES / 4);
+    let large = source_with_storage(&store, "large", 1, &oversized, true).await;
+    let small = source_with_storage(&store, "small", 2, "small 🦀", true).await;
+    let inline = source(&store, "inline", 3, "legacy inline").await;
+    let reference = |source: &SourceAssertion| SourceRef {
+        scope: format!("event:{}", source.turn_id),
+        id: source.id.clone(),
+        version: format!("event-revision:{}", source.revision.unwrap()),
+    };
+    let requested = [reference(&large), reference(&small)];
+    statements.lock().unwrap().clear();
+    assert_eq!(
+        store
+            .compaction_reference_payload_batch("ws", "thread", &requested)
+            .await
+            .unwrap(),
+        (1, vec![large.payload.clone()])
+    );
+    assert_eq!(statements.lock().unwrap().len(), 1);
+    assert_eq!(
+        store
+            .compaction_reference_payload_batch("ws", "thread", &requested[1..])
+            .await
+            .unwrap(),
+        (1, vec![small.payload.clone()])
+    );
+    assert_eq!(
+        store
+            .compaction_reference_payload_batch(
+                "ws",
+                "thread",
+                &[reference(&small), reference(&inline)],
+            )
+            .await
+            .unwrap(),
+        (2, vec![small.payload, inline.payload])
+    );
+    assert!(
+        store
+            .compaction_reference_payload_batch("other", "thread", &requested)
+            .await
+            .is_err()
+    );
+    store
+        .database_connection()
+        .execute_unprepared("DELETE FROM turn_event WHERE id='small'")
+        .await
+        .unwrap();
+    assert!(
+        store
+            .compaction_reference_payload_batch("ws", "thread", &requested)
+            .await
+            .is_err()
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn fitting_request_validation_rejects_edited_deleted_and_cross_scope_sources() {
     let store = store().await;
     source(&store, "current-source", 1, "original").await;
@@ -1060,6 +1237,280 @@ async fn input_projection_uses_accepted_input_order_instead_of_insertion_order()
         .unwrap();
     assert_eq!(next.entries.len(), 1);
     assert_eq!(next.entries[0].reference.id, "later-input");
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn frozen_source_threads_publish_atomically_and_survive_concurrent_finish_retry() {
+    use crate::frozen_capture::{self, ReadyLayoutCheck};
+    use pioneer_compaction::frozen::{FrozenHistoryRef, FrozenMessageRef};
+    use sha2::{Digest, Sha256};
+    let reader_statements = RecordedStatements::default();
+    let writer_statements = RecordedStatements::default();
+    let store = store_recording_physical_statements(
+        Some(reader_statements.clone()),
+        Some(writer_statements.clone()),
+    )
+    .await;
+    assert!(
+        store
+            .database_connection()
+            .reader_is_read_only()
+            .await
+            .unwrap()
+    );
+    let db = store.database_connection();
+    let references = [FrozenMessageRef {
+        logical_turn_id: None,
+        context_thread: Some("context-proof".into()),
+        source_thread: "source-proof".into(),
+        unit_id: "one-unit".into(),
+        sources: vec![SourceRef {
+            scope: "event:turn".into(),
+            id: "original".into(),
+            version: "event-revision:1".into(),
+        }],
+        event_input_role: None,
+        source_aliases: vec![],
+        ambiguous_input_aliases: vec![],
+        publication_aliases: None,
+        inherited: true,
+        complete: true,
+        protected_input: false,
+        wire_sha256: "b".repeat(64),
+        replay_source: None,
+        tool_item_id: None,
+        tool_call_id: None,
+        tool_name: None,
+    }];
+    let mut digest = Sha256::new();
+    references[0].update_manifest_digest(&mut digest).unwrap();
+    let descriptor = FrozenHistoryRef {
+        format: 1,
+        manifest_id: "scoped-publication".into(),
+        messages: 1,
+        identity_sha256: hex::encode(digest.finalize()),
+    };
+    store
+        .compaction_begin_frozen_history("ws", "thread", &descriptor)
+        .await
+        .unwrap();
+    store
+        .compaction_share_frozen_prefix("ws", "thread", &descriptor.manifest_id, &references, &[])
+        .await
+        .unwrap();
+    store
+        .compaction_append_frozen_history("ws", "thread", &descriptor.manifest_id, 0, &references)
+        .await
+        .unwrap();
+
+    let corrupt = FrozenHistoryRef {
+        manifest_id: "mismatched-publication".into(),
+        ..descriptor.clone()
+    };
+    let mut different = references.clone();
+    different[0].context_thread = Some("different-context".into());
+    store
+        .compaction_begin_frozen_history("ws", "thread", &corrupt)
+        .await
+        .unwrap();
+    store
+        .compaction_share_frozen_prefix("ws", "thread", &corrupt.manifest_id, &different, &[])
+        .await
+        .unwrap();
+    store
+        .compaction_append_frozen_history("ws", "thread", &corrupt.manifest_id, 0, &different)
+        .await
+        .unwrap();
+    let error = store
+        .compaction_finish_frozen_history_with_sources("ws", "thread", &corrupt)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("frozen history digest mismatch"));
+    assert!(
+        store
+            .compaction_frozen_history_owner("ws", &corrupt)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let mut layout = ReadyLayoutCheck::prepare(&db, &descriptor.manifest_id)
+        .await
+        .unwrap()
+        .unwrap();
+    layout
+        .certify_source_threads(&db, "ws", "thread", &descriptor)
+        .await
+        .unwrap();
+    let tx = db.begin().await.unwrap();
+    assert!(
+        frozen_capture::compaction_finish_frozen_history(
+            &tx,
+            "ws",
+            "thread",
+            &descriptor,
+            Some(&layout),
+        )
+        .await
+        .unwrap()
+    );
+    let expected = std::collections::BTreeSet::from([
+        "thread".to_owned(),
+        "context-proof".to_owned(),
+        "source-proof".to_owned(),
+    ]);
+    assert_eq!(
+        frozen_capture::verified_source_threads(&tx, "ws", "thread", &descriptor)
+            .await
+            .unwrap(),
+        Some(expected.clone()),
+    );
+    let visible = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT ready, verified_source_threads FROM compaction_frozen_history WHERE id=$1",
+            [descriptor.manifest_id.clone().into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(visible.try_get::<i64>("", "ready").unwrap(), 0);
+    assert_eq!(
+        visible
+            .try_get::<Option<String>>("", "verified_source_threads")
+            .unwrap(),
+        None
+    );
+    tx.rollback().await.unwrap();
+    assert!(
+        store
+            .compaction_verified_frozen_source_threads("ws", "thread", &descriptor)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let tx = db.begin().await.unwrap();
+    let altered = serde_json::to_string(&different[0]).unwrap();
+    tx.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE compaction_frozen_message_data SET reference_json=$1, bytes=$2 WHERE manifest_id=$3 AND ordinal=0",
+        [altered.clone().into(), (altered.len() as i64).into(), descriptor.manifest_id.clone().into()],
+    )).await.unwrap();
+    assert!(
+        frozen_capture::compaction_finish_frozen_history(
+            &tx,
+            "ws",
+            "thread",
+            &descriptor,
+            Some(&layout),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        frozen_capture::verified_source_threads(&tx, "ws", "thread", &descriptor)
+            .await
+            .unwrap()
+            .is_none(),
+        "a physical rewrite after certification must fail the ready-transaction proof guard"
+    );
+    tx.rollback().await.unwrap();
+
+    let (a, b) = tokio::join!(
+        store.compaction_finish_frozen_history_with_sources("ws", "thread", &descriptor),
+        store.compaction_finish_frozen_history_with_sources("ws", "thread", &descriptor),
+    );
+    let (_a, _b) = (a.unwrap(), b.unwrap());
+    reader_statements.lock().unwrap().clear();
+    writer_statements.lock().unwrap().clear();
+    assert_eq!(
+        store
+            .compaction_verified_frozen_source_threads("ws", "thread", &descriptor)
+            .await
+            .unwrap(),
+        Some(expected)
+    );
+    let wrong = FrozenHistoryRef {
+        identity_sha256: "0".repeat(64),
+        ..descriptor.clone()
+    };
+    assert!(
+        store
+            .compaction_verified_frozen_source_threads("ws", "thread", &wrong)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .compaction_verified_frozen_source_threads("other", "thread", &descriptor)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        reader_statements.lock().unwrap().len(),
+        3,
+        "hit and mismatched descriptors use the physical reader"
+    );
+    assert!(
+        writer_statements.lock().unwrap().is_empty(),
+        "lookup cannot reach the physical writer"
+    );
+
+    let tx = db.begin().await.unwrap();
+    let removed = tx.query_one_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "DELETE FROM compaction_frozen_message_data WHERE manifest_id=$1 AND ordinal=0 RETURNING reference_json, bytes",
+        [descriptor.manifest_id.clone().into()],
+    )).await.unwrap().unwrap();
+    let json: String = removed.try_get("", "reference_json").unwrap();
+    let bytes: i64 = removed.try_get("", "bytes").unwrap();
+    assert!(
+        frozen_capture::verified_source_threads(&tx, "ws", "thread", &descriptor)
+            .await
+            .unwrap()
+            .is_none(),
+        "physical deletion invalidates the proof"
+    );
+    tx.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO compaction_frozen_message_data(manifest_id,ordinal,reference_json,bytes) VALUES($1,0,$2,$3)",
+        [descriptor.manifest_id.clone().into(), json.into(), bytes.into()],
+    )).await.unwrap();
+    assert!(
+        frozen_capture::verified_source_threads(&tx, "ws", "thread", &descriptor)
+            .await
+            .unwrap()
+            .is_none(),
+        "reinserting the same bytes must not revive the old proof"
+    );
+    tx.rollback().await.unwrap();
+
+    let tx = db.begin().await.unwrap();
+    tx.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE compaction_frozen_sweep_consumer SET revision=revision+1 WHERE manifest_id=$1 AND kind=0",
+        [descriptor.manifest_id.clone().into()],
+    )).await.unwrap();
+    tx.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE compaction_frozen_layout l SET verified_span_revision=c.revision
+         FROM compaction_frozen_sweep_consumer c
+         WHERE l.manifest_id=$1 AND c.manifest_id=l.manifest_id AND l.kind=0 AND c.kind=l.kind",
+        [descriptor.manifest_id.clone().into()],
+    ))
+    .await
+    .unwrap();
+    assert!(
+        frozen_capture::verified_source_threads(&tx, "ws", "thread", &descriptor)
+            .await
+            .unwrap()
+            .is_none(),
+        "a changed layout generation must require the verified scan",
+    );
+    tx.rollback().await.unwrap();
 }
 
 #[pioneer_postgres_test::postgres_test]

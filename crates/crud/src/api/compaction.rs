@@ -15,7 +15,8 @@ pub use pioneer_crud_compaction::accepted_import::{
 };
 pub use pioneer_crud_compaction::background::CompletedHistoryCheck;
 pub use pioneer_crud_compaction::canonical_history::{
-    CanonicalFragment, PagedSource, SourcePage, SourceRecord,
+    CanonicalFragment, METADATA_BATCH_ROWS, METADATA_BATCH_TURNS, PagedSource, SourcePage,
+    SourceRecord,
 };
 pub use pioneer_crud_compaction::checkpoint_apply::{CommitOutcome, SourceAssertion};
 pub use pioneer_crud_compaction::checkpoint_projection::{CheckpointBody, CheckpointMetadata};
@@ -57,3 +58,6 @@ pub(super) mod root_exports {
 
     pub use pioneer_crud_compaction::frozen_lifetime::FrozenReadHold;
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub use pioneer_crud_compaction::{FORCE_LEGACY_EVENT_PAYLOAD_READS, PORTABLE_EVENT_PAGES};

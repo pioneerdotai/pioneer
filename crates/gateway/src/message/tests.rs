@@ -14231,6 +14231,42 @@ async fn assert_concurrent_collaborative_tasks_receive_independent_frozen_comman
         TaskStatus::Completed,
         "Task B must complete while the earlier Task A remains blocked"
     );
+    let (subscribed_tx, mut subscribed_rx) = crate::session::test_support::outbound_channel(32);
+    let (denied_tx, mut denied_rx) = crate::session::test_support::outbound_channel(32);
+    for (sender, principal) in [
+        (subscribed_tx, authenticated_test_superuser()),
+        (denied_tx, authenticated_test_member_collaborator()),
+    ] {
+        let subscription_identity = crate::thread::ThreadSubscriptionIdentity::new(
+            principal.principal_id.clone(),
+            principal.session_id.clone(),
+        );
+        let connection = processor
+            .session_manager
+            .register_connection(sender, principal)
+            .await
+            .unwrap();
+        processor
+            .session_manager
+            .set_connection_workspace(connection, Some(workspace_id.clone()))
+            .await;
+        // Seed both subscription entries. Fanout must reauthorize the second,
+        // whose principal has no current workspace grant.
+        thread_manager
+            .thread_start_seeded_authenticated(
+                connection,
+                subscription_identity,
+                workspace_id.clone(),
+                serde_json::from_value(
+                    json!({"thread_id":parent_thread_id, "workspace_id":workspace_id}),
+                )
+                .unwrap(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
     processor
         .process_due_task_deliveries(super::now_timestamp_secs().saturating_add(60), 10)
         .await
@@ -14287,17 +14323,43 @@ async fn assert_concurrent_collaborative_tasks_receive_independent_frozen_comman
             .iter()
             .any(|event| event.turn_id == "turn_concurrent_task_b")
     );
-    assert!(first_delivery_history.iter().any(|event| {
-        event.turn_id == task_b_run.id
-            && matches!(
-                &event.payload,
-                pioneer_crud::CanonicalTurnEventPayload::ItemCompleted(notification)
-                    if notification.item.item_id()
-                        == pioneer_protocol::task_delivery_result_item_id(
-                            task_b_deliveries.deliveries[0].id.as_str()
-                        )
-            )
-    }));
+    let result_item =
+        pioneer_protocol::task_delivery_result_item_id(task_b_deliveries.deliveries[0].id.as_str());
+    let persisted = first_delivery_history
+        .iter()
+        .find_map(|event| match &event.payload {
+            pioneer_crud::CanonicalTurnEventPayload::ItemCompleted(notification)
+                if event.turn_id == task_b_run.id && notification.item.item_id() == result_item =>
+            {
+                Some(notification)
+            }
+            _ => None,
+        })
+        .expect("durable delivery acknowledgement");
+    let received = timeout(Duration::from_secs(2), async {
+        loop {
+            let frame =
+                recv_notification_by_method(&mut subscribed_rx, events::ITEM_COMPLETED).await;
+            let item: pioneer_protocol::ItemCompletedNotification =
+                serde_json::from_value(frame.params.unwrap()).unwrap();
+            if item.turn_id == persisted.turn_id && item.item.item_id() == result_item {
+                break item;
+            }
+        }
+    })
+    .await
+    .expect("authorized subscriber must receive the persisted delivery");
+    assert_eq!(&received, persisted);
+    while let Ok(message) = denied_rx.try_recv() {
+        if let axum::extract::ws::Message::Text(text) = message {
+            let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert!(
+                frame["method"] != events::ITEM_COMPLETED
+                    || frame["params"]["turn_id"] != task_b_run.id.as_str(),
+                "denied subscriber received the completed Task delivery"
+            );
+        }
+    }
     assert!(
         first_delivery_history
             .iter()
@@ -15364,6 +15426,25 @@ async fn assert_concurrent_collaborative_tasks_receive_independent_frozen_comman
         .await
         .unwrap()
         .unwrap();
+    let selection_reached = Arc::new(tokio::sync::Notify::new());
+    let resume_selection = Arc::new(tokio::sync::Notify::new());
+    let selecting_principal = authenticated_test_member_collaborator();
+    let mut in_flight = Box::pin(crate::compaction::PAUSE_TASK_OUTPUT_AUTHORIZATION.scope(
+        (selection_reached.clone(), resume_selection.clone()),
+        processor.capture_authorized_task_basis(
+            crud_store.as_ref(),
+            selecting_principal.as_ref(),
+            &workspace_id,
+            parent_thread_id,
+            None,
+            None,
+            None,
+        ),
+    ));
+    tokio::select! {
+        _ = selection_reached.notified() => {}
+        _ = &mut in_flight => panic!("selection completed before its authorization fence"),
+    }
     crud_store
         .database_connection()
         .execute_raw(sea_orm::Statement::from_sql_and_values(
@@ -15373,6 +15454,26 @@ async fn assert_concurrent_collaborative_tasks_receive_independent_frozen_comman
         ))
         .await
         .unwrap();
+    processor
+        .authorization_invalidation_hub
+        .publish_change(
+            pioneer_protocol::AuthorizationChangeKind::ThreadAcl,
+            pioneer_protocol::AuthorizationChangeScope::Thread {
+                workspace_id: workspace_id.clone(),
+                thread_id: hidden_child.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    resume_selection.notify_one();
+    assert!(
+        in_flight
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("authorization changed while selecting Task originals"),
+        "in-flight selection must discard grants from the earlier policy generation",
+    );
     let disclosed_only_json = processor
         .capture_authorized_task_basis(
             crud_store.as_ref(),

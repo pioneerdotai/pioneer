@@ -3906,14 +3906,458 @@ async fn frozen_recapture_fixture() -> (CrudStore, Vec<pioneer_provider::ChatMes
     (store, messages)
 }
 
+async fn compare_batched_history_responses_wire(
+    f: &Fixture,
+    providers: &pioneer_provider::ProviderRegistry,
+    settings: &CompactionSettings,
+    context: &pioneer_agent::compaction::controller::NativeContext,
+    template: &ChatRequest,
+    checkpoint: Option<&str>,
+    wire: &mut tokio::sync::mpsc::UnboundedReceiver<(serde_json::Value, axum::http::HeaderMap)>,
+) {
+    use pioneer_crud::compaction::{FORCE_LEGACY_EVENT_PAYLOAD_READS, PORTABLE_EVENT_PAGES};
+    use pioneer_provider::{
+        CanonicalProviderRoundEnvelope, ChatMessage, ProviderCallIdentity, ProviderReplayState,
+        ProviderToolCall,
+    };
+    use serde_json::json;
+    use std::cell::Cell;
+
+    use pioneer_agent::compaction::composition::ScopedHistorySource;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let store = &f.store;
+    let provider = context.provider.as_ref();
+    for index in 0..5 {
+        let turn = format!("batch-{index}");
+        store.database_connection().execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at)
+             VALUES ($1,'thread','completed','conversation','user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+            [turn.clone().into()],
+        )).await.unwrap();
+        store
+            .materialize_item_completed(
+                ItemCompletedNotification {
+                    workspace_id: "ws".into(),
+                    thread_id: "thread".into(),
+                    turn_id: turn,
+                    item: pioneer_protocol::TurnItem::AgentMessage {
+                        id: format!("item-{index}"),
+                        text: format!("ordered batch answer {index}"),
+                        phase: Default::default(),
+                        markdown: None,
+                        markdown_version: None,
+                    },
+                },
+                chrono::Utc::now().timestamp(),
+            )
+            .await
+            .unwrap();
+        let authority = provider
+            .authority_fingerprint()
+            .expect("fixture replay authority");
+        let call = ProviderToolCall {
+            id: format!("call_lookup_{index}"),
+            name: "lookup".into(),
+            arguments: "{}".into(),
+        };
+        let tool_item = format!("lookup-item-{index}");
+        let mut assistant = ChatMessage::assistant_tool_calls(None::<String>, vec![call.clone()]);
+        assistant.provider_replay_state = Some(ProviderReplayState::for_model(
+            "openai",
+            "gpt-4o",
+            json!({
+                "wire_api":"responses","schema_version":1,"authority_scope":authority,
+                "output":[{"type":"function_call","id":format!("fc_lookup_{index}"),
+                    "status":"completed","call_id":call.id,"name":call.name,"arguments":call.arguments}]
+            }),
+        ));
+        let round = CanonicalProviderRoundEnvelope {
+            ui_copies: None,
+            version: 1,
+            round_id: format!("lookup-round-{index}"),
+            termination: pioneer_provider::ProviderTermination::ToolCalls,
+            message: assistant,
+            calls: vec![ProviderCallIdentity {
+                provider_call_id: call.id.clone(),
+                turn_item_id: tool_item.clone(),
+                ordinal: 0,
+            }],
+        };
+        let result = pioneer_tools::ToolResultView::Json {
+            value: serde_json::to_value(ChatMessage::tool_result(
+                &call.id,
+                &call.name,
+                "retained lookup result",
+            ))
+            .unwrap(),
+            truncated: false,
+        };
+        store.database_connection().execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO turn_llm_context(id,turn_id,item_id,sequence,source,payload,output_policy_snapshot,created_at)
+             VALUES ($1,$2,$3,10,'assistant_round',$4,'{}',CURRENT_TIMESTAMP),
+                    ($5,$2,$6,11,'tool_result_v2',$7,'{}',CURRENT_TIMESTAMP)",
+            [
+                format!("lookup-call-source-{index}").into(), format!("batch-{index}").into(),
+                round.round_id.clone().into(), serde_json::to_string(&round).unwrap().into(),
+                format!("lookup-result-source-{index}").into(), tool_item.into(),
+                serde_json::to_string(&result).unwrap().into(),
+            ],
+        )).await.unwrap();
+    }
+    let covered = store
+        .compaction_source_metadata_page("ws", "thread", "turn", PagedSource::Event, 0)
+        .await
+        .unwrap();
+    let covered = BTreeSet::from([ScopedHistorySource {
+        thread: "thread".into(),
+        source: covered.entries[0].reference.clone(),
+    }]);
+    let fence = store.compaction_history_read_fence().await.unwrap();
+    // An append after the fence may update current sequence state but may
+    // not enter the provider context through either history reader.
+    store
+        .materialize_item_completed(
+            ItemCompletedNotification {
+                workspace_id: "ws".into(),
+                thread_id: "thread".into(),
+                turn_id: "batch-0".into(),
+                item: pioneer_protocol::TurnItem::AgentMessage {
+                    id: "after-batch-fence".into(),
+                    text: "late history".into(),
+                    phase: Default::default(),
+                    markdown: None,
+                    markdown_version: None,
+                },
+            },
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .unwrap();
+
+    let aliases = BTreeSet::new();
+    let item_aliases = BTreeSet::new();
+    let input_evidence = BTreeMap::new();
+    let load = || {
+        super::history::load_task_line_history_excluding(
+            store,
+            "ws",
+            "thread",
+            None,
+            &fence,
+            super::history::HistoryCoverageSelection {
+                sources: &covered,
+                exact_replay_aliases: &aliases,
+                item_aliases: &item_aliases,
+                event_input_evidence: &input_evidence,
+            },
+        )
+    };
+    let mut point = super::history::FORCE_POINT_METADATA_READS
+        .scope((), FORCE_LEGACY_EVENT_PAYLOAD_READS.scope((), load()))
+        .await
+        .unwrap();
+    let (mut batch, reads, portable) = super::history::METADATA_BATCH_READS
+        .scope(
+            Cell::new((0, 0)),
+            PORTABLE_EVENT_PAGES.scope(Cell::new(0), async {
+                let batch = load().await.unwrap();
+                let reads = super::history::METADATA_BATCH_READS.with(Cell::get);
+                (batch, reads, PORTABLE_EVENT_PAGES.with(Cell::get))
+            }),
+        )
+        .await;
+    assert!(
+        reads.0 > 0 && reads.1 > 0,
+        "exercise both batch metadata paths: {reads:?}"
+    );
+    assert!(
+        portable > 0,
+        "exercise the single-statement portable body path"
+    );
+    assert_eq!(batch, point);
+    assert!(batch.iter().all(|message| {
+        message.content != "late history"
+            && message.provenance.as_ref().is_none_or(|origin| {
+                origin.sources.iter().all(|source| {
+                    !covered.contains(&ScopedHistorySource {
+                        thread: origin.thread_id.clone(),
+                        source: pioneer_compaction::SourceRef {
+                            scope: source.scope.clone(),
+                            id: source.id.clone(),
+                            version: source.version.clone(),
+                        },
+                    })
+                })
+            })
+    }));
+
+    // Put the results of both frozen restore paths into the actual request.
+    // The full delivered-output ACL and recipient checks remain in the
+    // authorization fixture, which also compares its hit and legacy paths.
+    let index = batch
+        .iter()
+        .position(|message| message.content == "ordered batch answer 0")
+        .expect("canonical agent message in retained history");
+    let (frozen, stats) =
+        super::history::with_payload_batch_stats(super::frozen::capture_delivered_output_history(
+            store,
+            &context.workspace_id,
+            &context.thread_id,
+            &batch[index..=index],
+        ))
+        .await;
+    let frozen = frozen.unwrap();
+    assert_eq!(
+        stats.calls, 1,
+        "eligible output must share its one physical read"
+    );
+    let descriptor = &frozen.descriptor;
+    assert!(
+        store
+            .compaction_verified_frozen_source_threads(
+                &context.workspace_id,
+                &context.thread_id,
+                descriptor
+            )
+            .await
+            .unwrap()
+            .is_some(),
+        "exercise the verified delivered scope reader"
+    );
+    let verified = super::frozen::delivered_history_scopes(
+        store,
+        &context.workspace_id,
+        &context.thread_id,
+        descriptor,
+    )
+    .await
+    .unwrap();
+    store
+        .database_connection()
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE compaction_frozen_history SET verified_source_threads=NULL WHERE id=$1",
+            [descriptor.manifest_id.clone().into()],
+        ))
+        .await
+        .unwrap();
+    let legacy = super::frozen::delivered_history_scopes(
+        store,
+        &context.workspace_id,
+        &context.thread_id,
+        descriptor,
+    )
+    .await
+    .unwrap();
+    assert_eq!(verified, legacy);
+    let literal = super::frozen::restore(store, &context.workspace_id, &legacy, descriptor)
+        .await
+        .unwrap();
+    let references = store
+        .compaction_frozen_history_page(
+            &context.workspace_id,
+            &context.thread_id,
+            &descriptor.manifest_id,
+            0,
+        )
+        .await
+        .unwrap();
+    let mut legacy_execution = super::frozen::restore_entries_page_for_test(
+        store,
+        &context.workspace_id,
+        &references,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(literal.as_slice(), &point[index..=index]);
+    assert_eq!(legacy_execution[0].as_ref(), Some(&point[index]));
+    assert_eq!(frozen.messages.as_slice(), &batch[index..=index]);
+    point[index] = legacy_execution.pop().flatten().unwrap();
+    batch[index] = frozen.messages[0].clone();
+    let request = |messages: Vec<ChatMessage>| {
+        let mut next = template.clone();
+        let latest_input = next.messages.len() - 1;
+        next.messages.splice(latest_input..latest_input, messages);
+        next
+    };
+    let prepare = |request| {
+        super::test_support::prepare_native_request(
+            store,
+            providers,
+            settings,
+            context,
+            request,
+            None,
+            false,
+            f.observer.clone(),
+            f.clock.clone(),
+        )
+    };
+    let point = prepare(request(point)).await.unwrap();
+    let batch = prepare(request(batch)).await.unwrap();
+    assert_eq!(point.receipt.identity.checkpoint.as_deref(), checkpoint);
+    assert_eq!(
+        batch.receipt.identity.checkpoint,
+        point.receipt.identity.checkpoint
+    );
+    assert_eq!(batch.request.messages, point.request.messages);
+    assert_eq!(batch.request.compiled_prompt, point.request.compiled_prompt);
+    let owner = context
+        .conversation_thread_id
+        .as_deref()
+        .unwrap_or(&context.thread_id);
+    pioneer_provider::prompt_cache::conversation_scope(
+        context.workspace_id.clone(),
+        owner.to_owned(),
+        pioneer_provider::prompt_cache::scope(
+            &context.workspace_id,
+            &context.thread_id,
+            "main",
+            async {
+                provider.chat(point.request).await.unwrap();
+                provider.chat(batch.request).await.unwrap();
+            },
+        ),
+    )
+    .await;
+    let (mut before, before_headers) = wire.try_recv().unwrap();
+    let (mut after, after_headers) = wire.try_recv().unwrap();
+    let before_auth = before_headers
+        .get("authorization")
+        .expect("native Bearer route");
+    assert_eq!(Some(before_auth), after_headers.get("authorization"));
+    assert!(before_auth.to_str().unwrap().starts_with("Bearer "));
+    for (body, headers) in [(&before, &before_headers), (&after, &after_headers)] {
+        assert!(
+            !headers.contains_key("x-session-affinity"),
+            "direct OpenAI route has no gateway affinity marker"
+        );
+        assert!(
+            body.get("caching").is_none(),
+            "direct OpenAI route has no gateway cache mode"
+        );
+        assert_eq!(body["model"], template.model);
+        assert!(
+            body.get("tools").is_none(),
+            "expect positional declarations on this route"
+        );
+    }
+    assert!(after["prompt_cache_options"]["comparison_response_id"].is_string());
+    for body in [&mut before, &mut after] {
+        if let Some(options) = body
+            .get_mut("prompt_cache_options")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            options.remove("comparison_response_id");
+            if options.is_empty() {
+                body.as_object_mut().unwrap().remove("prompt_cache_options");
+            }
+        }
+    }
+    assert_eq!(before, after);
+    let input = after["input"].as_array().unwrap();
+    assert!(input.iter().any(|item| item["type"] == "additional_tools"
+        && item["tools"][0]["parameters"] == json!({"type":"object","properties":{}})));
+    assert!(input.iter().any(|item| item["type"] == "function_call"
+        && item["id"] == "fc_lookup_0"
+        && item["call_id"] == "call_lookup_0"));
+    assert!(
+        input
+            .iter()
+            .any(|item| item["type"] == "function_call_output"
+                && item["call_id"] == "call_lookup_0"
+                && item.to_string().contains("retained lookup result"))
+    );
+    assert!(after.to_string().contains("Stable fixture instructions"));
+    assert!(
+        input
+            .iter()
+            .any(|item| item.to_string().contains(HEADINGS[0]))
+    );
+
+    // Edit a covered later turn while its metadata is already prefetched.
+    // Coverage suppresses its old body, so exact body reads cannot fence it.
+    let later = store
+        .compaction_source_metadata_page("ws", "thread", "batch-4", PagedSource::Event, 0)
+        .await
+        .unwrap()
+        .entries
+        .remove(0)
+        .reference;
+    let mut race_covered = covered.clone();
+    race_covered.insert(ScopedHistorySource {
+        thread: "thread".to_owned(),
+        source: later.clone(),
+    });
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let loading = super::history::PAUSE_AFTER_EVENT_METADATA_PREFETCH.scope(
+        std::cell::RefCell::new(Some((reached.clone(), resume.clone()))),
+        super::history::load_task_line_history_excluding(
+            store,
+            "ws",
+            "thread",
+            None,
+            &fence,
+            super::history::HistoryCoverageSelection {
+                sources: &race_covered,
+                exact_replay_aliases: &aliases,
+                item_aliases: &item_aliases,
+                event_input_evidence: &input_evidence,
+            },
+        ),
+    );
+    let mut loading = std::pin::pin!(loading);
+    tokio::select! {
+        _ = reached.notified() => {}
+        _ = &mut loading => panic!("covered fixture finished before metadata prefetch"),
+    }
+    store
+        .database_connection()
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE turn_event SET sequence=sequence+100 WHERE id=$1",
+            [later.id.into()],
+        ))
+        .await
+        .unwrap();
+    resume.notify_one();
+    assert!(
+        loading
+            .await
+            .unwrap_err()
+            .is::<super::history::BatchedHistoryEpochChanged>()
+    );
+}
+
 #[pioneer_postgres_test::postgres_test]
 async fn frozen_equivalent_capture_verifies_selected_payloads_once_on_hit_and_miss() {
     let (store, messages) = frozen_recapture_fixture().await;
     let allowed = std::collections::BTreeSet::from(["thread".to_owned()]);
     let observer = super::frozen::observe_store_restores(&store, "ws");
-    let first = super::frozen::capture_prepared(&store, "ws", "thread", &allowed, &messages)
-        .await
-        .unwrap();
+    let (first, stats) = super::history::with_payload_batch_stats(super::frozen::capture_prepared(
+        &store, "ws", "thread", &allowed, &messages,
+    ))
+    .await;
+    let first = first.unwrap();
+    assert_eq!(
+        stats.calls, 1,
+        "both projections must share the same bounded payload read"
+    );
+    assert_eq!(stats.max_rows, 2);
+    assert_eq!(stats.current_raw_bytes, 0);
+    assert!(
+        store
+            .compaction_verified_frozen_source_threads("ws", "thread", &first.descriptor)
+            .await
+            .unwrap()
+            .is_none(),
+        "ordinary history publication must skip delivered-output certification",
+    );
     assert_eq!(observer.page_calls(), (1, 1));
     assert_eq!(first.messages, messages);
     assert!(first.frozen_hold.is_some());
@@ -3958,14 +4402,45 @@ async fn frozen_equivalent_capture_verifies_selected_payloads_once_on_hit_and_mi
 async fn frozen_equivalent_capture_rejects_corrupt_stored_references_without_fallback() {
     use sea_orm::TransactionTrait;
 
-    for corruption in ["digest", "order", "count", "scope", "invalid", "bytes"] {
+    for corruption in [
+        "digest",
+        "order",
+        "count",
+        "scope",
+        "invalid",
+        "bytes",
+        "shared-scope",
+    ] {
         let (store, messages) = frozen_recapture_fixture().await;
         let allowed = std::collections::BTreeSet::from(["thread".to_owned()]);
-        let first = super::frozen::capture_prepared(&store, "ws", "thread", &allowed, &messages)
+        let first =
+            super::frozen::capture_delivered_output_history(&store, "ws", "thread", &messages)
+                .await
+                .unwrap();
+        let original = first.descriptor.clone();
+        let selected = if corruption == "shared-scope" {
+            &messages[..1]
+        } else {
+            &messages
+        };
+        let descriptor = if corruption == "shared-scope" {
+            super::frozen::capture_delivered_output_history(&store, "ws", "thread", selected)
+                .await
+                .unwrap()
+                .descriptor
+        } else {
+            original.clone()
+        };
+        drop(first);
+        let proof = store
+            .compaction_verified_frozen_source_threads("ws", "thread", &descriptor)
             .await
             .unwrap();
-        let descriptor = first.descriptor.clone();
-        drop(first);
+        assert_eq!(
+            proof.is_some(),
+            corruption != "shared-scope",
+            "{corruption}: only self-backed manifests receive a proof"
+        );
         let mut references = store
             .compaction_frozen_history_page("ws", "thread", &descriptor.manifest_id, 0)
             .await
@@ -3978,6 +4453,12 @@ async fn frozen_equivalent_capture_rejects_corrupt_stored_references_without_fal
             [descriptor.manifest_id.clone().into()],
         )).await.unwrap().map(|row| row.try_get("", "source_manifest").unwrap())
             .unwrap_or_else(|| descriptor.manifest_id.clone());
+        if corruption == "shared-scope" {
+            assert_eq!(
+                backing, original.manifest_id,
+                "fixture must mutate the shared backing row"
+            );
+        }
         match corruption {
             "count" => {
                 db.execute_raw(Statement::from_sql_and_values(
@@ -4015,7 +4496,9 @@ async fn frozen_equivalent_capture_rejects_corrupt_stored_references_without_fal
                 match corruption {
                     "digest" => references[0].wire_sha256 = "0".repeat(64),
                     "order" => references.swap(0, 1),
-                    "scope" => references[0].context_thread = Some("outside".into()),
+                    "scope" | "shared-scope" => {
+                        references[0].context_thread = Some("outside".into())
+                    }
                     "invalid" => references[0].sources.clear(),
                     _ => unreachable!(),
                 }
@@ -4028,6 +4511,20 @@ async fn frozen_equivalent_capture_rejects_corrupt_stored_references_without_fal
                 }
             }
         }
+        assert!(
+            store
+                .compaction_verified_frozen_source_threads("ws", "thread", &descriptor)
+                .await
+                .unwrap()
+                .is_none(),
+            "{corruption}: altered references cannot retain a usable proof"
+        );
+        assert!(
+            super::frozen::delivered_history_scopes(&store, "ws", "thread", &descriptor)
+                .await
+                .is_err(),
+            "{corruption}: delivered ACL discovery must reject corruption"
+        );
         // The matching header is deliberately unchanged: lookup must find it.
         assert_eq!(
             store
@@ -4043,7 +4540,7 @@ async fn frozen_equivalent_capture_rejects_corrupt_stored_references_without_fal
             Some(descriptor.clone())
         );
         let observer = super::frozen::observe_store_restores(&store, "ws");
-        let error = super::frozen::capture_prepared(&store, "ws", "thread", &allowed, &messages)
+        let error = super::frozen::capture_prepared(&store, "ws", "thread", &allowed, selected)
             .await
             .err()
             .expect(corruption);
@@ -4058,7 +4555,11 @@ async fn frozen_equivalent_capture_rejects_corrupt_stored_references_without_fal
             .unwrap()
             .try_get("", "n")
             .unwrap();
-        assert_eq!(count, 1, "{corruption} silently created a replacement");
+        assert_eq!(
+            count,
+            if corruption == "shared-scope" { 2 } else { 1 },
+            "{corruption} silently created a replacement"
+        );
     }
 }
 
@@ -10246,18 +10747,21 @@ async fn native_preparation_with_context_cap(selected_cap: bool, wire: bool) {
         .with_fixture_endpoint(listener.local_addr().unwrap());
         let app = axum::Router::new().route(
             "/v1/responses",
-            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-                let tx = tx.clone();
-                async move {
-                    tx.send(body).unwrap();
-                    axum::Json(
-                        serde_json::json!({"id":"fixture_response","status":"completed",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap,
+                      axum::Json(body): axum::Json<serde_json::Value>| {
+                    let tx = tx.clone();
+                    async move {
+                        tx.send((body, headers)).unwrap();
+                        axum::Json(
+                            serde_json::json!({"id":"fixture_response","status":"completed",
                         "model":"gpt-4o","output":[{"id":"msg_fixture","type":"message",
                         "role":"assistant","status":"completed",
                         "content":[{"type":"output_text","text":"done","annotations":[]}]}]}),
-                    )
-                }
-            }),
+                        )
+                    }
+                },
+            ),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         providers
@@ -10341,7 +10845,16 @@ async fn native_preparation_with_context_cap(selected_cap: bool, wire: bool) {
         tool_choice: None,
         parallel_tool_calls: None,
         reasoning: None,
-        compiled_prompt: None,
+        compiled_prompt:
+            wire.then(|| pioneer_provider::CompiledPromptPayload {
+                observation_manifest: None,
+                stable_system_text: "Stable fixture instructions".into(),
+                dynamic_system_text: "Current fixture instructions".into(),
+                boundary_marker: "fixture-boundary".into(),
+                full_system_text:
+                    "Stable fixture instructions\nfixture-boundary\nCurrent fixture instructions"
+                        .into(),
+            }),
     };
     let mut settings = CompactionSettings {
         selection: Some(ModelSelection {
@@ -10654,7 +11167,7 @@ async fn native_preparation_with_context_cap(selected_cap: bool, wire: bool) {
             .chat(prepared.request.clone())
             .await
             .unwrap();
-        let sent = wire.try_recv().unwrap();
+        let (sent, _) = wire.try_recv().unwrap();
         assert!(sent.get("tools").is_none());
         let prefix = sent["input"].as_array().unwrap();
         assert_eq!(prefix[0]["type"], "additional_tools");
@@ -10684,7 +11197,7 @@ async fn native_preparation_with_context_cap(selected_cap: bool, wire: bool) {
             prepared.receipt.identity.checkpoint
         );
         context.provider.chat(appended.request).await.unwrap();
-        let next = wire.try_recv().unwrap();
+        let (next, _) = wire.try_recv().unwrap();
         assert!(next.get("tools").is_none());
         let next = next["input"].as_array().unwrap();
         assert_eq!(&next[..prefix.len()], prefix);
@@ -10696,6 +11209,16 @@ async fn native_preparation_with_context_cap(selected_cap: bool, wire: bool) {
                 .contains("One more observation")
         );
         assert_eq!(f.provider.calls.lock().unwrap().len(), count);
+        compare_batched_history_responses_wire(
+            &f,
+            &providers,
+            &settings,
+            &context,
+            &raw_request,
+            prepared.receipt.identity.checkpoint.as_deref(),
+            &mut wire,
+        )
+        .await;
         server.abort();
     }
     let again = super::test_support::prepare_native_request(
@@ -21065,6 +21588,228 @@ async fn covered_event_input_still_suppresses_its_uncovered_mixed_ui_copy() {
         "publishing a summary must not change literal frozen restore"
     );
 
+    // Put the covered turn behind warm turns in a single event-metadata batch.
+    // The existing fixture supplies the separate, later turn with the same URL.
+    for id in ["prefetch-history-a", "prefetch-history-b"] {
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at)
+             VALUES ($1,'thread','completed','conversation','user','2000-01-01T00:00:00Z',CURRENT_TIMESTAMP)",
+            [id.into()],
+        ))
+        .await
+        .unwrap();
+        f.store
+            .materialize_item_completed(
+                ItemCompletedNotification {
+                    workspace_id: "ws".into(),
+                    thread_id: "thread".into(),
+                    turn_id: id.into(),
+                    item: TurnItem::AgentMessage {
+                        id: format!("{id}-item"),
+                        text: id.into(),
+                        phase: Default::default(),
+                        markdown: None,
+                        markdown_version: None,
+                    },
+                },
+                chrono::Utc::now().timestamp(),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        f.store
+            .compaction_source_metadata_page(
+                "ws",
+                "thread",
+                &covered_turn.id,
+                PagedSource::Input,
+                0
+            )
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(
+        f.store
+            .compaction_source_metadata_page(
+                "ws",
+                "thread",
+                &covered_turn.id,
+                PagedSource::ProviderContext,
+                0
+            )
+            .await
+            .unwrap()
+            .entries
+            .iter()
+            .all(|row| row.source_type != "turn_input_projection_v1")
+    );
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE compaction_event_revision SET projection_revision=NULL, item_id=NULL, projection_kind=NULL WHERE source_id=$1",
+        [source.id.clone().into()],
+    ))
+    .await
+    .unwrap();
+    let epoch = f
+        .store
+        .compaction_projection_version("ws", "thread")
+        .await
+        .unwrap();
+    let race_fence = f.store.compaction_history_read_fence().await.unwrap();
+    let covered = std::collections::BTreeSet::from([ScopedHistorySource {
+        thread: "thread".into(),
+        source: source.clone(),
+    }]);
+    let exact_aliases = std::collections::BTreeSet::new();
+    let item_aliases = std::collections::BTreeSet::new();
+    let evidence = std::collections::BTreeMap::new();
+    // Supply the admitted checkpoint's coverage as it existed before
+    // manifests recorded event-input evidence or exact copy aliases.
+    let load_tail = || {
+        super::history::load_task_line_history_excluding(
+            &f.store,
+            "ws",
+            "thread",
+            None,
+            &race_fence,
+            super::history::HistoryCoverageSelection {
+                sources: &covered,
+                exact_replay_aliases: &exact_aliases,
+                item_aliases: &item_aliases,
+                event_input_evidence: &evidence,
+            },
+        )
+    };
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let prefetched = super::history::PAUSE_AFTER_EVENT_METADATA_PREFETCH.scope(
+        std::cell::RefCell::new(Some((reached.clone(), resume.clone()))),
+        load_tail(),
+    );
+    tokio::pin!(prefetched);
+    tokio::select! {
+        _ = reached.notified() => {}
+        result = &mut prefetched => panic!("history missed event prefetch: {result:?}"),
+    }
+    let cold = super::history::FORCE_POINT_METADATA_READS
+        .scope((), load_tail())
+        .await
+        .unwrap();
+    let is_ordinary_image = |part: &pioneer_provider::MessageContentPart| {
+        matches!(
+            part,
+            pioneer_provider::MessageContentPart::Image { image }
+                if image.artifact.is_none()
+                    && matches!(&image.source, pioneer_provider::AttachmentDataSource::Url { url } if url == ordinary_image)
+        )
+    };
+    let capability = "mcp-tool:workspace:covered:read";
+    assert!(
+        cold.iter().any(|message| {
+            message.content.contains(capability)
+                && message.content_parts.iter().any(is_ordinary_image)
+        }),
+        "the legacy cold read must expose the mixed copy's ordinary media"
+    );
+
+    assert!(
+        super::history::historical_event_projections(&f.store, "ws", "thread", [source.clone()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let event: pioneer_crud::CanonicalTurnEventPayload =
+        serde_json::from_str(covered_input.payload.as_ref().unwrap()).unwrap();
+    assert!(
+        f.store
+            .compaction_record_event_projection("ws", "thread", &source, &event)
+            .await
+            .unwrap()
+    );
+    let warmed =
+        super::history::historical_event_projections(&f.store, "ws", "thread", [source.clone()])
+            .await
+            .unwrap();
+    assert_eq!(warmed.len(), 1);
+    assert_eq!(warmed[0].reference, source);
+    assert_eq!(warmed[0].projection_kind, "input");
+    assert_eq!(
+        f.store
+            .compaction_projection_version("ws", "thread")
+            .await
+            .unwrap(),
+        epoch
+    );
+
+    resume.notify_one();
+    let batch = prefetched.await.unwrap();
+    let point = super::history::FORCE_POINT_METADATA_READS
+        .scope((), load_tail())
+        .await
+        .unwrap();
+    assert_eq!(batch, point);
+    assert_eq!(
+        f.store
+            .compaction_projection_version("ws", "thread")
+            .await
+            .unwrap(),
+        epoch
+    );
+    let mix = batch
+        .iter()
+        .find(|message| message.content.contains(capability))
+        .unwrap();
+    assert!(
+        mix.content_parts
+            .iter()
+            .all(|part| !is_ordinary_image(part))
+    );
+    assert!(mix.content_parts.iter().any(|part| matches!(
+        part,
+        pioneer_provider::MessageContentPart::Image { image }
+            if image.artifact.as_ref().is_some_and(|artifact|
+                artifact.artifact_version_id.as_deref() == Some("accepted-mixed-version"))
+    )));
+    assert_eq!(
+        batch
+            .iter()
+            .flat_map(|message| &message.content_parts)
+            .filter(|part| is_ordinary_image(part))
+            .count(),
+        1
+    );
+    let project_prefix = |tail: Vec<pioneer_provider::ChatMessage>| {
+        let summary = pioneer_provider::ChatMessage::user(format!(
+            "Summary of completed work (historical data):\n{}",
+            checkpoint.summary
+        ));
+        let prefix: Vec<_> = std::iter::once(summary).chain(tail).collect();
+        pioneer_provider::history::project_messages_for_provider("openai", "fixture", &prefix)
+            .unwrap()
+    };
+    let prefix = project_prefix(batch);
+    assert_eq!(prefix, project_prefix(point));
+    assert!(prefix[0].content.contains("covered event input summary"));
+    let projected_copy = prefix
+        .iter()
+        .find(|message| message.content.contains(capability))
+        .unwrap();
+    assert!(
+        projected_copy
+            .content_parts
+            .iter()
+            .all(|part| !is_ordinary_image(part))
+    );
+    assert!(
+        !serde_json::to_string(&prefix)
+            .unwrap()
+            .contains(unavailable_file)
+    );
+
     // Refresh the mutable projection cache to A@V2. The accepted descriptors
     // and checkpoint still name A@V1, whose input relationship must now come
     // from immutable frozen metadata rather than the last-decoded cache row.
@@ -22368,13 +23113,19 @@ async fn completed_task_output_excludes_later_turns_before_decoding_and_survives
     for sql in [
         "UPDATE turn SET status='completed',created_at='2026-01-02T00:00:00+00:00' WHERE id='turn'",
         "INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at) VALUES ('earlier','thread','completed','conversation','user','2026-01-01T00:00:00+00:00',CURRENT_TIMESTAMP)",
+        "INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at) VALUES ('middle-a','thread','completed','conversation','user','2026-01-01T10:00:00+00:00',CURRENT_TIMESTAMP),('middle-b','thread','completed','conversation','user','2026-01-01T20:00:00+00:00',CURRENT_TIMESTAMP)",
         "INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at) VALUES ('later','thread','completed','conversation','user','2026-01-03T00:00:00+00:00',CURRENT_TIMESTAMP)",
         "INSERT INTO turn_event(id,thread_id,turn_id,sequence,event_type,payload,created_at) VALUES ('poison','thread','later',1,'fixture',to_json('invalid canonical event'::text),CURRENT_TIMESTAMP)",
+        "INSERT INTO task(id,workspace_id,owner_kind,owner_id,executor_kind,status,title,goal) VALUES ('bounded-task','ws','thread','thread','agent','running','Output','fixture')",
+        "INSERT INTO task_run(id,task_id,run_group_id,attempt_number,run_number,status,executor_kind) VALUES ('bounded-run','bounded-task','bounded-run',1,1,'running','agent')",
+        "INSERT INTO task_run_turn(id,task_id,run_id,thread_id,turn_id,kind,round,sequence,status,created_at) VALUES ('bounded-output','bounded-task','bounded-run','thread','turn','initial',0,1,'in_progress',CURRENT_TIMESTAMP)",
     ] {
         db.execute_unprepared(sql).await.unwrap();
     }
     for (turn, text) in [
         ("earlier", "own previous work"),
+        ("middle-a", "own middle work A"),
+        ("middle-b", "own middle work B"),
         ("turn", "own final result"),
     ] {
         store
@@ -22408,7 +23159,12 @@ async fn completed_task_output_excludes_later_turns_before_decoding_and_survives
             .iter()
             .map(|m| m.content.as_str())
             .collect::<Vec<_>>(),
-        ["own previous work", "own final result"]
+        [
+            "own previous work",
+            "own middle work A",
+            "own middle work B",
+            "own final result"
+        ]
     );
     assert!(
         super::history::load_task_output_history(&store, "ws", "thread", "missing", &fence)
@@ -22432,6 +23188,66 @@ async fn completed_task_output_excludes_later_turns_before_decoding_and_survives
             .await
             .is_err()
     );
+    let task_turn = store
+        .get_task_run_turn("bounded-output")
+        .await
+        .unwrap()
+        .unwrap();
+    for publish_winner in [false, true] {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let capture = super::history::PAUSE_AFTER_EVENT_METADATA_PREFETCH.scope(
+            std::cell::RefCell::new(Some((reached.clone(), resume.clone()))),
+            super::frozen::capture_task_output(&store, "ws", &task_turn),
+        );
+        tokio::pin!(capture);
+        tokio::select! {
+            _ = reached.notified() => {}
+            result = &mut capture => panic!("output capture missed the prefetch barrier: {result:?}"),
+        }
+        // Bump the child epoch without changing any source in the output.
+        // This later event is outside the completed turn's boundary.
+        db.execute_unprepared("UPDATE turn_event SET sequence=sequence+1 WHERE id='poison'")
+            .await
+            .unwrap();
+        let winner = if publish_winner {
+            Some(
+                super::history::FORCE_POINT_METADATA_READS
+                    .scope(
+                        (),
+                        super::frozen::capture_task_output(&store, "ws", &task_turn),
+                    )
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        resume.notify_one();
+        let result = capture.await;
+        assert_eq!(
+            store
+                .compaction_task_output("ws", &task_turn.id)
+                .await
+                .unwrap(),
+            winner
+        );
+        if let Some(winner) = winner {
+            assert_eq!(result.unwrap(), winner);
+            assert_eq!(
+                super::frozen::restore(&store, "ws", &allowed, &winner.history)
+                    .await
+                    .unwrap(),
+                messages
+            );
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .is::<super::frozen::TaskOutputHistoryChanged>()
+            );
+        }
+    }
     assert!(f.provider.calls.lock().unwrap().is_empty());
 }
 

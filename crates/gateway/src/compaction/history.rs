@@ -439,6 +439,202 @@ async fn metadata(
     }
     Ok(records)
 }
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static FORCE_POINT_METADATA_READS: ();
+    pub(super) static METADATA_BATCH_READS: std::cell::Cell<(usize, usize)>;
+    pub(super) static PAUSE_AFTER_EVENT_METADATA_PREFETCH:
+        std::cell::RefCell<Option<(std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>)>>;
+}
+
+#[derive(Debug)]
+pub(super) struct BatchedHistoryEpochChanged;
+
+impl std::fmt::Display for BatchedHistoryEpochChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("history sources changed during batched metadata assembly")
+    }
+}
+
+impl std::error::Error for BatchedHistoryEpochChanged {}
+
+fn structural_input_projection_kind(source_type: &str) -> Option<&'static str> {
+    use pioneer_protocol::constants::events as kinds;
+    match source_type {
+        kinds::TURN_STARTED => Some("input"),
+        kinds::TURN_MESSAGE_EDITED => Some("input_revision"),
+        kinds::TURN_MESSAGE_DELETED => Some("input_deleted"),
+        _ => None,
+    }
+}
+
+fn complete_event_projection(row: &SourceRecord) -> bool {
+    use pioneer_protocol::constants::events as kinds;
+    let Some(kind) = row.projection_kind.as_deref() else {
+        return false;
+    };
+    if let Some(expected) = structural_input_projection_kind(&row.source_type) {
+        return kind == expected && row.item_id.is_none();
+    }
+    match row.source_type.as_str() {
+        kinds::ITEM_STARTED => row.item_id.is_some() && matches!(kind, "start" | "technical"),
+        kinds::ITEM_COMPLETED | kinds::ITEM_UPDATED => {
+            row.item_id.is_some()
+                && matches!(
+                    kind,
+                    "input_copy"
+                        | "technical"
+                        | "update"
+                        | "reasoning"
+                        | "assistant"
+                        | "observation"
+                        | "tool_observation"
+                )
+        }
+        _ => row.item_id.is_none() && matches!(kind, "status" | "technical"),
+    }
+}
+
+/// Keep at most one prefetched metadata batch. A missing high-water row or
+/// incomplete event projection keeps the turn on the original paged path.
+#[derive(Default)]
+struct TurnMetadataBatch {
+    through: usize,
+    records: BTreeMap<String, Vec<SourceRecord>>,
+    epoch: Option<u64>,
+}
+
+impl TurnMetadataBatch {
+    async fn read(
+        &mut self,
+        store: &CrudStore,
+        workspace: &str,
+        thread: &str,
+        turns: &[pioneer_crud::compaction::HistoryTurnBoundary],
+        index: usize,
+        kind: PagedSource,
+        fence: &HistoryReadFence,
+    ) -> Result<Vec<SourceRecord>> {
+        use pioneer_crud::compaction::{
+            METADATA_BATCH_ROWS, METADATA_BATCH_TURNS, SOURCE_PAGE_BYTES, SOURCE_PAGE_ROWS,
+        };
+        let (water, capture_order): (
+            fn(&pioneer_crud::compaction::HistoryTurnBoundary) -> i64,
+            i64,
+        ) = match kind {
+            PagedSource::Event => (
+                |turn: &pioneer_crud::compaction::HistoryTurnBoundary| turn.event_high_water,
+                fence.event_order,
+            ),
+            PagedSource::ProviderContext => (
+                |turn: &pioneer_crud::compaction::HistoryTurnBoundary| turn.context_high_water,
+                fence.context_order,
+            ),
+            PagedSource::Input => (
+                |turn: &pioneer_crud::compaction::HistoryTurnBoundary| turn.input_high_water,
+                fence.input_order,
+            ),
+        };
+        let current = &turns[index];
+        let high_water = water(current);
+        #[cfg(test)]
+        if FORCE_POINT_METADATA_READS.try_with(|_| ()).is_ok() {
+            return metadata(
+                store,
+                workspace,
+                thread,
+                &current.id,
+                kind,
+                high_water,
+                fence,
+            )
+            .await;
+        }
+        if index >= self.through && turns.len().saturating_sub(index) >= 4 {
+            debug_assert!(self.records.is_empty());
+            let mut candidates = Vec::new();
+            let mut rows = 0;
+            let mut bytes = 0;
+            self.through = index;
+            for turn in turns[index..].iter().take(METADATA_BATCH_TURNS) {
+                let high = water(turn);
+                if (1..=SOURCE_PAGE_ROWS as i64).contains(&high) {
+                    if rows + high > METADATA_BATCH_ROWS
+                        || bytes + turn.id.len() > SOURCE_PAGE_BYTES
+                    {
+                        break;
+                    }
+                    candidates.push((turn.id.as_str(), high));
+                    rows += high;
+                    bytes += turn.id.len();
+                }
+                self.through += 1;
+            }
+            if candidates.len() >= 4 {
+                if self.epoch.is_none() {
+                    self.epoch = Some(
+                        store
+                            .compaction_projection_version(workspace, thread)
+                            .await?,
+                    );
+                }
+                self.records = store
+                    .compaction_source_metadata_turn_batch(
+                        workspace,
+                        thread,
+                        &candidates,
+                        kind,
+                        capture_order,
+                        fence.before,
+                    )
+                    .await?;
+                #[cfg(test)]
+                let _ = METADATA_BATCH_READS.try_with(|reads| {
+                    let (events, contexts) = reads.get();
+                    reads.set(match kind {
+                        PagedSource::Event => (events + 1, contexts),
+                        PagedSource::ProviderContext => (events, contexts + 1),
+                        PagedSource::Input => (events, contexts),
+                    });
+                });
+                #[cfg(test)]
+                if matches!(kind, PagedSource::Event)
+                    && let Ok(Some((reached, resume))) = PAUSE_AFTER_EVENT_METADATA_PREFETCH
+                        .try_with(|pause| pause.borrow_mut().take())
+                {
+                    reached.notify_one();
+                    resume.notified().await;
+                }
+                record_work(Work::Pages, 1);
+            }
+        }
+        if let Some(mut rows) = self.records.remove(&current.id)
+            && rows.last().is_some_and(|row| row.sequence == high_water)
+            // Projection metadata can be populated at the same event revision,
+            // without advancing the source epoch. Reread this turn at consumption
+            // before coverage and alias filtering can hide a cold projection.
+            && (!matches!(kind, PagedSource::Event) || rows.iter().all(complete_event_projection))
+        {
+            if matches!(kind, PagedSource::ProviderContext) {
+                rows.retain(|row| {
+                    pioneer_crud::compaction::model_history_context_source(&row.source_type)
+                });
+            }
+            return Ok(rows);
+        }
+        metadata(
+            store,
+            workspace,
+            thread,
+            &current.id,
+            kind,
+            high_water,
+            fence,
+        )
+        .await
+    }
+}
+
 /// Exact UI copies for one durable final envelope. Event identity/version is
 /// captured through the repository's released, bounded metadata pages.
 pub(crate) struct FinalResponseAliasEvidence {
@@ -2480,19 +2676,14 @@ async fn load_line_history_inner(
             turns.retain(|turn| selected_turns.contains(&turn.id));
         }
         let mut events_by_turn = Vec::with_capacity(turns.len());
-        for turn in &turns {
+        let mut event_metadata = TurnMetadataBatch::default();
+        for (index, turn) in turns.iter().enumerate() {
             let covered_turn_items = covered_item_alias_index
                 .as_ref()
                 .and_then(|threads| threads.get(thread))
                 .and_then(|turns| turns.get(turn.id.as_str()));
-            let mut events = metadata(
-                &store,
-                workspace,
-                thread,
-                &turn.id,
-                PagedSource::Event,
-                turn.event_high_water,
-                fence,
+            let mut events = event_metadata.read(
+                &store, workspace, thread, &turns, index, PagedSource::Event, fence,
             )
             .await?;
             let mut has_event_input = covered_event_input_turns.contains(&turn.id)
@@ -2521,13 +2712,7 @@ async fn load_line_history_inner(
                     && selected.is_none_or(|sources| sources.contains(&event.reference))
             });
             for event in &mut events {
-                use pioneer_protocol::constants::events as kinds;
-                let structural_kind = match event.source_type.as_str() {
-                    kinds::TURN_STARTED => Some("input"),
-                    kinds::TURN_MESSAGE_EDITED => Some("input_revision"),
-                    kinds::TURN_MESSAGE_DELETED => Some("input_deleted"),
-                    _ => None,
-                };
+                let structural_kind = structural_input_projection_kind(&event.source_type);
                 // Older cached model classifications must not erase structural
                 // message mutations. Refresh only the few source types whose
                 // lifecycle meaning is known from their trusted event type; all
@@ -2588,8 +2773,9 @@ async fn load_line_history_inner(
             ));
         }
         let mut history = Vec::new();
-        for (turn, (events, alias_events, has_event_input, has_authoritative_event_input)) in
-            turns.into_iter().zip(events_by_turn)
+        let mut context_metadata = TurnMetadataBatch::default();
+        for (index, (turn, (events, alias_events, has_event_input, has_authoritative_event_input))) in
+            turns.iter().zip(events_by_turn).enumerate()
         {
             // A later terminal transition cannot expose the pending portion of an
             // active parent's already captured snapshot. Use only events below its
@@ -2639,14 +2825,8 @@ async fn load_line_history_inner(
                 .filter(|row| row.projection_kind.as_deref() == Some("start"))
                 .filter_map(|row| row.item_id.as_ref().map(|id| (id.clone(), row.sequence)))
                 .collect::<BTreeMap<_, _>>();
-            let mut contexts = metadata(
-                &store,
-                workspace,
-                thread,
-                &turn.id,
-                PagedSource::ProviderContext,
-                turn.context_high_water,
-                fence,
+            let mut contexts = context_metadata.read(
+                &store, workspace, thread, &turns, index, PagedSource::ProviderContext, fence,
             )
             .await?;
             // Dispatch markers are local recovery metadata and never model messages.
@@ -3069,6 +3249,19 @@ async fn load_line_history_inner(
             }
             ordered.sort_by_key(|(sequence, _)| *sequence);
             history.extend(ordered.into_iter().flat_map(|(_, messages)| messages));
+        }
+        // A prefetched row can affect alias/coverage selection without a
+        // subsequent body read. Require its source epoch through assembly,
+        // even when a caller does not separately publish an epoch receipt.
+        if event_metadata.epoch.is_some() || context_metadata.epoch.is_some() {
+            let current = store.compaction_projection_version(workspace, thread).await?;
+            if [event_metadata.epoch, context_metadata.epoch]
+                .into_iter()
+                .flatten()
+                .any(|epoch| epoch != current)
+            {
+                return Err(BatchedHistoryEpochChanged.into());
+            }
         }
         record_work(Work::Messages, history.len() as u64);
         Ok(history)

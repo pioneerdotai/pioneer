@@ -12,6 +12,8 @@ mod coverage;
 #[cfg(test)]
 pub(crate) use coverage::{CheckpointGraphResolver, observe_preparation_work};
 mod delivered;
+#[cfg(test)]
+pub(crate) use delivered::PAUSE_TASK_OUTPUT_AUTHORIZATION;
 pub(crate) mod frozen;
 mod history;
 #[cfg(test)]

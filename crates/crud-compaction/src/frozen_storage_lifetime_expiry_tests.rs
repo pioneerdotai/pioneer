@@ -337,6 +337,15 @@ async fn negative_preflight_does_not_bypass_active_reader_hold() {
     use futures_util::FutureExt;
     let (store, routes, descriptor) = observed_fixture().await;
     let store = store.with_maintenance_access();
+    store.connection.execute_unprepared(
+        "UPDATE compaction_frozen_history SET verified_source_threads='retained until expiry' WHERE id='origin'",
+    ).await.unwrap();
+    let projection_is_clear = || async {
+        store.connection.query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT verified_source_threads IS NULL AS cleared FROM compaction_frozen_history WHERE id='origin'",
+        )).await.unwrap().unwrap().try_get::<bool>("", "cleared").unwrap()
+    };
     let mut preparation = prepared_expiry(&store).await;
     let hold = store
         .compaction_acquire_frozen_history("ws", &descriptor)
@@ -367,6 +376,7 @@ async fn negative_preflight_does_not_bypass_active_reader_hold() {
             ..
         }
     )));
+    assert!(!projection_is_clear().await);
     drop(hold);
     assert!(released.changed().now_or_never().is_none());
     drop(internal_hold);
@@ -382,6 +392,7 @@ async fn negative_preflight_does_not_bypass_active_reader_hold() {
             .unwrap()
     );
     assert_eq!(accounting.expired, 1);
+    assert!(projection_is_clear().await);
     assert!(store.frozen_readers.lock().unwrap().is_empty());
 }
 

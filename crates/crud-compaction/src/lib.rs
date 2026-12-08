@@ -48,6 +48,8 @@ pub mod runner_writes;
 
 pub mod delivery_sources;
 pub mod source_payloads;
+#[cfg(any(test, feature = "test-support"))]
+pub use source_payloads::{FORCE_LEGACY_EVENT_PAYLOAD_READS, PORTABLE_EVENT_PAGES};
 pub mod source_projection;
 pub mod source_revision;
 pub mod sweep_work;

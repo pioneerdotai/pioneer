@@ -157,6 +157,121 @@ pub async fn capture(
     }
     Ok(captured)
 }
+#[derive(FromQueryResult)]
+struct EventFrame {
+    ordinal: i64,
+    original_bytes: i64,
+    original_chars: i64,
+    sha256: Vec<u8>,
+    frame_offset: Option<i64>,
+    frame_bytes: Option<i64>,
+    frame_chars: Option<i64>,
+    frame_sha256: Option<Vec<u8>>,
+    frame_codec: Option<i16>,
+    frame_body: Option<Vec<u8>>,
+}
+
+async fn read_portable_event_page(
+    db: &impl ConnectionTrait,
+    workspace: &str,
+    thread: &str,
+    sources: &str,
+    count: i64,
+    max_bytes: usize,
+) -> anyhow::Result<Option<Vec<String>>> {
+    use anyhow::{Context, ensure};
+    use pioneer_crud_payloads::{BLOCK_BYTES, storage::CapturedPayload};
+
+    // SeaQuery lacks WITH ORDINALITY on a set-returning function. Resolve every
+    // requested revision before admitting a prefix, and only then fetch frames.
+    // Fallback handles any unresolved, inline, or mixed-storage input.
+    let rows = EventFrame::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "WITH located AS MATERIALIZED (
+            SELECT w.ordinal, p.id, p.original_bytes
+            FROM json_array_elements($1::text::json) WITH ORDINALITY AS w(source, ordinal)
+            JOIN turn_event e ON e.id=w.source->>'id'
+              AND w.source->>'scope'='event:'||e.turn_id
+            JOIN compaction_event_revision r ON r.source_id=e.id AND r.turn_id=e.turn_id
+              AND r.present=1 AND w.source->>'version'='event-revision:'||r.revision
+            JOIN \"turn\" t ON t.id=e.turn_id
+            JOIN thread th ON th.id=t.thread_id AND th.id=$3 AND th.workspace_id=$2
+            JOIN portable_payload_value p ON p.id=e.payload_payload_id
+            WHERE p.original_bytes >= 0
+         ), admitted AS MATERIALIZED (
+            SELECT ordinal, id FROM (
+                SELECT ordinal, id, SUM(original_bytes) OVER (ORDER BY ordinal) AS end_bytes
+                FROM located
+            ) sized
+            WHERE (ordinal=1 OR end_bytes <= $5) AND (SELECT COUNT(*) FROM located)=$4
+         )
+         SELECT a.ordinal, p.original_bytes, p.original_chars, p.sha256,
+             CASE WHEN p.original_bytes BETWEEN 1 AND $6 THEN 0 ELSE b.byte_offset END AS frame_offset,
+             CASE WHEN p.original_bytes BETWEEN 1 AND $6 THEN p.original_bytes ELSE b.original_bytes END AS frame_bytes,
+             CASE WHEN p.original_bytes BETWEEN 1 AND $6 THEN p.original_chars ELSE b.original_chars END AS frame_chars,
+             CASE WHEN p.original_bytes BETWEEN 1 AND $6 THEN p.sha256 ELSE b.sha256 END AS frame_sha256,
+             CASE WHEN p.original_bytes BETWEEN 1 AND $6 THEN p.codec ELSE b.codec END AS frame_codec,
+             CASE WHEN p.original_bytes BETWEEN 1 AND $6 THEN p.body ELSE b.body END AS frame_body
+         FROM admitted a
+         JOIN portable_payload_value p ON p.id=a.id
+         LEFT JOIN portable_payload_part b ON p.original_bytes>$6 AND b.payload_id=p.id
+             AND b.byte_offset>=0 AND b.byte_offset<p.original_bytes
+         ORDER BY a.ordinal, b.byte_offset",
+        [
+            sources.into(), workspace.into(), thread.into(), count.into(),
+            i64::try_from(max_bytes)?.into(), i64::try_from(BLOCK_BYTES)?.into(),
+        ],
+    ))
+    .all(db)
+    .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+
+    // The statement's read permit is released before frame validation/decoding.
+    let mut payloads = Vec::new();
+    let mut rows = rows.into_iter().peekable();
+    while let Some(mut row) = rows.next() {
+        let ordinal = row.ordinal;
+        ensure!(
+            ordinal == payloads.len() as i64 + 1,
+            "history payload order changed"
+        );
+        let (bytes, chars, sha256) = (
+            row.original_bytes,
+            row.original_chars,
+            std::mem::take(&mut row.sha256),
+        );
+        let mut frames = Vec::new();
+        loop {
+            if let Some(offset) = row.frame_offset {
+                frames.push((
+                    offset,
+                    row.frame_bytes.context("missing payload frame size")?,
+                    row.frame_chars
+                        .context("missing payload frame character count")?,
+                    row.frame_sha256.context("missing payload frame checksum")?,
+                    row.frame_codec.context("missing payload frame codec")?,
+                    row.frame_body.context("missing payload frame body")?,
+                ));
+            }
+            if rows.peek().is_none_or(|next| next.ordinal != ordinal) {
+                break;
+            }
+            row = rows.next().expect("next frame of the same value exists");
+        }
+        payloads
+            .push(CapturedPayload::from_full_frames(bytes, chars, sha256, frames)?.into_text()?);
+    }
+    Ok(Some(payloads))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+tokio::task_local! {
+    pub static FORCE_LEGACY_EVENT_PAYLOAD_READS: ();
+    pub static PORTABLE_EVENT_PAGES: std::cell::Cell<usize>;
+}
+
 /// Read a bounded page of already validated canonical source identities.
 pub async fn read_page(
     db: &pioneer_postgres_pools::PostgresDatabase,
@@ -168,6 +283,29 @@ pub async fn read_page(
     use anyhow::ensure;
     let batchable = candidates.len();
     let encoded = serde_json::to_string(candidates)?;
+    #[cfg(any(test, feature = "test-support"))]
+    let allow_portable = FORCE_LEGACY_EVENT_PAYLOAD_READS.try_with(|_| ()).is_err();
+    #[cfg(not(any(test, feature = "test-support")))]
+    let allow_portable = true;
+    if allow_portable
+        && encoded.len() <= crate::SOURCE_PAGE_BYTES
+        && candidates
+            .iter()
+            .all(|source| source.scope.starts_with("event:"))
+        && let Some(payloads) = read_portable_event_page(
+            db,
+            workspace,
+            thread,
+            &encoded,
+            i64::try_from(batchable)?,
+            max_bytes,
+        )
+        .await?
+    {
+        #[cfg(any(test, feature = "test-support"))]
+        let _ = PORTABLE_EVENT_PAGES.try_with(|pages| pages.set(pages.get() + 1));
+        return Ok((payloads.len(), payloads));
+    }
     let reader = db.begin_read().await?;
     let sizes = sizes(
         &reader,

@@ -487,6 +487,39 @@ async fn preview_history_replay(format_version: u32) {
         )
         .await
         .unwrap();
+    let stored_threads = f
+        .store
+        .compaction_verified_frozen_source_threads("ws", &output.source_thread, &output.history)
+        .await
+        .unwrap()
+        .expect("newly published Task output carries a verified scope projection");
+    assert_eq!(
+        stored_threads,
+        super::super::frozen::accepted_history_scopes(
+            &f.store,
+            "ws",
+            &output.source_thread,
+            &serde_json::to_string(&output.history).unwrap(),
+        )
+        .await
+        .unwrap()
+    );
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE compaction_frozen_history SET verified_source_threads=NULL WHERE id=$1",
+        [output.history.manifest_id.clone().into()],
+    ))
+    .await
+    .unwrap();
+    let legacy = processor
+        .capture_authorized_task_basis_prepared(
+            &f.store, &principal, "ws", "parent", None, None, None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy.descriptor, live.descriptor);
+    assert_eq!(legacy.messages, live.messages);
+    assert_eq!(legacy.accepted_scopes, live.accepted_scopes);
     retain_as_task_basis(&f, "active-preview-import", &live.descriptor).await;
     assert_eq!(
         live.messages

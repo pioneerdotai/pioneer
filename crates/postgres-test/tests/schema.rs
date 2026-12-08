@@ -63,6 +63,44 @@ async fn baseline_install_reset_and_reapply() -> Result<()> {
 }
 
 #[tokio::test]
+async fn frozen_thread_projection_upgrade_and_rollback_preserve_legacy_headers() -> Result<()> {
+    with_empty_database(async |database| {
+        let db = database.connection();
+        let preceding = Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m20261207_000018_frozen_source_threads")
+            .context("frozen source projection migration is registered")?;
+        Migrator::up(db, Some(u32::try_from(preceding)?)).await?;
+        db.execute_unprepared(
+            "INSERT INTO workspace (id,name,is_active,is_current) VALUES ('ws','Legacy',TRUE,FALSE);
+             INSERT INTO thread (id,workspace_id,preview,mode,model,model_provider,status,origin_kind,access_class,created_at,updated_at)
+             VALUES ('thread','ws','','agent','m','p','active','user','workspace',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+             INSERT INTO compaction_frozen_history (id,workspace_id,owner_thread,identity_sha256,message_count,ready)
+             VALUES ('legacy','ws','thread',repeat('a',64),0,1)",
+        ).await?;
+
+        for _ in 0..2 {
+            Migrator::up(db, Some(1)).await?;
+            assert!(scalar::<bool>(
+                db,
+                "SELECT ready=1 AND verified_source_threads IS NULL AS value FROM compaction_frozen_history WHERE id='legacy'",
+                [],
+            ).await?);
+            assert_eq!(scalar::<i64>(
+                db,
+                "SELECT reference_content_revision AS value FROM compaction_frozen_sweep_work WHERE manifest_id='legacy' AND kind=0",
+                [],
+            ).await?, 0);
+            Migrator::down(db, Some(1)).await?;
+            let schema = migration::SchemaManager::new(db);
+            assert!(!schema.has_column("compaction_frozen_history", "verified_source_threads").await?);
+            assert!(!schema.has_column("compaction_frozen_sweep_work", "reference_content_revision").await?);
+        }
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
 async fn exhausted_start_candidate_handles_missing_kind_and_nested_nul() -> Result<()> {
     with_database(async |database| {
         let db = database.connection();

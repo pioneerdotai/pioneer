@@ -84,6 +84,28 @@ impl CrudStore {
             .await
     }
 
+    pub async fn compaction_finish_frozen_history_with_sources(
+        &self,
+        workspace: &str,
+        owner: &str,
+        descriptor: &FrozenHistoryRef,
+    ) -> Result<crate::FrozenReadHold> {
+        self.compaction_store()
+            .compaction_finish_frozen_history_with_sources(workspace, owner, descriptor)
+            .await
+    }
+
+    pub async fn compaction_verified_frozen_source_threads(
+        &self,
+        workspace: &str,
+        owner: &str,
+        descriptor: &FrozenHistoryRef,
+    ) -> Result<Option<std::collections::BTreeSet<String>>> {
+        self.compaction_store()
+            .compaction_verified_frozen_source_threads(workspace, owner, descriptor)
+            .await
+    }
+
     pub async fn compaction_frozen_history_owner(
         &self,
         workspace: &str,

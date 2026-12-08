@@ -19,6 +19,7 @@ pub struct Model {
     pub revision: i64,
     pub pending: i64,
     pub retry_at: i64,
+    pub reference_content_revision: i64,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

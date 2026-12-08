@@ -24,6 +24,8 @@ pub struct Model {
     pub ready: i64,
     pub storage_registered: i64,
     pub expired: i64,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub verified_source_threads: Option<String>,
     #[sea_orm(has_many)]
     pub compaction_frozen_import_data: HasMany<super::compaction_frozen_import_data::Entity>,
     #[sea_orm(has_many)]

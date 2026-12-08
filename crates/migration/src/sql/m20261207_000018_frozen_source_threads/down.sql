@@ -1,0 +1,4 @@
+DROP TRIGGER frozen_reference_content_delete ON compaction_frozen_message_data;
+DROP TRIGGER frozen_reference_content_update ON compaction_frozen_message_data;
+DROP TRIGGER frozen_reference_content_insert ON compaction_frozen_message_data;
+DROP FUNCTION frozen_reference_content_changed();

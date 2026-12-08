@@ -74,6 +74,12 @@ pub(super) async fn can_read_originals(
     Ok(matches!(proof, ProofResolution::Authorized(_)))
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static PAUSE_TASK_OUTPUT_AUTHORIZATION:
+        (std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>);
+}
+
 impl MessageProcessor {
     /// Select only a queue-bound manifest acknowledged before the common fence,
     /// then authorize every original source scope before reading any payload.
@@ -195,11 +201,11 @@ impl MessageProcessor {
                         && snapshot.output.source_turn == reference.source_turn,
                     "acknowledged Task source binding changed"
                 );
-                let source_threads = super::frozen::accepted_history_scopes(
+                let source_threads = super::frozen::delivered_history_scopes(
                     &store,
                     workspace,
                     &snapshot.output.source_thread,
-                    &serde_json::to_string(&snapshot.output.history)?,
+                    &snapshot.output.history,
                 )
                 .await?;
                 let mut permitted = true;
@@ -235,6 +241,11 @@ impl MessageProcessor {
                     acknowledgement: reference.acknowledgement,
                     source_threads,
                 });
+            }
+            #[cfg(test)]
+            if let Ok((reached, resume)) = PAUSE_TASK_OUTPUT_AUTHORIZATION.try_with(Clone::clone) {
+                reached.notify_one();
+                resume.notified().await;
             }
             ensure!(
                 self.current_authorization_revision().await? == authorization_revision,

@@ -6,15 +6,18 @@ use crate::frozen_storage::append_source;
 use crate::frozen_views::message as compaction_frozen_message;
 use crate::source_revision::compaction_sources_current_statement;
 use crate::{SOURCE_PAGE_BYTES, SOURCE_PAGE_ROWS};
+use std::collections::BTreeSet;
+
 use anyhow::{Result, ensure};
 use pioneer_compaction::frozen::{FrozenHistoryRef, FrozenMessageRef};
 use pioneer_entity::{
     compaction_frozen_history, compaction_frozen_layout as layout, compaction_frozen_message_data,
-    thread,
+    compaction_frozen_sweep_consumer as consumer, thread,
 };
-use sea_orm::sea_query::{Expr, ExprTrait, LockType, OnConflict, Query};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::sea_query::{Alias, Expr, ExprTrait, LockType, OnConflict, Query};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait};
 use sea_orm::{ConnectionTrait, TransactionSession, TransactionTrait};
+use sha2::{Digest, Sha256};
 
 pub async fn compaction_begin_frozen_history_with_imports<C: ConnectionTrait>(
     db: &C,
@@ -241,6 +244,7 @@ pub struct ReadyLayoutCheck {
     header: compaction_frozen_history::Model,
     revisions: [i64; 2],
     layouts: Vec<layout::Model>,
+    source_threads: Option<(String, i64)>,
 }
 
 impl ReadyLayoutCheck {
@@ -270,10 +274,94 @@ impl ReadyLayoutCheck {
             header,
             revisions,
             layouts,
+            source_threads: None,
         }))
     }
 
-    async fn stamp<C: ConnectionTrait>(&self, db: &C) -> Result<()> {
+    pub(crate) async fn certify_source_threads(
+        &mut self,
+        db: &impl ConnectionTrait,
+        workspace: &str,
+        owner: &str,
+        descriptor: &FrozenHistoryRef,
+    ) -> Result<()> {
+        ensure!(
+            self.header.id == descriptor.manifest_id
+                && self.header.workspace_id == workspace
+                && self.header.owner_thread == owner
+                && self.header.identity_sha256 == descriptor.identity_sha256
+                && self.header.message_count == i64::try_from(descriptor.messages)?,
+            "frozen source projection identity mismatch"
+        );
+        if self.header.message_count > SOURCE_PAGE_ROWS as i64
+            || self.header.storage_registered != 1
+            || !self
+                .layouts
+                .iter()
+                .any(|layout| layout.kind == 0 && layout.active == 1)
+        {
+            return Ok(());
+        }
+        let manifest = &descriptor.manifest_id;
+        if foreign_message_span(manifest)
+            .into_tuple::<String>()
+            .one(db)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let Some(content_revision) = physical_content_revision(manifest)
+            .into_tuple::<i64>()
+            .one(db)
+            .await?
+        else {
+            return Ok(());
+        };
+        let page = crate::frozen_storage::rows(db, manifest, 0, 0).await?;
+        if page.len() as i64 != self.header.message_count {
+            // Only a single bounded page is eligible for certification.
+            return Ok(());
+        }
+        let mut threads = BTreeSet::from([owner.to_owned()]);
+        let mut digest = Sha256::new();
+        let mut scope_bytes = owner.len();
+        for (index, (position, json)) in page.into_iter().enumerate() {
+            ensure!(
+                position == index as i64,
+                "frozen source projection count mismatch"
+            );
+            let reference: FrozenMessageRef = serde_json::from_str(&json)?;
+            reference.validate()?;
+            reference.update_manifest_digest(&mut digest)?;
+            for thread in std::iter::once(reference.source_thread).chain(reference.context_thread) {
+                let bytes = thread.len();
+                if threads.insert(thread) {
+                    scope_bytes += bytes;
+                }
+            }
+            if threads.len() > MAX_VERIFIED_THREADS || scope_bytes > MAX_VERIFIED_THREADS_BYTES {
+                return Ok(());
+            }
+        }
+        ensure!(
+            hex::encode(digest.finalize()) == descriptor.identity_sha256,
+            "frozen history digest mismatch"
+        );
+        let encoded = serde_json::to_string(&VerifiedSourceThreads {
+            descriptor: descriptor.clone(),
+            workspace: workspace.to_owned(),
+            owner: owner.to_owned(),
+            threads,
+            content_revision,
+        })?;
+        // Reserve room for the post-publication layout generation prefix.
+        self.source_threads = (encoded.len() + 21 <= MAX_VERIFIED_THREADS_BYTES)
+            .then_some((encoded, content_revision));
+        Ok(())
+    }
+
+    async fn stamp<C: ConnectionTrait>(&self, db: &C) -> Result<bool> {
         let manifest = &self.header.id;
         let ids = std::iter::once(manifest.as_str()).chain(
             self.layouts
@@ -291,7 +379,7 @@ impl ReadyLayoutCheck {
             .find(|header| &header.id == manifest)
             .ok_or_else(|| anyhow::anyhow!("frozen publication header disappeared"))?;
         if current.ready == 1 {
-            return Ok(());
+            return Ok(false);
         }
         ensure!(
             current == &self.header,
@@ -320,8 +408,131 @@ impl ReadyLayoutCheck {
                 .exec(db)
                 .await?;
         }
-        Ok(())
+        Ok(true)
     }
+}
+
+const MAX_VERIFIED_THREADS: usize = 128;
+const MAX_VERIFIED_THREADS_BYTES: usize = 16 * 1024;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct VerifiedSourceThreads {
+    descriptor: FrozenHistoryRef,
+    workspace: String,
+    owner: String,
+    threads: BTreeSet<String>,
+    content_revision: i64,
+}
+
+fn source_layout_generation(manifest: &str) -> Expr {
+    let query = consumer::Entity::find()
+        .select_only()
+        .column(consumer::Column::Revision)
+        .filter(consumer::Column::ManifestId.eq(manifest))
+        .filter(consumer::Column::Kind.eq(0_i64))
+        .into_query();
+    Expr::SubQuery(None, Box::new(query.into()))
+}
+
+fn foreign_message_span(
+    manifest: &str,
+) -> sea_orm::Select<pioneer_entity::compaction_frozen_span::Entity> {
+    use pioneer_entity::compaction_frozen_span as span;
+    span::Entity::find()
+        .select_only()
+        .column(span::Column::SourceManifest)
+        .filter(span::Column::ManifestId.eq(manifest))
+        .filter(span::Column::Kind.eq(0_i64))
+        .filter(span::Column::SourceManifest.ne(manifest))
+}
+
+fn physical_content_revision(
+    manifest: &str,
+) -> sea_orm::Select<pioneer_entity::compaction_frozen_sweep_work::Entity> {
+    use pioneer_entity::compaction_frozen_sweep_work as work;
+    work::Entity::find()
+        .select_only()
+        .column(work::Column::ReferenceContentRevision)
+        .filter(work::Column::ManifestId.eq(manifest))
+        .filter(work::Column::Kind.eq(0_i64))
+}
+
+fn source_content_generation(manifest: &str) -> Expr {
+    Expr::SubQuery(
+        None,
+        Box::new(physical_content_revision(manifest).into_query().into()),
+    )
+}
+
+/// Called with a live read hold and after the normal layout checks.
+pub async fn verified_source_threads(
+    db: &impl ConnectionTrait,
+    workspace: &str,
+    owner: &str,
+    descriptor: &FrozenHistoryRef,
+) -> Result<Option<BTreeSet<String>>> {
+    use compaction_frozen_history::{Column as H, Entity};
+    if descriptor.format != 1 || descriptor.messages > SOURCE_PAGE_ROWS {
+        return Ok(None);
+    }
+    let count = i64::try_from(descriptor.messages)?;
+    let projection = Expr::col((Entity, H::VerifiedSourceThreads));
+    let layout_current = crate::frozen::find_layout(&descriptor.manifest_id, 0)
+        .select_only()
+        .column(layout::Column::ManifestId)
+        .filter(layout::Column::Active.eq(1_i64))
+        .filter(layout::Column::Failed.eq(0_i64));
+    let encoded = Entity::find_by_id(&descriptor.manifest_id)
+        .select_only()
+        .column(H::VerifiedSourceThreads)
+        .expr_as(
+            source_layout_generation(&descriptor.manifest_id),
+            "source_layout_generation",
+        )
+        .expr_as(
+            source_content_generation(&descriptor.manifest_id),
+            "current_reference_revision",
+        )
+        .filter(H::WorkspaceId.eq(workspace))
+        .filter(H::OwnerThread.eq(owner))
+        .filter(H::IdentitySha256.eq(&descriptor.identity_sha256))
+        .filter(H::MessageCount.eq(count))
+        .filter(H::Ready.eq(1_i64))
+        .filter(H::Expired.eq(0_i64))
+        .filter(H::StorageRegistered.eq(1_i64))
+        .filter(Expr::col(H::MessageCount).eq(Expr::col(H::NextOrdinal)))
+        .filter(Expr::col(H::ImportCount).eq(Expr::col(H::NextImport)))
+        .filter(
+            Expr::expr(sea_orm::sea_query::Func::cust(Alias::new("octet_length")).arg(projection))
+                .lte(MAX_VERIFIED_THREADS_BYTES as i64),
+        )
+        .filter(Expr::exists(layout_current.into_query()))
+        .filter(Expr::exists(foreign_message_span(&descriptor.manifest_id).into_query()).not())
+        .into_tuple::<(String, Option<i64>, Option<i64>)>()
+        .one(db)
+        .await?;
+    let Some((encoded, Some(current_generation), Some(content_revision))) = encoded else {
+        return Ok(None);
+    };
+    let Some((generation, encoded)) = encoded.split_once(':') else {
+        return Ok(None);
+    };
+    if generation.parse::<i64>().ok() != Some(current_generation) {
+        return Ok(None);
+    }
+    let Ok(projection) = serde_json::from_str::<VerifiedSourceThreads>(&encoded) else {
+        return Ok(None);
+    };
+    if projection.descriptor != *descriptor
+        || projection.content_revision != content_revision
+        || projection.workspace != workspace
+        || projection.owner != owner
+        || projection.threads.len() > MAX_VERIFIED_THREADS
+        || !projection.threads.contains(owner)
+    {
+        return Ok(None);
+    }
+    Ok(Some(projection.threads))
 }
 
 /// Publish with the header and span generations checked before the bounded scan.
@@ -332,14 +543,16 @@ pub async fn compaction_finish_frozen_history<C: ConnectionTrait>(
     descriptor: &FrozenHistoryRef,
     layout_check: Option<&ReadyLayoutCheck>,
 ) -> Result<bool> {
-    if let Some(check) = layout_check {
+    let first_publication = if let Some(check) = layout_check {
         ensure!(
             check.header.id == descriptor.manifest_id,
             "frozen layout check scope mismatch"
         );
-        check.stamp(db).await?;
-    }
-    Ok(compaction_frozen_history::Entity::update_many()
+        check.stamp(db).await?
+    } else {
+        false
+    };
+    let published = compaction_frozen_history::Entity::update_many()
         .col_expr(compaction_frozen_history::Column::Ready, Expr::val(1_i64))
         .filter(compaction_frozen_history::Column::Expired.eq(0_i64))
         .filter(compaction_frozen_history::Column::Ready.gte(i64::from(layout_check.is_none())))
@@ -376,7 +589,36 @@ pub async fn compaction_finish_frozen_history<C: ConnectionTrait>(
         .exec(db)
         .await?
         .rows_affected
-        == 1)
+        == 1;
+
+    if published
+        && first_publication
+        && let Some((encoded, content_revision)) =
+            layout_check.and_then(|check| check.source_threads.as_ref())
+    {
+        // The ready update advances the layout generation without changing
+        // the verified spans. Record that generation in the proof itself.
+        // A later layout repair can stamp its own verification independently.
+        let generation = source_layout_generation(&descriptor.manifest_id);
+        // The ready update locks the same sweep work row used by physical
+        // writers. Publish the proof only if its revision still matches after
+        // taking that lock. A later write invalidates the proof on lookup.
+        compaction_frozen_history::Entity::update_many()
+            .col_expr(
+                compaction_frozen_history::Column::VerifiedSourceThreads,
+                Expr::expr(sea_orm::sea_query::Func::cust(Alias::new("concat")).args([
+                    generation.clone(),
+                    Expr::val(":").cast_as("text"),
+                    Expr::val(encoded).cast_as("text"),
+                ])),
+            )
+            .filter(compaction_frozen_history::Column::Id.eq(&descriptor.manifest_id))
+            .filter(generation.is_not_null())
+            .filter(source_content_generation(&descriptor.manifest_id).eq(*content_revision))
+            .exec(db)
+            .await?;
+    }
+    Ok(published)
 }
 
 pub async fn compaction_frozen_history_owner<C: ConnectionTrait>(
@@ -491,11 +733,8 @@ pub async fn compaction_frozen_history_page<C: ConnectionTrait>(
     Ok(result)
 }
 
-use sea_orm::QueryTrait;
-
 pub async fn mark_storage_registered(db: &impl ConnectionTrait, manifest: &str) -> Result<()> {
     use pioneer_entity::compaction_frozen_layout as layout;
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, QueryTrait};
     let registered = |kind| {
         sea_orm::sea_query::Expr::exists(
             layout::Entity::find()

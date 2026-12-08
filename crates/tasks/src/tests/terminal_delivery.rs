@@ -1138,6 +1138,7 @@ async fn delivery_output_binding_and_candidate_keep_the_original_delivery_identi
                 ready: Set(1),
                 storage_registered: Set(0),
                 expired: Set(0),
+                verified_source_threads: Set(None),
             },
         )
         .exec(&db)

@@ -284,11 +284,37 @@ impl CompactionStore {
         owner: &str,
         descriptor: &FrozenHistoryRef,
     ) -> Result<FrozenReadHold> {
-        let layout_check = crate::frozen_capture::ReadyLayoutCheck::prepare(
+        self.finish_frozen_history_held(workspace, owner, descriptor, false)
+            .await
+    }
+
+    pub async fn compaction_finish_frozen_history_with_sources(
+        &self,
+        workspace: &str,
+        owner: &str,
+        descriptor: &FrozenHistoryRef,
+    ) -> Result<FrozenReadHold> {
+        self.finish_frozen_history_held(workspace, owner, descriptor, true)
+            .await
+    }
+
+    async fn finish_frozen_history_held(
+        &self,
+        workspace: &str,
+        owner: &str,
+        descriptor: &FrozenHistoryRef,
+        certify: bool,
+    ) -> Result<FrozenReadHold> {
+        let mut layout_check = crate::frozen_capture::ReadyLayoutCheck::prepare(
             &self.connection,
             &descriptor.manifest_id,
         )
         .await?;
+        if certify && let Some(check) = &mut layout_check {
+            check
+                .certify_source_threads(&self.connection, workspace, owner, descriptor)
+                .await?;
+        }
         let frozen_change = self.connection.work_signal("maintenance.frozen").changing();
         let maintenance_changes = [self.connection.work_signal("maintenance.html").changing()];
         let maintenance_result = async {
@@ -301,7 +327,7 @@ impl CompactionStore {
                         workspace,
                         owner,
                         descriptor,
-                        layout_check.as_ref()
+                        layout_check.as_ref(),
                     )
                     .await?,
                     "frozen history publication failed"
@@ -860,6 +886,21 @@ impl CompactionStore {
         crate::frozen_capture::compaction_frozen_history_owner(
             &self.connection,
             workspace,
+            descriptor,
+        )
+        .await
+    }
+
+    pub async fn compaction_verified_frozen_source_threads(
+        &self,
+        workspace: &str,
+        owner: &str,
+        descriptor: &FrozenHistoryRef,
+    ) -> Result<Option<std::collections::BTreeSet<String>>> {
+        crate::frozen_capture::verified_source_threads(
+            &self.connection,
+            workspace,
+            owner,
             descriptor,
         )
         .await
@@ -1807,6 +1848,28 @@ impl CompactionStore {
             kind,
             after,
             capture_order,
+        )
+        .await
+    }
+
+    pub async fn compaction_source_metadata_turn_batch(
+        &self,
+        workspace: &str,
+        thread: &str,
+        turns: &[(&str, i64)],
+        kind: PagedSource,
+        capture_order: i64,
+        before: Option<sea_orm::prelude::DateTimeWithTimeZone>,
+    ) -> Result<std::collections::BTreeMap<String, Vec<crate::canonical_history::SourceRecord>>>
+    {
+        crate::canonical_history::compaction_source_metadata_turn_batch(
+            &self.connection,
+            workspace,
+            thread,
+            turns,
+            kind,
+            capture_order,
+            before,
         )
         .await
     }

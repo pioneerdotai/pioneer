@@ -1,5 +1,7 @@
 //! Scoped canonical history discovery and bounded payload reads.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result, ensure};
 use pioneer_compaction::SourceRef;
 use pioneer_entity::{
@@ -9,16 +11,21 @@ use pioneer_entity::{
 };
 use pioneer_observability::portable_payload as observe;
 use pioneer_postgres_pools::PostgresDatabase;
-use sea_orm::sea_query::{Alias, Expr, ExprTrait, Func, JoinType, Order, Query};
+use sea_orm::sea_query::{
+    Alias, Expr, ExprTrait, Func, JoinType, Order, Query, SelectStatement, UnionType,
+};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
-    QuerySelect,
+    QuerySelect, QueryTrait,
 };
 
 use crate::live_sources as compaction_live_sources;
 use crate::runner_writes::CanonicalSource;
 use crate::tool_sources::{compaction_tool_item_reference, turn_item_has_shell_storage};
 use crate::{SOURCE_PAGE_BYTES, SOURCE_PAGE_ROWS, history};
+
+pub const METADATA_BATCH_TURNS: usize = 96;
+pub const METADATA_BATCH_ROWS: i64 = 256;
 
 /// Sources with a stable sequence used for bounded discovery. Tool items are
 /// resolved by exact references and deliberately have no paging API.
@@ -336,6 +343,170 @@ struct CanonicalSourceMetadata {
     bytes: i64,
 }
 
+fn source_metadata_query<E: EntityTrait>(
+    projection: &CanonicalProjection<E>,
+    kind: CanonicalSource,
+    after: i64,
+    capture_order: i64,
+    before: Option<sea_orm::prelude::DateTimeWithTimeZone>,
+    payload_bytes: Expr,
+) -> sea_orm::Select<E> {
+    projection
+        .query
+        .clone()
+        .select_only()
+        .column(projection.id)
+        .expr_as(projection.paging.sequence.clone(), "sequence")
+        .expr_as(projection.paging.created_at.clone(), "created_at")
+        .expr_as(projection.paging.source_type.clone(), "source_type")
+        .expr_as(projection.paging.item_id.clone(), "item_id")
+        .expr_as(projection.paging.tool_name.clone(), "tool_name")
+        .expr_as(projection.paging.projection_kind.clone(), "projection_kind")
+        .expr_as(projection.revision.clone(), "revision")
+        .expr_as(payload_bytes, "bytes")
+        .filter(projection.paging.sequence.clone().gt(after))
+        .filter(projection.paging.capture_order.clone().lte(capture_order))
+        .filter(match before {
+            Some(before) if matches!(kind, CanonicalSource::Input) => {
+                history::history_input_before(projection.paging.created_at.clone(), before)
+            }
+            Some(before) if matches!(kind, CanonicalSource::Event) => {
+                history::history_event_before(
+                    projection.paging.created_at.clone(),
+                    Expr::col((turn_event::Entity, turn_event::Column::EventType)),
+                    before,
+                )
+            }
+            Some(before) => history::history_before(projection.paging.created_at.clone(), before),
+            None => Expr::val(true).into(),
+        })
+        .order_by(projection.paging.sequence.clone(), Order::Asc)
+        .limit(SOURCE_PAGE_ROWS)
+}
+
+fn bounded_turn_metadata_query<E: EntityTrait>(
+    projection: CanonicalProjection<E>,
+    kind: PagedSource,
+    turn: &str,
+    high_water: i64,
+    capture_order: i64,
+    before: Option<sea_orm::prelude::DateTimeWithTimeZone>,
+) -> SelectStatement {
+    source_metadata_query(
+        &projection,
+        kind.into(),
+        0,
+        capture_order,
+        before,
+        Expr::val(0_i64),
+    )
+    .expr_as(Expr::val(turn).cast_as("text"), "metadata_turn")
+    .filter(projection.paging.sequence.lte(high_water))
+    .limit(high_water as u64)
+    .into_query()
+}
+
+/// Union small, independently bounded turn reads in one statement. The
+/// chronological and alias processing still traverses the caller's turn order.
+pub async fn compaction_source_metadata_turn_batch(
+    db: &PostgresDatabase,
+    workspace: &str,
+    thread: &str,
+    turns: &[(&str, i64)],
+    kind: PagedSource,
+    capture_order: i64,
+    before: Option<sea_orm::prelude::DateTimeWithTimeZone>,
+) -> Result<BTreeMap<String, Vec<SourceRecord>>> {
+    ensure!(
+        !turns.is_empty()
+            && turns.len() <= METADATA_BATCH_TURNS
+            && turns
+                .iter()
+                .all(|(_, water)| (1..=SOURCE_PAGE_ROWS as i64).contains(water))
+            && turns.iter().map(|(_, water)| water).sum::<i64>() <= METADATA_BATCH_ROWS
+            && turns.iter().map(|(turn, _)| turn.len()).sum::<usize>() <= SOURCE_PAGE_BYTES,
+        "history metadata turn batch exceeds bound"
+    );
+    let mut queries = turns.iter().map(|&(turn, high_water)| match kind {
+        PagedSource::Input => bounded_turn_metadata_query(
+            turn_input_projection(workspace, thread, turn),
+            kind,
+            turn,
+            high_water,
+            capture_order,
+            before,
+        ),
+        PagedSource::Event => bounded_turn_metadata_query(
+            turn_event_projection(workspace, thread, turn),
+            kind,
+            turn,
+            high_water,
+            capture_order,
+            before,
+        ),
+        PagedSource::ProviderContext => bounded_turn_metadata_query(
+            turn_llm_context_projection(workspace, thread, turn),
+            kind,
+            turn,
+            high_water,
+            capture_order,
+            before,
+        ),
+    });
+    let mut query = Query::select();
+    query.column(sea_orm::sea_query::Asterisk).from_subquery(
+        queries.next().expect("nonempty bounded metadata batch"),
+        "first_turn",
+    );
+    for turn_query in queries {
+        query.union(
+            UnionType::All,
+            Query::select()
+                .column(sea_orm::sea_query::Asterisk)
+                .from_subquery(turn_query, "bounded_turn")
+                .to_owned(),
+        );
+    }
+    let mut result = BTreeMap::<String, Vec<SourceRecord>>::new();
+    for row in db.query_all(&query).await? {
+        let turn: String = row.try_get("", "metadata_turn")?;
+        let source = CanonicalSourceMetadata::from_query_result(&row, "")?;
+        result
+            .entry(turn.clone())
+            .or_default()
+            .push(source.into_record(kind.into(), &turn, None));
+    }
+    for records in result.values_mut() {
+        records.sort_by_key(|row| row.sequence);
+    }
+    Ok(result)
+}
+
+impl CanonicalSourceMetadata {
+    fn into_record(
+        self,
+        kind: CanonicalSource,
+        turn: &str,
+        payload: Option<String>,
+    ) -> SourceRecord {
+        SourceRecord {
+            source_type: self.source_type,
+            item_id: self.item_id,
+            tool_name: self.tool_name,
+            projection_kind: self.projection_kind,
+            reference: SourceRef {
+                scope: format!("{}:{turn}", kind.prefix()),
+                id: self.id,
+                version: format!("{}:{}", kind.version_prefix(), self.revision),
+            },
+            sequence: self.sequence,
+            created_at: self.created_at,
+            incomplete: payload.is_none(),
+            payload,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn read_source_page<E: EntityTrait>(
     db: &PostgresDatabase,
@@ -349,47 +520,21 @@ async fn read_source_page<E: EntityTrait>(
 ) -> Result<SourcePage> {
     let kind = CanonicalSource::from(kind);
     let payload_bytes = logical_payload_bytes::<E>(projection.payload, projection.portable);
-    let rows = projection
-        .query
-        .clone()
-        .select_only()
-        .column(projection.id)
-        .expr_as(projection.paging.sequence.clone(), "sequence")
-        .expr_as(projection.paging.created_at.clone(), "created_at")
-        .expr_as(projection.paging.source_type, "source_type")
-        .expr_as(projection.paging.item_id, "item_id")
-        .expr_as(projection.paging.tool_name, "tool_name")
-        .expr_as(projection.paging.projection_kind, "projection_kind")
-        .expr_as(projection.revision.clone(), "revision")
-        .expr_as(
-            if include_payload {
-                payload_bytes.clone()
-            } else {
-                Expr::val(0_i64)
-            },
-            "bytes",
-        )
-        .filter(projection.paging.sequence.clone().gt(after))
-        .filter(projection.paging.capture_order.lte(capture_order))
-        .filter(match before {
-            Some(before) if matches!(kind, CanonicalSource::Input) => {
-                history::history_input_before(projection.paging.created_at, before)
-            }
-            Some(before) if matches!(kind, CanonicalSource::Event) => {
-                history::history_event_before(
-                    projection.paging.created_at,
-                    Expr::col((turn_event::Entity, turn_event::Column::EventType)),
-                    before,
-                )
-            }
-            Some(before) => history::history_before(projection.paging.created_at, before),
-            None => Expr::val(true).into(),
-        })
-        .order_by(projection.paging.sequence, Order::Asc)
-        .limit(SOURCE_PAGE_ROWS)
-        .into_model::<CanonicalSourceMetadata>()
-        .all(db)
-        .await?;
+    let rows = source_metadata_query(
+        &projection,
+        kind,
+        after,
+        capture_order,
+        before,
+        if include_payload {
+            payload_bytes
+        } else {
+            Expr::val(0_i64)
+        },
+    )
+    .into_model::<CanonicalSourceMetadata>()
+    .all(db)
+    .await?;
     let mut page = SourcePage {
         entries: Vec::new(),
         next_sequence: after,
@@ -432,21 +577,7 @@ async fn read_source_page<E: EntityTrait>(
         // Reader capacity is released before parsing or assembling the page.
         bytes += payload.as_ref().map_or(0, String::len);
         page.next_sequence = row.sequence;
-        page.entries.push(SourceRecord {
-            source_type: row.source_type,
-            item_id: row.item_id,
-            tool_name: row.tool_name,
-            projection_kind: row.projection_kind,
-            reference: SourceRef {
-                scope: format!("{}:{turn}", kind.prefix()),
-                id: row.id,
-                version: format!("{}:{}", kind.version_prefix(), row.revision),
-            },
-            sequence: row.sequence,
-            created_at: row.created_at,
-            incomplete: payload.is_none(),
-            payload,
-        });
+        page.entries.push(row.into_record(kind, turn, payload));
     }
     Ok(page)
 }

@@ -249,6 +249,15 @@ impl FrozenMessageRef {
         edges
     }
 
+    /// Feed the v1 length-prefixed reference encoding into a manifest digest.
+    pub fn update_manifest_digest(&self, digest: &mut sha2::Sha256) -> serde_json::Result<()> {
+        use sha2::Digest;
+        let bytes = serde_json::to_vec(self)?;
+        digest.update((bytes.len() as u64).to_be_bytes());
+        digest.update(bytes);
+        Ok(())
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.logical_turn_id

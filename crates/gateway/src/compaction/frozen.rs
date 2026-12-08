@@ -219,31 +219,48 @@ pub(crate) async fn accepted_history_scopes(
     accepted_parent: &str,
     history_json: &str,
 ) -> Result<BTreeSet<String>> {
-    accepted_history_scopes_prepared(store, workspace, accepted_parent, history_json).await
+    if history_json.trim_start().starts_with('[') {
+        return Ok(BTreeSet::from([accepted_parent.to_owned()]));
+    }
+    let descriptor: FrozenHistoryRef = serde_json::from_str(history_json)?;
+    manifest_source_threads(store, workspace, accepted_parent, &descriptor, false).await
 }
 
-async fn accepted_history_scopes_prepared(
+pub(super) async fn delivered_history_scopes(
+    store: &CrudStore,
+    workspace: &str,
+    owner: &str,
+    descriptor: &FrozenHistoryRef,
+) -> Result<BTreeSet<String>> {
+    manifest_source_threads(store, workspace, owner, descriptor, true).await
+}
+
+async fn manifest_source_threads(
     store: &CrudStore,
     workspace: &str,
     accepted_parent: &str,
-    history_json: &str,
+    descriptor: &FrozenHistoryRef,
+    use_projection: bool,
 ) -> Result<BTreeSet<String>> {
-    let mut allowed = BTreeSet::from([accepted_parent.to_owned()]);
-    if history_json.trim_start().starts_with('[') {
-        return Ok(allowed);
-    }
-    let descriptor: FrozenHistoryRef = serde_json::from_str(history_json)?;
     let _frozen_hold = store
-        .compaction_acquire_frozen_history(workspace, &descriptor)
+        .compaction_acquire_frozen_history(workspace, descriptor)
         .await?;
+    if use_projection
+        && let Some(scopes) = store
+            .compaction_verified_frozen_source_threads(workspace, accepted_parent, descriptor)
+            .await?
+    {
+        return Ok(scopes);
+    }
     ensure!(
         store
-            .compaction_frozen_history_owner(workspace, &descriptor)
+            .compaction_frozen_history_owner(workspace, descriptor)
             .await?
             .as_deref()
             == Some(accepted_parent),
         "accepted Task manifest owner does not match its destination"
     );
+    let mut allowed = BTreeSet::from([accepted_parent.to_owned()]);
     let mut ordinal = 0_u64;
     let mut digest = Sha256::new();
     while ordinal < descriptor.messages {
@@ -262,7 +279,7 @@ async fn accepted_history_scopes_prepared(
         );
         for reference in page {
             reference.validate()?;
-            digest_entry(&mut digest, &reference)?;
+            reference.update_manifest_digest(&mut digest)?;
             allowed.insert(reference.source_thread);
             allowed.extend(reference.context_thread);
             ordinal = ordinal
@@ -670,13 +687,6 @@ fn source(reference: &MessageSourceRef) -> SourceRef {
         version: reference.version.clone(),
     }
 }
-fn digest_entry(digest: &mut Sha256, reference: &FrozenMessageRef) -> Result<()> {
-    let bytes = serde_json::to_vec(reference)?;
-    digest.update((bytes.len() as u64).to_be_bytes());
-    digest.update(bytes);
-    Ok(())
-}
-
 /// JSON-array batches are bounded before the repository serializes them for
 /// exact scoped metadata validation. The brackets and commas count as bytes.
 fn bounded_context_source_pages(sources: &[SourceRef]) -> Result<Vec<&[SourceRef]>> {
@@ -820,34 +830,33 @@ pub(crate) async fn capture_task_output(
         .compaction_projection_version(workspace, &turn.thread_id)
         .await?;
     let fence = store.compaction_history_read_fence().await?;
-    let messages = super::history::load_task_output_history(
+    let prepared = match super::history::load_task_output_history(
         store,
         workspace,
         &turn.thread_id,
         &turn.turn_id,
         &fence,
     )
-    .await?;
-    let prepared = capture_with_imports_prepared(
-        store,
-        workspace,
-        &turn.thread_id,
-        &BTreeSet::from([turn.thread_id.clone()]),
-        &messages,
-        &BTreeMap::new(),
-        super::coverage::CheckpointGraphResolver::default(),
-    )
-    .await?;
-    let history = &prepared.descriptor;
-    if store
-        .compaction_projection_version(workspace, &turn.thread_id)
-        .await?
-        != epoch
+    .await
     {
+        Ok(messages) => {
+            let prepared =
+                capture_delivered_output_history(store, workspace, &turn.thread_id, &messages)
+                    .await?;
+            let current_epoch = store
+                .compaction_projection_version(workspace, &turn.thread_id)
+                .await?;
+            (current_epoch == epoch).then_some(prepared)
+        }
+        Err(error) if error.is::<super::history::BatchedHistoryEpochChanged>() => None,
+        Err(error) => return Err(error),
+    };
+    let Some(prepared) = prepared else {
         return existing_task_output(store, workspace, turn)
             .await?
             .ok_or_else(|| TaskOutputHistoryChanged.into());
-    }
+    };
+    let history = &prepared.descriptor;
     let output = store
         .compaction_record_task_output(workspace, &turn.id, &history)
         .await?;
@@ -3176,8 +3185,31 @@ pub(crate) async fn capture_task_runtime_prepared(
     capture_prepared(store, workspace, thread, allowed, messages).await
 }
 
+pub(super) async fn capture_delivered_output_history(
+    store: &CrudStore,
+    workspace: &str,
+    owner_thread: &str,
+    messages: &[ChatMessage],
+) -> Result<PreparedHistory> {
+    capture_with_imports_prepared_using_renderer(
+        store,
+        workspace,
+        owner_thread,
+        &BTreeSet::from([owner_thread.to_owned()]),
+        messages,
+        &BTreeMap::new(),
+        CaptureRenderer {
+            event_input_roles: true,
+            certify_delivery_scopes: true,
+            checkpoint_graphs: super::coverage::CheckpointGraphResolver::default(),
+        },
+    )
+    .await
+}
+
 struct CaptureRenderer {
     event_input_roles: bool,
+    certify_delivery_scopes: bool,
     checkpoint_graphs: super::coverage::CheckpointGraphResolver,
 }
 
@@ -3202,6 +3234,7 @@ pub(crate) async fn capture_legacy_event_references(
         &BTreeMap::new(),
         CaptureRenderer {
             event_input_roles: false,
+            certify_delivery_scopes: false,
             checkpoint_graphs: super::coverage::CheckpointGraphResolver::default(),
         },
     )
@@ -3227,6 +3260,7 @@ pub(super) async fn capture_with_imports_prepared(
         imports,
         CaptureRenderer {
             event_input_roles: true,
+            certify_delivery_scopes: false,
             checkpoint_graphs,
         },
     )
@@ -3435,7 +3469,7 @@ async fn capture_with_imports_prepared_using_renderer(
             }
             for reference in &references {
                 reference.validate()?;
-                digest_entry(&mut digest, reference)?;
+                reference.update_manifest_digest(&mut digest)?;
             }
             Ok::<_, anyhow::Error>((references, digest))
         })
@@ -3520,27 +3554,20 @@ async fn capture_with_imports_prepared_using_renderer(
                 .await?;
                 for page in references.chunks(pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize) {
                     record_work(Work::Pages, 1);
-                    let authenticated = restore_entries_page(
-                        store,
-                        workspace,
-                        allowed_threads,
-                        page,
-                        &mut checkpoint_graphs,
-                    )
-                    .await?;
-                    ensure!(
-                        authenticated.len() == page.len(),
-                        "frozen history count mismatch"
-                    );
-                    let restored = restore_execution_entries_page(
+                    let (authenticated, restored) = restore_both_entries_page(
                         store,
                         workspace,
                         allowed_threads,
                         page,
                         &mut checkpoint_graphs,
                         &mut restore_state,
+                        FrozenRestoreProjection::Literal,
                     )
                     .await?;
+                    ensure!(
+                        authenticated.len() == page.len(),
+                        "frozen history count mismatch"
+                    );
                     ensure!(
                         restored.iter().all(Option::is_some),
                         "new frozen history contains a non-model event"
@@ -3656,9 +3683,19 @@ async fn capture_with_imports_prepared_using_renderer(
                 record_work(Work::Pages, 1);
                 start = end;
             }
-            let frozen_hold = store
-                .compaction_finish_frozen_history_held(workspace, owner_thread, &descriptor)
-                .await?;
+            let frozen_hold = if renderer.certify_delivery_scopes {
+                store
+                    .compaction_finish_frozen_history_with_sources(
+                        workspace,
+                        owner_thread,
+                        &descriptor,
+                    )
+                    .await?
+            } else {
+                store
+                    .compaction_finish_frozen_history_held(workspace, owner_thread, &descriptor)
+                    .await?
+            };
             Ok(PreparedHistory {
                 frozen_hold: Some(frozen_hold),
                 descriptor,
@@ -3765,7 +3802,7 @@ async fn frozen_manifest_references(
                     "frozen history source is outside the accepted context"
                 );
             }
-            digest_entry(&mut digest, reference)?;
+            reference.update_manifest_digest(&mut digest)?;
         }
         references.extend(page);
         ensure!(
@@ -4151,17 +4188,16 @@ async fn restore_frozen_excluding_coverage(
             .iter()
             .map(|(_, reference)| reference.clone())
             .collect::<Vec<_>>();
-        let restored = restore_execution_entries_page(
+        let (literal, restored) = restore_both_entries_page(
             store,
             workspace,
             allowed,
             &references,
             checkpoint_graphs,
             &mut restore_state,
+            FrozenRestoreProjection::Execution,
         )
         .await?;
-        let literal =
-            restore_entries_page(store, workspace, allowed, &references, checkpoint_graphs).await?;
         ensure!(
             literal.len() == page.len() && restored.len() == page.len(),
             "frozen history count mismatch after checkpoint projection"
@@ -6876,6 +6912,7 @@ fn bounded_preparation_group(references: &[FrozenMessageRef]) -> Result<(usize, 
 
 #[cfg(test)]
 struct PreparationPrecheckPause {
+    remaining: usize,
     reached: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
 }
@@ -6892,11 +6929,23 @@ pub(crate) async fn with_preparation_precheck_pause<F: std::future::Future>(
     reached: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
 ) -> F::Output {
-    // Scope only this future, including when another operation on the same
-    // store is polled in the same task. Drop/cancellation drops the channels.
+    with_preparation_batch_pause(future, 0, reached, release).await
+}
+
+#[cfg(test)]
+pub(super) async fn with_preparation_batch_pause<F: std::future::Future>(
+    future: F,
+    remaining: usize,
+    reached: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+) -> F::Output {
     PREPARATION_PRECHECK_PAUSE
         .scope(
-            std::cell::RefCell::new(Some(PreparationPrecheckPause { reached, release })),
+            std::cell::RefCell::new(Some(PreparationPrecheckPause {
+                remaining,
+                reached,
+                release,
+            })),
             future,
         )
         .await
@@ -6905,7 +6954,16 @@ pub(crate) async fn with_preparation_precheck_pause<F: std::future::Future>(
 #[cfg(test)]
 async fn pause_after_preparation_precheck() {
     let pause = PREPARATION_PRECHECK_PAUSE
-        .try_with(|pause| pause.borrow_mut().take())
+        .try_with(|pause| {
+            let mut slot = pause.borrow_mut();
+            if let Some(pause) = slot.as_mut()
+                && pause.remaining > 0
+            {
+                pause.remaining -= 1;
+                return None;
+            }
+            slot.take()
+        })
         .ok()
         .flatten();
     if let Some(pause) = pause
@@ -6953,45 +7011,248 @@ async fn restore_entries_page_with_projection(
             index += 1;
             continue;
         }
-        let end = references[index..]
-            .iter()
-            .take(pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize)
-            .take_while(|next| {
-                next.source_thread == reference.source_thread && frozen_row_batchable(next)
-            })
-            .count();
-        let sources = references[index..index + end]
-            .iter()
-            .map(|entry| {
-                entry.validate()?;
-                Ok(entry.sources[0].clone())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let (consumed, payloads) = store
-            .compaction_reference_payload_batch(workspace, &reference.source_thread, &sources)
-            .await?;
-        ensure!(
-            consumed > 0 && consumed == payloads.len(),
-            "frozen payload batch made no progress"
-        );
+        let (_, payloads) =
+            load_frozen_payload_batch(store, workspace, &references[index..]).await?;
+        let consumed = payloads.len();
         #[cfg(test)]
         let _raw_payloads = super::history::observe_payload_batch(&payloads);
-        for (entry, payload) in references[index..index + consumed].iter().zip(payloads) {
-            result.push(
-                restore_entry_from_payloads(
+        result.extend(
+            project_frozen_payload_batch(
+                store,
+                workspace,
+                &references[index..index + consumed],
+                &payloads,
+                projection,
+                state,
+            )
+            .await?,
+        );
+        index += consumed;
+    }
+    Ok(result)
+}
+
+async fn load_frozen_payload_batch(
+    store: &CrudStore,
+    workspace: &str,
+    references: &[FrozenMessageRef],
+) -> Result<(Vec<SourceRef>, Vec<String>)> {
+    let source_thread = &references[0].source_thread;
+    let mut sources = references
+        .iter()
+        .take(pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize)
+        .take_while(|entry| &entry.source_thread == source_thread && frozen_row_batchable(entry))
+        .map(|entry| {
+            entry.validate()?;
+            Ok(entry.sources[0].clone())
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (consumed, payloads) = store
+        .compaction_reference_payload_batch(workspace, source_thread, &sources)
+        .await?;
+    ensure!(
+        consumed > 0 && consumed == payloads.len(),
+        "frozen payload batch made no progress"
+    );
+    sources.truncate(consumed);
+    Ok((sources, payloads))
+}
+
+fn can_share_frozen_page(references: &[FrozenMessageRef]) -> Result<bool> {
+    let Some(first) = references.first() else {
+        return Ok(false);
+    };
+    if references.len() > pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize {
+        return Ok(false);
+    }
+    let mut bytes = 2;
+    for (index, entry) in references.iter().enumerate() {
+        let [source] = entry.sources.as_slice() else {
+            return Ok(false);
+        };
+        if entry.source_thread != first.source_thread
+            || entry.tool_name.is_some()
+            || entry.replay_source.is_some()
+            || !entry.source_aliases.is_empty()
+            || !source.scope.starts_with("event:")
+        {
+            return Ok(false);
+        }
+        bytes += serde_json::to_vec(source)?.len() + usize::from(index > 0);
+        if bytes > pioneer_crud::compaction::SOURCE_PAGE_BYTES {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn can_share_frozen_agent_payloads(payloads: &[String]) -> bool {
+    payloads.iter().all(|payload| {
+        matches!(
+            serde_json::from_str::<pioneer_crud::CanonicalTurnEventPayload>(payload),
+            Ok(pioneer_crud::CanonicalTurnEventPayload::ItemCompleted(event))
+                if matches!(event.item, pioneer_protocol::TurnItem::AgentMessage { .. })
+        )
+    })
+}
+
+async fn project_frozen_payload_batch(
+    store: &CrudStore,
+    workspace: &str,
+    entries: &[FrozenMessageRef],
+    payloads: &[String],
+    projection: FrozenRestoreProjection,
+    state: &mut FrozenExecutionRestoreState,
+) -> Result<Vec<Option<ChatMessage>>> {
+    let mut messages = Vec::with_capacity(payloads.len());
+    for (entry, payload) in entries.iter().zip(payloads) {
+        messages.push(
+            restore_entry_from_payloads(
+                store,
+                workspace,
+                entry,
+                std::slice::from_ref(payload),
+                projection,
+                state,
+            )
+            .await?,
+        );
+    }
+    Ok(messages)
+}
+
+/// The first projection consumes every batch in page order. Only reuse its
+/// bytes when the entire page is one batch and the actual bodies cannot
+/// require a live tool replay lookup.
+async fn restore_both_entries_page(
+    store: &CrudStore,
+    workspace: &str,
+    allowed: &BTreeSet<String>,
+    references: &[FrozenMessageRef],
+    checkpoint_graphs: &mut super::coverage::CheckpointGraphResolver,
+    execution_state: &mut FrozenExecutionRestoreState,
+    first: FrozenRestoreProjection,
+) -> Result<(Vec<ChatMessage>, Vec<Option<ChatMessage>>)> {
+    let second = match first {
+        FrozenRestoreProjection::Literal => FrozenRestoreProjection::Execution,
+        FrozenRestoreProjection::Execution => FrozenRestoreProjection::Literal,
+    };
+    let mut literal_state = FrozenExecutionRestoreState::default();
+    let mut literal = Vec::new();
+    let mut execution = Vec::new();
+    let mut shared_batch: Option<(Vec<SourceRef>, Vec<String>)> = None;
+    #[cfg(test)]
+    let mut shared_raw_payloads = None;
+    for projection in [first, second] {
+        #[cfg(test)]
+        observe_restore_page(
+            store,
+            workspace,
+            projection == FrozenRestoreProjection::Execution,
+        )
+        .await;
+        let state = match projection {
+            FrozenRestoreProjection::Literal => &mut literal_state,
+            FrozenRestoreProjection::Execution => &mut *execution_state,
+        };
+        let mut messages = Vec::new();
+        if let Some((sources, payloads)) = shared_batch.take() {
+            ensure!(
+                store
+                    .compaction_references_current(
+                        workspace,
+                        &references[0].source_thread,
+                        &sources
+                    )
+                    .await?,
+                "selected history source disappeared"
+            );
+            messages = project_frozen_payload_batch(
+                store, workspace, references, &payloads, projection, state,
+            )
+            .await?;
+            #[cfg(test)]
+            drop(shared_raw_payloads.take());
+        } else if projection == first && can_share_frozen_page(references)? {
+            #[cfg(test)]
+            pause_after_preparation_precheck().await;
+            let (sources, payloads) =
+                load_frozen_payload_batch(store, workspace, references).await?;
+            #[cfg(test)]
+            let raw_payloads = super::history::observe_payload_batch(&payloads);
+            messages = project_frozen_payload_batch(
+                store, workspace, references, &payloads, projection, state,
+            )
+            .await?;
+            if payloads.len() == references.len() && can_share_frozen_agent_payloads(&payloads) {
+                shared_batch = Some((sources, payloads));
+                #[cfg(test)]
+                {
+                    shared_raw_payloads = Some(raw_payloads);
+                }
+            }
+        }
+        if references.is_empty() || messages.len() < references.len() {
+            let remaining = &references[messages.len()..];
+            messages.extend(
+                restore_entries_page_with_projection(
                     store,
                     workspace,
-                    entry,
-                    std::slice::from_ref(&payload),
+                    allowed,
+                    remaining,
+                    checkpoint_graphs,
                     projection,
                     state,
                 )
                 .await?,
             );
         }
-        index += consumed;
+        match projection {
+            FrozenRestoreProjection::Literal => {
+                literal = messages
+                    .into_iter()
+                    .map(|message| {
+                        message.ok_or_else(|| {
+                            anyhow::anyhow!("literal frozen restore omitted a message")
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+            }
+            FrozenRestoreProjection::Execution => execution = messages,
+        }
     }
-    Ok(result)
+    Ok((literal, execution))
+}
+
+#[cfg(test)]
+pub(super) async fn restore_both_entries_page_for_test(
+    store: &CrudStore,
+    workspace: &str,
+    references: &[FrozenMessageRef],
+) -> Result<(Vec<ChatMessage>, Vec<Option<ChatMessage>>)> {
+    let allowed = references
+        .iter()
+        .map(|reference| reference.source_thread.clone())
+        .collect();
+    let mut graphs = super::coverage::CheckpointGraphResolver::default();
+    let mut state = FrozenExecutionRestoreState::from_references(
+        store,
+        workspace,
+        &allowed,
+        references,
+        &mut graphs,
+    )
+    .await?;
+    restore_both_entries_page(
+        store,
+        workspace,
+        &allowed,
+        references,
+        &mut graphs,
+        &mut state,
+        FrozenRestoreProjection::Literal,
+    )
+    .await
 }
 
 #[cfg(test)]
