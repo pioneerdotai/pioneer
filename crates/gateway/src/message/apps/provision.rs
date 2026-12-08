@@ -128,7 +128,81 @@ fn retryable_io(error: &std::io::Error) -> bool {
     )
 }
 
+// SDK 0.7.15 flattens the I/O source for these local OCI cache writes.
+const OCI_WRITE_ERROR_PREFIXES: &[&str] = &[
+    "tar ingestion failed: I/O error: ",
+    "EROFS write failed: I/O error: ",
+    "fsmeta write failed: I/O error: ",
+    "VMDK write failed: ",
+];
+
+fn flattened_disk_full(cause: &str) -> bool {
+    #[cfg(unix)]
+    const DISK_FULL: &[i32] = &[libc::ENOSPC];
+    #[cfg(windows)]
+    const DISK_FULL: &[i32] = &[39, 112]; // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
+    #[cfg(not(any(unix, windows)))]
+    const DISK_FULL: &[i32] = &[];
+
+    DISK_FULL
+        .iter()
+        .any(|&code| cause == std::io::Error::from_raw_os_error(code).to_string())
+}
+
+fn sdk_sqlite_full(error: &sea_orm::DbErr) -> bool {
+    use sea_orm::{DbErr, RuntimeErr, SqlxSqliteError};
+
+    // The local SDK wraps SQLite writes and COMMIT in SeaORM's RuntimeErr.
+    const SQLITE_FULL: &str = "13";
+    let (DbErr::Conn(runtime) | DbErr::Exec(runtime) | DbErr::Query(runtime)) = error else {
+        return false;
+    };
+    let RuntimeErr::SqlxError(sqlx) = runtime else {
+        return false;
+    };
+    sqlx.as_database_error().is_some_and(|db| {
+        db.try_downcast_ref::<SqlxSqliteError>().is_some()
+            && db.code().as_deref() == Some(SQLITE_FULL)
+    })
+}
+
+pub(super) fn disk_error(error: &anyhow::Error) -> Option<&'static str> {
+    use std::io::{Error, ErrorKind};
+    if let Some(code) = super::storage::AppStorage::disk_error(error) {
+        return Some(code);
+    }
+    let full = match error.downcast_ref::<MicrosandboxError>() {
+        Some(MicrosandboxError::Database(error)) => sdk_sqlite_full(error),
+        Some(MicrosandboxError::BootStart { err, .. }) if err.reason.is_none() => err
+            .errno
+            .is_some_and(|errno| Error::from_raw_os_error(errno).kind() == ErrorKind::StorageFull),
+        // SDK 0.7.15 flattens the ext4 formatter I/O source at this boundary.
+        Some(MicrosandboxError::Custom(message)) => message
+            .strip_prefix("failed to create upper.ext4: ext4 I/O error: ")
+            .is_some_and(flattened_disk_full),
+        // The image I/O wrapper is transparent and can omit the io::Error
+        // itself from the source chain.
+        Some(MicrosandboxError::Image(microsandbox_image::ImageError::Io(error))) => {
+            error.kind() == ErrorKind::StorageFull
+        }
+        Some(MicrosandboxError::Image(microsandbox_image::ImageError::Materialize {
+            message,
+            source: None,
+            ..
+        })) => OCI_WRITE_ERROR_PREFIXES.iter().any(|prefix| {
+            message
+                .strip_prefix(*prefix)
+                .is_some_and(flattened_disk_full)
+        }),
+        _ => false,
+    };
+    full.then_some("apps.disk_capacity")
+}
+
 pub(super) fn failure_detail(error: &anyhow::Error) -> &'static str {
+    if let Some(code) = disk_error(error) {
+        return code;
+    }
     match error.to_string().as_str() {
         "apps.cancelled" => return "apps.cancelled",
         "apps.startup_timeout" => return "apps.startup_timeout",
@@ -238,10 +312,8 @@ pub(super) async fn remove(
 
 pub(super) async fn recover(
     backend: Arc<LocalBackend>,
-    storage: &super::storage::AppStorage,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
-    use microsandbox::sandbox::VolumeMount;
     let scoped: Arc<dyn microsandbox::Backend> = backend.clone();
     microsandbox::with_backend(scoped, async {
         let mut cursor = None;
@@ -273,33 +345,6 @@ pub(super) async fn recover(
             return Ok(());
         }
 
-        // Only narrow the fence after a complete catalog pass. A legacy VM
-        // can still own a writable bind outside the current App home.
-        let paths = (|| -> Result<Vec<std::path::PathBuf>> {
-            let mut paths = storage_paths(&backend);
-            for handle in &survivors {
-                let stored = handle.config()?;
-                let active = handle.active_config()?;
-                for config in std::iter::once(stored).chain(active) {
-                    for mount in config.spec.mounts {
-                        match mount {
-                            VolumeMount::Bind { host, options, .. } => {
-                                if !options.readonly {
-                                    paths.push(host.canonicalize()?);
-                                }
-                            }
-                            _ => bail!("apps.runtime_recovery_mount_unknown"),
-                        }
-                    }
-                }
-            }
-            Ok(paths)
-        })();
-        if let Err(error) = paths.and_then(|paths| storage.fence_recovery_paths(&paths)) {
-            storage.set_recovering(true);
-            tracing::debug!(%error, "App recovery could not determine all writable volumes");
-        }
-
         prepare(&backend, shutdown).await?;
         for handle in survivors {
             anyhow::ensure!(!shutdown.is_cancelled(), "apps.cancelled");
@@ -320,37 +365,88 @@ pub(super) async fn recover(
     .await
 }
 
-pub(super) fn storage_paths(backend: &LocalBackend) -> Vec<std::path::PathBuf> {
-    let config = backend.config();
-    let home = config.home();
-    let mut paths = vec![
-        backend.sandboxes_dir(),
-        backend.cache_dir(),
-        backend.logs_dir(),
-        backend.volumes_dir(),
-        backend.snapshots_dir(),
-        backend.secrets_dir(),
-        config.run_dir(),
-        home.join("bin"),
-        home.join("lib"),
-        home.join("db"),
-        home,
-    ];
-    paths.extend(
-        [
-            &config.paths.msb,
-            &config.paths.libkrunfw,
-            &config.paths.agentd,
-        ]
-        .into_iter()
-        .filter_map(|path| path.as_ref()?.parent().map(Path::to_owned)),
-    );
-    paths
-}
-
 #[cfg(test)]
 mod sdk_boundary_tests {
     use super::*;
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn disk_error_recognizes_only_local_storage_full_at_the_oci_boundary() {
+        #[cfg(unix)]
+        let enospc = libc::ENOSPC;
+        #[cfg(windows)]
+        let enospc = 112;
+        let full = std::io::Error::from_raw_os_error(enospc);
+        let local_io = anyhow::Error::new(MicrosandboxError::Image(
+            microsandbox_image::ImageError::Io(std::io::Error::from_raw_os_error(enospc)),
+        ));
+        assert_eq!(disk_error(&local_io), Some("apps.disk_capacity"));
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let materialize = |message| {
+            anyhow::Error::new(MicrosandboxError::Image(
+                microsandbox_image::ImageError::Materialize {
+                    digest: "sha256:layer".into(),
+                    message,
+                    source: None,
+                },
+            ))
+        };
+        for prefix in [
+            "tar ingestion failed: I/O error: ",
+            "EROFS write failed: I/O error: ",
+            "fsmeta write failed: I/O error: ",
+            "VMDK write failed: ",
+        ] {
+            assert_eq!(
+                disk_error(&materialize(format!("{prefix}{full}"))),
+                Some("apps.disk_capacity")
+            );
+            assert_eq!(disk_error(&materialize(format!("{prefix}{denied}"))), None);
+        }
+        assert_eq!(
+            disk_error(&materialize(format!(
+                "EROFS write failed: invalid data: {full}"
+            ))),
+            None
+        );
+        assert_eq!(
+            disk_error(&materialize(format!("layer download failed: {full}"))),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_error_recognizes_sqlite_full_from_the_local_sdk() {
+        use sea_orm::{ConnectOptions, ConnectionTrait, Database};
+
+        let mut options = ConnectOptions::new("sqlite::memory:");
+        options.max_connections(1);
+        let db = Database::connect(options).await.unwrap();
+        db.execute_unprepared("CREATE TABLE startup (value BLOB)")
+            .await
+            .unwrap();
+        db.execute_unprepared("PRAGMA max_page_count = 4")
+            .await
+            .unwrap();
+        let full = db
+            .execute_unprepared("INSERT INTO startup VALUES (zeroblob(1048576))")
+            .await
+            .unwrap_err();
+        let full = anyhow::Error::new(MicrosandboxError::Database(full)).context("SDK create");
+        assert_eq!(disk_error(&full), Some("apps.disk_capacity"));
+
+        db.execute_unprepared("PRAGMA query_only = ON")
+            .await
+            .unwrap();
+        let readonly = db
+            .execute_unprepared("INSERT INTO startup VALUES (NULL)")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            disk_error(&MicrosandboxError::Database(readonly).into()),
+            None
+        );
+    }
+
     #[test]
     fn recovery_only_accepts_gateway_app_execution_names() {
         assert!(owned_name(&format!("pioneer-app-{}", "a".repeat(64))));

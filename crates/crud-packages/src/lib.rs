@@ -20,7 +20,7 @@ pub mod skill_pack_transactions;
 
 pub use package_record::{PackageKind, PackageRecord, PreparedAppMetadata};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct McpServerInstallationRecord {
     pub id: Option<String>,
     pub scope_kind: String,

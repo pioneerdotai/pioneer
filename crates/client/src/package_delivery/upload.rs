@@ -113,6 +113,9 @@ pub fn validate_skill_upload_chunk_ack(
     ack: &SkillsUploadChunkAckNotification,
     expected_next_offset: u64,
 ) -> Result<()> {
+    if let Some(error) = &ack.error {
+        return Err(anyhow::Error::msg(error.clone()));
+    }
     if ack.next_offset != expected_next_offset {
         bail!(
             "gateway acknowledged unexpected skill upload offset {}",
@@ -243,6 +246,7 @@ mod tests {
             len: 3,
             received_bytes: 3,
             next_offset: 3,
+            error: None,
         };
         validate_skill_upload_chunk_ack(&ack, 3).expect("ack");
         assert!(validate_skill_upload_chunk_ack(&ack, 4).is_err());

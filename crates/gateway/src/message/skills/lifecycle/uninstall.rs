@@ -169,23 +169,8 @@ impl MessageProcessor {
                 ));
             }
         };
-        let disk_deadline = request_context
-            .app_catalog_install_deadline()
-            .unwrap_or_else(|| self.agent_manager.control_operation_deadline());
-        let mut expected_installation = None;
-        let (uninstall_result, existing, parent, now, _guard) = loop {
-            let guard = if expected_installation.is_some() {
-                tokio::time::timeout_at(disk_deadline, self.acquire_skills_write_lock())
-                    .await
-                    .map_err(|_| {
-                        super::super::super::packages::plugin_error(
-                            &request_id,
-                            "apps.install_busy",
-                        )
-                    })?
-            } else {
-                self.acquire_skills_write_lock().await
-            };
+        let (uninstall_result, existing, parent, now, _guard) = {
+            let guard = self.acquire_skills_write_lock().await;
             let existing = match self
                 .crud_store
                 .find_skill_installation(&params.skill_id)
@@ -216,15 +201,6 @@ impl MessageProcessor {
                     ));
                 }
             };
-            if expected_installation
-                .as_ref()
-                .is_some_and(|expected| expected != &existing)
-            {
-                return Err(super::super::super::packages::plugin_error(
-                    &request_id,
-                    "plugins.component_owner_changed",
-                ));
-            }
             let (source_kind, location) = match install_location_for_stored_source_kind(
                 &context,
                 existing.source_kind.as_str(),
@@ -277,32 +253,43 @@ impl MessageProcessor {
                     let owner = self
                         .crud_store
                         .find_skill_plugin_owner(&existing.skill_id)
-                        .await?;
+                        .await?
+                        .context("plugins.component_owner_changed")?;
                     let parent = self
                         .crud_store
                         .find_package_installation(&write.plugin_id)
-                        .await?;
+                        .await?
+                        .context("plugins.component_owner_changed")?;
                     anyhow::ensure!(
                         existing.pack_id.is_none()
                             && write.child_id == existing.skill_id.as_str()
-                            && owner.is_some_and(|link| {
-                                link.package_id == write.plugin_id
-                                    && link.member_key == write.member_key
-                            })
-                            && parent.is_some_and(|parent| {
-                                parent.kind == write.kind
-                                    && parent.workspace_id == workspace_id
-                                    && parent.revision == write.expected_revision
-                            }),
+                            && owner.package_id == write.plugin_id
+                            && owner.member_key == write.member_key
+                            && parent.kind == write.kind
+                            && parent.workspace_id == workspace_id
+                            && parent.revision == write.expected_revision,
                         "plugins.component_owner_changed"
                     );
+                    let retired = owner.diagnostic.as_deref()
+                        == Some(pioneer_crud::REGISTRY_RETIRED_COMPONENT)
+                        && (parent.registry_cleanup_pending()
+                            || (removing_package && parent.state == "removing"));
+                    let rollback = serde_json::from_str::<serde_json::Value>(&write.pending_after)
+                        .is_ok_and(|plan| plan["kind"] == "rollback_registry");
+                    // Only a successful read of the effective lock proves that
+                    // native cleanup has no provenance left to remove. A legacy
+                    // cleanup with an entry still needs the ordinary write.
+                    if (retired || rollback)
+                        && pioneer_skills::read_skills_lock(&location.lock_path).is_ok_and(|lock| {
+                            pioneer_skills::find_lock_entry(&lock, &existing.skill_id).is_none()
+                        })
+                    {
+                        return Ok((None, true));
+                    }
                     let candidates = self
                         .skill_lock_conversion_candidates(source_kind, workspace_id.as_str())
                         .await?;
-                    let reclaim = removing_package
-                        .then(|| self.app_storage.begin_skill_reclaim(&location.lock_path))
-                        .transpose()?;
-                    return Ok(Some((candidates, reclaim)));
+                    return Ok((Some(candidates), false));
                 }
                 self.ensure_skills_lock_v2_locked(
                     location.lock_path.as_path(),
@@ -310,26 +297,15 @@ impl MessageProcessor {
                     workspace_id.as_str(),
                 )
                 .await?;
-                Ok(None)
+                Ok((None, false))
             }
             .await;
-            let app_lock = match lock_preparation {
+            let (app_lock, lock_prepared) = match lock_preparation {
                 Ok(candidates) => candidates,
                 Err(error) => {
-                    let error = match error
-                        .downcast::<crate::message::apps::storage::DiskWritePending>()
-                    {
-                        Ok(pending) => {
-                            drop(guard);
-                            expected_installation = Some(existing);
-                            super::source::wait_for_skill_disk(&request_id, pending, disk_deadline)
-                                .await?;
-                            continue;
-                        }
-                        Err(error) => error,
-                    };
-                    if let Some(response) =
-                        super::source::app_skill_capacity_error(&request_id, &error)
+                    if app_write.is_some()
+                        && let Some(response) =
+                            super::source::app_skill_capacity_error(&request_id, &error)
                     {
                         return Err(response);
                     }
@@ -342,12 +318,6 @@ impl MessageProcessor {
                     ));
                 }
             };
-            if expected_installation.is_some() && tokio::time::Instant::now() >= disk_deadline {
-                return Err(super::super::super::packages::plugin_error(
-                    &request_id,
-                    "apps.install_busy",
-                ));
-            }
             let now = now_timestamp_secs();
             let remove_install_path =
                 pioneer_owned_install_path(&location, existing.install_path.as_str()).is_some();
@@ -363,48 +333,40 @@ impl MessageProcessor {
                 now_unix: now,
                 policy: installer_policy(&context),
             };
-            let reclaiming = removing_package && app_write.is_some();
+            let admit_app_lock_write = |path: &std::path::Path, _: usize| {
+                #[cfg(test)]
+                if crate::message::skills::FAIL_APP_SKILL_LOCK_UNINSTALL
+                    .try_with(|blocked| blocked.as_path() == path)
+                    .unwrap_or(false)
+                {
+                    return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+                }
+                #[cfg(not(test))]
+                let _ = path;
+                Ok(())
+            };
             let removed = match app_lock {
-                Some((candidates, Some(claim))) => pioneer_skills::uninstall_skill_reclaiming(
+                Some(candidates) if removing_package => pioneer_skills::uninstall_skill_reclaiming(
                     uninstall_request,
                     &candidates,
-                    |path, bytes| {
-                        self.app_storage
-                            .reserve_skill_lock(path, bytes, Some(&claim))
-                    },
+                    admit_app_lock_write,
                 ),
-                Some((candidates, None)) => pioneer_skills::uninstall_skill_admitted(
+                Some(candidates) => pioneer_skills::uninstall_skill_admitted(
                     uninstall_request,
                     &candidates,
-                    |path, bytes| self.app_storage.reserve_skill_lock(path, bytes, None),
+                    admit_app_lock_write,
                 ),
+                None if lock_prepared => {
+                    pioneer_skills::uninstall_skill_with_prepared_lock(uninstall_request)
+                }
                 None => pioneer_skills::uninstall_skill(uninstall_request),
             };
             let uninstall_result = match removed {
                 Ok(result) => result,
                 Err(error) => {
-                    // Reclaim-first can already have removed the owned files.
-                    // Its failures return to durable recovery, never this loop.
-                    let error = if reclaiming {
-                        error
-                    } else {
-                        match error.downcast::<crate::message::apps::storage::DiskWritePending>() {
-                            Ok(pending) => {
-                                drop(guard);
-                                expected_installation = Some(existing);
-                                super::source::wait_for_skill_disk(
-                                    &request_id,
-                                    pending,
-                                    disk_deadline,
-                                )
-                                .await?;
-                                continue;
-                            }
-                            Err(error) => error,
-                        }
-                    };
-                    if let Some(response) =
-                        super::source::app_skill_capacity_error(&request_id, &error)
+                    if app_write.is_some()
+                        && let Some(response) =
+                            super::source::app_skill_capacity_error(&request_id, &error)
                     {
                         return Err(response);
                     }
@@ -419,7 +381,7 @@ impl MessageProcessor {
                 }
             };
 
-            break (uninstall_result, existing, parent, now, guard);
+            (uninstall_result, existing, parent, now, guard)
         };
 
         let audit_records = skill_audit_records(uninstall_result.audit_events.as_slice());

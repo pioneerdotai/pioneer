@@ -1,8 +1,5 @@
 //! Warm the same layered image cache that the local SDK uses to create App VMs.
-use super::{
-    provision,
-    storage::{AppStorage, SdkDiskWrites},
-};
+use super::provision;
 use anyhow::{Context, Result};
 use microsandbox::LocalBackend;
 use microsandbox_image::{GlobalCache, Platform, PullOptions, Registry};
@@ -81,7 +78,6 @@ impl ImagePrefetch {
     pub(super) async fn run(
         &self,
         backend: Arc<LocalBackend>,
-        storage: Arc<AppStorage>,
         preferred: Vec<Environment>,
         cancel: CancellationToken,
     ) {
@@ -98,13 +94,7 @@ impl ImagePrefetch {
                 };
                 let mut trace = AppTrace::start("startup.prefetch_image");
                 trace.detail(environment.name());
-                let result = prepare_image(
-                    backend.clone(),
-                    environment,
-                    ImageAdmission::Prefetch(storage.clone()),
-                    &cancel,
-                )
-                .await;
+                let result = prepare_image(backend.clone(), environment, false, &cancel).await;
                 if cancel.is_cancelled() {
                     trace.finish(Outcome::CancelledWaiter);
                     return;
@@ -134,15 +124,10 @@ impl ImagePrefetch {
     }
 }
 
-pub(super) enum ImageAdmission {
-    Launch(Arc<SdkDiskWrites>),
-    Prefetch(Arc<AppStorage>),
-}
-
 pub(super) async fn prepare_image(
     backend: Arc<LocalBackend>,
     environment: Environment,
-    admission: ImageAdmission,
+    pin_for_launch: bool,
     cancel: &CancellationToken,
 ) -> Result<GlobalCache> {
     let stop = cancel.child_token();
@@ -150,21 +135,8 @@ pub(super) async fn prepare_image(
     super::super::package_delivery::prepare(move || {
         // The SDK starts layer tasks and blocking filesystem jobs on the
         // current Tokio runtime. Runtime drop cancels its network tasks and
-        // joins blocking jobs before this owner releases disk admission.
-        let (pin_for_launch, storage, mut writes) = match admission {
-            ImageAdmission::Launch(writes) => (true, None, Some(writes)),
-            ImageAdmission::Prefetch(storage) => (false, Some(storage), None),
-        };
-        run_oci_worker(
-            stop,
-            pull_image(
-                &backend,
-                environment,
-                pin_for_launch,
-                storage.as_deref(),
-                &mut writes,
-            ),
-        )
+        // joins blocking jobs before returning.
+        run_oci_worker(stop, pull_image(&backend, environment, pin_for_launch))
     })
     .await?
 }
@@ -193,8 +165,6 @@ async fn pull_image(
     backend: &LocalBackend,
     environment: Environment,
     pin_for_launch: bool,
-    prefetch_storage: Option<&AppStorage>,
-    writes: &mut Option<Arc<SdkDiskWrites>>,
 ) -> Result<GlobalCache> {
     use microsandbox::MicrosandboxError;
     use microsandbox_image::{ImageError, PullPolicy};
@@ -222,11 +192,6 @@ async fn pull_image(
             let config = backend
                 .registry_config(reference.registry(), Default::default())
                 .await?;
-            if let Some(storage) = prefetch_storage {
-                // Cache-only lookup cannot download or grow image payloads.
-                // Only a confirmed miss enters the SDK writer admission.
-                *writes = Some(Arc::new(storage.reserve_sdk(&[backend.cache_dir()])?));
-            }
             Registry::builder(Platform::host_linux(), cache.clone())
                 .auth(config.auth)
                 .extra_ca_certs(config.ca_certs)

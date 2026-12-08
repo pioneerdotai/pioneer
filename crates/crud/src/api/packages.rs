@@ -27,3 +27,5 @@ pub use pioneer_crud_packages::{
     McpAuditEventRecord, McpServerCatalogSnapshotRecord, McpServerInstallationRecord, PackageKind,
     PackageRecord, PreparedAppMetadata,
 };
+
+pub use pioneer_crud_packages::mcp_installation_transactions::RetainedMcpReplacement;

@@ -1,5 +1,6 @@
 //! Shared archive delivery policy. Installation paths belong to each domain.
 use super::*;
+pub(super) use pioneer_skills::remove_owned_package_tree;
 
 #[derive(Clone)]
 pub(crate) struct PackageDeliveryContext {
@@ -99,6 +100,12 @@ pub(super) struct TemporaryDirectory {
 
 enum TemporaryTree {
     Directory(PathBuf),
+    AppInstall(PathBuf),
+    PackageUpdate {
+        staged: PathBuf,
+        journal: Option<PathBuf>,
+        _lock: Arc<tokio::sync::OwnedMutexGuard<()>>,
+    },
     SkillCopy(pioneer_skills::StagedSkillFolder),
 }
 
@@ -115,6 +122,25 @@ impl TemporaryDirectory {
     pub(super) fn remove_on_drop(&mut self, path: PathBuf) {
         debug_assert!(self.tree.is_none());
         self.tree = Some(TemporaryTree::Directory(path));
+    }
+
+    pub(super) fn own_app_install(&mut self, root: PathBuf) {
+        debug_assert!(self.tree.is_none());
+        self.tree = Some(TemporaryTree::AppInstall(root));
+    }
+
+    pub(super) fn own_package_update(
+        &mut self,
+        staged: PathBuf,
+        journal: Option<PathBuf>,
+        lock: Arc<tokio::sync::OwnedMutexGuard<()>>,
+    ) {
+        debug_assert!(self.tree.is_none());
+        self.tree = Some(TemporaryTree::PackageUpdate {
+            staged,
+            journal,
+            _lock: lock,
+        });
     }
 
     pub(super) fn own_skill_copy(&mut self, stage: pioneer_skills::StagedSkillFolder) {
@@ -136,10 +162,30 @@ impl Drop for TemporaryDirectory {
                 TemporaryTree::Directory(path) => {
                     let _ = std::fs::remove_dir_all(path);
                 }
+                TemporaryTree::AppInstall(root) => {
+                    let _ = remove_unpublished_app_root(&root);
+                }
+                TemporaryTree::PackageUpdate {
+                    staged,
+                    journal,
+                    _lock,
+                } => {
+                    let _ = remove_owned_package_tree(&staged);
+                    if let Some(journal) = journal {
+                        let _ = std::fs::remove_file(journal);
+                    }
+                }
                 TemporaryTree::SkillCopy(stage) => drop(stage),
             });
         }
     }
+}
+
+pub(super) fn remove_unpublished_app_root(root: &std::path::Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(root)?.is_dir() {
+        remove_owned_package_tree(&root.join("package"))?;
+    }
+    std::fs::remove_dir_all(root)
 }
 
 /// Filesystem preparation. The closure owns its temporary output, so

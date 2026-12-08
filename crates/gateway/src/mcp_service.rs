@@ -925,11 +925,37 @@ impl McpService {
                 .clone()
                 .context("MCP installation row is missing id")?;
 
+            // A workspace reload can race an App update. Its candidate row
+            // must not replace the saved OAuth binding before activation.
+            let owner = store.find_mcp_plugin_owner(&installation_id).await?;
+            if let Some(owner) = &owner
+                && let Some(parent) = store.find_package_installation(&owner.package_id).await?
+                && crate::message::packages::app_oauth_activation_pending(&parent)
+            {
+                continue;
+            }
+
             let installation = installation_from_record(&row)?;
-            self.inner
-                .oauth
-                .synchronize(&installation_id, &installation)
-                .await?;
+            // A resumed native write can reach reload without reinstalling its
+            // row. Attribute disk errors only to the App admitted by this call.
+            if let (Some(guard), Some(owner)) = (admitted, owner.as_ref())
+                && guard.parent().kind == pioneer_protocol::PackageKind::App
+                && owner.package_id == guard.parent().id
+                && matches!(
+                    installation.transport,
+                    McpTransportConfig::StreamableHttp { .. }
+                )
+            {
+                self.inner
+                    .oauth
+                    .synchronize_app_http(&installation_id, &installation)
+                    .await?;
+            } else {
+                self.inner
+                    .oauth
+                    .synchronize(&installation_id, &installation)
+                    .await?;
+            }
             let parent_available = self.plugin_start_available(store, &row, admitted).await?;
             if !row.enabled || !parent_available {
                 self.inner.oauth.suspend(&installation_id).await?;
@@ -6492,6 +6518,19 @@ mod tests {
                 .await
                 .unwrap();
             let installation = installation_from_record(&row).unwrap();
+            // An empty slot has nothing to delete. Seed the durable marker
+            // so this fixture exercises a failing cleanup of existing state.
+            pioneer_keystore::SecretStore::put_string(
+                &secrets.inner,
+                &pioneer_keystore::SecretId::mcp_oauth(&format!("{a}::promotion")).unwrap(),
+                "pending",
+                pioneer_keystore::SecretMeta::new(
+                    pioneer_keystore::SecretKind::McpOAuth,
+                    None,
+                    now_timestamp_secs(),
+                ),
+            )
+            .unwrap();
             *secrets.fail_delete.lock().unwrap() = Some(a.clone());
             assert!(
                 service

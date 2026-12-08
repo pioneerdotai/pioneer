@@ -2,8 +2,10 @@ use crate::contract::SkillTrustLevel;
 use anyhow::{Context, Result, bail};
 use pioneer_protocol::SkillId;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 
 const LOCK_VERSION: u32 = 2;
 
@@ -26,6 +28,10 @@ pub struct SkillLockEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillsLock {
     pub version: u32,
+    // Receipts prevent a folded patch from being replayed after its entries
+    // are edited or removed, even if a crash delays removing the patch file.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    folded_app_patches: BTreeSet<String>,
     #[serde(default)]
     pub entries: Vec<SkillLockEntry>,
 }
@@ -77,21 +83,159 @@ impl Default for SkillsLock {
     fn default() -> Self {
         Self {
             version: LOCK_VERSION,
+            folded_app_patches: BTreeSet::new(),
             entries: Vec::new(),
         }
     }
 }
 
-pub fn read_skills_lock(path: &Path) -> Result<SkillsLock> {
-    if !path.exists() {
-        return Ok(SkillsLock::default());
+#[derive(Serialize, Deserialize)]
+struct AppSkillLockPatch {
+    upserts: Vec<SkillLockEntry>,
+    removals: Vec<SkillId>,
+}
+
+fn app_patch_directory(path: &Path) -> PathBuf {
+    path.with_extension("app-patches")
+}
+
+fn app_patch_key(app: &str, revision: i64) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{}-{revision:020}", hex::encode(Sha256::digest(app)))
+}
+
+fn valid_patch_key(key: &str) -> bool {
+    key.split_once('-').is_some_and(|(app, revision)| {
+        app.len() == 64
+            && app.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && revision.len() == 20
+            && revision.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+fn remove_file_if_present(path: &Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
     }
+}
 
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("failed to read skills lock file `{}`", path.display()))?;
-    let lock: SkillsLock = toml::from_str(content.as_str())
-        .with_context(|| format!("failed to parse skills lock file `{}`", path.display()))?;
+fn sync_lock_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
 
+/// Prepare only this App's entries. The pending marker keeps the patch
+/// invisible until Gateway settles the matching package revision.
+pub fn stage_app_skill_lock_patch(
+    path: &Path,
+    app: &str,
+    revision: i64,
+    upserts: Vec<SkillLockEntry>,
+    removals: Vec<SkillId>,
+) -> Result<()> {
+    let payload = serde_json::to_vec(&AppSkillLockPatch { upserts, removals })?;
+    let dir = app_patch_directory(path);
+    fs::create_dir_all(&dir)?;
+    sync_lock_directory(path.parent().context("missing Skill lock directory")?)?;
+    let key = app_patch_key(app, revision);
+    let pending = dir.join(format!("{key}.pending"));
+    let file = fs::File::create_new(&pending)?;
+    file.sync_all()?;
+    sync_lock_directory(&dir)?;
+
+    // The marker is already durable. A partial write stays invisible and
+    // the same checkpoint can reclaim it without an extra scratch file.
+    let mut draft = fs::File::create_new(dir.join(format!("{key}.json")))?;
+    draft.write_all(&payload)?;
+    draft.sync_all()?;
+    sync_lock_directory(&dir)
+}
+
+/// Settle a prepared patch under the Skill writer lock. Publication reclaims
+/// the marker and needs no new file or data blocks on the Skills volume.
+pub fn settle_app_skill_lock_patch(
+    path: &Path,
+    app: &str,
+    revision: i64,
+    committed: bool,
+) -> Result<bool> {
+    let dir = app_patch_directory(path);
+    let key = app_patch_key(app, revision);
+    let pending = dir.join(format!("{key}.pending"));
+    if !pending.try_exists()? {
+        // A retry can observe an earlier unlink whose directory sync failed.
+        // Settle it before Gateway drops the checkpoint on the other volume.
+        if dir.try_exists()? {
+            sync_lock_directory(&dir)?;
+        }
+        return Ok(false);
+    }
+    let patch = dir.join(format!("{key}.json"));
+    if committed {
+        anyhow::ensure!(patch.is_file(), "missing prepared App Skill lock patch");
+    } else {
+        remove_file_if_present(&patch)?;
+        // Persist removal of the rejected patch before exposing its marker's
+        // absence. Readers check the marker before opening the patch.
+        sync_lock_directory(&dir)?;
+    }
+    remove_file_if_present(&pending)?;
+    sync_lock_directory(&dir)?;
+    Ok(committed)
+}
+
+fn committed_app_skill_lock_patches(path: &Path) -> Result<Vec<(String, AppSkillLockPatch)>> {
+    let dir = app_patch_directory(path);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut patches = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(key) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
+            continue;
+        };
+        if !valid_patch_key(key)
+            || !entry.file_type()?.is_file()
+            || dir.join(format!("{key}.pending")).try_exists()?
+        {
+            continue;
+        }
+        let file = match fs::File::open(entry.path()) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(file.metadata()?.is_file(), "invalid App Skill lock patch");
+        patches.push((key.to_owned(), serde_json::from_reader(file)?));
+    }
+    // A native Skill ID belongs to one App. Its revisions apply in order,
+    // while patches of different Apps touch disjoint entries.
+    patches.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    Ok(patches)
+}
+
+pub fn read_skills_lock(path: &Path) -> Result<SkillsLock> {
+    // Read the patches first. A writer may have folded and removed them by the
+    // time we read the base, in which case its receipts suppress replay.
+    let patches = committed_app_skill_lock_patches(path)?;
+    let mut lock: SkillsLock = match fs::read_to_string(path) {
+        Ok(content) => toml::from_str(&content)
+            .with_context(|| format!("failed to parse skills lock file `{}`", path.display()))?,
+        Err(error) if error.kind() == ErrorKind::NotFound => SkillsLock::default(),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to read skills lock file `{}`", path.display()));
+        }
+    };
     if lock.version != LOCK_VERSION {
         bail!(
             "unsupported skills lock version `{}` in `{}`; expected `{LOCK_VERSION}`",
@@ -100,6 +244,25 @@ pub fn read_skills_lock(path: &Path) -> Result<SkillsLock> {
         );
     }
 
+    let folded = std::mem::take(&mut lock.folded_app_patches);
+    for (key, patch) in patches {
+        if !folded.contains(&key) {
+            for id in patch.removals {
+                remove_lock_entry(&mut lock, &id);
+            }
+            for entry in patch.upserts {
+                upsert_lock_entry(&mut lock, entry);
+            }
+        }
+        lock.folded_app_patches.insert(key);
+    }
+    // If a previous fold's unlink is visible but could not be synced,
+    // preserve its receipt. A restart can still find the patch on disk.
+    if !folded.is_subset(&lock.folded_app_patches)
+        && sync_lock_directory(&app_patch_directory(path)).is_err()
+    {
+        lock.folded_app_patches.extend(folded);
+    }
     Ok(normalize_lock(lock))
 }
 
@@ -120,7 +283,7 @@ pub fn ensure_skills_lock_v2_admitted<T>(
     if needs_conversion {
         let payload = encode_skills_lock(&lock)?;
         let _space = reserve(path, payload.len())?;
-        write_encoded_skills_lock_atomic(path, &payload, |_| {})?;
+        write_encoded_skills_lock_atomic(path, &payload, &lock, |_| {})?;
     }
     Ok(lock)
 }
@@ -132,7 +295,7 @@ pub(crate) fn read_skills_lock_for_write(
     candidates: &[SkillLockConversionCandidate],
 ) -> Result<(SkillsLock, bool)> {
     if !path.exists() {
-        return Ok((SkillsLock::default(), false));
+        return Ok((read_skills_lock(path)?, false));
     }
     let content = fs::read_to_string(path)
         .with_context(|| format!("failed to read skills lock file `{}`", path.display()))?;
@@ -228,7 +391,7 @@ pub fn write_skills_lock_atomic_tracked(
     claim: impl Fn(&Path),
 ) -> Result<()> {
     let payload = encode_skills_lock(lock)?;
-    write_encoded_skills_lock_atomic(path, &payload, claim)
+    write_encoded_skills_lock_atomic(path, &payload, lock, claim)
 }
 
 pub(crate) fn encode_skills_lock(lock: &SkillsLock) -> Result<String> {
@@ -245,6 +408,7 @@ pub(crate) fn encode_skills_lock(lock: &SkillsLock) -> Result<String> {
 pub(crate) fn write_encoded_skills_lock_atomic(
     path: &Path,
     payload: &str,
+    lock: &SkillsLock,
     claim: impl Fn(&Path),
 ) -> Result<()> {
     if let Some(parent) = path.parent() {
@@ -266,17 +430,47 @@ pub(crate) fn write_encoded_skills_lock_atomic(
     ));
 
     claim(&tmp);
-    fs::write(&tmp, payload)
-        .with_context(|| format!("failed to write temporary lock file `{}`", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| {
-        format!(
-            "failed to atomically replace lock file `{}` with `{}`",
-            path.display(),
-            tmp.display()
-        )
-    })?;
-
-    Ok(())
+    let write_context = || format!("failed to write temporary lock file `{}`", tmp.display());
+    let mut file = fs::File::create_new(&tmp).with_context(write_context)?;
+    let written = file
+        .write_all(payload.as_bytes())
+        .and_then(|()| {
+            if lock.folded_app_patches.is_empty() {
+                Ok(())
+            } else {
+                file.sync_all()
+            }
+        })
+        .with_context(write_context);
+    drop(file);
+    let result = written.and_then(|()| {
+        fs::rename(&tmp, path).with_context(|| {
+            format!(
+                "failed to atomically replace lock file `{}` with `{}`",
+                path.display(),
+                tmp.display()
+            )
+        })
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    } else if !lock.folded_app_patches.is_empty()
+        && path
+            .parent()
+            .is_some_and(|parent| sync_lock_directory(parent).is_ok())
+    {
+        // Only the newly durable base is allowed to retire a committed patch.
+        // Cleanup failure leaves its receipt effective and can be retried.
+        let dir = app_patch_directory(path);
+        for key in &lock.folded_app_patches {
+            if valid_patch_key(key) {
+                let patch = dir.join(format!("{key}.json"));
+                claim(&patch);
+                let _ = remove_file_if_present(&patch);
+            }
+        }
+    }
+    result
 }
 
 pub fn upsert_lock_entry(lock: &mut SkillsLock, entry: SkillLockEntry) {
@@ -329,6 +523,29 @@ mod tests {
     use crate::contract::SkillTrustLevel;
     use pioneer_protocol::SkillId;
     use std::fs;
+
+    #[test]
+    fn failed_lockfile_rename_discards_the_temporary_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let lock = directory.path().join("skills-lock.toml");
+        fs::create_dir(&lock).unwrap();
+
+        let error = super::write_encoded_skills_lock_atomic(
+            &lock,
+            "payload",
+            &super::SkillsLock::default(),
+            |_| {},
+        )
+        .expect_err("cannot replace a directory with a lockfile");
+
+        assert!(
+            error
+                .to_string()
+                .contains("failed to atomically replace lock file")
+        );
+        assert!(lock.is_dir());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
 
     fn temp_file(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()

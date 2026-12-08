@@ -297,7 +297,8 @@ impl CrudStore {
         expected_pending: &str,
         cleanup: &str,
         diagnostics: String,
-        origin: &pioneer_protocol::AppRegistryIdentity,
+        origin: Option<&pioneer_protocol::AppRegistryIdentity>,
+        replacements: &[pioneer_crud_packages::mcp_installation_transactions::RetainedMcpReplacement],
     ) -> Result<()> {
         self.package_store()
             .commit_registry_activation(
@@ -307,6 +308,7 @@ impl CrudStore {
                 cleanup,
                 diagnostics,
                 origin,
+                replacements,
             )
             .await
     }

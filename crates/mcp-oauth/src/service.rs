@@ -1,4 +1,6 @@
-use crate::store::{AuthorizationRecord, OAuthPersistence, PersistentCredentials, Registration};
+use crate::store::{
+    AuthorizationRecord, BindingError, OAuthPersistence, PersistentCredentials, Registration,
+};
 use async_trait::async_trait;
 use pioneer_mcp::{
     McpOAuthProvider, McpRuntimeError, McpServerInstallation, McpTransportConfig, OAuthHttpClient,
@@ -448,22 +450,24 @@ impl McpOAuthService {
         id: &str,
         installation: &McpServerInstallation,
     ) -> Result<Arc<Entry>, AuthError> {
-        self.bind_inner(id, installation, false).await
+        self.bind_inner(id, installation, false)
+            .await
+            .map_err(BindingError::into_auth)
     }
     async fn bind_inner(
         &self,
         id: &str,
         installation: &McpServerInstallation,
         management_only: bool,
-    ) -> Result<Arc<Entry>, AuthError> {
+    ) -> Result<Arc<Entry>, BindingError> {
         let _caller = self.inner.callers.enter()?;
         if self.inner.shutdown.is_cancelled() {
-            return Err(AuthError::AuthorizationRequired);
+            return Err(AuthError::AuthorizationRequired.into());
         }
         let _binding = self.binding_guard(id).await?;
         let old = self.inner.entries.lock().await.get(id).cloned();
         if self.inner.shutdown.is_cancelled() {
-            return Err(AuthError::AuthorizationRequired);
+            return Err(AuthError::AuthorizationRequired.into());
         }
         if let Some(entry) = old.as_ref() {
             if Self::same_configuration(&entry.installation, installation)
@@ -481,12 +485,13 @@ impl McpOAuthService {
                 }
                 return Err(AuthError::CredentialStoreError(
                     "OAuth account cleanup requires retry".into(),
-                ));
+                )
+                .into());
             }
         }
         let hash = self.connection_identity(installation).await?;
         if self.inner.shutdown.is_cancelled() {
-            return Err(AuthError::AuthorizationRequired);
+            return Err(AuthError::AuthorizationRequired.into());
         }
         if let Some(entry) = old.as_ref() {
             if entry.identity == hash && !entry.cancellation.is_cancelled() {
@@ -563,7 +568,7 @@ impl McpOAuthService {
         {
             let mut entries = self.inner.entries.lock().await;
             if self.inner.shutdown.is_cancelled() {
-                return Err(AuthError::AuthorizationRequired);
+                return Err(AuthError::AuthorizationRequired.into());
             }
             entries.insert(id.into(), entry.clone());
         }
@@ -2126,6 +2131,63 @@ impl McpOAuthService {
             .map_err(|error| oauth_runtime_error(&error))
     }
 
+    /// Reserve the App promotion fence while the package can still roll
+    /// back. Keep the saved grant and its identity until activation commits.
+    pub async fn prepare_app_replacement(
+        &self,
+        id: &str,
+        candidate: &McpServerInstallation,
+    ) -> pioneer_keystore::Result<()> {
+        let identity = if matches!(
+            candidate.transport,
+            McpTransportConfig::StreamableHttp { .. }
+        ) {
+            Some(self.connection_identity(candidate).await.map_err(|_| {
+                pioneer_keystore::KeystoreError::ReadFailed("OAuth identity unavailable".into())
+            })?)
+        } else {
+            None
+        };
+        self.inner
+            .persistence
+            .prepare_app_replacement(id, identity.as_deref())
+            .await
+    }
+
+    /// Reclaim a fenced stale grant after the new binding is active.
+    pub async fn finish_app_replacement(
+        &self,
+        id: &str,
+        candidate: &McpServerInstallation,
+    ) -> Result<(), McpRuntimeError> {
+        if !self
+            .inner
+            .persistence
+            .app_replacement_pending(id)
+            .await
+            .map_err(|error| oauth_runtime_error(&error))?
+        {
+            return Ok(());
+        }
+        let identity = if matches!(
+            candidate.transport,
+            McpTransportConfig::StreamableHttp { .. }
+        ) {
+            Some(
+                self.connection_identity(candidate)
+                    .await
+                    .map_err(|error| oauth_runtime_error(&error))?,
+            )
+        } else {
+            None
+        };
+        self.inner
+            .persistence
+            .finish_app_replacement(id, identity.as_deref())
+            .await
+            .map_err(|error| oauth_runtime_error(&error))
+    }
+
     pub async fn synchronize(
         &self,
         id: &str,
@@ -2135,6 +2197,15 @@ impl McpOAuthService {
             installation.transport,
             McpTransportConfig::StreamableHttp { .. }
         ) {
+            if self
+                .inner
+                .persistence
+                .app_replacement_pending(id)
+                .await
+                .unwrap_or(false)
+            {
+                return self.suspend(id).await;
+            }
             let preserve_cleanup = {
                 let _caller = self
                     .inner
@@ -2164,8 +2235,27 @@ impl McpOAuthService {
         self.bind_inner(id, installation, true)
             .await
             .map(|_| ())
-            .map_err(|e| oauth_runtime_error(&e))
+            .map_err(|error| oauth_runtime_error(&error.into_auth()))
     }
+
+    /// The App mutation owns rollback while native HTTP binding is prepared.
+    /// Keep a storage-full result from consent recovery distinguishable there.
+    pub async fn synchronize_app_http(
+        &self,
+        id: &str,
+        installation: &McpServerInstallation,
+    ) -> pioneer_keystore::Result<()> {
+        self.bind_inner(id, installation, true)
+            .await
+            .map(|_| ())
+            .map_err(|error| match error {
+                BindingError::StorageFull => pioneer_keystore::KeystoreError::StorageFull,
+                BindingError::Auth(_) => {
+                    pioneer_keystore::KeystoreError::WriteFailed("OAuth binding unavailable".into())
+                }
+            })
+    }
+
     pub async fn suspend(&self, id: &str) -> Result<(), McpRuntimeError> {
         let _caller = self
             .inner

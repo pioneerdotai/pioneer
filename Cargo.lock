@@ -12866,6 +12866,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "turso",
  "windows-sys 0.61.2",
  "zeroize",
 ]
@@ -13174,6 +13175,7 @@ dependencies = [
  "icu_collator",
  "libc",
  "pioneer-protocol",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "serde_yaml",

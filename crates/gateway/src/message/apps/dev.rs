@@ -1,5 +1,5 @@
 //! Gateway-owned authoring connections. Source files are never platform resources.
-use super::super::packages::dev_update_wait_reason;
+use super::super::packages::{dev_purge_pending, dev_update_wait_reason};
 use super::super::*;
 use super::storage::AppStorage;
 use anyhow::{Context, Result, ensure};
@@ -119,6 +119,8 @@ struct DevCredentials {
     proxy: AuthSecretString,
 }
 
+const DEV_CREDENTIALS_FILE: &str = "dev-credentials.json";
+
 impl DevCredentials {
     fn read(path: &Path) -> Result<Option<Self>> {
         use std::io::Read;
@@ -144,28 +146,8 @@ impl DevCredentials {
         }
         Ok(Some(credentials))
     }
-
-    fn load(data: &Path, create: bool) -> Result<Option<Self>> {
-        use std::io::Write;
-        let path = data.join("dev-credentials.json");
-        let existing = Self::read(&path)?;
-        if existing.is_some() || !create {
-            return Ok(existing);
-        }
-        let credentials = Self {
-            host: AuthSecretString::new(hex::encode(rand::random::<[u8; 32]>())),
-            proxy: AuthSecretString::new(hex::encode(rand::random::<[u8; 32]>())),
-        };
-        let mut file = tempfile::NamedTempFile::new_in(data)?;
-        serde_json::to_writer(&mut file, &credentials)?;
-        file.flush()?;
-        file.as_file().sync_all()?;
-        file.persist_noclobber(path).map_err(|error| error.error)?;
-        #[cfg(unix)]
-        std::fs::File::open(data)?.sync_all()?;
-        Ok(Some(credentials))
-    }
 }
+
 pub(super) struct DevUpstream {
     pub(super) origin: url::Origin,
     pub(super) address: SocketAddr,
@@ -178,7 +160,58 @@ pub(in crate::message) struct DevApps {
     views: Mutex<BTreeMap<String, ViewState>>,
     worker: Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
     probe: std::sync::OnceLock<reqwest::Client>,
+    #[cfg(test)]
+    pub(in crate::message) fail_credentials_write: std::sync::atomic::AtomicBool,
 }
+impl DevApps {
+    fn load_credentials(&self, data: &Path, create: bool) -> Result<Option<DevCredentials>> {
+        use std::io::Write;
+        let path = data.join(DEV_CREDENTIALS_FILE);
+        let existing = DevCredentials::read(&path)?;
+        if existing.is_some() || !create {
+            return Ok(existing);
+        }
+        let credentials = DevCredentials {
+            host: AuthSecretString::new(hex::encode(rand::random::<[u8; 32]>())),
+            proxy: AuthSecretString::new(hex::encode(rand::random::<[u8; 32]>())),
+        };
+        let mut file = tempfile::NamedTempFile::new_in(data)?;
+        #[cfg(test)]
+        if self
+            .fail_credentials_write
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+        }
+        file.write_all(&serde_json::to_vec(&credentials)?)?;
+        file.flush()?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(path).map_err(|error| error.error)?;
+        #[cfg(unix)]
+        std::fs::File::open(data)?.sync_all()?;
+        Ok(Some(credentials))
+    }
+}
+
+pub(in crate::message) struct DevInstall {
+    source: DevSource,
+    credentials: Option<Arc<DevApps>>,
+}
+
+impl DevInstall {
+    pub(in crate::message) fn identity(&self, workspace: &str) -> String {
+        self.source.identity(workspace)
+    }
+
+    pub(in crate::message) fn prepare(&self, root: &Path, data: &Path) -> Result<()> {
+        std::fs::write(root.join("dev.json"), serde_json::to_vec(&self.source)?)?;
+        if let Some(dev_apps) = &self.credentials {
+            dev_apps.load_credentials(data, true)?;
+        }
+        Ok(())
+    }
+}
+
 impl MessageProcessor {
     pub(super) async fn dev_apps_request(&self, context: &RequestContext, request: JsonRpcRequest) {
         let id = request.id.clone();
@@ -188,6 +221,7 @@ impl MessageProcessor {
                 &request.method,
                 &id,
                 request.params.unwrap_or(serde_json::Value::Null),
+                false,
             )
             .await;
         match result {
@@ -211,6 +245,7 @@ impl MessageProcessor {
         method: &str,
         id: &RequestId,
         params: serde_json::Value,
+        issue_credentials: bool,
     ) -> Result<serde_json::Value> {
         async {
             ensure!(
@@ -276,7 +311,10 @@ impl MessageProcessor {
                             &id,
                             &workspace,
                             None,
-                            Some(source),
+                            Some(DevInstall {
+                                source,
+                                credentials: issue_credentials.then(|| self.dev_apps.clone()),
+                            }),
                             None,
                             None,
                             &self.package_storage_root(&workspace, PackageKind::App),
@@ -298,7 +336,21 @@ impl MessageProcessor {
                         if !is_dev(&parent) {
                             continue;
                         }
-                        let source = read_source(&parent)?;
+                        let source = match read_source(&parent) {
+                            Ok(source) => source,
+                            Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(
+                                |io| io.kind() == std::io::ErrorKind::NotFound
+                            ) => {
+                                // The list snapshot can predate the final FS step of
+                                // Remove. Check the current durable plan before hiding it.
+                                let current = self.crud_store.find_package_installation(&parent.id).await?;
+                                if current.as_ref().is_none_or(dev_purge_pending) {
+                                    continue;
+                                }
+                                return Err(error);
+                            }
+                            Err(error) => return Err(error),
+                        };
                         let views = self.dev_apps.views.lock().await;
                         let mut diagnostic = views.get(&parent.id).and_then(|v| v.diagnostic.clone());
                         if diagnostic.is_none() && parent.state == "interrupted" {
@@ -326,7 +378,7 @@ impl MessageProcessor {
                                 .context("apps.invalid_manifest")?
                                 .as_bytes(),
                         )?;
-                        let reachable = self.dev_server_ready(&parent).await?;
+                        let reachable = self.probe_dev_server(&parent, &source, &manifest).await?;
                         items.push(AppDevConnection {
                             id: parent.id,
                             name: manifest.presentation("", &Default::default()).name,
@@ -408,6 +460,7 @@ impl MessageProcessor {
                 method,
                 &RequestId::new(generate_id(21))?,
                 params,
+                true,
             )
             .await?;
         if method != constants::methods::APPS_DEV_ADD {
@@ -464,11 +517,16 @@ impl MessageProcessor {
         }
         let data = PathBuf::from(parent.data_path);
         let hold = guard.clone();
+        let dev_apps = self.dev_apps.clone();
         let credentials = tokio::task::spawn_blocking(move || {
             let _hold = hold;
-            DevCredentials::load(&data, create)
+            dev_apps.load_credentials(&data, create)
         })
-        .await??;
+        .await?
+        .map_err(|error| match AppStorage::disk_error(&error) {
+            Some(code) => anyhow::anyhow!(code),
+            None => error,
+        })?;
         if let Some(credentials) = &credentials {
             // A dev server is started by the developer, so its execution ID
             // follows the durable registration rather than the native view.
@@ -497,9 +555,11 @@ impl MessageProcessor {
         let address = source.address()?;
         let origin = url::Url::parse(&source.url)?.origin();
         let data = PathBuf::from(&parent.data_path);
-        let credentials = tokio::task::spawn_blocking(move || DevCredentials::load(&data, false))
-            .await??
-            .context("apps.dev_credentials_missing")?;
+        let credentials = tokio::task::spawn_blocking(move || {
+            DevCredentials::read(&data.join(DEV_CREDENTIALS_FILE))
+        })
+        .await??
+        .context("apps.dev_credentials_missing")?;
         let authority = self
             .host_api
             .admit(credentials.host.expose_secret())
@@ -527,6 +587,15 @@ impl MessageProcessor {
                 .context("apps.invalid_manifest")?
                 .as_bytes(),
         )?;
+        self.probe_dev_server(parent, &source, &manifest).await
+    }
+
+    async fn probe_dev_server(
+        &self,
+        parent: &pioneer_crud::PackageRecord,
+        source: &DevSource,
+        manifest: &pioneer_apps::AppManifest,
+    ) -> Result<bool> {
         let address = source.address()?;
         let path = manifest
             .runtime()
@@ -1113,10 +1182,25 @@ mod tests {
     #[test]
     fn dev_credentials_survive_reopening_registration() {
         let data = tempfile::tempdir().unwrap();
-        assert!(DevCredentials::load(data.path(), false).unwrap().is_none());
-        let issued = DevCredentials::load(data.path(), true).unwrap().unwrap();
-        let restored = DevCredentials::load(data.path(), false).unwrap().unwrap();
-        let repeated = DevCredentials::load(data.path(), true).unwrap().unwrap();
+        let dev_apps = DevApps::default();
+        assert!(
+            dev_apps
+                .load_credentials(data.path(), false)
+                .unwrap()
+                .is_none()
+        );
+        let issued = dev_apps
+            .load_credentials(data.path(), true)
+            .unwrap()
+            .unwrap();
+        let restored = dev_apps
+            .load_credentials(data.path(), false)
+            .unwrap()
+            .unwrap();
+        let repeated = dev_apps
+            .load_credentials(data.path(), true)
+            .unwrap()
+            .unwrap();
         assert_eq!(restored.host.expose_secret(), issued.host.expose_secret());
         assert_eq!(repeated.host.expose_secret(), issued.host.expose_secret());
         assert_eq!(restored.proxy.expose_secret(), issued.proxy.expose_secret());

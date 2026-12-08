@@ -96,6 +96,8 @@ pub struct SkillsUploadChunkAckNotification {
     pub len: u64,
     pub received_bytes: u64,
     pub next_offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -1197,6 +1199,7 @@ mod tests {
             len: header.len,
             received_bytes: 1536,
             next_offset: 1536,
+            error: None,
         };
         assert_eq!(
             serde_json::from_value::<SkillsUploadChunkAckNotification>(

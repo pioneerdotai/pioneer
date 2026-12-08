@@ -1,7 +1,7 @@
 //! Marketplace requests use the configured Registry as the publisher authority.
 //! The PAS signature binds the developer slug and exact archive bytes.
 use super::*;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use semver::Version;
 use serde::Deserialize;
 use url::Url;
@@ -215,9 +215,37 @@ impl Registry {
         .verify(proof.as_bytes(), &hex::decode(signature.signature)?)
         .map_err(|_| anyhow::anyhow!("invalid Registry release signature"))?;
         let url = self.endpoint(&[&route[..], &["archive"]].concat())?;
-        // Disk-admission waits consume the original archive GET budget.
         let deadline = tokio::time::Instant::now() + REGISTRY_REQUEST_TIMEOUT;
-        let response = self.get(url).await?;
+        let response = tokio::time::timeout_at(deadline, async {
+            loop {
+                let mut response = self.client.get(url.clone()).send().await?;
+                if response.status() == reqwest::StatusCode::OK {
+                    return Ok::<_, anyhow::Error>(response);
+                }
+                ensure!(response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE);
+                let mut headers = response
+                    .headers()
+                    .get_all(reqwest::header::RETRY_AFTER)
+                    .iter();
+                let delay = headers
+                    .next()
+                    .context("missing Registry Retry-After")?
+                    .to_str()?
+                    .parse::<u64>()?;
+                ensure!(delay > 0 && headers.next().is_none());
+                let mut body = Vec::new();
+                while let Some(chunk) = response.chunk().await? {
+                    ensure!(chunk.len() <= 1024 - body.len());
+                    body.extend_from_slice(&chunk);
+                }
+                let body: serde_json::Value = serde_json::from_slice(&body)?;
+                ensure!(body.get("error").and_then(|code| code.as_str()) == Some("downloads_busy"));
+                let delay = std::time::Duration::from_secs(delay);
+                ensure!(delay < deadline.saturating_duration_since(tokio::time::Instant::now()));
+                tokio::time::sleep(delay).await;
+            }
+        })
+        .await??;
         Ok((response, deadline))
     }
 }
@@ -519,6 +547,9 @@ impl MessageProcessor {
             }
             _ => return Err(fail("apps.registry_installation_changed")),
         };
+        self.check_registry_archive_space(&workspace, listing.release.archive_bytes)
+            .await
+            .map_err(|error| fail(super::storage::AppStorage::error_code(&error)))?;
         let (archive, deadline) = registry
             .archive(&listing)
             .await

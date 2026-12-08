@@ -3,6 +3,7 @@ use crate::contract::SkillSourceKind;
 use crate::dependencies::{
     DependencyCheckInput, DependencyCheckResult, evaluate_skill_dependencies,
 };
+use crate::file_metadata::remove_owned_package_tree;
 use crate::provenance::{
     SkillLockConversionCandidate, SkillLockEntry, SkillsLock, encode_skills_lock, find_lock_entry,
     read_skills_lock, read_skills_lock_for_write, remove_lock_entry, upsert_lock_entry,
@@ -128,6 +129,8 @@ pub struct InstallSkillResult {
 struct PreparedCommitRollback {
     previous_path: Option<PathBuf>,
     backup_path: Option<PathBuf>,
+    keep_backup: bool,
+    app_owned: bool,
     previous_lock_entry: Option<SkillLockEntry>,
 }
 
@@ -204,7 +207,13 @@ pub fn update_skill(request: UpdateSkillRequest) -> Result<InstallSkillResult> {
 }
 
 pub fn uninstall_skill(request: UninstallSkillRequest) -> Result<UninstallSkillResult> {
-    uninstall_skill_inner(request, None::<fn(&Path, usize) -> Result<()>>, None, false)
+    uninstall_skill_inner(
+        request,
+        None::<fn(&Path, usize) -> Result<()>>,
+        None,
+        false,
+        false,
+    )
 }
 
 /// Keep the App's lockfile reservation through native publication.
@@ -213,7 +222,7 @@ pub fn uninstall_skill_admitted<T>(
     candidates: &[SkillLockConversionCandidate],
     reserve: impl FnOnce(&Path, usize) -> Result<T>,
 ) -> Result<UninstallSkillResult> {
-    uninstall_skill_inner(request, Some(reserve), Some(candidates), false)
+    uninstall_skill_inner(request, Some(reserve), Some(candidates), false, false)
 }
 
 /// Finish a durable App removal. The caller holds the package and Skill
@@ -223,7 +232,20 @@ pub fn uninstall_skill_reclaiming<T>(
     candidates: &[SkillLockConversionCandidate],
     reserve: impl FnOnce(&Path, usize) -> Result<T>,
 ) -> Result<UninstallSkillResult> {
-    uninstall_skill_inner(request, Some(reserve), Some(candidates), true)
+    uninstall_skill_inner(request, Some(reserve), Some(candidates), true, false)
+}
+
+/// Remove a retired App Skill whose lock entry was removed before activation.
+pub fn uninstall_skill_with_prepared_lock(
+    request: UninstallSkillRequest,
+) -> Result<UninstallSkillResult> {
+    uninstall_skill_inner(
+        request,
+        None::<fn(&Path, usize) -> Result<()>>,
+        None,
+        false,
+        true,
+    )
 }
 
 fn uninstall_skill_inner<T>(
@@ -231,16 +253,21 @@ fn uninstall_skill_inner<T>(
     reserve: Option<impl FnOnce(&Path, usize) -> Result<T>>,
     candidates: Option<&[SkillLockConversionCandidate]>,
     reclaim: bool,
+    lock_prepared: bool,
 ) -> Result<UninstallSkillResult> {
     let mut lock = match candidates {
         Some(candidates) => read_skills_lock_for_write(&request.lock_path, candidates)?.0,
         None => read_skills_lock(&request.lock_path)?,
     };
     let removed_lock = remove_lock_entry(&mut lock, &request.skill_id);
+    anyhow::ensure!(
+        !lock_prepared || removed_lock.is_none(),
+        "retired Skill still has a lock entry"
+    );
 
     // A full volume may need the bytes from this Skill before the temporary
-    // lockfile fits. Only the canonical SkillId slot can be removed early.
-    let reclaim_first = reclaim
+    // lockfile fits. Only the canonical App-owned slot can be removed early.
+    let app_owned_slot = (candidates.is_some() || lock_prepared)
         && request.remove_install_path
         && request.install_path
             == canonical_skill_install_path(
@@ -248,20 +275,9 @@ fn uninstall_skill_inner<T>(
                 &request.skill_id,
                 &request.slug,
             )?;
+    let reclaim_first = reclaim && app_owned_slot;
     let removed_path = if reclaim_first {
-        let slot = request
-            .install_path
-            .parent()
-            .context("missing Skill install parent")?;
-        anyhow::ensure!(
-            slot.canonicalize()?
-                == request
-                    .install_root
-                    .canonicalize()?
-                    .join(request.skill_id.as_str()),
-            "uninstall blocked by managed Skill slot policy"
-        );
-        remove_skill_install_path(&request)?
+        remove_skill_install_path(&request, true)?
     } else {
         None
     };
@@ -276,14 +292,15 @@ fn uninstall_skill_inner<T>(
     let removed_path = if reclaim_first {
         removed_path
     } else {
-        remove_skill_install_path(&request)?
+        remove_skill_install_path(&request, app_owned_slot)?
     };
 
     match admitted {
         Some((payload, _space)) => {
-            write_encoded_skills_lock_atomic(&request.lock_path, &payload, |_| {})?;
+            write_encoded_skills_lock_atomic(&request.lock_path, &payload, &lock, |_| {})?;
         }
-        None => write_skills_lock_atomic(&request.lock_path, &lock)?,
+        None if !lock_prepared => write_skills_lock_atomic(&request.lock_path, &lock)?,
+        None => {}
     }
 
     let audit_event = SkillAuditEvent::uninstall(
@@ -307,7 +324,10 @@ fn uninstall_skill_inner<T>(
     })
 }
 
-fn remove_skill_install_path(request: &UninstallSkillRequest) -> Result<Option<PathBuf>> {
+fn remove_skill_install_path(
+    request: &UninstallSkillRequest,
+    app_owned_slot: bool,
+) -> Result<Option<PathBuf>> {
     if !request.remove_install_path {
         return Ok(None);
     }
@@ -316,7 +336,17 @@ fn remove_skill_install_path(request: &UninstallSkillRequest) -> Result<Option<P
         !containment.has_blocking_findings(),
         "uninstall blocked by containment policy"
     );
-    Ok(remove_path_if_present(&request.install_path)?.then(|| request.install_path.clone()))
+    if app_owned_slot {
+        ensure_managed_skill_slot(
+            &request.install_root,
+            &request.skill_id,
+            &request.install_path,
+        )?;
+    }
+    Ok(
+        remove_path_if_present(&request.install_path, app_owned_slot)?
+            .then(|| request.install_path.clone()),
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -341,13 +371,22 @@ pub fn canonical_skill_install_path(
     Ok(install_root.join(skill_id.as_str()).join(slug))
 }
 
+/// Check the identity directory before deleting an App's native Skill.
+pub fn ensure_managed_skill_slot(install_root: &Path, id: &SkillId, path: &Path) -> Result<()> {
+    let slot = path.parent().context("missing Skill install parent")?;
+    anyhow::ensure!(
+        slot.canonicalize()? == install_root.canonicalize()?.join(id.as_str()),
+        "invalid managed Skill slot"
+    );
+    Ok(())
+}
+
 pub fn finalize_prepared_skill_commit(result: &InstallSkillResult) {
-    if let Some(backup_path) = result
-        .prepared_commit_rollback
-        .as_ref()
-        .and_then(|rollback| rollback.backup_path.as_ref())
+    if let Some(rollback) = &result.prepared_commit_rollback
+        && !rollback.keep_backup
+        && let Some(path) = &rollback.backup_path
     {
-        let _ = remove_path_if_present(backup_path);
+        let _ = remove_path_if_present(path, rollback.app_owned);
     }
 }
 
@@ -355,12 +394,14 @@ pub fn rollback_prepared_skill_commit(result: &InstallSkillResult, lock_path: &P
     let Some(rollback) = &result.prepared_commit_rollback else {
         return Ok(());
     };
-    remove_path_if_present(result.install_path.as_path()).with_context(|| {
-        format!(
-            "failed to remove published package `{}`",
-            result.install_path.display()
-        )
-    })?;
+    remove_path_if_present(result.install_path.as_path(), rollback.app_owned).with_context(
+        || {
+            format!(
+                "failed to remove published package `{}`",
+                result.install_path.display()
+            )
+        },
+    )?;
     if let (Some(backup_path), Some(previous_path)) =
         (&rollback.backup_path, &rollback.previous_path)
     {
@@ -546,7 +587,7 @@ pub fn finalize_reversible_skill_removals(batch: &ReversibleSkillRemovalBatch) -
         )
         .and_then(|()| removal_failpoint("finalize_remove", index))
         .and_then(|()| {
-            remove_path_if_present(staged_path.as_path())
+            remove_path_if_present(staged_path.as_path(), false)
                 .with_context(|| format!("failed to finalize removal of `{}`", removal.skill_id))
                 .map(|_| ())
         });
@@ -886,22 +927,72 @@ impl MaterializedSkillFacts {
 }
 
 pub fn commit_prepared_skill(request: CommitPreparedSkillRequest) -> Result<InstallSkillResult> {
-    commit_prepared_skill_inner(request, None::<fn(&Path, usize) -> Result<()>>)
+    commit_prepared_skill_inner(request, None::<fn(&Path, usize) -> Result<()>>, None)
 }
 
-/// Let a package owner account for the atomic lockfile replacement and its
+/// Let an App package owner account for the atomic lockfile replacement and its
 /// rollback before the native installation moves any files.
 pub fn commit_prepared_skill_admitted(
     request: CommitPreparedSkillRequest,
     reserve_lock_write: impl FnOnce(&Path, usize) -> Result<()>,
 ) -> Result<InstallSkillResult> {
-    commit_prepared_skill_inner(request, Some(reserve_lock_write))
+    commit_prepared_skill_inner(request, Some(reserve_lock_write), None)
+}
+
+/// Keep the first native directory for the enclosing retained-App update.
+pub fn commit_prepared_skill_retained(
+    request: CommitPreparedSkillRequest,
+    backup_path: &Path,
+) -> Result<InstallSkillResult> {
+    commit_prepared_skill_inner(
+        request,
+        Some(|_: &Path, _: usize| Ok(())),
+        Some(backup_path),
+    )
+}
+
+fn publish_staged_skill(source: &Path, target: &Path, app_owned: bool) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if app_owned {
+        use rustix::fs::{Mode, OFlags, fchmod, fstat, open};
+
+        let directory = open(
+            source,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let original_mode = Mode::from_raw_mode(fstat(&directory)?.st_mode);
+        if !original_mode.contains(Mode::WUSR) {
+            // Moving to a different parent needs write access to change '..'.
+            // Only the owned staging root needs to be writable during rename.
+            fchmod(&directory, original_mode | Mode::WUSR)?;
+            if let Err(error) = fs::rename(source, target) {
+                let _ = fchmod(&directory, original_mode);
+                return Err(error);
+            }
+            if let Err(error) = fchmod(&directory, original_mode) {
+                // Return the unpublished tree to its staging owner when possible.
+                // Otherwise discard only this candidate before update restores
+                // the previous directory. Preserve the metadata error either way.
+                if fs::rename(target, source).is_err() {
+                    let _ = remove_owned_package_tree(target);
+                }
+                return Err(error.into());
+            }
+            return Ok(());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = app_owned;
+    fs::rename(source, target)
 }
 
 fn commit_prepared_skill_inner(
     request: CommitPreparedSkillRequest,
     reserve_lock_write: Option<impl FnOnce(&Path, usize) -> Result<()>>,
+    retained_backup: Option<&Path>,
 ) -> Result<InstallSkillResult> {
+    let app_owned = reserve_lock_write.is_some();
     let prepared = request.prepared;
     let definition = prepared.definition.clone();
     let target_path = canonical_skill_install_path(
@@ -998,6 +1089,13 @@ fn commit_prepared_skill_inner(
         );
     }
 
+    if app_owned {
+        ensure_managed_skill_slot(
+            &request.install_root,
+            &definition.identity.skill_id,
+            &target_path,
+        )?;
+    }
     let mut update_backup = None;
     match request.operation {
         InstallOperation::Install => {
@@ -1014,7 +1112,7 @@ fn commit_prepared_skill_inner(
                     target_path.display()
                 );
             }
-            fs::rename(prepared.source_path.as_path(), target_path.as_path()).with_context(
+            publish_staged_skill(&prepared.source_path, &target_path, app_owned).with_context(
                 || {
                     format!(
                         "failed to move staged skill into `{}`",
@@ -1039,21 +1137,37 @@ fn commit_prepared_skill_inner(
                     bail!("update blocked by containment policy for previous installation");
                 }
                 if previous_path.exists() {
-                    let backup_path = request
-                        .install_root
-                        .join(definition.identity.skill_id.as_str())
-                        .join(format!(
-                            ".backup-{}-{}",
-                            definition.identity.slug,
-                            unique_suffix()
-                        ));
+                    let backup_path = if let Some(path) = retained_backup
+                        && !path.try_exists()?
+                    {
+                        anyhow::ensure!(
+                            path != previous_path.as_path()
+                                && path != target_path.as_path()
+                                && path.parent() == previous_path.parent()
+                                && !ensure_install_path_contained(&request.install_root, path)
+                                    .has_blocking_findings(),
+                            "invalid retained Skill backup path"
+                        );
+                        path.to_owned()
+                    } else {
+                        request
+                            .install_root
+                            .join(definition.identity.skill_id.as_str())
+                            .join(format!(
+                                ".backup-{}-{}",
+                                definition.identity.slug,
+                                unique_suffix()
+                            ))
+                    };
                     if target_path != *previous_path {
-                        remove_path_if_present(target_path.as_path()).with_context(|| {
-                            format!(
-                                "failed to replace stale update target `{}`",
-                                target_path.display()
-                            )
-                        })?;
+                        remove_path_if_present(target_path.as_path(), app_owned).with_context(
+                            || {
+                                format!(
+                                    "failed to replace stale update target `{}`",
+                                    target_path.display()
+                                )
+                            },
+                        )?;
                     }
                     fs::rename(previous_path.as_path(), backup_path.as_path()).with_context(
                         || {
@@ -1065,15 +1179,17 @@ fn commit_prepared_skill_inner(
                     )?;
                     update_backup = Some((backup_path, previous_path.clone()));
                 } else {
-                    remove_path_if_present(target_path.as_path()).with_context(|| {
-                        format!(
-                            "failed to replace stale update target `{}`",
-                            target_path.display()
-                        )
-                    })?;
+                    remove_path_if_present(target_path.as_path(), app_owned).with_context(
+                        || {
+                            format!(
+                                "failed to replace stale update target `{}`",
+                                target_path.display()
+                            )
+                        },
+                    )?;
                 }
             } else {
-                remove_path_if_present(target_path.as_path()).with_context(|| {
+                remove_path_if_present(target_path.as_path(), app_owned).with_context(|| {
                     format!(
                         "failed to replace stale update target `{}`",
                         target_path.display()
@@ -1081,7 +1197,8 @@ fn commit_prepared_skill_inner(
                 })?;
             }
 
-            if let Err(error) = fs::rename(prepared.source_path.as_path(), target_path.as_path()) {
+            if let Err(error) = publish_staged_skill(&prepared.source_path, &target_path, app_owned)
+            {
                 if let Some((backup_path, previous_path)) = &update_backup {
                     let _ = fs::rename(backup_path.as_path(), previous_path.as_path());
                 }
@@ -1096,17 +1213,23 @@ fn commit_prepared_skill_inner(
     }
 
     let written = match admitted_payload {
-        Some(payload) => write_encoded_skills_lock_atomic(&request.lock_path, &payload, |_| {}),
+        Some(payload) => {
+            write_encoded_skills_lock_atomic(&request.lock_path, &payload, &lock, |_| {})
+        }
         None => write_skills_lock_atomic(&request.lock_path, &lock),
     };
     if let Err(error) = written {
-        let _ = remove_path_if_present(target_path.as_path());
+        let _ = remove_path_if_present(target_path.as_path(), app_owned);
         if let Some((backup_path, previous_path)) = &update_backup {
             let _ = fs::rename(backup_path.as_path(), previous_path.as_path());
         }
         return Err(error).context("failed to commit skills lock; package publication rolled back");
     }
     let prepared_commit_rollback = Some(PreparedCommitRollback {
+        app_owned,
+        keep_backup: update_backup
+            .as_ref()
+            .is_some_and(|(path, _)| retained_backup == Some(path.as_path())),
         previous_path: update_backup
             .as_ref()
             .map(|(_, previous_path)| previous_path.clone()),
@@ -1212,12 +1335,14 @@ fn commit_staged_skill(
 }
 
 const SKILL_COPY_PREFIX: &str = "owned-copy-";
+const APP_SKILL_COPY_PREFIX: &str = "owned-app-copy-";
 const SKILL_COPY_SUFFIX_BYTES: usize = 12;
 const SKILL_COPY_LOCK: &str = ".copy-owners.lock";
 
 #[derive(Debug)]
 pub struct StagedSkillFolder {
     source_dir: PathBuf,
+    app_owned: bool,
     // Clean the copy before releasing its shared lock.
     _directory: tempfile::TempDir,
     _lease: fs::File,
@@ -1226,6 +1351,14 @@ pub struct StagedSkillFolder {
 impl StagedSkillFolder {
     pub fn source_dir(&self) -> &Path {
         &self.source_dir
+    }
+}
+
+impl Drop for StagedSkillFolder {
+    fn drop(&mut self) {
+        if self.app_owned {
+            let _ = remove_owned_package_tree(self._directory.path());
+        }
     }
 }
 
@@ -1275,15 +1408,25 @@ pub fn recover_abandoned_skill_copies(install_root: &Path) -> Result<()> {
     for entry in fs::read_dir(staging_root)? {
         let entry = entry?;
         let name = entry.file_name();
-        let owned_copy = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(SKILL_COPY_PREFIX))
-            .is_some_and(|suffix| {
-                suffix.len() == SKILL_COPY_SUFFIX_BYTES
-                    && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
-            });
-        if owned_copy && entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let (suffix, app_owned) = if let Some(suffix) = name.strip_prefix(APP_SKILL_COPY_PREFIX) {
+            (suffix, true)
+        } else if let Some(suffix) = name.strip_prefix(SKILL_COPY_PREFIX) {
+            (suffix, false)
+        } else {
+            continue;
+        };
+        if suffix.len() == SKILL_COPY_SUFFIX_BYTES
+            && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            && entry.file_type()?.is_dir()
+        {
+            if app_owned {
+                remove_owned_package_tree(&entry.path())?;
+            } else {
+                fs::remove_dir_all(entry.path())?;
+            }
         }
     }
     Ok(())
@@ -1363,8 +1506,14 @@ fn stage_skill_folder_inner(
     );
     let lease = open_skill_copy_lock(&staging_root, true)?;
     lease.lock_shared()?;
+    let app_owned = app_limit.is_some();
+    let prefix = if app_owned {
+        APP_SKILL_COPY_PREFIX
+    } else {
+        SKILL_COPY_PREFIX
+    };
     let staging = tempfile::Builder::new()
-        .prefix(SKILL_COPY_PREFIX)
+        .prefix(prefix)
         .rand_bytes(SKILL_COPY_SUFFIX_BYTES)
         .tempdir_in(&staging_root)
         .with_context(|| {
@@ -1378,8 +1527,14 @@ fn stage_skill_folder_inner(
         .and_then(|value| value.to_str())
         .filter(|value| !value.trim().is_empty())
         .unwrap_or("skill");
-    let staged_skill_dir = staging.path().join(source_dir_name);
-    fs::create_dir(&staged_skill_dir).with_context(|| {
+    let staged = StagedSkillFolder {
+        source_dir: staging.path().join(source_dir_name),
+        app_owned,
+        _directory: staging,
+        _lease: lease,
+    };
+    let staged_skill_dir = staged.source_dir();
+    fs::create_dir(staged_skill_dir).with_context(|| {
         format!(
             "failed to create staged skill directory `{}`",
             staged_skill_dir.display()
@@ -1388,7 +1543,7 @@ fn stage_skill_folder_inner(
 
     copy_tree_secure(
         source_root.as_path(),
-        staged_skill_dir.as_path(),
+        staged_skill_dir,
         policy.security.max_install_file_bytes.max(1),
         policy
             .security
@@ -1400,13 +1555,9 @@ fn stage_skill_folder_inner(
     )?;
 
     if preserve_directory_modes {
-        fs::set_permissions(&staged_skill_dir, fs::metadata(&source_root)?.permissions())?;
+        fs::set_permissions(staged_skill_dir, fs::metadata(&source_root)?.permissions())?;
     }
-    Ok(StagedSkillFolder {
-        source_dir: staged_skill_dir,
-        _directory: staging,
-        _lease: lease,
-    })
+    Ok(staged)
 }
 
 fn copy_tree_secure(
@@ -1557,7 +1708,7 @@ fn reject_non_contained_relative_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn remove_path_if_present(path: &Path) -> Result<bool> {
+fn remove_path_if_present(path: &Path, app_owned: bool) -> Result<bool> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
@@ -1567,8 +1718,12 @@ fn remove_path_if_present(path: &Path) -> Result<bool> {
         }
     };
     if metadata.is_dir() && !metadata.file_type().is_symlink() {
-        fs::remove_dir_all(path)
-            .with_context(|| format!("failed to remove directory `{}`", path.display()))?;
+        let removed = if app_owned {
+            remove_owned_package_tree(path)
+        } else {
+            fs::remove_dir_all(path)
+        };
+        removed.with_context(|| format!("failed to remove directory `{}`", path.display()))?;
     } else {
         fs::remove_file(path)
             .with_context(|| format!("failed to remove path `{}`", path.display()))?;
@@ -1854,6 +2009,80 @@ mod tests {
         assert!(!abandoned.exists());
         assert!(reversible.join("payload").is_file());
         assert!(legacy.join("payload").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_app_copies_are_cleaned_on_drop_and_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let install_root = root.path().join("managed");
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        write_skill(&source, "Dev Skill", "readonly source");
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let staged = super::stage_app_skill_folder(
+            &source,
+            &install_root,
+            &Default::default(),
+            8 * 1024,
+            20,
+            || false,
+        )
+        .unwrap();
+        let staged_root = staged.source_dir().parent().unwrap().to_owned();
+        assert_eq!(
+            fs::metadata(staged.source_dir())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let target = install_root.join("missing-slot").join("skill");
+            let error =
+                super::publish_staged_skill(staged.source_dir(), &target, true).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            assert!(staged.source_dir().join("SKILL.md").is_file());
+            assert_eq!(
+                fs::metadata(staged.source_dir())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o555
+            );
+        }
+
+        let abandoned = tempfile::Builder::new()
+            .prefix(super::APP_SKILL_COPY_PREFIX)
+            .rand_bytes(super::SKILL_COPY_SUFFIX_BYTES)
+            .tempdir_in(install_root.join(".staging"))
+            .unwrap()
+            .keep();
+        let copied = abandoned.join("skill");
+        fs::create_dir(&copied).unwrap();
+        fs::copy(source.join("SKILL.md"), copied.join("SKILL.md")).unwrap();
+        fs::set_permissions(&copied, fs::Permissions::from_mode(0o555)).unwrap();
+
+        super::recover_abandoned_skill_copies(&install_root).unwrap();
+        assert!(copied.exists(), "a live shared lease fences recovery");
+
+        drop(staged);
+        assert!(!staged_root.exists());
+        super::recover_abandoned_skill_copies(&install_root).unwrap();
+        assert!(!abandoned.exists());
+        assert_eq!(
+            fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        assert!(source.join("SKILL.md").is_file());
+        fs::set_permissions(source, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]

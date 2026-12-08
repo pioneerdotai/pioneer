@@ -1,8 +1,6 @@
 use super::super::upload::MaterializedSkillSource;
 use super::*;
-use crate::message::apps::storage::{
-    AppInstallAdmission, AppStorage, DiskReservation, DiskWritePending, wait_for_disk,
-};
+use crate::message::apps::storage::{AppInstallAdmission, AppStorage};
 use pioneer_crud::PluginOwnershipWrite;
 
 /// Internal source contract. Package members are host-owned, already staged
@@ -52,26 +50,6 @@ impl PreparedInstallSource {
                 ..
             }
         )
-    }
-
-    pub(super) fn commit(
-        &self,
-        storage: &AppStorage,
-        request: pioneer_skills::CommitPreparedSkillRequest,
-    ) -> (
-        Result<pioneer_skills::InstallSkillResult>,
-        Option<DiskReservation>,
-    ) {
-        let mut lock_space = None;
-        let result = if self.is_app_member() {
-            pioneer_skills::commit_prepared_skill_admitted(request, |path, bytes| {
-                lock_space = Some(AppSkillLockWrite.reserve(storage, path, bytes)?);
-                Ok(())
-            })
-        } else {
-            pioneer_skills::commit_prepared_skill(request)
-        };
-        (result, lock_space)
     }
 
     pub fn uploaded(&self) -> Option<&MaterializedSkillSource> {
@@ -128,7 +106,6 @@ impl MessageProcessor {
         context: &SkillsRuntimeContext,
         source_kind: SkillSourceKind,
         request_id: &RequestId,
-        disk_deadline: tokio::time::Instant,
     ) -> std::result::Result<PreparedInstallSource, JsonRpcErrorResponse> {
         let invalid = || {
             skills_error(
@@ -231,31 +208,9 @@ impl MessageProcessor {
                     .package_delivery_context()
                     .limits_for_package(parent.kind);
                 let app = parent.kind == pioneer_protocol::PackageKind::App;
-                let disk = if app {
-                    if app_install.is_none() {
-                        return Err(invalid());
-                    }
-                    let stage = location.install_root.join(".staging");
-                    let byte_limit = policy.security.max_install_archive_bytes.max(1);
-                    Some(
-                        wait_for_disk(disk_deadline, || {
-                            let storage = self.app_storage.clone();
-                            let stage = stage.clone();
-                            async move {
-                                crate::message::package_delivery::prepare(move || {
-                                    storage.reserve_skill_stage(&stage, byte_limit, package_limits)
-                                })
-                                .await?
-                            }
-                        })
-                        .await
-                        .map_err(|error| {
-                            app_skill_capacity_error(request_id, &error).unwrap_or_else(invalid)
-                        })?,
-                    )
-                } else {
-                    None
-                };
+                if app && app_install.is_none() {
+                    return Err(invalid());
+                }
                 crate::message::package_delivery::prepare_cancellable(
                     move |cancellation| -> Result<PreparedInstallSource> {
                         let mut cleanup =
@@ -285,9 +240,6 @@ impl MessageProcessor {
                         };
                         let source_dir = staged.source_dir().to_owned();
                         cleanup.own_skill_copy(staged);
-                        // The staged files now count in filesystem free space.
-                        // Native commit renames them and reserves its lockfile separately.
-                        drop(disk);
                         let prepared = PreparedInstallSource::Package {
                             source_dir,
                             _cleanup: cleanup,
@@ -322,7 +274,11 @@ impl MessageProcessor {
                 )
                 .await
                 .map_err(|error| {
-                    app_skill_capacity_error(request_id, &error).unwrap_or_else(invalid)
+                    if app {
+                        app_skill_capacity_error(request_id, &error).unwrap_or_else(invalid)
+                    } else {
+                        invalid()
+                    }
                 })
             }
         }
@@ -333,23 +289,10 @@ pub(super) fn app_skill_capacity_error(
     request: &RequestId,
     error: &anyhow::Error,
 ) -> Option<JsonRpcErrorResponse> {
-    let diagnostic = AppStorage::capacity_error(&error.to_string())?;
+    let diagnostic = AppStorage::disk_error(error)?;
     Some(JsonRpcErrorResponse::new(
         Some(request.clone()),
         INVALID_REQUEST_CODE,
         diagnostic,
     ))
-}
-
-/// Wait only for a pre-write admission failure, after the caller has released
-/// the native Skill and upload locks. Native publication is never replayed.
-pub(super) async fn wait_for_skill_disk(
-    request: &RequestId,
-    pending: DiskWritePending,
-    deadline: tokio::time::Instant,
-) -> std::result::Result<(), JsonRpcErrorResponse> {
-    pending
-        .wait(deadline)
-        .await
-        .map_err(|_| super::super::super::packages::plugin_error(request, "apps.install_busy"))
 }

@@ -20,6 +20,7 @@ const MCP_ERROR_INTERNAL: &str = "mcp.internal_error";
 
 mod details;
 mod install;
+pub(super) use install::{PackageMcpOAuth, remap_owned_secret_refs};
 mod list;
 pub(in crate::message) use list::mcp_installation_is_disclosed;
 mod oauth;
@@ -195,7 +196,7 @@ fn to_protocol_validation(
     }
 }
 
-fn installation_record_from_domain(
+pub(super) fn installation_record_from_domain(
     installation: &McpServerInstallation,
 ) -> Result<McpServerInstallationRecord> {
     Ok(McpServerInstallationRecord {

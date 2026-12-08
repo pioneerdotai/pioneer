@@ -1,5 +1,6 @@
 //! Host-side capacity measurements used to admit a new installed App VM.
 use super::storage::MIB;
+const HOST_MEMORY: u64 = 2 * 1024 * MIB;
 const BOOT_OVERHEAD: u64 = 128 * MIB;
 const MEMORY_CAPACITY_UNAVAILABLE: &str = "apps.waiting_for_memory_capacity";
 pub(super) const MEMORY_HIERARCHY_UNAVAILABLE: &str = "apps.memory_cgroup_hierarchy_unavailable";
@@ -32,12 +33,12 @@ pub(super) fn admit_for_memory(
     }
     #[cfg(target_os = "linux")]
     let memory = linux_memory_limit()?.map_or(memory, |limit| memory.min(limit));
-    let budget = memory / 2;
+    let budget = memory.saturating_sub(HOST_MEMORY);
     let cpu_count = std::thread::available_parallelism().map_or(1, |count| count.get());
     // msb_krun_vmm rejects boot geometry above MAX_SUPPORTED_VCPUS.
     let limits = SandboxLimits {
-        memory_mib: u32::try_from(budget / 2 / MIB).unwrap_or(u32::MAX),
-        cpus: (cpu_count / 4).clamp(1, 64) as u8,
+        memory_mib: u32::try_from(memory / 4 / MIB).unwrap_or(u32::MAX),
+        cpus: cpu_count.clamp(1, 64) as u8,
     };
     let used = vm_memory(registry, charges);
     if limits.memory_mib == 0 || used.saturating_add(limits.launch_memory()) > budget {
@@ -217,7 +218,7 @@ fn cgroup_v2_memory_limit(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn mountinfo_path(mut field: &[u8]) -> Option<std::path::PathBuf> {
+fn mountinfo_path(mut field: &[u8]) -> Option<std::path::PathBuf> {
     use std::{ffi::OsString, os::unix::ffi::OsStringExt};
 
     // Mountinfo paths escape whitespace and backslashes. Superblock option
