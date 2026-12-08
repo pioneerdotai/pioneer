@@ -34,8 +34,8 @@ pub(crate) fn open(
     workspace_id: String,
     thread_id: String,
     cx: &mut App,
-) -> Option<FloatingChatWindow> {
-    open_window(workspace_id, Some(thread_id), None, None, false, cx).ok()
+) -> Result<Task<Result<FloatingChatWindow, &'static str>>, &'static str> {
+    open_window(workspace_id, Some(thread_id), None, None, false, cx)
 }
 
 pub(crate) fn open_from_app(
@@ -43,9 +43,9 @@ pub(crate) fn open_from_app(
     thread_id: Option<String>,
     authorization: u64,
     exact_read: bool,
-    windows: &mut Vec<FloatingChatWindow>,
+    windows: &[FloatingChatWindow],
     cx: &mut App,
-) -> Result<(), &'static str> {
+) -> Result<Task<Result<Option<FloatingChatWindow>, &'static str>>, &'static str> {
     if thread_id.is_none()
         && let Some((chat, entity)) = windows
             .iter()
@@ -55,7 +55,7 @@ pub(crate) fn open_from_app(
                 (view.close_task.is_none(), view.last_active)
             })
     {
-        return chat
+        let result = chat
             .handle
             .update(cx, |_, window, cx| {
                 entity.update(cx, |view, cx| {
@@ -65,17 +65,18 @@ pub(crate) fn open_from_app(
                 Ok(())
             })
             .map_err(|_| "host.floating_thread_unavailable")?;
+        return Ok(Task::ready(result.map(|()| None)));
     }
 
-    windows.push(open_window(
+    let opening = open_window(
         source.workspace_id.clone(),
         thread_id,
         Some(PendingAppContext::new(source)),
         Some(authorization),
         exact_read,
         cx,
-    )?);
-    Ok(())
+    )?;
+    Ok(cx.spawn(async move |_| opening.await.map(Some)))
 }
 
 fn open_window(
@@ -85,7 +86,7 @@ fn open_window(
     expected_authorization: Option<u64>,
     exact_read: bool,
     cx: &mut App,
-) -> Result<FloatingChatWindow, &'static str> {
+) -> Result<Task<Result<FloatingChatWindow, &'static str>>, &'static str> {
     let runtime = cx.global::<crate::client_runtime::DesktopRuntimeCoordinator>();
     let client = runtime.core();
     let registrar = runtime.registrar();
@@ -106,7 +107,7 @@ fn open_window(
         return Err("host.thread_unavailable");
     }
     let bounds = Bounds::centered(None, size(px(740.), px(640.)), cx);
-    let (handle, view) = gpui_kit::open_window(
+    let opening = gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(420.), px(380.))),
@@ -114,40 +115,46 @@ fn open_window(
         },
         cx,
         |window, cx| cx.new(|cx| FloatingChat::new(client, registrar, window, cx)),
-    )
-    .map_err(|_| "host.floating_thread_unavailable")?;
-    handle
-        .update(cx, |_, window, cx| {
-            view.update(cx, |view, cx| {
-                view.synchronize(window, cx);
-                if view.workspace.as_deref() != Some(workspace_id.as_str())
-                    || view.authorization != authorization
-                {
-                    window.remove_window();
-                    return Err("host.app_view_unavailable");
-                }
-                view.set_app_context(pending_app_context, window, cx);
-                if let Some(thread_id) = thread_id {
-                    if exact_read {
-                        view.select_thread(thread_id, window, cx);
-                    } else {
-                        view.open_listed_thread(&thread_id, window, cx);
-                    }
-                    if view.thread.is_none() {
-                        window.remove_window();
-                        return Err("host.thread_unavailable");
-                    }
-                } else {
-                    view.show_sidebar(window, cx);
-                }
-                Ok(())
+    );
+    Ok(cx.spawn(async move |cx| {
+        let (handle, view) = opening
+            .await
+            .map_err(|_| "host.floating_thread_unavailable")?;
+        cx.update(|cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |view, cx| {
+                        view.synchronize(window, cx);
+                        if view.workspace.as_deref() != Some(workspace_id.as_str())
+                            || view.authorization != authorization
+                        {
+                            window.remove_window();
+                            return Err("host.app_view_unavailable");
+                        }
+                        view.set_app_context(pending_app_context, window, cx);
+                        if let Some(thread_id) = thread_id {
+                            if exact_read {
+                                view.select_thread(thread_id, window, cx);
+                            } else {
+                                view.open_listed_thread(&thread_id, window, cx);
+                            }
+                            if view.thread.is_none() {
+                                window.remove_window();
+                                return Err("host.thread_unavailable");
+                            }
+                        } else {
+                            view.show_sidebar(window, cx);
+                        }
+                        Ok(())
+                    })
+                })
+                .map_err(|_| "host.floating_thread_unavailable")??;
+            Ok(FloatingChatWindow {
+                handle,
+                view: view.downgrade(),
             })
         })
-        .map_err(|_| "host.floating_thread_unavailable")??;
-    Ok(FloatingChatWindow {
-        handle,
-        view: view.downgrade(),
-    })
+    }))
 }
 
 fn tree_is_ready(tree: &pioneer_client::workspaces::directory::ThreadTreePublication) -> bool {

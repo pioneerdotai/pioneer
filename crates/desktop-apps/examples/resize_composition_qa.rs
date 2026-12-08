@@ -57,7 +57,7 @@ impl Render for Fixture {
 fn main() {
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
         gpui_kit::init(cx);
-        gpui_kit::open_window(WindowOptions {
+        let opening = gpui_kit::open_window(WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(50.),px(60.)),size(px(1285.),px(816.))))),
             ..Default::default()
         },cx,|window,cx| {
@@ -70,7 +70,10 @@ fn main() {
                 cx.new(|_|view)
             }).collect();
             cx.new(|_|Fixture { views })
-        }).unwrap();
-        cx.activate(true);
+        });
+        cx.spawn(async move |cx| {
+            opening.await.expect("open resize composition QA window");
+            cx.update(|cx| cx.activate(true));
+        }).detach();
     });
 }

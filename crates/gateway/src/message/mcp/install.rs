@@ -122,7 +122,7 @@ impl MessageProcessor {
 
     /// Publish this member's change. The package lifecycle reloads the
     /// workspace after all members have been applied.
-    pub(crate) async fn install_package_mcp_plan(
+    pub(in crate::message) async fn install_package_mcp_plan(
         &self,
         request_context: &RequestContext,
         request_id: RequestId,

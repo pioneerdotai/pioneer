@@ -79,13 +79,14 @@ fn policy_refresh_keeps_members_dialog_open_before_and_after_result(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn desktop_window_constructs_gateway_views_before_first_frame(cx: &mut TestAppContext) {
+async fn desktop_window_constructs_gateway_views_before_first_frame(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     cx.update(crate::client_runtime::DesktopRuntimeCoordinator::install_for_test);
     let (handle, desktop) = crate::client_runtime::DesktopRuntimeCoordinator::open_window(
         Default::default(),
         &mut cx.to_async(),
     )
+    .await
     .unwrap();
     handle
         .update(cx, |root, window, cx| {
@@ -113,16 +114,18 @@ impl Render for FocusOwner {
 }
 
 #[gpui_kit::test]
-fn root_nested_overlays_restore_the_retained_trigger(cx: &mut TestAppContext) {
+async fn root_nested_overlays_restore_the_retained_trigger(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let (handle, owner) = cx.update(|cx| {
-        gpui_kit::open_window(Default::default(), cx, |_, cx| {
-            cx.new(|cx| FocusOwner {
-                focus: cx.focus_handle(),
+    let (handle, owner) = cx
+        .update(|cx| {
+            gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                cx.new(|cx| FocusOwner {
+                    focus: cx.focus_handle(),
+                })
             })
         })
-        .unwrap()
-    });
+        .await
+        .unwrap();
     handle
         .update(cx, |_, window, cx| {
             let focus = owner.read(cx).focus.clone();

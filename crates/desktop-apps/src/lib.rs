@@ -29,8 +29,9 @@ pub struct AppThreadRequest {
     pub placement: AppPlacement,
 }
 
+type AppThreadOpen = Task<Result<(), &'static str>>;
 type AppThreadOpener =
-    Box<dyn Fn(AppThreadRequest, &mut Window, &mut App) -> Result<(), &'static str>>;
+    Box<dyn Fn(AppThreadRequest, &mut Window, &mut App) -> Result<AppThreadOpen, &'static str>>;
 
 pub struct AppView {
     open_thread: AppThreadOpener,
@@ -311,10 +312,21 @@ impl AppView {
                         cx,
                     )
                 })();
-                if let (Some(view), Some(publication)) = (&self.webview, &self.publication) {
-                    let response = request.floating_thread_response(publication.direct(), result);
-                    let _ = view.read(cx).evaluate_script(&response);
-                }
+                let opening = result.unwrap_or_else(|error| Task::ready(Err(error)));
+                cx.spawn(async move |owner, cx| {
+                    let result = opening.await;
+                    let _ = owner.update(cx, |view, cx| {
+                        if request.is_current(&view.document_binding.lock().unwrap())
+                            && let (Some(webview), Some(publication)) =
+                                (&view.webview, &view.publication)
+                        {
+                            let response =
+                                request.floating_thread_response(publication.direct(), result);
+                            let _ = webview.read(cx).evaluate_script(&response);
+                        }
+                    });
+                })
+                .detach();
                 return;
             }
             view_bridge::Command::SetPlacement(placement) => self.place(*placement, cx),

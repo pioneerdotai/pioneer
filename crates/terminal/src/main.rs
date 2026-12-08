@@ -176,7 +176,8 @@ fn main() -> Result<()> {
                     // Wrap in TerminalApp to handle font size shortcuts
                     cx.new(|_cx| TerminalApp::new(terminal))
                 },
-            )?;
+            )
+            .await?;
 
             Ok::<_, anyhow::Error>(())
         })

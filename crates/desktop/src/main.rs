@@ -136,7 +136,7 @@ fn main() {
         return;
     }
     // The client and LiveKit dependency graph enables both rustls providers.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     std::hint::black_box(&PIONEER_BUILD_SECTION);
     let _ = pioneer_observability::identity::configure_build(include_str!(concat!(
         env!("OUT_DIR"),
@@ -297,6 +297,7 @@ fn main() {
 
             let (window_handle, desktop) =
                 client_runtime::DesktopRuntimeCoordinator::open_window(window_options, cx)
+                    .await
                     .context(t!("errors.window.open_failed").to_string())?;
             window_stage.succeed();
             cx.update(|cx| {

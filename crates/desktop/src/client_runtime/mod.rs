@@ -28,30 +28,32 @@ pub(crate) struct DesktopRuntimeCoordinator {
 impl Global for DesktopRuntimeCoordinator {}
 
 impl DesktopRuntimeCoordinator {
-    pub(crate) fn open_window(
+    pub(crate) async fn open_window(
         options: gpui_kit::WindowOptions,
         cx: &mut gpui_kit::AsyncApp,
     ) -> anyhow::Result<(
         gpui_kit::AnyWindowHandle,
         gpui_kit::WeakEntity<crate::desktop_shell::DesktopShellView>,
     )> {
-        let (handle, desktop) = cx.update(|cx| {
-            gpui_kit::open_window(options, cx, |window, cx| {
-                Self::install(cx);
-                let registrar = cx.global::<Self>().registrar();
-                let navigation =
-                    crate::desktop_navigation::DesktopNavigationStore::new(registrar.as_ref());
-                Self::deliver_pending(cx);
-                let layout = cx.new(|cx| crate::shell_state::ShellStateStore::new(window, cx));
-                let shell = cx.new(|cx| {
-                    crate::desktop_shell::DesktopShellView::new(navigation, layout, window, cx)
-                });
-                if let Some(updater) = Self::desktop_update(cx) {
-                    updater.update(cx, DesktopUpdateRuntime::start);
-                }
-                shell
+        let (handle, desktop) = cx
+            .update(|cx| {
+                gpui_kit::open_window(options, cx, |window, cx| {
+                    Self::install(cx);
+                    let registrar = cx.global::<Self>().registrar();
+                    let navigation =
+                        crate::desktop_navigation::DesktopNavigationStore::new(registrar.as_ref());
+                    Self::deliver_pending(cx);
+                    let layout = cx.new(|cx| crate::shell_state::ShellStateStore::new(window, cx));
+                    let shell = cx.new(|cx| {
+                        crate::desktop_shell::DesktopShellView::new(navigation, layout, window, cx)
+                    });
+                    if let Some(updater) = Self::desktop_update(cx) {
+                        updater.update(cx, DesktopUpdateRuntime::start);
+                    }
+                    shell
+                })
             })
-        })?;
+            .await?;
         cx.update(|cx| {
             if cx.platform_info().is_mac() {
                 crate::menu::refresh_system_menus(cx);
@@ -290,7 +292,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn system_menu_update_action_reaches_app_updater_without_a_focused_sidebar(
+    async fn system_menu_update_action_reaches_app_updater_without_a_focused_sidebar(
         cx: &mut TestAppContext,
     ) {
         struct StandaloneWindow;
@@ -323,14 +325,14 @@ mod tests {
         app.run_until_parked();
         assert_eq!(port.0.load(Ordering::Relaxed), 0);
 
-        let window = app.update(|cx| {
-            let window = cx
-                .open_window(Default::default(), |_, cx| cx.new(|_| StandaloneWindow))
-                .unwrap();
+        let window = app
+            .update(|cx| cx.open_window(Default::default(), |_, cx| cx.new(|_| StandaloneWindow)))
+            .await
+            .unwrap();
+        app.update(|cx| {
             crate::menu::refresh_system_menus(cx);
             assert!(menu_has_update_action(cx));
             cx.dispatch_action(&crate::menu::CheckForUpdates);
-            window
         });
         app.run_until_parked();
         assert_eq!(port.0.load(Ordering::Relaxed), 1);

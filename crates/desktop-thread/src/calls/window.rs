@@ -107,6 +107,11 @@ fn show_call_window(owner: Entity<Calls>, cx: &mut App) {
         return;
     }
 
+    if owner.read(cx).window_opening {
+        return;
+    }
+    owner.update(cx, |owner, _| owner.window_opening = true);
+
     let window_owner = owner.clone();
     let bounds = Bounds::centered(None, size(px(800.), px(540.)), cx);
     let result = gpui_kit::open_window(
@@ -189,13 +194,18 @@ fn show_call_window(owner: Entity<Calls>, cx: &mut App) {
             })
         },
     );
-    owner.update(cx, move |owner, cx| {
-        match result {
-            Ok((handle, _)) => owner.window = Some(handle),
-            Err(_) => owner.failed = true,
-        }
-        cx.notify();
-    });
+    cx.spawn(async move |cx| {
+        let result = result.await;
+        owner.update(cx, |owner, cx| {
+            owner.window_opening = false;
+            match result {
+                Ok((handle, _)) => owner.window = Some(handle),
+                Err(_) => owner.failed = true,
+            }
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 struct Texture {

@@ -69,7 +69,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.5.0"
+version = "1.6.0"
 edition = "2024"
 license = "MIT"
 authors = ["Pioneer Contributors"]
@@ -167,7 +167,7 @@ axum = { version = "0.8.9", features = ["ws"] }
 tokio = { version = "1.54", features = ["full"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["full"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 
 # Tracing
 log = "0.4"

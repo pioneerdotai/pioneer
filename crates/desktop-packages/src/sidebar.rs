@@ -106,7 +106,7 @@ impl Render for PluginsSidebar {
                         busy || view.applying_update.is_some(),
                         cx,
                     )
-                    .on_click(move |_, window, cx| {
+                    .on_click(move |_, _, cx| {
                         let _ = update_owner.update(cx, |view, cx| {
                             view.pick_source(
                                 if view.kind == pioneer_client::plugins::PackageKind::App {

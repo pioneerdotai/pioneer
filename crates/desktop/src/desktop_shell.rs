@@ -321,8 +321,15 @@ impl DesktopShellView {
                 let windows = cx.windows();
                 view.floating_chats
                     .retain(|chat| windows.contains(&chat.handle));
-                if let Some(chat) = crate::floating_chat::open(workspace_id, thread_id, cx) {
-                    view.floating_chats.push(chat);
+                if let Ok(opening) = crate::floating_chat::open(workspace_id, thread_id, cx) {
+                    cx.spawn(async move |shell, cx| {
+                        if let Ok(chat) = opening.await {
+                            cx.update(|cx| {
+                                let _ = Self::retain_floating_chat(&shell, chat, None, cx);
+                            });
+                        }
+                    })
+                    .detach();
                 }
             });
         });
@@ -870,7 +877,7 @@ impl DesktopShellView {
         request: AppThreadRequest,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Task<Result<(), &'static str>>, &'static str> {
         if self.close_task.is_some()
             || self.app_view.as_ref().map(Entity::entity_id) != Some(request.view_id)
         {
@@ -884,21 +891,57 @@ impl DesktopShellView {
         {
             crate::client_runtime::DesktopRuntimeCoordinator::deliver_pending(cx);
             if self.navigation.is_visible(MainRoute::Threads) {
-                return self.attach_to_main_thread(request, window, cx);
+                return self
+                    .attach_to_main_thread(request, window, cx)
+                    .map(|()| Task::ready(Ok(())));
             }
         }
 
         let windows = cx.windows();
         self.floating_chats
             .retain(|chat| windows.contains(&chat.handle));
-        crate::floating_chat::open_from_app(
+        let view_id = request.view_id;
+        let opening = crate::floating_chat::open_from_app(
             request.source,
             request.thread_id,
             request.authorization,
             request.exact_read,
-            &mut self.floating_chats,
+            &self.floating_chats,
             cx,
-        )
+        )?;
+        Ok(cx.spawn(async move |shell, cx| {
+            if let Some(chat) = opening.await? {
+                cx.update(|cx| Self::retain_floating_chat(&shell, chat, Some(view_id), cx))?;
+            }
+            Ok(())
+        }))
+    }
+
+    fn retain_floating_chat(
+        shell: &WeakEntity<Self>,
+        chat: crate::floating_chat::FloatingChatWindow,
+        app_view: Option<EntityId>,
+        cx: &mut App,
+    ) -> Result<(), &'static str> {
+        let handle = chat.handle;
+        let retained = shell
+            .update(cx, |view, _| {
+                if view.close_task.is_some()
+                    || app_view
+                        .is_some_and(|id| view.app_view.as_ref().map(Entity::entity_id) != Some(id))
+                {
+                    return false;
+                }
+                view.floating_chats.push(chat);
+                true
+            })
+            .unwrap_or(false);
+        if retained {
+            Ok(())
+        } else {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            Err("host.app_view_unavailable")
+        }
     }
 
     fn attach_to_main_thread(
