@@ -204,6 +204,7 @@ pub(crate) async fn replace_retained_mcp(
             server_name: record.name.clone(),
             raw_tool_name: None,
             callable_name: None,
+            catalog_version: None,
             action: "install".into(),
             decision: "allowed".into(),
             reason_code: None,
