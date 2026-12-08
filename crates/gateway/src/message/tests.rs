@@ -76032,12 +76032,18 @@ async fn turn_start_materializes_mcp_tool_bindings_and_executes_tool() {
                     .await
                     .expect("MCP catalog lookup should succeed")
                     .is_some()
+                && processor
+                    .mcp_service
+                    .runtime_snapshot("workspace", &workspace_id)
+                    .await
+                    .get(server_id)
+                    .is_some_and(|snapshot| snapshot.state == pioneer_mcp::McpRuntimeState::Ready)
             {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() <= deadline,
-                "MCP fake server catalog should be persisted"
+                "MCP fake server should publish its catalog and become ready"
             );
             sleep(Duration::from_millis(50)).await;
         }

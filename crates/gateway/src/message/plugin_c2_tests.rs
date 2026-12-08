@@ -3950,6 +3950,12 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     assert_eq!(rejected.error.message, "apps.registry_installation_changed");
     publisher_changed.store(false, Ordering::SeqCst);
     let retained_http = tool("sheets-http").await.unwrap();
+    let retained_refs: Vec<pioneer_mcp::McpSecretRef> =
+        serde_json::from_str(&retained_http.secret_refs_json).unwrap();
+    let retained_second_ref = retained_refs
+        .iter()
+        .find(|reference| reference.name == "x-sheets-second")
+        .unwrap();
     secrets
         .fail_retained_replacement_write
         .store(true, Ordering::SeqCst);
@@ -3972,7 +3978,7 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         harness
             .processor
             .gateway_secrets
-            .get_mcp_secret(&second_ref)
+            .get_mcp_secret(&retained_second_ref.ref_id)
             .unwrap()
             .as_deref(),
         Some("new-second-value")
