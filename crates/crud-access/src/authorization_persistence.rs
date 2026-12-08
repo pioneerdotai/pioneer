@@ -802,6 +802,7 @@ mod tests {
             is_current: Set(true),
             created_at: Set(now),
             updated_at: Set(now),
+            ..Default::default()
         }
         .insert(&database)
         .await

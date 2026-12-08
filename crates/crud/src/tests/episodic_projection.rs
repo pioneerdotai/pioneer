@@ -878,6 +878,7 @@ async fn episodic_requeue_source_fixture() -> (
         is_current: Set(false),
         created_at: Set(now),
         updated_at: Set(now),
+        ..Default::default()
     })
     .exec(&store.connection)
     .await

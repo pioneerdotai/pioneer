@@ -176,6 +176,7 @@ async fn native_optional_delivery_preserves_scoped_routes_and_cancels_queued_cla
         is_current: Set(false),
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
+        ..Default::default()
     })
     .exec(&interactive.connection)
     .await

@@ -800,6 +800,7 @@ async fn concurrent_interactive_and_maintenance_publication_cannot_share_child()
         is_current: Set(false),
         created_at: Set(unix_to_datetime(1)),
         updated_at: Set(unix_to_datetime(1)),
+        ..Default::default()
     })
     .exec(&db)
     .await
@@ -2079,6 +2080,7 @@ async fn app_slug_is_workspace_scoped_and_failed_reservation_leaves_no_orphan_pa
                             is_current: Set(false),
                             created_at: Set(unix_to_datetime(1)),
                             updated_at: Set(unix_to_datetime(1)),
+                            ..Default::default()
                         },
                     )
                     .exec(&store.connection)
@@ -2397,6 +2399,7 @@ async fn postgres_store_with_workspace(
         is_current: Set(true),
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
+        ..Default::default()
     })
     .exec(&tx)
     .await

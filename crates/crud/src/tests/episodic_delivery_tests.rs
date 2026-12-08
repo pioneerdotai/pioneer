@@ -29,6 +29,7 @@ async fn episodic_pending_delivery_survives_real_receipt_cleanup_and_reopen() {
         is_current: Set(false),
         created_at: Set(unix_to_datetime(NOW)),
         updated_at: Set(unix_to_datetime(NOW)),
+        ..Default::default()
     })
     .exec(&store.connection)
     .await

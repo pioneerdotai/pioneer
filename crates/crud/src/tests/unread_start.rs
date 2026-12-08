@@ -389,6 +389,7 @@ async fn grants_regrants_and_visibility_use_actual_access_not_first_open() {
             is_current: Set(false),
             created_at: Set(unix_to_datetime(f.next())),
             updated_at: Set(unix_to_datetime(f.next())),
+            ..Default::default()
         })
         .exec(&f.store.connection)
         .await

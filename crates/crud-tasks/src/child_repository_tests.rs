@@ -15,6 +15,7 @@ async fn postgres_store_with_workspace(
         is_current: sea_orm::Set(false),
         created_at: sea_orm::Set(timestamp),
         updated_at: sea_orm::Set(timestamp),
+        ..Default::default()
     })
     .exec(writer)
     .await

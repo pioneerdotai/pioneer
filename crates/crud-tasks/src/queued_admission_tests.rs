@@ -84,6 +84,7 @@ async fn postgres_store_with_workspace(
         is_current: Set(true),
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
+        ..Default::default()
     })
     .exec(&tx)
     .await

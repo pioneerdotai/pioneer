@@ -41,6 +41,7 @@ async fn seed_workspace(db: &impl ConnectionTrait, id: &str) {
         is_current: Set(false),
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
+        ..Default::default()
     })
     .exec(db)
     .await

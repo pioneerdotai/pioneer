@@ -150,6 +150,7 @@ mod tests {
                 is_current: Set(false),
                 created_at: Set(now),
                 updated_at: Set(now),
+                ..Default::default()
             })
             .exec(&store.database_connection())
             .await

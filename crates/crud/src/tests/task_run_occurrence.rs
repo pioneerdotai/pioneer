@@ -747,6 +747,7 @@ async fn populate_disk_pair(store: &CrudStore) -> String {
         is_current: Set(false),
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
+        ..Default::default()
     })
     .exec(&store.connection)
     .await

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use pioneer_entity::workspace;
 use sea_orm::entity::prelude::DateTimeWithTimeZone;
-use sea_orm::sea_query::{Alias, Expr, OnConflict, Query};
+use sea_orm::sea_query::{Expr, OnConflict, Query};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, Set,
@@ -24,21 +24,11 @@ pub struct WorkspaceWithRecentWindow {
     pub recent_window_hours: Option<i32>,
 }
 
-fn with_recent_window(
-    query: sea_orm::Select<workspace::Entity>,
-) -> sea_orm::Select<workspace::Entity> {
-    // The preference column is not part of the generated Entity yet.
-    query.column_as(
-        Expr::col((workspace::Entity, Alias::new("recent_window_hours"))),
-        "recent_window_hours",
-    )
-}
-
 pub async fn find_with_recent_window<C: ConnectionTrait>(
     db: &C,
     id: &str,
 ) -> Result<Option<WorkspaceWithRecentWindow>> {
-    with_recent_window(workspace::Entity::find_by_id(id))
+    workspace::Entity::find_by_id(id)
         .into_model::<WorkspaceWithRecentWindow>()
         .one(db)
         .await
@@ -48,7 +38,7 @@ pub async fn find_with_recent_window<C: ConnectionTrait>(
 pub async fn find_active_default<C: ConnectionTrait>(
     db: &C,
 ) -> Result<Option<WorkspaceWithRecentWindow>> {
-    with_recent_window(workspace::Entity::find())
+    workspace::Entity::find()
         .filter(workspace::Column::IsActive.eq(true))
         .order_by_desc(workspace::Column::IsCurrent)
         .order_by_asc(workspace::Column::CreatedAt)
@@ -200,16 +190,14 @@ pub async fn recent_window_overrides<C: ConnectionTrait>(
 ) -> Result<std::collections::HashMap<String, u16>> {
     let mut overrides = std::collections::HashMap::new();
     for batch in ids.chunks(128) {
-        let rows = with_recent_window(
-            workspace::Entity::find()
-                .select_only()
-                .column(workspace::Column::Id),
-        )
-        .filter(workspace::Column::Id.is_in(batch.iter().cloned()))
-        .into_tuple::<(String, Option<i32>)>()
-        .all(db)
-        .await
-        .context("read workspace recent window")?;
+        let rows = workspace::Entity::find()
+            .select_only()
+            .columns([workspace::Column::Id, workspace::Column::RecentWindowHours])
+            .filter(workspace::Column::Id.is_in(batch.iter().cloned()))
+            .into_tuple::<(String, Option<i32>)>()
+            .all(db)
+            .await
+            .context("read workspace recent window")?;
         for (id, hours) in rows {
             if let Some(hours) = hours {
                 overrides.insert(id, u16::try_from(hours)?);
@@ -226,13 +214,11 @@ pub async fn update_workspace_preferences<C: ConnectionTrait>(
     recent_window_hours: Option<i32>,
     now: DateTimeWithTimeZone,
 ) -> Result<Option<workspace::Model>> {
-    // Update::col_expr only accepts generated columns. This narrow typed
-    // SeaQuery update projects the new nullable setting without editing Entity.
     let mut update = Query::update();
     update
         .table(workspace::Entity)
         .value(workspace::Column::UpdatedAt, now)
-        .value(Alias::new("recent_window_hours"), recent_window_hours)
+        .value(workspace::Column::RecentWindowHours, recent_window_hours)
         .and_where(workspace::Column::Id.eq(id))
         .and_where(workspace::Column::IsActive.eq(true));
     if let Some(name) = name {

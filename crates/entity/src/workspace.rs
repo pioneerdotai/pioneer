@@ -15,6 +15,7 @@ pub struct Model {
     pub is_current: bool,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
+    pub recent_window_hours: Option<i32>,
     #[sea_orm(has_many)]
     pub actor_nickname_indices: HasMany<super::actor_nickname_index::Entity>,
     #[sea_orm(has_many)]

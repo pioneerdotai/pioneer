@@ -82,6 +82,7 @@ async fn app_workspace_rules_reapply_enforces_scope_and_preserves_installations(
                 is_current: Set(false),
                 created_at: Set(created),
                 updated_at: Set(created),
+                ..Default::default()
             }
             .insert(db)
             .await

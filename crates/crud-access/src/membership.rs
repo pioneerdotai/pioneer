@@ -313,15 +313,9 @@ pub async fn thread_activity_candidates<C: ConnectionTrait>(
     after: Option<&str>,
     ids: Option<&[String]>,
 ) -> Result<Vec<(String, Option<i64>)>> {
-    use sea_orm::sea_query::Alias;
-
     let mut query = visible_workspace_threads(workspace_id, principal_id)
         .select_only()
-        .column(thread::Column::Id)
-        .expr_as(
-            Expr::col((thread::Entity, Alias::new("last_activity_at"))),
-            "last_activity_at",
-        );
+        .columns([thread::Column::Id, thread::Column::LastActivityAt]);
     if let Some(after) = after {
         query = query.filter(thread::Column::Id.gt(after));
     }

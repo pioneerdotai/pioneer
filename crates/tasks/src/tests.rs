@@ -402,6 +402,7 @@ async fn seed_task_test_workspace(connection: &sea_orm::DatabaseConnection) {
         is_current: Set(true),
         created_at: Set(now.clone()),
         updated_at: Set(now),
+        ..Default::default()
     })
     .exec(connection)
     .await

@@ -1317,6 +1317,7 @@ async fn disk_fixture(store: &TaskOccurrenceRepository) -> TaskRun {
         is_current: Set(false),
         created_at: Set(unix_to_datetime(AT)),
         updated_at: Set(unix_to_datetime(AT)),
+        ..Default::default()
     })
     .exec(&store.connection)
     .await
