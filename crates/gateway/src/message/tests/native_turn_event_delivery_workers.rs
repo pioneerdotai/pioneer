@@ -668,6 +668,120 @@ async fn deadline_ignores_past_successors_behind_future_causal_head() {
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn permission_audit_ack_distinguishes_failed_and_deferred_projection() {
+    use pioneer_entity::{turn_event, turn_event_projection_state as projection};
+    use pioneer_protocol::{
+        TurnPermissionAuditDecision, TurnPermissionAuditEvent, TurnPermissionAuditEventKind,
+        TurnPermissionMode, TurnPermissionProfileSource,
+    };
+
+    // Unlike the delivery-worker fixture, this starts an authorized, in-progress turn.
+    let (processor, store, workspace) = setup_execution_window_terminal_turn(THREAD, TURN).await;
+    let db = store.database_connection();
+    let audit = TurnPermissionAuditEvent {
+        workspace_id: workspace,
+        thread_id: THREAD.into(),
+        turn_id: TURN.into(),
+        event_kind: TurnPermissionAuditEventKind::DecisionAllowed,
+        profile_mode: TurnPermissionMode::FullAccess,
+        profile_source: TurnPermissionProfileSource::Defaulted,
+        security_snapshot_id: None,
+        security_snapshot_version: None,
+        security_reason_code: None,
+        security_capability: None,
+        item_id: None,
+        tool_call_id: Some("first-call".into()),
+        tool_name: Some("task_wait".into()),
+        action_kind: None,
+        request_key: None,
+        decision: Some(TurnPermissionAuditDecision::Allow),
+        reason: None,
+        cached: false,
+    };
+    let successor = TurnPermissionAuditEvent {
+        tool_call_id: Some("second-call".into()),
+        ..audit.clone()
+    };
+
+    // Fail only projection completion, not canonical append or failure bookkeeping.
+    db.execute_unprepared(
+        "CREATE FUNCTION reject_audit_projection() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'fixture audit projection failed'; END;
+         $$;
+         CREATE TRIGGER reject_audit_projection BEFORE UPDATE OF status ON turn_event_projection_state
+         FOR EACH ROW WHEN (NEW.status = 'projected') EXECUTE FUNCTION reject_audit_projection();",
+    )
+    .await
+    .unwrap();
+    for attempt in ["first projection failure", "retry after projection failure"] {
+        let rejection = processor
+            .commit_durable_agent_event(AgentDurableEvent::TurnPermissionAudit {
+                event: audit.clone(),
+            })
+            .await
+            .expect_err(attempt);
+        assert_eq!(rejection.code(), "projection_failed", "{attempt}");
+    }
+    for _ in 0..2 {
+        processor
+            .commit_durable_agent_event(AgentDurableEvent::TurnPermissionAudit {
+                event: successor.clone(),
+            })
+            .await
+            .expect("a durable audit waiting for its predecessor must be acknowledged");
+    }
+
+    let audit_events = || {
+        turn_event::Entity::find()
+            .filter(turn_event::Column::TurnId.eq(TURN))
+            .filter(
+                turn_event::Column::EventType
+                    .eq(pioneer_protocol::constants::events::TURN_PERMISSION_AUDIT),
+            )
+            .order_by_asc(turn_event::Column::Sequence)
+    };
+    let events = audit_events().all(&db).await.unwrap();
+    assert_eq!(
+        events.len(),
+        2,
+        "one canonical record per audit despite retries"
+    );
+    assert_eq!(events[1].sequence, events[0].sequence + 1);
+    let receipt = |index: usize| projection::Entity::find_by_id(events[index].id.clone()).one(&db);
+    let first = receipt(0).await.unwrap().unwrap();
+    let second = receipt(1).await.unwrap().unwrap();
+    assert_eq!(first.status, "failed");
+    assert!(
+        first
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("fixture audit projection failed"))
+    );
+    assert_eq!(second.status, "pending");
+
+    db.execute_unprepared("DROP TRIGGER reject_audit_projection ON turn_event_projection_state")
+        .await
+        .unwrap();
+    let turn_ids = [TURN.to_owned()];
+    let now = std::cmp::max(first.next_run_at, second.next_run_at).timestamp() + 1;
+    for successor_status in ["pending", "projected"] {
+        let replay = store
+            .replay_turn_event_projection_frontier(now, 1, Some(&turn_ids), now)
+            .await
+            .unwrap();
+        assert_eq!(replay.projected, 1);
+        assert_eq!(replay.failed, 0);
+        assert_eq!(receipt(0).await.unwrap().unwrap().status, "projected");
+        assert_eq!(receipt(1).await.unwrap().unwrap().status, successor_status);
+    }
+    processor
+        .commit_durable_agent_event(AgentDurableEvent::TurnPermissionAudit { event: audit })
+        .await
+        .expect("the same audit must be acknowledged once replay has projected it");
+    assert_eq!(audit_events().all(&db).await.unwrap().len(), 2);
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn projection_deadline_tracks_healthy_watermark_successor_and_quarantine() {
     use pioneer_entity::{
         turn_event_projection_state as projection, turn_event_projection_stream_state as stream,
