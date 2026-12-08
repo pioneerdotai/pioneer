@@ -419,7 +419,8 @@ mod tests {
                 offset: 0,
                 len: 2,
                 received_bytes: 2,
-                next_offset: 2
+                next_offset: 2,
+                error: None,
             })
         ));
         assert!(!f.complete(1, start()));
@@ -433,7 +434,8 @@ mod tests {
                 offset: 0,
                 len: 2,
                 received_bytes: 2,
-                next_offset: 2
+                next_offset: 2,
+                error: None,
             })
         ));
         f.complete(
@@ -444,6 +446,7 @@ mod tests {
                 len: 1,
                 received_bytes: 3,
                 next_offset: 3,
+                error: None,
             }),
         );
         assert!(matches!(f.effect(), Some(UploadEffect::Finish(_))));
@@ -476,6 +479,7 @@ mod tests {
                 len: 2,
                 received_bytes: 2,
                 next_offset: 2,
+                error: None,
             }),
         );
         assert_eq!(f.publication.state, SkillUploadState::Failed);

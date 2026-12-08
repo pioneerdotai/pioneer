@@ -117,7 +117,23 @@ impl MessageProcessor {
             let _guard = lock
                 .try_lock_owned()
                 .map_err(|_| anyhow::anyhow!(pioneer_protocol::APPS_OPEN_ADMISSION_BUSY))?;
-            let parent = find_parent().await?;
+            let mut parent = find_parent().await?;
+            // Dev openings normally hold only App install admission. Recover
+            // this checkpoint under the same parent lock as Continue/Remove.
+            let _parent_guard = if development && parent.registry_cleanup_pending() {
+                let guard = self
+                    .plugin_mutation_lock(&params.app_id)
+                    .await
+                    .try_lock_owned()
+                    .map_err(|_| anyhow::anyhow!(pioneer_protocol::APPS_OPEN_ADMISSION_BUSY))?;
+                parent = find_parent().await?;
+                Some(guard)
+            } else {
+                None
+            };
+            if parent.registry_cleanup_pending() {
+                self.recover_app_skill_locks(&parent).await?;
+            }
             let manifest = pioneer_apps::AppManifest::parse(
                 parent
                     .app_manifest_json
@@ -136,6 +152,11 @@ impl MessageProcessor {
                 // worker finishes cleanup. Let this opening retry on its ticket.
                 if self.app_runtime.is_cleaning_up(&parent.id).await {
                     service.finish_pending_app(connection, &params.app_id, params.opening_id);
+                    if self.app_runtime.status(&parent.id).await.failure.as_deref()
+                        == Some("apps.disk_capacity")
+                    {
+                        anyhow::bail!("apps.disk_capacity");
+                    }
                     anyhow::bail!("apps.not_ready");
                 }
                 // Only a new opening may replace a failed execution. Polls
@@ -168,6 +189,9 @@ impl MessageProcessor {
             if execution_id.is_none() || (!development && attempt.is_none()) {
                 if matches!(status.state.as_str(), "failed" | "unavailable") {
                     service.finish_pending_app(connection, &params.app_id, params.opening_id);
+                    if status.failure.as_deref() == Some("apps.disk_capacity") {
+                        anyhow::bail!("apps.disk_capacity");
+                    }
                 } else if let Some(hold) = hold {
                     service
                         .retain_pending_app(
@@ -298,6 +322,10 @@ impl MessageProcessor {
                         serde_json::json!({"code": "apps.not_ready"})
                     },
                 );
+                self.send_error(context.connection_id(), response).await;
+            }
+            Err(error) if error.to_string() == "apps.disk_capacity" => {
+                let response = super::super::packages::plugin_error(&id, "apps.disk_capacity");
                 self.send_error(context.connection_id(), response).await;
             }
             Err(error) if error.to_string() == "apps.view_denied" => {

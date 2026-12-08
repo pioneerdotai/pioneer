@@ -2,11 +2,9 @@ use super::*;
 
 fn rollback_committed_install(
     install_result: &pioneer_skills::InstallSkillResult,
-    location: &SkillInstallLocation,
+    lock_path: &Path,
 ) {
-    if let Err(error) =
-        pioneer_skills::rollback_prepared_skill_commit(install_result, location.lock_path.as_path())
-    {
+    if let Err(error) = pioneer_skills::rollback_prepared_skill_commit(install_result, lock_path) {
         warn!(
             skill_id = %install_result.definition.identity.skill_id,
             error = %format!("{error:#}"),
@@ -168,9 +166,6 @@ impl MessageProcessor {
                 ));
             }
         };
-        let disk_deadline = request_context
-            .app_catalog_install_deadline()
-            .unwrap_or_else(|| self.agent_manager.control_operation_deadline());
         let materialized = self
             .materialize_install_source(
                 request_context,
@@ -179,7 +174,6 @@ impl MessageProcessor {
                 &context,
                 target_source_kind,
                 &request_id,
-                disk_deadline,
             )
             .await?;
 
@@ -256,7 +250,7 @@ impl MessageProcessor {
             ));
         };
         let now = now_timestamp_secs();
-        let (install_result, _lock_space, write_guard, upload_guard) = loop {
+        let (install_result, write_guard, upload_guard, candidate_lock) = {
             let upload_guard = match materialized.upload_id() {
                 Some(id) => Some(self.acquire_skill_upload_lock(id).await),
                 None => None,
@@ -278,26 +272,16 @@ impl MessageProcessor {
                 }
             }
             if let Err(error) = self
-                .ensure_skills_lock_for_write(
+                .ensure_skills_lock_v2_locked(
                     location.lock_path.as_path(),
                     target_source_kind,
                     workspace_id.as_str(),
-                    materialized.is_app_member().then_some(AppSkillLockWrite),
                 )
                 .await
             {
-                let error =
-                    match error.downcast::<crate::message::apps::storage::DiskWritePending>() {
-                        Ok(pending) => {
-                            drop(write_guard);
-                            drop(upload_guard);
-                            super::source::wait_for_skill_disk(&request_id, pending, disk_deadline)
-                                .await?;
-                            continue;
-                        }
-                        Err(error) => error,
-                    };
-                if let Some(response) = super::source::app_skill_capacity_error(&request_id, &error)
+                if materialized.is_app_member()
+                    && let Some(response) =
+                        super::source::app_skill_capacity_error(&request_id, &error)
                 {
                     return Err(response);
                 }
@@ -335,36 +319,44 @@ impl MessageProcessor {
                     json!({"skill_id": skill_id}),
                 ));
             }
-            let (committed, _lock_space) = materialized.commit(
-                &self.app_storage,
-                pioneer_skills::CommitPreparedSkillRequest {
-                    operation: pioneer_skills::InstallOperation::Install,
-                    prepared: prepared.clone(),
-                    install_root: location.install_root.clone(),
-                    lock_path: location.lock_path.clone(),
-                    previous: None,
-                    expected_previous_fingerprint: None,
-                    now_unix: now,
-                    policy: installer_policy(&context),
-                },
-            );
+            let candidate_lock = async {
+                match self.app_skill_update_root(materialized.ownership()).await? {
+                    Some(root) => {
+                        super::update::pending_skill_lock(&root, &location.lock_path, &skill_id)
+                    }
+                    None => Ok(location.lock_path.clone()),
+                }
+            }
+            .await
+            .map_err(|error| {
+                super::source::app_skill_capacity_error(&request_id, &error).unwrap_or_else(|| {
+                    super::super::super::packages::plugin_error(
+                        &request_id,
+                        "plugins.staging_failed",
+                    )
+                })
+            })?;
+            let commit = pioneer_skills::CommitPreparedSkillRequest {
+                operation: pioneer_skills::InstallOperation::Install,
+                prepared: prepared.clone(),
+                install_root: location.install_root.clone(),
+                lock_path: candidate_lock.clone(),
+                previous: None,
+                expected_previous_fingerprint: None,
+                now_unix: now,
+                policy: installer_policy(&context),
+            };
+            let committed = if materialized.is_app_member() {
+                pioneer_skills::commit_prepared_skill_admitted(commit, |_, _| Ok(()))
+            } else {
+                pioneer_skills::commit_prepared_skill(commit)
+            };
             let install_result = match committed {
                 Ok(result) => result,
                 Err(error) => {
-                    let error = match error
-                        .downcast::<crate::message::apps::storage::DiskWritePending>()
-                    {
-                        Ok(pending) => {
-                            drop(write_guard);
-                            drop(upload_guard);
-                            super::source::wait_for_skill_disk(&request_id, pending, disk_deadline)
-                                .await?;
-                            continue;
-                        }
-                        Err(error) => error,
-                    };
-                    if let Some(response) =
-                        super::source::app_skill_capacity_error(&request_id, &error)
+                    if materialized.is_app_member()
+                        && let Some(response) =
+                            super::source::app_skill_capacity_error(&request_id, &error)
                     {
                         return Err(response);
                     }
@@ -381,7 +373,19 @@ impl MessageProcessor {
                     ));
                 }
             };
-            break (install_result, _lock_space, write_guard, upload_guard);
+            if candidate_lock != location.lock_path
+                && let Err(error) = super::update::sync_app_skill_candidate(&candidate_lock)
+            {
+                rollback_committed_install(&install_result, &candidate_lock);
+                return Err(super::source::app_skill_capacity_error(&request_id, &error)
+                    .unwrap_or_else(|| {
+                        super::super::super::packages::plugin_error(
+                            &request_id,
+                            "plugins.staging_failed",
+                        )
+                    }));
+            }
+            (install_result, write_guard, upload_guard, candidate_lock)
         };
         let install_path = install_result.install_path.display().to_string();
         let installation_record = SkillInstallationRecord {
@@ -420,7 +424,7 @@ impl MessageProcessor {
             )
             .await;
         if !matches!(persisted, Ok(true)) {
-            rollback_committed_install(&install_result, &location);
+            rollback_committed_install(&install_result, &candidate_lock);
 
             let error = match persisted {
                 Ok(false) => anyhow::anyhow!(

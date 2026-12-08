@@ -49,7 +49,7 @@ pub use external_runtime_receipt::{
     remove_external_runtime_receipt_entry, upsert_external_runtime_receipt_entry,
     write_external_runtime_receipt_atomic,
 };
-pub use file_metadata::file_link_count;
+pub use file_metadata::{file_link_count, remove_owned_package_tree};
 pub use installer::{
     CommitPreparedSkillRequest, InstallOperation, InstallSkillRequest, InstallSkillResult,
     MaterializedSkillFacts, MaterializedSkillPreparation, PrepareMaterializedSkillRequest,
@@ -57,12 +57,12 @@ pub use installer::{
     ReversibleSkillRemovalBatch, ReversibleSkillRemovalTarget, SkillInstallerPolicy,
     StageReversibleSkillRemovalsRequest, StagedSkillFolder, UninstallSkillRequest,
     UninstallSkillResult, UpdateSkillRequest, canonical_skill_install_path, commit_prepared_skill,
-    commit_prepared_skill_admitted, finalize_prepared_skill_commit,
-    finalize_reversible_skill_removals, install_skill, prepare_materialized_skill,
-    recover_abandoned_skill_copies, rollback_prepared_skill_commit,
+    commit_prepared_skill_admitted, commit_prepared_skill_retained, ensure_managed_skill_slot,
+    finalize_prepared_skill_commit, finalize_reversible_skill_removals, install_skill,
+    prepare_materialized_skill, recover_abandoned_skill_copies, rollback_prepared_skill_commit,
     rollback_reversible_skill_removals, stage_app_skill_folder, stage_reversible_skill_removals,
     stage_skill_folder, uninstall_skill, uninstall_skill_admitted, uninstall_skill_reclaiming,
-    update_skill,
+    uninstall_skill_with_prepared_lock, update_skill,
 };
 pub use pioneer_protocol::SkillId;
 pub use policy::{
@@ -76,7 +76,8 @@ pub use prompt::{
 pub use provenance::{
     SkillLockConversionCandidate, SkillLockEntry, SkillsLock, ensure_skills_lock_v2,
     ensure_skills_lock_v2_admitted, find_lock_entry, read_skills_lock, remove_lock_entry,
-    upsert_lock_entry, write_skills_lock_atomic, write_skills_lock_atomic_tracked,
+    settle_app_skill_lock_patch, stage_app_skill_lock_patch, upsert_lock_entry,
+    write_skills_lock_atomic, write_skills_lock_atomic_tracked,
 };
 pub use resolver::{
     ExcludedSkill, ResolvedSkill, SkillExcludedReason, SkillExplicitRef, SkillResolutionInput,

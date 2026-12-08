@@ -73,7 +73,10 @@ pub fn process_text_payload(
     {
         let key = upload_ack_key(ack.upload_id.as_str(), ack.offset);
         if let Some(response_tx) = pending_upload_chunks.remove(&key) {
-            let _ = response_tx.send(Ok(ack.clone()));
+            let _ = response_tx.send(match &ack.error {
+                Some(error) => Err(error.clone()),
+                None => Ok(ack.clone()),
+            });
         }
     }
 

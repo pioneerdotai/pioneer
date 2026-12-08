@@ -703,7 +703,8 @@ impl PackageStore {
         expected_pending: &str,
         cleanup: &str,
         diagnostics: String,
-        origin: &pioneer_protocol::AppRegistryIdentity,
+        origin: Option<&pioneer_protocol::AppRegistryIdentity>,
+        replacements: &[crate::mcp_installation_transactions::RetainedMcpReplacement],
     ) -> Result<()> {
         anyhow::ensure!(cleanup.len() <= 65536, "plugin pending plan too large");
         let cleanup_plan: serde_json::Value = serde_json::from_str(cleanup)?;
@@ -712,23 +713,50 @@ impl PackageStore {
                 && cleanup_plan["activation_committed"] == true,
             "invalid Registry cleanup checkpoint"
         );
-        let origin = serde_json::to_string(origin)?;
+        if !replacements.is_empty() {
+            let forward: serde_json::Value = serde_json::from_str(expected_pending)?;
+            anyhow::ensure!(
+                forward["kind"] == "update"
+                    && forward["from_retained"] == true
+                    && forward["registry_previous"].is_object()
+                    && forward["children"].as_array().is_some_and(|children| {
+                        replacements.iter().all(|replacement| {
+                            let write = &replacement.ownership;
+                            children.iter().any(|child| {
+                                child["kind"] == "mcp"
+                                    && child["key"] == write.member_key.as_str()
+                                    && child["id"] == write.child_id.as_str()
+                            })
+                        })
+                    }),
+                "retained MCP replacement is not reserved by the App plan"
+            );
+        }
+        let origin = origin.map(serde_json::to_string).transpose()?;
         let _runtime_change = self.connection.work_signal("apps.lifecycle").changing();
         self.retry_write_on_conflict(|| {
             let diagnostics = diagnostics.clone();
             let origin = &origin;
             async move {
                 let db = self.connection.begin().await?;
-                plugins::finish_mutation(
+                let parent = plugins::finish_mutation(
                     &db,
                     id,
                     revision,
                     "installed",
                     Some(diagnostics),
-                    Some(origin),
+                    origin.as_deref(),
                     Some((expected_pending, cleanup)),
                 )
                 .await?;
+                for replacement in replacements {
+                    crate::mcp_installation_transactions::replace_retained_mcp(
+                        &db,
+                        &parent,
+                        replacement,
+                    )
+                    .await?;
+                }
                 db.commit().await?;
                 Ok(())
             }

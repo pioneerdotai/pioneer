@@ -1565,6 +1565,7 @@ mod tests {
                     len: 1,
                     received_bytes: 1,
                     next_offset: 1,
+                    error: None,
                 },
             )),
         );
@@ -1676,6 +1677,7 @@ mod tests {
                         len: 1,
                         received_bytes: offset + 1,
                         next_offset: offset + 1,
+                        error: None,
                     },
                 )),
             );
@@ -1808,6 +1810,7 @@ mod tests {
                     len: size,
                     received_bytes: size,
                     next_offset: size,
+                    error: None,
                 }),
                 UploadCompletion::Finish(pioneer_protocol::SkillsUploadFinishResponse {
                     upload_id: "same-upload".into(),
@@ -1970,6 +1973,7 @@ mod tests {
                     len: 1,
                     received_bytes: 1,
                     next_offset: 1,
+                    error: None,
                 }),
                 UploadCompletion::Finish(pioneer_protocol::SkillsUploadFinishResponse {
                     upload_id: "same-upload".into(),

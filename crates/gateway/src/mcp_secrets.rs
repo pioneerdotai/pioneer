@@ -40,6 +40,7 @@ pub(crate) async fn garbage_collection_orphan_mcp_secrets(
     let retention = crud_store.plugin_credential_retention().await?;
     let mut active_refs = BTreeSet::new();
     let mut active_ids = std::collections::HashSet::new();
+    let mut pending_retained_children = std::collections::HashSet::new();
     for (kind, owner, payload) in retention {
         if kind == "native" {
             active_ids.insert(owner);
@@ -61,6 +62,11 @@ pub(crate) async fn garbage_collection_orphan_mcp_secrets(
                 if child.get("kind").and_then(serde_json::Value::as_str) == Some("mcp") {
                     if let Some(id) = child.get("id").and_then(serde_json::Value::as_str) {
                         active_ids.insert(id.to_owned());
+                        if plan["from_retained"] == true
+                            && matches!(plan["kind"].as_str(), Some("update" | "rollback_registry"))
+                        {
+                            pending_retained_children.insert(id.to_owned());
+                        }
                     }
                 }
             }
@@ -69,6 +75,21 @@ pub(crate) async fn garbage_collection_orphan_mcp_secrets(
                 .and_then(|v| v.as_str())
             {
                 active_refs.insert(reference.to_owned());
+                // Old opaque refs can disappear from the native row before
+                // rollback is ruled out. Keep both generations from the
+                // sealed App journal until the package transition settles.
+                if plan["registry_previous"]["secrets_saved"] == true
+                    || plan["kind"] == "registry_cleanup"
+                {
+                    type SnapshotRefs = std::collections::BTreeMap<
+                        String,
+                        std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+                    >;
+                    let snapshot: SnapshotRefs = serde_json::from_slice(
+                        &gateway_secrets.read_registry_mcp_snapshot(reference)?,
+                    )?;
+                    active_refs.extend(snapshot.into_values().flat_map(|refs| refs.into_keys()));
+                }
             }
             for field in ["cleanup_refs", "retained_refs"] {
                 for entry in plan
@@ -107,6 +128,19 @@ pub(crate) async fn garbage_collection_orphan_mcp_secrets(
 
     let orphan_refs = stored_refs
         .difference(&active_refs)
+        .filter(|reference| {
+            // Retained MCP replacement writes disjoint refs before committing
+            // the new native row. Its pending child ID protects those writes.
+            !reference
+                .strip_prefix("plugin_secret_")
+                .and_then(|reference| reference.rsplit_once('_'))
+                .is_some_and(|(id, index)| {
+                    id.len() == 21
+                        && !index.is_empty()
+                        && index.bytes().all(|byte| byte.is_ascii_digit())
+                        && pending_retained_children.contains(id)
+                })
+        })
         .cloned()
         .collect::<Vec<_>>();
 

@@ -511,7 +511,7 @@ pub async fn finish_mutation(
     error: Option<String>,
     registry_origin_json: Option<&str>,
     checkpoint: Option<(&str, &str)>,
-) -> Result<()> {
+) -> Result<PackageRecord> {
     let parent = lock_parent(db, id).await?.context("plugins.not_found")?;
     if parent.revision != revision || parent.pending_json.is_none() {
         bail!("plugins.stale");
@@ -543,7 +543,7 @@ pub async fn finish_mutation(
         .map(crate::package_record::encode_operation_error));
     row.updated_at = Set(chrono::Utc::now().fixed_offset());
     row.update(db).await?;
-    Ok(())
+    Ok(parent)
 }
 
 pub async fn replace_pending(

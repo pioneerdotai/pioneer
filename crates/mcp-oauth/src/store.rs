@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use fs4::FileExt;
-use pioneer_keystore::{SecretFilter, SecretId, SecretKind, SecretMeta, SecretStore};
+use pioneer_keystore::{
+    KeystoreError, SecretFilter, SecretId, SecretKind, SecretMeta, SecretStore,
+};
 use rmcp::transport::auth::{
     AuthError, CredentialRefreshGuard, CredentialStore, OAuthClientConfig, StoredCredentials,
 };
@@ -14,9 +16,96 @@ use std::{
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+const APP_PROMOTION_SUFFIX: &str = "::app-promotion";
+const APP_REPLACEMENT_FENCE: &str = "app-replacement";
+
 fn storage_error() -> AuthError {
     AuthError::CredentialStoreError("OAuth storage unavailable".into())
 }
+
+#[derive(Debug)]
+pub(crate) enum BindingError {
+    Auth(AuthError),
+    StorageFull,
+}
+
+impl From<AuthError> for BindingError {
+    fn from(error: AuthError) -> Self {
+        Self::Auth(error)
+    }
+}
+
+impl BindingError {
+    pub(crate) fn into_auth(self) -> AuthError {
+        match self {
+            Self::Auth(error) => error,
+            Self::StorageFull => storage_error(),
+        }
+    }
+
+    fn from_storage(error: KeystoreError) -> Self {
+        match error {
+            KeystoreError::StorageFull => Self::StorageFull,
+            _ => storage_error().into(),
+        }
+    }
+}
+
+fn lock_unavailable() -> KeystoreError {
+    KeystoreError::OpenFailed("OAuth storage lock unavailable".into())
+}
+
+fn lock_open_error(error: std::io::Error) -> KeystoreError {
+    if error.kind() == std::io::ErrorKind::StorageFull {
+        KeystoreError::StorageFull
+    } else {
+        KeystoreError::OpenFailed(error.to_string())
+    }
+}
+
+fn put_oauth_value(
+    store: &dyn SecretStore,
+    id: &SecretId,
+    value: &str,
+) -> pioneer_keystore::Result<()> {
+    match store.put_string(
+        id,
+        value,
+        SecretMeta::new(SecretKind::McpOAuth, None, now() as i64),
+    ) {
+        Ok(()) => Ok(()),
+        Err(error) => match store.get_string(id) {
+            Ok(Some(actual)) if actual == value => Ok(()),
+            _ => Err(error),
+        },
+    }
+}
+
+fn set_promotion_fence(
+    store: &dyn SecretStore,
+    id: &SecretId,
+    install: bool,
+) -> pioneer_keystore::Result<()> {
+    let result = if install {
+        store.put_string(
+            id,
+            "pending",
+            SecretMeta::new(SecretKind::McpOAuth, None, now() as i64),
+        )
+    } else if store.exists(id) == Ok(false) {
+        Ok(())
+    } else {
+        store.delete(id).map(|_| ())
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => match store.get_string(id) {
+            Ok(value) if value.is_some() == install => Ok(()),
+            _ => Err(error),
+        },
+    }
+}
+
 pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -196,6 +285,7 @@ impl OAuthPersistence {
         });
         self.write_until(id, record, cancellation, None, Some(lease))
             .await
+            .map_err(BindingError::into_auth)
     }
     async fn write_until(
         &self,
@@ -204,7 +294,7 @@ impl OAuthPersistence {
         cancellation: CancellationToken,
         deadline: Option<(SystemTime, Arc<dyn crate::OAuthClock>)>,
         lease: Option<Arc<RefreshLease>>,
-    ) -> Result<(), AuthError> {
+    ) -> Result<(), BindingError> {
         let value = serde_json::to_string(&record).map_err(|_| storage_error())?;
         let store = self.secrets.clone();
         let id = SecretId::mcp_oauth(id).map_err(|_| storage_error())?;
@@ -221,23 +311,15 @@ impl OAuthPersistence {
             {
                 return Err(storage_error());
             }
-            match store.put_string(
-                &id,
-                &value,
-                SecretMeta::new(SecretKind::McpOAuth, None, now() as i64),
-            ) {
-                Ok(()) => Ok(()),
-                Err(_) => match store.get_string(&id) {
-                    Ok(Some(actual)) if actual == value => Ok(()),
-                    _ => Err(storage_error()),
-                },
-            }
+            Ok(put_oauth_value(store.as_ref(), &id, &value))
         })
-        .await
+        .await?
+        .map_err(BindingError::from_storage)
     }
-    async fn blocking_write<F>(&self, write: F) -> Result<(), AuthError>
+    async fn blocking_write<T, F>(&self, write: F) -> Result<T, AuthError>
     where
-        F: FnOnce() -> Result<(), AuthError> + Send + 'static,
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, AuthError> + Send + 'static,
     {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (completion, completed) = tokio::sync::watch::channel(false);
@@ -294,6 +376,27 @@ impl OAuthPersistence {
         id: &str,
         cancellation: &CancellationToken,
     ) -> Result<Option<FileGuard>, AuthError> {
+        self.storage_guard(id, cancellation)
+            .await
+            .map_err(|_| storage_error())
+    }
+
+    /// Initialize the installation's normal cross-process lock while the
+    /// package can still roll back. Never change its saved OAuth grant here.
+    pub async fn prepare_installation_storage(&self, id: &str) -> pioneer_keystore::Result<()> {
+        let id_key = SecretId::mcp_oauth(id)?;
+        let _guard = self.storage_guard(id, &CancellationToken::new()).await?;
+        let store = self.secrets.clone();
+        pioneer_observability::work::spawn_blocking(move || store.exists(&id_key).map(|_| ()))
+            .await
+            .map_err(|_| lock_unavailable())?
+    }
+
+    async fn storage_guard(
+        &self,
+        id: &str,
+        cancellation: &CancellationToken,
+    ) -> pioneer_keystore::Result<Option<FileGuard>> {
         // Coordinate independent persistence instances as well as processes.
         // The shared in-process gate also applies to injected stores without a
         // filesystem lock directory (deterministic regression fixtures).
@@ -321,11 +424,11 @@ impl OAuthPersistence {
                 gate
             }
         };
-        let local = tokio::select! { _=cancellation.cancelled()=>return Err(storage_error()), guard=gate.lock_owned()=>guard };
+        let local = tokio::select! { _=cancellation.cancelled()=>return Err(lock_unavailable()), guard=gate.lock_owned()=>guard };
         if let Some(dir) = self.lock_dir.clone() {
             let id = id.to_owned();
             let file = pioneer_observability::work::spawn_blocking(move || {
-                pioneer_keystore::ensure_private_runtime_dir(&dir).map_err(|_| storage_error())?;
+                pioneer_keystore::ensure_private_runtime_dir(&dir)?;
                 use sha2::{Digest, Sha256};
                 let path = dir.join(format!(
                     "{}.lock",
@@ -337,12 +440,12 @@ impl OAuthPersistence {
                     .read(true)
                     .write(true)
                     .open(&path)
-                    .map_err(|_| storage_error())?;
-                pioneer_keystore::ensure_private_file(&path).map_err(|_| storage_error())?;
-                Ok::<_, AuthError>(file)
+                    .map_err(lock_open_error)?;
+                pioneer_keystore::ensure_private_file(&path)?;
+                Ok::<_, KeystoreError>(file)
             })
             .await
-            .map_err(|_| storage_error())??;
+            .map_err(|_| lock_unavailable())??;
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
             loop {
                 match FileExt::try_lock(&file) {
@@ -350,9 +453,10 @@ impl OAuthPersistence {
                     Err(fs4::TryLockError::WouldBlock)
                         if tokio::time::Instant::now() < deadline =>
                     {
-                        tokio::select! {_=cancellation.cancelled()=>return Err(storage_error()),_=tokio::time::sleep(std::time::Duration::from_millis(50))=>{}}
+                        tokio::select! {_=cancellation.cancelled()=>return Err(lock_unavailable()),_=tokio::time::sleep(std::time::Duration::from_millis(50))=>{}}
                     }
-                    Err(_) => return Err(storage_error()),
+                    Err(fs4::TryLockError::Error(error)) => return Err(lock_open_error(error)),
+                    Err(fs4::TryLockError::WouldBlock) => return Err(lock_unavailable()),
                 }
             }
             Ok(Some(FileGuard {
@@ -380,7 +484,7 @@ impl OAuthPersistence {
             _local: None,
             _file: self.file_guard(id, &CancellationToken::new()).await?,
         });
-        self.delete_unlocked(id, lease).await
+        self.delete_unlocked(id, lease, false).await
     }
     async fn promotion_fenced(&self, id: &str) -> Result<bool, AuthError> {
         let store = self.secrets.clone();
@@ -394,49 +498,98 @@ impl OAuthPersistence {
         .await
         .map_err(|_| storage_error())?
     }
+
     async fn promotion_fence(
         &self,
         id: &str,
         lease: Arc<RefreshLease>,
         install: bool,
-    ) -> Result<(), AuthError> {
+    ) -> Result<(), BindingError> {
         let store = self.secrets.clone();
         let id = SecretId::mcp_oauth(&format!("{id}::promotion")).map_err(|_| storage_error())?;
         let io = self.io.clone();
         self.blocking_write(move || {
             let _lease = lease;
             let _io = io.gate.lock().map_err(|_| storage_error())?;
-            let result = if install {
-                store.put_string(
-                    &id,
-                    "pending",
-                    SecretMeta::new(SecretKind::McpOAuth, None, now() as i64),
-                )
-            } else {
-                store.delete(&id).map(|_| ())
-            };
-            match result {
-                Ok(()) => Ok(()),
-                Err(_) => match store.get_string(&id) {
-                    Ok(value) if value.is_some() == install => Ok(()),
-                    _ => Err(storage_error()),
-                },
-            }
+            Ok(set_promotion_fence(store.as_ref(), &id, install))
+        })
+        .await?
+        .map_err(BindingError::from_storage)
+    }
+    pub(crate) async fn prepare_app_replacement(
+        &self,
+        id: &str,
+        identity: Option<&str>,
+    ) -> pioneer_keystore::Result<()> {
+        let fence = SecretId::mcp_oauth(&format!("{id}{APP_PROMOTION_SUFFIX}"))?;
+        let consent_fence = SecretId::mcp_oauth(&format!("{id}::promotion"))?;
+        let file = self.storage_guard(id, &CancellationToken::new()).await?;
+        let id = SecretId::mcp_oauth(id)?;
+        let identity = identity.map(str::to_owned);
+        let store = self.secrets.clone();
+        let io = self.io.clone();
+        self.blocking_write(move || {
+            // Keep the file lease in the job if the package request is cancelled.
+            let _file = file;
+            Ok((|| {
+                let _io = io.gate.lock().map_err(|_| lock_unavailable())?;
+                let Some(raw) = store.get_string(&id)? else {
+                    return Ok(());
+                };
+                let record: AuthorizationRecord = serde_json::from_str(&raw)
+                    .map_err(|_| KeystoreError::ReadFailed("invalid OAuth record".into()))?;
+                if identity.as_ref() == Some(&record.identity) {
+                    let fenced = store.get_string(&consent_fence)?.is_some();
+                    if let Some(pending) = record.pending_consent
+                        && (!pending.committed || fenced)
+                    {
+                        // This is the same safe record the binding would
+                        // restore on reload. Preserve the typed write error.
+                        let previous = serde_json::to_string(&pending.previous).map_err(|_| {
+                            KeystoreError::WriteFailed("invalid OAuth record".into())
+                        })?;
+                        put_oauth_value(store.as_ref(), &id, &previous)?;
+                    }
+                    if fenced {
+                        set_promotion_fence(store.as_ref(), &consent_fence, false)?;
+                    }
+                    return Ok(());
+                }
+                if store.get_string(&fence)?.as_deref() == Some(APP_REPLACEMENT_FENCE) {
+                    return Ok(());
+                }
+                // The old actor can still promote or refresh its own grant.
+                // Its ordinary promotion marker cannot consume this fence.
+                put_oauth_value(store.as_ref(), &fence, APP_REPLACEMENT_FENCE)
+            })())
         })
         .await
+        .map_err(|_| lock_unavailable())?
     }
+
     pub(crate) async fn clear_stale_record(
         &self,
         id: &str,
         identity: &str,
-    ) -> Result<(), AuthError> {
+    ) -> Result<(), BindingError> {
         let lease = Arc::new(RefreshLease {
             _local: None,
-            _file: self.file_guard(id, &CancellationToken::new()).await?,
+            _file: self
+                .storage_guard(id, &CancellationToken::new())
+                .await
+                .map_err(BindingError::from_storage)?,
         });
         if let Some(record) = self.read_raw(id).await? {
             if record.identity != identity {
-                self.delete_unlocked(id, lease.clone()).await?;
+                if self.app_replacement_pending(id).await.unwrap_or(false) {
+                    // New credentials are bound to the new identity. The
+                    // package checkpoint can retire the isolated grant later.
+                    return Ok(());
+                }
+                return self
+                    .delete_unlocked(id, lease, false)
+                    .await
+                    .map_err(Into::into);
             } else if let Some(pending) = record.pending_consent {
                 if pending.committed && !self.promotion_fenced(id).await? {
                     return Ok(());
@@ -451,34 +604,100 @@ impl OAuthPersistence {
                 .await?;
             }
         }
-        self.promotion_fence(id, lease, false).await?;
-        Ok(())
+        self.promotion_fence(id, lease, false).await
     }
-    async fn delete_unlocked(&self, id: &str, lease: Arc<RefreshLease>) -> Result<(), AuthError> {
+
+    pub(crate) async fn app_replacement_pending(&self, id: &str) -> Result<bool, AuthError> {
+        let store = self.secrets.clone();
+        let id = SecretId::mcp_oauth(&format!("{id}{APP_PROMOTION_SUFFIX}"))
+            .map_err(|_| storage_error())?;
+        pioneer_observability::work::spawn_blocking(move || {
+            store.exists(&id).map_err(|_| storage_error())
+        })
+        .await
+        .map_err(|_| storage_error())?
+    }
+
+    pub(crate) async fn finish_app_replacement(
+        &self,
+        id: &str,
+        identity: Option<&str>,
+    ) -> Result<(), AuthError> {
+        let lease = Arc::new(RefreshLease {
+            _local: None,
+            _file: self.file_guard(id, &CancellationToken::new()).await?,
+        });
+        if !self.app_replacement_pending(id).await? {
+            return Ok(());
+        }
+        if self
+            .read_raw(id)
+            .await?
+            .is_some_and(|record| Some(record.identity.as_str()) == identity)
+        {
+            return self.delete_app_promotion_fence(id, lease).await;
+        }
+        self.delete_unlocked(id, lease, true).await
+    }
+
+    /// Drop only the replacement marker when restoring the previous binding.
+    pub async fn discard_app_replacement(&self, id: &str) -> Result<(), AuthError> {
+        if !self.app_replacement_pending(id).await? {
+            return Ok(());
+        }
+        let lease = Arc::new(RefreshLease {
+            _local: None,
+            _file: self.file_guard(id, &CancellationToken::new()).await?,
+        });
+        self.delete_app_promotion_fence(id, lease).await
+    }
+
+    async fn delete_app_promotion_fence(
+        &self,
+        id: &str,
+        lease: Arc<RefreshLease>,
+    ) -> Result<(), AuthError> {
+        let store = self.secrets.clone();
+        let id = SecretId::mcp_oauth(&format!("{id}{APP_PROMOTION_SUFFIX}"))
+            .map_err(|_| storage_error())?;
+        self.blocking_write(move || {
+            let _lease = lease;
+            store.delete(&id).map(|_| ()).map_err(|_| storage_error())
+        })
+        .await
+    }
+
+    async fn delete_unlocked(
+        &self,
+        id: &str,
+        lease: Arc<RefreshLease>,
+        app_replacement: bool,
+    ) -> Result<(), AuthError> {
         let store = self.secrets.clone();
         let fence =
             SecretId::mcp_oauth(&format!("{id}::promotion")).map_err(|_| storage_error())?;
+        let app_fence = SecretId::mcp_oauth(&format!("{id}{APP_PROMOTION_SUFFIX}"))
+            .map_err(|_| storage_error())?;
         let id = SecretId::mcp_oauth(id).map_err(|_| storage_error())?;
         let io = self.io.clone();
         self.blocking_write(move || {
             let _lease = lease;
             let _io = io.gate.lock().map_err(|_| storage_error())?;
-            // Re-establish quarantine before removing an uncertain committed
-            // account. If deletion fails, an independent reader/restart must not
-            // treat the leftover candidate as confirmed merely because an earlier
-            // promotion removed its fence. Err never acknowledges cleanup.
-            store
-                .put_string(
-                    &fence,
-                    "pending",
-                    SecretMeta::new(SecretKind::McpOAuth, None, now() as i64),
-                )
-                .map_err(|_| storage_error())?;
-            store.delete(&id).map_err(|_| storage_error())?;
-            store
-                .delete(&fence)
-                .map(|_| ())
-                .map_err(|_| storage_error())
+            // Empty new slots need no promotion record. An App replacement
+            // already reserved its own fence before switching identities.
+            if store.exists(&id) != Ok(false) {
+                if !app_replacement {
+                    put_oauth_value(store.as_ref(), &fence, "pending")
+                        .map_err(|_| storage_error())?;
+                }
+                store.delete(&id).map_err(|_| storage_error())?;
+            }
+            for marker in [&fence, &app_fence] {
+                if store.exists(marker) != Ok(false) {
+                    store.delete(marker).map_err(|_| storage_error())?;
+                }
+            }
+            Ok(())
         })
         .await
     }
@@ -492,7 +711,12 @@ impl OAuthPersistence {
                 .list(SecretFilter::Kind(SecretKind::McpOAuth))
                 .map(|rows| {
                     rows.into_iter()
-                        .map(|r| r.id.user().trim_end_matches("::promotion").to_owned())
+                        .map(|r| {
+                            r.id.user()
+                                .trim_end_matches("::promotion")
+                                .trim_end_matches(APP_PROMOTION_SUFFIX)
+                                .to_owned()
+                        })
                         .collect()
                 })
                 .map_err(|_| storage_error())
@@ -602,7 +826,8 @@ impl PersistentCredentials {
         // nor unknown readback may expose a candidate to another process.
         self.persistence
             .promotion_fence(&self.id, lease.clone(), true)
-            .await?;
+            .await
+            .map_err(BindingError::into_auth)?;
         record.credentials = Some(pending.candidate.clone());
         pending.committed = true;
         // Retain the full previous record until fenced outcome is resolved.
@@ -679,6 +904,7 @@ impl PersistentCredentials {
                 self.active_lease(),
             )
             .await
+            .map_err(BindingError::into_auth)
     }
     /// Rollback of an accepted but cancelled code exchange. The exchange owner
     /// still holds the refresh lease, so no rotation can occur between the
@@ -697,6 +923,7 @@ impl PersistentCredentials {
                 Some(lease),
             )
             .await
+            .map_err(BindingError::into_auth)
     }
     pub(crate) async fn record(&self) -> Result<Option<AuthorizationRecord>, AuthError> {
         let record = self
@@ -864,6 +1091,9 @@ mod tests {
         released: std::sync::Mutex<bool>,
         resumed: std::sync::Condvar,
         fail_write: std::sync::atomic::AtomicBool,
+        promotion_delete_full: std::sync::atomic::AtomicU8,
+        fail_promotion_write: std::sync::atomic::AtomicBool,
+        fail_previous_consent_write: std::sync::Mutex<Option<String>>,
         fail_account_delete: std::sync::atomic::AtomicBool,
         mutation_phase: std::sync::atomic::AtomicU8,
         after_mutation: std::sync::atomic::AtomicBool,
@@ -919,6 +1149,16 @@ mod tests {
             value: &str,
             meta: SecretMeta,
         ) -> pioneer_keystore::Result<()> {
+            if self.fail_previous_consent_write.lock().unwrap().as_deref() == Some(value) {
+                return Err(KeystoreError::StorageFull);
+            }
+            if (id.user().ends_with("::promotion") || id.user().ends_with(APP_PROMOTION_SUFFIX))
+                && self
+                    .fail_promotion_write
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(KeystoreError::StorageFull);
+            }
             if self.fail_write.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(pioneer_keystore::KeystoreError::WriteFailed(
                     "injected".into(),
@@ -953,6 +1193,19 @@ mod tests {
             self.inner.put_string(id, value, meta)
         }
         fn delete(&self, id: &SecretId) -> pioneer_keystore::Result<bool> {
+            if id.user().ends_with("::promotion") {
+                match self
+                    .promotion_delete_full
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    1 => return Err(KeystoreError::StorageFull),
+                    2 => {
+                        self.inner.delete(id)?;
+                        return Err(KeystoreError::StorageFull);
+                    }
+                    _ => {}
+                }
+            }
             if !id.user().ends_with("::promotion")
                 && self
                     .fail_account_delete
@@ -995,6 +1248,9 @@ mod tests {
             released: Default::default(),
             resumed: Default::default(),
             fail_write: Default::default(),
+            promotion_delete_full: Default::default(),
+            fail_promotion_write: Default::default(),
+            fail_previous_consent_write: Default::default(),
             fail_account_delete: Default::default(),
             mutation_phase: Default::default(),
             after_mutation: Default::default(),
@@ -1004,6 +1260,246 @@ mod tests {
             marker_unreadable: Default::default(),
             marker_deleted: Default::default(),
         })
+    }
+
+    #[test]
+    fn lock_open_preserves_storage_full_without_conflating_permission_errors() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(
+            lock_open_error(Error::from(ErrorKind::StorageFull)),
+            KeystoreError::StorageFull
+        );
+        assert!(matches!(
+            lock_open_error(Error::from(ErrorKind::PermissionDenied)),
+            KeystoreError::OpenFailed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn preparing_oauth_storage_preserves_an_old_grant_and_empty_reload_needs_no_write() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let secrets = read_store();
+        let directory =
+            std::env::temp_dir().join(format!("pioneer-oauth-prepare-{}", uuid::Uuid::new_v4()));
+        let persistence = OAuthPersistence::new(secrets.clone(), Some(directory.clone()));
+        let saved = record();
+        persistence.write("old", saved.clone()).await.unwrap();
+        secrets.fail_write.store(true, SeqCst);
+        secrets.fail_account_delete.store(true, SeqCst);
+
+        persistence
+            .prepare_installation_storage("old")
+            .await
+            .unwrap();
+        persistence
+            .prepare_installation_storage("new")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
+        let current = persistence.read("old").await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(current).unwrap(),
+            serde_json::to_value(saved).unwrap()
+        );
+
+        persistence
+            .clear_stale_record("new", "identity")
+            .await
+            .unwrap();
+        persistence.delete("new").await.unwrap();
+        assert!(persistence.read("new").await.unwrap().is_none());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn app_replacement_prepares_fence_without_replacing_saved_grant() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let secrets = read_store();
+        let persistence = OAuthPersistence::new(secrets.clone(), None);
+        let old = record();
+        let mut candidate_json = serde_json::to_value(old.credentials.clone().unwrap()).unwrap();
+        candidate_json["token_response"]["access_token"] = serde_json::json!("unconfirmed");
+        let candidate: StoredCredentials = serde_json::from_value(candidate_json).unwrap();
+        for committed in [false, true] {
+            let mut pending = old.clone();
+            if committed {
+                pending.credentials = Some(candidate.clone());
+                secrets
+                    .put_string(
+                        &SecretId::mcp_oauth("same-binding::promotion").unwrap(),
+                        "pending",
+                        SecretMeta::new(SecretKind::McpOAuth, None, now() as i64),
+                    )
+                    .unwrap();
+            }
+            pending.pending_consent = Some(Box::new(PendingConsent {
+                previous: old.clone(),
+                candidate: candidate.clone(),
+                committed,
+            }));
+            persistence.write("same-binding", pending).await.unwrap();
+            *secrets.fail_previous_consent_write.lock().unwrap() =
+                Some(serde_json::to_string(&old).unwrap());
+            assert_eq!(
+                persistence
+                    .prepare_app_replacement("same-binding", Some(&old.identity))
+                    .await,
+                Err(KeystoreError::StorageFull)
+            );
+            assert!(matches!(
+                persistence
+                    .clear_stale_record("same-binding", &old.identity)
+                    .await,
+                Err(BindingError::StorageFull)
+            ));
+            let credentials = persistence.credential_store(
+                "same-binding".into(),
+                old.identity.clone(),
+                Arc::new(Mutex::new(())),
+                CancellationToken::new(),
+            );
+            let safe = credentials.record().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::to_value(safe).unwrap(),
+                serde_json::to_value(&old).unwrap()
+            );
+            assert!(
+                persistence
+                    .read_raw("same-binding")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .pending_consent
+                    .is_some()
+            );
+            *secrets.fail_previous_consent_write.lock().unwrap() = None;
+            persistence
+                .prepare_app_replacement("same-binding", Some(&old.identity))
+                .await
+                .unwrap();
+            assert!(!persistence.promotion_fenced("same-binding").await.unwrap());
+
+            // No second write to restore consent during post-commit reload.
+            secrets.fail_write.store(true, SeqCst);
+            persistence
+                .clear_stale_record("same-binding", &old.identity)
+                .await
+                .unwrap();
+            secrets.fail_write.store(false, SeqCst);
+        }
+
+        for deferred in [false, true] {
+            for mode in [1, 2] {
+                let key = "same-binding";
+                let fence = SecretId::mcp_oauth("same-binding::promotion").unwrap();
+                secrets
+                    .put_string(
+                        &fence,
+                        "pending",
+                        SecretMeta::new(SecretKind::McpOAuth, None, now() as i64),
+                    )
+                    .unwrap();
+                let mut pending = old.clone();
+                pending.credentials = Some(candidate.clone());
+                pending.pending_consent = Some(Box::new(PendingConsent {
+                    previous: old.clone(),
+                    candidate: candidate.clone(),
+                    committed: true,
+                }));
+                persistence.write(key, pending).await.unwrap();
+                secrets.promotion_delete_full.store(mode, SeqCst);
+                if deferred {
+                    let result = persistence
+                        .prepare_app_replacement(key, Some(&old.identity))
+                        .await;
+                    assert_eq!(
+                        result,
+                        if mode == 1 {
+                            Err(KeystoreError::StorageFull)
+                        } else {
+                            Ok(())
+                        }
+                    );
+                } else {
+                    let result = persistence.clear_stale_record(key, &old.identity).await;
+                    if mode == 1 {
+                        assert!(matches!(result, Err(BindingError::StorageFull)));
+                    } else {
+                        result.unwrap();
+                    }
+                }
+                assert_eq!(
+                    serde_json::to_value(persistence.read_raw(key).await.unwrap().unwrap())
+                        .unwrap(),
+                    serde_json::to_value(&old).unwrap()
+                );
+                assert_eq!(persistence.promotion_fenced(key).await.unwrap(), mode == 1);
+                secrets.promotion_delete_full.store(0, SeqCst);
+                persistence
+                    .clear_stale_record(key, &old.identity)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        persistence.write("app-mcp", old.clone()).await.unwrap();
+
+        secrets.fail_promotion_write.store(true, SeqCst);
+        assert_eq!(
+            persistence
+                .prepare_app_replacement("app-mcp", Some("new-identity"))
+                .await,
+            Err(KeystoreError::StorageFull)
+        );
+        assert_eq!(
+            serde_json::to_value(persistence.read("app-mcp").await.unwrap().unwrap()).unwrap(),
+            serde_json::to_value(&old).unwrap()
+        );
+
+        secrets.fail_promotion_write.store(false, SeqCst);
+        persistence
+            .prepare_app_replacement("app-mcp", Some("new-identity"))
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(persistence.read("app-mcp").await.unwrap().unwrap()).unwrap(),
+            serde_json::to_value(&old).unwrap()
+        );
+        persistence
+            .clear_stale_record("app-mcp", &old.identity)
+            .await
+            .unwrap();
+        assert!(
+            persistence
+                .app_replacement_pending("app-mcp")
+                .await
+                .unwrap()
+        );
+        secrets.fail_promotion_write.store(true, SeqCst);
+        secrets.fail_account_delete.store(true, SeqCst);
+        persistence
+            .clear_stale_record("app-mcp", "new-identity")
+            .await
+            .unwrap();
+        let credentials = persistence.credential_store(
+            "app-mcp".into(),
+            "new-identity".into(),
+            Arc::new(Mutex::new(())),
+            CancellationToken::new(),
+        );
+        assert!(credentials.record().await.unwrap().is_none());
+        assert!(
+            persistence
+                .finish_app_replacement("app-mcp", Some("new-identity"))
+                .await
+                .is_err()
+        );
+        secrets.fail_account_delete.store(false, SeqCst);
+        persistence
+            .finish_app_replacement("app-mcp", Some("new-identity"))
+            .await
+            .unwrap();
+        assert!(persistence.read("app-mcp").await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1575,6 +2071,7 @@ mod tests {
                 independent_cleanup
                     .clear_stale_record("installation", "new-identity")
                     .await
+                    .map_err(BindingError::into_auth)
             } else if mode == 2 {
                 for id in independent_cleanup.ids().await? {
                     independent_cleanup.delete(&id).await?;

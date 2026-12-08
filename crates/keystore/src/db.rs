@@ -71,6 +71,31 @@ fn open_raw_store(config: &DbKeyStoreConfig) -> Result<Arc<RawDbKeyStore>> {
     .map_err(|err| KeystoreError::OpenFailed(err.to_string()))
 }
 
+fn mutation_failure(
+    error: keyring_core::Error,
+    failure: fn(String) -> KeystoreError,
+) -> KeystoreError {
+    use std::{error::Error as _, io};
+    let mut cause = error.source();
+    while let Some(source) = cause {
+        if source
+            .downcast_ref::<io::Error>()
+            .is_some_and(|io| io.kind() == io::ErrorKind::StorageFull)
+            || matches!(
+                source.downcast_ref::<turso::Error>(),
+                Some(
+                    turso::Error::DatabaseFull(_)
+                        | turso::Error::IoError(io::ErrorKind::StorageFull, _)
+                )
+            )
+        {
+            return KeystoreError::StorageFull;
+        }
+        cause = source.source();
+    }
+    failure(error.to_string())
+}
+
 impl SecretStore for DbKeyStore {
     fn get_string(&self, id: &SecretId) -> Result<Option<String>> {
         let db = self.raw_store();
@@ -87,28 +112,28 @@ impl SecretStore for DbKeyStore {
         let comment = encode_meta(&meta)?;
         let entry = db
             .build(id.service(), id.user(), None)
-            .map_err(|err| KeystoreError::WriteFailed(err.to_string()))?;
+            .map_err(|error| mutation_failure(error, KeystoreError::WriteFailed))?;
 
         entry
             .set_password(value)
-            .map_err(|err| KeystoreError::WriteFailed(err.to_string()))?;
+            .map_err(|error| mutation_failure(error, KeystoreError::WriteFailed))?;
 
         let attrs = HashMap::from([("comment", comment.as_str())]);
         entry
             .update_attributes(&attrs)
-            .map_err(|err| KeystoreError::WriteFailed(err.to_string()))
+            .map_err(|error| mutation_failure(error, KeystoreError::WriteFailed))
     }
 
     fn delete(&self, id: &SecretId) -> Result<bool> {
         let db = self.raw_store();
         let entry = db
             .build(id.service(), id.user(), None)
-            .map_err(|err| KeystoreError::DeleteFailed(err.to_string()))?;
+            .map_err(|error| mutation_failure(error, KeystoreError::DeleteFailed))?;
 
         match entry.delete_credential() {
             Ok(()) => Ok(true),
             Err(err) if is_not_found(&err) => Ok(false),
-            Err(err) => Err(KeystoreError::DeleteFailed(err.to_string())),
+            Err(error) => Err(mutation_failure(error, KeystoreError::DeleteFailed)),
         }
     }
 
@@ -254,6 +279,24 @@ mod tests {
         let store =
             DbKeyStore::open(DbKeyStoreConfig::for_runtime_home(dir.path())).expect("open store");
         (dir, store)
+    }
+
+    #[test]
+    fn delete_failure_preserves_the_structured_disk_full_error() {
+        let full = keyring_core::Error::PlatformFailure(Box::new(turso::Error::DatabaseFull(
+            "fixture delete".into(),
+        )));
+        assert_eq!(
+            mutation_failure(full, KeystoreError::DeleteFailed),
+            KeystoreError::StorageFull
+        );
+        let denied = keyring_core::Error::PlatformFailure(Box::new(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        )));
+        assert!(matches!(
+            mutation_failure(denied, KeystoreError::DeleteFailed),
+            KeystoreError::DeleteFailed(_)
+        ));
     }
 
     #[test]

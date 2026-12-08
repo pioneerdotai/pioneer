@@ -6,6 +6,7 @@ pub enum KeystoreError {
     OpenFailed(String),
     ReadFailed(String),
     WriteFailed(String),
+    StorageFull,
     DeleteFailed(String),
     ListFailed(String),
     PermissionFailed(String),
@@ -20,6 +21,7 @@ impl fmt::Display for KeystoreError {
             KeystoreError::InvalidSecretId(message) => write!(f, "invalid secret id: {message}"),
             KeystoreError::OpenFailed(message) => write!(f, "failed to open keystore: {message}"),
             KeystoreError::ReadFailed(message) => write!(f, "failed to read secret: {message}"),
+            KeystoreError::StorageFull => write!(f, "keystore storage is full"),
             KeystoreError::WriteFailed(message) => write!(f, "failed to write secret: {message}"),
             KeystoreError::DeleteFailed(message) => {
                 write!(f, "failed to delete secret: {message}")

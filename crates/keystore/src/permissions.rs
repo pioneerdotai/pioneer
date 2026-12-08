@@ -32,10 +32,14 @@ pub enum SecretPermissionHealthStatus {
 
 pub fn ensure_private_runtime_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path).map_err(|err| {
-        KeystoreError::PermissionFailed(format!(
-            "create runtime directory {}: {err}",
-            path.display()
-        ))
+        if err.kind() == std::io::ErrorKind::StorageFull {
+            KeystoreError::StorageFull
+        } else {
+            KeystoreError::PermissionFailed(format!(
+                "create runtime directory {}: {err}",
+                path.display()
+            ))
+        }
     })?;
     set_private_dir_permissions(path)
 }

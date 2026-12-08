@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::message) enum PackageMcpOAuth {
+    Immediate,
+    Preserve,
+    Deferred,
+}
+
 impl MessageProcessor {
     pub(crate) async fn mcp_install(
         &self,
@@ -81,7 +88,8 @@ impl MessageProcessor {
                 None,
                 params.oauth_redirect_uri.as_deref(),
                 params.oauth_callback_unavailable,
-                false,
+                PackageMcpOAuth::Immediate,
+                None,
             )
             .await
         {
@@ -123,7 +131,8 @@ impl MessageProcessor {
         ownership: &pioneer_crud::PluginOwnershipWrite,
         oauth_redirect_uri: Option<&str>,
         oauth_callback_unavailable: bool,
-        preserve_oauth_identity: bool,
+        oauth_mode: PackageMcpOAuth,
+        app_secret_snapshot: Option<&str>,
     ) -> std::result::Result<McpInstallResponse, JsonRpcErrorResponse> {
         let (response, changed) = self
             .install_mcp_plan_deferred(
@@ -134,7 +143,8 @@ impl MessageProcessor {
                 Some(ownership),
                 oauth_redirect_uri,
                 oauth_callback_unavailable,
-                preserve_oauth_identity,
+                oauth_mode,
+                app_secret_snapshot,
             )
             .await?;
         self.notify_mcp_changed(workspace_id, changed, now_timestamp_secs())
@@ -153,7 +163,8 @@ impl MessageProcessor {
         ownership: Option<&pioneer_crud::PluginOwnershipWrite>,
         oauth_redirect_uri: Option<&str>,
         oauth_callback_unavailable: bool,
-        preserve_oauth_identity: bool,
+        oauth_mode: PackageMcpOAuth,
+        app_secret_snapshot: Option<&str>,
     ) -> std::result::Result<(McpInstallResponse, Vec<McpChangedItem>), JsonRpcErrorResponse> {
         let deadline = self.agent_manager.control_operation_deadline();
         let mut owned_id = None;
@@ -249,7 +260,8 @@ impl MessageProcessor {
             native.as_mut(),
             oauth_redirect_uri,
             oauth_callback_unavailable,
-            preserve_oauth_identity,
+            oauth_mode,
+            app_secret_snapshot,
         );
         let result = work.await;
         match (result, native) {
@@ -266,10 +278,20 @@ impl MessageProcessor {
                         json!({}),
                     )
                 }),
-            (Err(_), Some(change)) => {
+            (Err(error), Some(change)) => {
+                let disk_full = change.guard.parent.kind == pioneer_protocol::PackageKind::App
+                    && error.error.message == "apps.disk_capacity";
+                let diagnostic = if disk_full {
+                    "apps.disk_capacity"
+                } else {
+                    "plugins.component_update_failed"
+                };
                 let _ = self
-                    .interrupt_native_plugin_change(&change, "plugins.component_update_failed")
+                    .interrupt_native_plugin_change(&change, diagnostic)
                     .await;
+                if disk_full {
+                    return Err(error);
+                }
                 Err(mcp_error(
                     Some(request_id),
                     INVALID_REQUEST_CODE,
@@ -292,7 +314,8 @@ impl MessageProcessor {
         mut native: Option<&mut super::super::packages::NativePluginMutation>,
         oauth_redirect_uri: Option<&str>,
         oauth_callback_unavailable: bool,
-        preserve_oauth_identity: bool,
+        oauth_mode: PackageMcpOAuth,
+        app_secret_snapshot: Option<&str>,
     ) -> std::result::Result<(McpInstallResponse, Vec<McpChangedItem>), JsonRpcErrorResponse> {
         let connection_id = request_context.connection_id();
         let workspace_id = self
@@ -307,6 +330,11 @@ impl MessageProcessor {
         let mut response_items = Vec::new();
         let mut changed = Vec::new();
         let mut events_written = 0usize;
+        let app_owned = ownership
+            .is_some_and(|owner| owner.kind == pioneer_protocol::PackageKind::App)
+            || native.as_ref().is_some_and(|change| {
+                change.guard.parent.kind == pioneer_protocol::PackageKind::App
+            });
 
         if ownership.is_some() && plan.items.len() != 1 {
             return Err(mcp_error(
@@ -455,129 +483,165 @@ impl MessageProcessor {
                     ));
                 }
             }
-            if let Some(row) = &existing {
-                if ownership.is_some() || native.is_some() {
-                    let current =
-                        crate::mcp_service::installation_from_record(row).map_err(|_| {
-                            mcp_error(
-                                Some(request_id.clone()),
-                                INVALID_REQUEST_CODE,
-                                MCP_ERROR_INTERNAL,
-                                "native MCP configuration is unavailable",
-                                json!({}),
-                            )
-                        })?;
-                    installation.source_ref = current.source_ref.clone();
-                    if ownership.is_some() {
-                        let link = self
-                            .crud_store
-                            .find_mcp_plugin_owner(row.id.as_deref().unwrap_or(""))
-                            .await
-                            .map_err(|_| {
-                                mcp_error(
-                                    Some(request_id.clone()),
-                                    INVALID_REQUEST_CODE,
-                                    MCP_ERROR_INTERNAL,
-                                    "native MCP ownership is unavailable",
-                                    json!({}),
-                                )
-                            })?;
-                        let fields: std::collections::BTreeSet<String> = serde_json::from_str(
-                            &link
-                                .ok_or_else(|| {
-                                    mcp_error(
-                                        Some(request_id.clone()),
-                                        INVALID_REQUEST_CODE,
-                                        MCP_ERROR_INTERNAL,
-                                        "native MCP ownership changed",
-                                        json!({}),
-                                    )
-                                })?
-                                .override_fields_json,
-                        )
+            let previous = if let Some(row) = &existing
+                && (ownership.is_some() || native.is_some())
+            {
+                let current = crate::mcp_service::installation_from_record(row).map_err(|_| {
+                    mcp_error(
+                        Some(request_id.clone()),
+                        INVALID_REQUEST_CODE,
+                        MCP_ERROR_INTERNAL,
+                        "native MCP configuration is unavailable",
+                        json!({}),
+                    )
+                })?;
+                installation.source_ref = current.source_ref.clone();
+                if ownership.is_some() {
+                    let link = self
+                        .crud_store
+                        .find_mcp_plugin_owner(row.id.as_deref().unwrap_or(""))
+                        .await
                         .map_err(|_| {
                             mcp_error(
                                 Some(request_id.clone()),
                                 INVALID_REQUEST_CODE,
                                 MCP_ERROR_INTERNAL,
-                                "native MCP overrides are unavailable",
+                                "native MCP ownership is unavailable",
                                 json!({}),
                             )
                         })?;
-                        if fields.contains("transport") {
-                            installation.transport = current.transport.clone();
-                        }
-                        if fields.contains("auth") {
-                            installation.auth = current.auth.clone();
-                        }
-                        if fields.contains("secret_refs") {
-                            installation.secret_refs = current.secret_refs.clone();
-                        }
-                        if fields.contains("display_name") {
-                            installation.display_name = current.display_name.clone();
-                        }
-                        if fields.contains("required") {
-                            installation.required = current.required;
-                        }
-                    }
-                    // OAuth replacement can clear the old account's durable
-                    // credentials. A reversible package activation must keep
-                    // that account usable if a later component fails.
-                    if preserve_oauth_identity
-                        && matches!(current.transport, McpTransportConfig::StreamableHttp { .. })
-                    {
-                        let client_secret = current
-                            .auth
-                            .oauth
-                            .as_ref()
-                            .and_then(|oauth| oauth.client_secret_ref.as_deref());
-                        let changes_oauth = !pioneer_mcp_oauth::McpOAuthService::same_configuration(
-                            &current,
-                            &installation,
-                        ) || item.secrets.iter().any(|secret| {
-                            Some(secret.ref_id.as_str()) == client_secret
-                                && !self
-                                    .gateway_secrets
-                                    .get_mcp_secret(&secret.ref_id)
-                                    .is_ok_and(|current| {
-                                        current.as_deref() == Some(secret.value.as_str())
-                                    })
-                        });
-                        if changes_oauth
-                            && self
-                                .mcp_service
-                                .oauth()
-                                .has_saved_connection(
-                                    row.id.as_deref().expect("owned native MCP installation"),
+                    let fields: std::collections::BTreeSet<String> = serde_json::from_str(
+                        &link
+                            .ok_or_else(|| {
+                                mcp_error(
+                                    Some(request_id.clone()),
+                                    INVALID_REQUEST_CODE,
+                                    MCP_ERROR_INTERNAL,
+                                    "native MCP ownership changed",
+                                    json!({}),
                                 )
-                                .await
-                                .map_err(|_| {
-                                    mcp_error(
-                                        Some(request_id.clone()),
-                                        INVALID_REQUEST_CODE,
-                                        MCP_ERROR_INTERNAL,
-                                        "native MCP authorization is unavailable",
-                                        json!({}),
-                                    )
-                                })?
-                        {
-                            return Err(mcp_error(
-                                Some(request_id),
-                                INVALID_REQUEST_CODE,
-                                MCP_ERROR_INVALID_REQUEST,
-                                "apps.registry_oauth_identity_change",
-                                json!({}),
-                            ));
-                        }
+                            })?
+                            .override_fields_json,
+                    )
+                    .map_err(|_| {
+                        mcp_error(
+                            Some(request_id.clone()),
+                            INVALID_REQUEST_CODE,
+                            MCP_ERROR_INTERNAL,
+                            "native MCP overrides are unavailable",
+                            json!({}),
+                        )
+                    })?;
+                    if fields.contains("transport") {
+                        installation.transport = current.transport.clone();
+                    }
+                    if fields.contains("auth") {
+                        installation.auth = current.auth.clone();
+                    }
+                    if fields.contains("secret_refs") {
+                        installation.secret_refs = current.secret_refs.clone();
+                    }
+                    if fields.contains("display_name") {
+                        installation.display_name = current.display_name.clone();
+                    }
+                    if fields.contains("required") {
+                        installation.required = current.required;
                     }
                 }
-            }
+                Some(current)
+            } else {
+                None
+            };
             if ownership.is_some() {
                 // A package update can retain native auth/transport overrides.
                 // Materialize only refs still used after applying those masks.
                 let retained_refs = mcp_secret_ref_ids(&installation.secret_refs);
                 item.secrets
                     .retain(|secret| retained_refs.contains(&secret.ref_id));
+            }
+            if let Some(owner) = ownership
+                && owner.kind == pioneer_protocol::PackageKind::App
+            {
+                self.gateway_secrets
+                    .mcp_oauth_persistence()
+                    .prepare_installation_storage(&owner.child_id)
+                    .await
+                    .map_err(|error| {
+                        if error == pioneer_keystore::KeystoreError::StorageFull {
+                            super::super::packages::plugin_error(&request_id, "apps.disk_capacity")
+                        } else {
+                            super::super::packages::plugin_error(
+                                &request_id,
+                                "plugins.component_install_failed",
+                            )
+                        }
+                    })?;
+                if let Some(snapshot) = app_secret_snapshot {
+                    let staged = self.stage_app_mcp_secret_refs(
+                        &owner.child_id,
+                        snapshot,
+                        previous.as_ref(),
+                        &mut installation,
+                        &mut item.secrets,
+                    );
+                    staged.map_err(|error| {
+                        let code = super::super::apps::storage::AppStorage::disk_error(&error)
+                            .unwrap_or("plugins.component_install_failed");
+                        super::super::packages::plugin_error(&request_id, code)
+                    })?;
+                }
+            }
+            if let (Some(row), Some(current)) = (&existing, &previous) {
+                // OAuth replacement can clear the old account's durable
+                // credentials. A reversible package activation must keep
+                // that account usable if a later component fails.
+                if oauth_mode == PackageMcpOAuth::Preserve
+                    && matches!(current.transport, McpTransportConfig::StreamableHttp { .. })
+                {
+                    let client_secret = current
+                        .auth
+                        .oauth
+                        .as_ref()
+                        .and_then(|oauth| oauth.client_secret_ref.as_deref());
+                    let changes_oauth = !pioneer_mcp_oauth::McpOAuthService::same_configuration(
+                        current,
+                        &installation,
+                    ) || item.secrets.iter().any(|secret| {
+                        Some(secret.ref_id.as_str()) == client_secret
+                            && !self
+                                .gateway_secrets
+                                .get_mcp_secret(&secret.ref_id)
+                                .is_ok_and(|current| {
+                                    current.as_deref() == Some(secret.value.as_str())
+                                })
+                    });
+                    if changes_oauth
+                        && self
+                            .mcp_service
+                            .oauth()
+                            .has_saved_connection(
+                                row.id.as_deref().expect("owned native MCP installation"),
+                            )
+                            .await
+                            .map_err(|_| {
+                                mcp_error(
+                                    Some(request_id.clone()),
+                                    INVALID_REQUEST_CODE,
+                                    MCP_ERROR_INTERNAL,
+                                    "native MCP authorization is unavailable",
+                                    json!({}),
+                                )
+                            })?
+                    {
+                        return Err(mcp_error(
+                            Some(request_id),
+                            INVALID_REQUEST_CODE,
+                            MCP_ERROR_INVALID_REQUEST,
+                            "apps.registry_oauth_identity_change",
+                            json!({}),
+                        ));
+                    }
+                }
             }
             if let Some(change) = native.as_deref_mut() {
                 // Legacy parsing is unchanged. Only an owned edit allocates fresh
@@ -668,20 +732,30 @@ impl MessageProcessor {
                     secret.value.as_str(),
                     Some(label),
                 ) {
+                    // The keystore can commit the value before writing its
+                    // metadata. Include the failing ref if this attempt owns it.
+                    written_secret_ref_ids.insert(secret.ref_id.clone());
                     let cleanup_refs = written_secret_ref_ids
                         .difference(&old_secret_ref_ids)
                         .map(String::as_str);
-                    let cleanup_report =
-                        self.gateway_secrets
-                            .delete_mcp_secrets(if native.is_some() {
-                                Vec::new()
-                            } else {
-                                cleanup_refs.collect()
-                            });
+                    let cleanup_report = self.gateway_secrets.delete_mcp_secrets(
+                        if native.is_some() || app_secret_snapshot.is_some() {
+                            Vec::new()
+                        } else {
+                            cleanup_refs.collect()
+                        },
+                    );
                     warn_mcp_secret_delete_report(
                         "mcp_install_keystore_write_failure",
                         &cleanup_report,
                     );
+                    if ownership
+                        .is_some_and(|owner| owner.kind == pioneer_protocol::PackageKind::App)
+                        && let Some(code) =
+                            super::super::apps::storage::AppStorage::disk_error(&error)
+                    {
+                        return Err(super::super::packages::plugin_error(&request_id, code));
+                    }
                     return Err(mcp_error(
                         Some(request_id.clone()),
                         INVALID_REQUEST_CODE,
@@ -742,6 +816,23 @@ impl MessageProcessor {
                 created_at_unix: now,
             };
 
+            if oauth_mode == PackageMcpOAuth::Deferred
+                && app_secret_snapshot.is_some()
+                && let Some(owner) = ownership
+            {
+                self.mcp_service
+                    .oauth()
+                    .prepare_app_replacement(&owner.child_id, &installation)
+                    .await
+                    .map_err(|error| {
+                        let code = if error == pioneer_keystore::KeystoreError::StorageFull {
+                            "apps.disk_capacity"
+                        } else {
+                            "plugins.component_install_failed"
+                        };
+                        super::super::packages::plugin_error(&request_id, code)
+                    })?;
+            }
             let installation_id = match self
                 .crud_store
                 .upsert_mcp_server_installation_with_plugin_native_change(
@@ -758,13 +849,13 @@ impl MessageProcessor {
                     let cleanup_refs = written_secret_ref_ids
                         .difference(&old_secret_ref_ids)
                         .map(String::as_str);
-                    let cleanup_report =
-                        self.gateway_secrets
-                            .delete_mcp_secrets(if native.is_some() {
-                                Vec::new()
-                            } else {
-                                cleanup_refs.collect()
-                            });
+                    let cleanup_report = self.gateway_secrets.delete_mcp_secrets(
+                        if native.is_some() || app_secret_snapshot.is_some() {
+                            Vec::new()
+                        } else {
+                            cleanup_refs.collect()
+                        },
+                    );
                     warn_mcp_secret_delete_report("mcp_install_db_failure", &cleanup_report);
                     return Err(mcp_error(
                         Some(request_id.clone()),
@@ -776,13 +867,33 @@ impl MessageProcessor {
                 }
             };
             record.id = Some(installation_id.clone());
-            if matches!(
-                installation.transport,
-                McpTransportConfig::StreamableHttp { .. }
-            ) {
+            if oauth_mode != PackageMcpOAuth::Deferred
+                && matches!(
+                    installation.transport,
+                    McpTransportConfig::StreamableHttp { .. }
+                )
+            {
                 let oauth = self.mcp_service.oauth();
-                let outcome = oauth.synchronize(&installation_id, &installation).await;
-                if (ownership.is_some() || native.is_some()) && outcome.is_err() {
+                let synchronized = if app_owned {
+                    match oauth
+                        .synchronize_app_http(&installation_id, &installation)
+                        .await
+                    {
+                        Err(pioneer_keystore::KeystoreError::StorageFull) => {
+                            return Err(super::super::packages::plugin_error(
+                                &request_id,
+                                "apps.disk_capacity",
+                            ));
+                        }
+                        result => result.is_ok(),
+                    }
+                } else {
+                    oauth
+                        .synchronize(&installation_id, &installation)
+                        .await
+                        .is_ok()
+                };
+                if (ownership.is_some() || native.is_some()) && !synchronized {
                     return Err(mcp_error(
                         Some(request_id.clone()),
                         INVALID_REQUEST_CODE,
@@ -791,7 +902,7 @@ impl MessageProcessor {
                         json!({}),
                     ));
                 }
-                if outcome.is_ok() {
+                if synchronized {
                     if oauth_callback_unavailable {
                         let _ = oauth
                             .begin_install_without_callback(
@@ -817,10 +928,12 @@ impl MessageProcessor {
                     }
                 }
             }
-            if !matches!(
-                installation.transport,
-                McpTransportConfig::StreamableHttp { .. }
-            ) {
+            if oauth_mode != PackageMcpOAuth::Deferred
+                && !matches!(
+                    installation.transport,
+                    McpTransportConfig::StreamableHttp { .. }
+                )
+            {
                 if let Err(error) = self.mcp_service.oauth().disconnect(&installation_id).await {
                     if ownership.is_some() || native.is_some() {
                         return Err(mcp_error(
@@ -838,7 +951,7 @@ impl MessageProcessor {
 
             // The App lifecycle retires stale refs after activation commits.
             // Keep the previous values materialized throughout reversible work.
-            if !preserve_oauth_identity {
+            if oauth_mode == PackageMcpOAuth::Immediate {
                 let stale_refs = old_secret_ref_ids
                     .difference(&new_secret_ref_ids)
                     .map(String::as_str);
@@ -923,7 +1036,7 @@ impl MessageProcessor {
 
 /// Fresh opaque refs for an owned edit. Literal values and native standalone
 /// parser interpretation never pass through this mapping.
-fn remap_owned_secret_refs(
+pub(in crate::message) fn remap_owned_secret_refs(
     installation: &mut McpServerInstallation,
     remap: &std::collections::BTreeMap<String, String>,
 ) {

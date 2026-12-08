@@ -880,6 +880,16 @@ async fn run_gateway_until_shutdown_inner(
     message_processor.bind_agent_tool_bridges().await;
     message_processor.bind_memory_bridge_if_enabled().await;
     message_processor.recover_skill_staging().await;
+    if message_processor.recover_unpublished_apps().await.is_err() {
+        tracing::warn!("Unpublished App installation recovery could not complete");
+    }
+    if message_processor
+        .recover_app_update_staging()
+        .await
+        .is_err()
+    {
+        tracing::warn!("App update staging recovery could not complete");
+    }
     message_processor
         .cleanup_stale_skill_uploads(now_timestamp_secs())
         .await;

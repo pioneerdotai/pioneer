@@ -9,7 +9,7 @@ pub struct WorkspaceSkillPolicyRecord {
     pub allow_implicit_invocation: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SkillInstallationRecord {
     pub skill_id: SkillId,
     pub owner: Option<String>,

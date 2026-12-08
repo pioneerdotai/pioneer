@@ -10,6 +10,7 @@ db-keystore = "0.6"
 keyring-core = "1"
 serde.workspace = true
 serde_json.workspace = true
+turso = { version = "0.8", default-features = false }
 zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]

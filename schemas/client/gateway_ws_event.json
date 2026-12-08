@@ -7138,6 +7138,12 @@
     "SkillsUploadChunkAckNotification": {
       "type": "object",
       "properties": {
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "len": {
           "type": "integer",
           "format": "uint64",

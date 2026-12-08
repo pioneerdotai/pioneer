@@ -7,8 +7,11 @@ use pioneer_observability::app_startup::AppTrace;
 use pioneer_observability::app_startup::{TimedIo, measure, profile};
 use pioneer_observability::scenario::Outcome as AppTraceOutcome;
 mod lifecycle;
-pub(super) use lifecycle::dev_update_wait_reason;
+#[cfg(test)]
+pub(in crate::message) use lifecycle::PAUSE_APP_ACTIVATION;
+pub(crate) use lifecycle::app_oauth_activation_pending;
 pub(super) use lifecycle::retained_app;
+pub(super) use lifecycle::{dev_purge_pending, dev_update_wait_reason};
 use pioneer_crud::PluginOwnershipWrite;
 use pioneer_packages::{ComponentPlan, Entry, Snapshot};
 pub(super) mod package_plan;
@@ -37,6 +40,8 @@ struct PluginNativeInventory {
     skills: Option<std::collections::HashMap<String, (bool, String)>>,
     mcp: Option<std::collections::HashMap<String, (bool, Option<String>)>>,
 }
+
+const APP_INSTALL_MARKER: &str = ".app-installing";
 
 #[derive(Serialize, Deserialize)]
 struct PendingInstall {
@@ -71,6 +76,9 @@ fn validate_registry_package(
 }
 
 fn package_parse_error(id: &RequestId, error: anyhow::Error) -> JsonRpcErrorResponse {
+    if let Some(code) = AppStorage::disk_error(&error) {
+        return plugin_error(id, code);
+    }
     if let Some(detail) = error.downcast_ref::<pioneer_apps::ManifestError>() {
         let mut response = plugin_error(id, "apps.package_rejected");
         response.error.data = Some(json!({"code":detail.code,"field":detail.field}));
@@ -399,6 +407,23 @@ async fn load_uploaded_plugin(
     .await
 }
 
+pub(super) fn retained_native_root(package: &Path) -> PathBuf {
+    package.with_file_name("package-retained-native")
+}
+
+/// Flush the journal directory and its entry in the App root before native
+/// state can depend on a file written into it.
+pub(in crate::message) fn sync_app_native_journal_dir(root: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(root)?.sync_all()?;
+        std::fs::File::open(root.parent().context("missing App package directory")?)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    Ok(())
+}
+
 // Publish the validated regular-file snapshot without changing bytes or modes.
 fn publish_package(snapshot: &Snapshot, root: &Path) -> anyhow::Result<()> {
     publish_package_cancellable(snapshot, root, &tokio_util::sync::CancellationToken::new())
@@ -471,7 +496,7 @@ fn publish_package_cancellable(
         Ok(())
     })();
     if result.is_err() {
-        let _ = std::fs::remove_dir_all(root);
+        let _ = super::package_delivery::remove_owned_package_tree(root);
     }
     result
 }
@@ -796,27 +821,13 @@ impl MessageProcessor {
                         return Ok(json!(upload_preview_response(&cached.plan)));
                     }
                 }
-                let storage_root = self.package_storage_root(&workspace, kind);
-                let (mut source, snapshot, plan) =
+                let (source, snapshot, plan) =
                     if let Some(cached) = preview_slot.as_mut().and_then(|slot| slot.as_mut()) {
                         if expected.as_deref() != Some(cached.plan.tree_digest.as_str()) {
                             return Err(plugin_error(id, "plugins.fingerprint_changed"));
                         }
-                        let reuse = AppTrace::start("install.reuse_preview");
-                        let writes = self
-                            .app_storage
-                            .reserve_package(
-                                None,
-                                &storage_root,
-                                cached.source.package_limits,
-                                self.agent_manager.control_operation_deadline(),
-                            )
-                            .await
-                            .map_err(|error| plugin_error(id, AppStorage::error_code(&error)));
-                        reuse.result(&writes);
-                        let writes = writes?;
                         let PreparedAppUpload {
-                            mut source,
+                            source,
                             snapshot,
                             plan,
                             ..
@@ -824,7 +835,6 @@ impl MessageProcessor {
                             .as_mut()
                             .and_then(|slot| slot.take())
                             .expect("locked prepared preview");
-                        source.publication_space = Some(writes.publication);
                         (source, snapshot, plan)
                     } else {
                         self.prepare_uploaded_package(
@@ -838,7 +848,6 @@ impl MessageProcessor {
                             } else {
                                 PackageUploadMode::Preview
                             },
-                            None,
                         )
                         .await?
                     };
@@ -864,11 +873,12 @@ impl MessageProcessor {
                                 .map_err(|_| invalid())
                         }
                     } else {
+                        let storage_root = self.package_storage_root(&workspace, kind);
                         self.install_plugin(
                             context,
                             id,
                             &workspace,
-                            Some(&mut source),
+                            Some(&source),
                             None,
                             None,
                             None,
@@ -892,6 +902,15 @@ impl MessageProcessor {
                         })
                         .await; // Best-effort cleanup cannot replace the committed result.
                     }
+                    drop(_upload_guard);
+                    if kind == PackageKind::App
+                        && outcome
+                            .as_ref()
+                            .is_err_and(|error| error.error.message == "apps.disk_capacity")
+                    {
+                        self.abort_invalid_materialized_upload(&owner, &source, id)
+                            .await;
+                    }
                     outcome.map(|item| json!(item))
                 } else {
                     // Revalidate after preparation too: a concurrent abort/consume
@@ -904,7 +923,6 @@ impl MessageProcessor {
                         && let Ok(permit) =
                             self.app_upload_preview_slots.clone().try_acquire_owned()
                     {
-                        drop(source.publication_space.take());
                         **slot = Some(PreparedAppUpload {
                             source,
                             snapshot,
@@ -947,7 +965,7 @@ impl MessageProcessor {
                 .await;
         }
         let owner = AuthenticatedTransferOwner::from_request_context(context);
-        let (mut source, snapshot, plan) = self
+        let (source, snapshot, plan) = self
             .prepare_uploaded_package(
                 &owner,
                 workspace,
@@ -955,7 +973,6 @@ impl MessageProcessor {
                 id,
                 PackageKind::App,
                 PackageUploadMode::RegistryInstall,
-                context.app_catalog_install_deadline(),
             )
             .await?;
         validate_registry_package(id, slug, release, &source, &plan)?;
@@ -966,7 +983,7 @@ impl MessageProcessor {
                 context,
                 id,
                 workspace,
-                Some(&mut source),
+                Some(&source),
                 None,
                 Some(&release.identity),
                 Some(admission),
@@ -996,7 +1013,6 @@ impl MessageProcessor {
         id: &RequestId,
         kind: PackageKind,
         mode: PackageUploadMode,
-        request_deadline: Option<tokio::time::Instant>,
     ) -> Result<(MaterializedSkillSource, Snapshot, PackagePlan), JsonRpcErrorResponse> {
         let install = !matches!(mode, PackageUploadMode::Preview);
         let registry = matches!(mode, PackageUploadMode::RegistryInstall);
@@ -1024,7 +1040,6 @@ impl MessageProcessor {
             id,
             kind.as_str(),
             Some(&publication),
-            request_deadline,
         );
         let source = match &trace {
             Some(trace) => trace.correlation().scope(materialize).await,
@@ -1066,22 +1081,21 @@ impl MessageProcessor {
         context: &RequestContext,
         request_id: &RequestId,
         workspace: &str,
-        uploaded: Option<&mut MaterializedSkillSource>,
-        dev: Option<super::apps::dev::DevSource>,
+        uploaded: Option<&MaterializedSkillSource>,
+        dev: Option<super::apps::dev::DevInstall>,
         registry_origin: Option<&AppRegistryIdentity>,
         mut app_install: Option<Arc<AppInstallAdmission>>,
         runtime_root: &Path,
         snapshot: Snapshot,
         plan: PackagePlan,
     ) -> Result<PluginItem, JsonRpcErrorResponse> {
-        let (upload, source_cleanup, uploaded_publication, staged_source) = match uploaded {
+        let (upload, source_cleanup, staged_source) = match uploaded {
             Some(source) => (
                 Some(&source.upload),
                 Some(source.cleanup.clone()),
-                source.publication_space.take(),
                 source.indexed_archive.then(|| source.source_dir.clone()),
             ),
-            None => (None, None, None, None),
+            None => (None, None, None),
         };
         let error = || plugin_error(request_id, "plugins.install_failed");
         let plugin_id = pioneer_protocol::generate_id(21);
@@ -1108,26 +1122,6 @@ impl MessageProcessor {
                     .map_err(|error| plugin_error(request_id, AppStorage::error_code(&error)))?,
             );
         }
-        let publication_space = if dev.is_some() {
-            let writes = self
-                .app_storage
-                .reserve_package(
-                    None,
-                    runtime_root,
-                    pioneer_apps::SOURCE_LIMITS,
-                    self.agent_manager.control_operation_deadline(),
-                )
-                .await
-                .map_err(|error| {
-                    plugin_error(
-                        request_id,
-                        super::apps::storage::AppStorage::error_code(&error),
-                    )
-                })?;
-            Some(writes.publication)
-        } else {
-            uploaded_publication
-        };
         let adopt = plan.kind == PackageKind::App
             && staged_source.is_some()
             && plan.app.as_ref().is_some_and(|app| {
@@ -1151,7 +1145,6 @@ impl MessageProcessor {
         let (mut staging, plan, pending) = super::package_delivery::prepare_cancellable(
             move |cancellation| -> anyhow::Result<_> {
                 let _app_install = stage_admission;
-                let _publication_space = publication_space;
                 let _source_cleanup = source_cleanup;
                 let mut staging = super::package_delivery::TemporaryDirectory::new()?;
                 std::fs::create_dir_all(new_root.parent().context("plugins.root_invalid")?)?;
@@ -1162,9 +1155,13 @@ impl MessageProcessor {
                     dir.mode(0o700);
                 }
                 dir.create(&new_root)?;
-                staging.remove_on_drop(new_root.clone());
-                if let Some(dev) = &dev {
-                    std::fs::write(new_root.join("dev.json"), serde_json::to_vec(dev)?)?;
+                if plan.kind == PackageKind::App {
+                    staging.own_app_install(new_root.clone());
+                    // Startup can distinguish an unpublished attempt from
+                    // unrelated or pre-existing directories in managed storage.
+                    std::fs::File::create_new(new_root.join(APP_INSTALL_MARKER))?;
+                } else {
+                    staging.remove_on_drop(new_root.clone());
                 }
                 let package = new_root.join("package");
                 let publish = || {
@@ -1190,7 +1187,13 @@ impl MessageProcessor {
                         &plan.presentation.metadata,
                     )?;
                 }
-                std::fs::create_dir(new_root.join("data"))?;
+                let data = new_root.join("data");
+                std::fs::create_dir(&data)?;
+                if let Some(dev) = &dev {
+                    // Local Add requires credentials in its response. Stage
+                    // them before a durable parent or any native child exists.
+                    dev.prepare(&new_root, &data)?;
+                }
                 let pending = PendingInstall {
                     children: plan
                         .components
@@ -1210,7 +1213,12 @@ impl MessageProcessor {
             },
         )
         .await
-        .map_err(|_| plugin_error(request_id, "plugins.install_failed"))?;
+        .map_err(|error| {
+            plugin_error(
+                request_id,
+                AppStorage::disk_error(&error).unwrap_or("plugins.install_failed"),
+            )
+        })?;
         if let Some(mut trace) = publication {
             trace.finish(AppTraceOutcome::Confirmed);
         }
@@ -1326,15 +1334,17 @@ impl MessageProcessor {
             trace.result(&reserve);
         }
         if let Err(reserve_error) = reserve {
-            // A failed reserve response does not prove rollback. Match update's
-            // conservative reconciliation: delete only after a successful read
-            // proves that this upload has no durable parent. Read failure keeps
-            // staging for recovery instead of deleting possibly committed bytes.
+            // The generated ID is the only parent that can own this root.
+            // Failed or timed out settlement leaves the staging marker intact.
             if matches!(
-                self.crud_store.find_plugin_by_upload(&source_id).await,
+                self.package_after_writer_settles(&parent.id).await,
                 Ok(None)
             ) {
-                staging.remove_on_drop(root.clone());
+                if plan.kind == PackageKind::App {
+                    staging.own_app_install(root.clone());
+                } else {
+                    staging.remove_on_drop(root.clone());
+                }
             }
             return Err(if reserve_error.to_string() == "apps.slug_conflict" {
                 plugin_error(request_id, "apps.slug_conflict")
@@ -1352,7 +1362,37 @@ impl MessageProcessor {
                 .limits_for_package(parent.kind),
             _lock: Arc::new(_parent_guard),
         };
+        if plan.kind == PackageKind::App {
+            let _ = parent_guard
+                .fs(|parent| {
+                    let package = Path::new(&parent.package_path);
+                    let root = package.parent().context("apps.invalid_path")?;
+                    std::fs::remove_file(root.join(APP_INSTALL_MARKER))?;
+                    Ok(())
+                })
+                .await;
+        }
+        if plan.kind == PackageKind::App
+            && let Some(upload) = upload
+        {
+            let payload = upload.clone();
+            let _ = parent_guard
+                .fs(move |_| super::package_delivery::upload::cleanup_consumed_payload(&payload))
+                .await;
+        }
         self.skill_upload_owners.lock().await.remove(&source_id);
+
+        if let Err(failure) = self
+            .prepare_fresh_app_mcp_storage(&parent, &pending.children)
+            .await
+        {
+            if let Some(code) = super::apps::storage::AppStorage::disk_error(&failure) {
+                self.purge_failed_app_install(context, request_id, parent_guard)
+                    .await;
+                return Err(plugin_error(request_id, code));
+            }
+            return Err(error());
+        }
 
         let mut components =
             (plan.kind == PackageKind::App).then(|| AppTrace::start("install.components"));
@@ -1415,7 +1455,8 @@ impl MessageProcessor {
                                 &ownership,
                                 None,
                                 true,
-                                false,
+                                mcp::PackageMcpOAuth::Immediate,
+                                None,
                             )
                             .await
                             .and_then(|response| {
@@ -1443,11 +1484,10 @@ impl MessageProcessor {
                 && let Some(code) =
                     super::apps::storage::AppStorage::capacity_error(&error.error.message)
             {
-                self.crud_store
-                    .finish_plugin_mutation(&plugin_id, 1, "interrupted", Some(code.into()))
-                    .await
-                    .map_err(|_| plugin_error(request_id, "plugins.interrupted"))?;
-                self.publish_plugin_changed(&parent_guard.parent).await;
+                // The new parent has never been active. Reuse durable removal
+                // to clean its native children and files, preserving this error.
+                self.purge_failed_app_install(context, request_id, parent_guard)
+                    .await;
                 return Err(plugin_error(request_id, code));
             }
             if result.is_err() {
@@ -1473,14 +1513,20 @@ impl MessageProcessor {
             .prepare_plugin_reload(&plugin_id, 1)
             .await
             .map_err(|_| error())?;
-        if self
+        if let Err(reload_error) = self
             .mcp_service
             .reload_after_plugin_change(&parent_guard)
             .await
-            .is_err()
         {
             if let Some(trace) = reload_trace.as_mut() {
                 trace.finish(AppTraceOutcome::Failed);
+            }
+            if plan.kind == PackageKind::App
+                && let Some(code) = AppStorage::disk_error(&reload_error)
+            {
+                self.purge_failed_app_install(context, request_id, parent_guard)
+                    .await;
+                return Err(plugin_error(request_id, code));
             }
             self.crud_store
                 .finish_plugin_mutation(

@@ -73,6 +73,10 @@ pub(crate) struct SkillsRuntimeContext {
 mod catalog;
 pub(in crate::message) use catalog::{member_skill_is_operationally_visible, skill_is_disclosed};
 mod lifecycle;
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::message) static FAIL_APP_SKILL_LOCK_UNINSTALL: std::path::PathBuf;
+}
 mod policy;
 mod storage_relocation;
 mod upload;
@@ -393,20 +397,6 @@ fn parse_persisted_trust_level(value: &str) -> Result<pioneer_skills::SkillTrust
     }
 }
 
-#[derive(Clone, Copy)]
-struct AppSkillLockWrite;
-
-impl AppSkillLockWrite {
-    fn reserve(
-        self,
-        storage: &super::apps::storage::AppStorage,
-        path: &Path,
-        bytes: usize,
-    ) -> Result<super::apps::storage::DiskReservation> {
-        storage.reserve_skill_lock(path, bytes, None)
-    }
-}
-
 impl MessageProcessor {
     pub(crate) async fn ensure_skills_lock_v2_locked(
         &self,
@@ -414,27 +404,10 @@ impl MessageProcessor {
         source_kind: SkillSourceKind,
         scope_key: &str,
     ) -> Result<pioneer_skills::SkillsLock> {
-        self.ensure_skills_lock_for_write(lock_path, source_kind, scope_key, None)
-            .await
-    }
-
-    async fn ensure_skills_lock_for_write(
-        &self,
-        lock_path: &Path,
-        source_kind: SkillSourceKind,
-        scope_key: &str,
-        app_write: Option<AppSkillLockWrite>,
-    ) -> Result<pioneer_skills::SkillsLock> {
         let candidates = self
             .skill_lock_conversion_candidates(source_kind, scope_key)
             .await?;
-        if let Some(write) = app_write {
-            pioneer_skills::ensure_skills_lock_v2_admitted(lock_path, &candidates, |path, bytes| {
-                write.reserve(&self.app_storage, path, bytes)
-            })
-        } else {
-            pioneer_skills::ensure_skills_lock_v2(lock_path, &candidates)
-        }
+        pioneer_skills::ensure_skills_lock_v2(lock_path, &candidates)
     }
 
     async fn skill_lock_conversion_candidates(

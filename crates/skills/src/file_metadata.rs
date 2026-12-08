@@ -2,6 +2,61 @@ use anyhow::Result;
 use std::fs;
 use std::path::Path;
 
+/// Discard an owned package tree. Its directory modes may come from a local
+/// source snapshot. Callers must verify the ownership and containment of the
+/// root before calling. Restore owner access only on directories being discarded.
+pub fn remove_owned_package_tree(path: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    match std::fs::remove_dir_all(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        #[cfg(unix)]
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            use rustix::fs::{Mode, OFlags, open};
+            const DIRECTORY: OFlags = OFlags::RDONLY
+                .union(OFlags::DIRECTORY)
+                .union(OFlags::NOFOLLOW)
+                .union(OFlags::CLOEXEC);
+            let dir = open(path, DIRECTORY, Mode::empty())?;
+            allow_owned_directory_removal(&dir, DIRECTORY)?;
+            std::fs::remove_dir_all(path)
+        }
+        result => result,
+    }
+}
+
+#[cfg(unix)]
+fn allow_owned_directory_removal(
+    dir: &rustix::fd::OwnedFd,
+    flags: rustix::fs::OFlags,
+) -> std::io::Result<()> {
+    use rustix::fs::{Dir, Mode, fchmod, fstat, openat};
+    use rustix::io::Errno;
+
+    let stat = fstat(dir)?;
+    let mode = Mode::from_raw_mode(stat.st_mode);
+    if !mode.contains(Mode::RWXU) {
+        fchmod(dir, mode | Mode::RWXU)?;
+    }
+    for entry in Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        // Open descendants relative to the already verified directory. Never
+        // change permissions through a symlink or on an ordinary file.
+        match openat(dir, name, flags, Mode::empty()) {
+            Ok(child) if fstat(&child)?.st_dev == stat.st_dev => {
+                allow_owned_directory_removal(&child, flags)?;
+            }
+            Ok(_) => return Err(Errno::XDEV.into()),
+            Err(Errno::NOTDIR | Errno::LOOP | Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub fn file_link_count(_path: &Path, metadata: &fs::Metadata) -> Result<u64> {
     use std::os::unix::fs::MetadataExt;
