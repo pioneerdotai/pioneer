@@ -1,5 +1,6 @@
 use super::*;
 use anyhow::Context as _;
+use pioneer_crud::PluginOwnershipWrite;
 
 impl MessageProcessor {
     pub(crate) async fn skills_update(
@@ -873,7 +874,7 @@ impl AppSkillLockCheckpoint {
         let mut entry = tempfile::NamedTempFile::new_in(root)?;
         entry.write_all(&serde_json::to_vec(self)?)?;
         entry.as_file().sync_all()?;
-        entry.persist_noclobber(path)?;
+        entry.persist_noclobber(&path)?;
         super::super::super::packages::sync_app_native_journal_dir(root)
     }
 }

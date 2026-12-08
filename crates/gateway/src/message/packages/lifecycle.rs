@@ -3030,6 +3030,7 @@ impl MessageProcessor {
                             server_name: previous.name.clone(),
                             raw_tool_name: None,
                             callable_name: None,
+                            catalog_version: None,
                             action: "update".into(),
                             decision: "allowed".into(),
                             reason_code: Some("app_update_rollback".into()),

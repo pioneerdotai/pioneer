@@ -14,7 +14,7 @@ use pioneer_observability::{
     scenario::{Correlation, Outcome},
 };
 use sha2::Digest;
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 use tokio_util::sync::CancellationToken;
 
 const ROOT_DISK_MIB: u32 = 1024;
