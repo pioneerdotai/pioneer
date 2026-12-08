@@ -6518,6 +6518,19 @@ mod tests {
                 .await
                 .unwrap();
             let installation = installation_from_record(&row).unwrap();
+            // An empty slot has nothing to delete. Seed the durable marker
+            // so this fixture exercises a failing cleanup of existing state.
+            pioneer_keystore::SecretStore::put_string(
+                &secrets.inner,
+                &pioneer_keystore::SecretId::mcp_oauth(&format!("{a}::promotion")).unwrap(),
+                "pending",
+                pioneer_keystore::SecretMeta::new(
+                    pioneer_keystore::SecretKind::McpOAuth,
+                    None,
+                    now_timestamp_secs(),
+                ),
+            )
+            .unwrap();
             *secrets.fail_delete.lock().unwrap() = Some(a.clone());
             assert!(
                 service

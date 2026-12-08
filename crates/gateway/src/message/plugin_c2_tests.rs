@@ -2715,7 +2715,9 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
             }
             completed = &mut operation => {
                 completed.unwrap();
-                return recv_response_by_id(&mut harness.rx, &id).await.result;
+                timeout(Duration::from_secs(2), harness.rx.recv_response(&id))
+                    .await
+                    .unwrap_or_else(|_| panic!("timed out waiting for {method}"))
             }
         };
         let Some(Message::Text(payload)) = response else {

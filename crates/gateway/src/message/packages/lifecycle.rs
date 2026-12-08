@@ -2822,10 +2822,13 @@ impl MessageProcessor {
                             .as_ref()
                             .or(link.mcp_installation_id.as_ref())
                             .is_some_and(|id| restored_members.contains(id))
-                        || (link.skill_id.is_some()
+                        // Retirement changes the link only. The previous
+                        // native object and its credentials are still intact.
+                        || ((link.skill_id.is_some() || link.mcp_installation_id.is_some())
                             && current.iter().any(|retired| {
                                 same_member(retired, link)
                                     && retired.skill_id == link.skill_id
+                                    && retired.mcp_installation_id == link.mcp_installation_id
                                     && retired.diagnostic.as_deref()
                                         == Some(REGISTRY_RETIRED_COMPONENT)
                             }))
