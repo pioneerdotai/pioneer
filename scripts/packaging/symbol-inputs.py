@@ -84,6 +84,8 @@ def export(args):
             for path in paths:
                 if not path.is_absolute() or ".." in path.parts:
                     raise ValueError(f"unsupported non-absolute object path: {path}")
+                if native["livekit_sdk_object"](path) and not path.exists():
+                    continue
                 files["objects/" + path.as_posix().lstrip("/")] = path
         elif fmt == "pe_codeview_guid_age":
             pdb = binary.with_name(binary.stem.replace("-", "_") + ".pdb")

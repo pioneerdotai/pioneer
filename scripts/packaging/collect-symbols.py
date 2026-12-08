@@ -10,10 +10,24 @@ import math
 import mmap
 import os
 import pathlib
+import re
 import shutil
 import struct
 import subprocess
 import sys
+
+
+def livekit_sdk_object(path):
+    # The prelinked WebRTC SDK retains paths from LiveKit's build machine.
+    return re.fullmatch(
+        r"(?:/[^/]+)*/rust-sdks/rust-sdks/webrtc-sys/libwebrtc/src/"
+        r"out-(?:arm64|x64)-release/obj/sdk/(?:[^/]+/)*[^/]+\.o", str(path))
+
+
+def missing_livekit_warning(line):
+    match = re.fullmatch(r"warning: \((?:arm64|x86_64)\) (/.+) unable to open object file: "
+                         r"No such file or directory", line)
+    return match and livekit_sdk_object(match[1])
 
 
 def command(*args):
@@ -183,7 +197,8 @@ def main():
                                     capture_output=True, text=True)
             (destination/'dsymutil.stdout').write_text(result.stdout)
             (destination/'dsymutil.stderr').write_text(result.stderr)
-            if result.returncode or result.stderr.strip():
+            if result.returncode or any(not missing_livekit_warning(line)
+                                        for line in result.stderr.strip().splitlines()):
                 raise ValueError('dSYM generation/verification failed or warned; inspect retained dsymutil logs')
         else:
             command('xcrun', 'dsymutil', str(args.binary), '-o', str(symbols))
