@@ -533,7 +533,7 @@ mod tests {
         let error = super::write_encoded_skills_lock_atomic(
             &lock,
             "payload",
-            &SkillsLock::default(),
+            &super::SkillsLock::default(),
             |_| {},
         )
         .expect_err("cannot replace a directory with a lockfile");
