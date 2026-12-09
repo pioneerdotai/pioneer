@@ -12444,6 +12444,7 @@ name = "pioneer-desktop-apps"
 version = "1.6.0"
 dependencies = [
  "anyhow",
+ "dirs 7.0.0",
  "gpui-kit",
  "gpui-webview",
  "pioneer-client",
@@ -12451,7 +12452,6 @@ dependencies = [
  "rand 0.10.4",
  "rust-i18n",
  "serde_json",
- "sysinfo",
  "tempfile",
  "tokio",
  "url",

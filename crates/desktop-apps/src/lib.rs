@@ -8,6 +8,7 @@ use gpui_webview::WebView;
 use pioneer_client::{apps::AppViewContextSource, core::ClientCore};
 use pioneer_observability::{app_startup::AppTrace, scenario::Outcome};
 use std::{sync::Arc, time::Duration};
+mod download;
 mod view_bridge;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AppPlacement {
@@ -51,6 +52,7 @@ pub struct AppView {
     document_binding: Arc<std::sync::Mutex<view_bridge::DocumentBinding>>,
     page_ready: bool,
     host_requests: Option<Task<()>>,
+    downloads: Option<Task<()>>,
     pending_thread_lookups: usize,
     _poll: Option<Task<()>>,
     failed: bool,
@@ -86,12 +88,7 @@ impl AppView {
         let setup = opening.stage("desktop.open_app_setup");
         let result = setup.correlation().run(|| {
             let storage = tempfile::tempdir()?;
-            let ticket = client.begin_app_view_with_origins(
-                workspace,
-                app,
-                local_origin_supported(),
-                true,
-            )?;
+            let ticket = client.begin_desktop_app_view(workspace, app)?;
             Ok::<_, anyhow::Error>((storage, ticket))
         });
         setup.result(&result);
@@ -148,6 +145,7 @@ impl AppView {
                 document_binding: Default::default(),
                 page_ready: false,
                 host_requests: None,
+                downloads: None,
                 pending_thread_lookups: 0,
                 _poll: Some(poll),
                 failed: false,
@@ -189,6 +187,7 @@ impl AppView {
         self.hide(cx);
         self.visible = false;
         self.host_requests.take();
+        self.downloads.take();
         cx.emit(AppViewEvent::Close);
     }
     fn place(&mut self, placement: AppPlacement, cx: &mut Context<Self>) {
@@ -317,11 +316,10 @@ impl AppView {
                     let result = opening.await;
                     let _ = owner.update(cx, |view, cx| {
                         if request.is_current(&view.document_binding.lock().unwrap())
-                            && let (Some(webview), Some(publication)) =
-                                (&view.webview, &view.publication)
+                            && let Some(webview) = &view.webview
                         {
                             let response =
-                                request.floating_thread_response(publication.direct(), result);
+                                request.floating_thread_response(result);
                             let _ = webview.read(cx).evaluate_script(&response);
                         }
                     });
@@ -335,15 +333,10 @@ impl AppView {
                 return;
             }
         }
-        if let Some(view) = &self.webview {
-            let direct = self
-                .publication
-                .as_ref()
-                .expect("ready publication")
-                .direct();
-            if let Some(response) = request.response(direct) {
-                let _ = view.read(cx).evaluate_script(&response);
-            }
+        if let Some(view) = &self.webview
+            && let Some(response) = request.response()
+        {
+            let _ = view.read(cx).evaluate_script(&response);
         }
     }
     fn apply_theme(&self, cx: &App) {
@@ -351,29 +344,24 @@ impl AppView {
             let view = view.read(cx);
             apply_native_theme(view, cx);
             let publication = self.publication.as_ref().expect("ready publication");
-            let script = if publication.direct() {
-                direct_theme_script(
-                    &self.theme_snapshot,
-                    publication.url.as_ref().expect("ready URL").expose_secret(),
-                )
-            } else {
-                theme_script(&self.theme_snapshot)
-            };
+            let script = direct_theme_script(
+                &self.theme_snapshot,
+                publication.url.as_ref().expect("ready URL").expose_secret(),
+            );
             let _ = view.evaluate_script(&script);
         }
     }
     fn apply_locale(&self, cx: &App) {
         if let Some(view) = &self.webview {
             let publication = self.publication.as_ref().expect("ready publication");
-            let direct_origin = publication.direct().then(|| {
+            let origin =
                 url::Url::parse(publication.url.as_ref().expect("ready URL").expose_secret())
-                    .expect("valid direct App View URL")
+                    .expect("valid App View URL")
                     .origin()
-                    .ascii_serialization()
-            });
+                    .ascii_serialization();
             let _ = view
                 .read(cx)
-                .evaluate_script(&locale_script(&self.locale_lang, direct_origin.as_deref()));
+                .evaluate_script(&locale_script(&self.locale_lang, &origin));
         }
     }
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -406,6 +394,7 @@ impl AppView {
                 wait.finish(Outcome::Failed);
             }
             self.host_requests.take();
+            self.downloads.take();
             if changed {
                 cx.notify();
             }
@@ -438,7 +427,6 @@ impl AppView {
                     &url,
                     publication.base_url.as_ref().map(|u| u.expose_secret()),
                     publication.direct(),
-                    &t!("apps.view_title").to_string(),
                     &self.theme_snapshot,
                 );
                 if let Some(trace) = page_trace {
@@ -456,6 +444,7 @@ impl AppView {
                     }
                     let document_loaded = self.document_loaded.clone();
                     let document_binding = self.document_binding.clone();
+                    let origin = page.origin.clone();
                     let builder = page
                         .configure(
                             wry::WebViewBuilder::new_with_web_context(context),
@@ -474,16 +463,13 @@ impl AppView {
                     let bridge_trace = build
                         .as_ref()
                         .map(|trace| trace.stage("desktop.webview_bridge"));
-                    let bridge = view_bridge::install(
-                        builder,
-                        publication.direct(),
-                        &url,
-                        self.document_binding.clone(),
-                    );
+                    let bridge =
+                        view_bridge::install(builder, &url, self.document_binding.clone());
                     if let Some(trace) = bridge_trace {
                         trace.result(&bridge);
                     }
                     let (builder, requests) = bridge?;
+                    let (builder, downloads) = download::install(builder, origin);
                     let native_trace = build
                         .as_ref()
                         .map(|trace| trace.stage("desktop.webview_native_create"));
@@ -491,17 +477,17 @@ impl AppView {
                     if let Some(trace) = native_trace {
                         trace.result(&native);
                     }
-                    Ok((native, requests))
+                    Ok((native, requests, downloads))
                 });
                 if let Some(mut trace) = build {
-                    trace.finish(if matches!(&result, Ok((Ok(_), _))) {
+                    trace.finish(if matches!(&result, Ok((Ok(_), _, _))) {
                         Outcome::Confirmed
                     } else {
                         Outcome::Failed
                     });
                 }
                 match result {
-                    Ok((Ok(view), mut host_requests)) => {
+                    Ok((Ok(view), mut host_requests, mut downloads)) => {
                         let mut mount = self
                             .opening
                             .as_ref()
@@ -517,6 +503,49 @@ impl AppView {
                                     .is_err()
                                 {
                                     break;
+                                }
+                            }
+                        }));
+                        self.downloads = Some(cx.spawn_in(window, async move |owner, cx| {
+                            while let Some(result) = downloads.recv().await {
+                                let result = async {
+                                    let download = result?;
+                                    let directory = dirs::download_dir()
+                                        .filter(|path| path.is_dir())
+                                        .or_else(dirs::home_dir)
+                                        .unwrap_or_else(std::env::temp_dir);
+                                    let prompt = owner.update_in(cx, |view, _, cx| {
+                                        view.visible.then(|| {
+                                            cx.prompt_for_new_path(&directory, Some(download.name()))
+                                        })
+                                    })?;
+                                    if let Some(prompt) = prompt
+                                        && let Some(path) = prompt.await??
+                                    {
+                                        cx.background_executor()
+                                            .spawn(async move { download.save(&path) })
+                                            .await?;
+                                    }
+                                    Ok::<_, anyhow::Error>(())
+                                }
+                                .await;
+                                if result.is_err() {
+                                    let prompt = owner.update_in(cx, |view, window, cx| {
+                                        view.visible.then(|| {
+                                            window.prompt(
+                                                PromptLevel::Warning,
+                                                &t!("apps.download_failed").to_string(),
+                                                None,
+                                                &[PromptButton::new(
+                                                    t!("apps.download_dismiss").to_string(),
+                                                )],
+                                                cx,
+                                            )
+                                        })
+                                    });
+                                    if let Ok(Some(prompt)) = prompt {
+                                        let _ = prompt.await;
+                                    }
                                 }
                             }
                         }));
@@ -536,12 +565,7 @@ impl AppView {
         let loaded = self
             .document_loaded
             .swap(false, std::sync::atomic::Ordering::AcqRel);
-        if let Some(view) = &self.webview
-            && self
-                .publication
-                .as_ref()
-                .is_some_and(|publication| publication.direct())
-        {
+        if let Some(view) = &self.webview {
             let script = self.document_binding.lock().unwrap().challenge_script();
             if let Some(script) = script {
                 let _ = view.read(cx).evaluate_script(&script);
@@ -579,6 +603,7 @@ impl Render for AppView {
                     Some("offline") => "offline",
                     Some("denied") => "denied",
                     Some("unavailable") => "unavailable",
+                    Some("origin_required") => "origin_required",
                     _ if self.failed => "webview_failed",
                     _ => "client_open_failed",
                 };
@@ -624,6 +649,7 @@ impl Render for AppView {
                                     "offline" => "apps.offline",
                                     "denied" => "apps.denied",
                                     "unavailable" => "apps.unavailable",
+                                    "origin_required" => "apps.origin_required",
                                     _ => "apps.failed",
                                 })
                                 .to_string(),
@@ -681,27 +707,9 @@ fn theme_snapshot(cx: &App) -> serde_json::Value {
     snapshot
 }
 
-fn local_origin_supported() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        // macOS resolves *.localhost to loopback starting in Tahoe.
-        sysinfo::System::os_version()
-            .and_then(|version| version.split('.').next()?.parse::<u32>().ok())
-            .is_some_and(|major| major >= 26)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        true
-    }
-}
-
-enum AppDocument {
-    Url(String),
-    Html(String),
-}
-
 struct AppPage {
-    document: AppDocument,
+    url: String,
+    origin: url::Origin,
     navigate: Box<dyn Fn(String) -> bool>,
     theme_script: String,
     locale_script: String,
@@ -714,21 +722,17 @@ impl AppPage {
         builder: wry::WebViewBuilder<'a>,
         development: bool,
     ) -> wry::WebViewBuilder<'a> {
-        let builder = builder
+        builder
             .with_incognito(true)
             .with_devtools(development)
             .with_clipboard(false)
             .with_visible(false)
-            .with_download_started_handler(|_, _| false)
             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
             .with_navigation_handler(self.navigate)
-            .with_initialization_script_for_main_only(self.surface_script, false)
+            .with_initialization_script(self.surface_script)
             .with_initialization_script(self.theme_script)
-            .with_initialization_script(self.locale_script);
-        match self.document {
-            AppDocument::Url(url) => builder.with_url(url),
-            AppDocument::Html(html) => builder.with_html(html),
-        }
+            .with_initialization_script(self.locale_script)
+            .with_url(self.url)
     }
 }
 
@@ -736,63 +740,47 @@ fn app_page(
     url: &str,
     prefix: Option<&str>,
     direct: bool,
-    title: &str,
     palette: &serde_json::Value,
 ) -> anyhow::Result<AppPage> {
-    let (document, navigate, theme_script): (_, Box<dyn Fn(String) -> bool>, _) = if direct {
-        let parsed = url::Url::parse(url)?;
-        anyhow::ensure!(
-            matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some(),
-            "invalid direct App View URL"
-        );
-        let origin = parsed.origin();
-        let initial_url = parsed.clone();
-        let managed = parsed
-            .path()
-            .starts_with(pioneer_client::apps::APP_VIEW_BOOTSTRAP_PATH);
-        // Top-level navigation stays on this origin. Subresources, fetch and
-        // WebSockets use the browser's ordinary policies, without interception.
-        let navigate = Box::new(move |candidate: String| {
-            url::Url::parse(&candidate).is_ok_and(|next| {
-                next.origin() == origin
-                    && next.username().is_empty()
-                    && next.password().is_none()
-                    && (!managed
-                        || !next
-                            .path()
-                            .starts_with(pioneer_client::apps::APP_VIEW_BOOTSTRAP_PATH)
-                        || next == initial_url)
-            })
-        });
-        let base = prefix.ok_or_else(|| anyhow::anyhow!("missing App view prefix"))?;
-        let origin = serde_json::to_string(&parsed.origin().ascii_serialization())?;
-        let base = serde_json::to_string(base)?;
-        let script = format!(
-            r#"if(window.top===window&&location.origin==={origin})Object.defineProperty(window,"__pioneerAppBaseUrl",{{value:{base}}});{}"#,
-            direct_theme_script(palette, url)
-        );
-        (AppDocument::Url(url.to_owned()), navigate, script)
-    } else {
-        let prefix = prefix
-            .ok_or_else(|| anyhow::anyhow!("missing App view prefix"))?
-            .to_owned();
-        let navigate =
-            Box::new(move |url: String| url == "about:blank" || url.starts_with(&prefix));
-        (
-            AppDocument::Html(isolated_document(url, title, palette)),
-            navigate,
-            theme_script(palette),
-        )
-    };
-    // Seed exact host surface colors before either the dev page or the
-    // sandboxed installed App can paint its SSR/loading surface.
-    let origin = url::Url::parse(url)?.origin().ascii_serialization();
-    let locale_script = locale_script(&rust_i18n::locale(), direct.then_some(origin.as_str()));
+    anyhow::ensure!(direct, "apps.origin_required");
+    let initial_url = url::Url::parse(url)?;
+    anyhow::ensure!(
+        matches!(initial_url.scheme(), "http" | "https") && initial_url.host().is_some(),
+        "invalid App View URL"
+    );
+    let origin = initial_url.origin();
+    let navigation_origin = origin.clone();
+    let managed = initial_url
+        .path()
+        .starts_with(pioneer_client::apps::APP_VIEW_BOOTSTRAP_PATH);
+    // Top-level navigation stays on this origin. The browser owns subresource policy.
+    let navigate = Box::new(move |candidate: String| {
+        url::Url::parse(&candidate).is_ok_and(|next| {
+            next.origin() == navigation_origin
+                && next.username().is_empty()
+                && next.password().is_none()
+                && (!managed
+                    || !next
+                        .path()
+                        .starts_with(pioneer_client::apps::APP_VIEW_BOOTSTRAP_PATH)
+                    || next == initial_url)
+        })
+    });
+    let base = prefix.ok_or_else(|| anyhow::anyhow!("missing App view prefix"))?;
+    let serialized_origin = origin.ascii_serialization();
+    let origin_json = serde_json::to_string(&serialized_origin)?;
+    let base = serde_json::to_string(base)?;
+    let theme_script = format!(
+        r#"if(window.top===window&&location.origin==={origin_json})Object.defineProperty(window,"__pioneerAppBaseUrl",{{value:{base}}});{}"#,
+        direct_theme_script(palette, url)
+    );
+    let locale_script = locale_script(&rust_i18n::locale(), &serialized_origin);
     let surface_script = include_str!("theme_surface.js")
-        .replace("__PIONEER_ORIGIN__", &serde_json::to_string(&origin)?)
+        .replace("__PIONEER_ORIGIN__", &origin_json)
         .replace("__PIONEER_THEME__", &palette.to_string());
     Ok(AppPage {
-        document,
+        url: url.to_owned(),
+        origin,
         navigate,
         theme_script,
         locale_script,
@@ -800,10 +788,10 @@ fn app_page(
     })
 }
 
-fn locale_script(lang: &str, dev_origin: Option<&str>) -> String {
+fn locale_script(lang: &str, origin: &str) -> String {
     let lang = if lang == "jp" { "ja" } else { lang };
     let message = serde_json::json!({"type": "pioneer.locale", "locale": {"lang": lang}});
-    let origin = serde_json::to_string(&dev_origin).expect("locale origin JSON");
+    let origin = serde_json::to_string(origin).expect("locale origin JSON");
     include_str!("locale_bridge.js")
         .replace("__LOCALE_ORIGIN__", &origin)
         .replace("__LOCALE_MESSAGE__", &message.to_string())
@@ -824,42 +812,6 @@ fn direct_theme_script(palette: &serde_json::Value, url: &str) -> String {
         r#"(()=>{{if(window.top!==window||location.origin!=={origin})return;const p={palette};const send=()=>window.postMessage({{type:'pioneer.theme',theme:p}},location.origin);send();document.addEventListener('DOMContentLoaded',send,{{once:true}})}})();"#
     )
 }
-fn isolated_document(url: &str, title: &str, palette: &serde_json::Value) -> String {
-    let escape = |v: &str| {
-        v.replace('&', "&amp;")
-            .replace('"', "&quot;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-    };
-    // The first parsed frame already has the host colors, before initialization
-    // scripts or the iframe document load. Theme updates reuse the same variables.
-    let appearance = palette["mode"].as_str().expect("theme appearance");
-    let background = palette["colors"]["background"]
-        .as_str()
-        .expect("theme background");
-    let foreground = palette["colors"]["foreground"]
-        .as_str()
-        .expect("theme foreground");
-    // Hide the child's initial unstyled canvas until its load event. Visibility
-    // preserves its viewport size, unlike removing it from layout. The inline
-    // handler also covers a cached load preceding theme-script initialization.
-    format!(
-        r#"<!doctype html><html style="color-scheme:{};--pioneer-background:{};--pioneer-foreground:{}"><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body,iframe{{margin:0;width:100%;height:100%;border:0;overflow:hidden;background:var(--pioneer-background);color:var(--pioneer-foreground)}}iframe{{display:block}}</style></head><body><iframe style="visibility:hidden" onload="this.style.visibility='visible'" title="{}" src="{}" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer"></iframe></body></html>"#,
-        escape(appearance),
-        escape(background),
-        escape(foreground),
-        escape(title),
-        escape(url)
-    )
-}
-fn theme_script(palette: &serde_json::Value) -> String {
-    // Only the Pioneer wrapper owns these styles. Wry on Windows can also run
-    // initialization scripts inside the application's iframe.
-    format!(
-        r#"(()=>{{if(window.top!==window)return;const p={palette};const apply=()=>{{const r=document.documentElement;if(!r)return;r.style.colorScheme=p.mode;for(const k of ['background','foreground'])r.style.setProperty('--pioneer-'+k,p.colors[k]);const f=document.querySelector('iframe');if(f){{const send=()=>f.contentWindow.postMessage({{type:'pioneer.theme',theme:p}},'*');f.onload=()=>{{send();f.style.visibility='visible'}};send()}}}};apply();document.addEventListener('DOMContentLoaded',apply,{{once:true}})}})();"#
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,15 +831,12 @@ mod tests {
             "http://localhost:3000",
             Some(prefix),
             true,
-            "App",
             &palette(),
         )
         .unwrap();
         assert!(page.theme_script.contains("__pioneerAppBaseUrl"));
         assert!(page.theme_script.contains(prefix));
-        assert!(
-            matches!(page.document, AppDocument::Url(ref url) if url == "http://localhost:3000")
-        );
+        assert_eq!(page.url, "http://localhost:3000");
         let navigate = page.navigate;
         for url in [
             "http://localhost:3000/",
@@ -919,8 +868,8 @@ mod tests {
             pioneer_client::apps::APP_VIEW_BOOTSTRAP_PATH,
             "A".repeat(43)
         );
-        let page = app_page(&entry, Some(base), true, "App", &palette()).unwrap();
-        assert!(matches!(page.document, AppDocument::Url(url) if url == entry));
+        let page = app_page(&entry, Some(base), true, &palette()).unwrap();
+        assert_eq!(page.url, entry);
         assert!(page.theme_script.contains(base));
         assert!((page.navigate)(entry.clone()));
         assert!((page.navigate)(format!("{base}settings")));
@@ -934,24 +883,8 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn installed_panel_keeps_its_sandboxed_document() {
+    fn installed_panel_requires_an_isolated_origin() {
         let prefix = "http://localhost:17878/storage/app-views/release-grant/";
-        let page = app_page(
-            &format!("{prefix}index.html"),
-            Some(prefix),
-            false,
-            "App",
-            &palette(),
-        )
-        .unwrap();
-        let AppDocument::Html(html) = page.document else {
-            panic!("installed app must use a sandboxed document");
-        };
-        assert!(html.contains("sandbox=\"allow-scripts allow-forms\""));
-        assert!(html.contains(&format!("src=\"{prefix}index.html\"")));
-        let navigate = page.navigate;
-        assert!(navigate("about:blank".into()));
-        assert!(navigate(format!("{prefix}next")));
-        assert!(!navigate("http://localhost:3000/".into()));
+        assert!(app_page(&format!("{prefix}index.html"), Some(prefix), false, &palette()).is_err());
     }
 }
