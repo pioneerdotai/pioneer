@@ -92,12 +92,10 @@ impl Request {
     }
 
     pub(super) fn floating_thread_response(&self, result: Result<(), &'static str>) -> String {
-        self.reply_script(
-            serde_json::json!({
-                "type": "pioneer.view.result", "id": self.id, "command": "openFloatingThread",
-                "ok": result.is_ok(), "error": result.err(),
-            }),
-        )
+        self.reply_script(serde_json::json!({
+            "type": "pioneer.view.result", "id": self.id, "command": "openFloatingThread",
+            "ok": result.is_ok(), "error": result.err(),
+        }))
     }
 }
 
@@ -162,7 +160,9 @@ pub(super) fn install<'a>(
             let sender_allowed = url::Url::parse(&request.uri().to_string()).is_ok_and(|sender| {
                 sender.origin() == origin
                     && (!managed
-                        || !sender.path().starts_with(pioneer_client::apps::APP_VIEW_BOOTSTRAP_PATH))
+                        || !sender
+                            .path()
+                            .starts_with(pioneer_client::apps::APP_VIEW_BOOTSTRAP_PATH))
             });
             if sender_allowed && let Some(mut request) = parse(request.body(), &token) {
                 let binding = binding.lock().unwrap();

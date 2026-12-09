@@ -880,6 +880,14 @@ mod tests {
     #[::core::prelude::v1::test]
     fn installed_panel_requires_an_isolated_origin() {
         let prefix = "http://localhost:17878/storage/app-views/release-grant/";
-        assert!(app_page(&format!("{prefix}index.html"), Some(prefix), false, &palette()).is_err());
+        assert!(
+            app_page(
+                &format!("{prefix}index.html"),
+                Some(prefix),
+                false,
+                &palette()
+            )
+            .is_err()
+        );
     }
 }
