@@ -249,7 +249,7 @@ impl PackageCatalogView {
         cx.notify();
     }
 
-    fn confirm_marketplace_change(
+    fn request_marketplace_change(
         &mut self,
         app: AppCatalogEntry,
         window: &mut Window,
@@ -261,8 +261,8 @@ impl PackageCatalogView {
         if self.marketplace.changes.contains_key(&app.slug) {
             return;
         }
-        let current = match &app.installation {
-            AppCatalogInstallation::Available => None,
+        let (target, manual) = match &app.installation {
+            AppCatalogInstallation::Available => (None, None),
             AppCatalogInstallation::Manual {
                 target,
                 version,
@@ -272,24 +272,25 @@ impl PackageCatalogView {
                 target,
                 version,
                 downgrade,
-            } => Some((target.clone(), version.clone(), *downgrade)),
+            } => (Some(target.clone()), Some((version.as_deref(), *downgrade))),
             AppCatalogInstallation::Installed {
                 target,
-                version,
                 update_available: true,
                 ..
-            } => Some((target.clone(), version.clone(), false)),
-            AppCatalogInstallation::Retained { target } => Some((target.clone(), None, false)),
+            }
+            | AppCatalogInstallation::Retained { target } => (Some(target.clone()), None),
             _ => return,
         };
         let mut params = AppsCatalogInstallParams {
             workspace_id,
             slug: app.slug,
             release: app.release,
-            target: current.as_ref().map(|(target, _, _)| target.clone()),
+            target,
             confirm_component_changes: false,
         };
-        let Some((_, version, downgrade)) = current else {
+        let Some((version, downgrade)) = manual else {
+            // The Store action authorizes component changes for the existing Store installation.
+            params.confirm_component_changes = params.target.is_some();
             self.change_marketplace_app(params, cx);
             return;
         };
@@ -297,7 +298,7 @@ impl PackageCatalogView {
         let description = t!(
             "marketplace.confirm_versions",
             publisher = app.developer,
-            installed = version.as_deref().unwrap_or("—"),
+            installed = version.unwrap_or("—"),
             available = params.release.version.as_str(),
         )
         .to_string();
@@ -567,10 +568,6 @@ impl PackageCatalogView {
             .as_deref()
             .is_some_and(|workspace| self.client.plugins_management_allowed(workspace));
         let pending = self.marketplace.changes.contains_key(&app.slug);
-        let partial = matches!(
-            app.installation,
-            AppCatalogInstallation::Installed { partial: true, .. }
-        );
         let (open, action) = match &app.installation {
             AppCatalogInstallation::Available
             | AppCatalogInstallation::Retained { .. }
@@ -584,9 +581,11 @@ impl PackageCatalogView {
             AppCatalogInstallation::Unavailable => (None, None),
         };
         let action = action.filter(|_| app.compatible && manage);
-        let replacing_manual_install =
-            action.is_some() && matches!(app.installation, AppCatalogInstallation::Manual { .. });
-        let open_primary = action.is_none();
+        let partial = action.is_none()
+            && matches!(
+                app.installation,
+                AppCatalogInstallation::Installed { partial: true, .. }
+            );
         let title = app.name.clone();
         let description = app.description.clone();
         let slug = app.slug.clone();
@@ -637,7 +636,7 @@ impl PackageCatalogView {
             (None, None) => fallback_icon(),
         };
         let open = open
-            .filter(|_| !replacing_manual_install)
+            .filter(|_| action.is_none())
             .filter(|target| {
                 self.input.plugins.iter().any(|app| {
                     app.id == target.app_id
@@ -732,7 +731,7 @@ impl PackageCatalogView {
                         format!("catalog-open-{slug}").into(),
                         t!("marketplace.open").to_string(),
                     )
-                    .when(open_primary, |button| button.primary())
+                    .primary()
                     .on_click(cx.listener(move |view, _, _, cx| {
                         if let Some(workspace_id) = view.workspace.clone() {
                             cx.emit(PackageCatalogEvent::OpenApp {
@@ -784,11 +783,10 @@ impl PackageCatalogView {
                                 ),
                         )
                 } else {
-                    action_button(format!("catalog-change-{slug}").into(), label)
-                        .when(!open_primary, |button| button.primary())
+                    action_button(format!("catalog-change-{slug}").into(), label).primary()
                 };
                 row.child(button.on_click(cx.listener(move |view, _, window, cx| {
-                    view.confirm_marketplace_change(app.clone(), window, cx);
+                    view.request_marketplace_change(app.clone(), window, cx);
                 })))
             });
 
