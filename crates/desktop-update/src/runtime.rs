@@ -239,11 +239,8 @@ mod tests {
         }
     }
 
-    fn open_window(cx: &TestAppContext) -> WindowHandle<Surface> {
-        cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| cx.new(|_| Surface))
-                .unwrap()
-        })
+    fn open_window(cx: &mut TestAppContext) -> WindowHandle<Surface> {
+        cx.add_window(|_, _| Surface)
     }
 
     #[derive(Default)]
