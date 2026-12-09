@@ -421,3 +421,31 @@ in_call = "En la llamada"
 video_disabled = "Vídeo desactivado"
 more = "Más"
 participants = "Participantes"
+
+[artifacts.filter]
+documents = "Documentos"
+
+[artifacts.kind_label]
+video = "Vídeo"
+
+[artifacts]
+version = "Versión"
+
+[buttons]
+ok = "Aceptar"
+
+[timeline.system]
+capability_kind_skill = "Habilidad"
+checkpoint_label = "Punto de control"
+detail_checkpoint = "Punto de control"
+
+[timeline.task_review.details]
+permission_mode = "Modo de permisos"
+permission_source = "Origen del permiso"
+
+[timeline.tool]
+mcp_detail_runtime = "Entorno de ejecución"
+mcp_detail_snapshot = "Instantánea"
+
+[apps]
+view = "Vista de la aplicación"

@@ -1,5 +1,5 @@
 [buttons]
-ok = "OK"
+ok = "确定"
 add = "添加"
 cancel = "取消"
 save = "保存"
@@ -41,6 +41,7 @@ validation_failed = "MCP 配置验证失败"
 diagnostic = "%{name}：%{level}：%{message}%{field}"
 level_error = "错误"
 level_warning = "警告"
+owned_server_body = "输入一个包含命令或 URL 的服务器配置对象。"
 
 [mcp.status]
 not_started = "未启动"
@@ -97,6 +98,7 @@ audit_count = "审计事件：%{count}"
 source_config = "配置"
 scope_workspace = "工作区"
 scope_user = "用户"
+configure = "配置"
 
 [mcp.audit]
 column_time = "时间"

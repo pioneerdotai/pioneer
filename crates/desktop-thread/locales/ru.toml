@@ -423,3 +423,16 @@ in_call = "В звонке"
 video_disabled = "Видео выключено"
 more = "Ещё"
 participants = "Участники"
+
+[buttons]
+ok = "ОК"
+
+[timeline.task_review.details]
+permission_mode = "Режим разрешений"
+permission_source = "Источник разрешений"
+
+[timeline.tool]
+mcp_detail_runtime = "Среда выполнения"
+
+[apps]
+view = "Панель приложения"

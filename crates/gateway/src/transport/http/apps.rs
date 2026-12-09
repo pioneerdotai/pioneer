@@ -646,6 +646,11 @@ async fn proxy(
         }
     }
     if app_origin.is_some() {
+        if upstream.status().is_success()
+            && let Some(disposition) = upstream.headers().get(header::CONTENT_DISPOSITION)
+        {
+            response = response.header(header::CONTENT_DISPOSITION, disposition);
+        }
         for cookie in upstream.headers().get_all(header::SET_COOKIE) {
             if valid_app_set_cookie(cookie) {
                 response = response.header(header::SET_COOKIE, cookie);

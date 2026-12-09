@@ -7,7 +7,7 @@ or = "o"
 activation_code = "Código de activación"
 
 [buttons]
-ok = "OK"
+ok = "Aceptar"
 add = "Añadir"
 cancel = "Cancelar"
 save = "Guardar"

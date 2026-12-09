@@ -7,7 +7,7 @@ or = "或"
 activation_code = "激活码"
 
 [buttons]
-ok = "OK"
+ok = "确定"
 add = "添加"
 cancel = "取消"
 save = "保存"

@@ -7,7 +7,7 @@ or = "или"
 activation_code = "Код активации"
 
 [buttons]
-ok = "OK"
+ok = "ОК"
 add = "Добавить"
 cancel = "Отмена"
 save = "Сохранить"

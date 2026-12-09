@@ -421,3 +421,17 @@ in_call = "通话中"
 video_disabled = "视频已关闭"
 more = "更多"
 participants = "参与者"
+
+[buttons]
+ok = "确定"
+
+[timeline.task_review.details]
+permission_mode = "权限模式"
+permission_source = "权限来源"
+
+[timeline.tool]
+duration_value_ms = "%{duration_ms} 毫秒"
+mcp_detail_runtime = "运行时"
+
+[apps]
+view = "应用视图"

@@ -388,11 +388,48 @@ jobs:
       # The producing job's artifact ID also works when only failed shards are rerun.
       - &download-workspace-tests
         name: download-workspace-tests
+        id: download-workspace-tests
+        continue-on-error: true
         uses: actions/download-artifact@v4
-        with:
+        with: &workspace-test-download-inputs
           artifact-ids: ${{ needs.linux-build.outputs.archive-id }}
           path: ${{ runner.temp }}/nextest
           merge-multiple: true
+
+      - &check-workspace-test-download
+        name: check-workspace-test-download
+        id: check-workspace-test-download
+        env:
+          DOWNLOAD_OUTCOME: ${{ steps.download-workspace-tests.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$DOWNLOAD_OUTCOME" == success &&
+                -s "$RUNNER_TEMP/nextest/nextest-tests.tar.zst" &&
+                -s "$RUNNER_TEMP/nextest/pioneer-postgres-test" ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Workspace test artifact download was incomplete. Retrying once."
+            rm -f "$RUNNER_TEMP/nextest/nextest-tests.tar.zst" "$RUNNER_TEMP/nextest/pioneer-postgres-test"
+          fi
+
+      - &retry-workspace-test-download
+        name: retry-workspace-test-download
+        if: steps.check-workspace-test-download.outputs.ready != 'true'
+        uses: actions/download-artifact@v4
+        with: *workspace-test-download-inputs
+
+      - &require-workspace-test-files
+        name: require-workspace-test-files
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in nextest-tests.tar.zst pioneer-postgres-test; do
+            if [[ ! -s "$RUNNER_TEMP/nextest/$file" ]]; then
+              echo "::error::Workspace test artifact is missing $file after download."
+              exit 1
+            fi
+          done
 
       - name: cargo-nextest-workspace
         env:
@@ -428,6 +465,9 @@ jobs:
       - *linux-checkout
       - *install-nextest
       - *download-workspace-tests
+      - *check-workspace-test-download
+      - *retry-workspace-test-download
+      - *require-workspace-test-files
 
       - name: cargo-nextest-browser
         env:
