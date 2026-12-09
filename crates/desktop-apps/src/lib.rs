@@ -318,8 +318,7 @@ impl AppView {
                         if request.is_current(&view.document_binding.lock().unwrap())
                             && let Some(webview) = &view.webview
                         {
-                            let response =
-                                request.floating_thread_response(result);
+                            let response = request.floating_thread_response(result);
                             let _ = webview.read(cx).evaluate_script(&response);
                         }
                     });
@@ -463,8 +462,7 @@ impl AppView {
                     let bridge_trace = build
                         .as_ref()
                         .map(|trace| trace.stage("desktop.webview_bridge"));
-                    let bridge =
-                        view_bridge::install(builder, &url, self.document_binding.clone());
+                    let bridge = view_bridge::install(builder, &url, self.document_binding.clone());
                     if let Some(trace) = bridge_trace {
                         trace.result(&bridge);
                     }
@@ -516,7 +514,10 @@ impl AppView {
                                         .unwrap_or_else(std::env::temp_dir);
                                     let prompt = owner.update_in(cx, |view, _, cx| {
                                         view.visible.then(|| {
-                                            cx.prompt_for_new_path(&directory, Some(download.name()))
+                                            cx.prompt_for_new_path(
+                                                &directory,
+                                                Some(download.name()),
+                                            )
                                         })
                                     })?;
                                     if let Some(prompt) = prompt
@@ -827,13 +828,7 @@ mod tests {
     fn dev_panel_passes_the_url_to_wry_with_only_the_presentation_bridge() {
         // Verify the document, scripts, and policy applied by the Wry builder.
         let prefix = "http://localhost:17878/storage/app-views/dev-grant/";
-        let page = app_page(
-            "http://localhost:3000",
-            Some(prefix),
-            true,
-            &palette(),
-        )
-        .unwrap();
+        let page = app_page("http://localhost:3000", Some(prefix), true, &palette()).unwrap();
         assert!(page.theme_script.contains("__pioneerAppBaseUrl"));
         assert!(page.theme_script.contains(prefix));
         assert_eq!(page.url, "http://localhost:3000");

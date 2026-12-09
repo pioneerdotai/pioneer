@@ -86,7 +86,9 @@ pub(super) fn install<'a>(
             let name = destination
                 .file_name()
                 .and_then(|name| name.to_str())
-                .filter(|name| !name.contains(['/', '\\', ':']) && !name.chars().any(char::is_control))
+                .filter(|name| {
+                    !name.contains(['/', '\\', ':']) && !name.chars().any(char::is_control)
+                })
                 .unwrap_or("Export")
                 .to_owned();
             match tempfile::tempdir() {
