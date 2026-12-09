@@ -53,7 +53,7 @@ skill_count_few = "%{count} compétences"
 skill_count_many = "%{count} compétences"
 
 [skills.status]
-active = "Active"
+active = "Actif"
 blocked = "Bloquée"
 disabled = "Désactivée"
 
@@ -127,7 +127,7 @@ trust_hint_tool = "Catégorie d'outil contrôlée par cette règle."
 trust_hint_min_trust = "Niveau de confiance minimal requis pour utiliser cet outil."
 trust_hint_decision = "Indique si l'utilisation de l'outil est actuellement autorisée."
 trust_hint_explanation = "Motif simple de la décision actuelle."
-trust_tool_shell = "Shell"
+trust_tool_shell = "Interpréteur de commandes"
 trust_tool_http = "HTTP"
 trust_tool_function_proxy = "Proxy de fonction"
 trust_tool_mcp = "MCP"

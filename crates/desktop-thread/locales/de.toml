@@ -421,3 +421,37 @@ in_call = "Im Anruf"
 video_disabled = "Video deaktiviert"
 more = "Mehr"
 participants = "Teilnehmer"
+
+[artifacts.filter]
+task_output = "Aufgaben"
+
+[artifacts.kind_label]
+screenshot = "Bildschirmfoto"
+
+[artifacts.source]
+task = "Aufgabe"
+tool = "Werkzeug"
+
+[chat.composer.capability_picker]
+tools = "Werkzeuge"
+tools_count = "Werkzeuge: %{count}"
+
+[timeline.system]
+capability_kind_capability = "Funktion"
+checkpoint_label = "Zwischenstand"
+detail_checkpoint = "Zwischenstand"
+
+[timeline.task_review.details]
+permission_mode = "Berechtigungsmodus"
+permission_source = "Berechtigungsquelle"
+
+[timeline.task_review]
+feedback_label = "Rückmeldung"
+
+[timeline.tool]
+mcp_detail_runtime = "Laufzeitumgebung"
+mcp_detail_snapshot = "Momentaufnahme"
+mcp_detail_tool = "Werkzeug"
+
+[apps]
+view = "App-Ansicht"

@@ -1,5 +1,5 @@
 [buttons]
-ok = "OK"
+ok = "ठीक है"
 add = "जोड़ें"
 cancel = "रद्द करें"
 save = "सहेजें"
@@ -41,6 +41,7 @@ validation_failed = "MCP कॉन्फिग वैलिडेशन वि�
 diagnostic = "%{name}: %{level}: %{message}%{field}"
 level_error = "त्रुटि"
 level_warning = "चेतावनी"
+owned_server_body = "कमांड या URL वाला एक सर्वर कॉन्फ़िगरेशन ऑब्जेक्ट डालें।"
 
 [mcp.status]
 not_started = "शुरू नहीं हुआ"
@@ -97,6 +98,7 @@ audit_count = "ऑडिट इवेंट: %{count}"
 source_config = "कॉन्फिग"
 scope_workspace = "कार्यक्षेत्र"
 scope_user = "यूज़र"
+configure = "कॉन्फ़िगर करें"
 
 [mcp.audit]
 column_time = "समय"

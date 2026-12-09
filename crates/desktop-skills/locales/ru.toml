@@ -1,6 +1,6 @@
 [buttons]
 back = "Назад"
-ok = "OK"
+ok = "ОК"
 add = "Добавить"
 cancel = "Отмена"
 save = "Сохранить"
@@ -111,7 +111,7 @@ trust_hint_tool = "Какой класс инструментов контрол
 trust_hint_min_trust = "Минимальный уровень доверия для использования этого инструмента."
 trust_hint_decision = "Разрешено ли использование сейчас."
 trust_hint_explanation = "Простая причина текущего решения."
-trust_tool_shell = "Shell"
+trust_tool_shell = "Командная оболочка"
 trust_tool_http = "HTTP"
 trust_tool_function_proxy = "Прокси функций"
 trust_tool_mcp = "MCP"

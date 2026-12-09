@@ -421,3 +421,20 @@ in_call = "कॉल में"
 video_disabled = "वीडियो बंद है"
 more = "और"
 participants = "प्रतिभागी"
+
+[buttons]
+ok = "ठीक है"
+
+[timeline.system]
+bytes = "%{bytes} बाइट"
+
+[timeline.task_review.details]
+permission_mode = "अनुमति मोड"
+permission_source = "अनुमति का स्रोत"
+
+[timeline.tool]
+duration_value_ms = "%{duration_ms} मि.से."
+mcp_detail_runtime = "रनटाइम"
+
+[apps]
+view = "ऐप दृश्य"

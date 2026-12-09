@@ -293,14 +293,14 @@ local_status_failed = "Настройка локальной модели зав
 
 [settings.language]
 system = "Как в системе"
-english = "English"
+english = "Английский"
 russian = "Русский"
-german = "Deutsch"
-spanish = "Español"
-french = "Français"
-hindi = "हिन्दी"
-japanese = "日本語"
-chinese = "中文"
+german = "Немецкий"
+spanish = "Испанский"
+french = "Французский"
+hindi = "Хинди"
+japanese = "Японский"
+chinese = "Китайский"
 
 [settings.theme]
 system = "Системная"
@@ -377,7 +377,7 @@ no_models = "Нет доступных моделей"
 load_error = "Ошибка загрузки: %{error}"
 
 [buttons]
-ok = "OK"
+ok = "ОК"
 add = "Добавить"
 cancel = "Отмена"
 save = "Сохранить"

@@ -421,3 +421,14 @@ in_call = "通話中"
 video_disabled = "ビデオはオフです"
 more = "その他"
 participants = "参加者"
+
+[timeline.task_review.details]
+permission_mode = "権限モード"
+permission_source = "権限の付与元"
+
+[timeline.tool]
+duration_value_ms = "%{duration_ms} ミリ秒"
+mcp_detail_runtime = "実行環境"
+
+[apps]
+view = "アプリビュー"

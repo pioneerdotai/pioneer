@@ -152,7 +152,7 @@ avatar_choose = "Bild auswählen"
 accept = "Einladung annehmen"
 gateway = "Gateway: %{name}"
 inviter = "Eingeladen von %{name}"
-workspaces = "Workspaces: %{names}"
+workspaces = "Arbeitsbereiche: %{names}"
 expires = "Läuft zum Unix-Zeitpunkt %{timestamp} ab"
 
 [invitation.join.transport]

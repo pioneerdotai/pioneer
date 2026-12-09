@@ -421,3 +421,32 @@ in_call = "Dans l’appel"
 video_disabled = "Vidéo désactivée"
 more = "Plus"
 participants = "Participants"
+
+[artifacts.filter]
+documents = "Documents"
+
+[artifacts.kind_label]
+video = "Vidéo"
+
+[artifacts.source]
+import = "Importation"
+
+[chat.composer.mode]
+message_label = "Discussion"
+
+[timeline.system]
+capability_kind_skill = "Compétence"
+checkpoint_label = "Point de contrôle"
+detail_checkpoint = "Point de contrôle"
+
+[timeline.task_review.details]
+diagnostics = "Diagnostic"
+permission_mode = "Mode d’autorisation"
+permission_source = "Source de l’autorisation"
+
+[timeline.tool]
+mcp_detail_runtime = "Environnement d’exécution"
+mcp_detail_snapshot = "Instantané"
+
+[apps]
+view = "Vue de l’application"
