@@ -2093,9 +2093,9 @@ dependencies = [
 
 [[package]]
 name = "calloop-wayland-source"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "138efcf0940a02ebf0cc8d1eff41a1682a46b431630f4c52450d6265876021fa"
+checksum = "7a880c6498e560cfad23e5a13ef48fcbc3a30839df17a421c5d265c4d9458e26"
 dependencies = [
  "calloop",
  "rustix 1.1.6",
@@ -2640,9 +2640,9 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "combine"
-version = "4.6.9"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
+checksum = "4975c25ba6a0c525b83d1595ce81a38c8fdfe494c9d54a16d4b5509c57f8dc22"
 dependencies = [
  "bytes",
  "memchr",
@@ -4319,9 +4319,9 @@ dependencies = [
 
 [[package]]
 name = "env_logger"
-version = "0.11.12"
+version = "0.11.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82bdfc6e01c305a3ea46ed815b06ac0b379d7c5eac588fa4464048d731c4dcdf"
+checksum = "75847ee931171ade8f5ed56a733d210d192a925283b9f32a7cff9d50cd82fe47"
 dependencies = [
  "env_filter",
  "log",
@@ -5573,7 +5573,7 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.13.0"
-source = "git+https://github.com/longbridge/gpui-kit#8ddc7d57ace9077f023896f02e0ba1c49d579106"
+source = "git+https://github.com/longbridge/gpui-kit#4605f5f9549351c1cf0bec49a9c4d52e979ee7dc"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -5588,7 +5588,7 @@ dependencies = [
  "html5ever 0.27.0",
  "image",
  "itertools 0.14.0",
- "jiff 1.1.0",
+ "jiff 1.1.1",
  "lsp-types",
  "markdown",
  "markup5ever_rcdom",
@@ -5616,7 +5616,7 @@ dependencies = [
 [[package]]
 name = "gpui-component"
 version = "0.13.0"
-source = "git+https://github.com/longbridge/gpui-kit#8ddc7d57ace9077f023896f02e0ba1c49d579106"
+source = "git+https://github.com/longbridge/gpui-kit#4605f5f9549351c1cf0bec49a9c4d52e979ee7dc"
 dependencies = [
  "anyhow",
  "core-text",
@@ -5629,7 +5629,7 @@ dependencies = [
  "gpui-pre-macros",
  "gpui-pre-sum-tree",
  "itertools 0.14.0",
- "jiff 1.1.0",
+ "jiff 1.1.1",
  "log",
  "lsp-types",
  "markdown",
@@ -5663,7 +5663,7 @@ dependencies = [
 [[package]]
 name = "gpui-component-macros"
 version = "0.13.0"
-source = "git+https://github.com/longbridge/gpui-kit#8ddc7d57ace9077f023896f02e0ba1c49d579106"
+source = "git+https://github.com/longbridge/gpui-kit#4605f5f9549351c1cf0bec49a9c4d52e979ee7dc"
 dependencies = [
  "proc-macro-crate 3.5.0",
  "proc-macro2",
@@ -5702,7 +5702,7 @@ dependencies = [
  "image",
  "inventory",
  "itertools 0.14.0",
- "jiff 1.1.0",
+ "jiff 1.1.1",
  "libc",
  "log",
  "lyon_path",
@@ -6021,7 +6021,7 @@ dependencies = [
 [[package]]
 name = "gpui-kit"
 version = "0.13.0"
-source = "git+https://github.com/longbridge/gpui-kit#8ddc7d57ace9077f023896f02e0ba1c49d579106"
+source = "git+https://github.com/longbridge/gpui-kit#4605f5f9549351c1cf0bec49a9c4d52e979ee7dc"
 dependencies = [
  "gpui-base",
  "gpui-component",
@@ -6038,7 +6038,7 @@ dependencies = [
 [[package]]
 name = "gpui-kit-assets"
 version = "0.13.0"
-source = "git+https://github.com/longbridge/gpui-kit#8ddc7d57ace9077f023896f02e0ba1c49d579106"
+source = "git+https://github.com/longbridge/gpui-kit#4605f5f9549351c1cf0bec49a9c4d52e979ee7dc"
 dependencies = [
  "anyhow",
  "gpui-fast",
@@ -6554,7 +6554,7 @@ dependencies = [
 [[package]]
 name = "gpui-webview"
 version = "0.13.0"
-source = "git+https://github.com/longbridge/gpui-kit#8ddc7d57ace9077f023896f02e0ba1c49d579106"
+source = "git+https://github.com/longbridge/gpui-kit#4605f5f9549351c1cf0bec49a9c4d52e979ee7dc"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -6780,9 +6780,9 @@ dependencies = [
 
 [[package]]
 name = "hashlink"
-version = "0.12.2"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
+checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
 dependencies = [
  "hashbrown 0.17.2",
 ]
@@ -6893,7 +6893,7 @@ dependencies = [
  "ipnet",
  "jni 0.22.4",
  "once_cell",
- "rand 0.10.4",
+ "rand 0.10.5",
  "ring",
  "thiserror 2.0.21",
  "tinyvec",
@@ -7745,12 +7745,12 @@ dependencies = [
 
 [[package]]
 name = "jiff"
-version = "1.1.0"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
- "jiff-core 1.1.0",
- "jiff-static 1.1.0",
+ "jiff-core 1.1.1",
+ "jiff-static 1.1.1",
  "jiff-tzdb-platform 1.0.0",
  "js-sys",
  "log",
@@ -7772,9 +7772,9 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "1.1.0"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0df46fc314b4f458aee614afcd8676ed6cb3637413aa359d47d2646cbc038b79"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
 dependencies = [
  "log",
 ]
@@ -7793,11 +7793,11 @@ dependencies = [
 
 [[package]]
 name = "jiff-static"
-version = "1.1.0"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27b729c549d3efb5855b3c80b0ee8ee1850d56330a127382fe2760965741c1f3"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
 dependencies = [
- "jiff-core 1.1.0",
+ "jiff-core 1.1.1",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -8679,7 +8679,7 @@ dependencies = [
  "log",
  "md-5 0.11.0",
  "nom 8.0.0",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rangemap",
  "sha2 0.11.3",
  "stringprep",
@@ -9043,7 +9043,7 @@ dependencies = [
  "nix 0.31.4",
  "notify 8.2.2",
  "object 0.40.0",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rayon",
  "reqwest 0.13.5",
  "scopeguard",
@@ -9163,7 +9163,7 @@ dependencies = [
  "msb_krun",
  "oci-client",
  "oci-spec",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rustls-pki-types",
  "scc",
  "scopeguard",
@@ -9268,7 +9268,7 @@ dependencies = [
  "microsandbox-utils",
  "msb_krun",
  "nix 0.31.4",
- "rand 0.10.4",
+ "rand 0.10.5",
  "sea-orm",
  "serde",
  "serde_json",
@@ -10841,9 +10841,9 @@ dependencies = [
 
 [[package]]
 name = "object"
-version = "0.41.0"
+version = "0.41.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11dbdb66876026054e4ffc8d757d862bdf5df5aebd5c0b95a41f17832a94f7d2"
+checksum = "61d294bc254b94d6535104c15fed6c315463ff2fd097f2c8ee4786c70431001b"
 dependencies = [
  "memchr",
 ]
@@ -11768,7 +11768,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pioneer-agent"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -11812,7 +11812,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-app-updater"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -11827,7 +11827,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-apps"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "image",
@@ -11842,7 +11842,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-artifacts"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -11869,7 +11869,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-call-service"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -11888,7 +11888,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-calls"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "jsonwebtoken",
@@ -11906,7 +11906,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-cli"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
@@ -11932,7 +11932,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-cli-agent-runtime"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -11954,7 +11954,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-cli-mcp-bridge"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "async-trait",
  "libc",
@@ -11968,7 +11968,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-client"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12003,7 +12003,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-client-ffi"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12022,7 +12022,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-compaction"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12035,7 +12035,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-config"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "config",
@@ -12048,7 +12048,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-crud"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12091,7 +12091,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-crud-access"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12107,7 +12107,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-crud-artifacts"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12134,7 +12134,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-crud-calls"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12151,7 +12151,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-crud-compaction"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12180,7 +12180,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-crud-conversations"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12201,7 +12201,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-crud-execution"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12228,7 +12228,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-crud-memory"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12248,7 +12248,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-crud-packages"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12270,7 +12270,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-crud-payloads"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "pioneer-entity",
@@ -12286,7 +12286,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-crud-self-improvement"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12307,7 +12307,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-crud-signals"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "pioneer-entity",
  "pioneer-postgres-pools",
@@ -12317,7 +12317,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-crud-tasks"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12342,7 +12342,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-crud-timeline"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12362,7 +12362,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-desktop"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -12416,7 +12416,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-desktop-administration"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12430,7 +12430,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-desktop-agents-doc"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "gpui-kit",
  "pioneer-client",
@@ -12441,7 +12441,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-desktop-apps"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
@@ -12449,7 +12449,7 @@ dependencies = [
  "gpui-webview",
  "pioneer-client",
  "pioneer-observability",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rust-i18n",
  "serde_json",
  "tempfile",
@@ -12460,7 +12460,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-desktop-foundation"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "gpui-kit",
  "pioneer-client",
@@ -12470,7 +12470,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-desktop-mcp"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -12482,7 +12482,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-desktop-onboarding"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "gpui-kit",
  "pioneer-client",
@@ -12495,7 +12495,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-desktop-packages"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -12507,7 +12507,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-desktop-providers"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "gpui-kit",
  "pioneer-client",
@@ -12519,7 +12519,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-desktop-settings"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12536,7 +12536,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-desktop-skills"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -12548,7 +12548,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-desktop-task-notifications"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "gpui-kit",
  "pioneer-client",
@@ -12560,7 +12560,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-desktop-thread"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -12590,7 +12590,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-desktop-update"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -12608,7 +12608,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-desktop-workspaces"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "gpui-kit",
  "pioneer-client",
@@ -12621,7 +12621,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-entity"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "sea-orm",
  "serde",
@@ -12629,7 +12629,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-gateway"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -12695,7 +12695,7 @@ dependencies = [
  "pioneer-tunnel",
  "portable-pty",
  "process-wrap 10.0.2",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest 0.13.5",
  "ring",
  "same-file",
@@ -12728,7 +12728,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-hooks"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "async-trait",
  "futures-timer",
@@ -12745,7 +12745,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-keystore"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "db-keystore",
  "keyring-core",
@@ -12759,7 +12759,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-mcp"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12785,7 +12785,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-mcp-oauth"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -12809,7 +12809,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-memory"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12834,7 +12834,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-migration"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "sea-orm-migration",
  "tokio",
@@ -12842,7 +12842,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-observability"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12851,7 +12851,7 @@ dependencies = [
  "hex",
  "libc",
  "nanoid",
- "object 0.41.0",
+ "object 0.41.1",
  "opentelemetry",
  "opentelemetry-http",
  "opentelemetry-otlp",
@@ -12873,7 +12873,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-packages"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -12893,7 +12893,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-plugins"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -12910,7 +12910,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-postgres"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "fs4",
@@ -12930,7 +12930,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-postgres-pools"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12946,7 +12946,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-postgres-test"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -12962,7 +12962,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-postgres-test-macros"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -12971,7 +12971,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-promt"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12990,7 +12990,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-protocol"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "base64 0.23.1",
  "data-encoding",
@@ -13007,7 +13007,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-provider"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -13043,7 +13043,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-runtime-events"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "pioneer-observability",
  "pioneer-protocol",
@@ -13054,7 +13054,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-skills"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -13074,7 +13074,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-tasks"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -13099,7 +13099,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-tools"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -13143,7 +13143,7 @@ dependencies = [
 
 [[package]]
 name = "pioneer-tunnel"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -13674,15 +13674,15 @@ dependencies = [
 
 [[package]]
 name = "process-wrap"
-version = "11.0.0"
+version = "11.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3655b18489c90df24f2c401ac65f908b17210e59cf676127f79890f67f3e30e"
+checksum = "4a09c5e166b18572c1a5a18ba88b6626bb6c869fb63f1f20da7246b173e9e140"
 dependencies = [
  "futures",
  "indexmap 2.14.2",
  "nix 0.32.0",
  "tokio",
- "windows 0.62.2",
+ "windows 0.101.0",
 ]
 
 [[package]]
@@ -13717,7 +13717,7 @@ dependencies = [
  "core_detect",
  "num-traits",
  "proptest-macro",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_xorshift",
  "regex-syntax",
  "rusty-fork",
@@ -13870,7 +13870,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.4",
  "lru-slab",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_pcg 0.10.3",
  "ring",
  "rustc-hash 2.1.4",
@@ -13947,9 +13947,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.4",
@@ -14385,7 +14385,7 @@ dependencies = [
  "num-traits",
  "parking_lot 0.12.5",
  "postcard",
- "rand 0.10.4",
+ "rand 0.10.5",
  "regex",
  "semver",
  "serde",
@@ -14564,9 +14564,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.12.1"
+version = "3.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd5a841e76c67fd1268613d8117baaf6b021019b07bc152b2dca77865865fc2d"
+checksum = "3649431065fbd379791432dfdf5568c27223f07b1ee12f3f911242c8766f2fe7"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -14574,12 +14574,12 @@ dependencies = [
  "futures",
  "http",
  "indexmap 2.14.2",
- "jiff 1.1.0",
+ "jiff 1.1.1",
  "libc",
  "oauth2",
  "percent-encoding",
  "pin-project-lite",
- "process-wrap 11.0.0",
+ "process-wrap 11.1.0",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -15044,12 +15044,9 @@ dependencies = [
 
 [[package]]
 name = "schannel"
-version = "0.1.30"
+version = "0.1.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
-dependencies = [
- "windows-sys 0.61.2",
-]
+checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
 name = "schemars"
@@ -15568,7 +15565,7 @@ version = "0.49.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8367f7f31654b35453e20c8aca06e0ecf5a4d4793e33be139c1581e475a94e6a"
 dependencies = [
- "rand 0.10.4",
+ "rand 0.10.5",
  "sentry-types",
  "serde_json",
  "url",
@@ -15615,7 +15612,7 @@ checksum = "03da7c1f79d001b4f18e277f8207470efb262fb94c761baa195873d2ace8eb8a"
 dependencies = [
  "debugid",
  "hex",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -15626,9 +15623,9 @@ dependencies = [
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -15675,18 +15672,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -16638,7 +16635,7 @@ dependencies = [
  "log",
  "md-5 0.11.0",
  "memchr",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -18179,7 +18176,7 @@ dependencies = [
  "http",
  "httparse",
  "log",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rustls",
  "rustls-pki-types",
  "sha1 0.11.0",
@@ -18317,7 +18314,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2f96fb1bf669ebd868caf17d865cfa7dc94ad5b2e840402bb28525be09767fc"
 dependencies = [
  "bindgen 0.69.5",
- "env_logger 0.11.12",
+ "env_logger 0.11.13",
  "parking_lot 0.12.5",
  "tracing",
  "tracing-appender",
@@ -18368,7 +18365,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b83c90ebfc04dc00d1c98cf030510b0d132ec819c355b9ed64d6b767f13db686"
 dependencies = [
  "bindgen 0.69.5",
- "env_logger 0.11.12",
+ "env_logger 0.11.13",
  "genawaiter",
  "parking_lot 0.12.5",
  "tracing",
@@ -18397,7 +18394,7 @@ version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 dependencies = [
- "rand 0.10.4",
+ "rand 0.10.5",
 ]
 
 [[package]]
@@ -18580,9 +18577,9 @@ checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
 
 [[package]]
 name = "unicode-segmentation"
-version = "1.13.3"
+version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unicode-vo"
@@ -18898,7 +18895,7 @@ checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde_core",
  "sha1_smol",
  "wasm-bindgen",
@@ -19332,8 +19329,8 @@ dependencies = [
 
 [[package]]
 name = "webclaw-core"
-version = "0.7.6"
-source = "git+https://github.com/0xMassi/webclaw#ebfdf51afd61751db4948fe0f182104b95b9dc20"
+version = "0.7.7"
+source = "git+https://github.com/0xMassi/webclaw#6a4bbcd8c40e65f2e219de189728c52040fbf487"
 dependencies = [
  "ego-tree 0.10.0",
  "html5ever 0.29.1",
@@ -19820,6 +19817,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa86febe1d5f623619e56067e9c6f84c368cf94f9f36df738875a0dc5affd752"
+dependencies = [
+ "windows-collections 0.101.0",
+ "windows-core 0.101.0",
+ "windows-future 0.101.0",
+ "windows-numerics 0.101.0",
+ "windows-reference",
+ "windows-time",
+]
+
+[[package]]
 name = "windows-capture"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -19848,6 +19859,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b2d95af1a8a14a3c7367e1ed4fc9c20e0a26e79551b1454d72583c97cc6610"
 dependencies = [
  "windows-core 0.62.2",
+]
+
+[[package]]
+name = "windows-collections"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c988c3f56b2a0cf740d2837950f25c43539ea6c004a5244085ce6749e1c61f29"
+dependencies = [
+ "windows-core 0.101.0",
 ]
 
 [[package]]
@@ -19915,6 +19935,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-core"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27abecb0bac0f1602c4e0d0c885aca58e9a2a25d852135b96e4d0f9daf989aac"
+dependencies = [
+ "windows-implement 0.101.0",
+ "windows-interface 0.101.0",
+ "windows-link 0.101.0",
+ "windows-result 0.101.0",
+ "windows-strings 0.101.0",
+]
+
+[[package]]
 name = "windows-future"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -19934,6 +19967,17 @@ dependencies = [
  "windows-core 0.62.2",
  "windows-link 0.2.1",
  "windows-threading 0.2.1",
+]
+
+[[package]]
+name = "windows-future"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c1de418ec955682054a08c9a2925719c76af9408397fd89fc7c2418bd3b2551"
+dependencies = [
+ "windows-core 0.101.0",
+ "windows-link 0.101.0",
+ "windows-threading 0.101.0",
 ]
 
 [[package]]
@@ -19981,6 +20025,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-implement"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33a7f9008fbe08b219a4d9b2db1ceff71b9ed7f0e02472a3bf2046a2b258f933"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "windows-interface"
 version = "0.57.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -20018,6 +20073,17 @@ name = "windows-interface"
 version = "0.100.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b3f7005c3b757b9b82c2f40c0e71094ff1080adddaf3e8b6ce99b545d3c48796"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "windows-interface"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67d1b654cf5aa8120c8c796fe6c88f0e0407512c341e83ea7bb65b933b596474"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -20079,6 +20145,25 @@ checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
 dependencies = [
  "windows-core 0.62.2",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-numerics"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d54e417b9761be91da0ab663a5e393e9e54820e55fa9a1d902b978bda3a71ba"
+dependencies = [
+ "windows-core 0.101.0",
+]
+
+[[package]]
+name = "windows-reference"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0a017bb8eab108f37103deaa4eaad24ce324c30c6f72628a59250be24c87466"
+dependencies = [
+ "windows-core 0.101.0",
+ "windows-time",
 ]
 
 [[package]]
@@ -20149,6 +20234,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-result"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a02baed928b12dbc90e3a37d1504af179d275e13427510f6bcded0607c9251a7"
+dependencies = [
+ "windows-link 0.101.0",
+]
+
+[[package]]
 name = "windows-strings"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -20192,6 +20286,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a70b590c684f1d2854f74999896f7c0558f1bdde62f599088599e20ea1d2f60"
 dependencies = [
  "windows-link 0.100.0",
+]
+
+[[package]]
+name = "windows-strings"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3301e29c2a308301e0e84fe4242684b1310864f3e15aba65b4ae41f1a44f7f95"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -20336,6 +20439,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-threading"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e1e41d72a0564ebe2cbb9487ed918acfc71d541683b84816a424dc3c7939592"
+dependencies = [
+ "windows-link 0.101.0",
+]
+
+[[package]]
+name = "windows-time"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "186ef23b1710095987bf5281bd19e3669934d4353946f24cbdcfd0ed4f2deff6"
+dependencies = [
+ "windows-core 0.101.0",
 ]
 
 [[package]]
@@ -20882,7 +21003,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a8af4469040402b7fe43c26575bab9a3069f0717c4a2931ecf4fb8728ee4cec"
 dependencies = [
  "arraydeque",
- "hashlink 0.12.2",
+ "hashlink 0.12.3",
 ]
 
 [[package]]
