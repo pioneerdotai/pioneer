@@ -1,3 +1,8 @@
+mod acp_callbacks;
+pub(crate) mod acp_history;
+pub(crate) mod acp_mcp;
+pub(crate) mod acp_provider;
+pub(crate) mod acp_session;
 pub(crate) mod claude_mcp;
 pub(crate) mod claude_session;
 pub(crate) mod codex_mcp;

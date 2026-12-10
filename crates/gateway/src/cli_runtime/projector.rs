@@ -489,18 +489,11 @@ fn project_item_completed(
     })
 }
 
-pub(crate) fn confirmed_mcp_call_completed(
+fn managed_mcp_call_metadata(
     invocation: &crate::turn_mcp::invoker::TurnMcpInvocation,
     binding: &pioneer_crud::TurnMcpBindingRecord,
     manifest_hash: &str,
-    result: &Result<
-        crate::turn_mcp::result::CanonicalMcpToolResult,
-        crate::turn_mcp::invoker::TurnMcpInvocationError,
-    >,
-    rejected_before_execution: bool,
-) -> ItemCompletedNotification {
-    use crate::turn_mcp::invoker::TurnMcpInvocationErrorCode;
-    use pioneer_protocol::{ToolErrorClass, ToolOutcome, ToolOutcomeStatus};
+) -> JsonValue {
     use sha2::{Digest, Sha256};
     let native = invocation
         .native_call
@@ -513,7 +506,7 @@ pub(crate) fn confirmed_mcp_call_completed(
         "providerCallId": native.native_item_id,
     }))
     .expect("MCP identity is serializable");
-    let mut metadata = json!({
+    json!({
         "canonicalCallableName": invocation.canonical_callable_name,
         "serverInstallationId": binding.server_installation_id,
         "serverName": binding.server_name,
@@ -528,7 +521,40 @@ pub(crate) fn confirmed_mcp_call_completed(
         "capabilityId": binding.capability_id,
         "invocationCorrelationId": hex::encode(Sha256::digest(correlation)),
         "responseDelivery": "unconfirmed",
-    });
+    })
+}
+
+pub(crate) fn bridge_mcp_call_started(
+    invocation: &crate::turn_mcp::invoker::TurnMcpInvocation,
+    binding: &pioneer_crud::TurnMcpBindingRecord,
+    manifest_hash: &str,
+) -> ItemStartedNotification {
+    let metadata = managed_mcp_call_metadata(invocation, binding, manifest_hash);
+    ItemStartedNotification {
+        workspace_id: invocation.workspace_id.clone(),
+        thread_id: invocation.thread_id.clone(),
+        turn_id: invocation.turn_id.clone(),
+        item: mcp_tool_item(
+            &invocation.provider_call_id,
+            Some(&metadata),
+            ToolCallStatus::InProgress,
+        ),
+    }
+}
+
+pub(crate) fn confirmed_mcp_call_completed(
+    invocation: &crate::turn_mcp::invoker::TurnMcpInvocation,
+    binding: &pioneer_crud::TurnMcpBindingRecord,
+    manifest_hash: &str,
+    result: &Result<
+        crate::turn_mcp::result::CanonicalMcpToolResult,
+        crate::turn_mcp::invoker::TurnMcpInvocationError,
+    >,
+    rejected_before_execution: bool,
+) -> ItemCompletedNotification {
+    use crate::turn_mcp::invoker::TurnMcpInvocationErrorCode;
+    use pioneer_protocol::{ToolErrorClass, ToolOutcome, ToolOutcomeStatus};
+    let mut metadata = managed_mcp_call_metadata(invocation, binding, manifest_hash);
     if rejected_before_execution {
         metadata["executionAdmission"] = json!("rejected");
     }
@@ -590,7 +616,7 @@ pub(crate) fn confirmed_mcp_call_completed(
         _ => "failed",
     });
     let mut item = mcp_tool_item(
-        &native.native_item_id,
+        &invocation.provider_call_id,
         Some(&metadata),
         if success {
             ToolCallStatus::Completed
@@ -2460,6 +2486,59 @@ mod tests {
         assert_eq!(id, "native_item_reasoning");
         assert_eq!(summary, &vec!["Short summary".to_owned()]);
         assert_eq!(content, &vec!["Working through it.".to_owned()]);
+    }
+
+    #[test]
+    fn acp_command_history_retains_arguments_directory_and_failure_without_an_exit_code() {
+        for diagnostic in [
+            "Command terminated by signal 15",
+            "tool execution failed: executable not found",
+        ] {
+            let event = RuntimeEvent::ItemCompleted(RuntimeItemCompleted {
+                native_thread_id: Some("native".into()),
+                native_turn_id: "turn".into(),
+                native_item_id: "terminal".into(),
+                item_kind: "commandExecution".into(),
+                text: None,
+                summary: vec![],
+                content: vec![],
+                phase: Default::default(),
+                native_item_redacted: None,
+                native: None,
+                metadata: Some(
+                    json!({"command":["my command","one argument"],"cwd":"/project",
+                    "aggregatedOutput":"starting","status":"failed","success":false,"error":diagnostic}),
+                ),
+            });
+            let projected = project_cli_runtime_event(&context(), &event);
+            let [AgentDurableEvent::ItemCompleted { notification }] = projected.durable.as_slice()
+            else {
+                panic!("expected durable completion")
+            };
+            let saved = serde_json::to_vec(&notification.item).unwrap();
+            let TurnItem::CommandExecution {
+                command,
+                cwd,
+                recovery: Some(recovery),
+                status,
+                storage:
+                    ToolStoragePayload::Shell {
+                        exit_code,
+                        aggregated_output,
+                        ..
+                    },
+                ..
+            } = serde_json::from_slice::<TurnItem>(&saved).unwrap()
+            else {
+                panic!("expected saved command")
+            };
+            assert_eq!(command, ["my command", "one argument"]);
+            assert_eq!(cwd.as_deref(), Some("/project"));
+            assert_eq!(status, pioneer_protocol::ToolCallStatus::Failed);
+            assert_eq!(recovery.diagnostic_summary.as_deref(), Some(diagnostic));
+            assert_eq!(exit_code, None);
+            assert_eq!(aggregated_output.as_deref(), Some("starting"));
+        }
     }
 
     #[test]

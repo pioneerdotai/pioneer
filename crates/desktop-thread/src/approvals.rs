@@ -241,7 +241,14 @@ impl PendingRequestView {
         let icon = pending_request_icon(request.kind);
         let presentation = present_pending_request(&request);
         let title = presentation.title.clone();
-        let origin_label = presentation.origin_label.clone();
+        let origin_label = match &request.origin {
+            pioneer_client::cli_runtime::approvals::PendingRequestOrigin::CLIRuntime {
+                runtime_id,
+            } => t!("approval.origin.cli", provider = runtime_id).to_string(),
+            pioneer_client::cli_runtime::approvals::PendingRequestOrigin::NativePermissionGate => {
+                t!("approval.origin.agent").to_string()
+            }
+        };
 
         v_flex()
             .key_context("ThreadApproval")
@@ -509,7 +516,7 @@ impl PendingRequestView {
                     let desktop_entity = desktop_entity.clone();
                     vec![
                         default_outline_button("cli-runtime-user-input-cancel")
-                            .label("Cancel turn")
+                            .label(t!("approval.cancel_turn").to_string())
                             .danger()
                             .on_click({
                                 let request = request.clone();
@@ -530,7 +537,7 @@ impl PendingRequestView {
                             })
                             .into_any_element(),
                         default_primary_button("cli-runtime-user-input-submit")
-                            .label("Submit")
+                            .label(t!("approval.submit").to_string())
                             .on_click({
                                 let submit = submit.clone();
                                 move |_, window, cx| {
@@ -590,7 +597,7 @@ fn render_pending_request_action(
     match action.kind {
         PendingRequestActionKind::CancelTurn => respond_pending_request_button(
             default_outline_button(element_id)
-                .label("Cancel turn")
+                .label(t!("approval.cancel_turn").to_string())
                 .danger(),
             request,
             action.resolution,
@@ -598,35 +605,35 @@ fn render_pending_request_action(
             cx,
         ),
         PendingRequestActionKind::Deny => respond_pending_request_button(
-            default_outline_button(element_id).label("Deny"),
+            default_outline_button(element_id).label(t!("approval.deny").to_string()),
             request,
             action.resolution,
             request_generation,
             cx,
         ),
         PendingRequestActionKind::AllowForTurn => respond_pending_request_button(
-            default_outline_button(element_id).label("Allow for turn"),
+            default_outline_button(element_id).label(t!("approval.allow_turn").to_string()),
             request,
             action.resolution,
             request_generation,
             cx,
         ),
         PendingRequestActionKind::AllowForSession => respond_pending_request_button(
-            default_outline_button(element_id).label("Allow for session"),
+            default_outline_button(element_id).label(t!("approval.allow_session").to_string()),
             request,
             action.resolution,
             request_generation,
             cx,
         ),
         PendingRequestActionKind::Allow => respond_pending_request_button(
-            default_primary_button(element_id).label("Allow"),
+            default_primary_button(element_id).label(t!("approval.allow_once").to_string()),
             request,
             action.resolution,
             request_generation,
             cx,
         ),
         PendingRequestActionKind::Answer => default_primary_button(element_id)
-            .label("Answer")
+            .label(t!("approval.answer").to_string())
             .on_click({
                 let request = request.clone();
                 cx.listener(move |view, _, window, cx| {

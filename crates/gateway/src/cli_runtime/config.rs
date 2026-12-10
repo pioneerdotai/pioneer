@@ -19,17 +19,21 @@ use std::time::Duration;
 pub(crate) fn service_home(
     instance: &EffectiveGatewayCliAgentRuntimeInstanceConfig,
 ) -> Result<String> {
+    Ok(selected_cli_profile_path(instance)?
+        .to_string_lossy()
+        .into_owned())
+}
+
+pub(crate) fn selected_cli_profile_path(
+    instance: &EffectiveGatewayCliAgentRuntimeInstanceConfig,
+) -> Result<PathBuf> {
     let home = instance
         .shadow_home_path
         .as_deref()
         .map(str::trim)
         .filter(|home| !home.is_empty())
         .unwrap_or(&instance.home_path);
-    Ok(
-        pioneer_cli_agent_runtime::process::expand_home_path(home, None)?
-            .to_string_lossy()
-            .into_owned(),
-    )
+    pioneer_cli_agent_runtime::process::expand_home_path(home, None)
 }
 
 pub(crate) fn load_effective_cli_runtime_instances(
@@ -93,6 +97,12 @@ pub(crate) fn validate_instance_launch_args(
         }
         GatewayCliAgentRuntimeKindConfig::Claude => {
             validate_claude_custom_args(&instance.app_server_args)?;
+        }
+        GatewayCliAgentRuntimeKindConfig::Acp => {
+            anyhow::ensure!(
+                instance.app_server_args.is_empty(),
+                "ACP does not accept custom ACP launch arguments"
+            );
         }
         GatewayCliAgentRuntimeKindConfig::OpenCode => {
             validate_opencode_custom_args(&instance.app_server_args)?;
@@ -217,6 +227,7 @@ mod tests {
     #[test]
     fn service_home_expands_defaults_and_follows_selected_account() {
         for kind in [
+            GatewayCliAgentRuntimeKindConfig::Acp,
             GatewayCliAgentRuntimeKindConfig::Codex,
             GatewayCliAgentRuntimeKindConfig::Claude,
         ] {

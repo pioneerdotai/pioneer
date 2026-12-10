@@ -259,6 +259,7 @@ fn cli_probe_failure_uses_the_same_admission_for_durable_tasks() {
                 let model = match kind {
                     CLIAgentRuntimeKind::Codex => "o4-mini",
                     CLIAgentRuntimeKind::Claude => "claude-sonnet",
+                    CLIAgentRuntimeKind::Acp => "acp-model",
                     CLIAgentRuntimeKind::OpenCode => "openai/gpt-5",
                 };
                 let params = detached_cli_task_create_params(

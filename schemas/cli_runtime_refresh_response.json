@@ -26,7 +26,8 @@
       "enum": [
         "codex",
         "claude",
-        "opencode"
+        "opencode",
+        "acp"
       ]
     },
     "RuntimeAccountSnapshot": {

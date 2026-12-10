@@ -141,6 +141,33 @@ mod cli_mcp_finalization {
             progress: Arc<dyn CliMcpProgressSink>,
             runtime_view: Option<Arc<dyn TurnMcpRuntimeView>>,
         ) -> Self {
+            Self::with_contract(
+                db,
+                outcome,
+                progress,
+                runtime_view,
+                CliMcpCallContract::Codex,
+            )
+            .await
+        }
+
+        async fn with_contract(
+            db: &pioneer_postgres_test::TestDatabase,
+            outcome: Outcome,
+            progress: Arc<dyn CliMcpProgressSink>,
+            runtime_view: Option<Arc<dyn TurnMcpRuntimeView>>,
+            contract: CliMcpCallContract,
+        ) -> Self {
+            let acp = contract == CliMcpCallContract::AcpSingleTurn;
+            let (runtime_id, runtime_kind, adapter) = if acp {
+                (
+                    "runtime-acp",
+                    "acp",
+                    crate::cli_runtime::acp_mcp::ADAPTER_KIND,
+                )
+            } else {
+                ("runtime-codex", "codex", "codex_synthetic_mcp")
+            };
             let fixture = turn_mcp_invoker_fixture(db).await;
             let projection = fixture
                 .service
@@ -157,10 +184,21 @@ mod cli_mcp_finalization {
                 .await
                 .unwrap();
             let launch =
-                build_codex_mcp_session_launch_projection(projection, "a".repeat(64)).unwrap();
-            let facade_projection = launch
-                .facade_projection(CliMcpFacadeProjectionLimits::default())
-                .unwrap();
+                build_codex_mcp_session_launch_projection(projection.clone(), "a".repeat(64))
+                    .unwrap();
+            let limits = CliMcpFacadeProjectionLimits::default();
+            let facade_projection = if acp {
+                crate::cli_runtime::acp_mcp::AcpMcpProjection::new(
+                    projection,
+                    "a".repeat(64),
+                    crate::cli_runtime::acp_provider::MCP_TOOL_PREFIX,
+                )
+                .unwrap()
+                .facade(limits)
+                .unwrap()
+            } else {
+                launch.facade_projection(limits).unwrap()
+            };
             let now = chrono::Utc::now().fixed_offset();
             fixture
                 .crud_store
@@ -170,8 +208,8 @@ mod cli_mcp_finalization {
                         thread_id: fixture.thread_id.clone(),
                         continuation_thread_id: fixture.thread_id.clone(),
                         workspace_id: fixture.workspace_id.clone(),
-                        runtime_id: "runtime-codex".into(),
-                        runtime_kind: "codex".into(),
+                        runtime_id: runtime_id.into(),
+                        runtime_kind: runtime_kind.into(),
                         native_thread_id: "native-thread".into(),
                         native_turn_id: None,
                         request_id: None,
@@ -210,7 +248,7 @@ mod cli_mcp_finalization {
                 .set_cli_runtime_turn_mcp_metadata(
                     &fixture.turn_id,
                     Some(CliRuntimeTurnMcpMetadata {
-                        adapter_kind: "codex_synthetic_mcp".into(),
+                        adapter_kind: adapter.into(),
                         manifest_hash: fixture.manifest_hash.clone(),
                         projection_fingerprint: facade_projection.fingerprint().as_str().into(),
                         provider_contract_fingerprint: "a".repeat(64),
@@ -226,7 +264,7 @@ mod cli_mcp_finalization {
             let instance = CliSessionInstanceId::unmanaged_for_test(
                 CLIAgentRuntimeSessionKey::new(
                     &fixture.workspace_id,
-                    "runtime-codex",
+                    runtime_id,
                     &fixture.thread_id,
                 )
                 .unwrap(),
@@ -272,22 +310,27 @@ mod cli_mcp_finalization {
                 fixture.service.inner.invocation_governor.clone(),
             );
             let items = Arc::new(NativeMcpCorrelationLedger::default());
-            let invoker = CorrelatingTurnMcpInvoker {
-                inner: Arc::new(gateway),
-                native_items: items.clone(),
-                opencode_binding: None,
-                codex_binding: Some(CodexMcpCorrelationBinding {
-                    coordinator: coordinator.clone(),
-                    bound_grant: bound.clone(),
-                }),
+            let gateway = Arc::new(gateway);
+            let invoker: Arc<dyn TurnMcpInvoker> = if acp {
+                gateway
+            } else {
+                Arc::new(CorrelatingTurnMcpInvoker {
+                    inner: gateway,
+                    native_items: items.clone(),
+                    opencode_binding: None,
+                    codex_binding: Some(CodexMcpCorrelationBinding {
+                        coordinator: coordinator.clone(),
+                        bound_grant: bound.clone(),
+                    }),
+                })
             };
             let facade = CliMcpToolFacade::try_new(
                 coordinator.clone(),
-                Arc::new(invoker),
+                invoker,
                 facade_projection,
                 progress,
                 CliMcpFacadeLimits::default(),
-                CliMcpCallContract::Codex,
+                contract,
             )
             .unwrap();
             let mut context = CliMcpFacadeRequestContext {
@@ -366,7 +409,7 @@ mod cli_mcp_finalization {
             self.items
                 .register(
                     self.launch
-                        .enrich_native_event("runtime-codex", 1, &mut event)
+                        .enrich_native_event("pioneer", "runtime-codex", 1, &mut event)
                         .unwrap()
                         .unwrap(),
                 )
@@ -461,6 +504,51 @@ mod cli_mcp_finalization {
                 })
                 .count()
         }
+    }
+
+    #[tokio::test]
+    async fn acp_bridge_publishes_one_running_and_completed_item_without_agent_reports() {
+        pioneer_postgres_test::with_database(async |db| {
+            let h = Harness::with_contract(
+                db,
+                Outcome::Success,
+                Arc::new(CliMcpNoopProgressSink),
+                None,
+                CliMcpCallContract::AcpSingleTurn,
+            )
+            .await;
+            let request = json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{
+                "name":h.fixture.callable_name,"arguments":{}}});
+            let call = h.call(request.clone());
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                h.execution.entered.notified(),
+            )
+            .await?;
+            assert!(matches!(
+                h.item("number:9").await,
+                TurnItem::DynamicToolCall {
+                    status: ToolCallStatus::InProgress,
+                    ..
+                }
+            ));
+            h.execution.release.add_permits(1);
+            assert_eq!(call.await?["result"]["isError"], false);
+            assert!(matches!(
+                h.item("number:9").await,
+                TurnItem::DynamicToolCall {
+                    status: ToolCallStatus::Completed,
+                    success: Some(true),
+                    ..
+                }
+            ));
+            assert_eq!(h.call(request).await?["result"]["isError"], false);
+            assert_eq!(h.execution.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(h.completions().await, 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

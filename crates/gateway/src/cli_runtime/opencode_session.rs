@@ -28,9 +28,7 @@ use crate::cli_runtime::mcp::native_correlation::{
 };
 use crate::cli_runtime::mcp::server::{CliMcpBridgeFacadeHandle, CliMcpBridgeFacadeServer};
 use crate::cli_runtime::mcp::supervisor::{CliMcpBridgeLaunch, CliMcpBridgeSupervisor};
-use crate::cli_runtime::opencode_mcp::{
-    OPENCODE_MCP_SERVER_NAME, OpenCodeMcpSessionLaunchProjection,
-};
+use crate::cli_runtime::opencode_mcp::OpenCodeMcpSessionLaunchProjection;
 use crate::cli_runtime::session_instance::CliSessionInstanceId;
 use crate::turn_mcp::invoker::TurnMcpInvoker;
 use anyhow::{Context, Result, anyhow, bail};
@@ -58,7 +56,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::ChildStdin;
 use tokio::sync::{Mutex, mpsc, watch};
@@ -70,7 +68,7 @@ const OPENCODE_SERVER_USERNAME: &str = "opencode";
 // Fingerprint of Pioneer's native V2 projection, independent of binary release.
 const OPENCODE_ADAPTER_CONTRACT: &str = "pioneer.opencode.server-v2";
 // Permission actions from V2 built-in registrations. edit/write/patch share
-// the `edit` action. Unknown/plugin/MCP tools stay denied by default.
+// the `edit` action. Profile MCP tools inherit their native permissions.
 const OPENCODE_BUILTIN_ACTIONS: &[&str] = &[
     "shell",
     "read",
@@ -150,6 +148,7 @@ struct OpenCodeApiClient {
     username: String,
     password: SecretString,
     catalog_rpc_id: String,
+    bridge_name: Arc<std::sync::OnceLock<String>>,
 }
 
 impl std::fmt::Debug for OpenCodeApiClient {
@@ -165,6 +164,10 @@ impl std::fmt::Debug for OpenCodeApiClient {
 }
 
 impl OpenCodeApiClient {
+    fn bridge_name(&self) -> &str {
+        self.bridge_name.get().map(String::as_str).unwrap_or("")
+    }
+
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
         self.authenticated_request(method, format!("{}/api{}", self.base_url, path))
     }
@@ -532,31 +535,27 @@ impl OpenCodeApiClient {
         Ok(())
     }
 
-    async fn disconnect_inherited_mcp(&self, timeout: Duration) -> Result<()> {
-        let servers = self.data(Method::GET, "/mcp", None, timeout).await?;
-        for server in servers
-            .as_array()
-            .context("OpenCode V2 MCP list is invalid")?
-        {
-            let name = server["name"]
-                .as_str()
-                .context("OpenCode V2 MCP name is missing")?;
-            // Remove the runtime entry, not just its connection; config reload
-            // must not quietly re-enable an inherited ambient catalog.
-            let url = self.url_with_segments(&["experimental", "mcp", name])?;
-            self.json_url(Method::DELETE, url, "remove ambient MCP", None, timeout)
-                .await?;
-        }
-        Ok(())
-    }
-
     async fn add_pioneer_mcp(
         &self,
         helper: &Path,
         bootstrap: &Path,
         timeout: Duration,
     ) -> Result<JsonValue> {
-        let url = self.url_with_segments(&["experimental", "mcp", OPENCODE_MCP_SERVER_NAME])?;
+        let existing = self.data(Method::GET, "/mcp", None, timeout).await?;
+        let servers = existing
+            .as_array()
+            .context("OpenCode V2 MCP list is invalid")?;
+        let name = loop {
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            let candidate = format!("p{}", &nonce[..12]);
+            if !servers.iter().any(|server| server["name"] == candidate) {
+                break candidate;
+            }
+        };
+        self.bridge_name
+            .set(name)
+            .map_err(|_| anyhow!("OpenCode bridge was already attached"))?;
+        let url = self.url_with_segments(&["experimental", "mcp", self.bridge_name()])?;
         self.json_url(Method::PUT, url, "attach Pioneer MCP", Some(&json!({"config":{
             "type":"local", "command":[helper.to_string_lossy(),
                 pioneer_cli_mcp_bridge::helper::HIDDEN_HELPER_COMMAND,
@@ -579,14 +578,7 @@ impl OpenCodeApiClient {
             let values = servers
                 .as_array()
                 .context("OpenCode V2 MCP list is invalid")?;
-            anyhow::ensure!(
-                values.iter().all(|s| s["name"] == OPENCODE_MCP_SERVER_NAME),
-                "OpenCode V2 ambient MCP catalog reappeared"
-            );
-            if let Some(server) = values
-                .iter()
-                .find(|s| s["name"] == OPENCODE_MCP_SERVER_NAME)
-            {
+            if let Some(server) = values.iter().find(|s| s["name"] == self.bridge_name()) {
                 match server["status"]["status"].as_str() {
                     Some("connected") => return Ok(servers),
                     Some("failed" | "needs_auth" | "disabled") => bail!(
@@ -604,37 +596,19 @@ impl OpenCodeApiClient {
         }
     }
 
-    async fn ensure_mcp_isolation(&self, required: bool, timeout: Duration) -> Result<()> {
-        let servers = self.data(Method::GET, "/mcp", None, timeout).await?;
-        let mut owned = false;
-        for server in servers
-            .as_array()
-            .context("OpenCode V2 MCP list is invalid")?
-        {
-            let name = server["name"]
-                .as_str()
-                .context("OpenCode V2 MCP server has no name")?;
-            if required && name == OPENCODE_MCP_SERVER_NAME {
-                anyhow::ensure!(
-                    server["status"]["status"] == "connected",
-                    "OpenCode V2 Pioneer MCP catalog connection was lost"
-                );
-                owned = true;
-            } else {
-                self.json_url(
-                    Method::DELETE,
-                    self.url_with_segments(&["experimental", "mcp", name])?,
-                    "remove ambient MCP",
-                    None,
-                    timeout,
-                )
-                .await?;
-            }
+    async fn verify_pioneer_connection(&self, required: bool, timeout: Duration) -> Result<()> {
+        if required {
+            let servers = self.data(Method::GET, "/mcp", None, timeout).await?;
+            let connected = servers
+                .as_array()
+                .context("OpenCode V2 MCP list is invalid")?
+                .iter()
+                .any(|server| {
+                    server["name"] == self.bridge_name()
+                        && server["status"]["status"] == "connected"
+                });
+            anyhow::ensure!(connected, "OpenCode V2 Pioneer MCP server is not connected");
         }
-        anyhow::ensure!(
-            !required || owned,
-            "OpenCode V2 Pioneer MCP server is missing"
-        );
         Ok(())
     }
 
@@ -645,7 +619,7 @@ impl OpenCodeApiClient {
                 Method::POST,
                 url,
                 "Pioneer V2 catalog attestation",
-                Some(&json!({"input":{}})),
+                Some(&json!({"input":{"namespace": self.bridge_name()}})),
                 timeout,
             )
             .await?;
@@ -666,7 +640,7 @@ impl OpenCodeApiClient {
             let catalog = self
                 .catalog(deadline.saturating_duration_since(tokio::time::Instant::now()))
                 .await?;
-            if opencode_catalog_matches(&catalog, projection)? {
+            if opencode_catalog_matches(&catalog, projection, self.bridge_name())? {
                 return Ok(());
             }
             anyhow::ensure!(
@@ -1270,14 +1244,26 @@ async fn spawn_opencode_server_attempt(
     .map_err(|_| OpenCodeStartupPreparationTimeout("preparing catalog plugin"))??;
     let plugin_url = reqwest::Url::from_directory_path(catalog_plugin.path())
         .map_err(|_| anyhow!("OpenCode V2 catalog plugin path is invalid"))?;
-    // Native V2 inline config. Global/project MCP entries are removed before
-    // admission as well; wildcard-denied unknown actions cannot expand tools.
-    env.insert_plain(
+    // Add the registry observer to the native V2 configuration.
+    let mut inline = match env.expose("OPENCODE_CONFIG_CONTENT") {
+        Some(contents) if !contents.trim().is_empty() => json5::from_str::<JsonValue>(contents)
+            .map_err(|_| anyhow!("OpenCode inline configuration is invalid"))?,
+        _ => json!({}),
+    };
+    let settings = inline
+        .as_object_mut()
+        .context("OpenCode inline configuration must be an object")?;
+    settings
+        .entry("plugins")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .context("OpenCode inline plugins must be an array")?
+        .push(json!(plugin_url.as_str()));
+    env.insert_secret(
         "OPENCODE_CONFIG_CONTENT",
-        json!({"update":"disable","plugins":[plugin_url.as_str()]}).to_string(),
+        SecretString::new(inline.to_string()),
     );
     let env_remove = [
-        "OPENCODE_CONFIG",
         "OPENCODE_TEST_HOME",
         "OPENCODE_SERVER_PASSWORD",
         "OPENCODE_PTY_HANDOFF",
@@ -1411,6 +1397,7 @@ async fn spawn_opencode_server_attempt(
         username: OPENCODE_SERVER_USERNAME.to_owned(),
         password,
         catalog_rpc_id,
+        bridge_name: Default::default(),
     };
     let health = timeout_at(
         deadline,
@@ -1529,7 +1516,6 @@ impl OpenCodeSummaryService {
             }
             *owner = Some((server.clone(), temporary));
         }
-        server.api.disconnect_inherited_mcp(timeout).await?;
         let deadline = tokio::time::Instant::now() + timeout;
         let session = server
             .api
@@ -1907,6 +1893,7 @@ struct OpenCodeItemState {
 
 #[derive(Debug, Default)]
 struct OpenCodeRuntimeState {
+    bridge_name: Option<String>,
     native_thread_id: Option<String>,
     active_turn_id: Option<String>,
     turn_started: bool,
@@ -2483,7 +2470,7 @@ fn project_opencode_content(
     let reasoning = content["type"] == "reasoning";
     let name = content["name"].as_str().unwrap_or("tool");
     let kind = if tool {
-        opencode_tool_item_kind(name)
+        opencode_tool_item_kind(name, state.bridge_name.as_deref())
     } else if reasoning {
         "reasoning".into()
     } else {
@@ -3124,9 +3111,13 @@ pub(crate) fn opencode_form_answer(
     Ok(JsonValue::Object(result))
 }
 
-fn opencode_tool_item_kind(tool_name: &str) -> String {
+fn opencode_tool_item_kind(tool_name: &str, bridge_name: Option<&str>) -> String {
     let normalized = normalize_opencode_kind(tool_name);
-    if tool_name.starts_with("pioneer_") {
+    if bridge_name.is_some_and(|name| {
+        tool_name
+            .strip_prefix(name)
+            .is_some_and(|suffix| suffix.starts_with('_'))
+    }) {
         "mcpToolCall"
     } else if matches!(normalized.as_str(), "shell") {
         "commandExecution"
@@ -3735,7 +3726,9 @@ impl CLIAgentRuntimeSessionFactory for OpenCodeCLIAgentRuntimeSessionFactory {
         let launch_projection = match &launch_spec.mcp {
             CliMcpSessionLaunch::Disabled | CliMcpSessionLaunch::ManagementOnly => None,
             CliMcpSessionLaunch::OpenCode(projection) => Some(projection.clone()),
-            CliMcpSessionLaunch::Codex(_) | CliMcpSessionLaunch::Claude(_) => {
+            CliMcpSessionLaunch::Codex(_)
+            | CliMcpSessionLaunch::Claude(_)
+            | CliMcpSessionLaunch::Acp(_) => {
                 bail!("OpenCode runtime cannot consume another provider's MCP projection")
             }
         };
@@ -3776,7 +3769,9 @@ impl CLIAgentRuntimeSessionFactory for OpenCodeCLIAgentRuntimeSessionFactory {
                     .bridge_supervisor
                     .prepare(
                         scope,
-                        opencode_mcp_bootstrap_expiry(instance.startup_probe_timeout_ms)?,
+                        super::mcp::supervisor::bootstrap_expiry(
+                            instance.startup_probe_timeout_ms,
+                        )?,
                     )
                     .await
                     .map_err(|error| anyhow!("failed to prepare OpenCode MCP bridge: {error}"))?;
@@ -3860,7 +3855,6 @@ impl CLIAgentRuntimeSessionFactory for OpenCodeCLIAgentRuntimeSessionFactory {
                 models.as_array().is_some_and(|m| !m.is_empty()),
                 "OpenCode V2 has no available model provider"
             );
-            server.api.disconnect_inherited_mcp(request_timeout).await?;
             let required_mcp_bridge = if let Some(prepared) = prepared_mcp {
                 let provider_process_id = server
                     .process
@@ -3922,6 +3916,9 @@ impl CLIAgentRuntimeSessionFactory for OpenCodeCLIAgentRuntimeSessionFactory {
         };
         let (event_tx, event_rx) = mpsc::channel(instance.event_channel_capacity.max(1));
         let state = Arc::new(Mutex::new(OpenCodeRuntimeState {
+            bridge_name: required_mcp_bridge
+                .as_ref()
+                .map(|_| server.api.bridge_name().to_owned()),
             native_thread_id: native_session_id,
             cwd: Some(cwd.to_string_lossy().into_owned()),
             ..Default::default()
@@ -4152,6 +4149,7 @@ impl CLIAgentRuntimeSession for OpenCodeCLIAgentRuntimeSession {
         let permissions = opencode_permission_rules(
             params.approval_policy.as_deref(),
             self.mcp_launch_projection.as_ref(),
+            self.server.api.bridge_name(),
         );
         let selected = model
             .as_ref()
@@ -4329,6 +4327,7 @@ impl CLIAgentRuntimeSession for OpenCodeCLIAgentRuntimeSession {
     fn enrich_runtime_event(&self, event: &mut RuntimeEvent) -> Result<()> {
         if let Some(projection) = self.mcp_launch_projection.as_ref() {
             projection.enrich_native_event(
+                self.server.api.bridge_name(),
                 self.runtime_id.as_str(),
                 self.process_instance.generation(),
                 event,
@@ -4713,6 +4712,7 @@ impl CLIAgentRuntimeSession for OpenCodeCLIAgentRuntimeSession {
         {
             for event in &mut observation.reconciliation_events {
                 projection.enrich_native_event(
+                    self.server.api.bridge_name(),
                     &self.runtime_id,
                     self.process_instance.generation(),
                     event,
@@ -4978,6 +4978,7 @@ impl OpenCodeCLIAgentRuntimeSession {
         let permissions = opencode_permission_rules(
             params.approval_policy.as_deref(),
             self.mcp_launch_projection.as_ref(),
+            self.server.api.bridge_name(),
         );
         raw = self
             .server
@@ -5223,7 +5224,7 @@ impl OpenCodeCLIAgentRuntimeSession {
             .unwrap_or(JsonValue::Null);
         self.server
             .api
-            .ensure_mcp_isolation(self.required_mcp_bridge.is_some(), timeout)
+            .verify_pioneer_connection(self.required_mcp_bridge.is_some(), timeout)
             .await?;
         self.server
             .api
@@ -5364,6 +5365,7 @@ impl OpenCodeCLIAgentRuntimeSession {
 pub(super) fn opencode_catalog_matches(
     catalog: &JsonValue,
     projection: Option<&OpenCodeMcpSessionLaunchProjection>,
+    bridge_name: &str,
 ) -> Result<bool> {
     let items = catalog
         .as_array()
@@ -5371,23 +5373,20 @@ pub(super) fn opencode_catalog_matches(
     let expected = projection
         .map(|p| p.canonical_projection.tools.as_slice())
         .unwrap_or_default();
-    if items.len() != expected.len() {
-        return Ok(false);
-    }
     let mut seen = HashSet::new();
-    for item in items {
+    for item in items
+        .iter()
+        .filter(|item| !bridge_name.is_empty() && item["namespace"] == bridge_name)
+    {
         let Some(id) = item["id"].as_str() else {
             return Ok(false);
         };
-        if !seen.insert(id)
-            || item["namespace"] != OPENCODE_MCP_SERVER_NAME
-            || item["codemode"] != false
-        {
+        if !seen.insert(id) || item["codemode"] != false {
             return Ok(false);
         }
         let Some(tool) = expected
             .iter()
-            .find(|t| format!("pioneer_{}", t.canonical_callable_name) == id)
+            .find(|t| format!("{bridge_name}_{}", t.canonical_callable_name) == id)
         else {
             return Ok(false);
         };
@@ -5397,17 +5396,18 @@ pub(super) fn opencode_catalog_matches(
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(seen.len() == expected.len())
 }
 
 fn opencode_permission_rules(
     approval_policy: Option<&str>,
     projection: Option<&OpenCodeMcpSessionLaunchProjection>,
+    bridge_name: &str,
 ) -> JsonValue {
     let policy = approval_policy.unwrap_or("ask");
     let full_access = matches!(policy, "allow" | "never" | "bypassPermissions");
     let auto_edits = matches!(policy, "auto_accept_edits" | "acceptEdits");
-    let mut rules = vec![json!({"action":"*","resource":"*","effect":"deny"})];
+    let mut rules = Vec::new();
     for action in OPENCODE_BUILTIN_ACTIONS {
         rules.push(json!({"action":action,"resource":"*","effect":
             if full_access || OPENCODE_SAFE_ACTIONS.contains(action) || (auto_edits && *action == "edit") { "allow" } else { "ask" }}));
@@ -5415,13 +5415,12 @@ fn opencode_permission_rules(
     for action in ["external_directory", "doom_loop"] {
         rules.push(json!({"action":action,"resource":"*","effect":if full_access { "allow" } else { "ask" }}));
     }
-    // Native subagents bypass Pioneer's child-task lifecycle. Only the frozen
-    // facade names below may delegate work. CodeMode stays denied as well.
+    // Native subagents bypass Pioneer's child-task lifecycle.
     rules.push(json!({"action":"subagent","resource":"*","effect":"deny"}));
     rules.push(json!({"action":"skill","resource":"*","effect":"deny"}));
     if let Some(projection) = projection {
         for tool in &projection.canonical_projection.tools {
-            rules.push(json!({"action":format!("pioneer_{}", tool.canonical_callable_name),"resource":"*","effect":"allow"}));
+            rules.push(json!({"action":format!("{bridge_name}_{}", tool.canonical_callable_name),"resource":"*","effect":"allow"}));
         }
     }
     json!(rules)
@@ -6224,16 +6223,6 @@ async fn wait_opencode_subscription(
     .context("OpenCode event subscription readiness timed out")?
 }
 
-fn opencode_mcp_bootstrap_expiry(startup_timeout_ms: u64) -> Result<u64> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock is before Unix epoch")?
-        .as_millis();
-    let lifetime = u128::from(startup_timeout_ms.max(1)).saturating_add(30_000);
-    u64::try_from(now.saturating_add(lifetime))
-        .context("OpenCode MCP bootstrap expiry exceeds supported range")
-}
-
 fn validate_opencode_id(value: &str, label: &str) -> Result<()> {
     if value.is_empty()
         || value.len() > 256
@@ -6368,8 +6357,8 @@ mod tests {
     }
 
     #[test]
-    fn v2_permissions_do_not_expose_native_subagents_or_ambient_tools() {
-        let rules = opencode_permission_rules(Some("never"), None);
+    fn v2_permissions_leave_native_mcp_tools_to_the_provider() {
+        let rules = opencode_permission_rules(Some("never"), None, "test_bridge");
         let effect = |action: &str| {
             rules
                 .as_array()
@@ -6377,15 +6366,14 @@ mod tests {
                 .iter()
                 .rev()
                 .find(|r| r["action"] == action || r["action"] == "*")
-                .unwrap()["effect"]
-                .as_str()
-                .unwrap()
+                .and_then(|rule| rule["effect"].as_str())
+                .unwrap_or("inherit")
                 .to_owned()
         };
         assert_eq!(effect("shell"), "allow");
         assert_eq!(effect("subagent"), "deny");
-        assert_eq!(effect("execute"), "deny");
-        assert_eq!(effect("ambient_tool"), "deny");
+        assert_eq!(effect("execute"), "inherit");
+        assert_eq!(effect("ambient_tool"), "inherit");
         assert_eq!(
             opencode_model_ref("provider", "model#high", None).unwrap(),
             json!({"providerID":"provider","id":"model","variant":"high"})
@@ -6978,6 +6966,7 @@ mod tests {
             username: OPENCODE_SERVER_USERNAME.into(),
             password: SecretString::new("test-secret"),
             catalog_rpc_id: "test-catalog".into(),
+            bridge_name: Default::default(),
         };
         let form = websearch_form();
         let answer =

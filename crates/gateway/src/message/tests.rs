@@ -721,6 +721,7 @@ async fn persist_test_cli_instruction_projection(
             "claude",
             CLIRuntimeElevatedInstructionTransport::ClaudeAppendSystemPromptFile,
         ),
+        CLIAgentRuntimeKind::Acp => ("acp", CLIRuntimeElevatedInstructionTransport::AcpNegotiated),
         CLIAgentRuntimeKind::OpenCode => (
             "opencode",
             CLIRuntimeElevatedInstructionTransport::OpenCodeInstructionEntry,
@@ -1674,6 +1675,10 @@ fn supported_test_cli_mcp_readiness(
         CLIAgentRuntimeKind::Claude => (
             pioneer_protocol::CliMcpInjectionKind::ClaudeStrictStdioMcp,
             pioneer_protocol::CliMcpProjectionUpdateKind::ClaudeRestartProcessResumeSession,
+        ),
+        CLIAgentRuntimeKind::Acp => (
+            pioneer_protocol::CliMcpInjectionKind::AcpSessionStdioMcp,
+            pioneer_protocol::CliMcpProjectionUpdateKind::AcpRestartProcess,
         ),
         CLIAgentRuntimeKind::OpenCode => (
             pioneer_protocol::CliMcpInjectionKind::OpenCodeDynamicStdioMcp,
@@ -2813,6 +2818,7 @@ async fn setup_cli_runtime_skill_preflight_harness_with_workspace(
     let runtime_id = match runtime_kind {
         CLIAgentRuntimeKind::Codex => "codex_proposal_51",
         CLIAgentRuntimeKind::Claude => "claude_proposal_51",
+        CLIAgentRuntimeKind::Acp => "acp_proposal_51",
         CLIAgentRuntimeKind::OpenCode => "opencode_proposal_51",
     }
     .to_owned();
@@ -2825,7 +2831,14 @@ async fn setup_cli_runtime_skill_preflight_harness_with_workspace(
                 display_name: format!("Proposal 51 {runtime_id}"),
                 nickname: format!("proposal-51-{runtime_id}"),
                 enabled: true,
-                binary_path: "recording-runtime".to_owned(),
+                binary_path: if runtime_kind == CLIAgentRuntimeKind::Acp {
+                    temp.path()
+                        .join(pioneer_protocol::AcpAgent::Grok.binary())
+                        .display()
+                        .to_string()
+                } else {
+                    "recording-runtime".to_owned()
+                },
                 home_path: native_home.to_string_lossy().into_owned(),
                 shadow_home_path: None,
             }],
@@ -3032,6 +3045,7 @@ pub(super) async fn seed_cli_runtime_skill_preflight_thread(
                     match harness.runtime_kind {
                         CLIAgentRuntimeKind::Codex => "o4-mini",
                         CLIAgentRuntimeKind::Claude => "claude-sonnet",
+                        CLIAgentRuntimeKind::Acp => "acp-model",
                         CLIAgentRuntimeKind::OpenCode => "openai/gpt-5",
                     }
                     .to_owned(),
@@ -3158,6 +3172,7 @@ async fn capability_persistence_order_impl() {
                 match runtime_kind {
                     CLIAgentRuntimeKind::Codex => "codex",
                     CLIAgentRuntimeKind::Claude => "claude",
+                    CLIAgentRuntimeKind::Acp => "acp",
                     CLIAgentRuntimeKind::OpenCode => "opencode",
                 },
             );
@@ -3394,6 +3409,7 @@ async fn capability_persistence_order_impl() {
                     CLIAgentRuntimeKind::Codex => {
                         ("selected Skill input", "- $beta", "- $alpha", "Codex")
                     }
+                    CLIAgentRuntimeKind::Acp => unreachable!("this fixture exercises Codex, Claude and OpenCode"),
                     CLIAgentRuntimeKind::OpenCode => ("OpenCode turn", "- beta", "- alpha", "OpenCode"),
                     CLIAgentRuntimeKind::Claude => unreachable!(),
                 };
@@ -9738,6 +9754,9 @@ async fn exact_cli_task_launch_for_test(
         }
         pioneer_config::GatewayCliAgentRuntimeKindConfig::Claude => {
             pioneer_protocol::CLIAgentRuntimeKind::Claude
+        }
+        pioneer_config::GatewayCliAgentRuntimeKindConfig::Acp => {
+            pioneer_protocol::CLIAgentRuntimeKind::Acp
         }
         pioneer_config::GatewayCliAgentRuntimeKindConfig::OpenCode => {
             pioneer_protocol::CLIAgentRuntimeKind::OpenCode
@@ -31289,6 +31308,7 @@ fn composer_cli_skill_pack_matches_individual_members_and_preserves_presentation
                     let model = match runtime_kind {
                         CLIAgentRuntimeKind::Codex => "gpt-5",
                         CLIAgentRuntimeKind::Claude => "claude-sonnet",
+                        CLIAgentRuntimeKind::Acp => "acp-model",
                         CLIAgentRuntimeKind::OpenCode => "openai/gpt-5",
                     };
                     let thread = harness
@@ -35928,6 +35948,9 @@ async fn detached_composer_work_runs_natively_in_codex_and_claude_and_delivers_i
                         runtime_id: runtime_id.to_owned(),
                     }
                 }
+                CLIAgentRuntimeKind::Acp => {
+                    unreachable!("this fixture exercises Codex, Claude and OpenCode")
+                }
                 CLIAgentRuntimeKind::OpenCode => unreachable!(),
             },
         )
@@ -35941,6 +35964,8 @@ async fn detached_composer_work_runs_natively_in_codex_and_claude_and_delivers_i
                 CLIAgentRuntimeKind::Claude => {
                     pioneer_protocol::TurnSecurityExecutionBackendKind::ClaudeCli
                 }
+                CLIAgentRuntimeKind::Acp =>
+                    pioneer_protocol::TurnSecurityExecutionBackendKind::AcpCli,
                 CLIAgentRuntimeKind::OpenCode => {
                     pioneer_protocol::TurnSecurityExecutionBackendKind::OpenCodeCli
                 }
@@ -68627,6 +68652,18 @@ async fn patch_history_parent_scope_exposes_exact_child_timeline_and_aggregate()
         "pioneer",
         "thread_history",
     );
+    // An agent can report the first write only after subsequent changes were committed.
+    use pioneer_tools::apply_patch::history;
+    let mut report = history::AppliedPatchRecord::new(
+        history::InvocationIdentity::new(child_thread_id, child_turn_id, "acp-edit-child").unwrap(),
+        history::CommitOrdinal(0),
+        history::AppliedPatchRecordOutcome::CommitStateUncertain,
+        vec![history::DurablePatchChange::from(&first_changes[0])],
+    );
+    report.environment_id = "acp".into();
+    report.authority = history::TurnDiffAuthority::Unsupported;
+    report.provenance = history::PatchHistoryProvenance::ProviderAggregate;
+    let reported_snapshots = [draft.clone()];
     record_store
         .insert_with_snapshots(
             first_record,
@@ -68673,10 +68710,46 @@ async fn patch_history_parent_scope_exposes_exact_child_timeline_and_aggregate()
         )
         .await
         .expect("persist directory creation outside patch history");
+    record_store
+        .insert_reported_edit(
+            report,
+            [3; 32],
+            &domain,
+            &reported_snapshots,
+            dynamic_root.join("trip/itinerary.md").to_str().unwrap(),
+            Some(0..1),
+        )
+        .await
+        .expect("correlate the delayed ACP report");
+    crate::bootstrap::repair_patch_history_projections(
+        crud_store.database_connection().maintenance(),
+    )
+    .await
+    .expect("recover the live projection with the correlated receipt");
+    let projections = history::PostgresTurnDiffStore::new(crud_store.database_connection());
+    let live = projections
+        .get(child_thread_id, child_turn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!live.final_state);
+    assert_eq!(
+        live.authority,
+        history::TurnDiffAuthority::NativePatchEngine
+    );
+    assert_eq!(live.record_count, 2);
     processor
         .project_native_patch_projection(child_thread_id, child_turn_id, true)
         .await
         .expect("finalize child patch projection");
+    let finalized = projections
+        .get(child_thread_id, child_turn_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(finalized.final_state);
+    assert_eq!(finalized.authority, live.authority);
+    assert_eq!(finalized.aggregate, live.aggregate);
 
     let (tx, mut rx) = crate::session::test_support::outbound_channel(16);
     let connection_id =

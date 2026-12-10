@@ -623,6 +623,12 @@ impl McpService {
         (limits.max_tools, limits.max_total_schema_bytes)
     }
 
+    pub(crate) async fn permission_approval_broker(
+        &self,
+    ) -> Arc<dyn pioneer_tools::PermissionApprovalBroker> {
+        self.inner.permission_approval_broker.read().await.clone()
+    }
+
     pub(crate) async fn set_permission_approval_broker(
         &self,
         broker: Arc<dyn pioneer_tools::PermissionApprovalBroker>,
@@ -1489,6 +1495,7 @@ impl McpService {
         }
 
         for row in rows {
+            let implicitly_selected = include_implicit_tools && row.allow_implicit_invocation;
             let server_key = mcp_ref_key(row.name.as_str());
             let server_refs = explicit_servers_by_name
                 .get(server_key.as_str())
@@ -1499,7 +1506,7 @@ impl McpService {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let resolution_relevant = row.required
-                || (include_implicit_tools && row.allow_implicit_invocation)
+                || implicitly_selected
                 || !server_refs.is_empty()
                 || !tool_refs_for_server.is_empty();
             let installation_id = match row.id.clone() {
@@ -1636,8 +1643,7 @@ impl McpService {
             };
 
             state.available_mcp.push(row.name.clone());
-            if (include_implicit_tools && row.allow_implicit_invocation) || !server_refs.is_empty()
-            {
+            if implicitly_selected || !server_refs.is_empty() {
                 state.projected_mcp.push(row.name.clone());
             }
             for reference in server_refs {
@@ -1666,7 +1672,7 @@ impl McpService {
                         .push(accept_mcp_tool_capability(reference));
                 }
                 let mut selection = None;
-                if include_implicit_tools && row.allow_implicit_invocation {
+                if implicitly_selected {
                     select_mcp_tool(
                         &mut selection,
                         McpToolSelection {
@@ -10853,6 +10859,43 @@ mod tests {
                 failure.diagnostics[0].code,
                 "mcp.resolution.installation_unavailable"
             );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn implicit_mcp_projection_includes_optional_and_required_tools() {
+        pioneer_postgres_test::with_database(async |fixture| {
+            let (service, store, workspace) = test_mcp_service(fixture).await;
+            service.set_connector_for_tests(Arc::new(TestMcpRuntimeConnector {
+                tools: vec!["send"],
+                fail_auth: false,
+            }));
+            let optional = seed_mcp_installation(&store, &workspace, "optional", true, true).await;
+            let required = seed_mcp_installation(&store, &workspace, "required", true, true).await;
+            mark_mcp_installation_required(&store, &workspace, "required").await;
+            service.reload_workspace(&workspace).await?;
+            wait_for_live_catalog(&service, &store, &workspace, &optional).await;
+            wait_for_live_catalog(&service, &store, &workspace, &required).await;
+
+            let request = AgentMcpMaterializationRequest {
+                workspace_id: workspace,
+                turn_id: "turn_required_projection".into(),
+                explicit_servers: Vec::new(),
+                explicit_tools: Vec::new(),
+            };
+            let projected = service.resolve_mcp_turn_projection(&request).await.unwrap();
+            assert_eq!(projected.tools.len(), 2);
+            for id in [optional, required] {
+                assert!(
+                    projected
+                        .tools
+                        .iter()
+                        .any(|tool| tool.server_installation_id == id)
+                );
+            }
             Ok(())
         })
         .await

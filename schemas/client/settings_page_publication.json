@@ -805,7 +805,9 @@
       "enum": [
         "api",
         "codex",
-        "claude"
+        "claude",
+        "opencode",
+        "acp"
       ]
     },
     "SelfImprovementPhase": {

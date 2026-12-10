@@ -55,6 +55,7 @@ pub struct CliRuntimeSelectedCapabilitiesInput {
     pub native_task_tools: Vec<String>,
     pub native_threads_tools: Vec<String>,
     pub native_html_tools: Vec<String>,
+    pub native_computer_use_tools: Vec<String>,
     pub total_tool_count: usize,
     pub explicit_servers: Vec<CliRuntimeSelectedServerInput>,
     pub explicit_tool_names: Vec<String>,
@@ -261,6 +262,10 @@ fn render_selected_skills(input: &CliRuntimeSelectedSkillsInput) -> CliRuntimeCo
             "Pioneer selected {} Claude skill(s) for this turn. Invoke every selected skill through Claude's native Skill tool in the listed order before completing the user's task.",
             input.skill_names.len()
         )],
+        CLIAgentRuntimeKind::Acp => vec![format!(
+            "Pioneer selected {} skill(s) for this ACP turn. Follow the exact skill paths supplied with the prompt.",
+            input.skill_names.len()
+        )],
         CLIAgentRuntimeKind::OpenCode => vec![format!(
             "Pioneer selected {} skill(s) for this OpenCode turn. Read every selected Skill input supplied with the turn in the listed order before completing the user's task.",
             input.skill_names.len()
@@ -273,6 +278,7 @@ fn render_selected_skills(input: &CliRuntimeSelectedSkillsInput) -> CliRuntimeCo
             CLIAgentRuntimeKind::Codex => format!("- ${name}"),
             CLIAgentRuntimeKind::Claude => format!("- {name}"),
             CLIAgentRuntimeKind::OpenCode => format!("- {name}"),
+            CLIAgentRuntimeKind::Acp => format!("- {name}"),
         }));
     }
     if omitted > 0 {
@@ -340,6 +346,15 @@ fn render_selected_capabilities(
                 .map(|name| format!("- {}", safe_context_label(name))),
         );
     }
+    if !input.native_computer_use_tools.is_empty() {
+        lines.push("Available Pioneer Computer Use operations:".to_owned());
+        lines.extend(
+            input
+                .native_computer_use_tools
+                .iter()
+                .map(|name| format!("- {}", safe_context_label(name))),
+        );
+    }
     if !servers.is_empty() {
         lines.push(String::new());
         lines.push("Attached MCP servers:".to_owned());
@@ -361,7 +376,7 @@ fn render_selected_capabilities(
     }
     if input.implicit_policy_tool_count > 0 {
         lines.push(format!(
-            "- {} additional MCP tool(s) are active by workspace policy",
+            "{} of the attached MCP tool(s) are active by workspace policy.",
             input.implicit_policy_tool_count
         ));
     }
@@ -519,6 +534,7 @@ mod tests {
             skill_names: vec!["mail-helper".to_owned()],
         });
         input.selected_capabilities = Some(CliRuntimeSelectedCapabilitiesInput {
+            native_computer_use_tools: Vec::new(),
             native_html_tools: Vec::new(),
             native_task_tools: Vec::new(),
             native_threads_tools: Vec::new(),
@@ -603,6 +619,7 @@ mod tests {
                 ],
             });
             input.selected_capabilities = Some(CliRuntimeSelectedCapabilitiesInput {
+                native_computer_use_tools: Vec::new(),
                 native_html_tools: Vec::new(),
                 native_task_tools: vec!["task_get".to_owned(), "task_wait".to_owned()],
                 native_threads_tools: Vec::new(),
@@ -644,12 +661,14 @@ mod tests {
             CLIAgentRuntimeKind::Codex,
             CLIAgentRuntimeKind::Claude,
             CLIAgentRuntimeKind::OpenCode,
+            CLIAgentRuntimeKind::Acp,
         ] {
             let mut input = base_input();
             input.runtime_id = match kind {
                 CLIAgentRuntimeKind::Codex => "codex",
                 CLIAgentRuntimeKind::Claude => "claude",
                 CLIAgentRuntimeKind::OpenCode => "opencode",
+                CLIAgentRuntimeKind::Acp => "acp",
             }
             .to_owned();
             input.selected_skills = Some(CliRuntimeSelectedSkillsInput {
@@ -659,13 +678,15 @@ mod tests {
             input.selected_capabilities = Some(CliRuntimeSelectedCapabilitiesInput {
                 native_task_tools: vec!["task_get".to_owned()],
                 native_threads_tools: vec!["threads_list".to_owned()],
+                native_computer_use_tools: vec!["cua_click".to_owned()],
                 native_html_tools: vec!["html_render".to_owned()],
-                total_tool_count: 3,
+                total_tool_count: 4,
                 explicit_servers: vec![],
                 explicit_tool_names: vec![],
-                implicit_policy_tool_count: 3,
+                implicit_policy_tool_count: 4,
             });
             let first = compile_cli_runtime_delivery_plan(&root, input.clone()).unwrap();
+            assert!(first.turn_context.text.contains("cua_click"));
             input.cwd = Some("/other".to_owned());
             input.turn_id = "turn_2".to_owned();
             input.thread_id = "execution_2".to_owned();
@@ -766,6 +787,7 @@ mod tests {
         input.selected_skills = None;
         input.selected_capabilities = Some(CliRuntimeSelectedCapabilitiesInput {
             native_task_tools: Vec::new(),
+            native_computer_use_tools: Vec::new(),
             native_html_tools: vec!["html_preview".to_owned(), "html_render".to_owned()],
             native_threads_tools: Vec::new(),
             total_tool_count: 2,
@@ -849,6 +871,7 @@ mod tests {
         let root = temp_workspace("sanitized_mcp");
         let mut input = base_input();
         input.selected_capabilities = Some(CliRuntimeSelectedCapabilitiesInput {
+            native_computer_use_tools: Vec::new(),
             native_html_tools: Vec::new(),
             native_task_tools: Vec::new(),
             native_threads_tools: Vec::new(),

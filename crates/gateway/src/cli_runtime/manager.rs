@@ -237,6 +237,10 @@ pub(crate) trait CLIAgentRuntimeSession: Send + Sync {
         Ok(())
     }
 
+    async fn owns_open_thread(&self, _id: &str) -> bool {
+        false
+    }
+
     /// A provider may close its generation after an uncertain dispatch. Other
     /// adapters retain their existing reuse semantics.
     fn is_usable(&self) -> bool {
@@ -1138,6 +1142,29 @@ impl CLIAgentRuntimeManager {
         cached.launch_spec.continuation = launch_spec.continuation.clone();
         Some(handle)
     }
+    pub(crate) async fn reusable_acp_session(
+        &self,
+        key: &CLIAgentRuntimeSessionKey,
+        spec: &CliSessionLaunchSpec,
+    ) -> Option<CLIAgentRuntimeSessionHandle> {
+        let crate::cli_runtime::continuation::CliProviderContinuation::AcpSession {
+            native_session_id: Some(id),
+            ..
+        } = &spec.continuation
+        else {
+            return None;
+        };
+        let cached = self.cached(key)?;
+        let handle = cached.handle()?;
+        if requires_restart(&cached.launch_spec, spec)
+            || !handle.session.is_usable()
+            || !handle.session.owns_open_thread(id).await
+        {
+            return None;
+        }
+        Some(handle)
+    }
+
     async fn touch_any_existing_session(
         &self,
         key: &CLIAgentRuntimeSessionKey,
@@ -1390,6 +1417,16 @@ fn validate_replacement_continuation(
             },
             CliProviderContinuation::OpenCodeServerSession {
                 native_session_id: Some(new_id),
+            },
+        )
+        | (
+            CliProviderContinuation::AcpSession {
+                native_session_id: old_id,
+                ..
+            },
+            CliProviderContinuation::AcpSession {
+                native_session_id: Some(new_id),
+                ..
             },
         ) if !new_id.is_empty() && old_id.as_ref().is_none_or(|old_id| old_id == new_id) => Ok(()),
         _ => bail!(
@@ -1647,6 +1684,10 @@ mod tests {
 
     #[async_trait]
     impl CLIAgentRuntimeSession for FakeSession {
+        async fn owns_open_thread(&self, id: &str) -> bool {
+            id == format!("native-{}", self.id)
+        }
+
         async fn close(&self) -> Result<()> {
             let _ = self.id;
             self.replacement_events
@@ -2713,6 +2754,71 @@ mod tests {
             );
             assert!(manager.is_current_instance(replacement.instance()).await);
         }
+    }
+
+    #[tokio::test]
+    async fn acp_continuation_pins_only_the_owner_with_matching_governing_instructions() {
+        use pioneer_cli_agent_runtime::instructions::CLIRuntimeElevatedInstructions;
+        use sha2::{Digest, Sha256};
+        let factory = Arc::new(FakeFactory::default());
+        let manager = manager_with_factory(factory.clone());
+        let key = CLIAgentRuntimeSessionKey::new("ws", "acp", "thread").unwrap();
+        let launch = |text: &str, id: Option<&str>| {
+            let instructions = CLIRuntimeElevatedInstructions::try_new(
+                text,
+                hex::encode(Sha256::digest(text.as_bytes())),
+            )
+            .unwrap();
+            CliSessionLaunchSpec::acp(
+                CLIAgentRuntimeSessionStartOptions {
+                    elevated_instructions: Some(instructions),
+                    ..Default::default()
+                },
+                CliMcpSessionLaunch::Disabled,
+                id.map(str::to_owned),
+                None,
+            )
+        };
+        let first = manager
+            .get_or_start_with_launch_spec(key.clone(), launch("first", None))
+            .await
+            .unwrap();
+        let same = manager
+            .reusable_acp_session(&key, &launch("first", Some("native-1")))
+            .await
+            .unwrap();
+        assert_eq!(first.instance(), same.instance());
+        assert!(
+            manager
+                .reusable_acp_session(&key, &launch("first", Some("foreign")))
+                .await
+                .is_none()
+        );
+        assert!(
+            manager
+                .reusable_acp_session(&key, &launch("updated", Some("native-1")))
+                .await
+                .is_none()
+        );
+        assert_eq!(factory.starts.load(Ordering::SeqCst), 1);
+        manager.close_session(&key).await.unwrap();
+        let replacement = manager
+            .get_or_start_with_launch_spec(key.clone(), launch("updated", None))
+            .await
+            .unwrap();
+        assert_ne!(first.instance(), replacement.instance());
+        assert!(
+            manager
+                .reusable_acp_session(&key, &launch("updated", Some("native-1")))
+                .await
+                .is_none()
+        );
+        assert!(
+            manager
+                .reusable_acp_session(&key, &launch("updated", Some("native-2")))
+                .await
+                .is_some()
+        );
     }
 
     #[tokio::test]

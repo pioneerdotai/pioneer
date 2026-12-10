@@ -17,14 +17,19 @@ pub struct SummaryConfig {
     pub title_model_provider: Option<String>,
 }
 
-pub async fn generate_thread_title(
+pub(super) enum ThreadTitleGeneration {
+    Generated(String),
+    Empty,
+}
+
+pub(super) async fn generate_thread_title(
     crud: &CrudStore,
     registry: &ProviderRegistry,
     processor: &super::MessageProcessor,
     thread_id: &str,
     user_text: &str,
     config: &SummaryConfig,
-) -> Result<Option<String>> {
+) -> Result<ThreadTitleGeneration> {
     let thread = crud
         .get_thread_by_id(thread_id)
         .await?
@@ -64,7 +69,7 @@ pub async fn generate_thread_title(
     };
     let title = normalize_generated_title(&text);
     if title.is_empty() {
-        return Ok(None);
+        return Ok(ThreadTitleGeneration::Empty);
     }
 
     let title = truncate_utf8_bytes(title.as_str(), 255);
@@ -74,7 +79,7 @@ pub async fn generate_thread_title(
         "thread title candidate generated"
     );
 
-    Ok(Some(title))
+    Ok(ThreadTitleGeneration::Generated(title))
 }
 
 fn title_selection<'a>(
@@ -113,13 +118,14 @@ async fn generate_cli_title(
     prompt: String,
     environment: pioneer_cli_agent_runtime::process::SensitiveEnvironment,
 ) -> Result<String> {
-    use GatewayCliAgentRuntimeKindConfig::{Claude, Codex, OpenCode};
+    use GatewayCliAgentRuntimeKindConfig::{Acp, Claude, Codex, OpenCode};
     let home = crate::cli_runtime::config::service_home(&instance)?;
     let kind = instance.kind;
     let (provider, api) = match kind {
         Codex => ("codex-cli", "codex_exec_json"),
         Claude => ("claude-cli", "claude_print_json"),
         OpenCode => ("opencode-cli", "opencode_http"),
+        Acp => ("acp-cli", "acp_stdio"),
     };
     let mut usage = pioneer_provider::TokenUsage {
         provider: Some(provider.into()),
@@ -138,8 +144,7 @@ async fn generate_cli_title(
     let call =
         crate::usage_journal::Call::start(crud, workspace, "title", thread_id, &usage).await?;
     let timeout = std::time::Duration::from_millis(instance.request_timeout_ms);
-    // These are fresh nonpersistent service contexts, never the user's session.
-    // No compaction prompt, runner, lifecycle, or visible Pioneer turn is used.
+    // Title generation opens a separate context for the service prompt.
     let result = match kind {
         Codex => {
             let service = CodexService::new(CodexServiceConfig {
@@ -180,6 +185,10 @@ async fn generate_cli_title(
                 .await
                 .map(|result| (result.text, result.observed_usage))
         }
+        Acp => crate::cli_runtime::acp_provider::AcpSummaryService::new(instance, environment)
+            .summarize(model, None, title_instructions(), prompt, timeout)
+            .await
+            .map(|completion| (completion.text, completion.usage)),
         OpenCode => {
             let data_home = processor.opencode_managed_data_home(&instance);
             let service = crate::cli_runtime::opencode_session::OpenCodeSummaryService::new(
@@ -354,6 +363,7 @@ mod tests {
             GatewayCliAgentRuntimeKindConfig::Codex,
             GatewayCliAgentRuntimeKindConfig::Claude,
             GatewayCliAgentRuntimeKindConfig::OpenCode,
+            GatewayCliAgentRuntimeKindConfig::Acp,
         ] {
             instance.kind = kind;
             let (provider, model) = title_selection(&config, "cli_runtime:work", "native-model");

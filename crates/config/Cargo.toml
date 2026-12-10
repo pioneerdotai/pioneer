@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+pioneer-protocol.workspace = true
 anyhow.workspace = true
 config.workspace = true
 dirs.workspace = true

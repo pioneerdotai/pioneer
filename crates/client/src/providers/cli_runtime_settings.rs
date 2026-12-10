@@ -69,6 +69,10 @@ pub enum CLIRuntimeProviderSettingsPlan {
 }
 
 impl CLIRuntimeProviderDraft {
+    pub fn supports_compaction(&self) -> bool {
+        ModelSelectionTransport::for_cli_runtime(self.kind).supports_compaction()
+    }
+
     pub fn create_for_kind(
         current: Option<&GatewaySettingsSnapshot>,
         kind: CLIAgentRuntimeKind,
@@ -83,7 +87,11 @@ impl CLIRuntimeProviderDraft {
             id,
             enabled: true,
             binary_path: defaults.binary_path.to_owned(),
-            home_path: defaults.home_path.to_owned(),
+            home_path: if kind == CLIAgentRuntimeKind::Acp {
+                String::new()
+            } else {
+                defaults.home_path.to_owned()
+            },
             shadow_home_path: String::new(),
             compaction_model: GatewayModelSelection::Inherit,
         }
@@ -306,8 +314,16 @@ fn cli_runtime_provider_instance_from_draft(
         normalize_cli_runtime_provider_display_name(draft.display_name.as_str(), id.as_str())?;
     let binary_path =
         normalize_cli_runtime_provider_required_path("binary_path", draft.binary_path.as_str())?;
-    let home_path =
-        normalize_cli_runtime_provider_required_path("home_path", draft.home_path.as_str())?;
+    let home_path = if draft.kind == CLIAgentRuntimeKind::Acp && draft.home_path.trim().is_empty() {
+        pioneer_protocol::AcpAgent::from_executable(&binary_path)
+            .ok_or_else(|| CLIRuntimeProviderSettingsRejection::EmptyPath {
+                field: "home_path".into(),
+            })?
+            .default_home()
+            .to_owned()
+    } else {
+        normalize_cli_runtime_provider_required_path("home_path", &draft.home_path)?
+    };
     let shadow_home_path = normalize_cli_runtime_provider_optional_path(
         "shadow_home_path",
         draft.shadow_home_path.as_str(),
@@ -324,7 +340,7 @@ fn cli_runtime_provider_instance_from_draft(
     let mut compaction_model = draft
         .compaction_model
         .clone()
-        .normalized()
+        .normalized_for_compaction()
         .map_err(
             |message| CLIRuntimeProviderSettingsRejection::InvalidCompactionModel { message },
         )?;
@@ -334,11 +350,7 @@ fn cli_runtime_provider_instance_from_draft(
         ..
     } = &mut compaction_model
     {
-        let expected_transport = match draft.kind {
-            CLIAgentRuntimeKind::Codex => ModelSelectionTransport::Codex,
-            CLIAgentRuntimeKind::Claude => ModelSelectionTransport::Claude,
-            CLIAgentRuntimeKind::OpenCode => ModelSelectionTransport::OpenCode,
-        };
+        let expected_transport = ModelSelectionTransport::for_cli_runtime(draft.kind);
         let original = match &draft.mode {
             CLIRuntimeProviderDraftMode::Edit { original_id } => original_id.as_str(),
             CLIRuntimeProviderDraftMode::Duplicate { source_id } => source_id.as_str(),
@@ -584,12 +596,18 @@ pub fn cli_runtime_provider_default_display_name(kind: CLIAgentRuntimeKind) -> &
     cli_runtime_provider_kind_defaults(kind).display_name
 }
 
-pub fn cli_runtime_provider_default_binary_path(kind: CLIAgentRuntimeKind) -> &'static str {
-    cli_runtime_provider_kind_defaults(kind).binary_path
-}
-
-pub fn cli_runtime_provider_default_home_path(kind: CLIAgentRuntimeKind) -> &'static str {
-    cli_runtime_provider_kind_defaults(kind).home_path
+pub fn cli_runtime_provider_default_paths(
+    kind: CLIAgentRuntimeKind,
+    id: &str,
+    binary: Option<&str>,
+) -> (&'static str, &'static str) {
+    if kind == CLIAgentRuntimeKind::Acp
+        && let Some(agent) = pioneer_protocol::AcpAgent::for_instance(id, binary)
+    {
+        return (agent.binary(), agent.default_home());
+    }
+    let defaults = cli_runtime_provider_kind_defaults(kind);
+    (defaults.binary_path, defaults.home_path)
 }
 
 pub fn cli_runtime_provider_kind_label(kind: CLIAgentRuntimeKind) -> &'static str {
@@ -602,10 +620,11 @@ pub fn cli_runtime_provider_default_shadow_home_placeholder(
     cli_runtime_provider_kind_defaults(kind).shadow_home_placeholder
 }
 
-pub const CLI_RUNTIME_PROVIDER_SUPPORTED_KINDS: [CLIAgentRuntimeKind; 3] = [
+pub const CLI_RUNTIME_PROVIDER_SUPPORTED_KINDS: [CLIAgentRuntimeKind; 4] = [
     CLIAgentRuntimeKind::Codex,
     CLIAgentRuntimeKind::Claude,
     CLIAgentRuntimeKind::OpenCode,
+    CLIAgentRuntimeKind::Acp,
 ];
 
 fn cli_runtime_provider_kind_defaults(kind: CLIAgentRuntimeKind) -> CLIRuntimeProviderKindDefaults {
@@ -625,6 +644,14 @@ fn cli_runtime_provider_kind_defaults(kind: CLIAgentRuntimeKind) -> CLIRuntimePr
             binary_path: "claude",
             home_path: "~/.claude",
             shadow_home_placeholder: "~/.pioneer/claude-work",
+        },
+        CLIAgentRuntimeKind::Acp => CLIRuntimeProviderKindDefaults {
+            id_base: pioneer_protocol::AcpAgent::Antigravity.id(),
+            kind_label: "ACP",
+            display_name: "Antigravity",
+            binary_path: pioneer_protocol::AcpAgent::Antigravity.binary(),
+            home_path: pioneer_protocol::AcpAgent::Antigravity.default_home(),
+            shadow_home_placeholder: "~/.pioneer/antigravity-work",
         },
         CLIAgentRuntimeKind::OpenCode => CLIRuntimeProviderKindDefaults {
             id_base: "opencode",
@@ -747,6 +774,71 @@ mod tests {
     }
 
     #[test]
+    fn acp_preset_forms_submit_the_selected_binary_and_profile() {
+        for agent in pioneer_protocol::AcpAgent::ALL {
+            let preset = agent.settings();
+            let mut created =
+                CLIRuntimeProviderDraft::create_for_kind(None, CLIAgentRuntimeKind::Acp);
+            created.set_text_field(
+                CLIRuntimeProviderDraftField::BinaryPath,
+                agent.binary().into(),
+            );
+            assert_eq!(
+                cli_runtime_provider_instance_from_draft(&created)
+                    .unwrap()
+                    .home_path,
+                agent.default_home()
+            );
+            created.set_text_field(
+                CLIRuntimeProviderDraftField::HomePath,
+                "~/.custom-profile".into(),
+            );
+            assert_eq!(
+                cli_runtime_provider_instance_from_draft(&created)
+                    .unwrap()
+                    .home_path,
+                "~/.custom-profile"
+            );
+            for draft in [
+                CLIRuntimeProviderDraft::edit(&preset),
+                CLIRuntimeProviderDraft::duplicate(None, &preset),
+            ] {
+                let settings = cli_runtime_provider_instance_from_draft(&draft).unwrap();
+                assert_eq!(settings.binary_path, agent.binary());
+                assert_eq!(settings.home_path, agent.default_home());
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_instance_accepts_explicit_and_inherited_compaction_models() {
+        let instance = pioneer_protocol::AcpAgent::Antigravity.settings();
+        let mut draft = CLIRuntimeProviderDraft::edit(&instance);
+        draft.compaction_model = GatewayModelSelection::Explicit {
+            service_mode: None,
+            context_authority: None,
+            context_window: None,
+            transport: ModelSelectionTransport::Acp,
+            instance: instance.id,
+            model: "agy-model".into(),
+            reasoning_effort: None,
+        };
+        assert_eq!(
+            cli_runtime_provider_instance_from_draft(&draft)
+                .unwrap()
+                .compaction_model,
+            Some(draft.compaction_model.clone())
+        );
+        draft.compaction_model = GatewayModelSelection::Inherit;
+        assert_eq!(
+            cli_runtime_provider_instance_from_draft(&draft)
+                .unwrap()
+                .compaction_model,
+            Some(GatewayModelSelection::Inherit)
+        );
+    }
+
+    #[test]
     fn compaction_override_rejects_api_foreign_instance_and_invalid_effort() {
         let original = codex_instance("owned", "Owned CLI");
         for (transport, instance, effort) in [
@@ -804,6 +896,7 @@ mod tests {
                 CLIAgentRuntimeKind::Codex,
                 CLIAgentRuntimeKind::Claude,
                 CLIAgentRuntimeKind::OpenCode,
+                CLIAgentRuntimeKind::Acp,
             ]
         );
     }

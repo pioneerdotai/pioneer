@@ -413,11 +413,15 @@ impl GatewayTurnMcpInvoker {
                 "frozen MCP projection contains duplicate callable bindings",
             ));
         }
+        let mut bridge_owns_start = false;
         if invocation.origin == TurnMcpInvocationOrigin::CliFacade
             && let Some(native) = &invocation.native_call
         {
-            self.validate_origin_session(&invocation, &projection.manifest_hash, &binding)
+            let adapter = self
+                .validate_origin_session(&invocation, &projection.manifest_hash, &binding)
                 .await?;
+            bridge_owns_start =
+                adapter.as_deref() == Some(crate::cli_runtime::acp_mcp::ADAPTER_KIND);
             if native.native_item_id != invocation.provider_call_id {
                 return Err(invocation_error(
                     TurnMcpInvocationErrorCode::InvalidRequest,
@@ -472,7 +476,8 @@ impl GatewayTurnMcpInvoker {
             .await?;
         if outcome_context.is_none() {
             // Preserve validation order for native API and legacy callers.
-            self.validate_origin_session(&invocation, &projection.manifest_hash, &binding)
+            let _ = self
+                .validate_origin_session(&invocation, &projection.manifest_hash, &binding)
                 .await?;
         }
         let current_tool = self
@@ -484,6 +489,20 @@ impl GatewayTurnMcpInvoker {
             .invocation_governor
             .acquire(invocation.turn_id.as_str(), invocation_limits, cancellation)
             .await?;
+
+        // ACP's live toolCallId belongs to the agent. Only the admitted facade request
+        // can open the same managed item that the durable execution outcome will close.
+        if bridge_owns_start {
+            let notification = crate::cli_runtime::projector::bridge_mcp_call_started(
+                &invocation,
+                &binding,
+                &projection.manifest_hash,
+            );
+            self.crud_store
+                .materialize_item_started(notification, chrono::Utc::now().timestamp())
+                .await
+                .map_err(|_| internal_error("MCP start could not be recorded"))?;
+        }
 
         Ok(ValidatedTurnMcpInvocation {
             invocation,
@@ -637,7 +656,7 @@ impl GatewayTurnMcpInvoker {
         invocation: &TurnMcpInvocation,
         manifest_hash: &str,
         binding: &TurnMcpBindingRecord,
-    ) -> Result<(), TurnMcpInvocationError> {
+    ) -> Result<Option<String>, TurnMcpInvocationError> {
         match invocation.origin {
             TurnMcpInvocationOrigin::NativeApi => {
                 if invocation.runtime_id.is_some() || invocation.session_generation.is_some() {
@@ -646,6 +665,7 @@ impl GatewayTurnMcpInvoker {
                         "native API MCP invocation cannot carry a CLI session identity",
                     ));
                 }
+                Ok(None)
             }
             TurnMcpInvocationOrigin::CliFacade => {
                 let runtime_id = invocation.runtime_id.as_deref().ok_or_else(|| {
@@ -692,6 +712,18 @@ impl GatewayTurnMcpInvoker {
                         "CLI MCP session metadata is unavailable",
                     )
                 })?;
+                if metadata.adapter_kind == crate::cli_runtime::acp_mcp::ADAPTER_KIND
+                    && !invocation.native_call.as_ref().is_some_and(|call| {
+                        call.native_thread_id == turn_binding.native_thread_id
+                            && turn_binding.native_turn_id.as_deref()
+                                == Some(call.native_turn_id.as_str())
+                    })
+                {
+                    return Err(invocation_error(
+                        TurnMcpInvocationErrorCode::ScopeMismatch,
+                        "ACP MCP request does not match the durable native prompt",
+                    ));
+                }
                 let expected_session_generation =
                     i64::try_from(session_generation).map_err(|_| {
                         invocation_error(
@@ -709,9 +741,9 @@ impl GatewayTurnMcpInvoker {
                         "CLI MCP session generation or projection activation is stale",
                     ));
                 }
+                Ok(Some(metadata.adapter_kind))
             }
         }
-        Ok(())
     }
 }
 

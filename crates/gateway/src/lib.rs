@@ -825,7 +825,7 @@ async fn run_gateway_until_shutdown_inner(
         &runtime_home,
         &config,
         cli_mcp_limits,
-        message_processor.cli_turn_mcp_invoker(),
+        message_processor.cli_mcp_service(),
         cli_runtime_crud_store,
     )?;
     if let Some(cli_runtime_manager) = cli_runtime_manager {
@@ -1397,14 +1397,14 @@ fn build_cli_runtime_manager(
     runtime_home: &Path,
     config: &AppConfig,
     mcp_limits: crate::cli_runtime::mcp::limits::CliMcpRuntimeLimits,
-    turn_mcp_invoker: Arc<dyn crate::turn_mcp::invoker::TurnMcpInvoker>,
+    mcp_service: Arc<crate::mcp_service::McpService>,
     crud_store: Arc<CrudStore>,
 ) -> Result<Option<Arc<crate::cli_runtime::manager::CLIAgentRuntimeManager>>> {
     crate::cli_runtime::codex_session::cli_runtime_manager(
         runtime_home.to_path_buf(),
         Duration::from_secs(config.gateway.cli_agent_runtime.idle_session_ttl_secs),
         mcp_limits,
-        turn_mcp_invoker,
+        mcp_service,
         crud_store,
     )
     .map(Some)

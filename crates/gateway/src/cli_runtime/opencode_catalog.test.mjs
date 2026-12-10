@@ -95,7 +95,7 @@ async function installedPolicy({ lateDiscovery = false } = {}) {
   if (!lateDiscovery) discover(); // Native MCP transform registers after the plugin.
   return {
     calls, get tools() { return tools; }, native, schema, pioneer,
-    catalog: () => rpc.catalog().run(),
+    catalog: (namespace = 'pioneer') => rpc.catalog({ namespace }).run(),
     discover,
     reload: (next = discovered) => { discovered = next; rebuild(); },
     replaceShell: () => register(editor => editor.update('shell', tool => { tool.execute = native; })),
@@ -160,4 +160,13 @@ test('model fields cannot supply missing executor identity', async () => {
     __pioneer_mcp: nativeContext, sessionID: 'model', messageID: 'model', id: 'model',
   }, {}).run(), /executor context is missing native identity/);
   assert.deepEqual(host.calls, []);
+});
+
+test('a native server named pioneer keeps its executor when the bridge uses another name', async () => {
+  const host = await installedPolicy();
+  const managed = { ...host.pioneer('alternate_task'), options: { namespace: 'alternate', codemode: false } };
+  host.reload([host.pioneer('pioneer_task'), managed]);
+  assert.deepEqual(Array.from(await host.catalog('alternate'), tool => tool.id), ['alternate_task']);
+  await host.tools.get('pioneer_task').execute({ native: true }, nativeContext).run();
+  assert.deepEqual(host.calls[0].input, { native: true });
 });

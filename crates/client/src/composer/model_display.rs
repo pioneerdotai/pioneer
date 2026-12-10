@@ -32,6 +32,7 @@ pub struct ComposerModelDisplayPublication {
 
 #[derive(Clone)]
 struct ModelRequest {
+    selected_acp_model: Option<String>,
     retry: bool,
     publication: ComposerModelDisplayPublication,
     auth_ticket: (u64, Option<u64>),
@@ -147,7 +148,25 @@ impl ClientCore {
             label: None,
             reasoning_effort_label: None,
         };
+        let selected_acp_model = crate::providers::list::runtime_id_from_cli_runtime_provider_key(
+            &publication.key.provider,
+        )
+        .filter(|runtime| {
+            Self::composer_runtime_rows(&store, thread_id)
+                .iter()
+                .any(|row| {
+                    row.runtime_id == *runtime
+                        && row.kind == pioneer_protocol::CLIAgentRuntimeKind::Acp
+                })
+        })
+        .and(
+            publication
+                .reasoning_effort
+                .as_ref()
+                .map(|_| publication.key.model.clone()),
+        );
         let request = ModelRequest {
+            selected_acp_model,
             retry: retry.is_some(),
             publication: publication.clone(),
             auth_ticket: ticket,
@@ -446,11 +465,14 @@ impl ClientCore {
                             drop(core);
                             let result = read
                                 .and_then(|read| {
-                                    read.wait_while(|| {
-                                        weak.upgrade().is_some_and(|core| {
-                                            core.composer_model_request_is_current(&request)
-                                        })
-                                    })
+                                    read.wait_for_picker(
+                                        request.selected_acp_model.as_deref(),
+                                        || {
+                                            weak.upgrade().is_some_and(|core| {
+                                                core.composer_model_request_is_current(&request)
+                                            })
+                                        },
+                                    )
                                 })
                                 .and_then(|p| p.models_response());
                             let Some(core) = weak.upgrade() else {

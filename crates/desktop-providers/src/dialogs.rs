@@ -335,19 +335,24 @@ impl ProviderCatalogView {
             state.set_value(draft.display_name.clone(), window, cx);
             state
         });
-        let binary_input_state = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder(
-                cli_provider_settings::cli_runtime_provider_default_binary_path(draft.kind)
-                    .to_owned(),
+        let (default_binary, default_home) =
+            cli_provider_settings::cli_runtime_provider_default_paths(
+                draft.kind,
+                &draft.id,
+                Some(&draft.binary_path),
             );
+        let binary_input_state = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder(default_binary.to_owned());
             state.set_value(draft.binary_path.clone(), window, cx);
             state
         });
         let home_input_state = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder(
-                cli_provider_settings::cli_runtime_provider_default_home_path(draft.kind)
-                    .to_owned(),
-            );
+            let mut state =
+                InputState::new(window, cx).placeholder(if draft.home_path.is_empty() {
+                    String::new()
+                } else {
+                    default_home.to_owned()
+                });
             state.set_value(draft.home_path.clone(), window, cx);
             state
         });
@@ -385,6 +390,7 @@ impl ProviderCatalogView {
             owner: desktop_entity.clone(),
             lifetime: lifetime.clone(),
             picker: self.model_picker.clone(),
+            supports_compaction: draft.supports_compaction(),
             runtime_id: match &draft.mode {
                 CLIRuntimeProviderDraftMode::Edit { original_id } => Some(original_id.clone()),
                 _ => None,
@@ -761,6 +767,7 @@ struct CliCompactionField {
     owner: WeakEntity<ProviderCatalogView>,
     lifetime: Entity<crate::dialog_lifetime::DialogLifetime>,
     picker: std::sync::Arc<dyn crate::ports::ProviderModelPickerPort>,
+    supports_compaction: bool,
     runtime_id: Option<String>,
     workspace_id: Option<String>,
 }
@@ -796,12 +803,14 @@ impl CliCompactionField {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(
-                        default_outline_button("cli-compaction-choose")
-                            .label(t!("providers.cli.compaction.choose").to_string())
-                            .disabled(self.runtime_id.is_none() || self.workspace_id.is_none())
-                            .on_click(move |_, window, cx| field.open(window, cx)),
-                    )
+                    .when(self.supports_compaction, |row| {
+                        row.child(
+                            default_outline_button("cli-compaction-choose")
+                                .label(t!("providers.cli.compaction.choose").to_string())
+                                .disabled(self.runtime_id.is_none() || self.workspace_id.is_none())
+                                .on_click(move |_, window, cx| field.open(window, cx)),
+                        )
+                    })
                     .when(explicit, |row| {
                         row.child(
                             default_outline_button("cli-compaction-reset")
@@ -815,18 +824,21 @@ impl CliCompactionField {
                         )
                     }),
             )
-            .when(self.runtime_id.is_none(), |column| {
-                column.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(t!("providers.cli.compaction.save_first").to_string()),
-                )
-            })
+            .when(
+                self.supports_compaction && self.runtime_id.is_none(),
+                |column| {
+                    column.child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t!("providers.cli.compaction.save_first").to_string()),
+                    )
+                },
+            )
             .into_any_element()
     }
     fn open(&self, window: &mut Window, cx: &mut App) {
-        if !self.lifetime.read(cx).valid() {
+        if !self.supports_compaction || !self.lifetime.read(cx).valid() {
             return;
         }
         let (Some(runtime), Some(workspace)) = (self.runtime_id.clone(), self.workspace_id.clone())
@@ -847,7 +859,7 @@ impl CliCompactionField {
                     if view.active_workspace_id() != Some(workspace.as_str())
                         || !view.principal_presentation_capabilities().can_manage_capabilities { return false; }
                     let Some(settings) = view.gateway.settings.as_ref() else { return false; };
-                    let Some(selection) = pioneer_client::settings::models::from_selector(selection, &settings.cli_runtimes.instances)
+                    let Some(selection) = pioneer_client::settings::models::from_compaction_selector(selection, &settings.cli_runtimes.instances)
                     else { return false; };
                     if !matches!(&selection, pioneer_client::settings::types::GatewayModelSelection::Explicit { instance, .. } if instance == &runtime) { return false; }
                     *state.model.borrow_mut() = selection;

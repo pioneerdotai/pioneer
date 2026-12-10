@@ -1702,7 +1702,9 @@
       "type": "string",
       "enum": [
         "codex",
-        "claude"
+        "claude",
+        "opencode",
+        "acp"
       ]
     },
     "CLIRuntimeLoginStartParams": {
@@ -6577,7 +6579,9 @@
       "enum": [
         "api",
         "codex",
-        "claude"
+        "claude",
+        "opencode",
+        "acp"
       ]
     },
     "ModelSelectorSelection": {
@@ -8206,6 +8210,7 @@
       "type": "string",
       "enum": [
         "Chat",
+        "Compaction",
         "AuxiliaryChat",
         "SelfImprovement",
         "Embeddings",

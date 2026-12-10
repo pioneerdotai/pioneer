@@ -31,5 +31,6 @@ pub fn cli_runtime_avatar_revision(kind: crate::CLIAgentRuntimeKind, dark: bool)
         CLIAgentRuntimeKind::Claude => CLAUDE_AGENT_AVATAR_REVISION,
         CLIAgentRuntimeKind::OpenCode if dark => OPENCODE_AGENT_AVATAR_DARK_REVISION,
         CLIAgentRuntimeKind::OpenCode => OPENCODE_AGENT_AVATAR_LIGHT_REVISION,
+        CLIAgentRuntimeKind::Acp => PIONEER_AGENT_AVATAR_REVISION,
     }
 }

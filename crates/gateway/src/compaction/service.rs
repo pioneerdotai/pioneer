@@ -1,4 +1,5 @@
 //! Effective-selection factory for independent API and CLI summary attempts.
+use crate::cli_runtime::acp_provider::AcpSummaryService;
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use pioneer_agent::compaction::NativeSummarizer;
@@ -123,6 +124,7 @@ fn make_cli_summarizer(
         GatewayCliAgentRuntimeKindConfig::Codex => Transport::Codex,
         GatewayCliAgentRuntimeKindConfig::Claude => Transport::Claude,
         GatewayCliAgentRuntimeKindConfig::OpenCode => Transport::OpenCode,
+        GatewayCliAgentRuntimeKindConfig::Acp => Transport::Acp,
     };
     ensure!(
         kind == selection.transport,
@@ -158,6 +160,10 @@ fn make_cli_summarizer(
             ),
             "opencode",
         ),
+        Transport::Acp => (
+            CliService::Acp(AcpSummaryService::new(instance, environment)),
+            "acp",
+        ),
         Transport::Api => unreachable!(),
     };
     let (catalog, catalog_model) = if kind == Transport::OpenCode {
@@ -182,6 +188,7 @@ fn make_cli_summarizer(
 }
 
 enum CliService {
+    Acp(AcpSummaryService),
     Codex(CodexService),
     Claude(ClaudeService),
     OpenCode(crate::cli_runtime::opencode_session::OpenCodeSummaryService),
@@ -346,6 +353,8 @@ fn service_diagnostic(error: &anyhow::Error) -> pioneer_compaction::runner::Fail
         error.downcast_ref::<CodexJsonlRpcClientError>()
     {
         diagnostic.rpc_code = Some(rpc.code);
+    } else if let Some(rpc) = error.downcast_ref::<pioneer_cli_agent_runtime::acp::AcpRpcError>() {
+        diagnostic.rpc_code = Some(rpc.code);
     }
     diagnostic
 }
@@ -418,6 +427,7 @@ impl Summarizer for CliSummarizer {
                 match self.selection.transport {
                     Transport::Codex => "codex-cli",
                     Transport::OpenCode => "opencode-cli",
+                    Transport::Acp => "acp-cli",
                     _ => "claude-cli",
                 }
                 .into(),
@@ -427,6 +437,7 @@ impl Summarizer for CliSummarizer {
                 match self.selection.transport {
                     Transport::Codex => "codex_exec_json",
                     Transport::OpenCode => "opencode_http",
+                    Transport::Acp => "acp_stdio",
                     _ => "claude_print_json",
                 }
                 .into(),
@@ -444,6 +455,29 @@ impl Summarizer for CliSummarizer {
         };
         let completion = async {
         let (text, input_tokens, output_tokens, raw) = match &self.service {
+            CliService::Acp(service) => {
+                let result = service
+                    .summarize(
+                        &request.selection.model,
+                        request.selection.effort.as_deref(),
+                        &instructions,
+                        input,
+                        timeout,
+                    )
+                    .await
+                    .map_err(|error| {
+                        if let Some(usage) = error.downcast_ref::<pioneer_cli_agent_runtime::service::ObservedServiceUsage>() {
+                            apply_cli_usage(&mut observed, &usage.0);
+                        }
+                        failure(error)
+                    })?;
+                (
+                    result.text,
+                    result.usage["input_tokens"].as_u64(),
+                    result.usage["output_tokens"].as_u64(),
+                    result.usage,
+                )
+            }
             CliService::OpenCode(service) => service.summarize(request.selection.model, request.selection.effort, &instructions, input, timeout).await.map_err(|error| {
                 if let Some(usage)=error.downcast_ref::<pioneer_cli_agent_runtime::service::ObservedServiceUsage>() { apply_cli_usage(&mut observed,&usage.0); }
                 failure(error)
@@ -511,6 +545,7 @@ impl Summarizer for CliSummarizer {
             CliService::Codex(service) => service.cleanup().await,
             CliService::Claude(service) => service.cleanup().await,
             CliService::OpenCode(service) => service.cleanup().await,
+            CliService::Acp(service) => service.cleanup().await,
         }
         .map_err(failure)
     }

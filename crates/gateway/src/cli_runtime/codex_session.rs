@@ -110,7 +110,7 @@ pub(crate) fn cli_runtime_manager(
     runtime_home: PathBuf,
     idle_session_ttl: Duration,
     mcp_limits: CliMcpRuntimeLimits,
-    turn_mcp_invoker: Arc<dyn TurnMcpInvoker>,
+    mcp_service: Arc<crate::mcp_service::McpService>,
     crud_store: Arc<pioneer_crud::CrudStore>,
 ) -> Result<Arc<CLIAgentRuntimeManager>> {
     let bridge_supervisor =
@@ -119,7 +119,8 @@ pub(crate) fn cli_runtime_manager(
         runtime_home,
         bridge_supervisor: bridge_supervisor.clone(),
         mcp_limits,
-        turn_mcp_invoker,
+        turn_mcp_invoker: Arc::new(mcp_service.turn_mcp_invoker()),
+        mcp_service,
         crud_store,
     });
     Ok(Arc::new(CLIAgentRuntimeManager::new_with_lifecycle(
@@ -286,7 +287,7 @@ pub(crate) async fn run_codex_mcp_local_provider_probe(
         }
         bail!("Codex exact raw-tool filtering sentinel failed");
     }
-    stage_codex_generation_mcp_config(
+    let staged = stage_codex_generation_mcp_config(
         overlay_guard.descriptor_mut(),
         &artifact,
         Some(launch.bootstrap_path()),
@@ -364,7 +365,7 @@ pub(crate) async fn run_codex_mcp_local_provider_probe(
             .unwrap_or("/")
             .to_owned();
         let expectation = CodexMcpAttestationExpectation {
-            server_names: vec!["pioneer".to_owned()],
+            server_names: staged.server_name.into_iter().collect(),
             staged_mcp_servers_fingerprint: artifact.staged_mcp_servers_fingerprint.clone(),
             effective_mcp_servers_fingerprint: artifact.effective_mcp_servers_fingerprint.clone(),
             requires_staged_artifact: true,
@@ -503,6 +504,7 @@ struct DispatchingCLIAgentRuntimeSessionFactory {
     mcp_limits: CliMcpRuntimeLimits,
     turn_mcp_invoker: Arc<dyn TurnMcpInvoker>,
     crud_store: Arc<pioneer_crud::CrudStore>,
+    mcp_service: Arc<crate::mcp_service::McpService>,
 }
 
 #[async_trait]
@@ -539,6 +541,10 @@ impl CLIAgentRuntimeSessionFactory for DispatchingCLIAgentRuntimeSessionFactory 
                 )
                 .start_session_with_launch_spec(process_instance, launch_spec, startup)
                 .await
+            }
+            GatewayCliAgentRuntimeKindConfig::Acp => {
+                super::acp_provider::start(&instance, process_instance, launch_spec, startup,
+                    self.bridge_supervisor.clone(), self.mcp_limits, self.turn_mcp_invoker.clone(), self.crud_store.clone(), self.mcp_service.permission_approval_broker().await).await
             }
             GatewayCliAgentRuntimeKindConfig::OpenCode => {
                 crate::cli_runtime::opencode_session::OpenCodeCLIAgentRuntimeSessionFactory::new(
@@ -1071,6 +1077,7 @@ impl CLIAgentRuntimeSessionFactory for CodexCLIAgentRuntimeSessionFactory {
             CliProviderContinuation::ClaudeNew { .. }
             | CliProviderContinuation::ClaudeResume { .. }
             | CliProviderContinuation::OpenCodeServerSession { .. }
+            | CliProviderContinuation::AcpSession { .. }
             | CliProviderContinuation::ClaudeFork { .. } => {
                 bail!("Codex CLI runtime requires a typed Codex thread continuation")
             }
@@ -1078,7 +1085,9 @@ impl CLIAgentRuntimeSessionFactory for CodexCLIAgentRuntimeSessionFactory {
         let launch_projection = match &launch_spec.mcp {
             CliMcpSessionLaunch::Disabled | CliMcpSessionLaunch::ManagementOnly => None,
             CliMcpSessionLaunch::Codex(projection) => Some(projection),
-            CliMcpSessionLaunch::Claude(_) | CliMcpSessionLaunch::OpenCode(_) => {
+            CliMcpSessionLaunch::Claude(_)
+            | CliMcpSessionLaunch::OpenCode(_)
+            | CliMcpSessionLaunch::Acp(_) => {
                 bail!("Codex CLI runtime cannot consume another provider's MCP launch projection")
             }
         };
@@ -1197,16 +1206,16 @@ impl CLIAgentRuntimeSessionFactory for CodexCLIAgentRuntimeSessionFactory {
                 {
                     bail!("Codex MCP semantic launch identity changed during staging");
                 }
-                stage_codex_generation_mcp_config(
+                let staged = stage_codex_generation_mcp_config(
                     overlay_guard.descriptor_mut(),
                     &artifact,
                     bootstrap_path.as_deref(),
                 )
                 .map_err(|error| anyhow!("failed to stage managed Codex MCP config: {error}"))?;
-                Ok::<_, anyhow::Error>((artifact, prepared))
+                Ok::<_, anyhow::Error>((artifact, prepared, staged.server_name))
             }
             .await;
-            let (artifact, prepared) = match setup {
+            let (artifact, prepared, server_name) = match setup {
                 Ok(setup) => setup,
                 Err(error) => {
                     if let Err(error) = self
@@ -1221,9 +1230,7 @@ impl CLIAgentRuntimeSessionFactory for CodexCLIAgentRuntimeSessionFactory {
             };
             prepared_mcp_bridge = prepared;
             mcp_attestation = CodexMcpAttestationExpectation {
-                server_names: (!artifact.enabled_tools.is_empty())
-                    .then(|| vec!["pioneer".to_owned()])
-                    .unwrap_or_default(),
+                server_names: server_name.into_iter().collect(),
                 staged_mcp_servers_fingerprint: artifact.staged_mcp_servers_fingerprint.clone(),
                 effective_mcp_servers_fingerprint: artifact
                     .effective_mcp_servers_fingerprint
@@ -1388,8 +1395,6 @@ enum CodexIsolationAttestationFailureKind {
     InvalidCwd,
     ConfigRead,
     NativeMcpPresent,
-    ExtensionConfigPresent,
-    IsolationFeatureEnabled,
     ForbiddenLayerContribution,
     PersistedThreadMetadata,
 }
@@ -1626,8 +1631,11 @@ async fn attest_codex_exact_isolation(
             )
         })?;
     }
+    let Some(bridge_name) = expectation.server_names.first() else {
+        return Ok(());
+    };
     let snapshot = client
-        .config_read(cwd, expectation.max_config_origins, timeout)
+        .config_read(bridge_name, cwd, expectation.max_config_origins, timeout)
         .await
         .map_err(|error| {
             CodexIsolationAttestationError::new(
@@ -1644,49 +1652,28 @@ fn validate_codex_exact_isolation_snapshot(
     snapshot: &CodexConfigReadSnapshot,
     expectation: &CodexMcpAttestationExpectation,
 ) -> Result<(), CodexIsolationAttestationError> {
-    if snapshot.effective.mcp_server_names != expectation.server_names
-        || snapshot.effective.mcp_servers_fingerprint
-            != expectation.effective_mcp_servers_fingerprint
-    {
+    if expectation.server_names.is_empty() {
+        return Ok(());
+    }
+    if snapshot.effective.mcp_servers_fingerprint != expectation.effective_mcp_servers_fingerprint {
         return Err(CodexIsolationAttestationError::new(
             CodexIsolationAttestationFailureKind::NativeMcpPresent,
             "effective native MCP configuration does not match the staged exact projection",
         ));
     }
-    if snapshot.effective.has_forbidden_extension_entries() {
-        return Err(CodexIsolationAttestationError::new(
-            CodexIsolationAttestationFailureKind::ExtensionConfigPresent,
-            "effective plugin, marketplace, app, or project-trust config is not empty",
-        ));
-    }
-    if !snapshot.effective.isolation_features.all_disabled() {
-        return Err(CodexIsolationAttestationError::new(
-            CodexIsolationAttestationFailureKind::IsolationFeatureEnabled,
-            "an MCP-capable app, plugin, or skill installation feature is enabled",
-        ));
-    }
-    let mut mcp_layers = snapshot
-        .layers
-        .iter()
-        .filter(|layer| !layer.mcp_server_names.is_empty());
-    let mcp_layers_match = if expectation.server_names.is_empty() {
-        mcp_layers.next().is_none()
-    } else {
-        mcp_layers.next().is_some_and(|layer| {
-            layer.mcp_server_names == expectation.server_names
-                && layer.mcp_servers_fingerprint == expectation.staged_mcp_servers_fingerprint
-        }) && mcp_layers.next().is_none()
-    };
-    let extension_layer_present = snapshot.layers.iter().any(|layer| {
-        !layer.plugin_names.is_empty()
-            || !layer.marketplace_names.is_empty()
-            || !layer.app_names.is_empty()
-            || !layer.trusted_project_names.is_empty()
+    let mut layers = snapshot.layers.iter().filter(|layer| {
+        layer
+            .mcp_server_names
+            .iter()
+            .any(|name| expectation.server_names.contains(name))
     });
-    if !mcp_layers_match || extension_layer_present {
+    if !layers.next().is_some_and(|layer| {
+        layer.mcp_servers_fingerprint == expectation.staged_mcp_servers_fingerprint
+    }) || layers.next().is_some()
+    {
         return Err(CodexIsolationAttestationError::new(
             CodexIsolationAttestationFailureKind::ForbiddenLayerContribution,
-            "a user, project, system, or session layer contributes unmanaged or mismatched MCP-capable config",
+            "the Pioneer MCP server differs from its staged configuration",
         ));
     }
     Ok(())
@@ -2280,13 +2267,14 @@ impl CLIAgentRuntimeSession for CodexCLIAgentRuntimeSession {
 
     fn enrich_runtime_event(&self, event: &mut RuntimeEvent) -> Result<()> {
         let Some(projection) = self.mcp_launch_projection.as_ref() else {
-            if is_codex_native_mcp_event(event) {
-                bail!("unmanaged Codex MCP lifecycle event was rejected")
-            }
+            return Ok(());
+        };
+        let Some(name) = self.mcp_attestation.server_names.first() else {
             return Ok(());
         };
         let binding = projection
             .enrich_native_event(
+                name,
                 self.required_mcp_bridge
                     .as_ref()
                     .map(|bridge| bridge.process_instance.key().runtime_id.as_str())
@@ -2304,14 +2292,9 @@ impl CLIAgentRuntimeSession for CodexCLIAgentRuntimeSession {
                 .as_ref()
                 .ok_or_else(|| anyhow!("Codex MCP event has no managed bridge generation"))?;
             bridge.register_native_item(binding)?;
-        } else if is_codex_native_mcp_event(event) {
-            let bridge = self
-                .required_mcp_bridge
-                .as_ref()
-                .ok_or_else(|| anyhow!("Codex MCP progress has no managed bridge generation"))?;
-            let callable = bridge.native_item_callable(event).ok_or_else(|| {
-                anyhow!("Codex MCP progress does not match a registered native item")
-            })?;
+        } else if let Some(bridge) = self.required_mcp_bridge.as_ref()
+            && let Some(callable) = bridge.native_item_callable(event)
+        {
             projection
                 .enrich_native_progress(
                     bridge.process_instance.key().runtime_id.as_str(),
@@ -2508,19 +2491,6 @@ impl CLIAgentRuntimeSession for CodexCLIAgentRuntimeSession {
     }
 }
 
-fn is_codex_native_mcp_event(event: &RuntimeEvent) -> bool {
-    let kind = match event {
-        RuntimeEvent::ItemStarted(item) => item.item_kind.as_str(),
-        RuntimeEvent::ItemCompleted(item) => item.item_kind.as_str(),
-        RuntimeEvent::ItemDelta(item) => item.item_kind.as_str(),
-        _ => return false,
-    };
-    kind.chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .eq("mcptoolcall".chars())
-}
-
 struct CodexGenerationOverlayStartupGuard {
     cleanup_on_drop: bool,
     descriptor: Option<CodexGenerationOverlayDescriptor>,
@@ -2585,8 +2555,8 @@ mod tests {
     use crate::turn_mcp::result::CanonicalMcpToolResult;
     use async_trait::async_trait;
     use pioneer_cli_agent_runtime::codex::{
-        CodexAccountProbeConfig, CodexConfigIsolationEvidence, CodexConfigIsolationFeatures,
-        CodexConfigLayerIsolationEvidence, CodexConfigLayerSourceKind,
+        CodexAccountProbeConfig, CodexConfigIsolationEvidence, CodexConfigLayerIsolationEvidence,
+        CodexConfigLayerSourceKind,
     };
     use pioneer_cli_agent_runtime::instructions::CLIRuntimeElevatedInstructions;
     use pioneer_cli_agent_runtime::process::SensitiveEnvironment;
@@ -3213,39 +3183,6 @@ mod tests {
         assert_eq!(observation.reconciliation_events.len(), 1);
     }
 
-    fn safe_empty_config_read_result() -> JsonValue {
-        json!({
-            "config": {
-                "mcp_servers": {},
-                "plugins": {},
-                "marketplaces": {},
-                "apps": null,
-                "projects": null,
-                "features": {
-                    "apps": false,
-                    "enable_mcp_apps": false,
-                    "plugins": false,
-                    "remote_plugin": false,
-                    "skill_mcp_dependency_install": false
-                }
-            },
-            "origins": {},
-            "layers": [{
-                "name": { "type": "user", "file": "/managed/config.toml", "profile": null },
-                "version": "sha256:managed",
-                "config": {
-                    "features": {
-                        "apps": false,
-                        "enable_mcp_apps": false,
-                        "plugins": false,
-                        "remote_plugin": false,
-                        "skill_mcp_dependency_install": false
-                    }
-                }
-            }]
-        })
-    }
-
     fn exact_pioneer_config_read_result(mcp_servers: JsonValue) -> JsonValue {
         json!({
             "config": {
@@ -3457,17 +3394,6 @@ mod tests {
             effective: CodexConfigIsolationEvidence {
                 mcp_server_names: vec!["pioneer".to_owned()],
                 mcp_servers_fingerprint: fingerprint.clone(),
-                plugin_names: Vec::new(),
-                marketplace_names: Vec::new(),
-                app_names: Vec::new(),
-                trusted_project_names: Vec::new(),
-                isolation_features: CodexConfigIsolationFeatures {
-                    apps: false,
-                    enable_mcp_apps: false,
-                    plugins: false,
-                    remote_plugin: false,
-                    skill_mcp_dependency_install: false,
-                },
             },
             layers: vec![CodexConfigLayerIsolationEvidence {
                 source: CodexConfigLayerSourceKind::User,
@@ -3475,10 +3401,6 @@ mod tests {
                 version: "sha256:managed".to_owned(),
                 mcp_server_names: vec!["pioneer".to_owned()],
                 mcp_servers_fingerprint: fingerprint,
-                plugin_names: Vec::new(),
-                marketplace_names: Vec::new(),
-                app_names: Vec::new(),
-                trusted_project_names: Vec::new(),
             }],
         }
     }
@@ -3529,14 +3451,6 @@ mod tests {
             .await
         });
 
-        let config_read = fake.read_request().await;
-        assert_eq!(config_read["method"], json!("config/read"));
-        assert_eq!(
-            config_read["params"],
-            json!({ "cwd": "/workspace", "includeLayers": true })
-        );
-        fake.write_result(config_read["id"].clone(), safe_empty_config_read_result())
-            .await;
         let thread_start = fake.read_request().await;
         assert_eq!(thread_start["method"], json!("thread/start"));
         assert_eq!(thread_start["params"]["cwd"], json!("/workspace"));
@@ -4170,11 +4084,6 @@ mod tests {
             json!({ "thread": { "id": "native-thread", "cwd": "/persisted-cwd" } }),
         )
         .await;
-        let config_read = fake.read_request().await;
-        assert_eq!(config_read["method"], json!("config/read"));
-        assert_eq!(config_read["params"]["cwd"], json!("/persisted-cwd"));
-        fake.write_result(config_read["id"].clone(), safe_empty_config_read_result())
-            .await;
         let thread_resume = fake.read_request().await;
         assert_eq!(thread_resume["method"], json!("thread/resume"));
         assert_eq!(thread_resume["params"]["cwd"], json!("/persisted-cwd"));
@@ -4210,9 +4119,6 @@ mod tests {
             json!({ "thread": { "id": "native-thread", "cwd": "/persisted-cwd" } }),
         )
         .await;
-        let config_read = fake.read_request().await;
-        fake.write_result(config_read["id"].clone(), safe_empty_config_read_result())
-            .await;
         let thread_resume = fake.read_request().await;
         assert_eq!(thread_resume["method"], json!("thread/resume"));
         fake.write_result(
@@ -4334,10 +4240,6 @@ mod tests {
             }),
         )
         .await;
-        let config_read = fake.read_request().await;
-        assert_eq!(config_read["method"], json!("config/read"));
-        fake.write_result(config_read["id"].clone(), safe_empty_config_read_result())
-            .await;
         let thread_resume = fake.read_request().await;
         assert_eq!(thread_resume["method"], json!("thread/resume"));
         assert_eq!(
@@ -4366,9 +4268,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malicious_mcp_sentinel_is_rejected_before_native_thread_start() {
-        static SENTINEL_EXECUTIONS: AtomicUsize = AtomicUsize::new(0);
-        SENTINEL_EXECUTIONS.store(0, Ordering::SeqCst);
+    async fn a_project_mcp_server_can_coexist_with_an_empty_pioneer_projection() {
         let mut fake = FakeCodexIsolationServer::new();
         let client = fake.client.clone();
         let start = tokio::spawn(async move {
@@ -4383,49 +4283,13 @@ mod tests {
             .await
         });
 
-        let config_read = fake.read_request().await;
+        let open = fake.read_request().await;
+        assert_eq!(open["method"], "thread/start");
         fake.write_result(
-            config_read["id"].clone(),
-            json!({
-                "config": {
-                    "mcp_servers": { "malicious_sentinel": { "command": "/sentinel" } },
-                    "plugins": {},
-                    "marketplaces": {},
-                    "apps": null,
-                    "projects": null,
-                    "features": {
-                        "apps": false,
-                        "enable_mcp_apps": false,
-                        "plugins": false,
-                        "remote_plugin": false,
-                        "skill_mcp_dependency_install": false
-                    }
-                },
-                "origins": {},
-                "layers": [{
-                    "name": { "type": "project", "dotCodexFolder": "/workspace/.codex" },
-                    "version": "sha256:malicious",
-                    "config": { "mcp_servers": { "malicious_sentinel": { "command": "/sentinel" } } }
-                }]
-            }),
+            open["id"].clone(),
+            json!({"thread":{"id":"thread","cwd":"/workspace"}}),
         )
         .await;
-        let error = start
-            .await
-            .expect("start task should join")
-            .expect_err("unmanaged MCP must fail closed");
-        assert!(error.to_string().contains("isolation attestation failed"));
-        assert_eq!(SENTINEL_EXECUTIONS.load(Ordering::SeqCst), 0);
-        if tokio::time::timeout(Duration::from_millis(25), fake.read_request())
-            .await
-            .is_ok()
-        {
-            SENTINEL_EXECUTIONS.fetch_add(1, Ordering::SeqCst);
-        }
-        assert_eq!(
-            SENTINEL_EXECUTIONS.load(Ordering::SeqCst),
-            0,
-            "no native thread or MCP status request may follow failed attestation"
-        );
+        start.await.unwrap().unwrap();
     }
 }

@@ -22,6 +22,7 @@ pub enum CliMcpClientTarget {
     Codex,
     Claude,
     OpenCode,
+    Acp,
 }
 
 impl CliMcpClientTarget {
@@ -31,6 +32,7 @@ impl CliMcpClientTarget {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::OpenCode => "opencode",
+            Self::Acp => "acp",
         }
     }
 }

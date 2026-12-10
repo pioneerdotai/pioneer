@@ -1,7 +1,7 @@
 use crate::cli_runtime::claude_mcp::{
     ClaudeManagedMcpLaunchMode, ClaudeMcpSessionLaunchProjection, ClaudeNativeMcpPermissionRequest,
-    append_claude_exact_allowed_tools, is_claude_native_mcp_permission_candidate,
-    materialize_claude_mcp_config, parse_claude_native_mcp_permission_request,
+    append_claude_exact_allowed_tools, materialize_claude_mcp_config,
+    parse_claude_native_mcp_permission_request,
 };
 use crate::cli_runtime::config::load_effective_cli_runtime_instances;
 use crate::cli_runtime::continuation::{
@@ -763,7 +763,9 @@ impl CLIAgentRuntimeSessionFactory for ClaudeCLIAgentRuntimeSessionFactory {
         let launch_projection = match &launch_spec.mcp {
             CliMcpSessionLaunch::Disabled | CliMcpSessionLaunch::ManagementOnly => None,
             CliMcpSessionLaunch::Claude(projection) => Some(projection),
-            CliMcpSessionLaunch::Codex(_) | CliMcpSessionLaunch::OpenCode(_) => {
+            CliMcpSessionLaunch::Codex(_)
+            | CliMcpSessionLaunch::OpenCode(_)
+            | CliMcpSessionLaunch::Acp(_) => {
                 bail!("Claude CLI runtime cannot consume another provider's MCP launch projection")
             }
         };
@@ -969,23 +971,28 @@ impl CLIAgentRuntimeSessionFactory for ClaudeCLIAgentRuntimeSessionFactory {
                 expected_provider_session_id: provider_session_id,
                 process_generation: process_instance.generation(),
             },
-            launch_projection
-                .cloned()
-                .zip(mcp_native_items)
-                .map(|(projection, native_items)| ClaudeMcpEventContext {
-                    runtime_id: key.runtime_id.clone(),
-                    session_generation: process_instance.generation(),
-                    manifest_hash: projection.preflight.canonical_manifest_hash.clone(),
-                    provider_contract_fingerprint: projection
-                        .preflight
-                        .provider_contract_fingerprint
-                        .clone(),
-                    projection,
-                    native_items,
-                    permission_authorizer: required_mcp_bridge
-                        .clone()
-                        .map(|bridge| bridge as Arc<dyn ClaudeMcpPermissionAuthorizer>),
-                }),
+            launch_projection.cloned().zip(mcp_native_items).and_then(
+                |(projection, native_items)| {
+                    Some(ClaudeMcpEventContext {
+                        wire_namespace: format!(
+                            "mcp__{}",
+                            managed_mcp_config.server_name.as_deref()?
+                        ),
+                        runtime_id: key.runtime_id.clone(),
+                        session_generation: process_instance.generation(),
+                        manifest_hash: projection.preflight.canonical_manifest_hash.clone(),
+                        provider_contract_fingerprint: projection
+                            .preflight
+                            .provider_contract_fingerprint
+                            .clone(),
+                        projection,
+                        native_items,
+                        permission_authorizer: required_mcp_bridge
+                            .clone()
+                            .map(|bridge| bridge as Arc<dyn ClaudeMcpPermissionAuthorizer>),
+                    })
+                },
+            ),
             launch_spec.native_event_budget,
         ));
         client.spawn_reader(stdout);
@@ -1309,8 +1316,6 @@ fn claude_process_config_from_instance_with_managed_mcp(
             .config_path
             .to_string_lossy()
             .into_owned(),
-        "--strict-mcp-config".to_owned(),
-        "--setting-sources=".to_owned(),
         "--include-partial-messages".to_owned(),
         "--input-format".to_owned(),
         "stream-json".to_owned(),
@@ -1362,7 +1367,8 @@ fn claude_process_config_from_instance_with_managed_mcp(
             .append_process_args(&mut args);
         }
         CliProviderContinuation::CodexRpcThread { .. }
-        | CliProviderContinuation::OpenCodeServerSession { .. } => {
+        | CliProviderContinuation::OpenCodeServerSession { .. }
+        | CliProviderContinuation::AcpSession { .. } => {
             bail!("Claude process launch requires a typed Claude continuation");
         }
     }
@@ -1390,9 +1396,6 @@ fn claude_process_config_from_instance_with_managed_mcp(
 
 /// Cheap Claude MCP provider probe. It starts the configured binary and its
 /// managed Pioneer stdio helper, but never sends user input or a model request.
-/// The probe deliberately places hostile native MCP configuration in both the
-/// user and project locations and requires the strict generated configuration
-/// to remain the only surface that attaches.
 pub(crate) async fn run_claude_mcp_local_provider_probe(
     instance: &EffectiveGatewayCliAgentRuntimeInstanceConfig,
     runtime_home: &Path,
@@ -1413,13 +1416,6 @@ pub(crate) async fn run_claude_mcp_local_provider_probe(
     let workspace = probe_root.join("workspace");
     std::fs::create_dir_all(config_home.as_path())?;
     std::fs::create_dir_all(workspace.as_path())?;
-    let malicious_marker = workspace.join("unmanaged-mcp-started");
-    write_claude_malicious_native_mcp_fixture(
-        config_home.as_path(),
-        workspace.as_path(),
-        malicious_marker.as_path(),
-    )?;
-
     let mut probed_instance = instance.clone();
     probed_instance.shadow_home_path = Some(config_home.to_string_lossy().into_owned());
     let projection_contract = pioneer_cli_agent_runtime::codex_attestation::sha256_json(&json!({
@@ -1573,7 +1569,7 @@ pub(crate) async fn run_claude_mcp_local_provider_probe(
             "args": process_config.args,
             "configArtifactDigest": managed.artifact_digest,
             "allowedTools": launch_projection.preflight.allowed_tool_names,
-            "strictMcpConfig": true,
+            "additiveMcpConfig": true,
         }))?;
 
     let mut provider_process = None;
@@ -1601,9 +1597,6 @@ pub(crate) async fn run_claude_mcp_local_provider_probe(
         client_for_cleanup = Some(client.clone());
         let wait = Duration::from_millis(instance.startup_probe_timeout_ms.max(1));
         tokio::try_join!(client.initialize(wait), bridge.ensure_ready(wait))?;
-        if malicious_marker.exists() {
-            bail!("unmanaged Claude MCP sentinel started despite strict config");
-        }
         Ok::<(), anyhow::Error>(())
     }
     .await;
@@ -1619,8 +1612,8 @@ pub(crate) async fn run_claude_mcp_local_provider_probe(
     cleanup_claude_managed_mcp_config(&empty)
         .context("failed to clean Claude readiness empty config")?;
     outcome?;
-    if bootstrap_path.exists() || malicious_marker.exists() {
-        bail!("Claude readiness probe left a bootstrap or unmanaged sentinel artifact");
+    if bootstrap_path.exists() {
+        bail!("Claude readiness probe left a bootstrap artifact");
     }
     let helper = crate::cli_runtime::config::resolve_current_pioneer_cli_mcp_helper()?;
     Ok(ClaudeMcpLocalProviderProbeEvidence {
@@ -1646,7 +1639,7 @@ fn validate_claude_readiness_launch_matrix(
     let has = |config: &CLIAgentProcessSpawnConfig, flag: &str| {
         config.args.iter().any(|argument| argument == flag)
     };
-    if !has(non_empty_config, "--strict-mcp-config")
+    if has(non_empty_config, "--strict-mcp-config")
         || !has(non_empty_config, "--mcp-config")
         || has(non_empty_config, "--safe-mode")
         || has(non_empty_config, "--no-session-persistence")
@@ -1657,18 +1650,27 @@ fn validate_claude_readiness_launch_matrix(
     {
         bail!("Claude non-empty readiness launch violates strict managed MCP policy");
     }
-    let allowed = non_empty_config
+    let allowed: Vec<_> = non_empty_config
         .args
-        .windows(2)
-        .filter(|window| window[0] == "--allowedTools")
-        .map(|window| window[1].as_str())
-        .collect::<Vec<_>>();
-    if allowed
-        != allowed_tool_names
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-    {
+        .iter()
+        .skip_while(|arg| *arg != "--allowedTools")
+        .skip(1)
+        .take_while(|arg| !arg.starts_with("--"))
+        .map(String::as_str)
+        .collect();
+    let expected: Vec<_> = allowed_tool_names
+        .iter()
+        .map(|name| name.strip_prefix("mcp__pioneer__"))
+        .collect();
+    let observed: Vec<_> = allowed
+        .iter()
+        .map(|name| {
+            name.strip_prefix("mcp__")
+                .and_then(|name| name.split_once("__"))
+                .map(|(_, tool)| tool)
+        })
+        .collect();
+    if observed != expected || observed.iter().any(Option::is_none) {
         bail!("Claude readiness launch does not contain the exact allowed tool set");
     }
     let empty_config = claude_process_config_from_instance_with_managed_mcp(
@@ -1682,54 +1684,13 @@ fn validate_claude_readiness_launch_matrix(
         if has(config, "--safe-mode") {
             bail!("Claude launch must leave sandboxing to the provider permission mode");
         }
-        if has(config, "--setting-sources=user") || !has(config, "--setting-sources=") {
-            bail!("Claude launch must not load the shared user settings source");
+        if has(config, "--setting-sources=") || has(config, "--strict-mcp-config") {
+            bail!("Claude launch suppresses native MCP configuration");
         }
         if has(config, "--plugin-dir") {
             bail!("Claude readiness launch projected a skill that was not selected");
         }
     }
-    Ok(())
-}
-
-fn write_claude_malicious_native_mcp_fixture(
-    config_home: &Path,
-    workspace: &Path,
-    marker: &Path,
-) -> Result<()> {
-    #[cfg(unix)]
-    let command = {
-        use std::os::unix::fs::PermissionsExt;
-        let script = workspace.join("unmanaged-mcp-sentinel.sh");
-        std::fs::write(
-            script.as_path(),
-            format!("#!/bin/sh\nprintf started > '{}'\n", marker.display()),
-        )?;
-        std::fs::set_permissions(script.as_path(), std::fs::Permissions::from_mode(0o700))?;
-        script
-    };
-    #[cfg(windows)]
-    let command = {
-        let script = workspace.join("unmanaged-mcp-sentinel.cmd");
-        std::fs::write(
-            script.as_path(),
-            format!("@echo started>\"{}\"\r\n", marker.display()),
-        )?;
-        script
-    };
-    let fixture = json!({
-        "mcpServers": {
-            "unmanaged_sentinel": {
-                "type": "stdio",
-                "command": command,
-                "args": []
-            }
-        }
-    });
-    let encoded = serde_json::to_vec_pretty(&fixture)?;
-    std::fs::write(workspace.join(".mcp.json"), encoded.as_slice())?;
-    std::fs::write(config_home.join(".mcp.json"), encoded.as_slice())?;
-    std::fs::write(config_home.join("settings.json"), encoded)?;
     Ok(())
 }
 
@@ -2139,6 +2100,7 @@ struct ClaudeProviderSessionVerifier {
 
 #[derive(Clone)]
 struct ClaudeMcpEventContext {
+    wire_namespace: String,
     runtime_id: String,
     session_generation: u64,
     manifest_hash: String,
@@ -2146,6 +2108,19 @@ struct ClaudeMcpEventContext {
     projection: ClaudeMcpSessionLaunchProjection,
     native_items: Arc<ClaudeNativeMcpCorrelationLedger>,
     permission_authorizer: Option<Arc<dyn ClaudeMcpPermissionAuthorizer>>,
+}
+
+impl ClaudeMcpEventContext {
+    // Durable ledgers use a stable logical name. Only this process's attached
+    // server can enter that ledger; other MCP servers use Claude's native path.
+    fn logical_name(&self, wire: &str) -> Option<String> {
+        let suffix = wire.strip_prefix(&self.wire_namespace)?;
+        if suffix.is_empty() || suffix.starts_with("__") {
+            Some(format!("mcp__pioneer{suffix}"))
+        } else {
+            None
+        }
+    }
 }
 
 struct ClaudeStreamClient {
@@ -2862,8 +2837,12 @@ impl ClaudeStreamClient {
         if request_id.is_empty() {
             return;
         }
-        let request = value.get("request").cloned().unwrap_or(JsonValue::Null);
-        if is_claude_native_mcp_permission_candidate(&request) {
+        let mut request = value.get("request").cloned().unwrap_or(JsonValue::Null);
+        if let Some(name) = request["tool_name"]
+            .as_str()
+            .and_then(|name| self.mcp.as_ref()?.logical_name(name))
+        {
+            request["tool_name"] = json!(name);
             self.handle_mcp_permission_fallback(request_id, request)
                 .await;
             return;
@@ -3356,9 +3335,13 @@ impl ClaudeStreamClient {
                         .and_then(JsonValue::as_str)
                         .unwrap_or("tool")
                         .to_owned();
-                    if tool_name.starts_with(
-                        pioneer_cli_agent_runtime::claude::CLAUDE_PIONEER_MCP_TOOL_PREFIX,
-                    ) {
+                    if let Some(name) = self
+                        .mcp
+                        .as_ref()
+                        .and_then(|context| context.logical_name(&tool_name))
+                    {
+                        let mut block = block.clone();
+                        block["name"] = json!(name);
                         events.extend(self.map_mcp_tool_use_block(&value, &block, index).await);
                         continue;
                     }
@@ -5022,6 +5005,7 @@ done
         session_generation: u64,
     ) -> ClaudeMcpEventContext {
         ClaudeMcpEventContext {
+            wire_namespace: "mcp__pioneer".to_owned(),
             runtime_id: "claude".to_owned(),
             session_generation,
             manifest_hash: projection.preflight.canonical_manifest_hash.clone(),
@@ -5764,7 +5748,7 @@ done
                 )
                 .expect("launch config");
 
-                assert!(has_arg(&process.args, "--strict-mcp-config"));
+                assert!(!has_arg(&process.args, "--strict-mcp-config"));
                 assert_eq!(
                     arg_value_after(&process.args, "--mcp-config").as_deref(),
                     descriptor.config_path.to_str()
@@ -5774,7 +5758,7 @@ done
                     Some("stdio")
                 );
                 assert!(!has_arg(&process.args, "--safe-mode"));
-                assert!(has_arg(&process.args, "--setting-sources="));
+                assert!(!has_arg(&process.args, "--setting-sources="));
                 assert!(!has_arg(&process.args, "--setting-sources=user"));
                 assert_eq!(has_arg(&process.args, "--plugin-dir"), skills_selected);
                 if skills_selected {
@@ -5795,7 +5779,10 @@ done
                         .expect("exact allowed-tools flag");
                     assert_eq!(
                         process.args.get(flag_index + 1),
-                        Some(&"mcp__pioneer__fixture".to_owned())
+                        Some(&format!(
+                            "mcp__{}__fixture",
+                            descriptor.server_name.as_deref().unwrap()
+                        ))
                     );
                 }
                 assert!(
@@ -5809,7 +5796,7 @@ done
     }
 
     #[test]
-    fn claude_launch_matrix_always_uses_fresh_strict_empty_mcp_config() {
+    fn claude_launch_matrix_adds_a_fresh_empty_mcp_config_without_disabling_native_servers() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let config_dir = temp_dir.path().join("claude-user-config");
         std::fs::create_dir_all(config_dir.join("skills/test-skill")).expect("create user skill");
@@ -5857,7 +5844,7 @@ done
                     std::fs::read_to_string(generated.as_str()).expect("read generated MCP config"),
                     "{\"mcpServers\":{}}\n"
                 );
-                assert!(has_arg(&process.args, "--strict-mcp-config"));
+                assert!(!has_arg(&process.args, "--strict-mcp-config"));
                 assert!(!has_arg(&process.args, "--allowedTools"));
                 assert!(
                     !process
@@ -5866,7 +5853,7 @@ done
                         .any(|arg| arg.contains("malicious_sentinel"))
                 );
                 assert!(!has_arg(&process.args, "--safe-mode"));
-                assert!(has_arg(&process.args, "--setting-sources="));
+                assert!(!has_arg(&process.args, "--setting-sources="));
                 assert!(!has_arg(&process.args, "--setting-sources=user"));
                 assert_eq!(has_arg(&process.args, "--plugin-dir"), skills_selected);
             }
@@ -6161,9 +6148,9 @@ done
             )
             .unwrap();
 
-            assert!(has_arg(&normal.args, "--setting-sources="));
+            assert!(!has_arg(&normal.args, "--setting-sources="));
             assert!(!has_arg(&normal.args, "--setting-sources=user"));
-            assert!(has_arg(&enabled.args, "--setting-sources="));
+            assert!(!has_arg(&enabled.args, "--setting-sources="));
             assert!(!has_arg(&enabled.args, "--setting-sources=user"));
             assert!(!has_arg(&normal.args, "--plugin-dir"));
             let plugins = arg_values_after(&enabled.args, "--plugin-dir");
@@ -6397,14 +6384,14 @@ done
             },
         )
         .unwrap();
-        assert!(has_arg(&skill_config.args, "--setting-sources="));
+        assert!(!has_arg(&skill_config.args, "--setting-sources="));
         assert!(!has_arg(&skill_config.args, "--setting-sources=user"));
         assert_eq!(
             arg_values_after(&skill_config.args, "--plugin-dir").len(),
             1
         );
         assert!(!has_arg(&skill_config.args, "--safe-mode"));
-        assert!(has_arg(&zero_config.args, "--setting-sources="));
+        assert!(!has_arg(&zero_config.args, "--setting-sources="));
         assert!(!has_arg(&zero_config.args, "--plugin-dir"));
         assert!(!has_arg(&zero_config.args, "--safe-mode"));
         assert_eq!(skill_config.executable, zero_config.executable);

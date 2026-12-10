@@ -293,6 +293,7 @@ struct CliRuntimeReadinessChange {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CliRuntimeModelSnapshot {
+    resolved_acp_models: HashSet<String>,
     pub(super) result: super::cli_runtime::RuntimeModelListResult,
     pub(super) refreshed_at_unix_ms: i64,
     source_fingerprint: Option<String>,
@@ -340,6 +341,7 @@ pub(super) struct ProviderReadinessSupervisor {
     cli_snapshots: RwLock<HashMap<String, CliRuntimeReadinessSnapshot>>,
     cli_generations: RwLock<HashMap<String, CliConfigurationGeneration>>,
     cli_generation_sequence: std::sync::atomic::AtomicU64,
+    acp_model_probe_locks: [Mutex<()>; MAX_CONCURRENT_PROVIDER_PROBES],
     cli_seed_locks: RwLock<HashMap<String, Arc<Mutex<()>>>>,
     pending_commands: StdMutex<ProviderWarmupInbox>,
     command_tx: StdMutex<Option<mpsc::Sender<()>>>,
@@ -597,6 +599,9 @@ impl ProviderReadinessSupervisor {
         {
             removed.enabled = false;
             removed.status = RuntimeStatus::Disabled;
+            if removed.kind == CLIAgentRuntimeKind::Acp {
+                removed.capabilities.supports_resume = false;
+            }
             changed.push((removed, true));
         }
         let changed = changed
@@ -1076,6 +1081,120 @@ impl MessageProcessor {
         }))
     }
 
+    /// Resolve only the selected model. The catalog snapshot owns the observed levels,
+    /// including a successful empty list. Refresh and configuration changes retire them.
+    pub(super) async fn cli_selected_model_snapshot(
+        &self,
+        workspace_id: &str,
+        runtime_id: &str,
+        model_id: &str,
+    ) -> anyhow::Result<Option<CliRuntimeProbeSnapshot>> {
+        let needs_probe = |snapshot: &CliRuntimeProbeSnapshot| {
+            snapshot.summary.enabled
+                && snapshot.summary.kind == CLIAgentRuntimeKind::Acp
+                && snapshot.models.as_ref().is_some_and(|catalog| {
+                    !catalog.resolved_acp_models.contains(model_id)
+                        && catalog.result.models.iter().any(|model| {
+                            model.id == model_id
+                                && model.active != Some(false)
+                                && model.effort_options.is_empty()
+                        })
+                })
+        };
+        let snapshot = self
+            .cli_runtime_probe_snapshot(workspace_id, runtime_id)
+            .await?;
+        if !snapshot.as_ref().is_some_and(&needs_probe) {
+            return Ok(snapshot);
+        }
+
+        let instance = self
+            .load_cli_runtime_instances()?
+            .into_iter()
+            .find(|instance| {
+                instance.id == runtime_id
+                    && instance.enabled
+                    && instance.kind == pioneer_config::GatewayCliAgentRuntimeKindConfig::Acp
+            })
+            .ok_or_else(|| anyhow::anyhow!("ACP runtime configuration changed"))?;
+        // A bounded pool also serializes selection on the same native profile.
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        crate::cli_runtime::config::selected_cli_profile_path(&instance)?
+            .canonicalize()?
+            .hash(&mut hasher);
+        let locks = &self.provider_readiness.acp_model_probe_locks;
+        let _guard = locks[hasher.finish() as usize % locks.len()].lock().await;
+        let generation = self.provider_readiness.cli_generation(workspace_id).await;
+        let snapshot = self
+            .cli_runtime_probe_snapshot(workspace_id, runtime_id)
+            .await?;
+        let Some(mut snapshot) = snapshot else {
+            return Ok(None);
+        };
+        if !needs_probe(&snapshot) {
+            return Ok(Some(snapshot));
+        }
+        let before = snapshot
+            .models
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing ACP model catalog"))?;
+        let proxy = self
+            .prepare_cli_runtime_proxy_url(workspace_id, runtime_id)
+            .await?;
+        let fingerprint = cli_model_source_fingerprint(&instance, proxy.as_deref())?;
+        anyhow::ensure!(
+            before.source_fingerprint.as_deref() == Some(fingerprint.as_str()),
+            "ACP model source changed"
+        );
+        let probe = crate::cli_runtime::acp_provider::probe_model(
+            &instance,
+            &crate::cli_runtime::config::proxy_env(proxy.as_deref()),
+            Some(model_id),
+        )
+        .await;
+        if let Some(error) = probe.error_message() {
+            tracing::debug!(runtime_id, model_id, %error, "ACP model settings lookup failed");
+            anyhow::bail!("ACP model settings are unavailable");
+        }
+        anyhow::ensure!(
+            snapshot.summary.version == probe.version && before.account == probe.account,
+            "ACP runtime identity changed during discovery"
+        );
+        let selected = probe
+            .models
+            .into_iter()
+            .find(|model| model.id == model_id)
+            .ok_or_else(|| anyhow::anyhow!("ACP model is no longer available"))?;
+        let generations = self.provider_readiness.cli_generations.read().await;
+        anyhow::ensure!(
+            generations
+                .get(workspace_id)
+                .is_some_and(|state| state.accepts(generation, runtime_id)),
+            "ACP runtime changed during discovery"
+        );
+        let mut snapshots = self.provider_readiness.cli_snapshots.write().await;
+        let catalog = snapshots
+            .get_mut(workspace_id)
+            .and_then(|s| s.models.get_mut(runtime_id))
+            .filter(|s| {
+                s.refreshed_at_unix_ms == before.refreshed_at_unix_ms
+                    && s.source_fingerprint == before.source_fingerprint
+                    && s.account == before.account
+            })
+            .ok_or_else(|| anyhow::anyhow!("ACP model catalog changed during discovery"))?;
+        let model = catalog
+            .result
+            .models
+            .iter_mut()
+            .find(|m| m.id == model_id)
+            .ok_or_else(|| anyhow::anyhow!("ACP model is no longer available"))?;
+        model.effort_options = selected.effort_options;
+        catalog.resolved_acp_models.insert(model_id.to_owned());
+        snapshot.models = Some(catalog.clone());
+        Ok(Some(snapshot))
+    }
+
     #[cfg(test)]
     pub(super) async fn refresh_cli_readiness_for_tests(
         &self,
@@ -1136,6 +1255,7 @@ impl MessageProcessor {
                 (
                     runtime.runtime_id.clone(),
                     CliRuntimeModelSnapshot {
+                        resolved_acp_models: HashSet::new(),
                         result: super::cli_runtime::RuntimeModelListResult {
                             models: Vec::new(),
                             diagnostics: Vec::new(),
@@ -1598,6 +1718,7 @@ impl MessageProcessor {
                                 .error_message
                                 .is_none()
                                 .then(|| CliRuntimeModelSnapshot {
+                                    resolved_acp_models: HashSet::new(),
                                     result,
                                     refreshed_at_unix_ms,
                                     source_fingerprint: source_fingerprint.clone(),
@@ -1847,7 +1968,8 @@ fn cli_runtime_error_summary(
     ))
 }
 
-fn cli_runtime_readiness_error_summary(mut summary: RuntimeSummary) -> RuntimeSummary {
+fn cli_runtime_readiness_error_summary(summary: RuntimeSummary) -> RuntimeSummary {
+    let mut summary = super::cli_runtime::cli_runtime_initializing_summary(summary);
     if !summary.enabled {
         return summary;
     }
@@ -1872,6 +1994,7 @@ fn telemetry_cli_runtime_kind(kind: CLIAgentRuntimeKind) -> GatewayCliRuntimeKin
         CLIAgentRuntimeKind::Codex => GatewayCliRuntimeKind::Codex,
         CLIAgentRuntimeKind::Claude => GatewayCliRuntimeKind::Claude,
         CLIAgentRuntimeKind::OpenCode => GatewayCliRuntimeKind::OpenCode,
+        CLIAgentRuntimeKind::Acp => GatewayCliRuntimeKind::Acp,
     }
 }
 
@@ -2428,6 +2551,11 @@ fn cli_model_source_fingerprint(
         GatewayCliAgentRuntimeKindConfig::Codex => &["auth.json", "config.toml"],
         GatewayCliAgentRuntimeKindConfig::Claude => &[".credentials.json", "settings.json"],
         GatewayCliAgentRuntimeKindConfig::OpenCode => &["opencode.json", "opencode.jsonc"],
+        GatewayCliAgentRuntimeKindConfig::Acp => &[
+            "antigravity-cli/settings.json",
+            "antigravity-cli/oauth_creds.json",
+            "config/settings.json",
+        ],
     };
     let revisions = homes
         .iter()
@@ -2518,6 +2646,7 @@ mod tests {
 
     pub(super) fn model_snapshot(model_id: &str) -> CliRuntimeModelSnapshot {
         CliRuntimeModelSnapshot {
+            resolved_acp_models: HashSet::new(),
             result: super::super::cli_runtime::RuntimeModelListResult {
                 models: vec![RuntimeModelInfo {
                     id: model_id.to_owned(),
@@ -2830,15 +2959,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_revision_reports_runtime_removal_explicitly() {
+    async fn snapshot_revision_reports_runtime_removal_and_clears_acp_resume() {
         let supervisor = ProviderReadinessSupervisor::default();
         let generation = supervisor.cli_generation("ws_default").await;
+        let mut ready = runtime_summary("acp", RuntimeStatus::Ready);
+        ready.kind = CLIAgentRuntimeKind::Acp;
+        ready.capabilities.supports_resume = true;
         supervisor
-            .insert_snapshot_if_absent_if_generation(
-                "ws_default",
-                generation,
-                vec![runtime_summary("claude", RuntimeStatus::Ready)],
-            )
+            .insert_snapshot_if_absent_if_generation("ws_default", generation, vec![ready])
             .await
             .expect("initial seed");
 
@@ -2849,7 +2977,8 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert!(changes[0].removed);
         assert_eq!(changes[0].revision, 2);
-        assert_eq!(changes[0].runtime.runtime_id, "claude");
+        assert_eq!(changes[0].runtime.runtime_id, "acp");
+        assert!(!changes[0].runtime.capabilities.supports_resume);
     }
 
     #[tokio::test]
@@ -3007,10 +3136,18 @@ mod tests {
         let generation = supervisor.cli_generation("ws_default").await;
         let mut ready = runtime_summary("codex", RuntimeStatus::Ready);
         ready.capabilities.supports_mcp_tools = true;
+        ready.capabilities.supports_resume = true;
         ready.version = Some("1.2.3".to_owned());
         ready.recent_stderr = vec!["old process output".to_owned()];
+        let mut antigravity = ready.clone();
+        antigravity.kind = CLIAgentRuntimeKind::Acp;
+        antigravity.runtime_id = "acp".into();
         supervisor
-            .insert_snapshot_if_absent_if_generation("ws_default", generation, vec![ready])
+            .insert_snapshot_if_absent_if_generation(
+                "ws_default",
+                generation,
+                vec![ready, antigravity],
+            )
             .await
             .expect("initial seed");
 
@@ -3018,15 +3155,18 @@ mod tests {
         let snapshot = supervisor.snapshot("ws_default").await.expect("snapshot");
 
         assert_eq!(generation, 1);
-        assert_eq!(snapshot.revision, 2);
-        assert_eq!(changes.len(), 1);
-        assert!(matches!(
-            snapshot.runtimes[0].status,
-            RuntimeStatus::Initializing
-        ));
-        assert!(!snapshot.runtimes[0].capabilities.supports_mcp_tools);
-        assert!(snapshot.runtimes[0].version.is_none());
-        assert!(snapshot.runtimes[0].recent_stderr.is_empty());
+        assert_eq!(snapshot.revision, 3);
+        assert_eq!(changes.len(), 2);
+        for runtime in &snapshot.runtimes {
+            assert!(matches!(runtime.status, RuntimeStatus::Initializing));
+            assert!(!runtime.capabilities.supports_mcp_tools);
+            assert_eq!(
+                runtime.capabilities.supports_resume,
+                runtime.kind == CLIAgentRuntimeKind::Codex
+            );
+            assert!(runtime.version.is_none());
+            assert!(runtime.recent_stderr.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -3104,6 +3244,23 @@ mod tests {
 
         assert!(Arc::ptr_eq(&first, &second));
         assert!(!Arc::ptr_eq(&first, &other));
+    }
+
+    #[test]
+    fn readiness_error_clears_acp_continuation_and_preserves_static_resume_capabilities() {
+        for (kind, ready_resume, error_resume) in [
+            (CLIAgentRuntimeKind::Acp, true, false),
+            (CLIAgentRuntimeKind::Codex, true, true),
+            (CLIAgentRuntimeKind::Claude, false, false),
+            (CLIAgentRuntimeKind::OpenCode, true, true),
+        ] {
+            let mut summary = runtime_summary("runtime", RuntimeStatus::Ready);
+            summary.kind = kind;
+            summary.capabilities.supports_resume = ready_resume;
+            let failed = cli_runtime_readiness_error_summary(summary);
+            assert!(matches!(failed.status, RuntimeStatus::Error { .. }));
+            assert_eq!(failed.capabilities.supports_resume, error_resume);
+        }
     }
 
     #[test]

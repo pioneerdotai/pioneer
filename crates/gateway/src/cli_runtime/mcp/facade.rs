@@ -578,6 +578,7 @@ pub(crate) enum CliMcpCallContract {
     Codex,
     Claude,
     OpenCode,
+    AcpSingleTurn,
 }
 
 pub(crate) struct CliMcpToolFacade {
@@ -727,7 +728,7 @@ impl CliMcpToolFacade {
         let response = match request.method.as_str() {
             "initialize" => self.initialize(&request),
             "notifications/initialized" => {
-                self.initialized(&request);
+                self.initialized(context, &request).await;
                 return None;
             }
             "notifications/cancelled" => {
@@ -810,17 +811,36 @@ impl CliMcpToolFacade {
                 "name": SERVER_NAME,
                 "version": SERVER_VERSION,
             },
-            "instructions": "Only tools explicitly selected for this Pioneer session are available.",
+            "instructions": "This server exposes the tools selected in Pioneer for this session.",
         }))
     }
 
-    fn initialized(&self, request: &ParsedRequest) {
-        if params_are_empty(request.params.as_ref()) {
-            let _ = self.initialization_state.compare_exchange(
-                1,
-                2,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+    async fn initialized(&self, context: &CliMcpFacadeRequestContext, request: &ParsedRequest) {
+        if request.id.is_some() || !params_are_empty(request.params.as_ref()) {
+            return;
+        }
+        if self
+            .initialization_state
+            .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        // ACP clients may defer tools/list until session/prompt. This handshake
+        // confirms the client connected to the facade for this generation.
+        if self.call_contract == CliMcpCallContract::AcpSingleTurn
+            && let Err(error) = self
+                .coordinator
+                .mark_projection_ready(
+                    &context.bound_grant,
+                    context.projection_generation,
+                    self.projection.fingerprint(),
+                )
+                .await
+        {
+            tracing::warn!(
+                ?error,
+                "ACP MCP handshake could not confirm projection readiness"
             );
         }
     }
@@ -862,18 +882,15 @@ impl CliMcpToolFacade {
                 "projection_fingerprint_mismatch",
             ));
         }
-        match authorization.readiness {
-            CliMcpProjectionReadiness::Preparing | CliMcpProjectionReadiness::Ready => {
-                self.coordinator
-                    .mark_projection_ready(
-                        &context.bound_grant,
-                        context.projection_generation,
-                        self.projection.fingerprint(),
-                    )
-                    .await
-                    .map_err(coordinator_error)?;
-            }
-            CliMcpProjectionReadiness::Active => {}
+        if authorization.readiness == CliMcpProjectionReadiness::Preparing {
+            self.coordinator
+                .mark_projection_ready(
+                    &context.bound_grant,
+                    context.projection_generation,
+                    self.projection.fingerprint(),
+                )
+                .await
+                .map_err(coordinator_error)?;
         }
         Ok(self.projection.list_result.clone())
     }
@@ -941,6 +958,7 @@ impl CliMcpToolFacade {
             wire_arguments,
             &authorization.native_thread_id,
             &authorization.native_turn_id,
+            &request_id,
         )?;
         if !arguments.is_object() {
             return Err(invalid_params());
@@ -1366,6 +1384,7 @@ fn parse_native_call(
     wire_arguments: JsonValue,
     native_thread: &str,
     native_turn: &str,
+    request_id: &CliMcpRequestId,
 ) -> Result<(JsonValue, NativeMcpCallIdentity), FacadeProtocolError> {
     let invalid = || {
         FacadeProtocolError::new(
@@ -1398,6 +1417,9 @@ fn parse_native_call(
             }
             return Ok((wire_arguments, identity));
         }
+        // No second turn can ever activate this connection. The MCP request
+        // ID is the bridge's authoritative item ID within that exact grant.
+        CliMcpCallContract::AcpSingleTurn => (wire_arguments, request_id.provider_call_id()),
         CliMcpCallContract::Claude => {
             let meta = meta.and_then(JsonValue::as_object).ok_or_else(invalid)?;
             (wire_arguments, required(meta, "claudecode/toolUseId")?)
@@ -1876,6 +1898,14 @@ mod tests {
             )
             .await
             .expect("list");
+        activate_ready(context, coordinator, turn_id).await;
+    }
+
+    async fn activate_ready(
+        context: &mut CliMcpFacadeRequestContext,
+        coordinator: &CliMcpCoordinator,
+        turn_id: &str,
+    ) {
         let turn = coordinator
             .reserve_turn(
                 &context.bound_grant.grant_ref(),
@@ -1917,6 +1947,82 @@ mod tests {
             duration_ms: 7,
             meta: None,
         }
+    }
+
+    #[tokio::test]
+    async fn acp_uses_bound_prompt_for_mcp_identity_and_fences_replay_after_revocation() {
+        let invoker = Arc::new(RecordingInvoker {
+            calls: AtomicUsize::new(0),
+            invocations: StdMutex::new(Vec::new()),
+            result: basic_result(json!([])),
+        });
+        let (facade, mut context, coordinator) = fixture_with_runtime(
+            vec![fixture_tool("read")],
+            invoker.clone(),
+            CliMcpFacadeLimits::default(),
+            "acp",
+            CliMcpCallContract::AcpSingleTurn,
+        )
+        .await;
+        initialize(&facade, &context).await;
+        let request = json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"read","arguments":{}}
+        });
+        assert!(
+            facade
+                .handle_message(&context, request.clone())
+                .await
+                .unwrap()
+                .get("error")
+                .is_some()
+        );
+        // Cursor first lists tools while processing the already active ACP prompt.
+        activate_ready(&mut context, &coordinator, "first").await;
+        let catalog = facade
+            .handle_message(
+                &context,
+                json!({
+                    "jsonrpc":"2.0","id":90,"method":"tools/list"
+                }),
+            )
+            .await
+            .expect("list during prompt");
+        assert_eq!(catalog["result"]["tools"][0]["name"], "read");
+        let reply = facade
+            .handle_message(&context, request.clone())
+            .await
+            .unwrap();
+        assert!(reply.get("result").is_some());
+        assert_eq!(
+            facade
+                .handle_message(&context, request.clone())
+                .await
+                .unwrap(),
+            reply
+        );
+        {
+            let calls = invoker.invocations.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            let call = calls[0].native_call.as_ref().unwrap();
+            assert_eq!(call.native_thread_id, "native-thread-first");
+            assert_eq!(call.native_turn_id, "native-turn-first");
+            assert_eq!(call.native_item_id, "number:1");
+            assert_eq!(calls[0].provider_call_id, call.native_item_id);
+        }
+        coordinator
+            .revoke_grant(&context.bound_grant.grant_ref())
+            .await
+            .unwrap();
+        assert!(
+            facade
+                .handle_message(&context, request)
+                .await
+                .unwrap()
+                .get("error")
+                .is_some()
+        );
+        assert_eq!(invoker.calls.load(AtomicOrdering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2694,7 +2800,7 @@ mod tests {
                 }),
                 json!({"ai.opencode/sessionID": "native-thread-turn"}),
             ),
-            CliMcpCallContract::Codex => unreachable!(),
+            CliMcpCallContract::Codex | CliMcpCallContract::AcpSingleTurn => unreachable!(),
         };
         json!({"jsonrpc":"2.0", "id":rpc, "method":"tools/call", "params":{"name":"read", "arguments":arguments, "_meta":meta}})
     }
@@ -2726,7 +2832,7 @@ mod tests {
         let items = match contract {
             CliMcpCallContract::Claude => ExactItems::Claude(Arc::default()),
             CliMcpCallContract::OpenCode => ExactItems::OpenCode(Arc::default()),
-            CliMcpCallContract::Codex => unreachable!(),
+            CliMcpCallContract::Codex | CliMcpCallContract::AcpSingleTurn => unreachable!(),
         };
         let facade_mut = Arc::get_mut(&mut facade).unwrap();
         facade_mut.invoker = items.invoker(

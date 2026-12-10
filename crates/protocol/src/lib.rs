@@ -338,7 +338,7 @@ pub use provider::{
 };
 pub use public_error::{PUBLIC_ERROR_VERSION, PublicError, PublicErrorCode, PublicErrorStage};
 pub use settings::{
-    GatewayCliRuntimeInstanceSettings, GatewayCliRuntimeSettings, GatewayGeneralSettings,
+    AcpAgent, GatewayCliRuntimeInstanceSettings, GatewayCliRuntimeSettings, GatewayGeneralSettings,
     GatewayGeneralSettingsUpdate, GatewayMemoryModelSelection, GatewayMemoryModelSelectionSource,
     GatewayMemorySettings, GatewayModelCatalogProxyUpdate, GatewayModelCatalogSettings,
     GatewayNativeAgentConfig, GatewayRemoteAccessErrorKind, GatewayRemoteAccessSettings,

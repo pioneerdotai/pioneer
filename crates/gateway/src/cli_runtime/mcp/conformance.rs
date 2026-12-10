@@ -413,6 +413,7 @@ fn call_message(
                 "x-codex-turn-metadata": {"thread_id": "native-thread", "turn_id": "native-turn"}
             }),
         ),
+        CliMcpCallContract::AcpSingleTurn => (arguments, serde_json::Value::Null),
         CliMcpCallContract::Claude => (arguments, json!({"claudecode/toolUseId": item})),
         CliMcpCallContract::OpenCode => (
             json!({

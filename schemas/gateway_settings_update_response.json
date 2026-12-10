@@ -16,7 +16,8 @@
       "enum": [
         "codex",
         "claude",
-        "opencode"
+        "opencode",
+        "acp"
       ]
     },
     "GatewayCliRuntimeInstanceSettings": {
@@ -531,6 +532,33 @@
                 "id": "opencode",
                 "kind": "opencode",
                 "nickname": "opencode"
+              },
+              {
+                "binary_path": "agy",
+                "display_name": "Antigravity",
+                "enabled": true,
+                "home_path": "~/.gemini",
+                "id": "antigravity",
+                "kind": "acp",
+                "nickname": "antigravity"
+              },
+              {
+                "binary_path": "grok",
+                "display_name": "Grok",
+                "enabled": false,
+                "home_path": "~/.grok",
+                "id": "grok",
+                "kind": "acp",
+                "nickname": "grok"
+              },
+              {
+                "binary_path": "cursor-agent",
+                "display_name": "Cursor",
+                "enabled": false,
+                "home_path": "~/.cursor",
+                "id": "cursor",
+                "kind": "acp",
+                "nickname": "cursor"
               }
             ]
           }
@@ -953,7 +981,8 @@
         "api",
         "codex",
         "claude",
-        "opencode"
+        "opencode",
+        "acp"
       ]
     },
     "NativeServiceModeSelection": {

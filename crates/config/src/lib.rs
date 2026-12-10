@@ -1414,6 +1414,7 @@ pub enum GatewayCliAgentRuntimeKindConfig {
     Claude,
     #[serde(rename = "opencode")]
     OpenCode,
+    Acp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2448,6 +2449,30 @@ fn default_opencode_cli_agent_runtime_instance(
     }
 }
 
+fn default_acp_cli_agent_runtime_instance(
+    agent: pioneer_protocol::AcpAgent,
+    defaults: &GatewayCliAgentRuntimeConfig,
+) -> EffectiveGatewayCliAgentRuntimeInstanceConfig {
+    let settings = agent.settings();
+    EffectiveGatewayCliAgentRuntimeInstanceConfig {
+        id: settings.id,
+        kind: GatewayCliAgentRuntimeKindConfig::Acp,
+        display_name: settings.display_name,
+        enabled: defaults.enabled && settings.enabled,
+        binary_path: settings.binary_path,
+        home_path: settings.home_path,
+        shadow_home_path: None,
+        custom_models: Vec::new(),
+        app_server_args: Vec::new(),
+        startup_probe_timeout_ms: defaults.startup_timeout_ms,
+        request_timeout_ms: defaults.request_timeout_ms,
+        idle_session_ttl_secs: defaults.idle_session_ttl_secs,
+        event_channel_capacity: defaults.event_channel_capacity,
+        stderr_ring_lines: defaults.stderr_ring_lines,
+        debug_native_events: defaults.debug_native_events,
+    }
+}
+
 fn default_cli_agent_runtime_instances(
     defaults: &GatewayCliAgentRuntimeConfig,
 ) -> Vec<EffectiveGatewayCliAgentRuntimeInstanceConfig> {
@@ -2456,6 +2481,12 @@ fn default_cli_agent_runtime_instances(
         default_claude_cli_agent_runtime_instance(defaults),
         default_opencode_cli_agent_runtime_instance(defaults),
     ]
+    .into_iter()
+    .chain(
+        pioneer_protocol::AcpAgent::ALL
+            .map(|agent| default_acp_cli_agent_runtime_instance(agent, defaults)),
+    )
+    .collect()
 }
 
 fn effective_cli_agent_runtime_instance(
@@ -2466,6 +2497,17 @@ fn effective_cli_agent_runtime_instance(
         .display_name
         .clone()
         .unwrap_or_else(|| display_name_from_cli_agent_runtime_id(instance.id.as_str()));
+    let (default_binary, default_home) = match instance.kind {
+        GatewayCliAgentRuntimeKindConfig::Codex => ("codex", "~/.codex"),
+        GatewayCliAgentRuntimeKindConfig::Claude => ("claude", "~/.claude"),
+        GatewayCliAgentRuntimeKindConfig::OpenCode => ("opencode", "~/.config/opencode"),
+        GatewayCliAgentRuntimeKindConfig::Acp => {
+            use pioneer_protocol::AcpAgent;
+            let adapter = AcpAgent::for_instance(&instance.id, instance.binary_path.as_deref())
+                .unwrap_or(AcpAgent::Antigravity);
+            (adapter.binary(), adapter.default_home())
+        }
+    };
     EffectiveGatewayCliAgentRuntimeInstanceConfig {
         id: instance.id.clone(),
         kind: instance.kind,
@@ -2474,11 +2516,11 @@ fn effective_cli_agent_runtime_instance(
         binary_path: instance
             .binary_path
             .clone()
-            .unwrap_or_else(|| default_cli_agent_runtime_binary_path(instance.kind)),
+            .unwrap_or_else(|| default_binary.to_owned()),
         home_path: instance
             .home_path
             .clone()
-            .unwrap_or_else(|| default_cli_agent_runtime_home_path(instance.kind)),
+            .unwrap_or_else(|| default_home.to_owned()),
         shadow_home_path: instance.shadow_home_path.clone(),
         custom_models: instance.custom_models.clone(),
         app_server_args: instance.app_server_args.clone(),
@@ -2500,22 +2542,6 @@ fn effective_cli_agent_runtime_instance(
         debug_native_events: instance
             .debug_native_events
             .unwrap_or(defaults.debug_native_events),
-    }
-}
-
-fn default_cli_agent_runtime_binary_path(kind: GatewayCliAgentRuntimeKindConfig) -> String {
-    match kind {
-        GatewayCliAgentRuntimeKindConfig::Codex => "codex".to_owned(),
-        GatewayCliAgentRuntimeKindConfig::Claude => "claude".to_owned(),
-        GatewayCliAgentRuntimeKindConfig::OpenCode => "opencode".to_owned(),
-    }
-}
-
-fn default_cli_agent_runtime_home_path(kind: GatewayCliAgentRuntimeKindConfig) -> String {
-    match kind {
-        GatewayCliAgentRuntimeKindConfig::Codex => "~/.codex".to_owned(),
-        GatewayCliAgentRuntimeKindConfig::Claude => "~/.claude".to_owned(),
-        GatewayCliAgentRuntimeKindConfig::OpenCode => "~/.config/opencode".to_owned(),
     }
 }
 
@@ -4168,11 +4194,12 @@ kind = "claude"
         );
 
         let instances = config.gateway.effective_cli_agent_runtime_instances();
-        assert_eq!(instances.len(), 3);
+        assert_eq!(instances.len(), 6);
         for (id, kind) in [
             ("codex", GatewayCliAgentRuntimeKindConfig::Codex),
             ("claude", GatewayCliAgentRuntimeKindConfig::Claude),
             ("opencode", GatewayCliAgentRuntimeKindConfig::OpenCode),
+            ("antigravity", GatewayCliAgentRuntimeKindConfig::Acp),
         ] {
             let instance = instances
                 .iter()
@@ -4224,7 +4251,7 @@ request_timeout_ms = 60000
                 .expect("load config with default CLI runtimes enabled");
         let instances = config.gateway.effective_cli_agent_runtime_instances();
 
-        assert_eq!(instances.len(), 3);
+        assert_eq!(instances.len(), 6);
         assert_eq!(
             instances[2].kind,
             GatewayCliAgentRuntimeKindConfig::OpenCode
@@ -4248,6 +4275,40 @@ request_timeout_ms = 60000
         assert_eq!(instances[1].request_timeout_ms, 60_000);
 
         let _ = fs::remove_file(workspace_override);
+    }
+
+    #[test]
+    fn acp_file_config_resolves_binary_and_profile_together() {
+        let path = unique_temp_file_path("acp-runtime-profiles");
+        write_file(
+            &path,
+            r#"
+[gateway.cli_agent_runtimes.grok]
+kind = "acp"
+[gateway.cli_agent_runtimes.cursor]
+kind = "acp"
+[gateway.cli_agent_runtimes.work]
+kind = "acp"
+binary_path = "/opt/bin/grok"
+[gateway.cli_agent_runtimes.personal]
+kind = "acp"
+binary_path = "cursor-agent"
+home_path = "~/.cursor-personal"
+"#,
+        );
+        let config = load_config_from_sources(DEFAULT_CONFIG_TOML, vec![path.clone()]).unwrap();
+        let instances = config.gateway.effective_cli_agent_runtime_instances();
+        for (id, binary, home) in [
+            ("grok", "grok", "~/.grok"),
+            ("cursor", "cursor-agent", "~/.cursor"),
+            ("work", "/opt/bin/grok", "~/.grok"),
+            ("personal", "cursor-agent", "~/.cursor-personal"),
+        ] {
+            let instance = instances.iter().find(|i| i.id == id).unwrap();
+            assert_eq!(instance.binary_path, binary);
+            assert_eq!(instance.home_path, home);
+        }
+        let _ = fs::remove_file(path);
     }
 
     #[test]
@@ -4281,8 +4342,9 @@ request_timeout_ms = 45000
         assert_eq!(config.gateway.cli_agent_runtimes.instances.len(), 1);
 
         let instances = config.gateway.effective_cli_agent_runtime_instances();
-        assert_eq!(instances.len(), 4);
+        assert_eq!(instances.len(), 7);
         assert_eq!(instances[3].id, "opencode");
+        assert_eq!(instances[4].id, "antigravity");
         let instance = &instances[0];
         assert_eq!(instance.id, "codex_personal");
         assert_eq!(instance.kind, GatewayCliAgentRuntimeKindConfig::Codex);
@@ -4336,7 +4398,7 @@ request_timeout_ms = 0
                 .expect("load config with multiple codex runtime instances");
         let instances = config.gateway.effective_cli_agent_runtime_instances();
 
-        assert_eq!(instances.len(), 5);
+        assert_eq!(instances.len(), 8);
         assert_eq!(instances[4].id, "opencode");
         assert_eq!(instances[0].id, "codex_personal");
         assert_eq!(instances[0].display_name, "Codex Personal");

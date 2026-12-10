@@ -115,6 +115,7 @@ impl CodexMcpSessionLaunchProjection {
 
     pub(crate) fn enrich_native_event(
         &self,
+        bridge_name: &str,
         runtime_id: &str,
         session_generation: u64,
         event: &mut RuntimeEvent,
@@ -153,8 +154,8 @@ impl CodexMcpSessionLaunchProjection {
             .get("server")
             .and_then(JsonValue::as_str)
             .ok_or(CodexNativeMcpEventError::MissingServer)?;
-        if server != "pioneer" {
-            return Err(CodexNativeMcpEventError::UnmanagedServer);
+        if server != bridge_name {
+            return Ok(None);
         }
         let callable = object
             .get("tool")
@@ -311,7 +312,6 @@ pub(crate) enum CodexNativeMcpEventError {
     MissingIdentity,
     InvalidMetadata,
     MissingServer,
-    UnmanagedServer,
     MissingTool,
     ToolOutsideProjection,
     Serialization,
@@ -323,7 +323,6 @@ impl fmt::Display for CodexNativeMcpEventError {
             Self::MissingIdentity => "Codex MCP item identity is incomplete",
             Self::InvalidMetadata => "Codex MCP item metadata is malformed",
             Self::MissingServer => "Codex MCP item is missing its server",
-            Self::UnmanagedServer => "Codex MCP item came from an unmanaged server",
             Self::MissingTool => "Codex MCP item is missing its tool",
             Self::ToolOutsideProjection => "Codex MCP item tool is outside the frozen projection",
             Self::Serialization => "Codex MCP correlation identity could not be serialized",

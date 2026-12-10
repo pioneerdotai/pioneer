@@ -93,7 +93,9 @@ pub async fn bootstrap(connection: impl Into<PostgresDatabase>) -> Result<()> {
     Ok(())
 }
 
-async fn repair_patch_history_projections(connection: impl Into<PostgresDatabase>) -> Result<u64> {
+pub(crate) async fn repair_patch_history_projections(
+    connection: impl Into<PostgresDatabase>,
+) -> Result<u64> {
     const REPLAY_PAGE_SIZE: usize = 256;
     let connection = connection.into();
     let records_store =

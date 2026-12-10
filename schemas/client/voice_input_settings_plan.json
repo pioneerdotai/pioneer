@@ -64,7 +64,9 @@
       "type": "string",
       "enum": [
         "codex",
-        "claude"
+        "claude",
+        "opencode",
+        "acp"
       ]
     },
     "GatewayCliRuntimeInstanceSettings": {
@@ -716,7 +718,9 @@
       "enum": [
         "api",
         "codex",
-        "claude"
+        "claude",
+        "opencode",
+        "acp"
       ]
     },
     "VoiceInputSettingsPlanRejection": {

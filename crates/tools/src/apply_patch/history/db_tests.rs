@@ -121,6 +121,313 @@ fn recovery_plan(root: &Path, changes: Vec<PreparedChangeRecovery>) -> PatchReco
     }
 }
 
+fn acp_report(id: &str, delta: &CommittedPatchChange) -> AppliedPatchRecord {
+    let mut r = AppliedPatchRecord::new(
+        InvocationIdentity::new("thread", "turn", id).unwrap(),
+        CommitOrdinal(0),
+        AppliedPatchRecordOutcome::CommitStateUncertain,
+        vec![DurablePatchChange::from(delta)],
+    );
+    r.environment_id = "acp".into();
+    r.provenance = super::PatchHistoryProvenance::ProviderAggregate;
+    r.authority = TurnDiffAuthority::Unsupported;
+    r
+}
+
+#[tokio::test]
+async fn independent_report_after_unreported_native_write_and_rollback_is_retained()
+-> anyhow::Result<()> {
+    pioneer_postgres_test::with_database(async |fixture| {
+        let connection = fixture.connection();
+        let history = PostgresAppliedPatchStore::new(connection.clone());
+        let domain = SnapshotDomain::new("thread:thread", "pioneer", "thread_history");
+        let a = snapshot(b"A");
+        let b = snapshot(b"B");
+        let ab = change(0, ChangeKind::Update, "a.txt", None, Some(&a), Some(&b));
+        let ba = change(0, ChangeKind::Update, "a.txt", None, Some(&b), Some(&a));
+        let other = change(0, ChangeKind::Update, "other.txt", None, Some(&a), Some(&b));
+        let snapshots = [a, b];
+        for (ordinal, id, step) in [(0, "prior", &ab), (1, "rollback", &ba)] {
+            history
+                .insert_with_snapshots(
+                    record(id, ordinal, std::slice::from_ref(step)),
+                    [1; 32],
+                    &domain,
+                    &snapshots,
+                )
+                .await?;
+        }
+        let start = crud::next_patch_commit_ordinal(connection, "thread", "turn").await?;
+        history
+            .insert_with_snapshots(
+                record("unrelated", 2, &[other]),
+                [2; 32],
+                &domain,
+                &snapshots,
+            )
+            .await?;
+        let end = crud::next_patch_commit_ordinal(connection, "thread", "turn").await?;
+        // A later identical step may also exist when the batch is finally persisted.
+        history
+            .insert_with_snapshots(
+                record("later", 3, std::slice::from_ref(&ab)),
+                [3; 32],
+                &domain,
+                &snapshots,
+            )
+            .await?;
+        let id = "acp-edit-independent";
+        for _ in 0..2 {
+            history
+                .insert_reported_edit(
+                    acp_report(id, &ab),
+                    [4; 32],
+                    &domain,
+                    &snapshots,
+                    "/project/a.txt",
+                    Some(start..end),
+                )
+                .await?;
+        }
+        let rows = history
+            .records_for_turn_page("thread", "turn", None, 10)
+            .await?;
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[4].record.identity.invocation_id, id);
+        assert_eq!(
+            rows[4].record.provenance,
+            super::PatchHistoryProvenance::ProviderAggregate
+        );
+        assert!(
+            crud::find_patch_commit_terminal(connection, "thread", "turn", id)
+                .await?
+                .is_none()
+        );
+        // Both unclaimed A→B steps fall in this wider interval. The journal
+        // cannot identify either of them as the source of this report.
+        history
+            .insert_reported_edit(
+                acp_report("ambiguous", &ab),
+                [5; 32],
+                &domain,
+                &snapshots,
+                "/project/a.txt",
+                Some(0..4),
+            )
+            .await?;
+        assert!(
+            history
+                .get(&InvocationIdentity::new("thread", "turn", "ambiguous")?)
+                .await?
+                .is_some()
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn rollback_during_open_tool_preserves_the_independent_report_on_redelivery()
+-> anyhow::Result<()> {
+    pioneer_postgres_test::with_database(async |fixture| {
+        let connection = fixture.connection();
+        let history = PostgresAppliedPatchStore::new(connection.clone());
+        let domain = SnapshotDomain::new("thread:thread", "pioneer", "thread_history");
+        let snapshots = [snapshot(b"A"), snapshot(b"B")];
+        let [a, b] = &snapshots;
+        let ab = change(0, ChangeKind::Update, "a.txt", None, Some(a), Some(b));
+        let ba = change(0, ChangeKind::Update, "a.txt", None, Some(b), Some(a));
+
+        let start = crud::next_patch_commit_ordinal(connection, "thread", "turn").await?;
+        for (ordinal, id, delta) in [(0, "write", &ab), (1, "rollback", &ba)] {
+            history
+                .insert_with_snapshots(
+                    record(id, ordinal, std::slice::from_ref(delta)),
+                    [1; 32],
+                    &domain,
+                    &snapshots,
+                )
+                .await?;
+        }
+        let end = crud::next_patch_commit_ordinal(connection, "thread", "turn").await?;
+        assert_eq!(start..end, 0..2);
+        drop(history);
+
+        let id = "acp-edit-independent";
+        for _ in 0..2 {
+            let reopened = PostgresAppliedPatchStore::new(connection.clone());
+            reopened
+                .insert_reported_edit(
+                    acp_report(id, &ab),
+                    [2; 32],
+                    &domain,
+                    &snapshots,
+                    "/project/a.txt",
+                    Some(start..end),
+                )
+                .await?;
+            let rows = reopened
+                .records_for_turn_page("thread", "turn", None, 10)
+                .await?;
+            assert_eq!(
+                rows.iter()
+                    .map(|r| r.record.identity.invocation_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["write", "rollback", id]
+            );
+            assert_eq!(rows[2].record.changes, [DurablePatchChange::from(&ab)]);
+            assert_eq!(
+                rows[2].record.provenance,
+                super::PatchHistoryProvenance::ProviderAggregate
+            );
+            assert!(
+                crud::find_patch_commit_terminal(connection, "thread", "turn", id)
+                    .await?
+                    .is_none()
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn delayed_reports_claim_exact_steps_once_and_preserve_independent_edits()
+-> anyhow::Result<()> {
+    pioneer_postgres_test::with_database(async |fixture| {
+        let db = PostgresAppliedPatchStore::new(fixture.connection().clone());
+        let domain = SnapshotDomain::new("thread:thread", "pioneer", "thread_history");
+        let [a, b, c] = [snapshot(b"A"), snapshot(b"B"), snapshot(b"C")];
+        let texts = |delta: &CommittedPatchChange| {
+            [delta.before.clone().unwrap(), delta.after.clone().unwrap()]
+        };
+        let step = |before, after| {
+            change(
+                0,
+                ChangeKind::Update,
+                "a.txt",
+                None,
+                Some(before),
+                Some(after),
+            )
+        };
+        let ab = step(&a, &b);
+        let bc = step(&b, &c);
+        let ca = step(&c, &a);
+        for (ordinal, id, delta) in [(0, "callback-ab", &ab), (1, "callback-bc", &bc)] {
+            db.insert_with_snapshots(
+                record(id, ordinal, std::slice::from_ref(delta)),
+                [1; 32],
+                &domain,
+                &texts(delta),
+            )
+            .await?;
+        }
+        for (id, delta, native_id, fingerprint) in [
+            ("acp-edit-z", &ab, "callback-ab", [2; 32]),
+            ("acp-edit-a", &bc, "callback-bc", [3; 32]),
+        ] {
+            db.insert_reported_edit(
+                acp_report(id, delta),
+                fingerprint,
+                &domain,
+                &texts(delta),
+                "/project/a.txt",
+                Some(0..2),
+            )
+            .await?;
+            let receipt =
+                crud::find_patch_commit_terminal(fixture.connection(), "thread", "turn", id)
+                    .await?
+                    .unwrap();
+            let native = crud::find_applied_patch_record_by_scoped_id(
+                fixture.connection(),
+                "thread",
+                "turn",
+                receipt.record_id.as_deref().unwrap(),
+            )
+            .await?
+            .unwrap();
+            assert_eq!(native.invocation_id, native_id);
+            assert_eq!(receipt.authority, native.authority);
+        }
+        db.insert_with_snapshots(
+            record("revert", 4, std::slice::from_ref(&ca)),
+            [4; 32],
+            &domain,
+            &texts(&ca),
+        )
+        .await?;
+        let reopened = PostgresAppliedPatchStore::new(fixture.connection().clone());
+        for (id, delta, fingerprint, window) in [
+            ("acp-edit-independent", &ab, [5; 32], 5..5),
+            ("acp-edit-z", &ab, [2; 32], 0..2),
+            ("acp-edit-a", &bc, [3; 32], 0..2),
+            ("acp-edit-independent", &ab, [5; 32], 5..5),
+        ] {
+            reopened
+                .insert_reported_edit(
+                    acp_report(id, delta),
+                    fingerprint,
+                    &domain,
+                    &texts(delta),
+                    "/project/a.txt",
+                    Some(window),
+                )
+                .await?;
+        }
+        let rows = reopened
+            .records_for_turn_page("thread", "turn", None, 10)
+            .await?;
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.record.identity.invocation_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "callback-ab",
+                "callback-bc",
+                "revert",
+                "acp-edit-independent"
+            ]
+        );
+        // Earlier receipts recorded the report's authority. A valid link resolves
+        // it to the observer; an unrelated terminal authority remains a conflict.
+        let old =
+            crud::find_patch_commit_terminal(fixture.connection(), "thread", "turn", "acp-edit-z")
+                .await?
+                .unwrap();
+        let mut marker = crud::PatchCommitTerminalWrite {
+            thread_id: old.thread_id,
+            turn_id: old.turn_id,
+            invocation_id: old.invocation_id,
+            commit_ordinal: old.commit_ordinal,
+            plan_fingerprint: old.plan_fingerprint,
+            operations_json: old.operations_json,
+            authority: "unsupported".into(),
+            status: old.status,
+            record_id: old.record_id,
+        };
+        crud::upsert_patch_commit_terminal(fixture.connection(), marker.clone()).await?;
+        let intents = PostgresCommitIntentStore::new(fixture.connection().clone());
+        assert_eq!(
+            intents.authority_for_turn("thread", "turn").await?,
+            Some(TurnDiffAuthority::NativePatchEngine)
+        );
+        marker.authority = "managed_claude_patch_engine".into();
+        crud::upsert_patch_commit_terminal(fixture.connection(), marker).await?;
+        assert!(
+            intents
+                .authority_for_turn("thread", "turn")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting durable authorities")
+        );
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 async fn postgres_history_survives_reload_and_rebuilds_projection_from_snapshots()
 -> anyhow::Result<()> {

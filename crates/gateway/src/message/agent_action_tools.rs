@@ -785,7 +785,7 @@ async fn identity_models_catalog(
                 default_model_id: None,
                 unavailable_reason: None,
             };
-            match processor.cli_launch_models_catalog(workspace_id, source_id).await {
+            match processor.cli_launch_models_catalog(workspace_id, source_id, None).await {
                 Ok(models) => executor.models = models.into_iter()
                     .filter(|model| model.active != Some(false)
                         && authority.child_launch_model_allowed(source_id, &model.id, true))
@@ -1253,7 +1253,11 @@ pub(crate) async fn resolve_workspace_task_launch(
         pioneer_protocol::AgentExecutionProfileBackend::CliRuntime {
             runtime_instance_id,
         } => processor
-            .cli_launch_models_catalog(workspace_id, runtime_instance_id)
+            .cli_launch_models_catalog(
+                workspace_id,
+                runtime_instance_id,
+                (!allowed_reasoning.is_empty()).then_some(profile.model_id.as_str()),
+            )
             .await
             .ok()
             .and_then(|models| {
@@ -1425,6 +1429,9 @@ pub(crate) fn execution_backend_for_profile(
                 pioneer_config::GatewayCliAgentRuntimeKindConfig::OpenCode => {
                     pioneer_protocol::CLIAgentRuntimeKind::OpenCode
                 }
+                pioneer_config::GatewayCliAgentRuntimeKindConfig::Acp => {
+                    pioneer_protocol::CLIAgentRuntimeKind::Acp
+                }
             };
             Some(pioneer_protocol::AgentExecutionBackend::CLIAgentRuntime {
                 runtime_id: runtime_instance_id.clone(),
@@ -1493,7 +1500,11 @@ pub(crate) async fn validate_new_launch_model(
         pioneer_protocol::AgentExecutionProfileBackend::CliRuntime {
             runtime_instance_id,
         } => processor
-            .cli_launch_models_catalog(workspace_id, runtime_instance_id)
+            .cli_launch_models_catalog(
+                workspace_id,
+                runtime_instance_id,
+                reasoning.map(|_| profile.model_id.as_str()),
+            )
             .await
             .map_err(|_| ToolError::execution_failed("agent_execution_profile_unavailable"))?
             .into_iter()
@@ -1713,7 +1724,7 @@ async fn selected_launch_profile(
             return Err(denied());
         }
         let models = if cli {
-            processor.cli_launch_models_catalog(&context.workspace_id, executor).await
+            processor.cli_launch_models_catalog(&context.workspace_id, executor, (!unique_cli).then_some(model_id)).await
                 .map(|models| models.into_iter().map(|model|
                     super::turn_handlers::provider_model_from_runtime_model_for_reasoning_lookup(&provider_id, model)
                 ).collect::<Vec<_>>())
@@ -5320,6 +5331,12 @@ impl AgentActionToolHandler {
                 runtime_id,
                 runtime_kind: pioneer_protocol::CLIAgentRuntimeKind::Claude,
             }) => crate::turn_security::TurnSecurityResolverExecutionBackend::ClaudeCli {
+                runtime_id: runtime_id.clone(),
+            },
+            Some(pioneer_protocol::AgentExecutionBackend::CLIAgentRuntime {
+                runtime_id,
+                runtime_kind: pioneer_protocol::CLIAgentRuntimeKind::Acp,
+            }) => crate::turn_security::TurnSecurityResolverExecutionBackend::AcpCli {
                 runtime_id: runtime_id.clone(),
             },
             Some(pioneer_protocol::AgentExecutionBackend::CLIAgentRuntime {

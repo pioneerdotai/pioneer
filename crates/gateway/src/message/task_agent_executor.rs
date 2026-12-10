@@ -2179,6 +2179,9 @@ impl TaskAgentExecutor {
                     pioneer_config::GatewayCliAgentRuntimeKindConfig::OpenCode => {
                         CLIAgentRuntimeKind::OpenCode
                     }
+                    pioneer_config::GatewayCliAgentRuntimeKindConfig::Acp => {
+                        CLIAgentRuntimeKind::Acp
+                    }
                 };
                 (
                     Some((runtime_instance_id.clone(), runtime_kind)),
@@ -4701,6 +4704,7 @@ impl TaskAgentExecutor {
                         "codex" => CLIAgentRuntimeKind::Codex,
                         "claude" => CLIAgentRuntimeKind::Claude,
                         "opencode" => CLIAgentRuntimeKind::OpenCode,
+                        "acp" => CLIAgentRuntimeKind::Acp,
                         _ => {
                             return Err(anyhow!(
                                 "unknown CLI runtime kind `{}` during task recovery",
@@ -6748,6 +6752,7 @@ impl TaskAgentExecutor {
                                         CLIAgentRuntimeKind::Codex => "codex",
                                         CLIAgentRuntimeKind::Claude => "claude",
                                         CLIAgentRuntimeKind::OpenCode => "opencode",
+                                        CLIAgentRuntimeKind::Acp => "acp",
                                     } => {}
                         (None, None) => {}
                         _ => bail!(
@@ -11365,6 +11370,7 @@ async fn resolved_task_execution_turn_settings(
                 pioneer_config::GatewayCliAgentRuntimeKindConfig::OpenCode => {
                     CLIAgentRuntimeKind::OpenCode
                 }
+                pioneer_config::GatewayCliAgentRuntimeKindConfig::Acp => CLIAgentRuntimeKind::Acp,
             };
             (
                 AgentExecutionBackend::CLIAgentRuntime {
@@ -11628,6 +11634,11 @@ async fn resolve_task_child_cli_execution_security_snapshot(
             }
             CLIAgentRuntimeKind::Claude => {
                 crate::turn_security::TurnSecurityResolverExecutionBackend::ClaudeCli {
+                    runtime_id: runtime_id.to_owned(),
+                }
+            }
+            CLIAgentRuntimeKind::Acp => {
+                crate::turn_security::TurnSecurityResolverExecutionBackend::AcpCli {
                     runtime_id: runtime_id.to_owned(),
                 }
             }

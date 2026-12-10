@@ -330,7 +330,11 @@ fn plan_replace(
     // format.  In particular, do not silently turn a CRLF/BOM file into LF
     // without a BOM or drop its final newline.
     let after = VirtualFile::virtual_file(
-        render_replacement(&file.lines, &before.bytes),
+        if file.exact {
+            join_lines(&file.lines)
+        } else {
+            render_replacement(&file.lines, &before.bytes)
+        },
         operation_index,
         None,
     );

@@ -109,8 +109,20 @@ impl<'de> Deserialize<'de> for GatewaySettings {
             voice_input: wire.voice_input,
             migrated: migrated_legacy_self_improvement || retired,
         };
-        settings.migrate_default_claude_cli_runtime_instance();
-        settings.migrate_default_opencode_cli_runtime_instance();
+        if settings
+            .cli_runtimes
+            .as_ref()
+            .is_some_and(|runtimes| !runtimes.instances_authoritative)
+        {
+            settings.migrate_default_claude_cli_runtime_instance();
+            settings.migrate_default_opencode_cli_runtime_instance();
+            for count in 3..3 + pioneer_protocol::AcpAgent::ALL.len() {
+                settings.migrate_default_cli_runtime_instance(count);
+            }
+            if let Some(runtimes) = &mut settings.cli_runtimes {
+                runtimes.instances_authoritative = true;
+            }
+        }
         Ok(settings)
     }
 }
@@ -383,6 +395,10 @@ struct GatewayWorkspaceThreadEpisodicSettingsOverride {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct GatewayCliRuntimeSettingsOverride {
+    /// Stored with complete lists. Only preexisting unmarked lists are
+    /// eligible for the legacy default-provider migrations.
+    #[serde(default)]
+    instances_authoritative: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     instances: Vec<GatewayCliRuntimeInstanceSettingsOverride>,
 }
@@ -831,7 +847,9 @@ impl GatewaySettings {
                 let workspace_id = normalized_workspace_id
                     .as_deref()
                     .context("workspace context is required to update compaction settings")?;
-                let selection = selection.normalized().map_err(anyhow::Error::msg)?;
+                let selection = selection
+                    .normalized_for_compaction()
+                    .map_err(anyhow::Error::msg)?;
                 self.workspaces
                     .entry(workspace_id.into())
                     .or_default()
@@ -880,24 +898,18 @@ impl GatewaySettings {
             let mut overrides = Vec::new();
             for instance in &mut cli_runtimes.instances {
                 if let Some(selection) = instance.compaction_model.take() {
-                    let selection = selection.normalized().map_err(anyhow::Error::msg)?;
+                    let selection = selection
+                        .normalized_for_compaction()
+                        .map_err(anyhow::Error::msg)?;
                     if let pioneer_protocol::GatewayModelSelection::Explicit {
                         transport,
                         instance: selected_instance,
                         ..
                     } = &selection
                     {
-                        let expected = match instance.kind {
-                            pioneer_protocol::CLIAgentRuntimeKind::Codex => {
-                                pioneer_protocol::ModelSelectionTransport::Codex
-                            }
-                            pioneer_protocol::CLIAgentRuntimeKind::Claude => {
-                                pioneer_protocol::ModelSelectionTransport::Claude
-                            }
-                            pioneer_protocol::CLIAgentRuntimeKind::OpenCode => {
-                                pioneer_protocol::ModelSelectionTransport::OpenCode
-                            }
-                        };
+                        let expected = pioneer_protocol::ModelSelectionTransport::for_cli_runtime(
+                            instance.kind,
+                        );
                         anyhow::ensure!(
                             selected_instance == &instance.id && transport == &expected,
                             "CLI compaction override must select its own instance"
@@ -1026,7 +1038,11 @@ impl GatewaySettings {
         let mut general = self.effective_general_settings(config);
         if let Some(workspace) = workspace_id.and_then(|id| self.workspaces.get(id)) {
             if let Some(selection) = &workspace.compaction_model {
-                general.compaction_model = selection.clone();
+                general.compaction_model = if selection.supports_compaction() {
+                    selection.clone()
+                } else {
+                    pioneer_protocol::GatewayModelSelection::Inherit
+                };
             }
         }
         general
@@ -1043,6 +1059,7 @@ impl GatewaySettings {
             instance.compaction_model = Some(
                 overrides
                     .and_then(|value| value.cli_compaction_models.get(&instance.id))
+                    .filter(|selection| selection.supports_compaction())
                     .cloned()
                     .unwrap_or_default(),
             );
@@ -1167,51 +1184,43 @@ impl GatewaySettings {
     }
 
     fn migrate_default_opencode_cli_runtime_instance(&mut self) -> bool {
+        self.migrate_default_cli_runtime_instance(2)
+    }
+
+    fn migrate_default_cli_runtime_instance(&mut self, legacy_count: usize) -> bool {
         let Some(runtimes) = &mut self.cli_runtimes else {
             return false;
         };
-        if runtimes.instances.len() != 2 {
+        let Ok(defaults) = GatewayCliRuntimeSettingsOverride::default_supported() else {
+            return false;
+        };
+        let Some(default_instance) = defaults.instances.get(legacy_count) else {
+            return false;
+        };
+        if runtimes.instances.len() != legacy_count
+            || !defaults
+                .instances
+                .iter()
+                .take(legacy_count)
+                .all(|expected| {
+                    runtimes.instances.iter().any(|instance| {
+                        instance.id == expected.id
+                            && instance.kind == expected.kind
+                            && instance.enabled == expected.enabled
+                            && instance.binary_path == expected.binary_path
+                            && instance.home_path == expected.home_path
+                            && instance.shadow_home_path.is_none()
+                            && (instance.nickname.is_empty()
+                                || instance.nickname == expected.nickname)
+                            && (instance.display_name == expected.display_name
+                                || instance.display_name
+                                    == format!("{} CLI", expected.display_name))
+                    })
+                })
+        {
             return false;
         }
-        for (instance, (id, kind, home, display)) in runtimes.instances.iter().zip([
-            (
-                "codex",
-                GatewayCliAgentRuntimeKindConfig::Codex,
-                "~/.codex",
-                "Codex",
-            ),
-            (
-                "claude",
-                GatewayCliAgentRuntimeKindConfig::Claude,
-                "~/.claude",
-                "Claude",
-            ),
-        ]) {
-            if instance.id != id
-                || instance.kind != kind
-                || !instance.enabled
-                || instance.binary_path != id
-                || instance.home_path != home
-                || instance.shadow_home_path.is_some()
-                || (!instance.nickname.is_empty() && instance.nickname != id)
-                || (instance.display_name != display
-                    && instance.display_name != format!("{display} CLI"))
-            {
-                return false;
-            }
-        }
-        runtimes
-            .instances
-            .push(GatewayCliRuntimeInstanceSettingsOverride {
-                id: "opencode".into(),
-                kind: GatewayCliAgentRuntimeKindConfig::OpenCode,
-                display_name: "OpenCode".into(),
-                nickname: "opencode".into(),
-                enabled: true,
-                binary_path: "opencode".into(),
-                home_path: "~/.config/opencode".into(),
-                shadow_home_path: None,
-            });
+        runtimes.instances.push(default_instance.clone());
         self.migrated = true;
         true
     }
@@ -2128,6 +2137,7 @@ impl GatewayCliRuntimeSettingsOverride {
         }
 
         Ok(Self {
+            instances_authoritative: true,
             instances: normalized_instances,
         })
     }
@@ -2221,6 +2231,7 @@ fn cli_runtime_kind_to_protocol(
         GatewayCliAgentRuntimeKindConfig::OpenCode => {
             pioneer_protocol::CLIAgentRuntimeKind::OpenCode
         }
+        GatewayCliAgentRuntimeKindConfig::Acp => pioneer_protocol::CLIAgentRuntimeKind::Acp,
     }
 }
 
@@ -2235,6 +2246,7 @@ fn cli_runtime_kind_from_protocol(
         pioneer_protocol::CLIAgentRuntimeKind::OpenCode => {
             Ok(GatewayCliAgentRuntimeKindConfig::OpenCode)
         }
+        pioneer_protocol::CLIAgentRuntimeKind::Acp => Ok(GatewayCliAgentRuntimeKindConfig::Acp),
     }
 }
 
@@ -4482,7 +4494,7 @@ backend = "keystore"
         .expect("gateway settings should parse");
         let mut config = gateway_config_with_keepawake(false);
         config.cli_agent_runtime.enabled = true;
-        assert_eq!(config.effective_cli_agent_runtime_instances().len(), 3);
+        assert_eq!(config.effective_cli_agent_runtime_instances().len(), 6);
 
         let snapshot = settings.snapshot(&config);
         assert!(snapshot.cli_runtimes.instances.is_empty());
@@ -4516,7 +4528,7 @@ backend = "keystore"
         assert!(config.effective_cli_agent_runtime_instances().is_empty());
 
         let snapshot = settings.snapshot(&config);
-        assert_eq!(snapshot.cli_runtimes.instances.len(), 3);
+        assert_eq!(snapshot.cli_runtimes.instances.len(), 6);
         assert_eq!(snapshot.cli_runtimes.instances[0].id, "codex");
         assert!(snapshot.cli_runtimes.instances[0].enabled);
         assert_eq!(snapshot.cli_runtimes.instances[1].id, "claude");
@@ -4524,7 +4536,7 @@ backend = "keystore"
 
         let applied = settings.apply_to_gateway_config(config);
         let instances = applied.effective_cli_agent_runtime_instances();
-        assert_eq!(instances.len(), 3);
+        assert_eq!(instances.len(), 6);
         assert_eq!(instances[0].id, "codex");
         assert!(instances[0].enabled);
         assert_eq!(instances[1].id, "claude");
@@ -4621,7 +4633,7 @@ home_path = "~/.codex"
             .expect("settings should load and migrate");
         let snapshot = settings.snapshot(&gateway_config_with_keepawake(false));
 
-        assert_eq!(snapshot.cli_runtimes.instances.len(), 3);
+        assert_eq!(snapshot.cli_runtimes.instances.len(), 6);
         let codex = snapshot
             .cli_runtimes
             .instances
@@ -4654,6 +4666,63 @@ home_path = "~/.codex"
         assert!(content.contains("home_path = \"~/.claude\""));
 
         let _ = fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn gateway_settings_migrates_legacy_defaults_but_preserves_an_explicit_three_provider_list() {
+        use pioneer_protocol::{GatewayCliRuntimeSettings, GatewaySettingsUpdate};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("gateway-settings.toml");
+        let mut settings =
+            load_or_create_gateway_settings(&path, 1, "gateway-settings.toml").unwrap();
+        let mut original_defaults = GatewayCliRuntimeSettings::default();
+        original_defaults
+            .instances
+            .retain(|instance| instance.id != "antigravity");
+        // The legacy settings GET derived its order from the instance map.
+        original_defaults
+            .instances
+            .sort_by(|first, second| first.id.cmp(&second.id));
+        let update = || GatewaySettingsUpdate {
+            cli_runtimes: Some(original_defaults.clone()),
+            ..Default::default()
+        };
+
+        settings.apply_protocol_update(update()).unwrap();
+        let mut legacy: toml::Value = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        let cli = legacy
+            .get_mut("cli_runtimes")
+            .unwrap()
+            .as_table_mut()
+            .unwrap();
+        assert!(cli.remove("instances_authoritative").is_some());
+        fs::write(&path, toml::to_string(&legacy).unwrap()).unwrap();
+
+        let config = gateway_config_with_keepawake(false);
+        let mut migrated =
+            load_or_create_gateway_settings(&path, 1, "gateway-settings.toml").unwrap();
+        assert!(migrated.migrated);
+        assert!(!super::read_gateway_settings(&path, 1).unwrap().migrated);
+        let effective = migrated.effective_cli_runtime_settings(&config);
+        assert_eq!(effective.instances.len(), 6);
+        assert!(
+            effective
+                .instances
+                .iter()
+                .any(|instance| instance.id == "antigravity" && instance.enabled)
+        );
+
+        migrated.apply_protocol_update(update()).unwrap();
+        save_gateway_settings(&path, &migrated).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        let reloaded = load_or_create_gateway_settings(&path, 1, "gateway-settings.toml").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+        assert!(!reloaded.migrated);
+        assert_eq!(
+            reloaded.effective_cli_runtime_settings(&config),
+            original_defaults
+        );
     }
 
     #[test]
@@ -5078,6 +5147,77 @@ stderr_ring_lines = 73
     }
 
     #[test]
+    fn antigravity_explicit_compaction_reaches_workspace_and_instance_admission() {
+        use pioneer_protocol::{
+            GatewayCliRuntimeInstanceSettings, GatewayCliRuntimeSettings,
+            GatewayGeneralSettingsUpdate, GatewayModelSelection as Selection,
+            GatewaySettingsUpdate, ModelSelectionTransport as Transport,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        let mut settings = load_or_create_gateway_settings(&path, 1, "settings.toml").unwrap();
+        let config = gateway_config_with_keepawake(false);
+        let mut instance = pioneer_protocol::AcpAgent::Antigravity.settings();
+        let explicit = Selection::Explicit {
+            transport: Transport::Acp,
+            instance: instance.id.clone(),
+            model: "agy-model".into(),
+            reasoning_effort: None,
+            service_mode: None,
+            context_window: None,
+            context_authority: None,
+        };
+        let workspace_update = |selection| GatewaySettingsUpdate {
+            general: Some(GatewayGeneralSettingsUpdate {
+                compaction_model: Some(selection),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        settings
+            .apply_protocol_update_for_workspace(workspace_update(explicit.clone()), Some("a"))
+            .unwrap();
+
+        instance.compaction_model = Some(explicit.clone());
+        let instance_update = |instance| GatewaySettingsUpdate {
+            cli_runtimes: Some(GatewayCliRuntimeSettings {
+                instances: vec![instance],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        settings
+            .apply_protocol_update_for_workspace(instance_update(instance.clone()), Some("a"))
+            .unwrap();
+        assert_eq!(
+            settings
+                .effective_general_settings_for_workspace(&config, Some("a"))
+                .compaction_model,
+            explicit
+        );
+        let cli = settings.effective_cli_runtime_settings_for_workspace(&config, Some("a"));
+        assert_eq!(
+            cli.instances
+                .iter()
+                .find(|runtime| runtime.id == instance.id)
+                .unwrap()
+                .compaction_model,
+            Some(explicit.clone())
+        );
+        let admitted = settings
+            .workspace_compaction_settings()
+            .remove("a")
+            .unwrap();
+        let expected = super::compaction_selection(&explicit).unwrap();
+        assert_eq!(expected.transport, pioneer_compaction::Transport::Acp);
+        assert_eq!(admitted.cli_overrides.get(&instance.id), Some(&expected));
+        assert_eq!(
+            admitted.compaction(&Default::default()).selection,
+            Some(expected)
+        );
+    }
+
+    #[test]
     fn workspace_compaction_settings_roundtrip_reset_and_scope() {
         use pioneer_protocol::{
             GatewayGeneralSettingsUpdate, GatewayModelSelection as Selection,
@@ -5370,6 +5510,7 @@ fn compaction_selection(
             pioneer_protocol::ModelSelectionTransport::OpenCode => {
                 pioneer_compaction::Transport::OpenCode
             }
+            pioneer_protocol::ModelSelectionTransport::Acp => pioneer_compaction::Transport::Acp,
         },
         instance: instance.clone(),
         model: model.clone(),
@@ -5421,7 +5562,7 @@ mod opencode_migration_tests {
         let mut defaults = super::GatewayCliRuntimeSettingsOverride::default_supported().unwrap();
         defaults
             .instances
-            .retain(|instance| instance.id != "opencode");
+            .retain(|instance| !matches!(instance.id.as_str(), "opencode" | "antigravity"));
         let make = || {
             toml::from_str::<super::GatewaySettings>(
                 "version = 1\n[secrets]\nbackend = \"keystore\"\n",
@@ -5433,13 +5574,14 @@ mod opencode_migration_tests {
         assert!(settings.migrate_default_opencode_cli_runtime_instance());
         assert!(!settings.migrate_default_opencode_cli_runtime_instance());
         assert_eq!(settings.cli_runtimes.as_ref().unwrap().instances.len(), 3);
-        for case in 0..4 {
+        for case in 0..5 {
             let mut custom = defaults.clone();
             match case {
                 0 => custom.instances.clear(),
                 1 => custom.instances[0].enabled = false,
                 2 => custom.instances[0].nickname = "work".into(),
-                _ => custom.instances[1].home_path = "~/custom-claude".into(),
+                3 => custom.instances[1].home_path = "~/custom-claude".into(),
+                _ => custom.instances[1] = defaults.instances[0].clone(),
             }
             let mut settings = make();
             settings.cli_runtimes = Some(custom.clone());

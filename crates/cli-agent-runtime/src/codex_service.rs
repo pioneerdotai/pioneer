@@ -1,6 +1,5 @@
 //! Isolated, nonpersistent Codex exec service. Each portion gets a fresh
-//! ephemeral context and uses the selected authorization home without loading
-//! its user config, MCP servers, plugins, rules, or conversation history.
+//! ephemeral context with the selected profile and a read-only working directory.
 use super::*;
 use crate::event::{
     RuntimeEventMappingOptions, classify_runtime_provider_failure, map_codex_notification_event,
@@ -22,13 +21,8 @@ const DISABLED_FEATURES: &[&str] = &[
     "request_permissions_tool",
     "multi_agent",
     "multi_agent_v2",
-    "plugins",
-    "remote_plugin",
-    "apps",
-    "enable_mcp_apps",
     "hooks",
     "plugin_hooks",
-    "skill_mcp_dependency_install",
     "skill_search",
     "skill_env_var_dependency_prompt",
     "token_budget",
@@ -245,7 +239,10 @@ fn profile() -> toml::Table {
         [history]
         persistence = "none"
     };
-    profile.insert("features".into(), toml::Value::Table(features));
+    // Override individual flags so the selected profile retains its MCP and plugin settings.
+    for (name, value) in features {
+        profile.insert(format!("features.{name}"), value);
+    }
     profile
 }
 fn process_config(
@@ -261,7 +258,6 @@ fn process_config(
     process.args = [
         "exec",
         "--ephemeral",
-        "--ignore-user-config",
         "--ignore-rules",
         "--skip-git-repo-check",
         "--sandbox",
@@ -277,15 +273,6 @@ fn process_config(
         process
             .args
             .extend(["--config".into(), format!("{key}={value}")]);
-    }
-    // --ignore-user-config also resets credential storage to "file". Keep
-    // only the account's storage selector, without loading user behavior,
-    // provider overrides, MCP, hooks, instructions or conversation state.
-    if let Some(store) = credential_store(&config.home_path)? {
-        process.args.extend([
-            "--config".into(),
-            format!("cli_auth_credentials_store={}", toml::Value::String(store)),
-        ]);
     }
     process.args.extend([
         "--config".into(),
@@ -305,36 +292,6 @@ fn process_config(
     }
     process.args.push("-".into());
     Ok(process)
-}
-
-/// Read only the authentication backend selector from the selected home.
-/// Bound the input and never propagate source config text through an error.
-fn credential_store(home: &str) -> Result<Option<String>> {
-    use std::io::Read;
-    let home = crate::process::expand_home_path(home, None)?;
-    let file = match std::fs::File::open(home.join("config.toml")) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => bail!("CLI service credential configuration is unreadable"),
-    };
-    let mut text = String::new();
-    file.take(256 * 1024 + 1)
-        .read_to_string(&mut text)
-        .map_err(|_| anyhow::anyhow!("CLI service credential configuration is unreadable"))?;
-    ensure!(
-        text.len() <= 256 * 1024,
-        "CLI service credential configuration exceeds capacity"
-    );
-    let value: toml::Value = toml::from_str(&text)
-        .map_err(|_| anyhow::anyhow!("CLI service credential configuration is invalid"))?;
-    let Some(store) = value.get("cli_auth_credentials_store") else {
-        return Ok(None);
-    };
-    let store = store
-        .as_str()
-        .filter(|store| matches!(*store, "file" | "keyring" | "auto" | "ephemeral"))
-        .ok_or_else(|| anyhow::anyhow!("CLI service credential storage selector is invalid"))?;
-    Ok(Some(store.into()))
 }
 
 /// Production process-exit boundary, shared by summarize and pure regressions.
@@ -751,31 +708,35 @@ mod exec_tests {
     }
 
     #[tokio::test]
-    async fn exec_ignores_populated_user_config_and_cleans_up_success_timeout_and_cancellation() {
+    async fn exec_preserves_populated_user_config_and_cleans_up_success_timeout_and_cancellation() {
         let fixture = tempfile::tempdir().unwrap();
         let home = fixture.path().join("auth");
         std::fs::create_dir(&home).unwrap();
         let user_config = "cli_auth_credentials_store=\"keyring\"\n[mcp_servers.unexpected]\ncommand='never-run'\n[plugins.unexpected]\nenabled=true\n[projects.fixture]\ntrust_level='trusted'\n";
         std::fs::write(home.join("config.toml"), user_config).unwrap();
         let executable = fixture.path().join("mock-codex");
-        let script=r#"#!/usr/bin/env python3
+        let script = r#"#!/usr/bin/env python3
 import tomllib, json, os, pathlib, sys, time
 home=pathlib.Path(os.environ['CODEX_HOME'])
 if sys.argv[1:] == ['--version']:
     raise AssertionError('summary service must not probe the CLI version')
 a=sys.argv[1:]
 assert a[0]=='exec' and a[-1]=='-'
-assert all(flag in a for flag in ['--ephemeral','--ignore-user-config','--ignore-rules','--skip-git-repo-check','--json'])
+assert all(flag in a for flag in ['--ephemeral','--ignore-rules','--skip-git-repo-check','--json'])
 assert a[a.index('--model')+1]=='gpt-5.6-luna'
 assert a[a.index('--sandbox')+1]=='read-only'
-assert 'cli_auth_credentials_store="keyring"' in a
+assert '--ignore-user-config' not in a
+assert not any('mcp_servers' in arg or 'features.plugins=' in arg for arg in a)
 assert 'model_reasoning_effort="low"' in a
 
 # Parse the actual argv using an independent TOML implementation. Codex's
 # config schema requires an integer here, not Serde's JSON-number token map.
 overrides = {}
 for index, arg in enumerate(a[:-1]):
-    if arg == '--config': overrides.update(tomllib.loads(a[index+1]))
+    if arg == '--config':
+        for key, value in tomllib.loads(a[index+1]).items():
+            if isinstance(value, dict): overrides.setdefault(key, {}).update(value)
+            else: overrides[key] = value
 assert type(overrides['project_doc_max_bytes']) is int
 assert overrides['project_doc_max_bytes'] == 0
 assert overrides['agents']['enabled'] is False
@@ -798,7 +759,8 @@ with (home/'trace').open('a') as f: f.write(json.dumps({'pid':os.getpid(),'cwd':
 if (home/'hang').exists(): time.sleep(60)
 for e in __EVENTS__: print(json.dumps(e),flush=True)
 if (home/'bad-exit').exists(): sys.exit(1)
-"#.replace("__EVENTS__", &serde_json::to_string(&events()).unwrap());
+"#
+        .replace("__EVENTS__", &serde_json::to_string(&events()).unwrap());
         std::fs::write(&executable, script).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         let service = Arc::new(CodexService::new(CodexServiceConfig {

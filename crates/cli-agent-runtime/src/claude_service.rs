@@ -185,7 +185,6 @@ fn process_config(
         .with_environment(&config.environment)
         .with_stderr_ring_lines(8)
         .with_env("CLAUDE_CONFIG_DIR", config_dir.to_string_lossy())
-        .with_env("CLAUDE_CODE_SIMPLE", "1")
         .with_env_removed("CLAUDECODE");
     spawn.args = [
         "-p",
@@ -197,17 +196,12 @@ fn process_config(
         "",
         "--disallowedTools",
         "*",
-        "--strict-mcp-config",
-        "--mcp-config",
-        "{\"mcpServers\":{}}",
-        "--setting-sources",
-        "",
         "--disable-slash-commands",
         "--no-chrome",
         "--permission-mode",
         "dontAsk",
         "--settings",
-        "{\"disableAllHooks\":true,\"enabledPlugins\":{},\"autoMemoryEnabled\":false}",
+        "{\"disableAllHooks\":true,\"autoMemoryEnabled\":false}",
         "--model",
         &request.model,
         "--system-prompt",
@@ -518,7 +512,7 @@ mod tests {
         std::fs::write(&executable, r#"#!/usr/bin/env python3
 import json, os, pathlib, sys, time
 home = pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])
-assert os.environ['CLAUDE_CODE_SIMPLE'] == '1'
+assert 'CLAUDE_CODE_SIMPLE' not in os.environ
 args = sys.argv[1:]
 kind = 'version' if args == ['--version'] else 'print'
 with (home / 'trace').open('a') as out:
@@ -526,13 +520,13 @@ with (home / 'trace').open('a') as out:
 if kind == 'version':
     raise AssertionError('print service must not gate on CLI release')
 assert args[0] == '-p'
-for flag in ['--no-session-persistence','--strict-mcp-config','--disable-slash-commands','--no-chrome']:
+for flag in ['--no-session-persistence','--disable-slash-commands','--no-chrome']:
     assert flag in args
 for flag in ['--resume','--continue','--fork-session','--session-id','--fallback-model','--bare']:
     assert flag not in args
-for flag, expected in [('--tools',''),('--disallowedTools','*'),('--setting-sources',''),('--effort','high'),('--model','claude-sonnet-4-6'),('--system-prompt','service instructions')]:
+for flag, expected in [('--tools',''),('--disallowedTools','*'),('--effort','high'),('--model','claude-sonnet-4-6'),('--system-prompt','service instructions')]:
     assert args[args.index(flag)+1] == expected
-assert json.loads(args[args.index('--mcp-config')+1]) == {'mcpServers':{}}
+assert all(flag not in args for flag in ['--mcp-config','--strict-mcp-config','--setting-sources='])
 assert json.loads(args[args.index('--settings')+1])['disableAllHooks'] is True
 assert os.environ['CLAUDE_CODE_MAX_OUTPUT_TOKENS'] == '1024'
 assert sys.stdin.read() == 'fixture portion'

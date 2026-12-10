@@ -370,6 +370,18 @@ impl ModelCatalog {
         self.models.get(&provider)?.get(id)
     }
 
+    /// Resolve an opaque external model ID only when the source is explicit or unique.
+    pub fn external_model(&self, id: &str) -> Option<&CatalogModel> {
+        if let Some((provider, model)) = id.split_once('/')
+            && let Some(entry) = self.model(provider, model)
+        {
+            return Some(entry);
+        }
+        let mut matches = self.models.values().filter_map(|entries| entries.get(id));
+        let entry = matches.next()?;
+        matches.next().is_none().then_some(entry)
+    }
+
     /// Overlay display text only, for models already admitted by discovery.
     pub(crate) fn enrich_picker_text(&self, provider: &str, models: &mut [ProviderModelInfo]) {
         let Some(entries) = self.models.get(&catalog_provider(provider)) else {
@@ -809,6 +821,20 @@ mod tests {
             catalog.limits("openai", "gpt-5.4").context_origin,
             OriginKind::Override
         );
+    }
+
+    #[test]
+    fn external_catalog_lookup_requires_an_exact_unambiguous_source() {
+        let catalog = fixture_catalog();
+        assert_eq!(
+            catalog
+                .external_model("anthropic/claude-opus-4-6")
+                .unwrap()
+                .provider,
+            "anthropic"
+        );
+        assert!(catalog.external_model("claude-opus-4-6").is_none());
+        assert!(catalog.external_model("not-in-catalog").is_none());
     }
 
     fn fixture_catalog() -> ModelCatalog {
