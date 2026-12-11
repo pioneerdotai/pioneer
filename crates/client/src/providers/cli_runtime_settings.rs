@@ -37,6 +37,8 @@ pub struct CLIRuntimeProviderDraft {
     #[serde(default)]
     pub nickname: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub enabled_automatically: bool,
     pub binary_path: String,
     pub home_path: String,
     pub shadow_home_path: String,
@@ -86,6 +88,7 @@ impl CLIRuntimeProviderDraft {
             nickname: id.clone(),
             id,
             enabled: true,
+            enabled_automatically: true,
             binary_path: defaults.binary_path.to_owned(),
             home_path: if kind == CLIAgentRuntimeKind::Acp {
                 String::new()
@@ -111,6 +114,7 @@ impl CLIRuntimeProviderDraft {
                 instance.nickname.clone()
             },
             enabled: instance.enabled,
+            enabled_automatically: instance.enabled_automatically,
             binary_path: instance.binary_path.clone(),
             home_path: instance.home_path.clone(),
             shadow_home_path: instance.shadow_home_path.clone().unwrap_or_default(),
@@ -140,6 +144,7 @@ impl CLIRuntimeProviderDraft {
             ),
             nickname: format!("{source_nickname}_copy"),
             enabled: instance.enabled,
+            enabled_automatically: instance.enabled_automatically,
             binary_path: instance.binary_path.clone(),
             home_path: instance.home_path.clone(),
             shadow_home_path: instance.shadow_home_path.clone().unwrap_or_default(),
@@ -190,6 +195,7 @@ pub fn plan_cli_runtime_provider_enabled_update(
     for instance in &mut instances {
         if instance.id == runtime_id {
             instance.enabled = enabled;
+            instance.enabled_automatically = false;
             found = true;
             break;
         }
@@ -369,6 +375,7 @@ fn cli_runtime_provider_instance_from_draft(
     }
 
     Ok(GatewayCliRuntimeInstanceSettings {
+        enabled_automatically: draft.enabled_automatically,
         compaction_model: Some(compaction_model),
         id,
         kind: draft.kind,
@@ -701,6 +708,7 @@ mod tests {
 
     fn codex_instance(id: &str, display_name: &str) -> GatewayCliRuntimeInstanceSettings {
         GatewayCliRuntimeInstanceSettings {
+            enabled_automatically: false,
             compaction_model: None,
             id: id.to_owned(),
             kind: CLIAgentRuntimeKind::Codex,
@@ -870,6 +878,7 @@ mod tests {
         let draft =
             CLIRuntimeProviderDraft::create_for_kind(Some(&current), CLIAgentRuntimeKind::Claude);
 
+        assert!(draft.enabled_automatically);
         assert_eq!(draft.kind, CLIAgentRuntimeKind::Claude);
         assert_eq!(draft.id, "claude");
         assert_eq!(draft.display_name, "Claude");
@@ -998,7 +1007,9 @@ mod tests {
 
     #[test]
     fn enabled_plan_toggles_runtime_without_touching_other_settings() {
-        let current = snapshot(vec![codex_instance("codex", "Codex CLI")]);
+        let mut automatic = codex_instance("codex", "Codex CLI");
+        automatic.enabled_automatically = true;
+        let current = snapshot(vec![automatic]);
 
         let CLIRuntimeProviderSettingsPlan::Send(plan) =
             plan_cli_runtime_provider_enabled_update(Some(&current), "codex", false)
@@ -1007,6 +1018,7 @@ mod tests {
         };
 
         assert!(!plan.snapshot.cli_runtimes.instances[0].enabled);
+        assert!(!plan.snapshot.cli_runtimes.instances[0].enabled_automatically);
         assert!(
             !plan
                 .update

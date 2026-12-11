@@ -329,6 +329,7 @@ fn cli_probe_failure_cannot_admit_a_disabled_or_deleted_configuration() {
                         Vec::new()
                     } else {
                         vec![pioneer_protocol::GatewayCliRuntimeInstanceSettings {
+                            enabled_automatically: false,
                             compaction_model: None,
                             id: harness.runtime_id.clone(),
                             kind,

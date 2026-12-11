@@ -991,7 +991,9 @@ pub(crate) fn cli_runtime_displayed_runtimes(
             };
             runtime.kind = instance.kind;
             runtime.display_name = instance.display_name.clone();
-            runtime.enabled = instance.enabled;
+            if !instance.enabled_automatically {
+                runtime.enabled = instance.enabled;
+            }
             runtime.binary_path = Some(instance.binary_path.clone());
             runtime.home_path = Some(instance.home_path.clone());
             runtime.shadow_home_path = instance.shadow_home_path.clone();

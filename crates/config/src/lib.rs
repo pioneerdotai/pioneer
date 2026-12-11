@@ -2390,7 +2390,7 @@ fn default_codex_cli_agent_runtime_instance(
         id: "codex".to_owned(),
         kind: GatewayCliAgentRuntimeKindConfig::Codex,
         display_name: "Codex".to_owned(),
-        enabled: defaults.enabled,
+        enabled: defaults.enabled && cli_runtime_binary_installed("codex"),
         binary_path: "codex".to_owned(),
         home_path: "~/.codex".to_owned(),
         shadow_home_path: None,
@@ -2412,7 +2412,7 @@ fn default_claude_cli_agent_runtime_instance(
         id: "claude".to_owned(),
         kind: GatewayCliAgentRuntimeKindConfig::Claude,
         display_name: "Claude".to_owned(),
-        enabled: defaults.enabled,
+        enabled: defaults.enabled && cli_runtime_binary_installed("claude"),
         binary_path: "claude".to_owned(),
         home_path: "~/.claude".to_owned(),
         shadow_home_path: None,
@@ -2434,7 +2434,7 @@ fn default_opencode_cli_agent_runtime_instance(
         id: "opencode".to_owned(),
         kind: GatewayCliAgentRuntimeKindConfig::OpenCode,
         display_name: "OpenCode".to_owned(),
-        enabled: defaults.enabled,
+        enabled: defaults.enabled && cli_runtime_binary_installed("opencode"),
         binary_path: "opencode".to_owned(),
         home_path: "~/.config/opencode".to_owned(),
         shadow_home_path: None,
@@ -2458,7 +2458,7 @@ fn default_acp_cli_agent_runtime_instance(
         id: settings.id,
         kind: GatewayCliAgentRuntimeKindConfig::Acp,
         display_name: settings.display_name,
-        enabled: defaults.enabled && settings.enabled,
+        enabled: defaults.enabled && cli_runtime_binary_installed(&settings.binary_path),
         binary_path: settings.binary_path,
         home_path: settings.home_path,
         shadow_home_path: None,
@@ -2489,6 +2489,11 @@ fn default_cli_agent_runtime_instances(
     .collect()
 }
 
+/// Check the executable visible to the Gateway without launching the provider.
+pub fn cli_runtime_binary_installed(binary: &str) -> bool {
+    which::which(binary).is_ok()
+}
+
 fn effective_cli_agent_runtime_instance(
     instance: &GatewayCliAgentRuntimeInstanceConfig,
     defaults: &GatewayCliAgentRuntimeConfig,
@@ -2508,15 +2513,15 @@ fn effective_cli_agent_runtime_instance(
             (adapter.binary(), adapter.default_home())
         }
     };
+    let binary_path = instance.binary_path.as_deref().unwrap_or(default_binary);
     EffectiveGatewayCliAgentRuntimeInstanceConfig {
         id: instance.id.clone(),
         kind: instance.kind,
         display_name,
-        enabled: instance.enabled.unwrap_or(true),
-        binary_path: instance
-            .binary_path
-            .clone()
-            .unwrap_or_else(|| default_binary.to_owned()),
+        enabled: instance
+            .enabled
+            .unwrap_or_else(|| cli_runtime_binary_installed(binary_path)),
+        binary_path: binary_path.to_owned(),
         home_path: instance
             .home_path
             .clone()
@@ -4260,7 +4265,10 @@ request_timeout_ms = 60000
         assert_eq!(instances[0].id, "codex");
         assert_eq!(instances[0].kind, GatewayCliAgentRuntimeKindConfig::Codex);
         assert_eq!(instances[0].display_name, "Codex");
-        assert!(instances[0].enabled);
+        assert_eq!(
+            instances[0].enabled,
+            super::cli_runtime_binary_installed("codex")
+        );
         assert_eq!(instances[0].binary_path, "codex");
         assert_eq!(instances[0].home_path, "~/.codex");
         assert_eq!(instances[0].startup_probe_timeout_ms, 15_000);
@@ -4268,7 +4276,10 @@ request_timeout_ms = 60000
         assert_eq!(instances[1].id, "claude");
         assert_eq!(instances[1].kind, GatewayCliAgentRuntimeKindConfig::Claude);
         assert_eq!(instances[1].display_name, "Claude");
-        assert!(instances[1].enabled);
+        assert_eq!(
+            instances[1].enabled,
+            super::cli_runtime_binary_installed("claude")
+        );
         assert_eq!(instances[1].binary_path, "claude");
         assert_eq!(instances[1].home_path, "~/.claude");
         assert_eq!(instances[1].startup_probe_timeout_ms, 15_000);
@@ -4402,7 +4413,10 @@ request_timeout_ms = 0
         assert_eq!(instances[4].id, "opencode");
         assert_eq!(instances[0].id, "codex_personal");
         assert_eq!(instances[0].display_name, "Codex Personal");
-        assert!(instances[0].enabled);
+        assert_eq!(
+            instances[0].enabled,
+            super::cli_runtime_binary_installed("codex")
+        );
         assert_eq!(instances[0].request_timeout_ms, 90_000);
 
         assert_eq!(instances[1].id, "codex_work");

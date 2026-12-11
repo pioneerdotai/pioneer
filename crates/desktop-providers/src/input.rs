@@ -118,6 +118,7 @@ impl ProviderInput {
     pub(crate) fn set_cli_runtime_draft_enabled(&mut self, enabled: bool) {
         if let Some(draft) = &mut self.draft {
             draft.enabled = enabled;
+            draft.enabled_automatically = false;
         }
     }
     pub(crate) fn clear_cli_runtime_draft(&mut self) {

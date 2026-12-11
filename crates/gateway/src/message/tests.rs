@@ -2825,6 +2825,7 @@ async fn setup_cli_runtime_skill_preflight_harness_with_workspace(
     settings
         .set_cli_runtime_settings_for_tests(pioneer_protocol::GatewayCliRuntimeSettings {
             instances: vec![pioneer_protocol::GatewayCliRuntimeInstanceSettings {
+                enabled_automatically: false,
                 compaction_model: None,
                 id: runtime_id.clone(),
                 kind: runtime_kind,

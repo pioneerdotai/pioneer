@@ -1174,6 +1174,10 @@
         "enabled": {
           "type": "boolean"
         },
+        "enabled_automatically": {
+          "type": "boolean",
+          "default": false
+        },
         "home_path": {
           "type": "string"
         },

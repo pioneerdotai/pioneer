@@ -411,7 +411,8 @@ struct GatewayCliRuntimeInstanceSettingsOverride {
     display_name: String,
     #[serde(default)]
     nickname: String,
-    enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
     binary_path: String,
     home_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -918,7 +919,20 @@ impl GatewaySettings {
                     overrides.push((instance.id.clone(), selection));
                 }
             }
-            let cli_runtimes = GatewayCliRuntimeSettingsOverride::from_protocol(cli_runtimes)?;
+            let mut cli_runtimes = GatewayCliRuntimeSettingsOverride::from_protocol(cli_runtimes)?;
+            // A full-list save from a stale settings page can carry an automatic
+            // row after another client has already made an explicit choice.
+            if let Some(stored) = &self.cli_runtimes {
+                for row in &mut cli_runtimes.instances {
+                    if row.enabled.is_none() {
+                        row.enabled = stored
+                            .instances
+                            .iter()
+                            .find(|entry| entry.id == row.id && entry.kind == row.kind)
+                            .and_then(|entry| entry.enabled);
+                    }
+                }
+            }
             if !overrides.is_empty() {
                 let workspace_id = normalized_workspace_id
                     .as_deref()
@@ -1206,7 +1220,7 @@ impl GatewaySettings {
                     runtimes.instances.iter().any(|instance| {
                         instance.id == expected.id
                             && instance.kind == expected.kind
-                            && instance.enabled == expected.enabled
+                            && (instance.enabled.is_none() || instance.enabled == expected.enabled)
                             && instance.binary_path == expected.binary_path
                             && instance.home_path == expected.home_path
                             && instance.shadow_home_path.is_none()
@@ -1220,7 +1234,9 @@ impl GatewaySettings {
         {
             return false;
         }
-        runtimes.instances.push(default_instance.clone());
+        let mut instance = default_instance.clone();
+        instance.enabled = None;
+        runtimes.instances.push(instance);
         self.migrated = true;
         true
     }
@@ -1240,7 +1256,7 @@ impl GatewaySettings {
                 kind: GatewayCliAgentRuntimeKindConfig::Claude,
                 display_name: "Claude CLI".to_owned(),
                 nickname: "claude".to_owned(),
-                enabled: true,
+                enabled: None,
                 binary_path: "claude".to_owned(),
                 home_path: "~/.claude".to_owned(),
                 shadow_home_path: None,
@@ -1259,7 +1275,7 @@ fn cli_runtime_settings_look_like_legacy_default_codex_only(
 
     instance.id == "codex"
         && instance.kind == GatewayCliAgentRuntimeKindConfig::Codex
-        && instance.enabled
+        && instance.enabled != Some(false)
         && instance.binary_path == "codex"
         && instance.home_path == "~/.codex"
         && instance.shadow_home_path.is_none()
@@ -2129,7 +2145,7 @@ impl GatewayCliRuntimeSettingsOverride {
                 kind: cli_runtime_kind_from_protocol(instance.kind)?,
                 display_name,
                 nickname,
-                enabled: instance.enabled,
+                enabled: (!instance.enabled_automatically).then_some(instance.enabled),
                 binary_path,
                 home_path,
                 shadow_home_path,
@@ -2163,7 +2179,7 @@ impl GatewayCliRuntimeSettingsOverride {
                         id: instance.id.clone(),
                         kind: instance.kind,
                         display_name: Some(instance.display_name.clone()),
-                        enabled: Some(instance.enabled),
+                        enabled: instance.enabled,
                         binary_path: Some(instance.binary_path.clone()),
                         home_path: Some(instance.home_path.clone()),
                         shadow_home_path: instance.shadow_home_path.clone(),
@@ -2198,6 +2214,12 @@ fn cli_runtime_settings_from_gateway_config(
             .map(|instance| {
                 let instance_id = instance.id.clone();
                 pioneer_protocol::GatewayCliRuntimeInstanceSettings {
+                    enabled_automatically: config
+                        .cli_agent_runtimes
+                        .instances
+                        .get(&instance_id)
+                        .and_then(|raw| raw.enabled)
+                        .is_none(),
                     compaction_model: None,
                     id: instance_id.clone(),
                     kind: cli_runtime_kind_to_protocol(instance.kind),
@@ -2511,7 +2533,7 @@ pub fn load_or_create_gateway_settings(
         memory: None,
         thread_episodic: None,
         workspaces: BTreeMap::new(),
-        cli_runtimes: Some(GatewayCliRuntimeSettingsOverride::default_supported()?),
+        cli_runtimes: None,
         remote_access: GatewayRemoteAccessSettingsOverride::default(),
         voice_input: GatewayVoiceInputSettingsOverride::default(),
         migrated: false,
@@ -2702,11 +2724,7 @@ mod tests {
         assert!(!content.contains("[memory]"));
         assert!(!content.contains("[thread_episodic]"));
         assert!(!content.contains("[voice_input]"));
-        assert!(content.contains("[[cli_runtimes.instances]]"));
-        assert!(content.contains("id = \"codex\""));
-        assert!(content.contains("display_name = \"Codex\""));
-        assert!(content.contains("display_name = \"Claude\""));
-        assert!(content.contains("enabled = true"));
+        assert!(!content.contains("cli_runtimes"));
 
         let _ = fs::remove_dir_all(temp_dir);
     }
@@ -4427,6 +4445,7 @@ backend = "keystore"
                 cli_runtimes: Some(pioneer_protocol::GatewayCliRuntimeSettings {
                     instances: vec![
                         pioneer_protocol::GatewayCliRuntimeInstanceSettings {
+                            enabled_automatically: false,
                             compaction_model: None,
                             id: "Codex Personal".to_owned(),
                             kind: pioneer_protocol::CLIAgentRuntimeKind::Codex,
@@ -4438,6 +4457,7 @@ backend = "keystore"
                             shadow_home_path: None,
                         },
                         pioneer_protocol::GatewayCliRuntimeInstanceSettings {
+                            enabled_automatically: false,
                             compaction_model: None,
                             id: "codex_work".to_owned(),
                             kind: pioneer_protocol::CLIAgentRuntimeKind::Codex,
@@ -4530,19 +4550,93 @@ backend = "keystore"
         let snapshot = settings.snapshot(&config);
         assert_eq!(snapshot.cli_runtimes.instances.len(), 6);
         assert_eq!(snapshot.cli_runtimes.instances[0].id, "codex");
-        assert!(snapshot.cli_runtimes.instances[0].enabled);
         assert_eq!(snapshot.cli_runtimes.instances[1].id, "claude");
-        assert!(snapshot.cli_runtimes.instances[1].enabled);
-
         let applied = settings.apply_to_gateway_config(config);
         let instances = applied.effective_cli_agent_runtime_instances();
-        assert_eq!(instances.len(), 6);
-        assert_eq!(instances[0].id, "codex");
-        assert!(instances[0].enabled);
-        assert_eq!(instances[1].id, "claude");
-        assert!(instances[1].enabled);
-        assert_eq!(instances[2].id, "opencode");
-        assert!(instances[2].enabled);
+        assert_eq!(instances.len(), snapshot.cli_runtimes.instances.len());
+        for (row, instance) in snapshot.cli_runtimes.instances.iter().zip(instances) {
+            assert!(row.enabled_automatically);
+            assert_eq!(row.id, instance.id);
+            assert_eq!(
+                row.enabled,
+                pioneer_config::cli_runtime_binary_installed(&instance.binary_path)
+            );
+            assert_eq!(row.enabled, instance.enabled);
+        }
+    }
+
+    #[test]
+    fn installation_controls_automatic_providers_and_preserves_explicit_switches() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.toml");
+        let binary = temp
+            .path()
+            .join(format!("agent{}", std::env::consts::EXE_SUFFIX));
+        let config = gateway_config_with_keepawake(false);
+        let mut settings = load_or_create_gateway_settings(&path, 1, "settings.toml").unwrap();
+        let mut runtimes = settings.effective_cli_runtime_settings(&config);
+        for row in &mut runtimes.instances {
+            row.binary_path = binary.to_str().unwrap().to_owned();
+        }
+        let update = |rows| pioneer_protocol::GatewaySettingsUpdate {
+            cli_runtimes: Some(rows),
+            ..Default::default()
+        };
+        settings
+            .apply_protocol_update(update(runtimes.clone()))
+            .unwrap();
+        let read = |settings: &super::GatewaySettings| {
+            settings.effective_cli_runtime_settings(&config).instances
+        };
+        assert!(
+            read(&settings)
+                .iter()
+                .all(|row| !row.enabled && row.enabled_automatically)
+        );
+
+        // Use the same synthetic executable for all built-in CLI and ACP providers.
+        let install = || {
+            fs::write(&binary, b"fixture").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        install();
+        assert!(
+            read(&settings)
+                .iter()
+                .all(|row| row.enabled && row.enabled_automatically)
+        );
+        let stale = runtimes.clone();
+        for (row, enabled) in runtimes.instances.iter_mut().zip([false, true]) {
+            row.enabled_automatically = false;
+            row.enabled = enabled;
+        }
+        let off = runtimes.instances[0].id.clone();
+        let on = runtimes.instances[1].id.clone();
+        settings.apply_protocol_update(update(runtimes)).unwrap();
+        settings.apply_protocol_update(update(stale)).unwrap();
+        save_gateway_settings(&path, &settings).unwrap();
+        let settings = load_or_create_gateway_settings(&path, 1, "settings.toml").unwrap();
+        fs::remove_file(&binary).unwrap();
+        for installed in [false, true] {
+            if installed {
+                install();
+            }
+            for row in read(&settings) {
+                assert_eq!(row.enabled_automatically, row.id != off && row.id != on);
+                assert_eq!(
+                    row.enabled,
+                    if row.enabled_automatically {
+                        installed
+                    } else {
+                        row.id == on
+                    }
+                );
+            }
+        }
     }
 
     #[test]
@@ -4655,7 +4749,11 @@ home_path = "~/.codex"
                 .any(|i| i.id == "opencode")
         );
         assert_eq!(claude.display_name, "Claude CLI");
-        assert!(claude.enabled);
+        assert!(claude.enabled_automatically);
+        assert_eq!(
+            claude.enabled,
+            pioneer_config::cli_runtime_binary_installed("claude")
+        );
 
         let content = fs::read_to_string(&path).expect("read migrated settings");
         assert!(content.contains("id = \"codex\""));
@@ -4710,7 +4808,7 @@ home_path = "~/.codex"
             effective
                 .instances
                 .iter()
-                .any(|instance| instance.id == "antigravity" && instance.enabled)
+                .any(|instance| instance.id == "antigravity" && instance.enabled_automatically)
         );
 
         migrated.apply_protocol_update(update()).unwrap();
@@ -4786,6 +4884,7 @@ backend = "keystore"
                 cli_runtimes: Some(pioneer_protocol::GatewayCliRuntimeSettings {
                     instances: vec![
                         pioneer_protocol::GatewayCliRuntimeInstanceSettings {
+                            enabled_automatically: false,
                             compaction_model: None,
                             id: "codex_one".to_owned(),
                             kind: pioneer_protocol::CLIAgentRuntimeKind::Codex,
@@ -4797,6 +4896,7 @@ backend = "keystore"
                             shadow_home_path: None,
                         },
                         pioneer_protocol::GatewayCliRuntimeInstanceSettings {
+                            enabled_automatically: false,
                             compaction_model: None,
                             id: "codex_two".to_owned(),
                             kind: pioneer_protocol::CLIAgentRuntimeKind::Codex,
@@ -4819,6 +4919,7 @@ backend = "keystore"
                 cli_runtimes: Some(pioneer_protocol::GatewayCliRuntimeSettings {
                     instances: vec![
                         pioneer_protocol::GatewayCliRuntimeInstanceSettings {
+                            enabled_automatically: false,
                             compaction_model: None,
                             id: "codex_one".to_owned(),
                             kind: pioneer_protocol::CLIAgentRuntimeKind::Codex,
@@ -4830,6 +4931,7 @@ backend = "keystore"
                             shadow_home_path: None,
                         },
                         pioneer_protocol::GatewayCliRuntimeInstanceSettings {
+                            enabled_automatically: false,
                             compaction_model: None,
                             id: "codex_two".to_owned(),
                             kind: pioneer_protocol::CLIAgentRuntimeKind::Codex,
@@ -4851,6 +4953,7 @@ backend = "keystore"
             .apply_protocol_update(pioneer_protocol::GatewaySettingsUpdate {
                 cli_runtimes: Some(pioneer_protocol::GatewayCliRuntimeSettings {
                     instances: vec![pioneer_protocol::GatewayCliRuntimeInstanceSettings {
+                        enabled_automatically: false,
                         compaction_model: None,
                         id: "codex_bad".to_owned(),
                         kind: pioneer_protocol::CLIAgentRuntimeKind::Codex,
@@ -5107,12 +5210,13 @@ stderr_ring_lines = 73
             before
         );
         let previous = settings.clone();
-        runtimes
+        let codex = runtimes
             .instances
             .iter_mut()
-            .find(|instance| instance.id == "codex")
-            .unwrap()
-            .enabled = false;
+            .find(|row| row.id == "codex")
+            .unwrap();
+        codex.enabled_automatically = false;
+        codex.enabled = false;
         settings
             .apply_protocol_update(pioneer_protocol::GatewaySettingsUpdate {
                 cli_runtimes: Some(runtimes),
@@ -5578,7 +5682,7 @@ mod opencode_migration_tests {
             let mut custom = defaults.clone();
             match case {
                 0 => custom.instances.clear(),
-                1 => custom.instances[0].enabled = false,
+                1 => custom.instances[0].enabled = Some(false),
                 2 => custom.instances[0].nickname = "work".into(),
                 3 => custom.instances[1].home_path = "~/custom-claude".into(),
                 _ => custom.instances[1] = defaults.instances[0].clone(),

@@ -613,6 +613,7 @@ impl AcpAgent {
             Self::Cursor => "Cursor",
         };
         GatewayCliRuntimeInstanceSettings {
+            enabled_automatically: false,
             compaction_model: None,
             id: id.into(),
             nickname: id.into(),
@@ -656,6 +657,9 @@ pub struct GatewayCliRuntimeInstanceSettings {
     #[serde(default)]
     pub nickname: String,
     pub enabled: bool,
+    /// Follow executable availability on the Gateway until the user toggles this provider.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enabled_automatically: bool,
     pub binary_path: String,
     pub home_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -665,6 +669,7 @@ pub struct GatewayCliRuntimeInstanceSettings {
 impl GatewayCliRuntimeInstanceSettings {
     pub fn default_codex() -> Self {
         Self {
+            enabled_automatically: false,
             compaction_model: None,
             id: "codex".to_owned(),
             kind: CLIAgentRuntimeKind::Codex,
@@ -679,6 +684,7 @@ impl GatewayCliRuntimeInstanceSettings {
 
     pub fn default_claude() -> Self {
         Self {
+            enabled_automatically: false,
             compaction_model: None,
             id: "claude".to_owned(),
             kind: CLIAgentRuntimeKind::Claude,
@@ -693,6 +699,7 @@ impl GatewayCliRuntimeInstanceSettings {
 
     pub fn default_opencode() -> Self {
         Self {
+            enabled_automatically: false,
             compaction_model: None,
             id: "opencode".to_owned(),
             kind: CLIAgentRuntimeKind::OpenCode,
@@ -1194,6 +1201,7 @@ mod tests {
             },
             cli_runtimes: GatewayCliRuntimeSettings {
                 instances: vec![GatewayCliRuntimeInstanceSettings {
+                    enabled_automatically: false,
                     compaction_model: None,
                     id: "codex_work".to_owned(),
                     kind: CLIAgentRuntimeKind::Codex,
@@ -1230,6 +1238,7 @@ mod tests {
             }),
             cli_runtimes: Some(GatewayCliRuntimeSettings {
                 instances: vec![GatewayCliRuntimeInstanceSettings {
+                    enabled_automatically: false,
                     compaction_model: None,
                     id: "codex_personal".to_owned(),
                     kind: CLIAgentRuntimeKind::Codex,

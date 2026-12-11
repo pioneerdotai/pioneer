@@ -366,7 +366,7 @@ impl ProviderCatalogView {
             state.set_value(draft.shadow_home_path.clone(), window, cx);
             state
         });
-        let enabled_state = Rc::new(Cell::new(draft.enabled));
+        let enabled_state = Rc::new(Cell::new((draft.enabled, draft.enabled_automatically)));
         let initial_focus_input = id_input_state.clone();
         let field_error: Rc<RefCell<Option<CLIRuntimeProviderDialogFieldError>>> =
             Rc::new(RefCell::new(None));
@@ -434,7 +434,7 @@ impl ProviderCatalogView {
                     CLIRuntimeProviderDraftField::ShadowHomePath,
                     shadow_home_input_state.read(cx).value().to_string(),
                 );
-                draft.enabled = enabled_state.get();
+                (draft.enabled, draft.enabled_automatically) = enabled_state.get();
                 draft.compaction_model = compaction_model.borrow().clone();
 
                 let mut result = Err(CLIRuntimeProviderSettingsRejection::MissingSettings);
@@ -649,12 +649,12 @@ impl ProviderCatalogView {
                                     Switch::new(SharedString::from(format!(
                                         "{namespace}:cli-runtime-provider-dialog-enabled"
                                     )))
-                                    .checked(enabled_state.get())
+                                    .checked(enabled_state.get().0)
                                     .on_click({
                                         let enabled_state = enabled_state.clone();
                                         let desktop_entity = desktop_entity.clone();
                                         move |enabled, _, cx| {
-                                            enabled_state.set(*enabled);
+                                            enabled_state.set((*enabled, false));
                                             let _ = desktop_entity.update(cx, |view, cx| {
                                                 view.providers
                                                     .set_cli_runtime_draft_enabled(*enabled);

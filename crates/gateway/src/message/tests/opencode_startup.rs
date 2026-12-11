@@ -21,6 +21,7 @@ fn opencode_readiness_publishes_first_probe_catalog_without_second_process() {
             settings
                 .set_cli_runtime_settings_for_tests(pioneer_protocol::GatewayCliRuntimeSettings {
                     instances: vec![pioneer_protocol::GatewayCliRuntimeInstanceSettings {
+                        enabled_automatically: false,
                         id: "opencode".into(),
                         kind: CLIAgentRuntimeKind::OpenCode,
                         display_name: "Fixture".into(),
