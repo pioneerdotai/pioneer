@@ -1,6 +1,75 @@
 use super::*;
 
 #[tokio::test]
+async fn accepted_terminal_with_more_than_one_page_of_attempts_recovers_after_restart() {
+    pioneer_postgres_test::with_database(async |fixture| {
+        let (store, _, _) =
+            postgres_store_with_started_turn(fixture, "ws_pages", "thr_pages", "turn_pages").await;
+        let now = utc_now().timestamp();
+        for index in 0..65 {
+            store
+                .materialize_item_started(
+                    ItemStartedNotification {
+                        workspace_id: "ws_pages".into(),
+                        thread_id: "thr_pages".into(),
+                        turn_id: "turn_pages".into(),
+                        item: safe_web_fetch_item(&format!("call_{index}")),
+                    },
+                    now,
+                )
+                .await?;
+        }
+        let (_, mut turn) = store.get_turn("thr_pages", "turn_pages").await?.unwrap();
+        turn.status = TurnStatus::Interrupted;
+        let terminal = CanonicalTurnEventPayload::TurnFailed(TurnFailedNotification {
+            workspace_id: "ws_pages".into(),
+            thread_id: "thr_pages".into(),
+            turn,
+        });
+        store
+            .materialize_native_agent_turn_event(terminal, now, None)
+            .await
+            .expect_err("the remaining page must defer terminal publication");
+        let stream = store
+            .get_turn_event_projection_stream_state("turn_pages")
+            .await?
+            .unwrap();
+        assert_eq!(stream.health, TurnProjectionStreamHealth::Healthy);
+        assert!(stream.terminal_projection_pending);
+        let resumed = CrudStore::new(store.database_connection()).with_maintenance_access();
+        let replay = resumed
+            .replay_due_turn_event_projections(now + 2, 64)
+            .await?;
+        assert_eq!(replay.projected, 1);
+        assert_eq!(
+            resumed
+                .get_turn("thr_pages", "turn_pages")
+                .await?
+                .unwrap()
+                .1
+                .status,
+            TurnStatus::Interrupted
+        );
+        let stream = resumed
+            .get_turn_event_projection_stream_state("turn_pages")
+            .await?
+            .unwrap();
+        assert!(!stream.terminal_projection_pending);
+        assert_eq!(
+            pioneer_entity::turn_item_attempt::Entity::find()
+                .filter(pioneer_entity::turn_item_attempt::Column::TurnId.eq("turn_pages"))
+                .filter(pioneer_entity::turn_item_attempt::Column::Status.eq("interrupted"))
+                .count(fixture.connection())
+                .await?,
+            65
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn terminal_projection_reprepares_after_predecessor_opens_attempt() {
     pioneer_postgres_test::with_database(async |fixture| {
         use crate::store::events::event_preparation::TurnEventProjectionContext;

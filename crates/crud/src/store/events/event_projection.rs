@@ -103,6 +103,7 @@ pub fn turn_event_was_appended_before_error(error: &anyhow::Error) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnEventProjectionOutcome {
     Projected,
+    TerminalAttemptsRemaining,
     DeferredByPredecessor,
 }
 
@@ -748,6 +749,21 @@ impl CrudStore {
             return Ok(TurnEventProjectionOutcome::DeferredByPredecessor);
         }
 
+        if projection.terminal_running_attempts.has_more {
+            // The canonical event is already durable and is the next stream sequence.
+            // Releasing this exact claim in the same transaction fences stale workers
+            // and leaves the head pending on crash. The final batch advances the watermark.
+            let released = event_projection::release_claim_as_pending(
+                &transaction, &appended_event.id, &claim_token, projected_at, projected_at
+            ).await?;
+            anyhow::ensure!(released, "terminal projection claim changed before attempt cleanup");
+            turn_item_attempt::apply_terminal_attempt_batch(
+                &transaction, projection.terminal_running_attempts.attempts,
+            ).await?;
+            transaction.commit().await?;
+            return Ok(TurnEventProjectionOutcome::TerminalAttemptsRemaining);
+        }
+
         let timeline_item = projection.timeline_item.take();
         let superseded_observation = cli_mcp_observation_is_superseded(
             &transaction,
@@ -894,7 +910,11 @@ impl CrudStore {
         }
         .await;
         if let Ok(outcome) = &result {
-            let changed = matches!(outcome, TurnEventProjectionOutcome::Projected);
+            let changed = matches!(
+                outcome,
+                TurnEventProjectionOutcome::Projected
+                    | TurnEventProjectionOutcome::TerminalAttemptsRemaining
+            );
             cleanup_change
                 .complete(&self.connection, changed, &cleanup_turns)
                 .await;

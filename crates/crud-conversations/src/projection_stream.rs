@@ -76,6 +76,7 @@ pub struct TurnProjectionStreamStateRecord {
     /// Authoritative highest contiguous projected event sequence for this Turn.
     pub projected_through_sequence: i64,
     pub health: TurnProjectionStreamHealth,
+    pub terminal_projection_pending: bool,
     pub blocking_event_id: Option<String>,
     pub last_error: Option<String>,
     pub quarantined_at_unix: Option<i64>,
@@ -103,6 +104,13 @@ pub async fn get_turn_event_projection_stream_state<C: ConnectionTrait>(
         thread_id: state.thread_id,
         turn_id: state.turn_id,
         projected_through_sequence: state.projected_through_sequence,
+        terminal_projection_pending: state
+            .accepted_terminal_sequence
+            .is_some_and(|sequence| sequence > state.projected_through_sequence)
+            && matches!(
+                state.accepted_terminal_event_type.as_deref(),
+                Some("turn/failed" | "turn/completed")
+            ),
         health,
         blocking_event_id: state.blocking_event_id,
         last_error: state.last_error,

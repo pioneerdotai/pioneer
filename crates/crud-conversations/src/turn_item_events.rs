@@ -337,29 +337,55 @@ pub async fn latest_agent_diff_raw_payload_for_item(
     turn_id: &str,
     item_id: &str,
 ) -> Result<Option<String>> {
-    let rows = turn_event_reads::list_events_for_turn(db, thread_id, turn_id, None, None).await?;
-    let mut latest_payload = None;
+    use pioneer_entity::{compaction_event_revision as revision, turn_event};
+    use pioneer_protocol::constants::events::{ITEM_COMPLETED, ITEM_UPDATED};
+    use sea_orm::sea_query::{Expr, ExprTrait};
+    use sea_orm::{Condition, QueryTrait};
 
-    for row in rows {
-        let payload = serde_json::from_value::<TurnEventPayload>(
-            row.payload.context("missing turn event payload")?,
+    // Current rows carry the item identity at acceptance. Older/imported rows
+    // may lack current metadata: examine only those candidates, newest first.
+    let known_items = revision::Entity::find()
+        .select_only()
+        .column(revision::Column::SourceId)
+        .filter(revision::Column::TurnId.eq(turn_id))
+        .filter(revision::Column::Present.eq(1))
+        .filter(
+            Expr::col(revision::Column::ProjectionRevision)
+                .eq(Expr::col(revision::Column::Revision)),
         )
-        .with_context(|| format!("failed to decode turn_event payload `{}`", row.id))?;
-        let item = match payload {
-            TurnEventPayload::ItemCompleted(notification) => notification.item,
-            TurnEventPayload::ItemUpdated(notification) => notification.item,
-            _ => continue,
-        };
-        if item.item_id() != item_id || !is_agent_diff_updated_item(&item) {
-            continue;
+        .filter(revision::Column::ItemId.is_not_null());
+    let matching = known_items
+        .clone()
+        .filter(revision::Column::ItemId.eq(item_id));
+    let candidates = turn_event::Entity::find()
+        .filter(turn_event::Column::ThreadId.eq(thread_id))
+        .filter(turn_event::Column::TurnId.eq(turn_id))
+        .filter(turn_event::Column::EventType.is_in([ITEM_COMPLETED, ITEM_UPDATED]))
+        .filter(
+            Condition::any()
+                .add(turn_event::Column::Id.in_subquery(matching.into_query()))
+                .add(turn_event::Column::Id.not_in_subquery(known_items.into_query())),
+        )
+        .order_by_desc(turn_event::Column::Sequence);
+    let mut before = None;
+    loop {
+        let mut query = candidates.clone().limit(1);
+        if let Some(sequence) = before {
+            query = query.filter(turn_event::Column::Sequence.lt(sequence));
         }
-        latest_payload = Some(
-            serde_json::to_string(&item)
-                .context("failed to serialize raw agent diff turn item payload")?,
-        );
+        let Some(row) = turn_payload::events(db, query).await?.pop() else {
+            return Ok(None);
+        };
+        before = Some(row.sequence);
+        let item = match turn_event_reads::appended_event_from_model(row)?.payload {
+            TurnEventPayload::ItemCompleted(event) => event.item,
+            TurnEventPayload::ItemUpdated(event) => event.item,
+            _ => anyhow::bail!("unexpected event in agent diff item index"),
+        };
+        if item.item_id() == item_id && is_agent_diff_updated_item(&item) {
+            return Ok(Some(serde_json::to_string(&item)?));
+        }
     }
-
-    Ok(latest_payload)
 }
 
 fn append_agent_diff_snapshot_turn_item_events(
