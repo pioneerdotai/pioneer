@@ -18,14 +18,6 @@ const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const CONFIG_READ_ORIGINS_PER_MANAGED_TOOL: usize = 2;
 const CONFIG_READ_NON_TOOL_ORIGIN_RESERVE: usize = 512;
 
-const ISOLATION_FEATURE_NAMES: &[&str] = &[
-    "apps",
-    "enable_mcp_apps",
-    "plugins",
-    "remote_plugin",
-    "skill_mcp_dependency_install",
-];
-
 /// Provider-transformed identity used by both the exact Codex config and its
 /// semantic restart decision. It deliberately contains no upstream MCP
 /// address, command, environment, header, or credential.
@@ -155,7 +147,6 @@ impl Error for CodexManagedMcpConfigError {}
 #[derive(Serialize)]
 struct CodexManagedConfigDocument {
     personality: &'static str,
-    features: BTreeMap<&'static str, bool>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     mcp_servers: BTreeMap<&'static str, CodexManagedStdioServer>,
 }
@@ -182,7 +173,6 @@ struct CodexSemanticRestartIdentity<'a> {
     config_contract_version: u32,
     synthetic_server_name: &'static str,
     required: bool,
-    isolation_features_disabled: &'static [&'static str],
     overlay_policy_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_timeout_secs: Option<u64>,
@@ -268,11 +258,6 @@ pub fn serialize_codex_managed_mcp_config(
         // before thread/resume. Pinning its own default keeps the exact staged
         // artifact immutable without changing the effective model policy.
         personality: CODEX_DEFAULT_PERSONALITY,
-        features: ISOLATION_FEATURE_NAMES
-            .iter()
-            .copied()
-            .map(|name| (name, false))
-            .collect(),
         mcp_servers,
     };
     let config_toml = toml::to_string(&document)
@@ -466,7 +451,6 @@ fn semantic_restart_fingerprint_from_validated(
         config_contract_version: CONFIG_CONTRACT_VERSION,
         synthetic_server_name: SYNTHETIC_SERVER_NAME,
         required: !input.tools.is_empty(),
-        isolation_features_disabled: ISOLATION_FEATURE_NAMES,
         overlay_policy_version: input.overlay_policy_version,
         tool_timeout_secs: input.tool_timeout_secs,
         canonical_manifest_hash: input.canonical_manifest_hash.as_str(),
@@ -550,23 +534,11 @@ fn validate_serialized_config(
         .ok_or(CodexManagedMcpConfigError::InvalidSerializedConfig)?;
     if root
         .keys()
-        .any(|key| key != "personality" && key != "features" && key != "mcp_servers")
+        .any(|key| key != "personality" && key != "mcp_servers")
         || root.get("personality").and_then(toml::Value::as_str) != Some(CODEX_DEFAULT_PERSONALITY)
     {
         return Err(CodexManagedMcpConfigError::InvalidSerializedConfig);
     }
-    let features = root
-        .get("features")
-        .and_then(toml::Value::as_table)
-        .ok_or(CodexManagedMcpConfigError::InvalidSerializedConfig)?;
-    if features.len() != ISOLATION_FEATURE_NAMES.len()
-        || ISOLATION_FEATURE_NAMES
-            .iter()
-            .any(|name| features.get(*name).and_then(toml::Value::as_bool) != Some(false))
-    {
-        return Err(CodexManagedMcpConfigError::InvalidSerializedConfig);
-    }
-
     let Some(servers) = root.get("mcp_servers") else {
         return if enabled_tools.is_empty() {
             Ok(())

@@ -188,15 +188,25 @@ pub async fn run_claude_mcp_deterministic_conformance() -> Result<ClaudeMcpDeter
         &exact_descriptor,
         &launch_a.preflight.allowed_tool_names,
     )?;
+    let wire_name = exact_descriptor
+        .server_name
+        .as_deref()
+        .context("missing Claude bridge name")?;
     let expected_exact_args = std::iter::once("--allowedTools".to_owned())
-        .chain(launch_a.preflight.allowed_tool_names.clone())
+        .chain(
+            launch_a
+                .preflight
+                .allowed_tool_names
+                .iter()
+                .map(|name| name.replacen("mcp__pioneer__", &format!("mcp__{wire_name}__"), 1)),
+        )
         .collect::<Vec<_>>();
     let strict_managed_config_isolated =
         exact_document["mcpServers"]
             .as_object()
             .is_some_and(|servers| {
                 servers.len() == 1
-                    && servers.contains_key("pioneer")
+                    && servers.contains_key(wire_name)
                     && !servers.contains_key("unmanaged_pioneer_sentinel")
             })
             && empty_document == json!({"mcpServers": {}})

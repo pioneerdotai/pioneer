@@ -629,17 +629,24 @@ impl MessageProcessor {
         .await;
     }
 
-    /// Cache-only view shared with identity model discovery. This never probes
-    /// or starts a CLI process; the Gateway readiness owner supplies the data.
+    /// Enumeration is cache-only. A selected model can request its session controls.
     pub(crate) async fn cli_launch_models_catalog(
         &self,
         workspace_id: &str,
         runtime_id: &str,
+        selected_model: Option<&str>,
     ) -> anyhow::Result<Vec<pioneer_protocol::RuntimeModelInfo>> {
-        let snapshot = self
-            .cli_runtime_probe_snapshot(workspace_id, runtime_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("CLI model catalog is unavailable"))?;
+        let snapshot = match selected_model {
+            Some(model) => {
+                self.cli_selected_model_snapshot(workspace_id, runtime_id, model)
+                    .await?
+            }
+            None => {
+                self.cli_runtime_probe_snapshot(workspace_id, runtime_id)
+                    .await?
+            }
+        }
+        .ok_or_else(|| anyhow::anyhow!("CLI model catalog is unavailable"))?;
         if !cli_runtime_ready_for_model_discovery(&snapshot.summary) {
             anyhow::bail!("CLI model catalog is unavailable");
         }
@@ -681,10 +688,24 @@ impl MessageProcessor {
             return;
         }
 
-        let runtime_snapshot = match self
-            .cli_runtime_probe_snapshot(workspace_id.as_str(), params.runtime_id.as_str())
-            .await
-        {
+        let snapshot = match params.model_id.as_deref().filter(|model| {
+            crate::authorization::AuthorizationService::new().cli_model_allowed(
+                request_context.principal().kind,
+                request_context.principal().role_key.as_ref(),
+                &params.runtime_id,
+                model,
+            )
+        }) {
+            Some(model) => {
+                self.cli_selected_model_snapshot(&workspace_id, &params.runtime_id, model)
+                    .await
+            }
+            None => {
+                self.cli_runtime_probe_snapshot(&workspace_id, &params.runtime_id)
+                    .await
+            }
+        };
+        let runtime_snapshot = match snapshot {
             Ok(Some(snapshot)) => snapshot,
             Ok(None) => {
                 self.send_unknown_cli_runtime_error(
@@ -724,9 +745,6 @@ impl MessageProcessor {
             return;
         }
 
-        // Model discovery is part of the Gateway-owned readiness probe. This
-        // endpoint must remain a cache read so any number of clients share the
-        // same bounded process/network work.
         let (mut model_list, refreshed_at_unix_ms) = match runtime_snapshot.models {
             Some(snapshot) => (snapshot.result, Some(snapshot.refreshed_at_unix_ms)),
             None => (
@@ -2653,13 +2671,24 @@ impl MessageProcessor {
             .await;
             return;
         }
-        if let Some(permission_profile) = current_permission_profile.as_ref()
-            && let Err(error) = validate_cli_runtime_pending_resolution_against_permission_profile(
-                &pending,
-                &resolution,
-                permission_profile,
-            )
-        {
+        let permission_ceiling = match current_permission_profile.as_ref() {
+            Some(permission_profile) => {
+                validate_cli_runtime_pending_resolution_against_permission_profile(
+                    &pending,
+                    &resolution,
+                    permission_profile,
+                )
+            }
+            None if pending.runtime_kind == "acp"
+                && matches!(*resolution, CLIRuntimeRequestResolution::Approved) =>
+            {
+                Err(anyhow::anyhow!(
+                    "ACP approval requires an active turn permission ceiling"
+                ))
+            }
+            None => Ok(()),
+        };
+        if let Err(error) = permission_ceiling {
             self.send_error(
                 connection_id,
                 cli_runtime_public_error(
@@ -6193,7 +6222,8 @@ impl MessageProcessor {
             }
         }
         let key = instance.key();
-        let native_turn_id = cli_runtime_native_turn_id_for_event(&event);
+        let native_turn_id = cli_runtime_native_turn_id_for_event(&event).map(str::to_owned);
+        let native_turn_id = native_turn_id.as_deref();
         let native_turn_id_label = native_turn_id.unwrap_or("<none>");
         let native_thread_id = cli_runtime_native_thread_id_for_event(&event);
         let event_label = cli_runtime_event_log_label(&event);
@@ -6316,6 +6346,17 @@ impl MessageProcessor {
                     "failed to rehydrate native terminal Turn lifecycle");
                 return false;
             }
+        }
+        if turn_binding.runtime_kind == "acp"
+            && let Err(error) = crate::cli_runtime::acp_history::persist(
+                &self.crud_store,
+                &turn_binding,
+                &mut event,
+            )
+            .await
+        {
+            warn!(turn_id = %turn_binding.turn_id, %error, "could not persist ACP file report");
+            return false;
         }
         if turn_binding.runtime_kind == "codex"
             && !self
@@ -7533,9 +7574,12 @@ impl MessageProcessor {
         &self,
         instance: &CliSessionInstanceId,
         binding: &pioneer_crud::CliRuntimeTurnBindingRecord,
-        event: RuntimeEvent,
+        mut event: RuntimeEvent,
         turn_transition: Option<&Arc<tokio::sync::OwnedMutexGuard<()>>>,
     ) -> anyhow::Result<()> {
+        if binding.runtime_kind == "acp" {
+            crate::cli_runtime::acp_history::persist(&self.crud_store, binding, &mut event).await?;
+        }
         if binding.runtime_kind == "codex"
             && !self.persist_codex_history_event(binding, &event).await
         {
@@ -8473,14 +8517,26 @@ impl MessageProcessor {
         store: &CrudStore,
         binding: &pioneer_crud::CliRuntimeTurnBindingRecord,
     ) -> anyhow::Result<bool> {
-        if binding.runtime_kind != "opencode" || binding.native_turn_id.is_none() {
+        let Some(native_turn_id) = binding.native_turn_id.as_deref() else {
+            return Ok(false);
+        };
+        if !CrudStore::supports_task_initial_cli_deferred(&binding.runtime_kind) {
             return Ok(false);
         }
-        let attached = self
-            .cli_runtime_terminal_session(binding)
-            .await
-            .is_some_and(|handle| handle.session().is_usable());
-        if attached {
+        let observation_available = match self.cli_runtime_terminal_session(binding).await {
+            Some(handle) if handle.session().is_usable() => true,
+            // ACP can retain the exact terminal snapshot after its transport
+            // closes. The durable handoff receipt still gates observation.
+            Some(handle) if binding.runtime_kind == "acp" => handle
+                .session()
+                .load_turn_snapshot(&binding.native_thread_id, native_turn_id)
+                .await?
+                .is_some_and(|snapshot| {
+                    snapshot.status != CLIAgentRuntimeObservedTurnStatus::InProgress
+                }),
+            _ => false,
+        };
+        if observation_available {
             store
                 .task_owns_initial_cli_handoff(&binding.thread_id, &binding.turn_id)
                 .await
@@ -12098,6 +12154,9 @@ impl MessageProcessor {
                         CLIRuntimeRequestKind::Other => return Ok(()),
                     }
                 }
+                Some(GatewayCliAgentRuntimeKindConfig::Acp) => {
+                    acp_request_response_from_resolution(request, resolution)?
+                }
                 Some(GatewayCliAgentRuntimeKindConfig::OpenCode) => {
                     opencode_request_response_from_resolution(request, resolution)?
                 }
@@ -12546,6 +12605,7 @@ impl MessageProcessor {
             GatewayCliAgentRuntimeKindConfig::Codex => CLIAgentRuntimeKind::Codex,
             GatewayCliAgentRuntimeKindConfig::Claude => CLIAgentRuntimeKind::Claude,
             GatewayCliAgentRuntimeKindConfig::OpenCode => CLIAgentRuntimeKind::OpenCode,
+            GatewayCliAgentRuntimeKindConfig::Acp => CLIAgentRuntimeKind::Acp,
         }) {
             return readiness;
         }
@@ -12573,6 +12633,15 @@ impl MessageProcessor {
                 )
                 .await
             }
+            GatewayCliAgentRuntimeKindConfig::Acp => {
+                crate::cli_runtime::acp_provider::mcp_readiness(
+                    instance,
+                    provider_version,
+                    max_tools,
+                    max_schema_bytes,
+                )
+                .await
+            }
             GatewayCliAgentRuntimeKindConfig::OpenCode => {
                 crate::cli_runtime::mcp::readiness::opencode_mcp_readiness_for_instance(
                     instance,
@@ -12595,6 +12664,7 @@ impl MessageProcessor {
             GatewayCliAgentRuntimeKindConfig::Codex => GatewayCliRuntimeKind::Codex,
             GatewayCliAgentRuntimeKindConfig::Claude => GatewayCliRuntimeKind::Claude,
             GatewayCliAgentRuntimeKindConfig::OpenCode => GatewayCliRuntimeKind::OpenCode,
+            GatewayCliAgentRuntimeKindConfig::Acp => GatewayCliRuntimeKind::Acp,
         };
         let proxy_stage = refresh_trace.map(|trace| {
             trace.runtime_stage(GatewayProviderWarmupStage::RuntimeProxyLoad, runtime_kind)
@@ -12709,6 +12779,43 @@ impl MessageProcessor {
                 summary.diagnostics.extend(readiness.diagnostics.clone());
                 (summary, readiness)
             }
+            GatewayCliAgentRuntimeKindConfig::Acp => {
+                let probe = crate::cli_runtime::acp_provider::probe(
+                    &instance,
+                    &crate::cli_runtime::config::proxy_env(proxy_url.as_deref()),
+                )
+                .await;
+                let mut readiness = self
+                    .cli_runtime_mcp_readiness_for_instance(
+                        &instance,
+                        probe.version.as_deref(),
+                        proxy_url.as_deref(),
+                    )
+                    .await;
+                if probe.status != RuntimeStatus::Ready {
+                    readiness.supported = false;
+                    readiness.diagnostics.push(RuntimeDiagnostic {
+                        level: RuntimeDiagnosticLevel::Warning,
+                        code: "cli_runtime.mcp.acp_session_unavailable".into(),
+                        message:
+                            "The configured ACP agent must be ready before connecting managed MCP"
+                                .into(),
+                    });
+                }
+                models = Some(runtime_model_list_from_acp_probe(&probe));
+                let mut summary = summary;
+                summary.status = probe.status;
+                summary.account = probe.account;
+                summary.version = probe.version;
+                summary.capabilities = cli_runtime_capabilities_for_kind_with_policy(
+                    instance.kind,
+                    CliRuntimeCapabilityPolicy::from_readiness(true, Some(&readiness)),
+                );
+                // ACP continuation is limited to the owning live connection.
+                summary.capabilities.supports_resume = false;
+                summary.diagnostics.extend(readiness.diagnostics.clone());
+                (summary, readiness)
+            }
             GatewayCliAgentRuntimeKindConfig::OpenCode => {
                 let account_stage = refresh_trace.map(|trace| {
                     trace.runtime_stage(
@@ -12784,6 +12891,7 @@ impl MessageProcessor {
             GatewayCliAgentRuntimeKindConfig::Codex => GatewayCliRuntimeKind::Codex,
             GatewayCliAgentRuntimeKindConfig::Claude => GatewayCliRuntimeKind::Claude,
             GatewayCliAgentRuntimeKindConfig::OpenCode => GatewayCliRuntimeKind::OpenCode,
+            GatewayCliAgentRuntimeKindConfig::Acp => GatewayCliRuntimeKind::Acp,
         };
         let model_stage = trace.map(|trace| {
             trace.runtime_stage(GatewayProviderWarmupStage::RuntimeModelsLoad, runtime_kind)
@@ -12800,6 +12908,13 @@ impl MessageProcessor {
                 ClaudeProbe::model_list(
                     claude_account_probe_config_from_instance_with_proxy(instance, proxy_url),
                     &instance.custom_models,
+                )
+                .await,
+            ),
+            GatewayCliAgentRuntimeKindConfig::Acp => runtime_model_list_from_acp_probe(
+                &crate::cli_runtime::acp_provider::probe(
+                    instance,
+                    &crate::cli_runtime::config::proxy_env(proxy_url),
                 )
                 .await,
             ),
@@ -12971,6 +13086,7 @@ fn cli_runtime_thread_binding_from_record(
         "codex" => CLIAgentRuntimeKind::Codex,
         "claude" => CLIAgentRuntimeKind::Claude,
         "opencode" => CLIAgentRuntimeKind::OpenCode,
+        "acp" => CLIAgentRuntimeKind::Acp,
         other => anyhow::bail!("unknown CLI runtime kind `{other}`"),
     };
 
@@ -13133,6 +13249,7 @@ fn cli_runtime_default_display_order(runtime_id: &str) -> usize {
         "codex" => 0,
         "claude" => 1,
         "opencode" => 2,
+        "acp" => 3,
         _ => usize::MAX,
     }
 }
@@ -13192,7 +13309,7 @@ pub(super) fn cli_runtime_summary_from_instance(
 ///
 /// Configuration mutations use this transition before a replacement probe is
 /// scheduled. Keeping the static catalog fields lets clients render a stable
-/// provider row, while clearing account/version/MCP evidence ensures a stale
+/// provider row, while clearing live account and capability evidence ensures a stale
 /// `ready` result can never authorize a new turn during reconciliation.
 pub(super) fn cli_runtime_initializing_summary(mut summary: RuntimeSummary) -> RuntimeSummary {
     let capability_policy = CliRuntimeCapabilityPolicy::phase_zero(true);
@@ -13201,6 +13318,9 @@ pub(super) fn cli_runtime_initializing_summary(mut summary: RuntimeSummary) -> R
     summary.models_refreshed_at_unix_ms = None;
     summary.recent_stderr.clear();
     summary.capabilities.supports_mcp_tools = capability_policy.supports_mcp_tools();
+    if summary.kind == CLIAgentRuntimeKind::Acp {
+        summary.capabilities.supports_resume = false;
+    }
 
     if summary.enabled {
         let (mcp_code, mcp_message) = capability_policy.mcp_diagnostic();
@@ -13230,6 +13350,7 @@ fn cli_runtime_kind_from_config(kind: GatewayCliAgentRuntimeKindConfig) -> CLIAg
         GatewayCliAgentRuntimeKindConfig::Codex => CLIAgentRuntimeKind::Codex,
         GatewayCliAgentRuntimeKindConfig::Claude => CLIAgentRuntimeKind::Claude,
         GatewayCliAgentRuntimeKindConfig::OpenCode => CLIAgentRuntimeKind::OpenCode,
+        GatewayCliAgentRuntimeKindConfig::Acp => CLIAgentRuntimeKind::Acp,
     }
 }
 
@@ -13238,6 +13359,7 @@ fn cli_runtime_protocol_kind_label(kind: CLIAgentRuntimeKind) -> &'static str {
         CLIAgentRuntimeKind::Codex => "codex",
         CLIAgentRuntimeKind::Claude => "claude",
         CLIAgentRuntimeKind::OpenCode => "opencode",
+        CLIAgentRuntimeKind::Acp => "acp",
     }
 }
 
@@ -13252,6 +13374,7 @@ fn cli_runtime_kind_config_from_stored_kind(
         "codex" => Some(GatewayCliAgentRuntimeKindConfig::Codex),
         "claude" => Some(GatewayCliAgentRuntimeKindConfig::Claude),
         "opencode" => Some(GatewayCliAgentRuntimeKindConfig::OpenCode),
+        "acp" => Some(GatewayCliAgentRuntimeKindConfig::Acp),
         _ => None,
     }
 }
@@ -13315,6 +13438,17 @@ fn cli_runtime_capabilities_for_kind_with_policy(
             supports_thread_archive: false,
             supports_auth_management: false,
             supports_generated_schema_probe: false,
+        },
+        GatewayCliAgentRuntimeKindConfig::Acp => RuntimeCapabilities {
+            supports_skills: capability_policy.supports_skills(),
+            supports_mcp_tools: capability_policy.supports_mcp_tools(),
+            supports_threads: true,
+            supports_interrupt: true,
+            supports_approvals: true,
+            supports_file_change_approvals: true,
+            supports_command_approvals: true,
+            supports_model_list: true,
+            ..Default::default()
         },
         GatewayCliAgentRuntimeKindConfig::OpenCode => RuntimeCapabilities {
             supports_skills: capability_policy.supports_skills(),
@@ -13575,6 +13709,25 @@ pub(super) struct RuntimeModelListResult {
     pub(super) error_message: Option<String>,
 }
 
+impl RuntimeModelListResult {
+    /// OpenCode returns provider/model IDs. Codex and Claude have a fixed catalog source.
+    fn with_catalog_text(mut self, fixed_provider: Option<&str>) -> Self {
+        if let Ok(catalog) = pioneer_provider::catalog::model_catalog() {
+            for model in &mut self.models {
+                let id = model.id.as_str();
+                let (provider, catalog_id) = match fixed_provider {
+                    Some(provider) => (provider, id),
+                    None => id.split_once('/').unwrap_or(("opencode", id)),
+                };
+                if let Some(entry) = catalog.model(provider, catalog_id) {
+                    entry.apply_picker_text(id, &mut model.name, &mut model.description);
+                }
+            }
+        }
+        self
+    }
+}
+
 fn runtime_model_list_from_codex_probe(
     probe: CodexModelListProbeSnapshot,
     custom_models: &[String],
@@ -13611,6 +13764,7 @@ fn runtime_model_list_from_codex_probe(
         diagnostics,
         error_message,
     }
+    .with_catalog_text(Some("openai-codex"))
 }
 
 fn runtime_model_list_from_claude_probe(probe: ClaudeModelListSnapshot) -> RuntimeModelListResult {
@@ -13633,6 +13787,17 @@ fn runtime_model_list_from_claude_probe(probe: ClaudeModelListSnapshot) -> Runti
         models,
         diagnostics,
         error_message,
+    }
+    .with_catalog_text(Some("anthropic"))
+}
+
+fn runtime_model_list_from_acp_probe(
+    probe: &crate::cli_runtime::acp_provider::AcpProbe,
+) -> RuntimeModelListResult {
+    RuntimeModelListResult {
+        models: probe.models.clone(),
+        diagnostics: Vec::new(),
+        error_message: probe.error_message(),
     }
 }
 
@@ -13678,6 +13843,7 @@ fn runtime_model_list_from_opencode_probe(
         diagnostics,
         error_message,
     }
+    .with_catalog_text(None)
 }
 
 fn runtime_model_from_codex_model(model: CodexModelSnapshot) -> RuntimeModelInfo {
@@ -14367,6 +14533,10 @@ fn validate_cli_runtime_native_request_resolution(
             let _ = claude_permission_response_from_resolution(record, resolution)?;
             return Ok(());
         }
+        Some(GatewayCliAgentRuntimeKindConfig::Acp) => {
+            let _ = acp_request_response_from_resolution(record, resolution)?;
+            return Ok(());
+        }
         Some(GatewayCliAgentRuntimeKindConfig::OpenCode) => {
             let _ = opencode_request_response_from_resolution(record, resolution)?;
             return Ok(());
@@ -14461,6 +14631,29 @@ fn validate_cli_runtime_pending_resolution_against_permission_profile(
     resolution: &CLIRuntimeRequestResolution,
     permission_profile: &pioneer_protocol::TurnPermissionProfileSnapshot,
 ) -> anyhow::Result<()> {
+    if request.runtime_kind == "acp" {
+        if matches!(resolution, CLIRuntimeRequestResolution::ApprovedForSession) {
+            anyhow::bail!("ACP permission decisions are scoped to the current action");
+        }
+        if matches!(resolution, CLIRuntimeRequestResolution::Approved) {
+            let policy = &permission_profile.effective_policy;
+            for capability in acp_approval_capabilities(request)? {
+                let behavior = match *capability {
+                    "file_read" => policy.file_read,
+                    "file_write" => policy.file_write,
+                    "shell_command" => policy.shell_command,
+                    "network" => policy.network,
+                    "mcp_read" => policy.mcp_read,
+                    _ => unreachable!("ACP approval capability mapping"),
+                };
+                anyhow::ensure!(
+                    behavior != pioneer_protocol::PermissionBehavior::Deny,
+                    "current `{capability}` permission is deny"
+                );
+            }
+        }
+        return Ok(());
+    }
     let request_kind = cli_runtime_request_kind_from_stored(request.request_kind.as_str());
     validate_cli_runtime_resolution_against_permission_profile(
         request_kind,
@@ -14703,6 +14896,65 @@ fn claude_permission_response_from_resolution(
     };
     let should_interrupt = matches!(resolution, CLIRuntimeRequestResolution::Cancelled);
     Ok((response, should_interrupt))
+}
+
+fn acp_approval_capabilities(
+    record: &CliRuntimePendingRequestRecord,
+) -> anyhow::Result<&'static [&'static str]> {
+    let request = cli_runtime_pending_request_from_record(record);
+    let kind = request
+        .payload
+        .as_ref()
+        .and_then(|payload| payload["acpToolKind"].as_str());
+    // ACP ToolKind is coarse. Search can inspect either local or external data,
+    // so an approval needs every matching read ceiling. Opaque operations
+    // remain deniable even when the agent supplies an allow-once option.
+    Ok(match (record.request_kind.as_str(), kind) {
+        ("command_approval", Some("execute")) => &["shell_command"],
+        ("file_change_approval", Some("edit" | "delete")) => &["file_write"],
+        ("file_change_approval", Some("move")) => &["file_read", "file_write"],
+        ("permission_approval", Some("read")) => &["file_read", "mcp_read"],
+        ("permission_approval", Some("search")) => &["file_read", "network", "mcp_read"],
+        ("permission_approval", Some("fetch")) => &["network", "mcp_read"],
+        _ => anyhow::bail!("ACP tool kind cannot be mapped to the current permission ceiling"),
+    })
+}
+
+fn acp_request_response_from_resolution(
+    record: &CliRuntimePendingRequestRecord,
+    resolution: &CLIRuntimeRequestResolution,
+) -> anyhow::Result<(JsonValue, bool)> {
+    let request = cli_runtime_pending_request_from_record(record);
+    let cancelled = || json!({"outcome":{"outcome":"cancelled"}});
+    let option = |kind: &str| {
+        request
+            .payload
+            .as_ref()
+            .and_then(|payload| payload["options"].as_array())
+            .into_iter()
+            .flatten()
+            .find(|option| option["kind"] == kind)
+            .and_then(|option| option["optionId"].as_str())
+            .filter(|id| !id.is_empty())
+            .map(|id| json!({"outcome":{"outcome":"selected","optionId":id}}))
+    };
+    Ok(match resolution {
+        CLIRuntimeRequestResolution::Approved => {
+            acp_approval_capabilities(record)?;
+            (
+                option("allow_once").context("ACP request has no one-time approval option")?,
+                false,
+            )
+        }
+        CLIRuntimeRequestResolution::Denied { .. } => {
+            (option("reject_once").unwrap_or_else(cancelled), false)
+        }
+        CLIRuntimeRequestResolution::Cancelled => (cancelled(), true),
+        CLIRuntimeRequestResolution::Expired | CLIRuntimeRequestResolution::Error { .. } => {
+            (cancelled(), false)
+        }
+        _ => anyhow::bail!("ACP permission decisions are scoped to the current action"),
+    })
 }
 
 fn opencode_request_response_from_resolution(
@@ -15330,6 +15582,131 @@ mod tests {
             mode: pioneer_protocol::TurnPermissionMode::Supervised,
             source: pioneer_protocol::TurnPermissionProfileSource::TaskPermissionCap,
             effective_policy: pioneer_protocol::ToolPermissionPolicySnapshot::all(behavior),
+        }
+    }
+
+    #[test]
+    fn acp_permission_response_uses_the_gateway_ceiling_and_one_time_option() {
+        use pioneer_cli_agent_runtime::event::RuntimeRequestOpened;
+        let now = chrono::Utc::now().fixed_offset();
+        let record = |kind| {
+            let event = RuntimeRequestOpened {
+                native_request_id: "acp_callback".into(),
+                native_request_id_json: Some(json!("acp_callback")),
+                request_kind: "permission_approval".into(),
+                native_thread_id: Some("session".into()),
+                native_turn_id: Some("turn".into()),
+                native_item_id: Some("tool".into()),
+                payload_redacted: Some(json!({
+                    "acpToolKind": kind, "nativeRequestIdJson":"acp_callback",
+                    "options":[{"kind":"allow_once","optionId":"allow"}, {"kind":"reject_once","optionId":"reject"}],
+                })),
+                native: None,
+            };
+            let pending = cli_runtime_pending_request_from_runtime_event(
+                &event,
+                CLIRuntimeRequestKind::PermissionApproval,
+            );
+            CliRuntimePendingRequestRecord {
+                request_id: "request".into(),
+                runtime_id: "acp".into(),
+                runtime_kind: "acp".into(),
+                workspace_id: "workspace".into(),
+                thread_id: "thread".into(),
+                turn_id: Some("turn".into()),
+                native_thread_id: event.native_thread_id,
+                native_turn_id: event.native_turn_id,
+                native_item_id: event.native_item_id,
+                request_kind: event.request_kind,
+                payload_json: serde_json::to_string(&pending).unwrap(),
+                status: pioneer_crud::CliRuntimePendingRequestStatus::Pending,
+                authorization_binding: None,
+                response_json: None,
+                responding_principal_id: None,
+                responding_session_id: None,
+                response_authorization_revision: None,
+                delivery_attempts: 0,
+                delivery_error: None,
+                response_contains_secret: false,
+                created_at: now,
+                updated_at: now,
+                resolved_at: None,
+            }
+        };
+        let approve = CLIRuntimeRequestResolution::Approved;
+        let mut profile = permission_profile_with(pioneer_protocol::PermissionBehavior::Ask);
+        for class in ["read", "search", "fetch"] {
+            let record = record(class);
+            validate_cli_runtime_native_request_resolution(&record, &approve).unwrap();
+            validate_cli_runtime_pending_resolution_against_permission_profile(
+                &record, &approve, &profile,
+            )
+            .unwrap();
+            assert_eq!(
+                acp_request_response_from_resolution(&record, &approve).unwrap(),
+                (
+                    json!({"outcome":{"outcome":"selected","optionId":"allow"}}),
+                    false
+                )
+            );
+            assert_eq!(
+                cli_runtime_native_request_id_json_from_record(&record).unwrap(),
+                json!("acp_callback")
+            );
+        }
+        profile.effective_policy.network = pioneer_protocol::PermissionBehavior::Deny;
+        for kind in ["search", "fetch"] {
+            assert!(
+                validate_cli_runtime_pending_resolution_against_permission_profile(
+                    &record(kind),
+                    &approve,
+                    &profile
+                )
+                .is_err()
+            );
+        }
+        profile.effective_policy.file_read = pioneer_protocol::PermissionBehavior::Deny;
+        assert!(
+            validate_cli_runtime_pending_resolution_against_permission_profile(
+                &record("read"),
+                &approve,
+                &profile
+            )
+            .is_err()
+        );
+        let opaque = record("other");
+        assert!(validate_cli_runtime_native_request_resolution(&opaque, &approve).is_err());
+        assert!(
+            validate_cli_runtime_native_request_resolution(
+                &opaque,
+                &CLIRuntimeRequestResolution::ApprovedForSession
+            )
+            .is_err()
+        );
+        for (resolution, expected) in [
+            (
+                CLIRuntimeRequestResolution::Denied { reason: None },
+                (
+                    json!({"outcome":{"outcome":"selected","optionId":"reject"}}),
+                    false,
+                ),
+            ),
+            (
+                CLIRuntimeRequestResolution::Cancelled,
+                (json!({"outcome":{"outcome":"cancelled"}}), true),
+            ),
+        ] {
+            validate_cli_runtime_native_request_resolution(&opaque, &resolution).unwrap();
+            validate_cli_runtime_pending_resolution_against_permission_profile(
+                &opaque,
+                &resolution,
+                &profile,
+            )
+            .unwrap();
+            assert_eq!(
+                acp_request_response_from_resolution(&opaque, &resolution).unwrap(),
+                expected
+            );
         }
     }
 

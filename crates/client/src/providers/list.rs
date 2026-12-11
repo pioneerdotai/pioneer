@@ -5,8 +5,8 @@ use super::catalog;
 use pioneer_protocol::RuntimeStatus;
 use pioneer_protocol::{
     AgentExecutionBackend, CLIAgentRuntimeKind, CLIRuntimeListModelsParams,
-    CLIRuntimeListModelsResponse, CLIRuntimeListParams, ProviderListModelsParams,
-    ProviderListModelsResponse, ProviderListParams, ProviderListResponse,
+    CLIRuntimeListModelsResponse, CLIRuntimeListParams, ModelSelectionTransport,
+    ProviderListModelsParams, ProviderListModelsResponse, ProviderListParams, ProviderListResponse,
     ProviderModelCapabilities, ProviderModelInfo, ProviderModelLimits,
     ProviderModelReasoningCapabilities, ProviderSummary, ReasoningCapabilitySource,
     RuntimeModelInfo, RuntimeSummary,
@@ -165,11 +165,22 @@ pub struct ProviderModelSelectorState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProviderModelSelectorMode {
     Chat,
+    Compaction,
     /// Chat models used outside the Native turn/compaction execution pipeline.
     AuxiliaryChat,
     SelfImprovement,
     Embeddings,
     Transcription,
+}
+
+impl ProviderModelSelectorMode {
+    pub(crate) fn has_cli_runtimes(self) -> bool {
+        matches!(self, Self::Chat | Self::Compaction | Self::AuxiliaryChat)
+    }
+
+    fn has_native_chat_options(self) -> bool {
+        matches!(self, Self::Chat | Self::Compaction)
+    }
 }
 
 impl ProviderModelSelectorState {
@@ -178,7 +189,7 @@ impl ProviderModelSelectorState {
         &self,
         selected: Option<&pioneer_protocol::NativeServiceModeSelection>,
     ) -> bool {
-        if !matches!(self.mode, ProviderModelSelectorMode::Chat)
+        if !self.mode.has_native_chat_options()
             || self
                 .selected_provider()
                 .and_then(runtime_id_from_cli_runtime_provider_key)
@@ -210,7 +221,7 @@ impl ProviderModelSelectorState {
         &self,
         selected: Option<&pioneer_protocol::NativeServiceModeSelection>,
     ) -> Vec<super::presentation::ServiceModeRow> {
-        if !matches!(self.mode, ProviderModelSelectorMode::Chat)
+        if !self.mode.has_native_chat_options()
             || self
                 .selected_provider()
                 .and_then(runtime_id_from_cli_runtime_provider_key)
@@ -242,7 +253,7 @@ impl ProviderModelSelectorState {
         manual: Option<u64>,
         authority: Option<&str>,
     ) -> Vec<super::presentation::ContextWindowRow> {
-        if !matches!(self.mode, ProviderModelSelectorMode::Chat)
+        if !self.mode.has_native_chat_options()
             || self
                 .selected_provider()
                 .and_then(runtime_id_from_cli_runtime_provider_key)
@@ -265,6 +276,15 @@ impl ProviderModelSelectorState {
                 rows
             })
             .unwrap_or_default()
+    }
+
+    pub(crate) fn selected_acp_model(&self) -> Option<&str> {
+        let runtime = runtime_id_from_cli_runtime_provider_key(self.selected_provider()?)?;
+        self.cli_runtimes
+            .iter()
+            .any(|r| r.runtime_id == runtime && r.kind == CLIAgentRuntimeKind::Acp)
+            .then(|| self.selected_model())
+            .flatten()
     }
 
     pub fn cli_runtimes(&self) -> &[RuntimeSummary] {
@@ -307,9 +327,9 @@ impl ProviderModelSelectorState {
             .iter()
             .filter(|provider| provider_is_selectable(provider))
             .filter(|provider| match self.mode {
-                ProviderModelSelectorMode::Chat | ProviderModelSelectorMode::AuxiliaryChat => {
-                    provider.name != "local"
-                }
+                ProviderModelSelectorMode::Chat
+                | ProviderModelSelectorMode::Compaction
+                | ProviderModelSelectorMode::AuxiliaryChat => provider.name != "local",
                 ProviderModelSelectorMode::SelfImprovement => {
                     provider.capabilities.self_improvement
                 }
@@ -327,13 +347,11 @@ impl ProviderModelSelectorState {
             })
             .collect::<Vec<_>>();
 
-        if matches!(
-            self.mode,
-            ProviderModelSelectorMode::Chat | ProviderModelSelectorMode::AuxiliaryChat
-        ) {
+        if self.mode.has_cli_runtimes() {
             rows.extend(
                 self.cli_runtimes
                     .iter()
+                    .filter(|runtime| self.includes_cli_runtime(runtime))
                     .filter_map(cli_runtime_provider_row),
             );
         }
@@ -355,7 +373,7 @@ impl ProviderModelSelectorState {
             .find(|row| row.id == selected)
             .map(|row| row.label)
             .or_else(|| {
-                provider_ready_for_model_selector(Some(selected), self.cli_runtimes.as_slice())
+                self.provider_ready(Some(selected))
                     .then(|| selected.to_owned())
             })
     }
@@ -382,10 +400,7 @@ impl ProviderModelSelectorState {
 
     pub fn mark_providers_loading(&mut self) {
         self.loading_providers = true;
-        self.loading_cli_runtimes = matches!(
-            self.mode,
-            ProviderModelSelectorMode::Chat | ProviderModelSelectorMode::AuxiliaryChat
-        );
+        self.loading_cli_runtimes = self.mode.has_cli_runtimes();
         self.error = None;
     }
 
@@ -440,10 +455,25 @@ impl ProviderModelSelectorState {
         self.loading_cli_runtimes = false;
     }
 
+    fn includes_cli_runtime(&self, runtime: &RuntimeSummary) -> bool {
+        self.mode != ProviderModelSelectorMode::Compaction
+            || ModelSelectionTransport::for_cli_runtime(runtime.kind).supports_compaction()
+    }
+
+    pub(crate) fn provider_ready(&self, provider: Option<&str>) -> bool {
+        let Some(runtime_id) = provider.and_then(runtime_id_from_cli_runtime_provider_key) else {
+            return true;
+        };
+        self.cli_runtimes.iter().any(|runtime| {
+            runtime.runtime_id == runtime_id
+                && self.includes_cli_runtime(runtime)
+                && cli_runtime_visible_in_model_selector(runtime)
+        })
+    }
+
     pub fn preload_selected_provider_models(&mut self) -> Option<String> {
         let provider = self.selected_provider.clone()?;
-        if !provider_ready_for_model_selector(Some(provider.as_str()), self.cli_runtimes.as_slice())
-        {
+        if !self.provider_ready(Some(provider.as_str())) {
             self.models.clear();
             self.loading_models = false;
             return None;
@@ -588,6 +618,7 @@ pub fn cli_runtime_list_models_params(
     CLIRuntimeListModelsParams {
         workspace_id: workspace_id.into(),
         runtime_id: runtime_id.into(),
+        model_id: None,
     }
 }
 
@@ -735,7 +766,38 @@ pub fn provider_list_transcription_models_params(
 mod tests {
 
     #[test]
-    fn service_rows_are_native_chat_only_and_surface_default_reasoning_limit() {
+    fn antigravity_is_available_for_chat_and_compaction() {
+        let antigravity = RuntimeSummary {
+            kind: CLIAgentRuntimeKind::Acp,
+            ..runtime_summary("agy", "Antigravity", RuntimeStatus::Ready)
+        };
+        let codex = runtime_summary("codex", "Codex", RuntimeStatus::Ready);
+        let agy_key = cli_runtime_provider_key("agy");
+        let codex_key = cli_runtime_provider_key("codex");
+        for mode in [
+            ProviderModelSelectorMode::Chat,
+            ProviderModelSelectorMode::Compaction,
+        ] {
+            let mut selector =
+                ProviderModelSelectorState::new_with_mode(Some(agy_key.clone()), None, mode);
+            selector.sync_cli_runtime_snapshot(vec![codex.clone(), antigravity.clone()]);
+            let rows = selector.provider_rows();
+            assert!(rows.iter().any(|row| row.id == codex_key));
+            assert!(rows.iter().any(|row| row.id == agy_key));
+            assert_eq!(
+                selector.preload_selected_provider_models().as_deref(),
+                Some(agy_key.as_str())
+            );
+            selector.set_selected_model("model-a".to_owned());
+            assert_eq!(selector.selected_acp_model(), Some("model-a"));
+            selector.select_provider(codex_key.clone());
+            selector.set_selected_model("model-a".to_owned());
+            assert_eq!(selector.selected_acp_model(), None);
+        }
+    }
+
+    #[test]
+    fn service_rows_preserve_native_options_for_chat_and_compaction() {
         let model: ProviderModelInfo = serde_json::from_value(serde_json::json!({
             "id":"fixture","provider":"bedrock","limits":{},"capabilities":{},"context_authority":"scope-a",
             "service_modes":{"status":"known","modes":{"ultrafast":{"status":"parsed","descriptor":{"id":"ultrafast","label":"Ultrafast","parameters":{"kind":"bedrock_nested_ultrafast"},"source_provider":"amazon-bedrock","source_model":"fixture","source_api":"bedrock-converse-stream"}}}}
@@ -746,6 +808,7 @@ mod tests {
         };
         for mode in [
             ProviderModelSelectorMode::Chat,
+            ProviderModelSelectorMode::Compaction,
             ProviderModelSelectorMode::AuxiliaryChat,
             ProviderModelSelectorMode::Embeddings,
             ProviderModelSelectorMode::Transcription,
@@ -759,11 +822,12 @@ mod tests {
                 provider: "bedrock".into(),
                 models: vec![model.clone()],
             });
-            assert_eq!(
-                !selector.service_rows(Some(&choice)).is_empty(),
-                mode == ProviderModelSelectorMode::Chat
+            let native = matches!(
+                mode,
+                ProviderModelSelectorMode::Chat | ProviderModelSelectorMode::Compaction
             );
-            if mode == ProviderModelSelectorMode::Chat {
+            assert_eq!(!selector.service_rows(Some(&choice)).is_empty(), native);
+            if native {
                 assert!(selector.service_default_reasoning_only(Some(&choice)));
                 let stale = pioneer_protocol::NativeServiceModeSelection {
                     authority: "scope-b".into(),

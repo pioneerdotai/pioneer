@@ -65,6 +65,11 @@ pub(crate) async fn restore_cli_mcp_session_launch(
 ) -> std::result::Result<CliMcpSessionLaunch, CliMcpSessionLaunchRestoreError> {
     let limits = if runtime_kind == CLIAgentRuntimeKind::OpenCode {
         crate::cli_runtime::opencode_mcp::projection_limits(limits)
+    } else if runtime_kind == CLIAgentRuntimeKind::Acp {
+        crate::cli_runtime::acp_mcp::projection_limits(
+            limits,
+            crate::cli_runtime::acp_provider::MCP_TOOL_PREFIX,
+        )
     } else {
         limits
     };
@@ -269,6 +274,54 @@ pub(crate) async fn restore_cli_mcp_session_launch(
             )
             .map_err(invalid)?;
             Ok(CliMcpSessionLaunch::Claude(launch))
+        }
+        CLIAgentRuntimeKind::Acp => {
+            use crate::cli_runtime::acp_mcp::{ADAPTER_KIND, AcpMcpProjection};
+            if metadata.adapter_kind != ADAPTER_KIND {
+                return Err(invalid(anyhow!(
+                    "frozen MCP adapter is not an ACP single-turn adapter"
+                )));
+            }
+            use crate::cli_runtime::acp_provider::{
+                CURSOR_MCP_PREFIX, GROK_MCP_PREFIX, MCP_TOOL_PREFIX,
+            };
+            let prefix = [MCP_TOOL_PREFIX, GROK_MCP_PREFIX, CURSOR_MCP_PREFIX]
+                .into_iter()
+                .find(|prefix| {
+                    bindings.first().is_some_and(|b| {
+                        b.provider_callable_name
+                            .strip_suffix(b.canonical_callable_name.as_str())
+                            == Some(*prefix)
+                    })
+                })
+                .ok_or_else(|| invalid(anyhow!("unknown frozen ACP tool namespace")))?;
+            let launch = AcpMcpProjection::new(
+                projection,
+                metadata.provider_contract_fingerprint.clone(),
+                prefix,
+            )
+            .map_err(invalid)?;
+            let facade = launch.facade(facade_limits).map_err(invalid)?;
+            validate_provider_projection(
+                &launch.canonical.manifest_hash,
+                &launch.contract,
+                &launch.isolation,
+                facade.fingerprint().as_str(),
+                metadata,
+            )
+            .map_err(invalid)?;
+            validate_provider_bindings(
+                bindings.as_slice(),
+                launch.tool_prefix,
+                launch.canonical.tools.iter().map(|tool| {
+                    (
+                        tool.canonical_callable_name.as_str(),
+                        tool.schema_fingerprint.as_str(),
+                    )
+                }),
+            )
+            .map_err(invalid)?;
+            Ok(CliMcpSessionLaunch::Acp(launch))
         }
         CLIAgentRuntimeKind::OpenCode => {
             if metadata.adapter_kind != OPENCODE_MCP_ADAPTER_KIND {

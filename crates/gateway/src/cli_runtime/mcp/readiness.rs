@@ -105,20 +105,18 @@ pub(crate) enum CodexMcpLocalProbeKind {
     UniqueOverlayIsolation,
     SharedStateContinuity,
     RequiredBridgeListBarrier,
-    UnmanagedMcpExcluded,
     UnknownRequestResponse,
     HelperAttachCancellationCleanup,
     NativeEventDecoderFixtures,
 }
 
 impl CodexMcpLocalProbeKind {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::ExactRawToolFiltering,
         Self::ControlledConfigIsolation,
         Self::UniqueOverlayIsolation,
         Self::SharedStateContinuity,
         Self::RequiredBridgeListBarrier,
-        Self::UnmanagedMcpExcluded,
         Self::UnknownRequestResponse,
         Self::HelperAttachCancellationCleanup,
         Self::NativeEventDecoderFixtures,
@@ -145,10 +143,6 @@ impl CodexMcpLocalProbeKind {
             Self::RequiredBridgeListBarrier => (
                 "cli_runtime.mcp.codex_required_list_failed",
                 "Codex required MCP list barrier self-probe failed",
-            ),
-            Self::UnmanagedMcpExcluded => (
-                "cli_runtime.mcp.strict_isolation_failed",
-                "Unmanaged Codex MCP exclusion self-probe failed",
             ),
             Self::UnknownRequestResponse => (
                 "cli_runtime.mcp.codex_unknown_request_failed",
@@ -339,15 +333,7 @@ pub(crate) fn evaluate_codex_mcp_readiness(
         supported,
         injection: CliMcpInjectionKind::CodexManagedStdioMcp,
         projection_update: CliMcpProjectionUpdateKind::CodexRestartAppServerResumeThread,
-        strict_isolation: local.is_some_and(|local| {
-            [
-                CodexMcpLocalProbeKind::ControlledConfigIsolation,
-                CodexMcpLocalProbeKind::UniqueOverlayIsolation,
-                CodexMcpLocalProbeKind::UnmanagedMcpExcluded,
-            ]
-            .into_iter()
-            .all(|probe| local.probes.get(&probe).is_some_and(|result| result.passed))
-        }),
+        strict_isolation: false,
         contract_fingerprint,
         local_executable_fingerprint,
         provider_version,
@@ -689,7 +675,6 @@ async fn probe_codex_local_attestation(
         CodexMcpLocalProbeKind::UniqueOverlayIsolation,
         CodexMcpLocalProbeKind::SharedStateContinuity,
         CodexMcpLocalProbeKind::RequiredBridgeListBarrier,
-        CodexMcpLocalProbeKind::UnmanagedMcpExcluded,
         CodexMcpLocalProbeKind::HelperAttachCancellationCleanup,
     ] {
         probes.insert(
@@ -789,28 +774,26 @@ async fn probe_codex_local_attestation(
     Some(attestation)
 }
 
-pub(crate) const CLAUDE_MCP_LOCAL_PROBE_CONTRACT_VERSION: u32 = 1;
+pub(crate) const CLAUDE_MCP_LOCAL_PROBE_CONTRACT_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ClaudeMcpLocalProbeKind {
     BinaryHelpReservedFlags,
-    StrictConfigLaunch,
+    AdditiveConfigLaunch,
     ManagedSentinelAttachCleanup,
-    UnmanagedMcpExcluded,
-    SafeModeStrictConfigMatrix,
+    PermissionModeLaunchMatrix,
     OwnerOnlyArtifacts,
     NativeEventDecoderFixtures,
     ResumeContinuationContract,
 }
 
 impl ClaudeMcpLocalProbeKind {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::BinaryHelpReservedFlags,
-        Self::StrictConfigLaunch,
+        Self::AdditiveConfigLaunch,
         Self::ManagedSentinelAttachCleanup,
-        Self::UnmanagedMcpExcluded,
-        Self::SafeModeStrictConfigMatrix,
+        Self::PermissionModeLaunchMatrix,
         Self::OwnerOnlyArtifacts,
         Self::NativeEventDecoderFixtures,
         Self::ResumeContinuationContract,
@@ -822,21 +805,17 @@ impl ClaudeMcpLocalProbeKind {
                 "cli_runtime.mcp.claude_flag_contract_failed",
                 "Claude managed launch flag contract self-probe failed",
             ),
-            Self::StrictConfigLaunch => (
+            Self::AdditiveConfigLaunch => (
                 "cli_runtime.mcp.strict_isolation_failed",
-                "Claude strict generated MCP config launch self-probe failed",
+                "Claude additive MCP config launch self-probe failed",
             ),
             Self::ManagedSentinelAttachCleanup => (
                 "cli_runtime.mcp.bridge_unavailable",
                 "Claude managed stdio helper lifecycle self-probe failed",
             ),
-            Self::UnmanagedMcpExcluded => (
-                "cli_runtime.mcp.strict_isolation_failed",
-                "Unmanaged Claude MCP exclusion self-probe failed",
-            ),
-            Self::SafeModeStrictConfigMatrix => (
+            Self::PermissionModeLaunchMatrix => (
                 "cli_runtime.mcp.claude_safe_mode_contract_failed",
-                "Claude safe-mode and strict-config launch matrix self-probe failed",
+                "Claude permission mode launch matrix self-probe failed",
             ),
             Self::OwnerOnlyArtifacts => (
                 "cli_runtime.mcp.claude_artifact_hygiene_failed",
@@ -1019,16 +998,7 @@ pub(crate) fn evaluate_claude_mcp_readiness(
         supported,
         injection: CliMcpInjectionKind::ClaudeStrictStdioMcp,
         projection_update: CliMcpProjectionUpdateKind::ClaudeRestartProcessResumeSession,
-        strict_isolation: local.is_some_and(|local| {
-            [
-                ClaudeMcpLocalProbeKind::StrictConfigLaunch,
-                ClaudeMcpLocalProbeKind::UnmanagedMcpExcluded,
-                ClaudeMcpLocalProbeKind::SafeModeStrictConfigMatrix,
-                ClaudeMcpLocalProbeKind::OwnerOnlyArtifacts,
-            ]
-            .into_iter()
-            .all(|probe| local.probes.get(&probe).is_some_and(|result| result.passed))
-        }),
+        strict_isolation: false,
         contract_fingerprint: local
             .map(|local| local.adapter_contract_fingerprint.clone())
             .unwrap_or_default(),
@@ -1107,7 +1077,7 @@ pub(crate) fn claude_mcp_probe_contract_hash() -> anyhow::Result<String> {
         "contractVersion": CLAUDE_MCP_LOCAL_PROBE_CONTRACT_VERSION,
         "provider": "claude",
         "schemaTransformContractVersion": CLAUDE_MCP_SCHEMA_TRANSFORM_CONTRACT_VERSION,
-        "injection": "strict_stdio_mcp",
+        "injection": "additive_stdio_mcp",
         "projectionUpdate": "restart_process_resume_session",
         "localProbes": ClaudeMcpLocalProbeKind::ALL,
         "nativeEventFixture": include_str!(concat!(
@@ -1261,10 +1231,9 @@ async fn probe_claude_local_attestation(
         },
     );
     for probe in [
-        ClaudeMcpLocalProbeKind::StrictConfigLaunch,
+        ClaudeMcpLocalProbeKind::AdditiveConfigLaunch,
         ClaudeMcpLocalProbeKind::ManagedSentinelAttachCleanup,
-        ClaudeMcpLocalProbeKind::UnmanagedMcpExcluded,
-        ClaudeMcpLocalProbeKind::SafeModeStrictConfigMatrix,
+        ClaudeMcpLocalProbeKind::PermissionModeLaunchMatrix,
         ClaudeMcpLocalProbeKind::OwnerOnlyArtifacts,
     ] {
         probes.insert(
@@ -1302,12 +1271,12 @@ async fn probe_claude_local_attestation(
             .as_ref()
             .map(|evidence| evidence.hidden_managed_flags.as_slice()),
         "appServerArgs": instance.app_server_args,
-        "injection": "strict_stdio_mcp",
+        "injection": "additive_stdio_mcp",
         "projectionUpdate": "restart_process_resume_session",
     }))
     .ok()?;
     let isolation_contract_fingerprint = sha256_json(&json!({
-        "contract": "claude-strict-generated-config-v1",
+        "contract": "claude-additive-generated-config-v2",
         "configArtifactDigest": provider_evidence
             .as_ref()
             .map(|evidence| evidence.config_artifact_digest.as_str()),
@@ -1439,7 +1408,7 @@ pub(crate) async fn opencode_mcp_readiness_for_instance(
         supported,
         injection: CliMcpInjectionKind::OpenCodeDynamicStdioMcp,
         projection_update: CliMcpProjectionUpdateKind::OpenCodeRestartServerResumeSession,
-        strict_isolation: supported,
+        strict_isolation: false,
         contract_fingerprint,
         local_executable_fingerprint,
         provider_version: version.map(str::to_owned),
@@ -1488,7 +1457,7 @@ pub(crate) fn opencode_executable_fingerprints(
     let adapter_contract_fingerprint = sha256_json(&json!({
         "baseContract": base_contract,
         "localExecutableFingerprint": local_executable_fingerprint,
-        "strictIsolation": "v2_runtime_mcp_override_and_session_permissions",
+        "mcpScope": "pioneer_only_v1",
         "dynamicMcpServer": "pioneer",
         "projectionUpdate": "restart_server_resume_session",
     }))?;
@@ -2036,7 +2005,7 @@ mod tests {
         let local = local_attestation('1');
         let readiness = evaluate_codex_mcp_readiness(input(Some(&local)));
         assert!(readiness.supported);
-        assert!(readiness.strict_isolation);
+        assert!(!readiness.strict_isolation);
         let policy = CliRuntimeCapabilityPolicy::from_readiness(true, Some(&readiness));
         assert!(policy.supports_mcp_tools());
     }
@@ -2183,7 +2152,7 @@ mod tests {
         let local = claude_local_attestation('1');
         let readiness = evaluate_claude_mcp_readiness(claude_input(Some(&local)));
         assert!(readiness.supported);
-        assert!(readiness.strict_isolation);
+        assert!(!readiness.strict_isolation);
         assert_eq!(
             readiness.injection,
             CliMcpInjectionKind::ClaudeStrictStdioMcp

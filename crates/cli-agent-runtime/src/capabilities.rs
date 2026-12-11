@@ -5,6 +5,7 @@ pub enum CLIAgentRuntimeProviderKind {
     Codex,
     Claude,
     OpenCode,
+    Acp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,7 @@ pub fn cli_runtime_provider_capabilities(
         CLIAgentRuntimeProviderKind::Codex => &CODEX_CAPABILITIES,
         CLIAgentRuntimeProviderKind::Claude => &CLAUDE_CAPABILITIES,
         CLIAgentRuntimeProviderKind::OpenCode => &OPENCODE_CAPABILITIES,
+        CLIAgentRuntimeProviderKind::Acp => &ACP_CAPABILITIES,
     }
 }
 
@@ -104,7 +106,7 @@ const CLAUDE_CAPABILITIES: CLIRuntimeProviderCapabilities = CLIRuntimeProviderCa
 
 const OPENCODE_DETAILED_SANDBOX_UNSUPPORTED: CLIRuntimeCapabilitySupport =
     CLIRuntimeCapabilitySupport::Unsupported {
-        reason: "OpenCode server exposes permission rules but no proven detailed filesystem, network, or process sandbox",
+        reason: "Pioneer passes permission rules to OpenCode and does not configure its detailed sandbox",
     };
 
 const OPENCODE_CAPABILITIES: CLIRuntimeProviderCapabilities = CLIRuntimeProviderCapabilities {
@@ -116,7 +118,7 @@ const OPENCODE_CAPABILITIES: CLIRuntimeProviderCapabilities = CLIRuntimeProvider
         session_scope_approval: UNSUPPORTED_SESSION_SCOPE_APPROVAL,
     },
     sandbox: CLIRuntimeSandboxCapabilities {
-        provider_sandbox_policy: OPENCODE_DETAILED_SANDBOX_UNSUPPORTED,
+        provider_sandbox_policy: CLIRuntimeCapabilitySupport::Supported,
         detailed_filesystem_sandbox: OPENCODE_DETAILED_SANDBOX_UNSUPPORTED,
         detailed_network_sandbox: OPENCODE_DETAILED_SANDBOX_UNSUPPORTED,
         detailed_process_sandbox: OPENCODE_DETAILED_SANDBOX_UNSUPPORTED,
@@ -166,3 +168,22 @@ mod tests {
         assert!(!descriptor.sandbox.detailed_process_sandbox.is_supported());
     }
 }
+
+const ACP_UNSUPPORTED: CLIRuntimeCapabilitySupport = CLIRuntimeCapabilitySupport::Unsupported {
+    reason: "ACP does not expose this Pioneer policy contract",
+};
+const ACP_CAPABILITIES: CLIRuntimeProviderCapabilities = CLIRuntimeProviderCapabilities {
+    provider: CLIAgentRuntimeProviderKind::Acp,
+    approval: CLIRuntimeApprovalCapabilities {
+        permission_mode_mapping: CLIRuntimeCapabilitySupport::Supported,
+        request_permissions: CLIRuntimeCapabilitySupport::Supported,
+        turn_scope_approval: ACP_UNSUPPORTED,
+        session_scope_approval: ACP_UNSUPPORTED,
+    },
+    sandbox: CLIRuntimeSandboxCapabilities {
+        provider_sandbox_policy: CLIRuntimeCapabilitySupport::Supported,
+        detailed_filesystem_sandbox: ACP_UNSUPPORTED,
+        detailed_network_sandbox: ACP_UNSUPPORTED,
+        detailed_process_sandbox: ACP_UNSUPPORTED,
+    },
+};

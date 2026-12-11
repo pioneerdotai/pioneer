@@ -493,7 +493,8 @@ impl ToolHandler for UnifiedExecHandler {
             parse_local_shell_payload(invocation.payload.clone(), invocation.tool_name.as_str())?;
         match parsed_payload {
             LocalShellPayload::ExecCommand(args) => {
-                self.handle_exec_command(args, invocation, trace).await
+                self.handle_exec_command(args, invocation, trace, &mut None)
+                    .await
             }
             LocalShellPayload::WriteStdin(args) => {
                 crate::observation::measure(
@@ -656,11 +657,36 @@ impl UnifiedExecHandler {
         Ok(())
     }
 
+    /// Return the observed process exit even if cancellation or output cleanup
+    /// makes the tool call itself fail. ACP wait/output report these separately.
+    pub async fn handle_observed_command(
+        &self,
+        invocation: ToolInvocation,
+        trace: crate::events::ToolEventTrace,
+        observed: &mut Option<ExitStatus>,
+    ) -> Result<Box<dyn ToolOutput>, ToolError> {
+        let LocalShellPayload::ExecCommand(args) =
+            parse_local_shell_payload(invocation.payload.clone(), &invocation.tool_name)?
+        else {
+            return Err(ToolError::Rejected(
+                "expected a one-shot exec command".into(),
+            ));
+        };
+        if args.tty.unwrap_or(false) {
+            return Err(ToolError::Rejected(
+                "expected a one-shot exec command".into(),
+            ));
+        }
+        self.handle_exec_command(args, invocation, trace, observed)
+            .await
+    }
+
     async fn handle_exec_command(
         &self,
         args: ExecCommandArgs,
         invocation: ToolInvocation,
         trace: crate::events::ToolEventTrace,
+        observed: &mut Option<ExitStatus>,
     ) -> Result<Box<dyn ToolOutput>, ToolError> {
         self.cleanup_stale_sessions().await;
         let cancellation = invocation.cancellation.clone();
@@ -677,6 +703,7 @@ impl UnifiedExecHandler {
                     cancellation,
                     self.one_shot_limits,
                     self,
+                    observed,
                 ),
             )
             .await?;
@@ -1200,6 +1227,7 @@ async fn run_one_shot(
     cancellation: tokio_util::sync::CancellationToken,
     configured_limits: OneShotOutputLimits,
     owner: &UnifiedExecHandler,
+    observed: &mut Option<ExitStatus>,
 ) -> Result<OneShotCommandResult, ToolError> {
     let started_at = Instant::now();
     let process_plan = build_process_spawn_plan(
@@ -1337,6 +1365,7 @@ async fn run_one_shot(
                 cancelled = true;
                 if status_opt.is_none() {
                     status_opt = Some(terminate_child_process(child).await?);
+                    *observed = status_opt;
                     observe_shell_status(observation, status_opt);
                 } else {
                     kill_process_tree(process_id, true);
@@ -1349,6 +1378,7 @@ async fn run_one_shot(
             _ = &mut wait_deadline, if status_opt.is_none() => {
                 timed_out = true;
                 status_opt = Some(terminate_child_process(child).await?);
+                    *observed = status_opt;
                     observe_shell_status(observation, status_opt);
                 pipe_drain_deadline.get_or_insert_with(|| {
                     TokioInstant::now() + Duration::from_millis(ONE_SHOT_PIPE_DRAIN_GRACE_MS)
@@ -1359,7 +1389,8 @@ async fn run_one_shot(
                     ToolError::execution_failed(format!("failed to wait for command: {error}"))
                 })?;
                 status_opt = Some(status);
-                observe_shell_status(observation, status_opt);
+                *observed = status_opt;
+                    observe_shell_status(observation, status_opt);
                 // A one-shot invocation owns its whole process group. Do not
                 // let a detached descendant retain stdout/stderr indefinitely
                 // after the direct child exits.

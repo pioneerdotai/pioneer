@@ -587,12 +587,12 @@ impl SettingsScreenView {
                             selected_context_window: selected.selected_context_window,
                             selected_service_mode: selected.selected_service_mode.clone(),
                             selected_context_authority: selected.selected_context_authority.clone(),
-                            mode: ProviderModelSelectorMode::Chat,
+                            mode: ProviderModelSelectorMode::Compaction,
                             workspace_id: view.model_selector_workspace_id(),
                             client: view.config.client.clone(),
                             on_save: Rc::new(|view, selection, _| {
                                 let Some(settings) = view.gateway.settings.as_ref() else { return false; };
-                                let Some(selection) = pioneer_client::settings::models::from_selector(selection, &settings.cli_runtimes.instances) else { return false; };
+                                let Some(selection) = pioneer_client::settings::models::from_compaction_selector(selection, &settings.cli_runtimes.instances) else { return false; };
                                 view.config.client.settings_intent(pioneer_client::settings::runtime::SettingsIntent::CompactionModel { selection });
                                 true
                             }),

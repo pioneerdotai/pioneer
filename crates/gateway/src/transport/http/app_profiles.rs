@@ -145,6 +145,7 @@ async fn profile(
                         "codex" => CLIAgentRuntimeKind::Codex,
                         "claude" => CLIAgentRuntimeKind::Claude,
                         "opencode" => CLIAgentRuntimeKind::OpenCode,
+                        "acp" => CLIAgentRuntimeKind::Acp,
                         _ => return None,
                     };
                     Some(pioneer_protocol::cli_runtime_avatar_revision(kind, false).to_owned())

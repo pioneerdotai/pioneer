@@ -87,7 +87,6 @@ pub(crate) struct CliMcpProjectionReservation {
 
 pub(crate) struct CliMcpTurnReservation {
     pub(crate) activation_generation: CliMcpActivationGeneration,
-    #[cfg(test)]
     pub(crate) cancellation: CancellationToken,
 }
 
@@ -300,7 +299,6 @@ impl CliMcpCoordinator {
         }
         let activation_generation = next_activation_generation(&mut state)?;
         let cancellation = CancellationToken::new();
-        #[cfg(test)]
         let reservation_cancellation = cancellation.clone();
         state.active_turns.insert(
             grant_ref.grant_id(),
@@ -319,7 +317,6 @@ impl CliMcpCoordinator {
         );
         Ok(CliMcpTurnReservation {
             activation_generation,
-            #[cfg(test)]
             cancellation: reservation_cancellation,
         })
     }
@@ -788,7 +785,7 @@ fn authorize_call_locked(
         .get(&bound.grant_id())
         .ok_or(CliMcpCoordinatorError::MissingTurn)?;
     validate_turn_binding(turn, bound, activation_generation)?;
-    if turn.state != CliMcpActiveTurnState::Active {
+    if turn.state != CliMcpActiveTurnState::Active || turn.cancellation.is_cancelled() {
         return Err(CliMcpCoordinatorError::CallsNotActive);
     }
     let projection = state

@@ -2003,9 +2003,10 @@ where
                         request.thread_id
                     )
                 })?;
-            let preserve_native_metadata = existing
-                .as_ref()
-                .is_some_and(|binding| binding.native_thread_id == opened.native_thread_id);
+            let preserve_native_metadata = request.runtime_kind != "acp"
+                && existing
+                    .as_ref()
+                    .is_some_and(|binding| binding.native_thread_id == opened.native_thread_id);
             (
                 CLIAgentRuntimeThreadBindingOpenMode::Started,
                 opened,

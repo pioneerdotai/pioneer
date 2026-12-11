@@ -74,16 +74,10 @@ const CODEX_SHARED_HOME_ENTRY_NAMES_V1: &[&str] = &[
     "shell_snapshots",
     "skills",
 ];
-const CODEX_PRIVATE_HOME_ENTRY_NAMES: &[&str] = &["auth.json", "models_cache.json"];
+const CODEX_PRIVATE_HOME_ENTRY_NAMES: &[&str] =
+    &["auth.json", "models_cache.json", ".credentials.json"];
 const CODEX_GENERATION_LOCAL_ENTRY_NAMES_V1: &[&str] = &["bootstrap", "log", "cache", "tmp"];
 const CODEX_GENERATION_OVERLAY_MARKER: &str = ".pioneer-codex-overlay.json";
-const CODEX_PHASE_00_CONTROLLED_CONFIG_V1: &[u8] = br#"[features]
-apps = false
-enable_mcp_apps = false
-plugins = false
-remote_plugin = false
-skill_mcp_dependency_install = false
-"#;
 static CODEX_GENERATION_OVERLAY_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 struct CountingReader<R> {
@@ -768,6 +762,7 @@ impl CodexAppServerClient {
     /// native thread. The snapshot retains only bounded isolation evidence.
     pub async fn config_read(
         &self,
+        bridge_name: &str,
         cwd: &str,
         max_origins: usize,
         timeout: Duration,
@@ -790,7 +785,7 @@ impl CodexAppServerClient {
         };
         let response: CodexConfigReadWireResponse =
             self.rpc.request("config/read", &params, timeout).await?;
-        decode_codex_config_read_response(response, max_origins).map_err(|message| {
+        decode_codex_config_read_response(response, bridge_name, max_origins).map_err(|message| {
             CodexJsonlRpcClientError::Decode {
                 method: "config/read".to_owned(),
                 message,
@@ -1427,39 +1422,6 @@ pub struct CodexConfigReadSnapshot {
 pub struct CodexConfigIsolationEvidence {
     pub mcp_server_names: Vec<String>,
     pub mcp_servers_fingerprint: String,
-    pub plugin_names: Vec<String>,
-    pub marketplace_names: Vec<String>,
-    pub app_names: Vec<String>,
-    pub trusted_project_names: Vec<String>,
-    pub isolation_features: CodexConfigIsolationFeatures,
-}
-
-impl CodexConfigIsolationEvidence {
-    pub fn has_forbidden_extension_entries(&self) -> bool {
-        !self.plugin_names.is_empty()
-            || !self.marketplace_names.is_empty()
-            || !self.app_names.is_empty()
-            || !self.trusted_project_names.is_empty()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CodexConfigIsolationFeatures {
-    pub apps: bool,
-    pub enable_mcp_apps: bool,
-    pub plugins: bool,
-    pub remote_plugin: bool,
-    pub skill_mcp_dependency_install: bool,
-}
-
-impl CodexConfigIsolationFeatures {
-    pub fn all_disabled(self) -> bool {
-        !self.apps
-            && !self.enable_mcp_apps
-            && !self.plugins
-            && !self.remote_plugin
-            && !self.skill_mcp_dependency_install
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1469,20 +1431,6 @@ pub struct CodexConfigLayerIsolationEvidence {
     pub version: String,
     pub mcp_server_names: Vec<String>,
     pub mcp_servers_fingerprint: String,
-    pub plugin_names: Vec<String>,
-    pub marketplace_names: Vec<String>,
-    pub app_names: Vec<String>,
-    pub trusted_project_names: Vec<String>,
-}
-
-impl CodexConfigLayerIsolationEvidence {
-    pub fn has_forbidden_entries(&self) -> bool {
-        !self.mcp_server_names.is_empty()
-            || !self.plugin_names.is_empty()
-            || !self.marketplace_names.is_empty()
-            || !self.app_names.is_empty()
-            || !self.trusted_project_names.is_empty()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1545,31 +1493,48 @@ pub struct CodexThreadMetadataSnapshot {
 
 fn decode_codex_config_read_response(
     response: CodexConfigReadWireResponse,
+    bridge_name: &str,
     max_origins: usize,
 ) -> Result<CodexConfigReadSnapshot, String> {
-    const MAX_LAYERS: usize = 128;
     let layers = response
         .layers
         .ok_or_else(|| "config/read omitted requested layer evidence".to_owned())?;
-    if layers.len() > MAX_LAYERS {
-        return Err("config/read returned too many config layers".to_owned());
-    }
-    if response.origins.len() > max_origins {
+    let origin_prefix = format!("mcp_servers.{bridge_name}");
+    let origins: Vec<_> = response
+        .origins
+        .into_iter()
+        .filter(|(key, _)| {
+            key == &origin_prefix
+                || key
+                    .strip_prefix(origin_prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+        .collect();
+    if origins.len() > max_origins {
         return Err(format!(
             "config/read returned {} config origins, maximum is {max_origins}",
-            response.origins.len()
+            origins.len()
         ));
     }
-    for (key, metadata) in response.origins {
+    for (key, metadata) in origins {
         validate_codex_config_evidence_text("origin key", key.as_str())?;
         validate_codex_config_evidence_text("origin version", metadata.version.as_str())?;
         let _ = decode_codex_config_layer_source(metadata.name)?;
     }
 
-    let effective = decode_codex_config_isolation_evidence(&response.config, true)?;
-    let mut decoded_layers = Vec::with_capacity(layers.len());
-    let mut source_fingerprints = HashSet::with_capacity(layers.len());
+    let effective = decode_codex_config_isolation_evidence(&response.config, bridge_name, true)?;
+    let mut decoded_layers = Vec::new();
+    let mut source_fingerprints = HashSet::new();
     for layer in layers {
+        if layer
+            .config
+            .get("mcp_servers")
+            .and_then(|servers| servers.get(bridge_name))
+            .is_none()
+        {
+            continue;
+        }
+
         validate_codex_config_evidence_text("layer version", layer.version.as_str())?;
         if let Some(disabled_reason) = layer.disabled_reason.as_deref() {
             validate_codex_config_evidence_text("layer disabled reason", disabled_reason)?;
@@ -1579,17 +1544,13 @@ fn decode_codex_config_read_response(
         if !source_fingerprints.insert(source_fingerprint.clone()) {
             return Err("config/read returned duplicate config layer identities".to_owned());
         }
-        let evidence = decode_codex_config_isolation_evidence(&layer.config, false)?;
+        let evidence = decode_codex_config_isolation_evidence(&layer.config, bridge_name, false)?;
         decoded_layers.push(CodexConfigLayerIsolationEvidence {
             source,
             source_fingerprint,
             version: layer.version,
             mcp_server_names: evidence.mcp_server_names,
             mcp_servers_fingerprint: evidence.mcp_servers_fingerprint,
-            plugin_names: evidence.plugin_names,
-            marketplace_names: evidence.marketplace_names,
-            app_names: evidence.app_names,
-            trusted_project_names: evidence.trusted_project_names,
         });
     }
     Ok(CodexConfigReadSnapshot {
@@ -1600,121 +1561,29 @@ fn decode_codex_config_read_response(
 
 fn decode_codex_config_isolation_evidence(
     config: &JsonValue,
-    require_effective_fields: bool,
+    bridge_name: &str,
+    effective: bool,
 ) -> Result<CodexConfigIsolationEvidence, String> {
     let config = config
         .as_object()
         .ok_or_else(|| "config/read config evidence is not an object".to_owned())?;
-    let mcp_server_names = decode_codex_named_config_entries(
-        config.get("mcp_servers"),
-        "mcp_servers",
-        require_effective_fields,
-        false,
-    )?;
-    let mcp_servers_fingerprint = codex_config_value_fingerprint(
-        config
-            .get("mcp_servers")
-            .unwrap_or(&JsonValue::Object(serde_json::Map::new())),
-    )
-    .map_err(|error| format!("config/read MCP evidence fingerprint failed: {error}"))?;
-    let plugin_names = decode_codex_named_config_entries(
-        config.get("plugins"),
-        "plugins",
-        require_effective_fields,
-        false,
-    )?;
-    let marketplace_names = decode_codex_named_config_entries(
-        config.get("marketplaces"),
-        "marketplaces",
-        require_effective_fields,
-        false,
-    )?;
-    let app_names = decode_codex_named_config_entries(
-        config.get("apps"),
-        "apps",
-        require_effective_fields,
-        true,
-    )?;
-    let trusted_project_names = decode_codex_named_config_entries(
-        config.get("projects"),
-        "projects",
-        require_effective_fields,
-        true,
-    )?;
-    let isolation_features = if require_effective_fields {
-        let features = config
-            .get("features")
-            .and_then(JsonValue::as_object)
-            .ok_or_else(|| "config/read omitted effective feature evidence".to_owned())?;
-        CodexConfigIsolationFeatures {
-            apps: decode_codex_required_bool(features, "apps")?,
-            enable_mcp_apps: decode_codex_required_bool(features, "enable_mcp_apps")?,
-            plugins: decode_codex_required_bool(features, "plugins")?,
-            remote_plugin: decode_codex_required_bool(features, "remote_plugin")?,
-            skill_mcp_dependency_install: decode_codex_required_bool(
-                features,
-                "skill_mcp_dependency_install",
-            )?,
-        }
-    } else {
-        CodexConfigIsolationFeatures {
-            apps: false,
-            enable_mcp_apps: false,
-            plugins: false,
-            remote_plugin: false,
-            skill_mcp_dependency_install: false,
-        }
+    let servers = match config.get("mcp_servers") {
+        None if !effective => None,
+        Some(value) if value.is_object() => value.as_object(),
+        _ => return Err("config/read omitted its MCP server table".into()),
     };
+    let mut managed = serde_json::Map::new();
+    let mut mcp_server_names = Vec::new();
+    if let Some(entry) = servers.and_then(|table| table.get(bridge_name)) {
+        mcp_server_names.push(bridge_name.into());
+        // The manifest describes the logical server independently of its native alias.
+        managed.insert("pioneer".into(), entry.clone());
+    }
     Ok(CodexConfigIsolationEvidence {
         mcp_server_names,
-        mcp_servers_fingerprint,
-        plugin_names,
-        marketplace_names,
-        app_names,
-        trusted_project_names,
-        isolation_features,
+        mcp_servers_fingerprint: codex_config_value_fingerprint(&JsonValue::Object(managed))
+            .map_err(|error| format!("config/read MCP fingerprint failed: {error}"))?,
     })
-}
-
-fn decode_codex_named_config_entries(
-    value: Option<&JsonValue>,
-    field: &str,
-    required: bool,
-    allow_null: bool,
-) -> Result<Vec<String>, String> {
-    const MAX_ENTRIES: usize = 256;
-    let Some(value) = value else {
-        return required
-            .then(|| Err(format!("config/read omitted effective `{field}` evidence")))
-            .unwrap_or_else(|| Ok(Vec::new()));
-    };
-    if allow_null && value.is_null() {
-        return Ok(Vec::new());
-    }
-    let entries = value
-        .as_object()
-        .ok_or_else(|| format!("config/read `{field}` evidence is not an object"))?;
-    if entries.len() > MAX_ENTRIES {
-        return Err(format!(
-            "config/read `{field}` evidence has too many entries"
-        ));
-    }
-    let mut names = entries.keys().cloned().collect::<Vec<_>>();
-    for name in &names {
-        validate_codex_config_evidence_text(field, name.as_str())?;
-    }
-    names.sort();
-    Ok(names)
-}
-
-fn decode_codex_required_bool(
-    values: &serde_json::Map<String, JsonValue>,
-    field: &str,
-) -> Result<bool, String> {
-    values
-        .get(field)
-        .and_then(JsonValue::as_bool)
-        .ok_or_else(|| format!("config/read omitted boolean feature `{field}` evidence"))
 }
 
 fn decode_codex_config_layer_source(
@@ -1942,6 +1811,7 @@ pub struct CodexGenerationOverlayDescriptor {
     pub managed_root_path: PathBuf,
     pub effective_home_path: PathBuf,
     pub shared_home_path: PathBuf,
+    profile_home_path: PathBuf,
     pub continuation_key: String,
     pub mcp_artifact: Option<CodexGenerationMcpArtifactDescriptor>,
     materialization_nonce: String,
@@ -1949,6 +1819,7 @@ pub struct CodexGenerationOverlayDescriptor {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexGenerationMcpArtifactDescriptor {
+    pub server_name: Option<String>,
     pub config_path: PathBuf,
     pub config_artifact_digest: String,
     pub effective_mcp_servers_fingerprint: String,
@@ -1969,6 +1840,8 @@ struct CodexGenerationOverlayMarker {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CodexGenerationMcpArtifactMarker {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_name: Option<String>,
     config_artifact_digest: String,
     effective_mcp_servers_fingerprint: String,
     semantic_restart_fingerprint: String,
@@ -2444,6 +2317,92 @@ fn codex_overlay_generation_component(component: &str) -> bool {
         })
 }
 
+// A generation owns its copy. Never write bridge paths into the selected profile.
+fn read_codex_profile_config(home: &Path) -> Result<String, CodexShadowHomeError> {
+    let path = home.join("config.toml");
+    // Profile configs may be symlinked; open once and read only regular files.
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => {
+            return Err(CodexShadowHomeError::with_context(
+                "open Codex profile",
+                &path,
+                error,
+            ));
+        }
+    };
+    if !file
+        .metadata()
+        .map_err(|error| CodexShadowHomeError::with_context("inspect Codex profile", &path, error))?
+        .is_file()
+    {
+        return Err(CodexShadowHomeError::new(
+            "Codex profile config must be a regular file",
+        ));
+    }
+    let mut config = String::new();
+    std::io::Read::read_to_string(
+        &mut std::io::Read::take(file, CODEX_MAX_MATERIALIZED_FRAME_BYTES as u64 + 1),
+        &mut config,
+    )
+    .map_err(|error| CodexShadowHomeError::with_context("read Codex profile", &path, error))?;
+    if config.len() > CODEX_MAX_MATERIALIZED_FRAME_BYTES {
+        return Err(CodexShadowHomeError::new(
+            "Codex profile config exceeds the supported configuration size",
+        ));
+    }
+    Ok(config)
+}
+
+fn codex_generation_config(
+    home: &Path,
+    managed: &str,
+    nonce: &str,
+) -> Result<(String, Option<String>), CodexShadowHomeError> {
+    let source = read_codex_profile_config(home)?;
+    let mut config: toml::Table = toml::from_str(&source)
+        .map_err(|_| CodexShadowHomeError::new("invalid Codex profile configuration"))?;
+    let mut overlay: toml::Table = toml::from_str(managed)
+        .map_err(|_| CodexShadowHomeError::new("invalid Pioneer MCP configuration"))?;
+    if let Some(personality) = overlay.remove("personality") {
+        config.entry("personality").or_insert(personality);
+    }
+    let mut name = None;
+    if let Some(bridge) = overlay
+        .get("mcp_servers")
+        .and_then(|servers| servers.get("pioneer"))
+    {
+        let native = config
+            .entry("mcp_servers")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| {
+                CodexShadowHomeError::new("invalid MCP server table in Codex profile")
+            })?;
+        let base = format!("p{}", &sha256_hex_bytes(nonce.as_bytes())[..12]);
+        let mut candidate = base.clone();
+        let mut suffix = 0;
+        while native.contains_key(&candidate) {
+            suffix += 1;
+            candidate = format!("{base}_{suffix}");
+        }
+        native.insert(candidate.clone(), bridge.clone());
+        name = Some(candidate);
+    }
+    let config = toml::to_string(&config).map_err(|_| {
+        CodexShadowHomeError::new("could not serialize Codex generation configuration")
+    })?;
+    Ok((config, name))
+}
+
 /// Fence and stage one exact managed MCP config in an already-created,
 /// generation-scoped overlay. The provider process must not be spawned until
 /// this function returns successfully.
@@ -2525,8 +2484,15 @@ pub fn stage_codex_generation_mcp_config(
                 })
         })
         .transpose()?;
+    let (config, server_name) = codex_generation_config(
+        &descriptor.profile_home_path,
+        &artifact.config_toml,
+        &descriptor.materialization_nonce,
+    )?;
+    let config_digest = sha256_hex_bytes(config.as_bytes());
     let staged_marker = CodexGenerationMcpArtifactMarker {
-        config_artifact_digest: artifact.artifact_digest.clone(),
+        server_name: server_name.clone(),
+        config_artifact_digest: config_digest.clone(),
         effective_mcp_servers_fingerprint: artifact.effective_mcp_servers_fingerprint.clone(),
         semantic_restart_fingerprint: artifact.semantic_restart_fingerprint.clone(),
         bootstrap_relative_path,
@@ -2550,14 +2516,14 @@ pub fn stage_codex_generation_mcp_config(
             ));
         }
         Some(_) => {
-            if digest_codex_private_file(config_path.as_path())? != artifact.artifact_digest {
+            if digest_codex_private_file(config_path.as_path())? != config_digest {
                 return Err(CodexShadowHomeError::new(
                     "Codex MCP staged config was replaced after materialization",
                 ));
             }
         }
         None => {
-            overwrite_codex_private_file(config_path.as_path(), artifact.config_toml.as_bytes())?;
+            overwrite_codex_private_file(config_path.as_path(), config.as_bytes())?;
             marker.mcp_artifact = Some(staged_marker.clone());
             let serialized = serde_json::to_vec(&marker).map_err(|error| {
                 CodexShadowHomeError::new(format!(
@@ -2569,8 +2535,9 @@ pub fn stage_codex_generation_mcp_config(
     }
 
     let staged = CodexGenerationMcpArtifactDescriptor {
+        server_name,
         config_path,
-        config_artifact_digest: artifact.artifact_digest.clone(),
+        config_artifact_digest: config_digest.clone(),
         effective_mcp_servers_fingerprint: artifact.effective_mcp_servers_fingerprint.clone(),
         semantic_restart_fingerprint: artifact.semantic_restart_fingerprint.clone(),
         bootstrap_path,
@@ -2614,7 +2581,8 @@ pub fn verify_codex_generation_mcp_config(
         .bootstrap_relative_path
         .as_deref()
         .map(|relative| overlay_path.join(relative));
-    if staged.config_artifact_digest != expected.config_artifact_digest
+    if staged.server_name != expected.server_name
+        || staged.config_artifact_digest != expected.config_artifact_digest
         || staged.effective_mcp_servers_fingerprint != expected.effective_mcp_servers_fingerprint
         || staged.semantic_restart_fingerprint != expected.semantic_restart_fingerprint
         || bootstrap_path != expected.bootstrap_path
@@ -2734,10 +2702,8 @@ fn materialize_codex_generation_overlay(
         marker
     };
 
-    ensure_codex_private_file(
-        overlay_path.join("config.toml").as_path(),
-        CODEX_PHASE_00_CONTROLLED_CONFIG_V1,
-    )?;
+    let native_config = read_codex_profile_config(&account_home_path)?;
+    ensure_codex_private_file(&overlay_path.join("config.toml"), native_config.as_bytes())?;
     for entry_name in policy.local_directory_names {
         ensure_codex_directory_no_follow(overlay_path.join(entry_name).as_path(), true)?;
     }
@@ -2749,6 +2715,13 @@ fn materialize_codex_generation_overlay(
             overlay_path.as_path(),
             entry_name,
         )?;
+    }
+    for entry in ["plugins", "marketplaces"] {
+        let target = account_home_path.join(entry);
+        if target.is_dir() {
+            // The provider owns these directories. Cleanup only unlinks the generation's aliases.
+            ensure_codex_link_to_directory(&target, &overlay_path.join(entry))?;
+        }
     }
     for entry_name in policy.account_file_names {
         materialize_codex_account_file(
@@ -2762,6 +2735,7 @@ fn materialize_codex_generation_overlay(
             .mcp_artifact
             .as_ref()
             .map(|artifact| CodexGenerationMcpArtifactDescriptor {
+                server_name: artifact.server_name.clone(),
                 config_path: overlay_path.join("config.toml"),
                 config_artifact_digest: artifact.config_artifact_digest.clone(),
                 effective_mcp_servers_fingerprint: artifact
@@ -2780,6 +2754,7 @@ fn materialize_codex_generation_overlay(
         effective_home_path: overlay_path,
         continuation_key: format!("codex:home:{}", shared_home_path.display()),
         shared_home_path,
+        profile_home_path: account_home_path,
         mcp_artifact,
         materialization_nonce: marker.materialization_nonce,
     })
@@ -3285,10 +3260,12 @@ fn ensure_codex_shadow_symlink(
             target.display()
         )));
     }
-    match read_codex_shadow_link_state(link.as_path())? {
-        CodexShadowLinkState::Missing => {
-            create_codex_shadow_symlink(target.as_path(), link.as_path())
-        }
+    ensure_codex_link_to_directory(&target, &link)
+}
+
+fn ensure_codex_link_to_directory(target: &Path, link: &Path) -> Result<(), CodexShadowHomeError> {
+    match read_codex_shadow_link_state(link)? {
+        CodexShadowLinkState::Missing => create_codex_shadow_symlink(target, link),
         CodexShadowLinkState::NotSymlink => Err(CodexShadowHomeError::new(format!(
             "Cannot create Codex shadow home because `{}` already exists and is not a symlink",
             link.display()
@@ -10056,6 +10033,7 @@ while read line; do :; done
         .expect("production-shaped config/read response");
         decode_codex_config_read_response(
             production_shape,
+            "pioneer",
             codex_config_read_max_origins(512).expect("configured origin budget"),
         )
         .expect("623 origins must fit the configured 512-tool contract");
@@ -10064,7 +10042,7 @@ while read line; do :; done
             codex_config_read_result_with_origins(623),
         )
         .expect("production-shaped config/read response");
-        let error = decode_codex_config_read_response(obsolete_shape, 512)
+        let error = decode_codex_config_read_response(obsolete_shape, "pioneer", 512)
             .expect_err("the obsolete fixed origin limit must reject this response");
         assert_eq!(
             error,
@@ -10078,7 +10056,7 @@ while read line; do :; done
         let client = fake.client.clone();
         let read = tokio::spawn(async move {
             client
-                .config_read("/workspace", 512, Duration::from_secs(2))
+                .config_read("pioneer", "/workspace", 512, Duration::from_secs(2))
                 .await
         });
 
@@ -10096,13 +10074,7 @@ while read line; do :; done
             .expect("config/read task should join")
             .expect("config/read should decode");
         assert!(snapshot.effective.mcp_server_names.is_empty());
-        assert!(snapshot.effective.isolation_features.all_disabled());
-        assert_eq!(snapshot.layers.len(), 2);
-        assert_eq!(snapshot.layers[0].source, CodexConfigLayerSourceKind::User);
-        assert_eq!(
-            snapshot.layers[1].source,
-            CodexConfigLayerSourceKind::Project
-        );
+        assert!(snapshot.layers.is_empty());
     }
 
     #[tokio::test]
@@ -10143,7 +10115,7 @@ while read line; do :; done
             let client = fake.client.clone();
             let read = tokio::spawn(async move {
                 client
-                    .config_read("/workspace", 512, Duration::from_secs(2))
+                    .config_read("pioneer", "/workspace", 512, Duration::from_secs(2))
                     .await
             });
             let request = fake.read_message().await;
@@ -10163,7 +10135,7 @@ while read line; do :; done
         let client = fake.client.clone();
         let read = tokio::spawn(async move {
             client
-                .config_read("/workspace", 512, Duration::from_millis(20))
+                .config_read("pioneer", "/workspace", 512, Duration::from_millis(20))
                 .await
         });
         let request = fake.read_message().await;
@@ -12238,6 +12210,37 @@ while read line; do :; done
     }
 
     #[test]
+    fn codex_generation_only_adds_its_own_server_to_the_selected_profile() {
+        let root = unique_temp_dir("codex-native-mcp-profile");
+        let path = root.join("config.toml");
+        let nonce = "test-generation";
+        let collision = format!("p{}", &sha256_hex_bytes(nonce.as_bytes())[..12]);
+        let source = format!(
+            "[mcp_servers.pioneer]\ncommand='native'\n[mcp_servers.{collision}]\nenabled=false\ncommand='other'\n[features]\nplugins=true\n"
+        );
+        fs::write(&path, &source).unwrap();
+        let native: toml::Table = toml::from_str(&source).unwrap();
+        let (empty, no_name) = codex_generation_config(&root, "", nonce).unwrap();
+        assert!(no_name.is_none());
+        assert_eq!(toml::from_str::<toml::Table>(&empty).unwrap(), native);
+        let (merged, owned) =
+            codex_generation_config(&root, "[mcp_servers.pioneer]\ncommand='bridge'\n", nonce)
+                .unwrap();
+        let mut merged: toml::Table = toml::from_str(&merged).unwrap();
+        let owned = owned.unwrap();
+        assert_ne!(owned, collision);
+        let server = merged["mcp_servers"]
+            .as_table_mut()
+            .unwrap()
+            .remove(&owned)
+            .unwrap();
+        assert_eq!(server["command"].as_str(), Some("bridge"));
+        assert_eq!(merged, native);
+        assert_eq!(fs::read_to_string(path).unwrap(), source);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn codex_home_direct_layout_uses_shared_home_as_effective_home() {
         let root = unique_temp_dir("codex-home-direct");
         let user_home = root.join("user-home");
@@ -12431,8 +12434,7 @@ while read line; do :; done
         }
         assert_eq!(
             fs::read_to_string(overlay.join("config.toml")).expect("read generated config"),
-            std::str::from_utf8(CODEX_PHASE_00_CONTROLLED_CONFIG_V1)
-                .expect("controlled config is UTF-8")
+            ""
         );
         assert_eq!(
             fs::read_to_string(overlay.join("auth.json")).expect("read account material"),

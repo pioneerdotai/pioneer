@@ -717,6 +717,7 @@ impl MessageProcessor {
                 "codex" => Transport::Codex,
                 "claude" => Transport::Claude,
                 "opencode" => Transport::OpenCode,
+                "acp" => Transport::Acp,
                 _ => {
                     let runtime_id = row.runtime_id.strip_prefix("cli_runtime:");
                     if let Some(runtime_id) = runtime_id {
@@ -734,6 +735,9 @@ impl MessageProcessor {
                             }
                             Some(pioneer_config::GatewayCliAgentRuntimeKindConfig::OpenCode) => {
                                 Transport::OpenCode
+                            }
+                            Some(pioneer_config::GatewayCliAgentRuntimeKindConfig::Acp) => {
+                                Transport::Acp
                             }
                             None => {
                                 diagnostic.code = "unknown_transport".into();

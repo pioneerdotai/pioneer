@@ -150,12 +150,12 @@ pub struct CLIAgentProcessSpawnConfig {
 }
 
 impl CLIAgentProcessSpawnConfig {
-    pub fn codex_app_server(executable: impl Into<String>, home_path: impl Into<String>) -> Self {
+    pub fn new(executable: impl Into<String>, args: Vec<String>) -> Self {
         Self {
             executable: executable.into(),
-            args: vec!["app-server".to_owned()],
+            args,
             cwd: None,
-            home_path: Some(home_path.into()),
+            home_path: None,
             home_dir: None,
             env: SensitiveEnvironment::new(),
             env_remove: Vec::new(),
@@ -163,6 +163,12 @@ impl CLIAgentProcessSpawnConfig {
             process_group: true,
             process_generation: None,
         }
+    }
+
+    pub fn codex_app_server(executable: impl Into<String>, home_path: impl Into<String>) -> Self {
+        let mut config = Self::new(executable, vec!["app-server".to_owned()]);
+        config.home_path = Some(home_path.into());
+        config
     }
 
     pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {

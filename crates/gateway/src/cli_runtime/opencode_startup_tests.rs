@@ -336,6 +336,7 @@ async fn idle_inbox_cleanup_preserves_the_protected_prompt_across_resume() {
         directory: "/tmp".into(),
         username: "fixture".into(),
         password: SecretString::new("fixture"),
+        bridge_name: Default::default(),
         catalog_rpc_id: "fixture".into(),
     };
     for _ in 0..2 {

@@ -8,6 +8,7 @@ pub enum Transport {
     Claude,
     #[serde(rename = "opencode")]
     OpenCode,
+    Acp,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelSelection {

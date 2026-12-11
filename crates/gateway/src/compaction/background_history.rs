@@ -332,6 +332,7 @@ pub(crate) async fn prepare_completed_history_owned(
         let catalog = match current.transport {
             Transport::Codex => "openai-codex".to_owned(),
             Transport::Claude => "anthropic".to_owned(),
+            Transport::Acp => "acp".to_owned(),
             Transport::OpenCode => current
                 .model
                 .split_once('/')
@@ -506,6 +507,7 @@ pub(crate) async fn prepare_completed_history_owned(
             Transport::Codex => Some(pioneer_protocol::CLIAgentRuntimeKind::Codex),
             Transport::Claude => Some(pioneer_protocol::CLIAgentRuntimeKind::Claude),
             Transport::OpenCode => Some(pioneer_protocol::CLIAgentRuntimeKind::OpenCode),
+            Transport::Acp => Some(pioneer_protocol::CLIAgentRuntimeKind::Acp),
         };
         let cwd = if let Some(cwd) = cli_cwd {
             Some(cwd.to_owned())

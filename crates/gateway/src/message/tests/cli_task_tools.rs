@@ -4953,6 +4953,7 @@ async fn start_threads_cli_fixture_with_policy(
         CLIAgentRuntimeKind::Claude => {
             pioneer_protocol::TurnSecurityExecutionBackendKind::ClaudeCli
         }
+        CLIAgentRuntimeKind::Acp => pioneer_protocol::TurnSecurityExecutionBackendKind::AcpCli,
         CLIAgentRuntimeKind::OpenCode => {
             pioneer_protocol::TurnSecurityExecutionBackendKind::OpenCodeCli
         }
@@ -5409,6 +5410,9 @@ impl ThreadsFacade {
                 .facade_projection(limits)
                 .unwrap()
             }
+            CLIAgentRuntimeKind::Acp => {
+                unreachable!("this fixture exercises Codex, Claude and OpenCode")
+            }
             CLIAgentRuntimeKind::OpenCode => {
                 crate::cli_runtime::opencode_mcp::build_opencode_mcp_session_launch_projection(
                     canonical,
@@ -5498,6 +5502,9 @@ impl ThreadsFacade {
             match kind {
                 CLIAgentRuntimeKind::Codex => CliMcpCallContract::Codex,
                 CLIAgentRuntimeKind::Claude => CliMcpCallContract::Claude,
+                CLIAgentRuntimeKind::Acp => {
+                    unreachable!("this fixture exercises Codex, Claude and OpenCode")
+                }
                 CLIAgentRuntimeKind::OpenCode => CliMcpCallContract::OpenCode,
             },
         )
@@ -5575,6 +5582,9 @@ impl ThreadsFacade {
                 crate::cli_runtime::codex_mcp::canonical_value_fingerprint(&arguments).unwrap();
             let item_id = match self.kind {
                 CLIAgentRuntimeKind::Claude => format!("toolu_{item}"),
+                CLIAgentRuntimeKind::Acp => {
+                    unreachable!("this fixture exercises Codex, Claude and OpenCode")
+                }
                 CLIAgentRuntimeKind::OpenCode => format!("assistant:tool:{item}"),
                 CLIAgentRuntimeKind::Codex => item.to_owned(),
             };
@@ -5613,6 +5623,9 @@ impl ThreadsFacade {
                     arguments,
                     json!({"claudecode/toolUseId":format!("toolu_{item}")}),
                 ),
+                CLIAgentRuntimeKind::Acp => {
+                    unreachable!("this fixture exercises Codex, Claude and OpenCode")
+                }
                 CLIAgentRuntimeKind::OpenCode => (
                     json!({"__pioneer_mcp":{"sessionID":self.native_thread,"messageID":"assistant","id":item},"arguments":arguments}),
                     json!({"ai.opencode/sessionID":self.native_thread}),
@@ -5856,6 +5869,9 @@ fn cli_threads_actions_use_facade_shared_handlers_routes_and_replay_for_all_prov
             let create_item_id = match kind {
                 CLIAgentRuntimeKind::Codex => "create",
                 CLIAgentRuntimeKind::Claude => "toolu_create",
+                CLIAgentRuntimeKind::Acp => {
+                    unreachable!("this fixture exercises Codex, Claude and OpenCode")
+                }
                 CLIAgentRuntimeKind::OpenCode => "assistant:tool:create",
             };
             let original_completion = processor
@@ -6037,6 +6053,9 @@ fn cli_threads_actions_use_facade_shared_handlers_routes_and_replay_for_all_prov
             let native_start_item = match kind {
                 CLIAgentRuntimeKind::Codex => "start".to_owned(),
                 CLIAgentRuntimeKind::Claude => "toolu_start".to_owned(),
+                CLIAgentRuntimeKind::Acp => {
+                    unreachable!("this fixture exercises Codex, Claude and OpenCode")
+                }
                 CLIAgentRuntimeKind::OpenCode => "assistant:tool:start".to_owned(),
             };
             let logical_call = crate::turn_mcp::native_tools::cli_task_call_id(

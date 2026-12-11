@@ -138,6 +138,42 @@ pub struct ProviderCollectionPublication {
     runtime_models: Option<Arc<pioneer_protocol::CLIRuntimeListModelsResponse>>,
 }
 impl ProviderCollectionPublication {
+    fn apply_models(
+        &mut self,
+        mut response: ProviderListModelsResponse,
+        purpose: ProviderModelKind,
+    ) {
+        if purpose == ProviderModelKind::Transcription {
+            list::order_transcription_selector_models(&mut response.models);
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        if response.models.iter().all(|m| {
+            !m.id.is_empty() && m.provider == response.provider && ids.insert(m.id.clone())
+        }) {
+            self.models = response
+                .models
+                .into_iter()
+                .map(|model| {
+                    let previous = self.models.iter().find(|row| row.id == model.id);
+                    if let Some(row) = previous.filter(|row| equal(&row.model, &model)) {
+                        return row.clone();
+                    }
+                    Arc::new(ProviderModelRow {
+                        id: model.id.clone(),
+                        revision: previous.map_or(1, |row| {
+                            row.revision
+                                .checked_add(1)
+                                .expect("model row revision exhausted")
+                        }),
+                        model,
+                    })
+                })
+                .collect();
+            self.request = ProviderLoadState::Ready;
+            self.failure = None;
+        }
+    }
+
     pub fn key(&self) -> &ProviderCollectionKey {
         &self.key
     }
@@ -255,6 +291,110 @@ impl ProviderRead {
     pub fn wait(self) -> anyhow::Result<Arc<ProviderCollectionPublication>> {
         self.wait_while(|| true)
     }
+    pub(crate) fn wait_for_picker(
+        self,
+        selected_model: Option<&str>,
+        current: impl Fn() -> bool,
+    ) -> anyhow::Result<Arc<ProviderCollectionPublication>> {
+        let owner = self.core.clone();
+        let base = self.wait_while(&current)?;
+        let Some(model) = selected_model else {
+            return Ok(base);
+        };
+        let ProviderCollection::Models { provider, purpose } = &base.key.collection else {
+            return Ok(base);
+        };
+        let Some(runtime) = list::runtime_id_from_cli_runtime_provider_key(provider) else {
+            return Ok(base);
+        };
+        let Some(selected) = base.models.iter().find(|row| row.id == model) else {
+            return Ok(base);
+        };
+        if base.request != ProviderLoadState::Ready
+            || selected
+                .model
+                .capabilities
+                .reasoning
+                .as_ref()
+                .is_some_and(|r| !r.effort_options.is_empty())
+        {
+            return Ok(base);
+        }
+        let core = owner
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("provider_read_cancelled"))?;
+        let epoch = core.provider_runtime_epoch();
+        anyhow::ensure!(
+            current() && core.provider_collection_allowed(&base.key),
+            "provider_read_cancelled"
+        );
+        let mut params = list::cli_runtime_list_models_params(&base.key.workspace_id, runtime);
+        params.model_id = Some(model.to_owned());
+        let sender = core.transport_runtime().ws_command_sender();
+        drop(core);
+        let mut response = sender.cli_runtime_list_models(params).map_err(|error| {
+            anyhow::anyhow!(
+                "{}",
+                crate::rpc::json_rpc_response_error(&error)
+                    .map(|error| pioneer_protocol::sanitize_runtime_diagnostic_line(
+                        &error.to_string()
+                    ))
+                    .unwrap_or_else(|| "provider_request_failed".into())
+            )
+        })?;
+        sanitize_runtime_model_diagnostics(&mut response);
+        let core = owner
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("provider_read_cancelled"))?;
+        anyhow::ensure!(
+            current()
+                && epoch == core.provider_runtime_epoch()
+                && core.provider_collection_allowed(&base.key),
+            "provider_read_cancelled"
+        );
+        anyhow::ensure!(
+            response.runtime_id == runtime,
+            "provider_collection_mismatch"
+        );
+        let mut next = (*base).clone();
+        next.request = ProviderLoadState::Failed;
+        next.apply_models(
+            list::provider_models_response_from_cli_runtime_models_response(
+                provider.clone(),
+                response.clone(),
+            ),
+            *purpose,
+        );
+        next.ensure_ready("provider_models_unavailable")?;
+        next.runtime_models = Some(Arc::new(response));
+        let mut store = core.provider_store.lock().expect("provider store poisoned");
+        let state = store
+            .collections
+            .get_mut(&base.key)
+            .ok_or_else(|| anyhow::anyhow!("provider_read_cancelled"))?;
+        if Arc::ptr_eq(&state.publication, &base) && state.request.is_none() {
+            core.publish_provider_collection(state, next);
+            return Ok(state.publication.clone());
+        }
+        // A concurrent picker can resolve a different row of the same catalog.
+        // Never replace its publication or deliver a retired catalog revision.
+        anyhow::ensure!(
+            state.publication.request == ProviderLoadState::Ready
+                && state
+                    .publication
+                    .runtime_models
+                    .as_ref()
+                    .is_some_and(|current| current.refreshed_at_unix_ms.is_some()
+                        && current.refreshed_at_unix_ms
+                            == next
+                                .runtime_models
+                                .as_ref()
+                                .and_then(|r| r.refreshed_at_unix_ms)),
+            "provider_read_cancelled"
+        );
+        Ok(Arc::new(next))
+    }
+
     pub fn wait_while(
         self,
         current: impl Fn() -> bool,
@@ -297,6 +437,16 @@ fn response_matches(key: &ProviderCollectionKey, response: &Response) -> bool {
         _ => false,
     }
 }
+fn sanitize_runtime_model_diagnostics(
+    response: &mut pioneer_protocol::CLIRuntimeListModelsResponse,
+) {
+    for diagnostic in &mut response.diagnostics {
+        diagnostic.message =
+            pioneer_protocol::sanitize_runtime_diagnostic_line(&diagnostic.message);
+        diagnostic.code = pioneer_protocol::sanitize_runtime_diagnostic_line(&diagnostic.code);
+    }
+}
+
 fn equal<T: serde::Serialize>(a: &T, b: &T) -> bool {
     serde_json::to_value(a).expect("provider serialization")
         == serde_json::to_value(b).expect("provider serialization")
@@ -603,12 +753,7 @@ impl ClientCore {
                 if expected != Some(response.runtime_id.as_str()) {
                     return;
                 }
-                for diagnostic in &mut response.diagnostics {
-                    diagnostic.message =
-                        pioneer_protocol::sanitize_runtime_diagnostic_line(&diagnostic.message);
-                    diagnostic.code =
-                        pioneer_protocol::sanitize_runtime_diagnostic_line(&diagnostic.code);
-                }
+                sanitize_runtime_model_diagnostics(&mut response);
                 let provider = list::cli_runtime_provider_key(&response.runtime_id);
                 let models = list::provider_models_response_from_cli_runtime_models_response(
                     provider,
@@ -679,39 +824,10 @@ impl ClientCore {
                     }
                 }
                 (
-                    Ok(Response::Models(mut response)),
+                    Ok(Response::Models(response)),
                     ProviderCollection::Models { provider, purpose },
                 ) if &response.provider == provider => {
-                    if *purpose == ProviderModelKind::Transcription {
-                        list::order_transcription_selector_models(&mut response.models);
-                    }
-                    let mut ids = std::collections::BTreeSet::new();
-                    if response.models.iter().all(|m| {
-                        !m.id.is_empty() && &m.provider == provider && ids.insert(m.id.clone())
-                    }) {
-                        next.models = response
-                            .models
-                            .into_iter()
-                            .map(|model| {
-                                let previous = next.models.iter().find(|row| row.id == model.id);
-                                if let Some(row) = previous.filter(|row| equal(&row.model, &model))
-                                {
-                                    return row.clone();
-                                }
-                                Arc::new(ProviderModelRow {
-                                    id: model.id.clone(),
-                                    revision: previous.map_or(1, |row| {
-                                        row.revision
-                                            .checked_add(1)
-                                            .expect("model row revision exhausted")
-                                    }),
-                                    model,
-                                })
-                            })
-                            .collect();
-                        next.request = ProviderLoadState::Ready;
-                        next.failure = None;
-                    }
+                    next.apply_models(response, *purpose);
                 }
                 _ => {}
             }

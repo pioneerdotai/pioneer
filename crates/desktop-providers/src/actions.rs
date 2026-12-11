@@ -309,6 +309,11 @@ fn normalize_cli_runtime_provider_inline_field(
     field: cli_provider_settings::CLIRuntimeProviderDraftField,
     value: &str,
 ) -> Option<String> {
+    let (default_binary, default_home) = cli_provider_settings::cli_runtime_provider_default_paths(
+        instance.kind,
+        &instance.id,
+        Some(&instance.binary_path),
+    );
     let trimmed = value.trim();
     Some(match field {
         cli_provider_settings::CLIRuntimeProviderDraftField::DisplayName => {
@@ -320,16 +325,14 @@ fn normalize_cli_runtime_provider_inline_field(
         }
         cli_provider_settings::CLIRuntimeProviderDraftField::BinaryPath => {
             if trimmed.is_empty() {
-                cli_provider_settings::cli_runtime_provider_default_binary_path(instance.kind)
-                    .to_owned()
+                default_binary.to_owned()
             } else {
                 trimmed.to_owned()
             }
         }
         cli_provider_settings::CLIRuntimeProviderDraftField::HomePath => {
             if trimmed.is_empty() {
-                cli_provider_settings::cli_runtime_provider_default_home_path(instance.kind)
-                    .to_owned()
+                default_home.to_owned()
             } else {
                 trimmed.to_owned()
             }
@@ -375,6 +378,10 @@ fn default_cli_runtime_display_name(
         pioneer_client::providers::types::CLIAgentRuntimeKind::OpenCode
             if instance.id == "opencode" =>
         {
+            return cli_provider_settings::cli_runtime_provider_default_display_name(instance.kind)
+                .to_owned();
+        }
+        pioneer_client::providers::types::CLIAgentRuntimeKind::Acp if instance.id == "acp" => {
             return cli_provider_settings::cli_runtime_provider_default_display_name(instance.kind)
                 .to_owned();
         }

@@ -72,6 +72,72 @@ pub struct CatalogModel {
     pub metadata: BTreeMap<String, Value>,
 }
 
+impl CatalogModel {
+    /// Overlay each available catalog field on the text returned by discovery.
+    pub fn apply_picker_text(
+        &self,
+        discovered_id: &str,
+        name: &mut Option<String>,
+        description: &mut Option<String>,
+    ) {
+        let is_id = |label: &str| {
+            label.eq_ignore_ascii_case(&self.id) || label.eq_ignore_ascii_case(discovered_id)
+        };
+        let label = self.name.trim();
+        let native_has_label = name
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|label| !label.is_empty() && !is_id(label));
+        // A catalog name synthesized from the model ID should not erase a useful native label.
+        if !label.is_empty() && (!is_id(label) || !native_has_label) {
+            *name = Some(label.to_owned());
+        }
+        if let Some(text) = self
+            .metadata
+            .get("sourceMetadata")
+            .and_then(|source| source.get("description"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            *description = Some(text.to_owned());
+        }
+    }
+
+    /// Effort names from the catalog, before transport-specific validation.
+    pub fn reasoning_effort_candidates(&self) -> Vec<String> {
+        let mut candidates = Vec::new();
+        if let Some(options) = self
+            .metadata
+            .get("sourceGeneration")
+            .and_then(|s| s["reasoningOptions"].as_array())
+        {
+            candidates.extend(
+                options
+                    .iter()
+                    .filter(|o| o["type"] == "effort")
+                    .flat_map(|o| o["values"].as_array().into_iter().flatten())
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+        if let Some(map) = self
+            .metadata
+            .get("thinkingLevelMap")
+            .and_then(Value::as_object)
+        {
+            for (key, value) in map {
+                let effort = if key == "off" { "none" } else { key };
+                candidates.retain(|e| e != effort);
+                if value.is_string() {
+                    candidates.push(effort.to_owned());
+                }
+            }
+        }
+        candidates
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ModelOrigins {
@@ -370,6 +436,18 @@ impl ModelCatalog {
         self.models.get(&provider)?.get(id)
     }
 
+    /// Resolve an opaque external model ID only when the source is explicit or unique.
+    pub fn external_model(&self, id: &str) -> Option<&CatalogModel> {
+        if let Some((provider, model)) = id.split_once('/')
+            && let Some(entry) = self.model(provider, model)
+        {
+            return Some(entry);
+        }
+        let mut matches = self.models.values().filter_map(|entries| entries.get(id));
+        let entry = matches.next()?;
+        matches.next().is_none().then_some(entry)
+    }
+
     /// Overlay display text only, for models already admitted by discovery.
     pub(crate) fn enrich_picker_text(&self, provider: &str, models: &mut [ProviderModelInfo]) {
         let Some(entries) = self.models.get(&catalog_provider(provider)) else {
@@ -379,26 +457,7 @@ impl ModelCatalog {
             let Some(entry) = entries.get(&model.id) else {
                 continue;
             };
-            let name = entry.name.trim();
-            let native_has_label = model
-                .name
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|name| !name.is_empty() && !name.eq_ignore_ascii_case(&model.id));
-            // A catalog name synthesized from the ID should not erase a label.
-            if !name.is_empty() && (!name.eq_ignore_ascii_case(&model.id) || !native_has_label) {
-                model.name = Some(name.to_owned());
-            }
-            if let Some(description) = entry
-                .metadata
-                .get("sourceMetadata")
-                .and_then(|source| source.get("description"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-            {
-                model.description = Some(description.to_owned());
-            }
+            entry.apply_picker_text(&model.id, &mut model.name, &mut model.description);
         }
     }
 
@@ -618,36 +677,10 @@ fn enrich_reasoning(provider: &str, model: &mut ProviderModelInfo, entry: Option
         .filter(|v| v.is_string() || v.is_null())
         .map(Value::is_null);
     let entry = crate::generation::reasoning_model(provider, entry, &native);
-    let mut candidates = Vec::new();
-    if let Some(entry) = entry.as_ref() {
-        if let Some(options) = entry
-            .metadata
-            .get("sourceGeneration")
-            .and_then(|s| s["reasoningOptions"].as_array())
-        {
-            candidates.extend(
-                options
-                    .iter()
-                    .filter(|o| o["type"] == "effort")
-                    .flat_map(|o| o["values"].as_array().into_iter().flatten())
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned),
-            );
-        }
-        if let Some(map) = entry
-            .metadata
-            .get("thinkingLevelMap")
-            .and_then(Value::as_object)
-        {
-            for (key, value) in map {
-                let effort = if key == "off" { "none" } else { key };
-                candidates.retain(|e| e != effort);
-                if value.is_string() {
-                    candidates.push(effort.to_owned());
-                }
-            }
-        }
-    }
+    let candidates = entry
+        .as_ref()
+        .map(CatalogModel::reasoning_effort_candidates)
+        .unwrap_or_default();
     // A confirmed native enum (including an empty one) is closed. Partial
     // facts override only their keys, leaving missing catalog fields available.
     let closed = native.get("effort.enum").copied().flatten().is_some();
@@ -811,6 +844,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn external_catalog_lookup_requires_an_exact_unambiguous_source() {
+        let catalog = fixture_catalog();
+        assert_eq!(
+            catalog
+                .external_model("anthropic/claude-opus-4-6")
+                .unwrap()
+                .provider,
+            "anthropic"
+        );
+        assert!(catalog.external_model("claude-opus-4-6").is_none());
+        assert!(catalog.external_model("not-in-catalog").is_none());
+    }
+
     fn fixture_catalog() -> ModelCatalog {
         ModelCatalog::parse(
             include_str!("../tests/fixtures/catalog/models.json"),
@@ -879,6 +926,14 @@ mod tests {
                 model
             };
             let mut models = [native(id), native("aurora-unlisted-928")];
+            let mut qualified = native(&format!("openai/{id}"));
+            entry.apply_picker_text(
+                &qualified.id,
+                &mut qualified.name,
+                &mut qualified.description,
+            );
+            assert_eq!(qualified.name.as_deref(), Some(expected_name));
+            assert_eq!(qualified.description.as_deref(), Some(expected_description));
             catalog.enrich_picker_text("openai", &mut models);
             assert_eq!(models[0].id, id);
             assert_eq!(models[0].name.as_deref(), Some(expected_name));

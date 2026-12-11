@@ -140,7 +140,9 @@
       "type": "string",
       "enum": [
         "codex",
-        "claude"
+        "claude",
+        "opencode",
+        "acp"
       ]
     },
     "CliRuntimeMcpReadinessReason": {
@@ -959,6 +961,7 @@
       "type": "string",
       "enum": [
         "Chat",
+        "Compaction",
         "AuxiliaryChat",
         "SelfImprovement",
         "Embeddings",

@@ -95,6 +95,7 @@ pub enum CliMcpInjectionKind {
     CodexManagedStdioMcp,
     ClaudeStrictStdioMcp,
     OpenCodeDynamicStdioMcp,
+    AcpSessionStdioMcp,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -103,6 +104,7 @@ pub enum CliMcpProjectionUpdateKind {
     CodexRestartAppServerResumeThread,
     ClaudeRestartProcessResumeSession,
     OpenCodeRestartServerResumeSession,
+    AcpRestartProcess,
 }
 
 /// Provider-specific MCP readiness evidence retained inside the Gateway.
@@ -501,6 +503,9 @@ pub struct CLIRuntimeRefreshResponse {
 pub struct CLIRuntimeListModelsParams {
     pub workspace_id: String,
     pub runtime_id: String,
+    /// Resolve session controls for this selected, already advertised ACP model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

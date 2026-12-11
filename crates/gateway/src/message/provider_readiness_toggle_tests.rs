@@ -2,7 +2,9 @@
 //! fake below; these fixtures never execute provider binaries.
 use super::tests::{mcp_readiness, model_snapshot, runtime_summary};
 use super::*;
-use pioneer_protocol::{GatewayCliRuntimeSettings, GatewaySettingsUpdate};
+use pioneer_protocol::{
+    GatewayCliRuntimeInstanceSettings, GatewayCliRuntimeSettings, GatewaySettingsUpdate,
+};
 
 fn ids(values: &[&str]) -> BTreeSet<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
@@ -39,6 +41,7 @@ fn ready_result(mut summary: RuntimeSummary, marker: &str) -> CliRuntimeProbeRes
             mcp.projection_update =
                 pioneer_protocol::CliMcpProjectionUpdateKind::ClaudeRestartProcessResumeSession;
         }
+        CLIAgentRuntimeKind::Acp => unreachable!("fixture covers the existing adapters"),
         CLIAgentRuntimeKind::OpenCode => {
             mcp.injection = pioneer_protocol::CliMcpInjectionKind::OpenCodeDynamicStdioMcp;
             mcp.projection_update =
@@ -511,12 +514,20 @@ impl Harness {
             name,
         )
         .unwrap();
-        let mut runtimes = GatewayCliRuntimeSettings::default();
-        let mut second = runtimes.instances[0].clone();
-        second.id = "codex_two".into();
-        second.display_name = "Codex two".into();
-        second.nickname = "codex_two".into();
-        runtimes.instances.push(second);
+        let second = GatewayCliRuntimeInstanceSettings {
+            id: "codex_two".into(),
+            display_name: "Codex two".into(),
+            nickname: "codex_two".into(),
+            ..GatewayCliRuntimeInstanceSettings::default_codex()
+        };
+        let mut runtimes = GatewayCliRuntimeSettings {
+            instances: vec![
+                GatewayCliRuntimeInstanceSettings::default_codex(),
+                GatewayCliRuntimeInstanceSettings::default_claude(),
+                GatewayCliRuntimeInstanceSettings::default_opencode(),
+                second,
+            ],
+        };
         for instance in &mut runtimes.instances {
             instance.binary_path = home
                 .path()
@@ -624,6 +635,7 @@ impl Harness {
                 &self.context,
                 request_id.clone(),
                 pioneer_protocol::CLIRuntimeListModelsParams {
+                    model_id: None,
                     workspace_id: self.workspace.clone(),
                     runtime_id: runtime_id.into(),
                 },

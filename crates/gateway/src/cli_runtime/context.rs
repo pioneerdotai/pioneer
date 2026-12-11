@@ -34,7 +34,9 @@ pub(crate) fn codex_input_text_chars(input: &[CLIRuntimeTurnInputItem]) -> usize
             CLIRuntimeTurnInputItem::Text { text } => text.chars().count(),
             CLIRuntimeTurnInputItem::Image { .. }
             | CLIRuntimeTurnInputItem::LocalImage { .. }
-            | CLIRuntimeTurnInputItem::Skill { .. } => 0,
+            | CLIRuntimeTurnInputItem::Skill { .. }
+            | CLIRuntimeTurnInputItem::FileReference { .. }
+            | CLIRuntimeTurnInputItem::Artifact { .. } => 0,
         })
     })
 }
@@ -477,6 +479,7 @@ pub(crate) fn completed_cli_history_budget(
         pioneer_protocol::CLIAgentRuntimeKind::Codex => "Codex CLI",
         pioneer_protocol::CLIAgentRuntimeKind::Claude => "Claude CLI",
         pioneer_protocol::CLIAgentRuntimeKind::OpenCode => "OpenCode CLI",
+        pioneer_protocol::CLIAgentRuntimeKind::Acp => "ACP CLI",
     };
     let mappings = history
         .iter()
@@ -611,6 +614,12 @@ pub(crate) fn cli_runtime_mcp_capabilities_input(
             .tools
             .iter()
             .filter(|tool| exact_definition(tool) == Some(NativeToolFamily::Tasks))
+            .map(|tool| tool.canonical_callable_name.clone())
+            .collect(),
+        native_computer_use_tools: projection
+            .tools
+            .iter()
+            .filter(|tool| exact_definition(tool) == Some(NativeToolFamily::ComputerUse))
             .map(|tool| tool.canonical_callable_name.clone())
             .collect(),
         total_tool_count: projection.tools.len(),

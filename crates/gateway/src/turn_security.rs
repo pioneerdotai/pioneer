@@ -44,6 +44,7 @@ pub(crate) enum TurnSecurityResolverExecutionBackend {
     CodexCli { runtime_id: String },
     ClaudeCli { runtime_id: String },
     OpenCodeCli { runtime_id: String },
+    AcpCli { runtime_id: String },
 }
 
 impl TurnSecurityResolverExecutionBackend {
@@ -54,6 +55,7 @@ impl TurnSecurityResolverExecutionBackend {
             Self::CodexCli { .. } => TurnSecurityExecutionBackendKind::CodexCli,
             Self::ClaudeCli { .. } => TurnSecurityExecutionBackendKind::ClaudeCli,
             Self::OpenCodeCli { .. } => TurnSecurityExecutionBackendKind::OpenCodeCli,
+            Self::AcpCli { .. } => TurnSecurityExecutionBackendKind::AcpCli,
         }
     }
 }
@@ -460,6 +462,15 @@ fn backend_snapshot_for(input: &TurnSecurityResolverInput) -> TurnSecurityBacken
                 cli_runtime_provider_capabilities(CLIAgentRuntimeProviderKind::Claude);
             TurnSecurityBackendSnapshot {
                 execution_backend: TurnSecurityExecutionBackendKind::ClaudeCli,
+                sandbox_backend: cli_provider_sandbox_backend(capabilities),
+                provider: Some(runtime_id.clone()),
+                capabilities: backend_capabilities_from_cli_provider(capabilities),
+            }
+        }
+        TurnSecurityResolverExecutionBackend::AcpCli { runtime_id } => {
+            let capabilities = cli_runtime_provider_capabilities(CLIAgentRuntimeProviderKind::Acp);
+            TurnSecurityBackendSnapshot {
+                execution_backend: TurnSecurityExecutionBackendKind::AcpCli,
                 sandbox_backend: cli_provider_sandbox_backend(capabilities),
                 provider: Some(runtime_id.clone()),
                 capabilities: backend_capabilities_from_cli_provider(capabilities),
@@ -1174,6 +1185,9 @@ fn resolve_execution_backend(
                 }
                 CLIAgentRuntimeKind::OpenCode => {
                     Ok(TurnSecurityResolverExecutionBackend::OpenCodeCli { runtime_id })
+                }
+                CLIAgentRuntimeKind::Acp => {
+                    Ok(TurnSecurityResolverExecutionBackend::AcpCli { runtime_id })
                 }
             }
         }
@@ -2086,6 +2100,35 @@ mod tests {
         assert!(snapshot.backend.capabilities.supports_request_permissions);
         assert!(!snapshot.backend.capabilities.supports_turn_scope_approval);
         assert_eq!(snapshot.enforcement, TurnSecurityEnforcementStatus::Active);
+    }
+
+    #[test]
+    fn acp_and_opencode_accept_all_composer_modes_with_provider_owned_permissions() {
+        for (id, kind) in [
+            ("grok", CLIAgentRuntimeKind::Acp),
+            ("opencode", CLIAgentRuntimeKind::OpenCode),
+        ] {
+            for mode in [
+                TurnPermissionMode::Supervised,
+                TurnPermissionMode::AutoAcceptEdits,
+                TurnPermissionMode::FullAccess,
+            ] {
+                let input = resolver_input_for_mode_and_backend(
+                    mode,
+                    Some(AgentExecutionBackend::CLIAgentRuntime {
+                        runtime_id: id.into(),
+                        runtime_kind: kind,
+                    }),
+                );
+                let snapshot = resolve_turn_execution_security(&input).unwrap();
+                assert_eq!(snapshot.permission_profile.mode, mode);
+                assert_eq!(
+                    snapshot.backend.sandbox_backend,
+                    Some(SandboxBackendKind::ProviderNative)
+                );
+                assert_eq!(snapshot.enforcement, TurnSecurityEnforcementStatus::Active);
+            }
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ fn configure_title_process(processor: &mut MessageProcessor, fixture: &std::path
         r#"#!/usr/bin/env python3
 import json, os, pathlib, sys, time
 assert sys.argv[1] == 'exec'
-assert '--ephemeral' in sys.argv and '--ignore-user-config' in sys.argv
+assert '--ephemeral' in sys.argv and '--ignore-user-config' not in sys.argv
 assert '--resume' not in sys.argv
 request = sys.stdin.read()
 home = pathlib.Path(os.environ['CODEX_HOME'])

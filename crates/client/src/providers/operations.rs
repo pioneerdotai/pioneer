@@ -733,6 +733,7 @@ mod tests {
                 instance.kind = match runtime_id {
                     "claude" => CLIAgentRuntimeKind::Claude,
                     "opencode" => CLIAgentRuntimeKind::OpenCode,
+                    "acp" => CLIAgentRuntimeKind::Acp,
                     _ => CLIAgentRuntimeKind::Codex,
                 };
                 instance.enabled = !enabled && success && !proxy;

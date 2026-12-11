@@ -186,7 +186,7 @@ impl SettingsIntent {
             }
             Self::CompactionModel { selection } => Some(GatewaySettingsUpdate {
                 general: Some(GatewayGeneralSettingsUpdate {
-                    compaction_model: Some(selection.clone()),
+                    compaction_model: Some(selection.clone().normalized_for_compaction().ok()?),
                     ..Default::default()
                 }),
                 ..Default::default()

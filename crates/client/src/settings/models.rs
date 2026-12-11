@@ -4,8 +4,7 @@ use crate::{
     providers::list::{cli_runtime_provider_key, runtime_id_from_cli_runtime_provider_key},
 };
 use pioneer_protocol::{
-    CLIAgentRuntimeKind, GatewayCliRuntimeInstanceSettings, GatewayModelSelection,
-    ModelSelectionTransport,
+    GatewayCliRuntimeInstanceSettings, GatewayModelSelection, ModelSelectionTransport,
 };
 
 pub fn from_selector(
@@ -20,11 +19,7 @@ pub fn from_selector(
                 .iter()
                 .find(|runtime| runtime.id == id && runtime.enabled)?;
             (
-                match runtime.kind {
-                    CLIAgentRuntimeKind::Codex => ModelSelectionTransport::Codex,
-                    CLIAgentRuntimeKind::Claude => ModelSelectionTransport::Claude,
-                    CLIAgentRuntimeKind::OpenCode => ModelSelectionTransport::OpenCode,
-                },
+                ModelSelectionTransport::for_cli_runtime(runtime.kind),
                 id.to_owned(),
             )
         } else {
@@ -42,6 +37,13 @@ pub fn from_selector(
     .normalized()
     .ok()
 }
+pub fn from_compaction_selector(
+    selection: ModelSelectorSelection,
+    runtimes: &[GatewayCliRuntimeInstanceSettings],
+) -> Option<GatewayModelSelection> {
+    from_selector(selection, runtimes).filter(GatewayModelSelection::supports_compaction)
+}
+
 pub fn to_selector(selection: &GatewayModelSelection) -> ModelSelectorSelection {
     match selection {
         GatewayModelSelection::Inherit => ModelSelectorSelection::default(),
