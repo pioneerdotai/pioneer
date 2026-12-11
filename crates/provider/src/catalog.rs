@@ -73,6 +73,37 @@ pub struct CatalogModel {
 }
 
 impl CatalogModel {
+    /// Overlay each available catalog field on the text returned by discovery.
+    pub fn apply_picker_text(
+        &self,
+        discovered_id: &str,
+        name: &mut Option<String>,
+        description: &mut Option<String>,
+    ) {
+        let is_id = |label: &str| {
+            label.eq_ignore_ascii_case(&self.id) || label.eq_ignore_ascii_case(discovered_id)
+        };
+        let label = self.name.trim();
+        let native_has_label = name
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|label| !label.is_empty() && !is_id(label));
+        // A catalog name synthesized from the model ID should not erase a useful native label.
+        if !label.is_empty() && (!is_id(label) || !native_has_label) {
+            *name = Some(label.to_owned());
+        }
+        if let Some(text) = self
+            .metadata
+            .get("sourceMetadata")
+            .and_then(|source| source.get("description"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            *description = Some(text.to_owned());
+        }
+    }
+
     /// Effort names from the catalog, before transport-specific validation.
     pub fn reasoning_effort_candidates(&self) -> Vec<String> {
         let mut candidates = Vec::new();
@@ -426,26 +457,7 @@ impl ModelCatalog {
             let Some(entry) = entries.get(&model.id) else {
                 continue;
             };
-            let name = entry.name.trim();
-            let native_has_label = model
-                .name
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|name| !name.is_empty() && !name.eq_ignore_ascii_case(&model.id));
-            // A catalog name synthesized from the ID should not erase a label.
-            if !name.is_empty() && (!name.eq_ignore_ascii_case(&model.id) || !native_has_label) {
-                model.name = Some(name.to_owned());
-            }
-            if let Some(description) = entry
-                .metadata
-                .get("sourceMetadata")
-                .and_then(|source| source.get("description"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-            {
-                model.description = Some(description.to_owned());
-            }
+            entry.apply_picker_text(&model.id, &mut model.name, &mut model.description);
         }
     }
 
@@ -914,6 +926,14 @@ mod tests {
                 model
             };
             let mut models = [native(id), native("aurora-unlisted-928")];
+            let mut qualified = native(&format!("openai/{id}"));
+            entry.apply_picker_text(
+                &qualified.id,
+                &mut qualified.name,
+                &mut qualified.description,
+            );
+            assert_eq!(qualified.name.as_deref(), Some(expected_name));
+            assert_eq!(qualified.description.as_deref(), Some(expected_description));
             catalog.enrich_picker_text("openai", &mut models);
             assert_eq!(models[0].id, id);
             assert_eq!(models[0].name.as_deref(), Some(expected_name));

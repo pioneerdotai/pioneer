@@ -659,9 +659,11 @@ fn models(
             let limits = known
                 .zip(catalog)
                 .map(|(entry, catalog)| catalog.limits(&entry.provider, &entry.id));
-            let label = model["name"]
-                .as_str()
-                .filter(|name| !name.trim().is_empty() && *name != id);
+            let mut name = model["name"].as_str().map(str::to_owned);
+            let mut description = model["description"].as_str().map(str::to_owned);
+            if let Some(entry) = known {
+                entry.apply_picker_text(id, &mut name, &mut description);
+            }
             let model_options = if current == Some(id) {
                 options
             } else {
@@ -669,20 +671,8 @@ fn models(
             };
             Some(RuntimeModelInfo {
                 id: id.into(),
-                name: label
-                    .or_else(|| known.map(|entry| entry.name.as_str()))
-                    .or_else(|| model["name"].as_str())
-                    .map(str::to_owned),
-                description: model["description"]
-                    .as_str()
-                    .or_else(|| {
-                        known?
-                            .metadata
-                            .get("sourceMetadata")?
-                            .get("description")?
-                            .as_str()
-                    })
-                    .map(str::to_owned),
+                name,
+                description,
                 family: None,
                 is_custom: false,
                 active: Some(true),
@@ -1133,10 +1123,11 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn catalog_efforts_are_candidates_until_the_agent_reports_model_controls() {
+    fn discovery_merges_catalog_text_and_defers_to_reported_effort_controls() {
         let entries = json!({"vendor": {"model-a": {
             "id":"model-a","provider":"vendor","api":"custom","baseUrl":"","name":"Model A",
             "contextWindow":1000,"maxTokens":100,"reasoning":true,"input":["text"],"cost":{},
+            "sourceMetadata":{"description":"Catalog description"},
             "sourceGeneration":{"reasoningOptions":[{"type":"effort","values":["low","high"]}]}
         }}});
         let origins = json!({"vendor":{"model-a":{
@@ -1145,7 +1136,10 @@ for line in sys.stdin:
         }}});
         let catalog = ModelCatalog::parse(&entries.to_string(), &origins.to_string()).unwrap();
         let mut options = json!([{"id":"model","category":"model","currentValue":"model-a",
-            "options":[{"value":"model-a"},{"value":"unknown"}]}]);
+        "options":[
+            {"value":"model-a","name":"Agent label","description":"Agent description"},
+            {"value":"unknown","name":"Private model","description":"Private description"}
+        ]}]);
         let discover = |options: &Value| {
             models(
                 options,
@@ -1155,6 +1149,10 @@ for line in sys.stdin:
             )
         };
         let rows = discover(&options);
+        assert_eq!(rows[0].name.as_deref(), Some("Model A"));
+        assert_eq!(rows[0].description.as_deref(), Some("Catalog description"));
+        assert_eq!(rows[1].name.as_deref(), Some("Private model"));
+        assert_eq!(rows[1].description.as_deref(), Some("Private description"));
         assert_eq!(rows[0].effort_options, ["low", "high"]);
         assert!(rows[1].effort_options.is_empty());
         assert!(effort_levels(&options).is_none());

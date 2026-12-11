@@ -1698,8 +1698,8 @@ pub(crate) async fn probe_opencode_instance(
     };
     let request_timeout = Duration::from_millis(instance.request_timeout_ms.max(1));
     let version = server.version.clone();
-    let catalog: Result<(JsonValue, JsonValue)> = async {
-        let providers = server.api.providers(request_timeout).await?;
+    let catalog: Result<JsonValue> = async {
+        server.api.providers(request_timeout).await?;
         let models = server.api.models(request_timeout).await?;
         // Health alone must not claim readiness for an unsupported surface.
         server
@@ -1712,12 +1712,12 @@ pub(crate) async fn probe_opencode_instance(
             .await?;
         server.api.session_status(request_timeout).await?;
         server.api.catalog(request_timeout).await?;
-        Ok((providers, models))
+        Ok(models)
     }
     .await;
     let stderr_before_close = server.stderr.lines().await;
     let close_result = server.close().await;
-    let (providers, catalog_models) = match catalog {
+    let catalog_models = match catalog {
         Ok(catalog) => catalog,
         Err(error) => {
             let message = bounded_safe_detail(format!("{error:#}").as_str());
@@ -1736,7 +1736,7 @@ pub(crate) async fn probe_opencode_instance(
             };
         }
     };
-    let models = opencode_models_from_response(&catalog_models, &providers);
+    let models = opencode_models_from_response(&catalog_models);
     let connected = models
         .iter()
         .filter_map(|m| m.id.split_once('/').map(|(p, _)| p.to_owned()))
@@ -1802,10 +1802,7 @@ pub(crate) async fn probe_opencode_instance(
     }
 }
 
-fn opencode_models_from_response(
-    models: &JsonValue,
-    providers: &JsonValue,
-) -> Vec<OpenCodeModelSnapshot> {
+fn opencode_models_from_response(models: &JsonValue) -> Vec<OpenCodeModelSnapshot> {
     let mut result = Vec::new();
     for model in models
         .as_array()
@@ -1817,13 +1814,6 @@ fn opencode_models_from_response(
         else {
             continue;
         };
-        let provider_name = providers
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|p| p["id"] == provider)
-            .and_then(|p| p["name"].as_str())
-            .unwrap_or(provider);
         let modalities = |key: &str| {
             model["capabilities"][key]
                 .as_array()
@@ -1837,7 +1827,10 @@ fn opencode_models_from_response(
         result.push(OpenCodeModelSnapshot {
             id: format!("{provider}/{id}"),
             name: model["name"].as_str().map(str::to_owned),
-            description: Some(provider_name.to_owned()),
+            description: model["description"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_owned),
             family: model["family"].as_str().map(str::to_owned),
             // V2 does not expose the old source=config classification.
             is_custom: model["canonical"]
@@ -6416,12 +6409,13 @@ mod tests {
             )
             .is_err()
         );
-        let models = json!([{"providerID":"local","id":"model","modelID":"model","name":"Local","enabled":true,"status":"active","cost":[],"time":{"released":0},"capabilities":{"tools":true,"input":["text","image"],"output":["text"]},"variants":[{"id":"high"}],"limit":{"context":10000,"output":1000}}]);
-        let catalog = opencode_models_from_response(
-            &models,
-            &json!([{"id":"local","name":"Local provider"}]),
-        );
+        let models = json!([{"providerID":"local","id":"model","modelID":"model","name":"Local","description":"Local model description","enabled":true,"status":"active","cost":[],"time":{"released":0},"capabilities":{"tools":true,"input":["text","image"],"output":["text"]},"variants":[{"id":"high"}],"limit":{"context":10000,"output":1000}}]);
+        let catalog = opencode_models_from_response(&models);
         assert_eq!(catalog[0].id, "local/model");
+        assert_eq!(
+            catalog[0].description.as_deref(),
+            Some("Local model description")
+        );
         assert_eq!(catalog[0].effort_options, vec!["high"]);
         assert_eq!(catalog[0].supports_vision, Some(true));
     }

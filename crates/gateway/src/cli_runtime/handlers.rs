@@ -13668,6 +13668,25 @@ pub(super) struct RuntimeModelListResult {
     pub(super) error_message: Option<String>,
 }
 
+impl RuntimeModelListResult {
+    /// OpenCode returns provider/model IDs. Codex and Claude have a fixed catalog source.
+    fn with_catalog_text(mut self, fixed_provider: Option<&str>) -> Self {
+        if let Ok(catalog) = pioneer_provider::catalog::model_catalog() {
+            for model in &mut self.models {
+                let id = model.id.as_str();
+                let (provider, catalog_id) = match fixed_provider {
+                    Some(provider) => (provider, id),
+                    None => id.split_once('/').unwrap_or(("opencode", id)),
+                };
+                if let Some(entry) = catalog.model(provider, catalog_id) {
+                    entry.apply_picker_text(id, &mut model.name, &mut model.description);
+                }
+            }
+        }
+        self
+    }
+}
+
 fn runtime_model_list_from_codex_probe(
     probe: CodexModelListProbeSnapshot,
     custom_models: &[String],
@@ -13704,6 +13723,7 @@ fn runtime_model_list_from_codex_probe(
         diagnostics,
         error_message,
     }
+    .with_catalog_text(Some("openai-codex"))
 }
 
 fn runtime_model_list_from_claude_probe(probe: ClaudeModelListSnapshot) -> RuntimeModelListResult {
@@ -13727,6 +13747,7 @@ fn runtime_model_list_from_claude_probe(probe: ClaudeModelListSnapshot) -> Runti
         diagnostics,
         error_message,
     }
+    .with_catalog_text(Some("anthropic"))
 }
 
 fn runtime_model_list_from_acp_probe(
@@ -13781,6 +13802,7 @@ fn runtime_model_list_from_opencode_probe(
         diagnostics,
         error_message,
     }
+    .with_catalog_text(None)
 }
 
 fn runtime_model_from_codex_model(model: CodexModelSnapshot) -> RuntimeModelInfo {
