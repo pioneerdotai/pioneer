@@ -104,6 +104,23 @@ impl CrudStore {
             .await
     }
 
+    pub async fn compaction_source_turn_metadata(
+        &self,
+        workspace: &str,
+        thread: &str,
+        turns: &[&str],
+        kind: PagedSource,
+        after_turn: &str,
+        after: i64,
+        fence: &HistoryReadFence,
+    ) -> Result<SourcePage> {
+        self.compaction_store()
+            .compaction_source_turn_metadata(
+                workspace, thread, turns, kind, after_turn, after, fence,
+            )
+            .await
+    }
+
     /// Apply the historical cutoff during metadata discovery, before payloads.
     pub async fn compaction_source_metadata_page_before(
         &self,
@@ -385,6 +402,18 @@ impl CrudStore {
             .await
     }
 
+    pub async fn compaction_history_causal_boundaries(
+        &self,
+        workspace: &str,
+        thread: &str,
+        turns: &[&str],
+        fence: &HistoryReadFence,
+    ) -> Result<Vec<HistoryCausalBoundary>> {
+        self.compaction_store()
+            .compaction_history_causal_boundaries(workspace, thread, turns, fence)
+            .await
+    }
+
     /// Bounded relationship metadata for a single selected turn. A Task status
     /// alone does not close its command: the identified outcome event must
     /// already exist below the same event fence. This grants no child-history
@@ -433,6 +462,70 @@ impl CrudStore {
             .await
     }
 
+    pub async fn history_lane_selection(
+        &self,
+        workspace: &str,
+        thread: &str,
+        excluded: Option<&str>,
+        fence: &HistoryReadFence,
+        deliveries: bool,
+    ) -> Result<serde_json::Value> {
+        self.compaction_store()
+            .history_lane_selection(workspace, thread, excluded, fence, deliveries)
+            .await
+    }
+
+    pub async fn history_delivery_matches(
+        &self,
+        workspace: &str,
+        thread: &str,
+        excluded: Option<&str>,
+        fence: &HistoryReadFence,
+        delivery_id: &str,
+        expected: Option<&serde_json::Value>,
+    ) -> Result<bool> {
+        self.compaction_store()
+            .history_delivery_matches(workspace, thread, excluded, fence, delivery_id, expected)
+            .await
+    }
+
+    pub async fn checkpoint_history_tail(
+        &self,
+        workspace: &str,
+        thread: &str,
+        root: &SourceRef,
+        fingerprint: &str,
+        covered: &[SourceRef],
+        item_aliases: &std::collections::BTreeSet<(String, String, String)>,
+        covered_input_turns: &std::collections::BTreeSet<&str>,
+        current_turn: &str,
+        dispatch_item_prefix: &str,
+        use_manifest: bool,
+    ) -> Result<
+        Option<(
+            i64,
+            pioneer_compaction::frozen::FrozenMessageRef,
+            serde_json::Value,
+            Vec<pioneer_crud_compaction::history::CheckpointPrefixEvent>,
+            Vec<pioneer_compaction::SourceRef>,
+        )>,
+    > {
+        self.compaction_store()
+            .checkpoint_history_tail(
+                workspace,
+                thread,
+                root,
+                fingerprint,
+                covered,
+                item_aliases,
+                covered_input_turns,
+                current_turn,
+                dispatch_item_prefix,
+                use_manifest,
+            )
+            .await
+    }
+
     /// Discover at most 128 metadata rows, including active turns. Eligibility
     /// is determined from complete canonical rounds/events below the captured
     /// fence, never by a later mutable terminal status alone.
@@ -474,6 +567,19 @@ impl CrudStore {
     ) -> Result<DeliveredTaskOutputPage> {
         self.compaction_store()
             .compaction_delivered_output_page(workspace, thread, cursor, fence)
+            .await
+    }
+
+    pub async fn compaction_selected_delivery_page(
+        &self,
+        workspace: &str,
+        thread: &str,
+        turns: &[&str],
+        after: Option<(&str, i64)>,
+        fence: &HistoryReadFence,
+    ) -> Result<DeliveredTaskOutputPage> {
+        self.compaction_store()
+            .compaction_selected_delivery_page(workspace, thread, turns, after, fence)
             .await
     }
 

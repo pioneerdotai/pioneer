@@ -24,6 +24,7 @@ pub struct HistoryTurnBoundary {
     pub status: String,
     pub turn_kind: String,
     pub send_mode: Option<String>,
+    pub message_revision: i64,
     pub input_high_water: i64,
     pub event_high_water: i64,
     pub context_high_water: i64,
@@ -124,6 +125,12 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
     {
         return Ok(Vec::new());
     }
+    // Foreign turn_id columns use the database default collation. Match their
+    // indexes for correlated lookups while retaining turn.id's own cursor order.
+    let foreign_turn_id = Expr::cust_with_expr(
+        r#"$1 COLLATE "default""#,
+        Expr::col((turn::Entity, turn::Column::Id)),
+    );
     let mut query = turn::Entity::find()
         .select_only()
         .join(
@@ -145,7 +152,7 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
                                 .from(compaction_turn_creation::Entity)
                                 .and_where(
                                     Expr::col(compaction_turn_creation::Column::TurnId)
-                                        .eq(Expr::col((turn::Entity, turn::Column::Id))),
+                                        .eq(foreign_turn_id.clone()),
                                 )
                                 .to_owned()
                                 .into(),
@@ -164,6 +171,7 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
         .expr(Expr::col((turn::Entity, turn::Column::Status)))
         .expr(Expr::col((turn::Entity, turn::Column::TurnKind)))
         .expr(Expr::col((turn::Entity, turn::Column::SendMode)))
+        .expr(Expr::col((turn::Entity, turn::Column::MessageRevision)))
         .expr_as(
             Expr::SubQuery(
                 None,
@@ -199,7 +207,7 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
                         )
                         .and_where(
                             Expr::col(("s", turn_input::Column::TurnId))
-                                .eq(Expr::col((turn::Entity, turn::Column::Id)))
+                                .eq(foreign_turn_id.clone())
                                 .and(
                                     Expr::col((
                                         "r",
@@ -253,7 +261,7 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
                         )
                         .and_where(
                             Expr::col(("s", turn_event::Column::TurnId))
-                                .eq(Expr::col((turn::Entity, turn::Column::Id)))
+                                .eq(foreign_turn_id.clone())
                                 .and(
                                     Expr::col((
                                         "r",
@@ -310,7 +318,7 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
                         )
                         .and_where(
                             Expr::col(("s", turn_llm_context::Column::TurnId))
-                                .eq(Expr::col((turn::Entity, turn::Column::Id)))
+                                .eq(foreign_turn_id.clone())
                                 .and(
                                     Expr::col((
                                         "r",
@@ -347,10 +355,7 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
             Query::select()
                 .expr(Expr::val(1_i64))
                 .from(compaction_turn_creation::Entity)
-                .and_where(
-                    Expr::col(compaction_turn_creation::Column::TurnId)
-                        .eq(Expr::col((turn::Entity, turn::Column::Id))),
-                )
+                .and_where(Expr::col(compaction_turn_creation::Column::TurnId).eq(foreign_turn_id))
                 .and_where(
                     Expr::col(compaction_turn_creation::Column::Sequence).gt(fence.turn_order),
                 )
@@ -358,6 +363,9 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
         )
         .not(),
     );
+    if let Some(first) = fence.checkpoint_tail_from {
+        query = query.filter(turn::Column::InsertionOrdinal.gte(first));
+    }
     if let Some(before) = fence.before {
         query = query.filter(history_before(
             Expr::col((turn::Entity, turn::Column::CreatedAt)),

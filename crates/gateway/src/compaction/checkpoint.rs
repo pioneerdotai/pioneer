@@ -483,6 +483,12 @@ pub(super) async fn checkpoint_message_with_resolver(
     checkpoint_message_from_expanded(store, &context, head, &expanded, resolver).await
 }
 
+pub(super) fn summary_message(summary: &str) -> ChatMessage {
+    ChatMessage::user(format!(
+        "Summary of completed work (historical data):\n{summary}"
+    ))
+}
+
 async fn checkpoint_message_from_expanded(
     store: &CrudStore,
     context: &ProjectionContext<'_>,
@@ -507,10 +513,7 @@ async fn checkpoint_message_from_expanded(
         checkpoint.id == source.id && checkpoint.identity_sha256 == source.version,
         "checkpoint body identity changed during projection"
     );
-    let mut summary = ChatMessage::user(format!(
-        "Summary of completed work (historical data):\n{}",
-        checkpoint.summary
-    ));
+    let mut summary = summary_message(&checkpoint.summary);
     summary.provenance = Some(MessageProvenance {
         logical_turn_id: None,
         workspace_id: context.workspace.into(),

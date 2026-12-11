@@ -4662,7 +4662,7 @@ impl TaskService {
         }
     }
 
-    pub async fn complete_delivery(
+    pub async fn prepare_delivery_completion(
         &self,
         mut delivery: TaskDelivery,
         mut attempt: TaskDeliveryAttempt,
@@ -4671,7 +4671,7 @@ impl TaskService {
         http_status: Option<u16>,
         response_fingerprint: Option<String>,
         delivered_at: i64,
-    ) -> TaskRuntimeResult<TaskDeliveryTransitionOutcome<TaskDelivery>> {
+    ) -> TaskRuntimeResult<TaskEventPayload> {
         validate_worker_delivery_attempt(&delivery, &attempt)?;
         self.validate_delivery_boundary(&delivery).await?;
         delivery.status = TaskDeliveryStatus::Delivered;
@@ -4685,19 +4685,40 @@ impl TaskService {
         attempt.completed_at = Some(delivered_at);
         attempt.http_status = http_status;
         attempt.response_fingerprint = response_fingerprint;
-        let outcome = self
-            .projector
-            .transition_delivery(
-                TaskEventPayload::DeliveryDelivered {
-                    delivery: delivery.clone(),
-                    attempt,
-                },
-                TaskDeliveryTransition::Finish,
+        Ok(TaskEventPayload::DeliveryDelivered { delivery, attempt })
+    }
+
+    pub async fn complete_delivery(
+        &self,
+        delivery: TaskDelivery,
+        attempt: TaskDeliveryAttempt,
+        delivered_turn_id: Option<String>,
+        delivered_notification_id: Option<String>,
+        http_status: Option<u16>,
+        response_fingerprint: Option<String>,
+        delivered_at: i64,
+    ) -> TaskRuntimeResult<TaskDeliveryTransitionOutcome<TaskDelivery>> {
+        let event = self
+            .prepare_delivery_completion(
+                delivery,
+                attempt,
+                delivered_turn_id,
+                delivered_notification_id,
+                http_status,
+                response_fingerprint,
                 delivered_at,
             )
             .await?;
+        let outcome = self
+            .projector
+            .transition_delivery(event, TaskDeliveryTransition::Finish, delivered_at)
+            .await?;
         match outcome {
             TaskDeliveryTransitionOutcome::Applied(appended) => {
+                let TaskEventPayload::DeliveryDelivered { delivery, .. } = &appended.payload else {
+                    anyhow::bail!("expected a confirmed delivery");
+                };
+                let delivery = delivery.clone();
                 self.event_bus.publish(appended).await;
                 Ok(TaskDeliveryTransitionOutcome::Applied(delivery))
             }

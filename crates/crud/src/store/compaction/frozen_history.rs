@@ -256,6 +256,30 @@ impl CrudStore {
             .await
     }
 
+    pub async fn compaction_share_message_prefix(
+        &self,
+        workspace: &str,
+        owner: &str,
+        manifest: &str,
+        messages: &[pioneer_compaction::frozen::FrozenMessageRef],
+    ) -> Result<u64> {
+        self.compaction_store()
+            .compaction_share_message_prefix(workspace, owner, manifest, messages)
+            .await
+    }
+
+    pub async fn compaction_share_import_prefix(
+        &self,
+        workspace: &str,
+        owner: &str,
+        manifest: &str,
+        imports: &[(u64, PreparedFrozenImport)],
+    ) -> Result<u64> {
+        self.compaction_store()
+            .compaction_share_import_prefix(workspace, owner, manifest, imports)
+            .await
+    }
+
     pub async fn compaction_share_frozen_prefix(
         &self,
         workspace: &str,

@@ -117,6 +117,40 @@ impl CrudStore {
         execution_graph: Option<AgentExecutionGraphCommitInput>,
         agent_turn_response: Option<AgentTurnResponseInput>,
     ) -> Result<Option<AgentExecutionGraphCommitResult>> {
+        self.materialize_turn_events_atomically_with_completion(
+            events,
+            event_timestamp_secs,
+            creation,
+            admission,
+            authority_envelope,
+            execution,
+            execution_security_snapshot,
+            agent_action,
+            execution_graph,
+            agent_turn_response,
+            None,
+        )
+        .await
+        .map(|(graph, _)| graph)
+    }
+
+    pub(crate) async fn materialize_turn_events_atomically_with_completion(
+        &self,
+        events: Vec<TurnEventPayload>,
+        event_timestamp_secs: i64,
+        creation: Option<NewUserThreadCreation>,
+        admission: Option<NewTurnAdmission>,
+        authority_envelope: Option<(String, String)>,
+        execution: Option<NewTurnExecution>,
+        execution_security_snapshot: Option<(String, TurnExecutionSecuritySnapshot)>,
+        agent_action: Option<AgentCommitInput>,
+        execution_graph: Option<AgentExecutionGraphCommitInput>,
+        agent_turn_response: Option<AgentTurnResponseInput>,
+        delivery_completion: Option<crate::TaskEventPayload>,
+    ) -> Result<(
+        Option<AgentExecutionGraphCommitResult>,
+        Option<crate::AppendedTaskEvent>,
+    )> {
         let _release_wake = (events
             .iter()
             .any(|event| terminal_turn_execution_status_for_event(event).is_some()))
@@ -128,23 +162,35 @@ impl CrudStore {
         let claim_expires_at =
             unix_to_datetime(event_timestamp_secs.saturating_add(TURN_EVENT_PROJECTION_LEASE_SECS));
 
-        self.retry_write_on_conflict(|| {
-            self.materialize_turn_events_atomically_once(
-                _ownership_change.as_ref(),
-                events.clone(),
-                created_at,
-                claim_expires_at,
-                creation.clone(),
-                admission.clone(),
-                authority_envelope.clone(),
-                execution.clone(),
-                execution_security_snapshot.clone(),
-                agent_action.clone(),
-                execution_graph.clone(),
-                agent_turn_response.clone(),
+        let delivery_change = delivery_completion.as_ref().map(|event| {
+            pioneer_crud_tasks::work_change::TaskWorkChange::for_tasks(
+                &self.connection,
+                [event.task_id().to_owned()],
             )
-        })
-        .await
+        });
+        let result = self
+            .retry_write_on_conflict(|| {
+                self.materialize_turn_events_atomically_once(
+                    _ownership_change.as_ref(),
+                    events.clone(),
+                    created_at,
+                    claim_expires_at,
+                    creation.clone(),
+                    admission.clone(),
+                    authority_envelope.clone(),
+                    execution.clone(),
+                    execution_security_snapshot.clone(),
+                    agent_action.clone(),
+                    execution_graph.clone(),
+                    agent_turn_response.clone(),
+                    delivery_completion.clone(),
+                )
+            })
+            .await;
+        if let (Some(change), Ok((_, appended))) = (delivery_change, &result) {
+            change.completed(appended.is_some());
+        }
+        result
     }
 
     pub(crate) async fn materialize_turn_events_atomically_with_creation(
@@ -183,7 +229,14 @@ impl CrudStore {
         agent_action: Option<AgentCommitInput>,
         execution_graph: Option<AgentExecutionGraphCommitInput>,
         agent_turn_response: Option<AgentTurnResponseInput>,
-    ) -> futures_util::future::BoxFuture<'a, Result<Option<AgentExecutionGraphCommitResult>>> {
+        delivery_completion: Option<crate::TaskEventPayload>,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<(
+            Option<AgentExecutionGraphCommitResult>,
+            Option<crate::AppendedTaskEvent>,
+        )>,
+    > {
         Box::pin(async move {
             let control_wakes = {
                 let mut wakes = event_wakes(&events);
@@ -305,6 +358,27 @@ impl CrudStore {
                 prepare_turn_event_envelope_for_permanent_storage(&self.connection, event).await?,
             );
         }
+        let task_store = self.task_event_store();
+        let completion = match delivery_completion {
+            Some(event) => {
+                let crate::TaskEventPayload::DeliveryDelivered { delivery, .. } = &event else {
+                    bail!("thread result requires a delivery completion");
+                };
+                anyhow::ensure!(delivery.mode == pioneer_protocol::TaskDeliveryMode::Thread && events.iter().all(|e|
+                    Some(e.turn_id()) == delivery.delivered_turn_id.as_deref()
+                    && Some(e.thread_id()) == delivery.target_thread_id.as_deref()
+                    && e.workspace_id() == delivery.workspace_id), "delivery completion destination mismatch");
+                let item_id = pioneer_protocol::task_delivery_result_item_id(&delivery.id);
+                let has_result = events.iter().any(|event| match event {
+                    TurnEventPayload::ItemCompleted(item) => item.item.item_id() == item_id,
+                    TurnEventPayload::TurnFailed(_) => delivery.error_snapshot.is_some(),
+                    _ => false,
+                });
+                anyhow::ensure!(has_result, "delivery completion has no matching result");
+                Some(task_store.prepare_thread_completion(event).await?)
+            }
+            None => None,
+        };
         let transaction = self
             .connection
             .begin()
@@ -523,6 +597,16 @@ impl CrudStore {
 
         html_changed = html_before != terminal_cleanup::html_turn_lifetimes(&transaction, &html_turns).await?;
 
+        let appended = match completion {
+            Some(prepared) => match task_store.confirm_thread_delivery_in_transaction(&transaction, prepared).await? {
+                crate::TaskDeliveryTransitionOutcome::Applied(event) => Some(event),
+                crate::TaskDeliveryTransitionOutcome::Superseded => {
+                    transaction.rollback().await?;
+                    return Err(crate::ThreadDeliverySuperseded.into());
+                }
+            },
+            None => None,
+        };
         let already_possible = CANONICAL_TURN_COMMIT_POSSIBLE
             .try_with(|possible| possible.replace(true))
             .ok();
@@ -542,7 +626,7 @@ impl CrudStore {
             change.register(execution);
         }
 
-        Ok(execution_graph_result)
+        Ok((execution_graph_result, appended.map(|event| event.into_owned())))
         }.await;
         if result.is_ok() { if let Some(change) = task_change { change.completed(&self.connection).await?; } }
         result

@@ -388,9 +388,7 @@ async fn frozen_own_imports_require_exact_output_membership_and_atomic_publicati
         frozen_count(&store, "compaction_frozen_import_data").await,
         1
     );
-    // The import still matches, but its target is not stored yet when the
-    // message prefix diverges. Prefix preparation (including retry) must let
-    // the normal message-then-import append path complete the capture.
+    // A mismatch at message zero leaves the import's target at ordinal one intact.
     let mut divergent_messages = context_messages.clone();
     divergent_messages[0].wire_sha256 = "d".repeat(64);
     let divergent = descriptor("assembled-divergent", &divergent_messages);
@@ -401,16 +399,15 @@ async fn frozen_own_imports_require_exact_output_membership_and_atomic_publicati
     for _ in 0..2 {
         assert_eq!(
             store
-                .compaction_share_frozen_prefix(
+                .compaction_share_message_prefix(
                     "ws",
                     "thread",
                     &divergent.manifest_id,
-                    &divergent_messages,
-                    &imports,
+                    &divergent_messages
                 )
                 .await
                 .unwrap(),
-            (0, 0)
+            0
         );
     }
     store
@@ -423,10 +420,15 @@ async fn frozen_own_imports_require_exact_output_membership_and_atomic_publicati
         )
         .await
         .unwrap();
-    store
-        .compaction_append_frozen_imports("ws", "thread", &divergent.manifest_id, 0, &imports)
-        .await
-        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            store
+                .compaction_share_import_prefix("ws", "thread", &divergent.manifest_id, &imports)
+                .await
+                .unwrap(),
+            1
+        );
+    }
     assert!(
         store
             .compaction_finish_frozen_history("ws", "thread", &divergent)

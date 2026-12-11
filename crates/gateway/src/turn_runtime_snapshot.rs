@@ -201,12 +201,19 @@ pub(crate) async fn accepted_history_scopes_from_snapshot(
     store: &CrudStore,
     snapshot: &TurnRuntimeSnapshotRecord,
 ) -> Result<std::collections::BTreeSet<String>> {
+    Ok(accepted_runtime_scope(store, snapshot).await?.0)
+}
+
+async fn accepted_runtime_scope(
+    store: &CrudStore,
+    snapshot: &TurnRuntimeSnapshotRecord,
+) -> Result<(std::collections::BTreeSet<String>, Option<String>)> {
     let context: AgentTurnHookRuntimeContext =
         from_snapshot_json(&snapshot.hook_runtime_context_json, "hook runtime context")?;
     let mut allowed = std::collections::BTreeSet::from([snapshot.thread_id.clone()]);
     allowed.extend(context.conversation_thread_id.iter().cloned());
     if snapshot.history_json.trim_start().starts_with('[') {
-        return Ok(allowed);
+        return Ok((allowed, None));
     }
     let descriptor: pioneer_compaction::frozen::FrozenHistoryRef =
         from_snapshot_json(&snapshot.history_json, "frozen history reference")?;
@@ -248,7 +255,7 @@ pub(crate) async fn accepted_history_scopes_from_snapshot(
         )
         .await?,
     );
-    Ok(allowed)
+    Ok((allowed, Some(owner)))
 }
 
 pub(crate) async fn restored_conversation_scope_projection_from_snapshot(
@@ -266,11 +273,11 @@ pub(crate) async fn restored_conversation_scope_projection_from_snapshot(
         &snapshot.history_json,
     )
     .await?;
-    let allowed = accepted_history_scopes_from_snapshot(store, snapshot).await?;
+    let (allowed, owner) = accepted_runtime_scope(store, snapshot).await?;
     let history = crate::compaction::frozen::restore_accepted_history_for_execution_with_order(
         store,
         &snapshot.workspace_id,
-        context.conversation_thread_id.as_deref(),
+        owner.as_deref(),
         &snapshot.thread_id,
         &allowed,
         &snapshot.history_json,

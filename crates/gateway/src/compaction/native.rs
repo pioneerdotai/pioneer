@@ -980,6 +980,7 @@ pub(super) async fn prepare_native_projection_from_history(
         expected_checkpoint,
         checkpoint,
         checkpoint_graphs,
+        ..
     } = prepared;
     prepare_native_projection_with_prepared(
         store,
@@ -1221,6 +1222,7 @@ async fn refresh_native_history(
         expected_checkpoint,
         checkpoint,
         mut checkpoint_graphs,
+        ..
     } = prepared;
     let is_current = |thread: &str, scope: &str| {
         thread == context.thread_id

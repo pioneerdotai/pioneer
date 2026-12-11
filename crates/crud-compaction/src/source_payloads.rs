@@ -13,10 +13,16 @@ struct PayloadLocation {
     ordinal: i64,
     payload: Option<String>,
     payload_id: Option<String>,
+    original_bytes: Option<i64>,
+    original_chars: Option<i64>,
+    sha256: Option<Vec<u8>>,
+    codec: Option<i16>,
+    body: Option<Vec<u8>>,
 }
 
 pub enum CapturedSource {
     Inline(String),
+    Frame(pioneer_crud_payloads::Frame),
     Portable(pioneer_crud_payloads::storage::CapturedPayload),
 }
 
@@ -24,6 +30,7 @@ impl CapturedSource {
     pub fn into_text(self) -> anyhow::Result<String> {
         match self {
             Self::Inline(text) => Ok(text),
+            Self::Frame(frame) => frame.decode(pioneer_crud_payloads::BLOCK_BYTES),
             Self::Portable(body) => body.into_text(),
         }
     }
@@ -137,14 +144,42 @@ pub async fn capture(
         thread,
         sources,
         limit,
-        "s.payload::text AS payload, NULL::text AS payload_id",
-        "s.payload::text AS payload, s.payload_payload_id AS payload_id",
+        "s.payload::text AS payload, NULL::text AS payload_id, NULL::bigint AS original_bytes,
+         NULL::bigint AS original_chars, NULL::bytea AS sha256, NULL::smallint AS codec, NULL::bytea AS body",
+        &format!(
+            "s.payload::text AS payload, s.payload_payload_id AS payload_id, p.original_bytes, p.original_chars,
+             p.sha256, p.codec, CASE WHEN p.original_bytes BETWEEN 1 AND {} AND octet_length(p.body)<=p.original_bytes
+                                     THEN p.body END AS body",
+            pioneer_crud_payloads::BLOCK_BYTES
+        ),
     ))
     .all(db)
     .await?;
     let mut captured = Vec::with_capacity(rows.len());
     for row in rows {
-        let body = if let Some(id) = row.payload_id {
+        // Small portable values live in the joined row. Decode them after the
+        // transaction using the same checks as a single-block portable read.
+        let body = if let Some(bytes) = row.body {
+            CapturedSource::Frame(pioneer_crud_payloads::Frame {
+                encoding: row
+                    .codec
+                    .context("missing portable payload codec")?
+                    .try_into()?,
+                bytes,
+                original_bytes: usize::try_from(
+                    row.original_bytes.context("missing portable byte length")?,
+                )?,
+                original_chars: usize::try_from(
+                    row.original_chars
+                        .context("missing portable character length")?,
+                )?,
+                sha256: row
+                    .sha256
+                    .context("missing portable checksum")?
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid portable checksum length"))?,
+            })
+        } else if let Some(id) = row.payload_id {
             CapturedSource::Portable(
                 storage::capture(db, &id, Selection::Full)
                     .await?

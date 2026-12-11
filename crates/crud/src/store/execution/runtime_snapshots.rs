@@ -21,6 +21,27 @@ impl CrudStore {
             .await
     }
 
+    pub async fn publish_runtime_history(
+        &self,
+        snapshot: NewTurnRuntimeSnapshot,
+        source_epochs: &std::collections::BTreeMap<String, u64>,
+        publication: &pioneer_crud_compaction::HistoryPublication,
+    ) -> Result<TurnRuntimeSnapshotRecord> {
+        self.compaction_store()
+            .publish_runtime_history(snapshot, source_epochs, publication)
+            .await
+    }
+
+    pub async fn verify_history_for_dispatch(
+        &self,
+        workspace: &str,
+        publication: &pioneer_crud_compaction::HistoryPublication,
+    ) -> Result<()> {
+        self.compaction_store()
+            .verify_history_for_dispatch(workspace, publication)
+            .await
+    }
+
     pub async fn get_turn_runtime_snapshot(
         &self,
         turn_id: &str,

@@ -2,6 +2,7 @@
 pub use crate::store::tasks::delivery_lifecycle::TaskDeliveryCommitTestKind;
 pub use crate::store::tasks::delivery_lifecycle::{
     TaskCancellationRunsChanged, TaskDeliveryTransition, TaskDeliveryTransitionOutcome,
+    ThreadDeliverySuperseded,
 };
 pub use crate::store::tasks::event_context::{
     TaskAnchorAgent, TaskAnchorContext, TaskEventContext,

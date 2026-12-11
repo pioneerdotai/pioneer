@@ -221,6 +221,22 @@ impl CrudStore {
         attempt_id: String,
         execution_window_index: u32,
     ) -> Result<(CliRuntimeTurnBindingRecord, CliRuntimeTurnAttemptRecord)> {
+        self.prepare_cli_runtime_initial_attempt_with_history(
+            binding,
+            attempt_id,
+            execution_window_index,
+            None,
+        )
+        .await
+    }
+
+    pub async fn prepare_cli_runtime_initial_attempt_with_history(
+        &self,
+        binding: NewCliRuntimeTurnBinding,
+        attempt_id: String,
+        execution_window_index: u32,
+        history: Option<&pioneer_crud_compaction::HistoryPublication>,
+    ) -> Result<(CliRuntimeTurnBindingRecord, CliRuntimeTurnAttemptRecord)> {
         let control_wakes = vec![
             GatewayControlWake::Turn(binding.turn_id.clone()),
             GatewayControlWake::CommandTurn(binding.turn_id.clone()),
@@ -237,9 +253,20 @@ impl CrudStore {
                 root.locator().is_some(),
             )?;
             self.retry_write_on_conflict(|| async {
+                let validation = match history {
+                    Some(proof) => {
+                        Some(proof.prepare(&self.connection, &binding.workspace_id).await?)
+                    }
+                    None => None,
+                };
                 let transaction = self
                     .connection
-                    .begin()
+                    .begin_with_config(
+                        history
+                            .is_some()
+                            .then_some(sea_orm::IsolationLevel::ReadCommitted),
+                        None,
+                    )
                     .await
                     .context("failed to begin CLI runtime initial attempt transaction")?;
 
@@ -260,6 +287,17 @@ impl CrudStore {
                         stored_binding.updated_at,
                     )
                     .await?;
+                    if let Some(proof) = validation {
+                        proof
+                            .verify(&transaction, &binding.workspace_id, true)
+                            .await?;
+                    }
+                }
+                if !inserted && history.is_some() {
+                    anyhow::ensure!(
+                        stored_binding.input_mapping_json == binding.input_mapping_json,
+                        "another CLI attempt already owns a different initial request"
+                    );
                 }
                 transaction.commit().await.context(if inserted {
                     "failed to commit CLI runtime initial attempt transaction"

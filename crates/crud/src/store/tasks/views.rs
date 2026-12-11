@@ -149,6 +149,17 @@ impl CrudStore {
             .await
     }
 
+    pub async fn insert_prepared_task_run_snapshot(
+        &self,
+        snapshot: NewTaskRunConversationSnapshot,
+        source_epochs: &std::collections::BTreeMap<String, u64>,
+        publication: &pioneer_crud_compaction::HistoryPublication,
+    ) -> Result<TaskRunConversationSnapshotRecord> {
+        self.compaction_store()
+            .insert_prepared_task_run_snapshot(snapshot, source_epochs, publication)
+            .await
+    }
+
     pub async fn get_task_run_conversation_snapshot(
         &self,
         run_id: &str,

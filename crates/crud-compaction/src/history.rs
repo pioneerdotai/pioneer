@@ -23,8 +23,18 @@ pub use crate::history_turn_pages::{
 };
 pub use crate::history_turn_pages::{history_before, history_event_before, history_input_before};
 
+/// An exact earlier event whose visibility needs the Gateway's typed projector.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct CheckpointPrefixEvent {
+    pub source: pioneer_compaction::SourceRef,
+    pub agent_mode: bool,
+    pub has_run: bool,
+    pub transport_filter: bool,
+}
+
 #[derive(Clone, Debug, FromQueryResult)]
 pub struct HistoryCausalBoundary {
+    pub turn_id: String,
     pub delegated_command: bool,
     pub task_transport: bool,
     pub delivered_outcome: bool,
@@ -1295,8 +1305,26 @@ pub async fn compaction_history_causal_boundary(
     turn: &str,
     fence: &HistoryReadFence,
 ) -> Result<HistoryCausalBoundary> {
-    let mut boundary = turn::Entity::find()
+    compaction_history_causal_boundaries(db, workspace, thread, &[turn], fence)
+        .await?
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("causal history scope unavailable"))
+}
+
+pub async fn compaction_history_causal_boundaries(
+    db: &impl ConnectionTrait,
+    workspace: &str,
+    thread: &str,
+    turns: &[&str],
+    fence: &HistoryReadFence,
+) -> Result<Vec<HistoryCausalBoundary>> {
+    anyhow::ensure!(turns.len() <= 64, "causal history page exceeds row bound");
+    // The foreign keys on tasks and events use the database default collation,
+    // while turn IDs use C. Keep the indexed foreign column unmodified.
+    let foreign_id = |id| Expr::cust_with_expr(r#"$1 COLLATE "default""#, id);
+    let mut boundaries = turn::Entity::find()
         .select_only()
+        .expr_as(Expr::col((turn::Entity, turn::Column::Id)), "turn_id")
         .join(
             JoinType::InnerJoin,
             turn::Entity::belongs_to(thread::Entity)
@@ -1321,7 +1349,7 @@ pub async fn compaction_history_causal_boundary(
                             )
                             .and(
                                 Expr::col(("task", task::Column::CreatedByTurnId))
-                                    .eq(Expr::col((turn::Entity, turn::Column::Id))),
+                                    .eq(foreign_id(Expr::col((turn::Entity, turn::Column::Id)))),
                             ),
                     )
                     .to_owned(),
@@ -1404,7 +1432,10 @@ pub async fn compaction_history_causal_boundary(
                         turn_event::Entity,
                         "e",
                         Expr::col(("e", turn_event::Column::TurnId))
-                            .eq(Expr::col(("d", task_delivery::Column::DeliveredTurnId)))
+                            .eq(foreign_id(Expr::col((
+                                "d",
+                                task_delivery::Column::DeliveredTurnId,
+                            ))))
                             .and(
                                 Expr::col(("e", turn_event::Column::ThreadId))
                                     .eq(Expr::col((turn::Entity, turn::Column::ThreadId))),
@@ -1444,7 +1475,7 @@ pub async fn compaction_history_causal_boundary(
                             )
                             .and(
                                 Expr::col(("task", task::Column::CreatedByTurnId))
-                                    .eq(Expr::col((turn::Entity, turn::Column::Id))),
+                                    .eq(foreign_id(Expr::col((turn::Entity, turn::Column::Id)))),
                             )
                             .and(
                                 Expr::col(("d", task_delivery::Column::WorkspaceId))
@@ -1522,7 +1553,7 @@ pub async fn compaction_history_causal_boundary(
                         turn_event::Entity,
                         "e",
                         Expr::col(("e", turn_event::Column::TurnId))
-                            .eq(Expr::col(("occurrence", turn::Column::Id)))
+                            .eq(foreign_id(Expr::col(("occurrence", turn::Column::Id))))
                             .and(
                                 Expr::col(("e", turn_event::Column::ThreadId))
                                     .eq(Expr::col(("occurrence", turn::Column::ThreadId))),
@@ -1552,7 +1583,7 @@ pub async fn compaction_history_causal_boundary(
                             )
                             .and(
                                 Expr::col(("task", task::Column::CreatedByTurnId))
-                                    .eq(Expr::col((turn::Entity, turn::Column::Id))),
+                                    .eq(foreign_id(Expr::col((turn::Entity, turn::Column::Id)))),
                             )
                             .and(
                                 Expr::col(("v", compaction_event_revision::Column::CaptureOrder))
@@ -1585,26 +1616,31 @@ pub async fn compaction_history_causal_boundary(
                     Expr::col((turn::Entity, turn::Column::ThreadId))
                         .eq(Expr::Value(thread.into())),
                 )
-                .and(Expr::col((turn::Entity, turn::Column::Id)).eq(Expr::Value(turn.into()))),
+                .and(Expr::col((turn::Entity, turn::Column::Id)).is_in(turns.iter().copied())),
         )
         .into_model::<HistoryCausalBoundary>()
-        .one(db)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("causal history scope unavailable"))?;
-    if boundary.delegated_command && !boundary.delivered_outcome {
-        boundary.delivered_outcome = compaction_failed_delivery_command(
-            db,
-            workspace,
-            thread,
-            Some(turn),
-            None,
-            fence.event_order,
-            fence.before,
-        )
-        .await?
-        .is_some();
+        .all(db)
+        .await?;
+    anyhow::ensure!(
+        boundaries.len() == turns.len(),
+        "causal history scope unavailable"
+    );
+    for boundary in &mut boundaries {
+        if boundary.delegated_command && !boundary.delivered_outcome {
+            boundary.delivered_outcome = compaction_failed_delivery_command(
+                db,
+                workspace,
+                thread,
+                Some(&boundary.turn_id),
+                None,
+                fence.event_order,
+                fence.before,
+            )
+            .await?
+            .is_some();
+        }
     }
-    Ok(boundary)
+    Ok(boundaries)
 }
 
 pub use pioneer_crud_conversations::model_history::event_projection_metadata;

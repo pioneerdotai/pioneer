@@ -668,6 +668,7 @@ fn real_internal_completion_keeps_type_ownership_and_durable_agent_contract() {
             pioneer_protocol::TurnExecutionSecuritySnapshot::unrestricted_full_access("/tmp", 1);
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let response = TurnStartSuccessResponse::Task {
+            prepared_history: None,
             permission_profile: security.permission_profile.clone(),
             execution_security_snapshot: security.clone(),
             continuation_thread_id: "test-continuation".to_owned(),
@@ -1798,6 +1799,7 @@ fn typed_cli_stages_keep_postgres_sqlstate_correlation_and_safe_task_error_under
                 );
             let (sender, receiver) = tokio::sync::oneshot::channel();
             let response = TurnStartSuccessResponse::Task {
+                prepared_history: None,
                 permission_profile: security.permission_profile.clone(),
                 execution_security_snapshot: security,
                 continuation_thread_id: "stage-continuation".to_owned(),

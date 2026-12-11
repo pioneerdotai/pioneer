@@ -219,18 +219,23 @@ pub(crate) async fn accepted_history_scopes(
     accepted_parent: &str,
     history_json: &str,
 ) -> Result<BTreeSet<String>> {
-    accepted_history_scopes_prepared(store, workspace, accepted_parent, history_json).await
+    Ok(
+        accepted_history_scopes_prepared(store, workspace, accepted_parent, history_json, 0)
+            .await?
+            .0,
+    )
 }
 
-async fn accepted_history_scopes_prepared(
+pub(super) async fn accepted_history_scopes_prepared(
     store: &CrudStore,
     workspace: &str,
     accepted_parent: &str,
     history_json: &str,
-) -> Result<BTreeSet<String>> {
+    remaining_bytes: usize,
+) -> Result<(BTreeSet<String>, Option<Vec<FrozenMessageRef>>, usize)> {
     let mut allowed = BTreeSet::from([accepted_parent.to_owned()]);
     if history_json.trim_start().starts_with('[') {
-        return Ok(allowed);
+        return Ok((allowed, None, 0));
     }
     let descriptor: FrozenHistoryRef = serde_json::from_str(history_json)?;
     let _frozen_hold = store
@@ -244,6 +249,8 @@ async fn accepted_history_scopes_prepared(
             == Some(accepted_parent),
         "accepted Task manifest owner does not match its destination"
     );
+    let mut references = (remaining_bytes > 0).then(Vec::new);
+    let mut bytes = 0usize;
     let mut ordinal = 0_u64;
     let mut digest = Sha256::new();
     while ordinal < descriptor.messages {
@@ -262,9 +269,16 @@ async fn accepted_history_scopes_prepared(
         );
         for reference in page {
             reference.validate()?;
-            digest_entry(&mut digest, &reference)?;
-            allowed.insert(reference.source_thread);
-            allowed.extend(reference.context_thread);
+            let encoded = digest_entry(&mut digest, &reference)?;
+            allowed.insert(reference.source_thread.clone());
+            allowed.extend(reference.context_thread.iter().cloned());
+            bytes = bytes.saturating_add(encoded);
+            if bytes > remaining_bytes {
+                references = None;
+            }
+            if let Some(saved) = &mut references {
+                saved.push(reference);
+            }
             ordinal = ordinal
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("accepted manifest ordinal overflow"))?;
@@ -278,7 +292,8 @@ async fn accepted_history_scopes_prepared(
         hex::encode(digest.finalize()) == descriptor.identity_sha256,
         "accepted Task manifest digest mismatch"
     );
-    Ok(allowed)
+    let used = if references.is_some() { bytes } else { 0 };
+    Ok((allowed, references, used))
 }
 
 /// Hydrate only the explicit own imports admitted with this Task basis. The
@@ -350,13 +365,14 @@ async fn hydrate_accepted_own_view(
             "missing accepted execution context"
         );
         let descriptor: FrozenHistoryRef = serde_json::from_str(history_json)?;
-        let _frozen_hold = store
+        let frozen_hold = store
             .compaction_acquire_frozen_history(workspace, &descriptor)
             .await?;
         let (_, references) =
             frozen_manifest_references(store, workspace, Some(parent), &descriptor, None).await?;
         let mut checkpoint_graphs = super::coverage::CheckpointGraphResolver::default();
         let accepted = read_accepted_imports(
+            &frozen_hold,
             store,
             workspace,
             parent,
@@ -505,6 +521,7 @@ fn message_origin_identity(origin: &MessageProvenance) -> FrozenProvenanceIdenti
 }
 
 async fn read_accepted_imports(
+    held: &pioneer_crud::FrozenReadHold,
     store: &CrudStore,
     workspace: &str,
     parent: &str,
@@ -513,9 +530,10 @@ async fn read_accepted_imports(
     execution_thread: Option<&str>,
     checkpoint_graphs: &mut super::coverage::CheckpointGraphResolver,
 ) -> Result<BTreeMap<usize, AcceptedMessageImports>> {
-    let _frozen_hold = store
-        .compaction_acquire_frozen_history(workspace, descriptor)
-        .await?;
+    ensure!(
+        held.manifest_id() == descriptor.manifest_id,
+        "accepted Task import hold mismatch"
+    );
     ensure!(
         store
             .compaction_frozen_history_owner(workspace, descriptor)
@@ -670,11 +688,11 @@ fn source(reference: &MessageSourceRef) -> SourceRef {
         version: reference.version.clone(),
     }
 }
-fn digest_entry(digest: &mut Sha256, reference: &FrozenMessageRef) -> Result<()> {
+fn digest_entry(digest: &mut Sha256, reference: &FrozenMessageRef) -> Result<usize> {
     let bytes = serde_json::to_vec(reference)?;
     digest.update((bytes.len() as u64).to_be_bytes());
-    digest.update(bytes);
-    Ok(())
+    digest.update(&bytes);
+    Ok(bytes.len())
 }
 
 /// JSON-array batches are bounded before the repository serializes them for
@@ -925,6 +943,7 @@ pub(crate) async fn acquire_history_json(
 }
 
 pub(crate) struct PreparedHistory {
+    pub(crate) publication: pioneer_crud::compaction::HistoryPublication,
     pub(crate) frozen_hold: Option<pioneer_crud::FrozenReadHold>,
     pub(crate) descriptor: FrozenHistoryRef,
     pub(crate) messages: Vec<ChatMessage>,
@@ -948,6 +967,49 @@ pub(crate) struct PreparedHistory {
 }
 
 impl PreparedHistory {
+    pub(crate) async fn freeze_cli_projection(
+        &mut self,
+        store: &CrudStore,
+        workspace: &str,
+        thread: &str,
+        turn: &str,
+    ) -> Result<()> {
+        let (owner, refs) = frozen_manifest_references(
+            store,
+            workspace,
+            None,
+            &self.descriptor,
+            Some(&self.accepted_scopes),
+        )
+        .await?;
+        if same_manifest_messages(
+            store,
+            &owner,
+            &self.descriptor,
+            thread,
+            &mut self.checkpoint_graphs,
+            &refs,
+            &self.messages,
+            workspace,
+        )
+        .await?
+        {
+            return Ok(());
+        }
+        let projected = capture_task_runtime_prepared(
+            store,
+            workspace,
+            thread,
+            turn,
+            &self.accepted_scopes,
+            &self.messages,
+        )
+        .await?;
+        self.descriptor = projected.descriptor;
+        self.frozen_hold = projected.frozen_hold;
+        Ok(())
+    }
+
     pub(crate) async fn project_accepted_checkpoints(
         &mut self,
         store: &CrudStore,
@@ -1471,6 +1533,7 @@ pub(crate) async fn prepare_runtime_history_for_execution(
         )
         .await?;
     let mut prepared = PreparedHistory {
+        publication: Default::default(),
         frozen_hold,
         descriptor: serde_json::from_str(&snapshot.history_json)?,
         messages: restored.messages,
@@ -1511,8 +1574,175 @@ pub(crate) async fn prepare_runtime_history_for_execution(
     Ok(prepared)
 }
 
-/// A CLI Task may bootstrap before publishing its runtime snapshot. Its exact
-/// accepted run input remains the authority; a new conversation is separate.
+async fn same_manifest_messages(
+    store: &CrudStore,
+    owner: &str,
+    descriptor: &FrozenHistoryRef,
+    execution_thread: &str,
+    graphs: &mut super::coverage::CheckpointGraphResolver,
+    refs: &[FrozenMessageRef],
+    messages: &[ChatMessage],
+    workspace: &str,
+) -> Result<bool> {
+    if refs.len() != messages.len() {
+        return Ok(false);
+    }
+    let parent_owned = owner != execution_thread;
+    let imports = if parent_owned {
+        let frozen_hold = store
+            .compaction_acquire_frozen_history(workspace, descriptor)
+            .await?;
+        read_accepted_imports(
+            &frozen_hold,
+            store,
+            workspace,
+            owner,
+            descriptor,
+            refs,
+            Some(execution_thread),
+            graphs,
+        )
+        .await?
+    } else {
+        BTreeMap::new()
+    };
+    for (ordinal, (reference, message)) in refs.iter().zip(messages).enumerate() {
+        let (context, inherited) = if parent_owned && imports.contains_key(&ordinal) {
+            (Some(execution_thread), false)
+        } else {
+            let context = reference.context_thread.as_deref();
+            (
+                context,
+                reference.inherited
+                    || (parent_owned
+                        && context.unwrap_or(&reference.source_thread) != execution_thread),
+            )
+        };
+        if !message.provenance.as_ref().is_some_and(|origin| {
+            origin.context_thread.as_deref() == context
+                && origin.inherited == inherited
+                && origin.workspace_id == workspace
+                && message_origin_identity(origin) == frozen_reference_identity(reference)
+                && reference
+                    .source_aliases
+                    .iter()
+                    .map(runtime_alias)
+                    .eq(origin.source_aliases.iter().cloned())
+                && reference
+                    .ambiguous_input_aliases
+                    .iter()
+                    .map(runtime_conflict)
+                    .eq(origin.ambiguous_input_aliases.iter().cloned())
+        }) || wire_digest(message)? != reference.wire_sha256
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Reuse only the winning Task descriptor for this admitted child. The accepted
+/// manifest authenticates its OWN imports. The parent publisher has already
+/// hydrated these exact ordinals for the child.
+pub(crate) async fn reuse_task_preparation(
+    store: &CrudStore,
+    workspace: &str,
+    thread: &str,
+    turn: &str,
+    run: &str,
+    messages: &[ChatMessage],
+    mut prepared: PreparedHistory,
+) -> Result<Option<PreparedHistory>> {
+    let Some(basis) = store
+        .compaction_task_basis_snapshot(workspace, thread, turn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if basis.run_id != run
+        || basis.history_json.trim_start().starts_with('[')
+        || serde_json::from_str::<FrozenHistoryRef>(&basis.history_json)? != prepared.descriptor
+    {
+        return Ok(None);
+    }
+    let (_, refs) = frozen_manifest_references(
+        store,
+        workspace,
+        Some(&basis.parent_thread),
+        &prepared.descriptor,
+        Some(&prepared.accepted_scopes),
+    )
+    .await?;
+    if !same_manifest_messages(
+        store,
+        &basis.parent_thread,
+        &prepared.descriptor,
+        thread,
+        &mut prepared.checkpoint_graphs,
+        &refs,
+        messages,
+        workspace,
+    )
+    .await?
+    {
+        return Ok(None);
+    }
+    for scope in &prepared.accepted_scopes {
+        if prepared.source_epochs.get(scope).copied()
+            != Some(
+                store
+                    .compaction_projection_version(workspace, scope)
+                    .await?,
+            )
+        {
+            return Ok(None);
+        }
+        if let Some(head) = store
+            .compaction_head(&super::native::native_owner(workspace, scope))
+            .await?
+            && !refs.iter().any(|r| {
+                &r.source_thread == scope
+                    && r.sources
+                        .iter()
+                        .any(|s| s.scope.starts_with("checkpoint:") && s.id == head)
+            })
+        {
+            return Ok(None);
+        }
+    }
+    // Child order and transport-copy normalization can differ from the parent.
+    let mut child = messages.to_vec();
+    order_history_by_creation(store, workspace, &mut child).await?;
+    super::history::normalize_task_input_copies_with_resolver(
+        store,
+        workspace,
+        &mut child,
+        &mut prepared.checkpoint_graphs,
+    )
+    .await?;
+    if child != messages
+        || store
+            .compaction_head(&super::native::native_owner(workspace, thread))
+            .await?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    prepared.messages = child;
+    prepared.accepted_scopes.insert(thread.to_owned());
+    prepared.source_epochs.insert(
+        thread.to_owned(),
+        store
+            .compaction_projection_version(workspace, thread)
+            .await?,
+    );
+    // Subsequent publication attaches an already accepted, immutable Task root.
+    prepared.publication = Default::default();
+    prepared.expected_checkpoint = None;
+    prepared.checkpoint = None;
+    Ok(Some(prepared))
+}
+
 pub(crate) async fn prepare_task_history_for_execution(
     store: &CrudStore,
     workspace: &str,
@@ -1579,6 +1809,92 @@ pub(crate) async fn capture_conversation_lines_prepared(
         prepared = Some(next);
     }
     Ok(prepared.expect("destination history"))
+}
+
+/// Prove that every remaining prefix event either renders nothing, is a transport
+/// card, or is replaced by its exact authorized delivery. A visible original
+/// anywhere in the prefix sends the caller back to the ordinary history reader.
+async fn prefix_events_are_represented(
+    store: &CrudStore,
+    workspace: &str,
+    thread: &str,
+    outputs: &super::delivered::AuthorizedOutputSet,
+    candidates: &[pioneer_crud::compaction::CheckpointPrefixEvent],
+    modes: &mut serde_json::Value,
+) -> Result<bool> {
+    let receipts = outputs
+        .branches
+        .iter()
+        .flat_map(|branch| &branch.acknowledgements)
+        .collect::<BTreeSet<_>>();
+    let deliveries = outputs
+        .selection
+        .as_object()
+        .context("missing captured delivery selection")?
+        .values()
+        .filter_map(|row| row["turn"].as_str())
+        .collect::<BTreeSet<_>>();
+    let mut required_runs = BTreeSet::new();
+    for page in candidates.chunks(pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize) {
+        let pending: Vec<_> = page
+            .iter()
+            .filter(|event| !receipts.contains(&event.source))
+            .collect();
+        let sources: Vec<_> = pending.iter().map(|event| event.source.clone()).collect();
+        let mut offset = 0;
+        while offset < sources.len() {
+            let Ok((count, payloads)) = store
+                .compaction_reference_payload_batch(workspace, thread, &sources[offset..])
+                .await
+            else {
+                return Ok(false);
+            };
+            ensure!(
+                count > 0 && count <= sources.len() - offset && count == payloads.len(),
+                "invalid prefix event page"
+            );
+            for (candidate, payload) in pending[offset..offset + count]
+                .iter()
+                .copied()
+                .zip(payloads)
+            {
+                let turn = candidate
+                    .source
+                    .scope
+                    .strip_prefix("event:")
+                    .context("invalid prefix event scope")?;
+                let event: pioneer_crud::CanonicalTurnEventPayload =
+                    serde_json::from_str(&payload)?;
+                ensure!(
+                    event.workspace_id() == workspace
+                        && event.thread_id() == thread
+                        && event.turn_id() == turn,
+                    "prefix event scope mismatch"
+                );
+                let Some(message) = super::history::event_message(event)? else {
+                    continue;
+                };
+                if !candidate.transport_filter || message.role != pioneer_provider::Role::User {
+                    return Ok(false);
+                }
+                if candidate.has_run {
+                    required_runs.insert((turn, candidate.agent_mode));
+                } else if !deliveries.contains(turn) {
+                    return Ok(false);
+                }
+            }
+            offset += count;
+        }
+    }
+    let modes = modes
+        .as_array_mut()
+        .context("invalid checkpoint prefix modes")?;
+    modes.extend(
+        required_runs
+            .into_iter()
+            .map(|(turn, mode)| serde_json::json!([turn, mode, true])),
+    );
+    Ok(true)
 }
 
 async fn capture_history_line_prepared(
@@ -1674,6 +1990,10 @@ async fn capture_history_line_prepared(
                 tried_heads.insert(projection_head.clone()),
                 "checkpoint projection made no progress"
             );
+            fence.checkpoint_tail_from = None;
+            let mut retained_summary = None;
+            let mut retained_prefix = Vec::new();
+            let mut prefix_modes = serde_json::json!([]);
             let mut covered_history = BTreeSet::new();
             let mut primary_covered_history = BTreeSet::new();
             let mut exact_replay_aliases = BTreeSet::new();
@@ -1724,36 +2044,128 @@ async fn capture_history_line_prepared(
                         })
                         .cloned(),
                 );
+                if let Some(current) = excluded_turn
+                    && projection_head == captured_head
+                    && outputs.is_some()
+                    && line.before.is_none()
+                {
+                    let body = checkpoint_graphs
+                        .projection_body(store, workspace, &root)
+                        .await?;
+                    let fingerprint =
+                        wire_digest(&super::checkpoint::summary_message(&body.summary))?;
+                    // The ordinary reader suppresses primary sources by stable identity
+                    // and replay aliases only at their exact revision.
+                    let covered = primary_covered_history
+                        .iter()
+                        .filter(|leaf| leaf.thread == thread)
+                        .map(|leaf| SourceRef {
+                            version: String::new(),
+                            ..leaf.source.clone()
+                        })
+                        .chain(
+                            exact_replay_aliases
+                                .iter()
+                                .map(|alias| alias.source.clone()),
+                        )
+                        .collect::<Vec<_>>();
+                    if let Some((boundary, reference, mut modes, events, early)) = store
+                        .checkpoint_history_tail(
+                            workspace,
+                            thread,
+                            &root,
+                            &fingerprint,
+                            &covered,
+                            &covered_item_aliases,
+                            &super::history::covered_input_event_turns(
+                                thread,
+                                &covered_event_input_evidence,
+                            ),
+                            current,
+                            pioneer_agent::compaction::thread_pages::DISPATCH_ITEM_PREFIX,
+                            inherited.is_none(),
+                        )
+                        .await?
+                        && (events.is_empty()
+                            || (inherited.is_none()
+                                && prefix_events_are_represented(
+                                    store,
+                                    workspace,
+                                    thread,
+                                    outputs.expect("outputs checked"),
+                                    &events,
+                                    &mut modes,
+                                )
+                                .await?))
+                    {
+                        let selected = early.into_iter().collect::<BTreeSet<_>>();
+                        if !selected.is_empty() {
+                            let originals = super::history::load_exact_line_history(
+                                store, workspace, thread, &fence, &selected,
+                            )
+                            .await?;
+                            retained_prefix = super::history::populate_logical_task_turns(
+                                store, workspace, thread, originals,
+                            )
+                            .await?;
+                        }
+                        let restored = retained_prefix
+                            .iter()
+                            .filter_map(|m| m.provenance.as_ref())
+                            .flat_map(|origin| origin.sources.iter().map(source))
+                            .collect::<BTreeSet<_>>();
+                        if restored == selected {
+                            fence.checkpoint_tail_from = Some(boundary);
+                            retained_summary = Some(reference);
+                            prefix_modes = modes;
+                        } else {
+                            retained_prefix.clear();
+                        }
+                    }
+                }
             }
+            // A different temporal head or an unverified prefix can expose a
+            // previously covered acknowledgement. Re-select all its bindings.
+            if fence.delivery_checkpoint.is_some()
+                && (retained_summary.is_none() || projection_head != captured_head)
+            {
+                return Err(super::delivered::FullDeliveryHistory.into());
+            }
+            let mut turn_selection = if outputs.is_some() && !omits_history {
+                Some(
+                    store
+                        .history_lane_selection(workspace, thread, excluded_turn, &fence, false)
+                        .await?,
+                )
+            } else {
+                None
+            };
             let mut messages = if omits_history {
                 Vec::new()
-            } else if covered_history.iter().any(|leaf| leaf.thread == thread)
-                || !exact_replay_aliases.is_empty()
-            {
-                super::history::load_task_line_history_excluding(
-                    &store,
-                    workspace,
-                    thread,
-                    excluded_turn,
-                    &fence,
-                    super::history::HistoryCoverageSelection {
-                        sources: &primary_covered_history,
-                        exact_replay_aliases: &exact_replay_aliases,
-                        item_aliases: &covered_item_aliases,
-                        event_input_evidence: &covered_event_input_evidence,
-                    },
-                )
-                .await?
             } else {
-                super::history::load_task_line_history(
-                    &store,
+                let has_coverage = covered_history.iter().any(|leaf| leaf.thread == thread)
+                    || !exact_replay_aliases.is_empty();
+                let coverage = has_coverage.then_some(super::history::HistoryCoverageSelection {
+                    sources: &primary_covered_history,
+                    exact_replay_aliases: &exact_replay_aliases,
+                    item_aliases: &covered_item_aliases,
+                    event_input_evidence: &covered_event_input_evidence,
+                });
+                super::history::read_task_line(
+                    store,
                     workspace,
                     thread,
                     excluded_turn,
                     &fence,
+                    coverage,
+                    turn_selection
+                        .as_mut()
+                        .and_then(serde_json::Value::as_object_mut),
                 )
                 .await?
             };
+            retained_prefix.append(&mut messages);
+            let mut messages = retained_prefix;
             let mut allowed = BTreeSet::from([thread.to_owned()]);
             let mut epochs = outputs
                 .map(|outputs| outputs.source_epochs.clone())
@@ -2143,14 +2555,18 @@ async fn capture_history_line_prepared(
                     }
                 }
             }
-            let mut prepared = capture_with_imports_prepared(
+            let mut prepared = capture_with_imports_prepared_using_renderer(
                 &store,
                 workspace,
                 thread,
                 &allowed,
                 &messages,
                 &imports,
-                checkpoint_graphs,
+                CaptureRenderer {
+                    event_input_roles: true,
+                    checkpoint_graphs,
+                    retained_summary,
+                },
             )
             .await?;
 
@@ -2160,8 +2576,30 @@ async fn capture_history_line_prepared(
                         .compaction_projection_version(workspace, source_thread)
                         .await?
                         == *expected,
-                    "parent history changed while freezing the accepted context"
+                    pioneer_crud::compaction::HistoryPreparationChanged(
+                        "parent history changed while freezing the accepted context"
+                    )
                 );
+            }
+            if let Some(output) = outputs.filter(|_| !omits_history) {
+                if let Some(parent) = inherited {
+                    prepared
+                        .publication
+                        .lanes
+                        .clone_from(&parent.publication.lanes);
+                }
+                prepared
+                    .publication
+                    .lanes
+                    .push(pioneer_crud::compaction::LaneHistoryRead {
+                        thread: thread.into(),
+                        excluded: excluded_turn.map(str::to_owned),
+                        fence: fence.clone(),
+                        head: captured_head.clone(),
+                        selection: output.selection.clone(),
+                        turns: turn_selection,
+                        prefix_modes,
+                    });
             }
             prepared.source_epochs = prepared_source_epochs(&prepared.accepted_scopes, &epochs)?;
             prepared.expected_checkpoint = captured_head.flatten();
@@ -2426,6 +2864,7 @@ async fn restore_authorized_output_branch(
         &branch.snapshot.output.source_thread,
         allowed,
         &branch.snapshot.output.history,
+        branch.verified_references.as_deref(),
         coverage,
         checkpoint_graphs,
     )
@@ -3177,6 +3616,7 @@ pub(crate) async fn capture_task_runtime_prepared(
 }
 
 struct CaptureRenderer {
+    retained_summary: Option<FrozenMessageRef>,
     event_input_roles: bool,
     checkpoint_graphs: super::coverage::CheckpointGraphResolver,
 }
@@ -3201,6 +3641,7 @@ pub(crate) async fn capture_legacy_event_references(
         messages,
         &BTreeMap::new(),
         CaptureRenderer {
+            retained_summary: None,
             event_input_roles: false,
             checkpoint_graphs: super::coverage::CheckpointGraphResolver::default(),
         },
@@ -3226,6 +3667,7 @@ pub(super) async fn capture_with_imports_prepared(
         messages,
         imports,
         CaptureRenderer {
+            retained_summary: None,
             event_input_roles: true,
             checkpoint_graphs,
         },
@@ -3245,6 +3687,7 @@ async fn capture_with_imports_prepared_using_renderer(
     scope_current_stage(Stage::HistoryFreeze, async {
         record_work(Work::Messages, messages.len() as u64);
         let mut checkpoint_graphs = renderer.checkpoint_graphs;
+        let mut retained_summary = renderer.retained_summary;
         ensure!(
             allowed_threads.contains(owner_thread),
             "frozen history owner is not authorized"
@@ -3262,40 +3705,65 @@ async fn capture_with_imports_prepared_using_renderer(
                 let origin = message.provenance.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("new frozen history requires canonical source identities")
                 })?;
-                let mut reference = FrozenMessageRef {
-                    logical_turn_id: origin.logical_turn_id.clone(),
-                    source_thread: origin.thread_id.clone(),
-                    context_thread: origin.context_thread.clone(),
-                    unit_id: origin.unit_id.clone(),
-                    sources: origin.sources.iter().map(source).collect(),
-                    event_input_role: None,
-                    source_aliases: origin
-                        .source_aliases
-                        .iter()
-                        .map(|alias| FrozenSourceAlias {
-                            represented_thread: alias.represented_thread_id.clone(),
-                            represented_source: source(&alias.represented_source),
-                            source_thread: alias.thread_id.clone(),
-                            source: source(&alias.source),
-                        })
-                        .collect(),
-                    ambiguous_input_aliases: origin
-                        .ambiguous_input_aliases
-                        .iter()
-                        .map(|alias| FrozenInputAliasConflict {
-                            source_thread: alias.thread_id.clone(),
-                            source: source(&alias.source),
-                        })
-                        .collect(),
-                    publication_aliases: None,
-                    inherited: origin.inherited,
-                    complete: origin.complete,
-                    protected_input: origin.protected_input,
-                    wire_sha256: wire_digest(message)?,
-                    replay_source: None,
-                    tool_item_id: None,
-                    tool_call_id: message.tool_call_id.clone(),
-                    tool_name: message.name.clone(),
+                let wire_sha256 = wire_digest(message)?;
+                let same_summary = retained_summary.as_ref().is_some_and(|saved| {
+                    if origin.sources.len() != 1
+                        || !origin.sources[0].scope.starts_with("checkpoint:")
+                        || saved.wire_sha256 != wire_sha256
+                        || saved.event_input_role.is_some()
+                        || saved.replay_source.is_some()
+                        || saved.tool_item_id.is_some()
+                        || saved.tool_call_id != message.tool_call_id
+                        || saved.tool_name != message.name
+                    {
+                        return false;
+                    }
+                    let mut recorded = reference_metadata_provenance(workspace, saved);
+                    append_reference_input_evidence(
+                        saved,
+                        &mut recorded.source_aliases,
+                        &mut recorded.ambiguous_input_aliases,
+                    );
+                    &recorded == origin
+                });
+                let mut reference = if same_summary {
+                    retained_summary.take().expect("matched retained summary")
+                } else {
+                    FrozenMessageRef {
+                        logical_turn_id: origin.logical_turn_id.clone(),
+                        source_thread: origin.thread_id.clone(),
+                        context_thread: origin.context_thread.clone(),
+                        unit_id: origin.unit_id.clone(),
+                        sources: origin.sources.iter().map(source).collect(),
+                        event_input_role: None,
+                        source_aliases: origin
+                            .source_aliases
+                            .iter()
+                            .map(|alias| FrozenSourceAlias {
+                                represented_thread: alias.represented_thread_id.clone(),
+                                represented_source: source(&alias.represented_source),
+                                source_thread: alias.thread_id.clone(),
+                                source: source(&alias.source),
+                            })
+                            .collect(),
+                        ambiguous_input_aliases: origin
+                            .ambiguous_input_aliases
+                            .iter()
+                            .map(|alias| FrozenInputAliasConflict {
+                                source_thread: alias.thread_id.clone(),
+                                source: source(&alias.source),
+                            })
+                            .collect(),
+                        publication_aliases: None,
+                        inherited: origin.inherited,
+                        complete: origin.complete,
+                        protected_input: origin.protected_input,
+                        wire_sha256,
+                        replay_source: None,
+                        tool_item_id: None,
+                        tool_call_id: message.tool_call_id.clone(),
+                        tool_name: message.name.clone(),
+                    }
                 };
                 if let [checkpoint] = reference.sources.as_slice()
                     && checkpoint.scope.starts_with("checkpoint:")
@@ -3496,6 +3964,7 @@ async fn capture_with_imports_prepared_using_renderer(
                     )
                     .await?;
                     let _ = read_accepted_imports(
+                        &frozen_hold,
                         store,
                         workspace,
                         owner_thread,
@@ -3520,18 +3989,8 @@ async fn capture_with_imports_prepared_using_renderer(
                 .await?;
                 for page in references.chunks(pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize) {
                     record_work(Work::Pages, 1);
-                    let authenticated = restore_entries_page(
-                        store,
-                        workspace,
-                        allowed_threads,
-                        page,
-                        &mut checkpoint_graphs,
-                    )
-                    .await?;
-                    ensure!(
-                        authenticated.len() == page.len(),
-                        "frozen history count mismatch"
-                    );
+                    // Execution restoration verifies the original frozen wire digest
+                    // before selecting the current model projection.
                     let restored = restore_execution_entries_page(
                         store,
                         workspace,
@@ -3542,8 +4001,8 @@ async fn capture_with_imports_prepared_using_renderer(
                     )
                     .await?;
                     ensure!(
-                        restored.iter().all(Option::is_some),
-                        "new frozen history contains a non-model event"
+                        restored.len() == page.len() && restored.iter().all(Option::is_some),
+                        "new frozen history contains a missing or non-model event"
                     );
                     verified_messages.extend(restored.into_iter().flatten());
                 }
@@ -3567,6 +4026,7 @@ async fn capture_with_imports_prepared_using_renderer(
         scope_current_stage(Stage::HistoryFreezePersist, async {
             if let Some(frozen_hold) = frozen_hold {
                 return Ok(PreparedHistory {
+                    publication: Default::default(),
                     frozen_hold: Some(frozen_hold),
                     descriptor,
                     messages: verified_messages,
@@ -3586,13 +4046,12 @@ async fn capture_with_imports_prepared_using_renderer(
                     &import_digest,
                 )
                 .await?;
-            let (message_prefix, import_prefix) = store
-                .compaction_share_frozen_prefix(
+            let message_prefix = store
+                .compaction_share_message_prefix(
                     workspace,
                     owner_thread,
                     &descriptor.manifest_id,
                     &references,
-                    &accepted,
                 )
                 .await?;
             let mut start = usize::try_from(message_prefix)?;
@@ -3625,6 +4084,16 @@ async fn capture_with_imports_prepared_using_renderer(
                 record_work(Work::Pages, 1);
                 start = end;
             }
+            // Proofs bind their target references. Compare them once every target
+            // can be read, including targets beyond the shared message prefix.
+            let import_prefix = store
+                .compaction_share_import_prefix(
+                    workspace,
+                    owner_thread,
+                    &descriptor.manifest_id,
+                    &accepted,
+                )
+                .await?;
             let mut start = usize::try_from(import_prefix)?;
             while start < accepted.len() {
                 let mut end = start;
@@ -3660,6 +4129,7 @@ async fn capture_with_imports_prepared_using_renderer(
                 .compaction_finish_frozen_history_held(workspace, owner_thread, &descriptor)
                 .await?;
             Ok(PreparedHistory {
+                publication: Default::default(),
                 frozen_hold: Some(frozen_hold),
                 descriptor,
                 messages: verified_messages,
@@ -3833,13 +4303,14 @@ pub(crate) async fn validate_frozen_history_authority(
         anyhow::bail!("legacy inline history cannot prove provider continuity");
     }
     let descriptor: FrozenHistoryRef = serde_json::from_str(history_json)?;
-    let _frozen_hold = store
+    let frozen_hold = store
         .compaction_acquire_frozen_history(workspace, &descriptor)
         .await?;
     let (_, references) =
         frozen_manifest_references(store, workspace, Some(owner), &descriptor, None).await?;
     let mut checkpoint_graphs = super::coverage::CheckpointGraphResolver::default();
     let _ = read_accepted_imports(
+        &frozen_hold,
         store,
         workspace,
         owner,
@@ -4055,6 +4526,7 @@ async fn frozen_reference_leaves(
     Ok(leaves)
 }
 
+#[derive(Default)]
 struct RestoredFrozenSelection {
     messages: Vec<ChatMessage>,
     original_ordinals: Vec<u64>,
@@ -4078,16 +4550,41 @@ async fn restore_frozen_excluding_coverage(
     owner: &str,
     allowed: &BTreeSet<String>,
     descriptor: &FrozenHistoryRef,
+    verified_references: Option<&[FrozenMessageRef]>,
     coverage: FrozenCoverageSelection<'_>,
     checkpoint_graphs: &mut super::coverage::CheckpointGraphResolver,
 ) -> Result<RestoredFrozenSelection> {
-    let _frozen_hold = store
+    let frozen_hold = store
         .compaction_acquire_frozen_history(workspace, descriptor)
         .await?;
-    let (_, references) =
-        frozen_manifest_references(store, workspace, Some(owner), descriptor, Some(allowed))
-            .await?;
+    // The output selector already verified these exact immutable references
+    // and their digest when collecting the original authorization scopes.
+    let references = match verified_references {
+        Some(saved) => {
+            ensure!(
+                store
+                    .compaction_frozen_history_owner(workspace, descriptor)
+                    .await?
+                    .as_deref()
+                    == Some(owner)
+                    && allowed.contains(owner)
+                    && saved.len() as u64 == descriptor.messages
+                    && saved.iter().all(|r| allowed.contains(&r.source_thread)
+                        && r.context_thread
+                            .as_ref()
+                            .is_none_or(|thread| allowed.contains(thread))),
+                "prepared output manifest no longer matches its owner and scope"
+            );
+            saved.to_vec()
+        }
+        None => {
+            frozen_manifest_references(store, workspace, Some(owner), descriptor, Some(allowed))
+                .await?
+                .1
+        }
+    };
     let _accepted = read_accepted_imports(
+        &frozen_hold,
         store,
         workspace,
         owner,
@@ -4106,6 +4603,11 @@ async fn restore_frozen_excluding_coverage(
             if !leaves.is_empty() && leaves.is_subset(coverage.sources) {
                 selected.insert(ordinal);
             }
+        }
+        // Import proofs and the complete immutable manifest have already
+        // been verified. No message from a wholly covered unit is rendered.
+        if selected.len() == references.len() {
+            return Ok(RestoredFrozenSelection::default());
         }
         let mut units = BTreeMap::<(String, String), Vec<usize>>::new();
         for (ordinal, reference) in references.iter().enumerate() {
@@ -4160,8 +4662,21 @@ async fn restore_frozen_excluding_coverage(
             &mut restore_state,
         )
         .await?;
-        let literal =
-            restore_entries_page(store, workspace, allowed, &references, checkpoint_graphs).await?;
+        // Both projections attach the same reference provenance. A page whose
+        // execution wires match every frozen digest is already the literal page.
+        let mut literal = Vec::with_capacity(references.len());
+        for (reference, message) in references.iter().zip(&restored) {
+            let Some(message) = message else { break };
+            if wire_digest(message)? != reference.wire_sha256 {
+                break;
+            }
+            literal.push(message.clone());
+        }
+        if literal.len() != references.len() {
+            literal =
+                restore_entries_page(store, workspace, allowed, &references, checkpoint_graphs)
+                    .await?;
+        }
         ensure!(
             literal.len() == page.len() && restored.len() == page.len(),
             "frozen history count mismatch after checkpoint projection"
@@ -4290,7 +4805,7 @@ async fn restore_accepted_execution_basis_prepared(
     covered_history: &BTreeSet<ScopedHistorySource>,
     checkpoint_graphs: &mut super::coverage::CheckpointGraphResolver,
 ) -> Result<RestoredExecutionBasis> {
-    let _frozen_hold = store
+    let frozen_hold = store
         .compaction_acquire_frozen_history(workspace, descriptor)
         .await?;
     struct ExecutionProjection {
@@ -4310,6 +4825,7 @@ async fn restore_accepted_execution_basis_prepared(
         frozen_manifest_references(store, workspace, Some(parent), descriptor, Some(allowed))
             .await?;
     let accepted = read_accepted_imports(
+        &frozen_hold,
         store,
         workspace,
         parent,
@@ -5918,6 +6434,17 @@ pub(crate) async fn restore_accepted_history_for_execution_with_order(
             &mut checkpoint_graphs,
         )
         .await?;
+        if preserve_manifest_order && owner != execution_thread {
+            for message in &mut restored.messages {
+                if let Some(origin) = &mut message.provenance {
+                    origin.inherited |= origin
+                        .context_thread
+                        .as_deref()
+                        .unwrap_or(&origin.thread_id)
+                        != execution_thread;
+                }
+            }
+        }
         if !preserve_manifest_order {
             order_history_by_creation(store, workspace, &mut restored.messages).await?;
         }
@@ -5999,7 +6526,7 @@ async fn restore_accepted_execution_projection_without_checkpoint(
     execution_thread: Option<&str>,
     preserve_manifest_order: bool,
 ) -> Result<RestoredAcceptedHistory> {
-    let _frozen_hold = store
+    let frozen_hold = store
         .compaction_acquire_frozen_history(workspace, descriptor)
         .await?;
     let (_, references) =
@@ -6007,6 +6534,7 @@ async fn restore_accepted_execution_projection_without_checkpoint(
             .await?;
     let mut checkpoint_graphs = super::coverage::CheckpointGraphResolver::default();
     let accepted = read_accepted_imports(
+        &frozen_hold,
         store,
         workspace,
         owner,
@@ -6165,7 +6693,7 @@ async fn restore_with_resolver(
     descriptor: &FrozenHistoryRef,
     checkpoint_graphs: &mut super::coverage::CheckpointGraphResolver,
 ) -> Result<Vec<ChatMessage>> {
-    let _frozen_hold = store
+    let frozen_hold = store
         .compaction_acquire_frozen_history(workspace, descriptor)
         .await?;
     scope_current_stage(Stage::HistoryRestore, async {
@@ -6196,6 +6724,7 @@ async fn restore_with_resolver(
             "frozen history count mismatch"
         );
         let _ = read_accepted_imports(
+            &frozen_hold,
             &store,
             workspace,
             &owner,
@@ -6512,19 +7041,30 @@ async fn restore_entry(
         return Ok(Some(message));
     }
     reference.validate()?;
+    let mut carrier_graph = None;
     for alias in &reference.source_aliases {
         if alias.represented_thread == reference.source_thread
             && reference.sources.contains(&alias.represented_source)
         {
             continue;
         }
-        let [checkpoint] = reference.sources.as_slice() else {
-            anyhow::bail!("checkpoint input alias has no unique carrier");
+        let graph = match &carrier_graph {
+            Some(graph) => graph,
+            None => {
+                let [checkpoint] = reference.sources.as_slice() else {
+                    anyhow::bail!("checkpoint input alias has no unique carrier");
+                };
+                // Each indirect alias belongs to this one immutable carrier.
+                carrier_graph.insert(
+                    checkpoint_graphs
+                        .resolve(store, workspace, Some(allowed_threads), checkpoint)
+                        .await?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("checkpoint alias carrier is unavailable")
+                        })?,
+                )
+            }
         };
-        let graph = checkpoint_graphs
-            .resolve(store, workspace, Some(allowed_threads), checkpoint)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("checkpoint alias carrier is unavailable"))?;
         ensure!(
             graph.leaves.contains(&ScopedHistorySource {
                 thread: alias.represented_thread.clone(),
@@ -7315,23 +7855,29 @@ async fn finish_restored_entry(
     }
     // The wire hash chooses an exact deterministic projection of a known source,
     // never a similar text or an inferred coverage boundary.
-    let base = candidates.clone();
-    for candidate in base {
-        let interrupted = |message: &ChatMessage| -> Result<ChatMessage> {
-            Ok(ChatMessage::user(format!(
-                "Interrupted canonical round; some tool outcomes are unknown. Historical observation, not a new call:\n{}",
-                serde_json::to_string(message)?
-            )))
-        };
-        let portable = pioneer_provider::history::portable_history_message(&candidate.model);
-        let model = interrupted(&portable)?;
-        candidates.push(FrozenModelCandidate::upgraded(
-            interrupted(&candidate.wire)?,
-            model.clone(),
-        ));
-        candidates.push(FrozenModelCandidate::exact(model));
-    }
-    let verified = verified_model_candidate(&reference.wire_sha256, candidates)?;
+    let verified = if let Some(index) = candidates.iter().position(|candidate| {
+        wire_digest(&candidate.wire).is_ok_and(|digest| digest == reference.wire_sha256)
+    }) {
+        candidates.swap_remove(index)
+    } else {
+        let mut alternatives = Vec::new();
+        for candidate in candidates {
+            let interrupted = |message: &ChatMessage| -> Result<ChatMessage> {
+                Ok(ChatMessage::user(format!(
+                    "Interrupted canonical round; some tool outcomes are unknown. Historical observation, not a new call:\n{}",
+                    serde_json::to_string(message)?
+                )))
+            };
+            let portable = pioneer_provider::history::portable_history_message(&candidate.model);
+            let model = interrupted(&portable)?;
+            alternatives.push(FrozenModelCandidate::upgraded(
+                interrupted(&candidate.wire)?,
+                model.clone(),
+            ));
+            alternatives.push(FrozenModelCandidate::exact(model));
+        }
+        verified_model_candidate(&reference.wire_sha256, alternatives)?
+    };
     let mut message = match projection {
         FrozenRestoreProjection::Literal => Some(verified.wire),
         FrozenRestoreProjection::Execution => execution.unwrap_or(Some(verified.model)),

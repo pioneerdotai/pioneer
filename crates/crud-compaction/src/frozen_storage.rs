@@ -282,8 +282,8 @@ pub async fn prepare(
                 if kind == 1 {
                     let proof: crate::frozen_import::FrozenImportRecord =
                         serde_json::from_str(&text)?;
-                    // The message tail is appended after prefix preparation.
-                    // Imports targeting it must follow the normal append path.
+                    // An import can share storage only after its message target
+                    // exists in this layout and agrees with the candidate.
                     if i64::try_from(proof.message_ordinal)? >= h.next_ordinal
                         || !same_import_target(db, id, base, &text).await?
                     {

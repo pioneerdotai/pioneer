@@ -117,6 +117,16 @@ impl CrudStore {
             .await
     }
 
+    pub async fn compaction_delivery_outputs(
+        &self,
+        workspace: &str,
+        deliveries: &[&str],
+    ) -> Result<Vec<TaskDeliveryOutputSnapshot>> {
+        self.compaction_store()
+            .compaction_delivery_outputs(workspace, deliveries)
+            .await
+    }
+
     pub async fn compaction_delivery_output(
         &self,
         workspace: &str,

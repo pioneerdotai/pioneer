@@ -29,7 +29,15 @@ pub async fn compaction_task_output<C: ConnectionTrait>(
     workspace: &str,
     task_run_turn: &str,
 ) -> Result<Option<TaskOutputSnapshot>> {
-    let row = compaction_task_output::Entity::find()
+    Ok(task_outputs(db, workspace, &[task_run_turn]).await?.pop())
+}
+
+async fn task_outputs<C: ConnectionTrait>(
+    db: &C,
+    workspace: &str,
+    turns: &[&str],
+) -> Result<Vec<TaskOutputSnapshot>> {
+    let rows = compaction_task_output::Entity::find()
         .select_only()
         .join(
             JoinType::InnerJoin,
@@ -198,39 +206,44 @@ pub async fn compaction_task_output<C: ConnectionTrait>(
             compaction_frozen_history::Entity,
             compaction_frozen_history::Column::MessageCount,
         )))
+        .expr(Expr::col((
+            compaction_task_output::Entity,
+            compaction_task_output::Column::TaskRunTurnId,
+        )))
         .filter(
             Expr::col((
                 compaction_task_output::Entity,
                 compaction_task_output::Column::TaskRunTurnId,
             ))
-            .eq(Expr::Value(task_run_turn.into()))
-            .and(
-                Expr::col((
-                    compaction_task_output::Entity,
-                    compaction_task_output::Column::WorkspaceId,
-                ))
-                .eq(Expr::Value(workspace.into())),
-            ),
+            .is_in(turns.iter().copied()),
+        )
+        .filter(
+            Expr::col((
+                compaction_task_output::Entity,
+                compaction_task_output::Column::WorkspaceId,
+            ))
+            .eq(workspace),
         )
         .into_model::<TaskOutputRow>()
-        .one(db)
+        .all(db)
         .await?;
-    row.map(|row| {
-        Ok(TaskOutputSnapshot {
-            task_run_turn_id: task_run_turn.into(),
-            task_id: row.task_id,
-            run_id: row.run_id,
-            source_thread: row.source_thread,
-            source_turn: row.source_turn,
-            history: FrozenHistoryRef {
-                format: 1,
-                manifest_id: row.id,
-                identity_sha256: row.identity_sha256,
-                messages: u64::try_from(row.message_count)?,
-            },
+    rows.into_iter()
+        .map(|row| {
+            Ok(TaskOutputSnapshot {
+                task_run_turn_id: row.task_run_turn_id,
+                task_id: row.task_id,
+                run_id: row.run_id,
+                source_thread: row.source_thread,
+                source_turn: row.source_turn,
+                history: FrozenHistoryRef {
+                    format: 1,
+                    manifest_id: row.id,
+                    identity_sha256: row.identity_sha256,
+                    messages: u64::try_from(row.message_count)?,
+                },
+            })
         })
-    })
-    .transpose()
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -441,7 +454,24 @@ pub async fn compaction_delivery_output<C: ConnectionTrait>(
     workspace: &str,
     delivery: &str,
 ) -> Result<Option<TaskDeliveryOutputSnapshot>> {
-    let row = compaction_delivery_output::Entity::find()
+    Ok(compaction_delivery_outputs(db, workspace, &[delivery])
+        .await?
+        .pop())
+}
+
+pub async fn compaction_delivery_outputs<C: ConnectionTrait>(
+    db: &C,
+    workspace: &str,
+    deliveries: &[&str],
+) -> Result<Vec<TaskDeliveryOutputSnapshot>> {
+    ensure!(
+        deliveries.len() <= crate::SOURCE_PAGE_ROWS as usize,
+        "delivery metadata page exceeds row bound"
+    );
+    if deliveries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bindings = compaction_delivery_output::Entity::find()
         .select_only()
         .join(
             JoinType::InnerJoin,
@@ -558,28 +588,42 @@ pub async fn compaction_delivery_output<C: ConnectionTrait>(
             compaction_delivery_output::Entity,
             compaction_delivery_output::Column::TaskRunTurnId,
         )))
+        .expr(Expr::col((
+            task_delivery::Entity,
+            task_delivery::Column::Id,
+        )))
         .filter(
-            Expr::col((task_delivery::Entity, task_delivery::Column::WorkspaceId))
-                .eq(Expr::Value(workspace.into()))
-                .and(
-                    Expr::col((task_delivery::Entity, task_delivery::Column::Id))
-                        .eq(Expr::Value(delivery.into())),
-                ),
+            Expr::col((task_delivery::Entity, task_delivery::Column::WorkspaceId)).eq(workspace),
         )
-        .into_tuple::<(String, String)>()
-        .one(db)
+        .filter(
+            Expr::col((task_delivery::Entity, task_delivery::Column::Id))
+                .is_in(deliveries.iter().copied()),
+        )
+        .into_tuple::<(String, String, String)>()
+        .all(db)
         .await?;
-    let Some((candidate_id, task_run_turn)) = row else {
-        return Ok(None);
-    };
-    let Some(output) = compaction_task_output(db, workspace, &task_run_turn).await? else {
-        return Ok(None);
-    };
-    Ok(Some(TaskDeliveryOutputSnapshot {
-        delivery_id: delivery.into(),
-        candidate_id,
-        output,
-    }))
+    if bindings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let turns = bindings
+        .iter()
+        .map(|(_, turn, _)| turn.as_str())
+        .collect::<Vec<_>>();
+    let outputs = task_outputs(db, workspace, &turns)
+        .await?
+        .into_iter()
+        .map(|output| (output.task_run_turn_id.clone(), output))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    Ok(bindings
+        .into_iter()
+        .filter_map(|(candidate_id, turn, delivery_id)| {
+            Some(TaskDeliveryOutputSnapshot {
+                delivery_id,
+                candidate_id,
+                output: outputs.get(&turn)?.clone(),
+            })
+        })
+        .collect())
 }
 
 /// Discovery metadata only. The caller must authorize original-history access
@@ -618,7 +662,7 @@ pub struct DeliveredTaskOutputEvent {
     pub capture_order: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeliveredTaskOutputPage {
     pub entries: Vec<DeliveredTaskOutputRef>,
     pub unprojected_events: Vec<SourceRef>,
@@ -760,19 +804,28 @@ pub async fn compaction_recheck_delivered_output_page<C: ConnectionTrait>(
     // original continuation so refresh neither repeats nor skips a page.
     ensure!(
         refreshed.selected_events == page.selected_events,
-        "selected delivery sources changed while refreshing metadata"
+        crate::HistoryPreparationChanged("selected delivery sources changed while refreshing metadata")
     );
     ensure!(
         refreshed.unprojected_events.is_empty(),
-        "delivery metadata changed during refresh"
+        crate::HistoryPreparationChanged("delivery metadata changed during refresh")
     );
     ensure!(
         page.entries
             .iter()
             .all(|entry| refreshed.entries.contains(entry)),
-        "selected delivery binding changed while refreshing metadata"
+        crate::HistoryPreparationChanged("selected delivery binding changed while refreshing metadata")
     );
     Ok(refreshed)
+}
+
+pub(crate) fn selected_delivery_page(rows: Vec<DeliveredOutputRow>) -> DeliveredTaskOutputPage {
+    let mut page = DeliveredTaskOutputPage {
+        done: rows.len() < DELIVERED_OUTPUT_EVENT_ROWS,
+        ..Default::default()
+    };
+    populate_delivery_page(&mut page, rows);
+    page
 }
 
 fn populate_delivery_page(page: &mut DeliveredTaskOutputPage, rows: Vec<DeliveredOutputRow>) {
@@ -825,6 +878,7 @@ fn populate_delivery_page(page: &mut DeliveredTaskOutputPage, rows: Vec<Delivere
 
 #[derive(sea_orm::FromQueryResult)]
 struct TaskOutputRow {
+    task_run_turn_id: String,
     task_id: String,
     run_id: String,
     source_thread: String,

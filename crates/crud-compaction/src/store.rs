@@ -730,6 +730,18 @@ impl CompactionStore {
         &self,
         binding: NewCliRuntimeTurnBinding,
     ) -> Result<CliRuntimeTurnBindingRecord> {
+        self.write_cli_turn_binding(binding, None).await
+    }
+
+    pub async fn write_cli_turn_binding(
+        &self,
+        binding: NewCliRuntimeTurnBinding,
+        refresh: Option<(
+            &CliRuntimeTurnBindingRecord,
+            &str,
+            &crate::HistoryPublication,
+        )>,
+    ) -> Result<CliRuntimeTurnBindingRecord> {
         let control_wakes = vec![
             GatewayControlWake::Turn(binding.turn_id.clone()),
             GatewayControlWake::CommandTurn(binding.turn_id.clone()),
@@ -751,8 +763,47 @@ impl CompactionStore {
                 &binding.input_mapping_json,
                 root.locator().is_some(),
             )?;
-            self.retry_write_on_conflict(|| async {
-                let transaction = self.connection.begin().await?;
+            crate::retained_snapshots::retry_snapshot_write(|| async {
+                let validation = match refresh {
+                    Some((_, _, proof)) => {
+                        Some(proof.prepare(&self.connection, &binding.workspace_id).await?)
+                    }
+                    None => None,
+                };
+                let transaction = self.connection.begin_with_config(refresh.is_some().then_some(sea_orm::IsolationLevel::ReadCommitted), None).await?;
+                if let Some((expected, descriptor, _)) = refresh {
+                    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+                    // Serialize with cancel/activation. The existing initial attempt and
+                    // native owner must still be the ones whose frame we prepared.
+                    let guard = transaction.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+                        "SELECT b.frozen_manifest_id FROM turn_cli_runtime_binding b
+                         JOIN turn_cli_runtime_attempt a ON a.turn_id=b.turn_id
+                         JOIN turn t ON t.id=b.turn_id AND t.thread_id=b.thread_id
+                         WHERE b.turn_id=$1 AND b.status='starting' AND b.native_turn_id IS NULL
+                         AND t.status='in_progress' AND a.attempt_index=1 AND a.status='starting'
+                         AND a.native_turn_id IS NULL AND a.recovery_attempt_id IS NULL
+                         AND a.native_thread_id=b.native_thread_id FOR UPDATE OF b,a,t",
+                        [binding.turn_id.as_str().into()])).await?;
+                    let prior: String = guard.ok_or_else(|| anyhow::anyhow!("CLI attempt is no longer waiting for first dispatch"))?.try_get("", "frozen_manifest_id")?;
+                    let current = cli_runtime_binding::find_turn_binding_control(&transaction, &binding.turn_id).await?;
+                    anyhow::ensure!(current.as_ref().is_some_and(|row| cli_runtime_binding::same_binding_version(row, expected)),
+                        "CLI initial dispatch owner or frame changed");
+                    let root_id = root.locator().ok_or_else(|| anyhow::anyhow!("missing refreshed CLI history root"))?;
+                    let described: FrozenHistoryRef = serde_json::from_str(descriptor)?;
+                    anyhow::ensure!(root_id == described.manifest_id, "CLI frame and runtime descriptor disagree");
+                    root.verify(&transaction, &binding.workspace_id).await?;
+                    if let Some(row) = transaction.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+                        "SELECT frozen_manifest_id,thread_id,workspace_id FROM turn_runtime_snapshot WHERE turn_id=$1 FOR UPDATE",
+                        [binding.turn_id.as_str().into()])).await? {
+                        anyhow::ensure!(row.try_get::<String>("", "frozen_manifest_id")? == prior
+                            && row.try_get::<String>("", "thread_id")? == binding.thread_id
+                            && row.try_get::<String>("", "workspace_id")? == binding.workspace_id,
+                            "CLI runtime root already belongs to another preparation");
+                        transaction.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+                            "UPDATE turn_runtime_snapshot SET history_json=$2::text::json,frozen_manifest_id=$3,updated_at=CURRENT_TIMESTAMP WHERE turn_id=$1",
+                            [binding.turn_id.as_str().into(), descriptor.into(), root_id.into()])).await?;
+                    }
+                }
                 let old_root = pioneer_entity::turn_cli_runtime_binding::Entity::find_by_id(
                     binding.turn_id.clone(),
                 )
@@ -793,6 +844,9 @@ impl CompactionStore {
                                 && (new_root.is_some() || mapping.has_inline_history()))
                     },
                 );
+                if let Some(proof) = validation {
+                    proof.verify(&transaction, &binding.workspace_id, true).await?;
+                }
                 transaction.commit().await?;
                 Ok((
                     stored,
@@ -1196,6 +1250,15 @@ impl CompactionStore {
             change.completed(true);
         }
         result
+    }
+
+    pub async fn compaction_delivery_outputs(
+        &self,
+        workspace: &str,
+        deliveries: &[&str],
+    ) -> Result<Vec<TaskDeliveryOutputSnapshot>> {
+        crate::task_output::compaction_delivery_outputs(&self.connection, workspace, deliveries)
+            .await
     }
 
     pub async fn compaction_delivery_output(
@@ -1604,38 +1667,70 @@ impl CompactionStore {
         messages: &[pioneer_compaction::frozen::FrozenMessageRef],
         imports: &[(u64, PreparedFrozenImport)],
     ) -> Result<(u64, u64)> {
+        let messages = self
+            .compaction_share_message_prefix(workspace, owner, manifest, messages)
+            .await?;
+        let imports = self
+            .compaction_share_import_prefix(workspace, owner, manifest, imports)
+            .await?;
+        Ok((messages, imports))
+    }
+
+    pub async fn compaction_share_message_prefix(
+        &self,
+        workspace: &str,
+        owner: &str,
+        manifest: &str,
+        messages: &[pioneer_compaction::frozen::FrozenMessageRef],
+    ) -> Result<u64> {
+        let refs = messages
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.share_frozen_entries(workspace, owner, manifest, 0, &refs)
+            .await
+    }
+
+    pub async fn compaction_share_import_prefix(
+        &self,
+        workspace: &str,
+        owner: &str,
+        manifest: &str,
+        imports: &[(u64, PreparedFrozenImport)],
+    ) -> Result<u64> {
+        let proofs = imports
+            .iter()
+            .map(|(ordinal, p)| serde_json::to_string(&p.record_at(*ordinal)))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.share_frozen_entries(workspace, owner, manifest, 1, &proofs)
+            .await
+    }
+
+    async fn share_frozen_entries(
+        &self,
+        workspace: &str,
+        owner: &str,
+        manifest: &str,
+        kind: i64,
+        entries: &[String],
+    ) -> Result<u64> {
         let frozen_change = self.connection.work_signal("maintenance.frozen").changing();
         let frozen_keys = vec![format!("m:{manifest}")];
         let maintenance_changes = [self.connection.work_signal("maintenance.html").changing()];
         let maintenance_result = async {
-            let refs = messages
-                .iter()
-                .map(serde_json::to_string)
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let proofs = imports
-                .iter()
-                .map(|(ordinal, p)| serde_json::to_string(&p.record_at(*ordinal)))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let messages = crate::frozen_storage::prepare(
+            let prefix = crate::frozen_storage::prepare(
                 &self.connection,
                 workspace,
                 owner,
                 manifest,
-                0,
-                &refs,
+                kind,
+                entries,
             )
             .await?;
-            let imports = crate::frozen_storage::prepare(
-                &self.connection,
-                workspace,
-                owner,
-                manifest,
-                1,
-                &proofs,
-            )
-            .await?;
-            crate::frozen_capture::mark_storage_registered(&self.connection, manifest).await?;
-            Ok((messages, imports))
+            if kind == 1 {
+                crate::frozen_capture::mark_storage_registered(&self.connection, manifest).await?;
+            }
+            Ok(prefix)
         }
         .await;
         let maintenance_changed = maintenance_result.is_ok();
@@ -1807,6 +1902,36 @@ impl CompactionStore {
             kind,
             after,
             capture_order,
+        )
+        .await
+    }
+
+    pub async fn compaction_source_turn_metadata(
+        &self,
+        workspace: &str,
+        thread: &str,
+        turns: &[&str],
+        kind: PagedSource,
+        after_turn: &str,
+        after: i64,
+        fence: &HistoryReadFence,
+    ) -> Result<SourcePage> {
+        let order = match kind {
+            PagedSource::Input => fence.input_order,
+            PagedSource::Event => fence.event_order,
+            PagedSource::ProviderContext => fence.context_order,
+        };
+        crate::canonical_history::compaction_source_turn_page(
+            &self.connection,
+            workspace,
+            thread,
+            turns,
+            kind,
+            after_turn,
+            after,
+            false,
+            order,
+            fence.before,
         )
         .await
     }
@@ -2270,6 +2395,23 @@ impl CompactionStore {
             .await
     }
 
+    pub async fn compaction_history_causal_boundaries(
+        &self,
+        workspace: &str,
+        thread: &str,
+        turns: &[&str],
+        fence: &HistoryReadFence,
+    ) -> Result<Vec<HistoryCausalBoundary>> {
+        crate::history::compaction_history_causal_boundaries(
+            &self.connection,
+            workspace,
+            thread,
+            turns,
+            fence,
+        )
+        .await
+    }
+
     pub async fn compaction_history_causal_boundary(
         &self,
         workspace: &str,
@@ -2308,6 +2450,82 @@ impl CompactionStore {
             source,
         )
         .await
+    }
+
+    /// Expand the assembler's scoped identity and alias arrays for the coverage
+    /// anti-join. SeaQuery has no table-valued JSON expansion with column aliases.
+    pub async fn checkpoint_history_tail(
+        &self,
+        workspace: &str,
+        thread: &str,
+        root: &pioneer_compaction::SourceRef,
+        fingerprint: &str,
+        covered: &[pioneer_compaction::SourceRef],
+        item_aliases: &std::collections::BTreeSet<(String, String, String)>,
+        covered_input_turns: &std::collections::BTreeSet<&str>,
+        current_turn: &str,
+        dispatch_item_prefix: &str,
+        use_manifest: bool,
+    ) -> Result<
+        Option<(
+            i64,
+            pioneer_compaction::frozen::FrozenMessageRef,
+            serde_json::Value,
+            Vec<crate::history::CheckpointPrefixEvent>,
+            Vec<pioneer_compaction::SourceRef>,
+        )>,
+    > {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        let coverage = serde_json::to_string(covered)?;
+        let items = item_aliases
+            .iter()
+            .filter(|(source, _, _)| source == thread)
+            .map(|(_, turn, item)| (turn, item))
+            .collect::<Vec<_>>();
+        let owner = crate::operations::native_owner(workspace, thread);
+        if root.scope != format!("checkpoint:{owner}") {
+            return Ok(None);
+        }
+        let row = self
+            .connection
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                include_str!("history_checkpoint_tail.sql"),
+                [
+                    workspace.into(),
+                    thread.into(),
+                    root.id.clone().into(),
+                    owner.into(),
+                    root.version.clone().into(),
+                    fingerprint.into(),
+                    coverage.into(),
+                    current_turn.into(),
+                    serde_json::to_string(
+                        &pioneer_crud_conversations::context_cleanup::MODEL_HISTORY_CONTEXT_SOURCES,
+                    )?
+                    .into(),
+                    serde_json::to_string(&items)?.into(),
+                    dispatch_item_prefix.into(),
+                    serde_json::to_string(covered_input_turns)?.into(),
+                    use_manifest.into(),
+                ],
+            ))
+            .await?;
+        let Some(row) = row else { return Ok(None) };
+        let json: String = row.try_get("", "reference_json")?;
+        let Ok(reference) = serde_json::from_str::<FrozenMessageRef>(&json) else {
+            return Ok(None);
+        };
+        if reference.validate().is_err() {
+            return Ok(None);
+        }
+        Ok(Some((
+            row.try_get("", "first")?,
+            reference,
+            row.try_get("", "modes")?,
+            serde_json::from_value(row.try_get::<serde_json::Value>("", "events")?)?,
+            serde_json::from_value(row.try_get::<serde_json::Value>("", "early")?)?,
+        )))
     }
 
     pub async fn compaction_history_read_fence(&self) -> Result<HistoryReadFence> {
@@ -2435,6 +2653,31 @@ impl CompactionStore {
             fence,
         )
         .await
+    }
+
+    pub async fn compaction_selected_delivery_page(
+        &self,
+        workspace: &str,
+        thread: &str,
+        turns: &[&str],
+        after: Option<(&str, i64)>,
+        fence: &HistoryReadFence,
+    ) -> Result<DeliveredTaskOutputPage> {
+        anyhow::ensure!(
+            turns.len() <= crate::SOURCE_PAGE_ROWS as usize
+                && turns.iter().map(|id| id.len()).sum::<usize>() <= crate::SOURCE_PAGE_BYTES,
+            "selected delivery turns exceed metadata page bound"
+        );
+        let rows = crate::delivery_sources::selected_delivery_events(
+            &self.connection,
+            workspace,
+            thread,
+            turns,
+            after,
+            fence,
+        )
+        .await?;
+        Ok(crate::task_output::selected_delivery_page(rows))
     }
 
     pub async fn compaction_recheck_delivered_output_page(

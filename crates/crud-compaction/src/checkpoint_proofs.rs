@@ -1019,8 +1019,33 @@ impl NodePreparation {
     }
 }
 
-async fn validate_permanent_import(
+async fn permanent_import_origin(
     store: &CompactionStore,
+    row: &CheckpointEdgesRow,
+) -> Result<(String, i64, i64)> {
+    let origin = row
+        .manifest_id
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("raw checkpoint has unexpected import proofs"))?;
+    // Tombstone identity/counts are retained. No expired origin row is read.
+    history::Entity::find_by_id(origin)
+        .select_only()
+        .columns([
+            history::Column::OwnerThread,
+            history::Column::MessageCount,
+            history::Column::ImportCount,
+        ])
+        .filter(history::Column::WorkspaceId.eq(&row.workspace_id))
+        .into_tuple::<(String, i64, i64)>()
+        .one(&store.connection)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("permanent proof origin identity lost"))
+}
+
+fn validate_permanent_import(
+    owner: &str,
+    messages: i64,
+    imports: i64,
     row: &CheckpointEdgesRow,
     ownership: &Ownership,
     proof: &import::Model,
@@ -1033,23 +1058,6 @@ async fn validate_permanent_import(
             && !proof.target_source_thread.is_empty(),
         "invalid permanent import placement"
     );
-    let origin = row
-        .manifest_id
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("raw checkpoint has unexpected import proofs"))?;
-    // Tombstone identity/counts are retained. No expired origin row is read.
-    let (owner, messages, imports) = history::Entity::find_by_id(origin)
-        .select_only()
-        .columns([
-            history::Column::OwnerThread,
-            history::Column::MessageCount,
-            history::Column::ImportCount,
-        ])
-        .filter(history::Column::WorkspaceId.eq(&row.workspace_id))
-        .into_tuple::<(String, i64, i64)>()
-        .one(&store.connection)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("permanent proof origin identity lost"))?;
     ensure!(
         proof.message_ordinal < messages
             && proof.import_ordinal < imports
@@ -1203,9 +1211,22 @@ impl PermanentRead {
             return Ok(());
         }
         validate_metadata(&self.metadata.metadata, &self.ownership)?;
-        if let Some(proof) = read_import(&store.connection, &self.row.id, self.after).await? {
-            validate_permanent_import(store, &self.row, &self.ownership, &proof).await?;
-            self.after = proof.import_ordinal;
+        let proofs =
+            crate::proof_staging::read_import_page(&store.connection, &self.row.id, self.after, 32)
+                .await?;
+        if !proofs.is_empty() {
+            let (owner, messages, imports) = permanent_import_origin(store, &self.row).await?;
+            for proof in proofs {
+                validate_permanent_import(
+                    &owner,
+                    messages,
+                    imports,
+                    &self.row,
+                    &self.ownership,
+                    &proof,
+                )?;
+                self.after = proof.import_ordinal;
+            }
             return Ok(());
         }
         // A reset is only permitted for an unused terminal candidate after
