@@ -1,5 +1,5 @@
 [buttons]
-ok = "OK"
+ok = "Aceptar"
 add = "Añadir"
 cancel = "Cancelar"
 save = "Guardar"
@@ -41,6 +41,7 @@ validation_failed = "La validación de la configuración MCP falló"
 diagnostic = "%{name}: %{level}: %{message}%{field}"
 level_error = "error"
 level_warning = "advertencia"
+owned_server_body = "Introduce un objeto de configuración del servidor con un comando o una URL."
 
 [mcp.status]
 not_started = "No iniciado"
@@ -58,7 +59,7 @@ restarting = "Reiniciando"
 tools = "herramientas"
 resources = "recursos"
 templates = "plantillas"
-prompts = "prompts"
+prompts = "instrucciones"
 
 [mcp.sidebar]
 install = "Instalar"
@@ -90,13 +91,14 @@ resources = "Recursos"
 resources_count = "Recursos: %{count}"
 resource_templates = "Plantillas de recursos"
 templates_count = "Plantillas: %{count}"
-prompts = "Prompts"
-prompts_count = "Prompts: %{count}"
+prompts = "Instrucciones"
+prompts_count = "Instrucciones: %{count}"
 audit = "Auditoría"
 audit_count = "Eventos de auditoría: %{count}"
 source_config = "Configuración"
 scope_workspace = "Espacio de trabajo"
 scope_user = "Usuario"
+configure = "Configurar"
 
 [mcp.audit]
 column_time = "Hora"

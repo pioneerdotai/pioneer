@@ -1,3 +1,12 @@
+"approval.origin.cli" = "Demande de %{provider}"
+"approval.origin.agent" = "Demande de l’agent"
+"approval.cancel_turn" = "Arrêter le tour"
+"approval.deny" = "Refuser"
+"approval.allow_turn" = "Autoriser pour ce tour"
+"approval.allow_session" = "Autoriser pour cette session"
+"approval.allow_once" = "Autoriser une fois"
+"approval.answer" = "Répondre"
+"approval.submit" = "Envoyer"
 "artifacts.action.attach_tooltip" = "Utiliser cet artefact comme entree dans le compositeur"
 "artifacts.action.cancel_tooltip" = "Annuler le telechargement"
 "artifacts.action.download_tooltip" = "Telecharger cet artefact sur cet ordinateur"
@@ -421,3 +430,32 @@ in_call = "Dans l’appel"
 video_disabled = "Vidéo désactivée"
 more = "Plus"
 participants = "Participants"
+
+[artifacts.filter]
+documents = "Documents"
+
+[artifacts.kind_label]
+video = "Vidéo"
+
+[artifacts.source]
+import = "Importation"
+
+[chat.composer.mode]
+message_label = "Discussion"
+
+[timeline.system]
+capability_kind_skill = "Compétence"
+checkpoint_label = "Point de contrôle"
+detail_checkpoint = "Point de contrôle"
+
+[timeline.task_review.details]
+diagnostics = "Diagnostic"
+permission_mode = "Mode d’autorisation"
+permission_source = "Source de l’autorisation"
+
+[timeline.tool]
+mcp_detail_runtime = "Environnement d’exécution"
+mcp_detail_snapshot = "Instantané"
+
+[apps]
+view = "Vue de l’application"

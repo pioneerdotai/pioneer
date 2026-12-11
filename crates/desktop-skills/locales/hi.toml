@@ -1,6 +1,6 @@
 [buttons]
 back = "वापस"
-ok = "OK"
+ok = "ठीक है"
 add = "जोड़ें"
 cancel = "रद्द करें"
 save = "सहेजें"
@@ -127,7 +127,7 @@ trust_hint_tool = "यह नियम किस टूल श्रेणी �
 trust_hint_min_trust = "इस टूल का उपयोग करने के लिए आवश्यक न्यूनतम विश्वास स्तर."
 trust_hint_decision = "क्या टूल उपयोग वर्तमान में अनुमत है."
 trust_hint_explanation = "वर्तमान निर्णय का सरल कारण."
-trust_tool_shell = "Shell"
+trust_tool_shell = "शेल"
 trust_tool_http = "HTTP"
 trust_tool_function_proxy = "फ़ंक्शन प्रॉक्सी"
 trust_tool_mcp = "MCP"

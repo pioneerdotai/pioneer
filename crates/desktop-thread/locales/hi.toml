@@ -1,3 +1,12 @@
+"approval.origin.cli" = "%{provider} का अनुरोध"
+"approval.origin.agent" = "एजेंट का अनुरोध"
+"approval.cancel_turn" = "टर्न रोकें"
+"approval.deny" = "अस्वीकार करें"
+"approval.allow_turn" = "इस टर्न के लिए अनुमति दें"
+"approval.allow_session" = "इस सत्र के लिए अनुमति दें"
+"approval.allow_once" = "एक बार अनुमति दें"
+"approval.answer" = "उत्तर दें"
+"approval.submit" = "भेजें"
 "artifacts.action.attach_tooltip" = "इस आर्टिफैक्ट को कंपोज़र में इनपुट के रूप में उपयोग करें"
 "artifacts.action.cancel_tooltip" = "डाउनलोड रद्द करें"
 "artifacts.action.download_tooltip" = "इस आर्टिफैक्ट को इस कंप्यूटर पर डाउनलोड करें"
@@ -421,3 +430,20 @@ in_call = "कॉल में"
 video_disabled = "वीडियो बंद है"
 more = "और"
 participants = "प्रतिभागी"
+
+[buttons]
+ok = "ठीक है"
+
+[timeline.system]
+bytes = "%{bytes} बाइट"
+
+[timeline.task_review.details]
+permission_mode = "अनुमति मोड"
+permission_source = "अनुमति का स्रोत"
+
+[timeline.tool]
+duration_value_ms = "%{duration_ms} मि.से."
+mcp_detail_runtime = "रनटाइम"
+
+[apps]
+view = "ऐप दृश्य"

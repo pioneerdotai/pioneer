@@ -165,13 +165,13 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
                 thread_id:thread_id.clone(),turn_id:turn_id.clone(),
                 owner_kind:if turn_id.is_some(){"turn"}else if thread_id.is_some(){"thread"}else if self_improvement{"self_improvement_run"}else{"workspace"}.into(),
                 owner_id:turn_id.or_else(||thread_id.clone()).unwrap_or_else(||if self_improvement{record.owner_id.clone()}else{record.workspace_id.clone()}),
-                parent_operation_id:value["_pioneer_observation"]["causal_parent"].as_str().map(str::to_owned),kind:if matches!(value["provider"].as_str(),Some("codex-cli"|"claude-cli"|"opencode-cli")){"external_usage_snapshot"}else{"provider_attempt"}.into(),purpose:record.operation_kind.clone(),
+                parent_operation_id:value["_pioneer_observation"]["causal_parent"].as_str().map(str::to_owned),kind:if matches!(value["provider"].as_str(),Some("codex-cli"|"claude-cli"|"opencode-cli"|"acp-cli")){"external_usage_snapshot"}else{"provider_attempt"}.into(),purpose:record.operation_kind.clone(),
                 provider:value["provider"].as_str().map(str::to_owned),model:value["model"].as_str().map(str::to_owned),
                 status:record.status.clone(),recorded_at_ms:record.updated_at.saturating_mul(1000),
                 facts:serde_json::json!({"usage":financial,"timing":value["_pioneer_observation"]["timing"],
                     "context_manifest":value["_pioneer_observation"]["context_manifest"],
                     "legacy_owner_id":record.owner_id,"ownership_coverage":if thread_id.is_some(){"verified_thread"}else if self_improvement{"verified_self_improvement_run"}else{"workspace_only"},
-                    "executor_coverage":if matches!(value["provider"].as_str(),Some("codex-cli"|"claude-cli"|"opencode-cli")){"external_service_operation_internal_physical_attempts_unobserved"}else{"gateway_owned_physical_attempt"}}),
+                    "executor_coverage":if matches!(value["provider"].as_str(),Some("codex-cli"|"claude-cli"|"opencode-cli"|"acp-cli")){"external_service_operation_internal_physical_attempts_unobserved"}else{"gateway_owned_physical_attempt"}}),
                 tariff_evidence:evidence.clone(),
             }.prepare()?)
         } else {

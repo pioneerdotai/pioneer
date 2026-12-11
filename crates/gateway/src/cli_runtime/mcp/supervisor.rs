@@ -1444,3 +1444,14 @@ mod tests {
         assert!(supervisor.state(launch.process_instance()).await.is_none());
     }
 }
+
+pub(crate) fn bootstrap_expiry(startup_timeout_ms: u64) -> anyhow::Result<u64> {
+    use anyhow::Context as _;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("system clock is before Unix epoch")?
+        .as_millis();
+    let lifetime = u128::from(startup_timeout_ms.max(1)).saturating_add(30_000);
+    u64::try_from(now.saturating_add(lifetime))
+        .context("MCP bootstrap expiry exceeds supported range")
+}

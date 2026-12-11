@@ -59,6 +59,8 @@ impl AddFile {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReplaceFile {
+    #[serde(default)]
+    pub exact: bool,
     pub lines: Vec<String>,
 }
 
@@ -496,7 +498,31 @@ pub fn parse_validated(
                 OperationKind::Add | OperationKind::Replace => {
                     let start = index;
                     let mut values = Vec::new();
-                    while index < body_end && !lines[index].starts_with("*** ") {
+                    // A client file replacement must preserve its exact UTF-8 bytes.
+                    let encoded = lines
+                        .get(index)
+                        .and_then(|line| line.strip_prefix("=utf8:"));
+                    if let Some(encoded) = encoded {
+                        use base64::Engine as _;
+                        match base64::engine::general_purpose::STANDARD
+                            .decode(encoded)
+                            .ok()
+                            .and_then(|bytes| String::from_utf8(bytes).ok())
+                        {
+                            Some(text) => values.push(text),
+                            None => scan.add(
+                                ParseError::new(
+                                    ParseErrorCode::MissingReplacePrefix,
+                                    index + 1,
+                                    "invalid exact UTF-8 content",
+                                )
+                                .in_operation(context.0, context.1, context.2),
+                            ),
+                        }
+                        index += 1;
+                    }
+                    while encoded.is_none() && index < body_end && !lines[index].starts_with("*** ")
+                    {
                         let line = lines[index];
                         if let Some(value) = line.strip_prefix('+') {
                             values.push(value.to_owned());
@@ -541,7 +567,10 @@ pub fn parse_validated(
                     if kind == OperationKind::Add {
                         OperationBody::Add(AddFile { lines: values })
                     } else {
-                        OperationBody::Replace(ReplaceFile { lines: values })
+                        OperationBody::Replace(ReplaceFile {
+                            lines: values,
+                            exact: encoded.is_some(),
+                        })
                     }
                 }
                 OperationKind::Delete => {
@@ -843,6 +872,23 @@ mod tests {
             PatchLimits::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn exact_replace_preserves_bom_crlf_and_missing_final_newline() {
+        use base64::Engine as _;
+        for text in ["", "\u{feff}first\r\nlast", "first\n"] {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+            let patch = format!(
+                "*** Begin Patch\n*** Replace File: file.txt\n=utf8:{encoded}\n*** End Patch"
+            );
+            let doc = parse(&request(&patch), PatchLimits::default()).unwrap();
+            let OperationBody::Replace(body) = &doc.operations[0].body else {
+                panic!("expected replace");
+            };
+            assert!(body.exact);
+            assert_eq!(body.content(), text);
+        }
     }
 
     #[test]

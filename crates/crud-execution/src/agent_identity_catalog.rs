@@ -33,6 +33,8 @@ pub struct CliRuntimeIdentitySeed {
     pub display_name: String,
     pub nickname: String,
     pub enabled: bool,
+    pub enabled_automatically: bool,
+    pub avatar_revision: Option<String>,
     /// Canonical non-secret settings. Only their digest is persisted.
     pub source_revision_material: String,
 }
@@ -445,7 +447,7 @@ async fn project_cli_runtime_identity<C: ConnectionTrait>(
             source_fingerprint: fingerprint,
             display_name: instance.display_name.clone(),
             nickname,
-            avatar_revision: None,
+            avatar_revision: instance.avatar_revision.clone(),
             role_label: Some(instance.kind.clone()),
             now: now.into(),
         },
@@ -529,9 +531,17 @@ pub fn cli_runtime_identity_fingerprint(instance: &CliRuntimeIdentitySeed) -> St
     digest.update([0]);
     digest.update(instance.nickname.as_bytes());
     digest.update([0]);
-    digest.update([instance.enabled as u8]);
+    digest.update([if instance.enabled_automatically {
+        2
+    } else {
+        u8::from(instance.enabled)
+    }]);
     digest.update([0]);
     digest.update(instance.source_revision_material.as_bytes());
+    if let Some(revision) = &instance.avatar_revision {
+        digest.update([0]);
+        digest.update(revision.as_bytes());
+    }
     format!("cli-runtime:v2:{}", hex::encode(digest.finalize()))
 }
 
@@ -582,6 +592,8 @@ mod tests {
             display_name: format!("{kind} CLI"),
             nickname: kind.into(),
             enabled,
+            enabled_automatically: false,
+            avatar_revision: None,
             source_revision_material: format!("{kind}:{enabled}"),
         }
     }
@@ -603,6 +615,8 @@ mod tests {
                     display_name: format!("Runtime {n}"),
                     nickname: format!("runtime-{n:03}"),
                     enabled: true,
+                    enabled_automatically: false,
+                    avatar_revision: None,
                     source_revision_material: "configured".into(),
                 })
                 .collect::<Vec<_>>();
@@ -827,6 +841,8 @@ mod tests {
                 display_name: "First".to_owned(),
                 nickname: "shared".to_owned(),
                 enabled: true,
+                enabled_automatically: false,
+                avatar_revision: None,
                 source_revision_material: "first".to_owned(),
             },
             CliRuntimeIdentitySeed {
@@ -835,6 +851,8 @@ mod tests {
                 display_name: "Second".to_owned(),
                 nickname: "shared".to_owned(),
                 enabled: true,
+                enabled_automatically: false,
+                avatar_revision: None,
                 source_revision_material: "second".to_owned(),
             },
         ];

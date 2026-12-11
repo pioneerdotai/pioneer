@@ -12,11 +12,9 @@ pioneer-client.workspace = true
 pioneer-observability.workspace = true
 rust-i18n.workspace = true
 anyhow.workspace = true
+dirs.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
 url.workspace = true
 rand.workspace = true
 tokio.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-sysinfo.workspace = true

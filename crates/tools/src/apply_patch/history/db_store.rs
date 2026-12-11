@@ -507,7 +507,16 @@ impl PostgresAppliedPatchStore {
                 max_output_bytes,
             )
             .await?;
-        let coverage = if stored.record.exactness.is_exact() {
+        let provider_report = stored.record.provenance
+            == super::PatchHistoryProvenance::ProviderAggregate
+            && stored
+                .record
+                .identity
+                .invocation_id
+                .starts_with("acp-edit-");
+        let coverage = if provider_report {
+            PatchHistoryCoverage::provider_reported_steps(&stored.record.environment_id, "acp")
+        } else if stored.record.exactness.is_exact() {
             PatchHistoryCoverage::EngineVerifiedSteps
         } else {
             PatchHistoryCoverage::Incomplete {
@@ -517,7 +526,7 @@ impl PostgresAppliedPatchStore {
         Ok(HistoryRenderedDiff {
             unified_patch,
             exactness: TurnDiffExactness::from_coverage(
-                stored.record.exactness.is_exact(),
+                provider_report || stored.record.exactness.is_exact(),
                 &coverage,
             ),
             coverage,
@@ -750,6 +759,76 @@ impl PostgresAppliedPatchStore {
             bail!("patch history diff exceeds the output byte limit");
         }
         Ok(output)
+    }
+
+    /// Agent-reported edits share the turn's ordinal allocator with tool writes.
+    /// They describe the agent's observations and never touch the filesystem.
+    pub async fn insert_reported_edit(
+        &self,
+        mut record: AppliedPatchRecord,
+        fingerprint: [u8; 32],
+        domain: &SnapshotDomain,
+        snapshots: &[CommittedTextSnapshot],
+        absolute_path: &str,
+        ordinals: Option<std::ops::Range<i64>>,
+    ) -> Result<()> {
+        let lock = super::db_intent::turn_admission_lock(&record.identity)?;
+        let _guard = lock.lock().await;
+        if let Some(stored) = self.get(&record.identity).await? {
+            anyhow::ensure!(
+                stored.plan_fingerprint == fingerprint,
+                "ACP report identity has conflicting content"
+            );
+            return Ok(());
+        }
+        let thread = &record.identity.thread_id;
+        let turn = &record.identity.turn_id;
+        let reported = record.changes.first().context("missing reported change")?;
+        let tx = self.db.begin().await?;
+        let observed_step = match ordinals {
+            Some(range) if range.start >= 0 && !range.is_empty() => {
+                unclaimed_observed_change(&tx, thread, turn, reported, absolute_path, range).await?
+            }
+            _ => None,
+        };
+        if let Some(receipt) =
+            crud::find_patch_commit_terminal(&tx, thread, turn, &record.identity.invocation_id)
+                .await?
+        {
+            anyhow::ensure!(
+                receipt.status == "applied_no_change"
+                    && receipt.plan_fingerprint.as_slice() == fingerprint.as_slice(),
+                "ACP report identity has conflicting content"
+            );
+            tx.commit().await?;
+            return Ok(());
+        }
+        if let Some((observed, operations)) = observed_step {
+            crud::upsert_patch_commit_terminal(
+                &tx,
+                crud::PatchCommitTerminalWrite {
+                    thread_id: thread.clone(),
+                    turn_id: turn.clone(),
+                    invocation_id: record.identity.invocation_id.clone(),
+                    commit_ordinal: crud::next_patch_commit_ordinal(&tx, thread, turn).await?,
+                    plan_fingerprint: fingerprint.to_vec(),
+                    operations_json: operations,
+                    authority: observed.authority,
+                    status: "applied_no_change".into(),
+                    record_id: Some(observed.id),
+                },
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        tx.commit().await?;
+        record.commit_ordinal = super::CommitOrdinal(u64::try_from(
+            crud::next_patch_commit_ordinal(&self.db, thread, turn).await?,
+        )?);
+        self.insert_with_snapshots(record, fingerprint, domain, snapshots)
+            .await?;
+        Ok(())
     }
 
     /// Read one bounded keyset page of records for deterministic projection
@@ -2082,6 +2161,82 @@ fn exactness_name(exactness: crate::apply_patch::history::PatchRecordExactness) 
         crate::apply_patch::history::PatchRecordExactness::Exact => "exact",
         crate::apply_patch::history::PatchRecordExactness::Partial => "partial",
         crate::apply_patch::history::PatchRecordExactness::Uncertain => "uncertain",
+    }
+}
+
+/// Managed MCP can deliver several reports together after the observer has
+/// committed all writes. Correlate a report only while the observed history
+/// distinguishes the exact write from a later edit with the same contents.
+async fn unclaimed_observed_change(
+    tx: &DatabaseTransaction,
+    thread: &str,
+    turn: &str,
+    reported: &super::DurablePatchChange,
+    absolute_path: &str,
+    range: std::ops::Range<i64>,
+) -> Result<Option<(crud::AppliedPatchRecordRow, String)>> {
+    use sha2::{Digest, Sha256};
+
+    let report_before = reported.before.as_ref().map(|v| v.content_hash);
+    let report_after = reported.after.as_ref().map(|v| v.content_hash);
+    let mut after = None;
+    let mut matched = None;
+    let mut previous_after = None;
+    let mut visited_report_after = false;
+    loop {
+        let rows = crud::lock_turn_writes_at_path(
+            tx,
+            thread,
+            turn,
+            &reported.source_path,
+            absolute_path,
+            &range,
+            after,
+            MAX_REPLAY_PAGE_SIZE as u64,
+        )
+        .await?;
+        let last_page = rows.len() < MAX_REPLAY_PAGE_SIZE;
+        for step in rows {
+            after = Some((step.commit_ordinal, step.sequence));
+            let change: super::DurablePatchChange = serde_json::from_str(&step.change_json)?;
+            let before_hash = change.before.as_ref().map(|v| v.content_hash);
+            let after_hash = change.after.as_ref().map(|v| v.content_hash);
+            if change.destination_path.is_some()
+                || previous_after.is_some_and(|last| last != before_hash)
+            {
+                return Ok(None);
+            }
+            previous_after = Some(after_hash);
+            visited_report_after |= before_hash == report_after;
+            // Returning to the reported source, even through intermediate
+            // versions, makes another independent edit to the target possible.
+            if visited_report_after && after_hash == report_before {
+                return Ok(None);
+            }
+            if (before_hash, after_hash) != (report_before, report_after) {
+                continue;
+            }
+            let row =
+                crud::find_applied_patch_record_by_scoped_id(tx, thread, turn, &step.record_id)
+                    .await?
+                    .context("missing indexed patch record")?;
+            if !parse_exactness(&row.exactness)?.is_exact() {
+                continue;
+            }
+            let change_key: [u8; 32] = Sha256::digest(step.sequence.to_be_bytes()).into();
+            let operations = serde_json::to_string(&[change_key])?;
+            if !crud::has_correlated_patch_report(tx, thread, turn, &step.record_id, &operations)
+                .await?
+            {
+                if matched.is_some() {
+                    return Ok(None);
+                }
+                matched = Some((row, operations));
+            }
+        }
+        if last_page {
+            return Ok(matched);
+        }
     }
 }
 

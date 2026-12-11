@@ -162,19 +162,37 @@ async fn item_snapshot_update_does_not_append_turn_event_but_surfaces_in_turn_it
             .await
             .expect("final diff snapshot should persist");
         assert!(committed, "first final snapshot should append raw event");
-        let skipped = store
-            .materialize_agent_diff_final_snapshot_if_changed(
-                ItemCompletedNotification {
-                    workspace_id: workspace_id.to_owned(),
-                    thread_id: thread_id.to_owned(),
-                    turn_id: turn_id.to_owned(),
-                    item: current_diff,
-                },
-                timestamp + 4,
+        let repeated = ItemCompletedNotification {
+            workspace_id: workspace_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            item: current_diff,
+        };
+        assert!(
+            !store
+                .materialize_agent_diff_final_snapshot_if_changed(repeated.clone(), timestamp + 4)
+                .await?
+        );
+
+        // Imported events can lack a current item index. Preserve replay idempotency
+        // until their metadata is backfilled.
+        use pioneer_entity::compaction_event_revision as revision;
+        let changed = revision::Entity::update_many()
+            .col_expr(
+                revision::Column::ProjectionRevision,
+                Expr::value(None::<i64>),
             )
-            .await
-            .expect("duplicate final diff snapshot should compare payload");
-        assert!(!skipped, "unchanged final snapshot should be skipped");
+            .col_expr(revision::Column::ItemId, Expr::value(None::<String>))
+            .filter(revision::Column::TurnId.eq(turn_id))
+            .filter(revision::Column::ItemId.eq("agent_diff_native_turn"))
+            .exec(&store.connection)
+            .await?;
+        assert_eq!(changed.rows_affected, 1);
+        assert!(
+            !store
+                .materialize_agent_diff_final_snapshot_if_changed(repeated, timestamp + 5)
+                .await?
+        );
 
         let raw_events = pioneer_entity::turn_event::Entity::find()
             .filter(pioneer_entity::turn_event::Column::TurnId.eq(turn_id.to_owned()))

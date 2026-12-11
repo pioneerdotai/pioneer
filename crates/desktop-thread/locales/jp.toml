@@ -1,3 +1,12 @@
+"approval.origin.cli" = "%{provider} からのリクエスト"
+"approval.origin.agent" = "エージェントからのリクエスト"
+"approval.cancel_turn" = "ターンを停止"
+"approval.deny" = "拒否"
+"approval.allow_turn" = "このターン中は許可"
+"approval.allow_session" = "このセッション中は許可"
+"approval.allow_once" = "一度だけ許可"
+"approval.answer" = "回答"
+"approval.submit" = "送信"
 "artifacts.action.attach_tooltip" = "このアーティファクトをコンポーザーの入力として使用"
 "artifacts.action.cancel_tooltip" = "ダウンロードをキャンセル"
 "artifacts.action.download_tooltip" = "このアーティファクトをこのコンピューターにダウンロード"
@@ -421,3 +430,14 @@ in_call = "通話中"
 video_disabled = "ビデオはオフです"
 more = "その他"
 participants = "参加者"
+
+[timeline.task_review.details]
+permission_mode = "権限モード"
+permission_source = "権限の付与元"
+
+[timeline.tool]
+duration_value_ms = "%{duration_ms} ミリ秒"
+mcp_detail_runtime = "実行環境"
+
+[apps]
+view = "アプリビュー"

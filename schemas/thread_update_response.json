@@ -81,7 +81,8 @@
       "enum": [
         "codex",
         "claude",
-        "opencode"
+        "opencode",
+        "acp"
       ]
     },
     "NativeServiceModeSelection": {

@@ -41,6 +41,7 @@ validation_failed = "La validation de la configuration MCP a échoué"
 diagnostic = "%{name} : %{level} : %{message}%{field}"
 level_error = "erreur"
 level_warning = "avertissement"
+owned_server_body = "Saisissez un objet de configuration de serveur contenant une commande ou une URL."
 
 [mcp.status]
 not_started = "Non démarré"
@@ -58,7 +59,7 @@ restarting = "Redémarrage"
 tools = "outils"
 resources = "ressources"
 templates = "modèles"
-prompts = "prompts"
+prompts = "invites"
 
 [mcp.sidebar]
 install = "Installer"
@@ -90,13 +91,14 @@ resources = "Ressources"
 resources_count = "Ressources : %{count}"
 resource_templates = "Modèles de ressources"
 templates_count = "Modèles : %{count}"
-prompts = "Prompts"
+prompts = "Invites"
 prompts_count = "Prompts : %{count}"
 audit = "Audit"
 audit_count = "Événements d'audit : %{count}"
 source_config = "Configuration"
 scope_workspace = "Espace de travail"
 scope_user = "Utilisateur"
+configure = "Configurer"
 
 [mcp.audit]
 column_time = "Heure"

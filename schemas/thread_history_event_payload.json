@@ -1229,7 +1229,8 @@
       "enum": [
         "codex",
         "claude",
-        "opencode"
+        "opencode",
+        "acp"
       ]
     },
     "DeltaOutputPolicy": {

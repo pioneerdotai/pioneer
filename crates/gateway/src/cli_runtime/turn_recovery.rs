@@ -375,5 +375,6 @@ fn cli_agent_runtime_kind_label(kind: CLIAgentRuntimeKind) -> &'static str {
         CLIAgentRuntimeKind::Codex => "codex",
         CLIAgentRuntimeKind::Claude => "claude",
         CLIAgentRuntimeKind::OpenCode => "opencode",
+        CLIAgentRuntimeKind::Acp => "acp",
     }
 }

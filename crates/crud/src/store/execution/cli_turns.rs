@@ -44,7 +44,11 @@ impl CrudStore {
             .await
     }
 
-    /// An accepted deferred OpenCode input still belongs to this Task when
+    pub fn supports_task_initial_cli_deferred(runtime_kind: &str) -> bool {
+        matches!(runtime_kind, "opencode" | "acp")
+    }
+
+    /// An accepted deferred input still belongs to this Task when
     /// recovering its active initial attempt. A later CLI attempt can resume
     /// normally once this attempt is terminal.
     pub async fn task_owns_initial_cli_recovery(
@@ -87,7 +91,7 @@ impl CrudStore {
         let Some(native_turn_id) = attempt.native_turn_id.as_deref() else {
             return Ok(true);
         };
-        if attempt.runtime_kind != "opencode"
+        if !Self::supports_task_initial_cli_deferred(&attempt.runtime_kind)
             || self
                 .task_initial_cli_deferred_turn(&attempt.id)
                 .await?
@@ -133,6 +137,12 @@ impl CrudStore {
             .turn_id
             .as_deref()
             .context("missing initial CLI Turn")?;
+        if event.native_method != Self::TASK_INITIAL_CLI_DISPATCH
+            || event.id != format!("{attempt_id}:{}", Self::TASK_INITIAL_CLI_DISPATCH)
+        {
+            return Ok(false);
+        }
+        let deferred_marker_id = format!("{attempt_id}:{}", Self::TASK_INITIAL_CLI_DEFERRED);
         let cleanup_change = terminal_cleanup::Change::native(&self.connection);
         let result = self
             .retry_write_on_conflict(|| async {
@@ -147,17 +157,18 @@ impl CrudStore {
                 let turn = turn_reads::find_turn_by_thread_and_id(&tx, &binding.thread_id, turn_id)
                     .await?;
                 let expected_status = if let Some(native_turn_id) = &event.native_turn_id {
-                    let deferred = cli_runtime_binding::find_native_event(
-                        &tx,
-                        &format!("{attempt_id}:{}", Self::TASK_INITIAL_CLI_DEFERRED),
-                    )
-                    .await?;
-                    if binding.runtime_kind != "opencode"
+                    let deferred =
+                        cli_runtime_binding::find_native_event(&tx, &deferred_marker_id).await?;
+                    if !Self::supports_task_initial_cli_deferred(&binding.runtime_kind)
                         || deferred.is_none_or(|deferred| {
-                            deferred.native_turn_id.as_ref() != Some(native_turn_id)
+                            deferred.native_method != Self::TASK_INITIAL_CLI_DEFERRED
+                                || deferred.native_turn_id.as_ref() != Some(native_turn_id)
                                 || deferred.turn_id.as_deref() != Some(turn_id)
+                                || deferred.workspace_id != event.workspace_id
+                                || deferred.thread_id != event.thread_id
                                 || deferred.native_thread_id != event.native_thread_id
                                 || deferred.runtime_id != event.runtime_id
+                                || deferred.runtime_kind != event.runtime_kind
                         })
                     {
                         return Ok(false);

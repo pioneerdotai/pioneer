@@ -1,9 +1,7 @@
 (() => {
   // Theme colors only: no native IPC, grant, or other capability is exposed.
-  // Installed Apps run in an opaque sandbox, but location.origin still names
-  // the loaded URL. Do not apply the App surface to unrelated subframes.
   const origin = __PIONEER_ORIGIN__;
-  if (location.origin !== origin) return;
+  if (window.top !== window || location.origin !== origin) return;
   const theme = __PIONEER_THEME__;
   const key = Symbol.for('pioneer.theme.surface');
   if (!document[key]) {
@@ -26,9 +24,7 @@
     };
     document[key] = apply;
     window.addEventListener('message', event => {
-      if (window.parent === window) {
-        if (event.source !== window || event.origin !== origin) return;
-      } else if (event.source !== window.parent) return;
+      if (event.source !== window || event.origin !== origin) return;
       if (event.data?.type === 'pioneer.theme') apply(event.data.theme);
     });
   }

@@ -23,6 +23,10 @@
     "enabled": {
       "type": "boolean"
     },
+    "enabled_automatically": {
+      "description": "Follow executable availability on the Gateway until the user toggles this provider.",
+      "type": "boolean"
+    },
     "home_path": {
       "type": "string"
     },
@@ -58,7 +62,8 @@
       "enum": [
         "codex",
         "claude",
-        "opencode"
+        "opencode",
+        "acp"
       ]
     },
     "GatewayModelSelection": {
@@ -140,7 +145,8 @@
         "api",
         "codex",
         "claude",
-        "opencode"
+        "opencode",
+        "acp"
       ]
     },
     "NativeServiceModeSelection": {

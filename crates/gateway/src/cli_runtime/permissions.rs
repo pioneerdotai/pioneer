@@ -92,6 +92,11 @@ fn adapter_base_mapping(
     match runtime_kind {
         CLIAgentRuntimeKind::Codex => codex_base_mapping(mode),
         CLIAgentRuntimeKind::Claude => claude_base_mapping(mode),
+        CLIAgentRuntimeKind::Acp => BaseMapping {
+            approval_policy: super::acp_provider::policy_for_mode(mode),
+            mapping_quality: CLIRuntimePermissionMappingQuality::Exact,
+            notes: Vec::new(),
+        },
         CLIAgentRuntimeKind::OpenCode => opencode_base_mapping(mode),
     }
 }
@@ -294,10 +299,13 @@ mod tests {
 
     #[test]
     fn runtime_permission_profiles_preserve_provider_policy_and_mapping_quality() {
-        use CLIAgentRuntimeKind::{Claude, Codex, OpenCode};
+        use CLIAgentRuntimeKind::{Acp, Claude, Codex, OpenCode};
         use CLIRuntimePermissionMappingQuality::{Exact, StricterFallback};
         use TurnPermissionMode::{AutoAcceptEdits, FullAccess, Supervised};
         for (runtime, mode, expected_policy, expected_quality) in [
+            (Acp, FullAccess, "acp_unrestricted", Exact),
+            (Acp, AutoAcceptEdits, "acp_accept_edits", Exact),
+            (Acp, Supervised, "acp_supervised", Exact),
             (Codex, FullAccess, "never", Exact),
             (Codex, AutoAcceptEdits, "on-request", StricterFallback),
             (Codex, Supervised, "on-request", Exact),

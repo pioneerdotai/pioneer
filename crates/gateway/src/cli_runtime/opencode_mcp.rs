@@ -20,11 +20,11 @@ pub(crate) fn projection_limits(mut limits: McpProjectionLimits) -> McpProjectio
     // for direct tools (codemode=false). Canonical allocator names already use
     // only [A-Za-z0-9_-], so sanitization is identity and cannot collide.
     // V2 imposes no additional name-length limit in Tool.registrationError;
-    // retain Pioneer's shared provider-safe qualified-name budget.
+    // Reserve 13 bytes for a collision-free server alias plus its separator.
     let qualified_name_limit = McpProjectionLimits::default().max_callable_name_bytes;
     limits.max_callable_name_bytes = limits
         .max_callable_name_bytes
-        .min(qualified_name_limit.saturating_sub(OPENCODE_MCP_TOOL_PREFIX.len()));
+        .min(qualified_name_limit.saturating_sub(14));
     limits
 }
 
@@ -87,6 +87,7 @@ impl OpenCodeMcpSessionLaunchProjection {
 
     pub(crate) fn enrich_native_event(
         &self,
+        bridge_name: &str,
         runtime_id: &str,
         session_generation: u64,
         event: &mut RuntimeEvent,
@@ -129,12 +130,12 @@ impl OpenCodeMcpSessionLaunchProjection {
             .and_then(JsonValue::as_str)
             .map(str::to_owned)
             .ok_or_else(|| anyhow::anyhow!("OpenCode MCP event is missing its tool name"))?;
-        let canonical = qualified
-            .strip_prefix(OPENCODE_MCP_TOOL_PREFIX)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                anyhow::anyhow!("OpenCode MCP event is outside the Pioneer namespace")
-            })?;
+        let Some(canonical) = qualified
+            .strip_prefix(bridge_name)
+            .and_then(|suffix| suffix.strip_prefix('_'))
+        else {
+            return Ok(());
+        };
         let tool = self
             .canonical_projection
             .tools
@@ -362,7 +363,7 @@ mod tests {
         });
 
         projection
-            .enrich_native_event("opencode", 7, &mut event)
+            .enrich_native_event("pioneer", "opencode", 7, &mut event)
             .expect("event enrichment");
 
         let RuntimeEvent::ItemStarted(item) = event else {
@@ -423,21 +424,27 @@ mod tests {
             build_opencode_mcp_session_launch_projection(projection("turn-a"), "b".repeat(64))
                 .unwrap();
         assert!(
-            !opencode_catalog_matches(&json!([]), Some(&projection)).unwrap(),
+            !opencode_catalog_matches(&json!([]), Some(&projection), "pioneer").unwrap(),
             "connected without the frozen catalog is not ready"
         );
         let tool = &projection.canonical_projection.tools[0];
         let mut catalog = json!([{"id":format!("pioneer_{}",tool.canonical_callable_name),"namespace":"pioneer","codemode":false,"input":tool.input_schema}]);
-        assert!(opencode_catalog_matches(&catalog, Some(&projection)).unwrap());
+        assert!(opencode_catalog_matches(&catalog, Some(&projection), "pioneer").unwrap());
         assert!(
-            !opencode_catalog_matches(&catalog, None).unwrap(),
+            !opencode_catalog_matches(&catalog, None, "pioneer").unwrap(),
             "ambient tools cannot enter an empty projection"
         );
+        let native = json!({"id":"pioneer_task","namespace":"pioneer","codemode":true});
+        assert!(opencode_catalog_matches(&json!([native]), None, "").unwrap());
+        let alternate = "p0123456789ab";
+        let coexist = json!([native, {"id":format!("{alternate}_{}",tool.canonical_callable_name),
+            "namespace":alternate, "codemode":false, "input":tool.input_schema}]);
+        assert!(opencode_catalog_matches(&coexist, Some(&projection), alternate).unwrap());
         catalog[0]["codemode"] = json!(true);
-        assert!(!opencode_catalog_matches(&catalog, Some(&projection)).unwrap());
+        assert!(!opencode_catalog_matches(&catalog, Some(&projection), "pioneer").unwrap());
         catalog[0]["codemode"] = json!(false);
         catalog[0]["input"] =
             json!({"type":"object","properties":{"unexpected":{"type":"string"}}});
-        assert!(!opencode_catalog_matches(&catalog, Some(&projection)).unwrap());
+        assert!(!opencode_catalog_matches(&catalog, Some(&projection), "pioneer").unwrap());
     }
 }

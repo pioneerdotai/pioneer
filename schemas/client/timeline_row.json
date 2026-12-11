@@ -431,7 +431,8 @@
       "enum": [
         "codex",
         "claude",
-        "opencode"
+        "opencode",
+        "acp"
       ]
     },
     "ClientSecurityDiagnostic": {
@@ -1188,7 +1189,9 @@
       "enum": [
         "native",
         "codex_cli",
-        "claude_cli"
+        "claude_cli",
+        "opencode_cli",
+        "acp_cli"
       ]
     },
     "TurnSkillCapabilitySummary": {

@@ -1021,6 +1021,7 @@ pub enum TurnSecurityExecutionBackendKind {
     ClaudeCli,
     #[serde(rename = "opencode_cli")]
     OpenCodeCli,
+    AcpCli,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1524,6 +1525,7 @@ pub enum CLIAgentRuntimeKind {
     Claude,
     #[serde(rename = "opencode")]
     OpenCode,
+    Acp,
 }
 
 /// Model options sent by the Codex adapter in addition to reasoning effort.

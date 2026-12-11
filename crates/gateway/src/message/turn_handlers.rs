@@ -877,6 +877,7 @@ struct PreparedCliRuntimeCombinedPreflight {
         Option<crate::cli_runtime::claude_mcp::ClaudeMcpSessionLaunchProjection>,
     opencode_mcp_launch_projection:
         Option<crate::cli_runtime::opencode_mcp::OpenCodeMcpSessionLaunchProjection>,
+    acp_mcp_launch_projection: Option<crate::cli_runtime::acp_mcp::AcpMcpProjection>,
     max_input_tokens: Option<u64>,
 }
 
@@ -891,6 +892,7 @@ struct PreparedCliRuntimeDelivery {
 }
 
 struct CliRuntimeAdmissionPhase {
+    acp_native_session: Option<String>,
     plugin_selection: Option<pioneer_protocol::PluginSelectionSnapshot>,
     plugin_launch_guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
     thread: pioneer_protocol::Thread,
@@ -910,6 +912,7 @@ struct CliRuntimeAdmissionPhase {
         Option<crate::cli_runtime::claude_mcp::ClaudeMcpSessionLaunchProjection>,
     opencode_mcp_launch_projection:
         Option<crate::cli_runtime::opencode_mcp::OpenCodeMcpSessionLaunchProjection>,
+    acp_mcp_launch_projection: Option<crate::cli_runtime::acp_mcp::AcpMcpProjection>,
     max_input_tokens: Option<u64>,
 }
 
@@ -5040,6 +5043,7 @@ impl MessageProcessor {
         codex: &mut Option<crate::cli_runtime::codex_mcp::CodexMcpSessionLaunchProjection>,
         claude: &mut Option<crate::cli_runtime::claude_mcp::ClaudeMcpSessionLaunchProjection>,
         opencode: &mut Option<crate::cli_runtime::opencode_mcp::OpenCodeMcpSessionLaunchProjection>,
+        acp: &mut Option<crate::cli_runtime::acp_mcp::AcpMcpProjection>,
         committed_agent: bool,
     ) -> anyhow::Result<()> {
         use crate::turn_mcp::native_tools::NativeToolFamily;
@@ -5089,6 +5093,11 @@ impl MessageProcessor {
             };
             if kind == CLIAgentRuntimeKind::OpenCode {
                 limits = crate::cli_runtime::opencode_mcp::projection_limits(limits);
+            } else if kind == CLIAgentRuntimeKind::Acp {
+                limits = crate::cli_runtime::acp_mcp::projection_limits(
+                    limits,
+                    crate::cli_runtime::acp_provider::MCP_TOOL_PREFIX,
+                );
             }
             projection.finalize_identity(crate::turn_mcp::native_tools::projection_allowance(
                 &projection.tools,
@@ -5110,6 +5119,17 @@ impl MessageProcessor {
                             launch.preflight.provider_contract_fingerprint.clone(),
                         )?,
                     );
+                }
+                if let Some(launch) = acp.as_ref() {
+                    *acp = if projection.tools.is_empty() {
+                        None
+                    } else {
+                        Some(crate::cli_runtime::acp_mcp::AcpMcpProjection::new(
+                            projection.clone(),
+                            launch.contract.clone(),
+                            launch.tool_prefix,
+                        )?)
+                    };
                 }
                 if let Some(launch) = opencode.as_ref() {
                     *opencode = Some(crate::cli_runtime::opencode_mcp::build_opencode_mcp_session_launch_projection(projection.clone(), launch.provider_contract_fingerprint.clone())?);
@@ -5208,6 +5228,11 @@ impl MessageProcessor {
             if runtime_kind == CLIAgentRuntimeKind::OpenCode {
                 projection_limits =
                     crate::cli_runtime::opencode_mcp::projection_limits(projection_limits);
+            } else if runtime_kind == CLIAgentRuntimeKind::Acp {
+                projection_limits = crate::cli_runtime::acp_mcp::projection_limits(
+                    projection_limits,
+                    crate::cli_runtime::acp_provider::MCP_TOOL_PREFIX,
+                );
             }
             let mcp_projection = match scope_current_stage(
                 Stage::CliMcpResolve,
@@ -5448,6 +5473,7 @@ impl MessageProcessor {
             let mut codex_mcp_launch_projection = None;
             let mut claude_mcp_launch_projection = None;
             let mut opencode_mcp_launch_projection = None;
+            let mut acp_mcp_launch_projection = None;
             if let Some(projection) = plan.mcp_projection.as_ref() {
                 // Managed Claude always receives the reserved first-party
                 // filesystem facade, even when the user selected no external
@@ -5568,6 +5594,22 @@ impl MessageProcessor {
                                 ))
                             })?,
                         );
+                    } else if runtime_kind == CLIAgentRuntimeKind::Acp
+                        && !projection.tools.is_empty()
+                    {
+                        acp_mcp_launch_projection = Some(
+                            crate::cli_runtime::acp_mcp::AcpMcpProjection::new(
+                                projection.clone(),
+                                readiness.contract_fingerprint,
+                                crate::cli_runtime::acp_provider::mcp_tool_prefix(runtime_config)
+                                    .map_err(|e| TurnStartFailure::internal(e.to_string()))?,
+                            )
+                            .map_err(|error| {
+                                TurnStartFailure::internal(format!(
+                                    "failed to prepare ACP MCP projection: {error}"
+                                ))
+                            })?,
+                        );
                     } else if runtime_kind == CLIAgentRuntimeKind::OpenCode {
                         opencode_mcp_launch_projection = Some(
                             crate::cli_runtime::opencode_mcp::build_opencode_mcp_session_launch_projection(
@@ -5605,6 +5647,7 @@ impl MessageProcessor {
                 codex_mcp_launch_projection,
                 claude_mcp_launch_projection,
                 opencode_mcp_launch_projection,
+                acp_mcp_launch_projection,
                 max_input_tokens,
             })
         }))
@@ -6518,6 +6561,7 @@ impl MessageProcessor {
                 codex_mcp_launch_projection,
                 claude_mcp_launch_projection,
                 opencode_mcp_launch_projection,
+                acp_mcp_launch_projection,
                 max_input_tokens,
             } = match self
                 .prepare_cli_runtime_combined_preflight(
@@ -6805,8 +6849,18 @@ impl MessageProcessor {
                 Some(_) => true,
                 None => true,
             };
-            let bootstrap_provider_context = bootstrap_provider_context || fresh_revision_execution;
-            let continuation_context_basis = if fresh_revision_execution {
+            let acp_native_session = persisted_context_binding.as_ref()
+                .filter(|binding| runtime_kind == CLIAgentRuntimeKind::Acp
+                    && binding.status == "active" && binding.runtime_id == runtime_id
+                    && binding.workspace_id == thread.workspace_id
+                    && binding.thread_id == continuation_thread_id
+                    && binding.runtime_kind == "acp")
+                .map(|binding| binding.native_thread_id.clone());
+            let fresh_acp_connection = runtime_kind == CLIAgentRuntimeKind::Acp
+                && (acp_native_session.is_none() || acp_mcp_launch_projection.is_some()
+                    || manager.existing_session(&session_key).await.is_none_or(|handle| !handle.session().is_usable()));
+            let bootstrap_provider_context = bootstrap_provider_context || fresh_revision_execution || fresh_acp_connection;
+            let continuation_context_basis = if fresh_revision_execution || fresh_acp_connection {
                 None
             } else {
                 continuation_context_basis
@@ -6831,6 +6885,7 @@ impl MessageProcessor {
                 None => None,
             };
             Some(CliRuntimeAdmissionPhase {
+                acp_native_session,
                 plugin_selection,
                 plugin_launch_guards,
                 thread,
@@ -6847,11 +6902,13 @@ impl MessageProcessor {
                 codex_mcp_launch_projection,
                 claude_mcp_launch_projection,
                 opencode_mcp_launch_projection,
+                acp_mcp_launch_projection,
                 max_input_tokens,
             })
             }))
             .await;
             let Some(CliRuntimeAdmissionPhase {
+                acp_native_session,
                 plugin_selection,
                 plugin_launch_guards,
                 thread,
@@ -6868,6 +6925,7 @@ impl MessageProcessor {
                 mut codex_mcp_launch_projection,
                 mut claude_mcp_launch_projection,
                 mut opencode_mcp_launch_projection,
+                mut acp_mcp_launch_projection,
                 max_input_tokens,
             }) = admission_phase
             else {
@@ -6928,19 +6986,24 @@ impl MessageProcessor {
                     crate::cli_runtime::input_mapping::map_codex_turn_input_from_pioneer(
                         params.input.as_slice(),
                         resolved_artifacts.as_slice(),
-                    )
+                    ).map_err(anyhow::Error::from)
                 }
                 CLIAgentRuntimeKind::Claude => {
                     crate::cli_runtime::input_mapping::map_claude_turn_input_from_pioneer(
                         params.input.as_slice(),
                         resolved_artifacts.as_slice(),
+                    ).map_err(anyhow::Error::from)
+                }
+                CLIAgentRuntimeKind::Acp => {
+                    crate::cli_runtime::input_mapping::map_acp_turn_input_from_pioneer(
+                        params.input.as_slice(), resolved_artifacts.as_slice(),
                     )
                 }
                 CLIAgentRuntimeKind::OpenCode => {
                     crate::cli_runtime::input_mapping::map_opencode_turn_input_from_pioneer(
                         params.input.as_slice(),
                         resolved_artifacts.as_slice(),
-                    )
+                    ).map_err(anyhow::Error::from)
                 }
             } {
                 Ok(input_mapping) => input_mapping,
@@ -7510,6 +7573,7 @@ impl MessageProcessor {
                     thread_id: outcome.started_notification.thread_id.clone(), turn_id: outcome.started_notification.turn.id.clone(),
                 }, runtime_kind, &mut combined_preflight, &mut codex_mcp_launch_projection,
                 &mut claude_mcp_launch_projection, &mut opencode_mcp_launch_projection,
+                &mut acp_mcp_launch_projection,
                 matches!(&success_response, TurnStartSuccessResponse::DurableAgent { .. }),
             ).await {
                 #[cfg(test)]
@@ -7596,6 +7660,15 @@ impl MessageProcessor {
                                 .collect::<Vec<_>>()
                         })
                     })
+                    .or_else(|| acp_mcp_launch_projection.as_ref().map(|launch| {
+                        launch.canonical.tools.iter().map(|tool|
+                            crate::turn_mcp::persistence::TurnMcpProviderBindingIdentity {
+                                canonical_callable_name: tool.canonical_callable_name.clone(),
+                                provider_callable_name: format!("{}{}", launch.tool_prefix, tool.canonical_callable_name),
+                                provider_schema_fingerprint: tool.schema_fingerprint.clone(),
+                            }
+                        ).collect::<Vec<_>>()
+                    }))
                     .unwrap_or_default();
                 let persisted = match self
                     .mcp_service
@@ -7766,7 +7839,9 @@ impl MessageProcessor {
                 .lock()
                 .await
                 .push("preflight_complete".to_owned());
-            if let Some(cutoff_ms) = installed_skills
+            // ACP reads a turn-scoped absolute path from its prompt.
+            if runtime_kind != CLIAgentRuntimeKind::Acp
+                && let Some(cutoff_ms) = installed_skills
                 .iter()
                 .map(|skill| skill.receipt_updated_at_unix_ms)
                 .max()
@@ -7809,7 +7884,7 @@ impl MessageProcessor {
             );
             if matches!(
                 runtime_kind,
-                CLIAgentRuntimeKind::Codex | CLIAgentRuntimeKind::OpenCode
+                CLIAgentRuntimeKind::Codex | CLIAgentRuntimeKind::OpenCode | CLIAgentRuntimeKind::Acp
             ) {
                 crate::cli_runtime::skills::prepend_cli_skill_delivery(
                     &installed_skills,
@@ -7851,6 +7926,107 @@ impl MessageProcessor {
                 &mut input_mapping,
                 &security_snapshot,
             );
+            #[cfg(test)]
+            if matches!(&success_response, TurnStartSuccessResponse::DurableAgent { .. }) {
+                self.completed_history_preparation_barrier.wait_if_armed(
+                    "__cli_agent_before_context_proof__", &tokio_util::sync::CancellationToken::new(),
+                ).await;
+            }
+            let execution_authorization_context = match self
+                .load_turn_execution_authorization_context(
+                    outcome.started_notification.turn.id.as_str(),
+                )
+                .await
+            {
+                Ok(context) => context,
+                Err(error) => {
+                    if matches!(&success_response, TurnStartSuccessResponse::DurableAgent { .. })
+                        && super::agent_action_tools::agent_start_has_storage_failure(&error) {
+                        send_turn_start_failure!(TurnStartFailure::internal_typed(
+                            pioneer_tasks::TaskStartStage::CliPreparation, error,
+                        ));
+                        return;
+                    }
+
+                    self.mark_turn_blocked(
+                        outcome.started_notification.thread_id.clone(),
+                        outcome.started_notification.turn.id.clone(),
+                        format!(
+                            "failed to bind CLI runtime session authorization scope: {error:#}"
+                        ),
+                    )
+                    .await;
+                    send_turn_start_failure!(format!(
+                        "failed to bind CLI runtime session authorization scope: {error:#}"
+                    ));
+                    return;
+                }
+            };
+            let authorization_scope_fingerprint =
+                match cli_runtime_session_authorization_scope_fingerprint(
+                    &execution_authorization_context,
+                    &security_snapshot,
+                ) {
+                    Ok(fingerprint) => fingerprint,
+                    Err(error) => {
+                        self.mark_turn_blocked(
+                            outcome.started_notification.thread_id.clone(),
+                            outcome.started_notification.turn.id.clone(),
+                            format!(
+                                "failed to fingerprint CLI runtime session authorization scope: {error:#}"
+                            ),
+                        )
+                        .await;
+                        send_turn_start_failure!(format!(
+                            "failed to fingerprint CLI runtime session authorization scope: {error:#}"
+                        ));
+                        return;
+                    }
+                };
+            let native_cwd = security_snapshot.sandbox.cwd.clone();
+            let proxy_env = crate::cli_runtime::config::proxy_env(proxy_url.as_deref());
+            let committed_plugin_selection = match super::packages::validate_cli_plugin_selection(
+                self.crud_store.as_ref(),
+                outcome.started_notification.workspace_id.as_str(),
+                outcome.started_notification.turn.id.as_str(),
+            ).await {
+                Ok(selection) => selection,
+                Err(error) => {
+                    self.mark_turn_blocked(outcome.started_notification.thread_id.clone(),
+                        outcome.started_notification.turn.id.clone(),
+                        format!("CLI plugin selection is not ready: {error:#}")).await;
+                    send_turn_start_failure!(format!("CLI plugin selection is not ready: {error:#}"));
+                    return;
+                }
+            };
+            let mut session_options = crate::cli_runtime::manager::CLIAgentRuntimeSessionStartOptions {
+                plugin_selection: committed_plugin_selection.clone(),
+                cwd: Some(std::path::PathBuf::from(native_cwd.as_str())),
+                approval_policy: Some(effective_approval_policy.clone()),
+                authorization_scope_fingerprint: Some(authorization_scope_fingerprint),
+                env: proxy_env,
+                selected_skills: if matches!(runtime_kind, CLIAgentRuntimeKind::Claude) || committed_plugin_selection.is_some() {
+                    match crate::cli_runtime::skills::normalize_cli_runtime_selected_skills(
+                        installed_skills.iter().map(crate::cli_runtime::skills::CliRuntimeSelectedSkill::from),
+                    ) {
+                        Ok(selected) => selected,
+                        Err(error) => {
+                            let message = format!("failed to build CLI runtime skill projection: {error:#}");
+                            self.mark_turn_blocked(
+                                outcome.started_notification.thread_id.clone(),
+                                outcome.started_notification.turn.id.clone(),
+                                message.clone(),
+                            ).await;
+                            send_turn_start_failure!(message);
+                            return;
+                        }
+                    }
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            };
+            let mut bootstrap_provider_context = bootstrap_provider_context;
             // A fresh CLI frame can be rebuilt once from the admitted input. A
             // continuation still follows its provider's native context contract.
             let mut can_rebuild = bootstrap_provider_context;
@@ -7881,11 +8057,12 @@ impl MessageProcessor {
                 frozen_hold: mut cli_basis_hold,
                 plan: mut delivery_plan,
                 mut sent_context_basis,
-            }, mut publication) = loop {
+            }, mut publication, elevated_instructions, reusable_acp) = loop {
                 let mut delivery = match self
                     .compile_cli_runtime_delivery_plan_for_turn(
                         &frame, &runtime_id, &outcome, &continuation_thread_id, bootstrap_provider_context,
-                        continuation_context_basis.as_ref(), &mut input_mapping, task_history.take(), false, 3,
+                        if bootstrap_provider_context { None } else { continuation_context_basis.as_ref() },
+                        &mut input_mapping, if bootstrap_provider_context { task_history.take() } else { None }, false, 3,
                     )
                     .await
                 {
@@ -7906,6 +8083,48 @@ impl MessageProcessor {
                         ));
                         return;
                     }
+                };
+                let elevated_instructions = match pioneer_cli_agent_runtime::instructions::CLIRuntimeElevatedInstructions::try_new(
+                    delivery.plan.provider_instructions.text.clone(),
+                    delivery.plan.provider_instructions.fingerprint.clone(),
+                ) {
+                    Ok(instructions) => instructions,
+                    Err(error) => {
+                        self.mark_turn_blocked(
+                            outcome.started_notification.thread_id.clone(),
+                            outcome.started_notification.turn.id.clone(),
+                            format!("failed to project CLI elevated instructions: {error:#}"),
+                        )
+                        .await;
+                        send_turn_start_failure!(format!(
+                            "failed to project CLI elevated instructions: {error:#}"
+                        ));
+                        return;
+                    }
+                };
+                if matches!(runtime_kind, CLIAgentRuntimeKind::Claude | CLIAgentRuntimeKind::Acp) {
+                    session_options.elevated_instructions = Some(elevated_instructions.clone());
+                }
+                let reusable_acp = if runtime_kind == CLIAgentRuntimeKind::Acp && !bootstrap_provider_context {
+                    // A native ACP ID is owned by the open connection. Pin that exact
+                    // process before admitting a delivery which omits Pioneer history.
+                    let launch = crate::cli_runtime::continuation::CliSessionLaunchSpec::acp(
+                        session_options.clone(),
+                        acp_mcp_launch_projection.clone()
+                            .map(crate::cli_runtime::continuation::CliMcpSessionLaunch::Acp)
+                            .unwrap_or(crate::cli_runtime::continuation::CliMcpSessionLaunch::Disabled),
+                        acp_native_session.clone(),
+                        Some(&outcome.materialization.thread.model),
+                    ).with_native_event_budget(native_event_budget);
+                    let Some(handle) = manager.reusable_acp_session(&session_key, &launch).await else {
+                        input_mapping.clone_from(&frame.original_input);
+                        bootstrap_provider_context = true;
+                        can_rebuild = true;
+                        continue;
+                    };
+                    Some(handle)
+                } else {
+                    None
                 };
                 if let Some(sent) = delivery.sent_context_basis.as_ref() {
                     let revalidation = scope_current_stage(Stage::CliContextRevalidate, self.cli_history_is_current(
@@ -7981,25 +8200,7 @@ impl MessageProcessor {
                         return;
                     }
                 }
-                break (delivery, publication);
-            };
-            let elevated_instructions = match pioneer_cli_agent_runtime::instructions::CLIRuntimeElevatedInstructions::try_new(
-                delivery_plan.provider_instructions.text.clone(),
-                delivery_plan.provider_instructions.fingerprint.clone(),
-            ) {
-                Ok(instructions) => instructions,
-                Err(error) => {
-                    self.mark_turn_blocked(
-                        outcome.started_notification.thread_id.clone(),
-                        outcome.started_notification.turn.id.clone(),
-                        format!("failed to project CLI elevated instructions: {error:#}"),
-                    )
-                    .await;
-                    send_turn_start_failure!(format!(
-                        "failed to project CLI elevated instructions: {error:#}"
-                    ));
-                    return;
-                }
+                break (delivery, publication, elevated_instructions, reusable_acp);
             };
             if let Err(error) =
                 crate::cli_runtime::instruction_projection::persist_cli_runtime_instruction_projection(
@@ -8022,108 +8223,6 @@ impl MessageProcessor {
                 ));
                 return;
             }
-            #[cfg(test)]
-            if matches!(&success_response, TurnStartSuccessResponse::DurableAgent { .. }) {
-                self.completed_history_preparation_barrier.wait_if_armed(
-                    "__cli_agent_before_context_proof__", &tokio_util::sync::CancellationToken::new(),
-                ).await;
-            }
-            let execution_authorization_context = match self
-                .load_turn_execution_authorization_context(
-                    outcome.started_notification.turn.id.as_str(),
-                )
-                .await
-            {
-                Ok(context) => context,
-                Err(error) => {
-                    if matches!(&success_response, TurnStartSuccessResponse::DurableAgent { .. })
-                        && super::agent_action_tools::agent_start_has_storage_failure(&error) {
-                        send_turn_start_failure!(TurnStartFailure::internal_typed(
-                            pioneer_tasks::TaskStartStage::CliPreparation, error,
-                        ));
-                        return;
-                    }
-
-                    self.mark_turn_blocked(
-                        outcome.started_notification.thread_id.clone(),
-                        outcome.started_notification.turn.id.clone(),
-                        format!(
-                            "failed to bind CLI runtime session authorization scope: {error:#}"
-                        ),
-                    )
-                    .await;
-                    send_turn_start_failure!(format!(
-                        "failed to bind CLI runtime session authorization scope: {error:#}"
-                    ));
-                    return;
-                }
-            };
-            let authorization_scope_fingerprint =
-                match cli_runtime_session_authorization_scope_fingerprint(
-                    &execution_authorization_context,
-                    &security_snapshot,
-                ) {
-                    Ok(fingerprint) => fingerprint,
-                    Err(error) => {
-                        self.mark_turn_blocked(
-                            outcome.started_notification.thread_id.clone(),
-                            outcome.started_notification.turn.id.clone(),
-                            format!(
-                                "failed to fingerprint CLI runtime session authorization scope: {error:#}"
-                            ),
-                        )
-                        .await;
-                        send_turn_start_failure!(format!(
-                            "failed to fingerprint CLI runtime session authorization scope: {error:#}"
-                        ));
-                        return;
-                    }
-                };
-            let native_cwd = security_snapshot.sandbox.cwd.clone();
-            let proxy_env = crate::cli_runtime::config::proxy_env(proxy_url.as_deref());
-            let committed_plugin_selection = match super::packages::validate_cli_plugin_selection(
-                self.crud_store.as_ref(),
-                outcome.started_notification.workspace_id.as_str(),
-                outcome.started_notification.turn.id.as_str(),
-            ).await {
-                Ok(selection) => selection,
-                Err(error) => {
-                    self.mark_turn_blocked(outcome.started_notification.thread_id.clone(),
-                        outcome.started_notification.turn.id.clone(),
-                        format!("CLI plugin selection is not ready: {error:#}")).await;
-                    send_turn_start_failure!(format!("CLI plugin selection is not ready: {error:#}"));
-                    return;
-                }
-            };
-            let session_options = crate::cli_runtime::manager::CLIAgentRuntimeSessionStartOptions {
-                plugin_selection: committed_plugin_selection.clone(),
-                cwd: Some(std::path::PathBuf::from(native_cwd.as_str())),
-                approval_policy: Some(effective_approval_policy.clone()),
-                authorization_scope_fingerprint: Some(authorization_scope_fingerprint),
-                env: proxy_env,
-                selected_skills: if matches!(runtime_kind, CLIAgentRuntimeKind::Claude) || committed_plugin_selection.is_some() {
-                    match crate::cli_runtime::skills::normalize_cli_runtime_selected_skills(
-                        installed_skills.iter().map(crate::cli_runtime::skills::CliRuntimeSelectedSkill::from),
-                    ) {
-                        Ok(selected) => selected,
-                        Err(error) => {
-                            let message = format!("failed to build CLI runtime skill projection: {error:#}");
-                            self.mark_turn_blocked(
-                                outcome.started_notification.thread_id.clone(),
-                                outcome.started_notification.turn.id.clone(),
-                                message.clone(),
-                            ).await;
-                            send_turn_start_failure!(message);
-                            return;
-                        }
-                    }
-                } else {
-                    Vec::new()
-                },
-                elevated_instructions: matches!(runtime_kind, CLIAgentRuntimeKind::Claude)
-                    .then_some(elevated_instructions.clone()),
-                ..Default::default()
-            };
             if bootstrap_provider_context
                 && let Err(error) = manager.close_session(&session_key).await
             {
@@ -8138,8 +8237,8 @@ impl MessageProcessor {
                 ));
                 return;
             }
-            let session_result = { let _startup_part = pioneer_observability::turn_startup::stage(&response_turn_id, pioneer_observability::turn_startup::Stage::CliAcquire); match runtime_kind {
-                CLIAgentRuntimeKind::Codex | CLIAgentRuntimeKind::OpenCode => {
+            let session_result = { let _startup_part = pioneer_observability::turn_startup::stage(&response_turn_id, pioneer_observability::turn_startup::Stage::CliAcquire); if let Some(handle) = reusable_acp { Ok(handle) } else { match runtime_kind {
+                CLIAgentRuntimeKind::Codex | CLIAgentRuntimeKind::OpenCode | CLIAgentRuntimeKind::Acp => {
                     let persisted_binding = match self
                         .crud_store
                         .get_cli_runtime_thread_binding(continuation_thread_id.as_str())
@@ -8201,6 +8300,16 @@ impl MessageProcessor {
                                         crate::cli_runtime::continuation::CliMcpSessionLaunch::Disabled,
                                     ),
                                 native_thread_id,
+                            )
+                        }
+                        CLIAgentRuntimeKind::Acp => {
+                            crate::cli_runtime::continuation::CliSessionLaunchSpec::acp(
+                                session_options,
+                                acp_mcp_launch_projection.clone()
+                                    .map(crate::cli_runtime::continuation::CliMcpSessionLaunch::Acp)
+                                    .unwrap_or(crate::cli_runtime::continuation::CliMcpSessionLaunch::Disabled),
+                                native_thread_id,
+                                Some(&outcome.materialization.thread.model),
                             )
                         }
                         CLIAgentRuntimeKind::OpenCode => {
@@ -8303,6 +8412,8 @@ impl MessageProcessor {
                     crate::cli_runtime::continuation::CliProviderContinuation::CodexRpcThread {
                         ..
                     } => unreachable!("Claude preparation returned a Codex continuation"),
+                    crate::cli_runtime::continuation::CliProviderContinuation::AcpSession { .. } =>
+                        unreachable!("Claude preparation returned an ACP continuation"),
                     crate::cli_runtime::continuation::CliProviderContinuation::OpenCodeServerSession {
                         ..
                     } => unreachable!("Claude preparation returned an OpenCode continuation"),
@@ -8311,7 +8422,7 @@ impl MessageProcessor {
                     .get_or_start_with_launch_spec(session_key.clone(), launch_spec)
                     .await
                 }
-            } };
+            } } };
             let session_handle = match session_result {
                 Ok(handle) => handle,
                 Err(error) => {
@@ -8435,7 +8546,8 @@ impl MessageProcessor {
                         let refreshed = async {
                             let mut delivery = self.compile_cli_runtime_delivery_plan_for_turn(
                                 &frame, &runtime_id, &outcome, &continuation_thread_id, bootstrap_provider_context,
-                                continuation_context_basis.as_ref(), &mut input_mapping, None,
+                                if bootstrap_provider_context { None } else { continuation_context_basis.as_ref() },
+                                &mut input_mapping, None,
                                 publication.as_ref().is_some_and(|p| !p.lanes.is_empty()), 3,
                             ).await?;
                             crate::cli_runtime::instruction_projection::persist_cli_runtime_instruction_projection(
@@ -9565,6 +9677,7 @@ impl MessageProcessor {
             "codex" => CLIAgentRuntimeKind::Codex,
             "claude" => CLIAgentRuntimeKind::Claude,
             "opencode" => CLIAgentRuntimeKind::OpenCode,
+            "acp" => CLIAgentRuntimeKind::Acp,
             other => {
                 return CliRuntimeLaunchSpecRestore::InvalidBinding {
                     diagnostic: format!("unsupported durable CLI runtime kind `{other}`"),
@@ -9810,8 +9923,10 @@ impl MessageProcessor {
                 };
             }
         };
+        let needs_skill_launch_options =
+            runtime_kind == CLIAgentRuntimeKind::Claude || plugin_selection.is_some();
         let selected_skills =
-            if matches!(runtime_kind, CLIAgentRuntimeKind::Claude) || plugin_selection.is_some() {
+            if needs_skill_launch_options || runtime_kind == CLIAgentRuntimeKind::Acp {
                 let frozen_bindings = skill_bindings
                     .iter()
                     .map(|binding| pioneer_protocol::TurnSkillBinding {
@@ -9834,7 +9949,8 @@ impl MessageProcessor {
                     receipt_path.as_path(),
                     plugin_selection.as_ref(),
                 ) {
-                    Ok(selected) => selected,
+                    Ok(selected) if needs_skill_launch_options => selected,
+                    Ok(_) => Vec::new(),
                     Err(error) => {
                         return CliRuntimeLaunchSpecRestore::InvalidBinding {
                             diagnostic: format!(
@@ -9853,8 +9969,11 @@ impl MessageProcessor {
             authorization_scope_fingerprint: Some(authorization_scope_fingerprint),
             env: crate::cli_runtime::config::proxy_env(proxy_url.as_deref()),
             selected_skills,
-            elevated_instructions: matches!(runtime_kind, CLIAgentRuntimeKind::Claude)
-                .then_some(elevated_instructions.clone()),
+            elevated_instructions: matches!(
+                runtime_kind,
+                CLIAgentRuntimeKind::Claude | CLIAgentRuntimeKind::Acp
+            )
+            .then_some(elevated_instructions.clone()),
             ..Default::default()
         };
         let (max_tools, max_total_schema_bytes) = self.mcp_service.projection_limit_values();
@@ -9918,6 +10037,15 @@ impl MessageProcessor {
                     session_options,
                     mcp,
                     provider_session_id,
+                )
+                .with_native_event_budget(native_event_budget)
+            }
+            CLIAgentRuntimeKind::Acp => {
+                crate::cli_runtime::continuation::CliSessionLaunchSpec::acp(
+                    session_options,
+                    mcp,
+                    Some(binding.native_thread_id.clone()),
+                    binding.model.as_deref(),
                 )
                 .with_native_event_budget(native_event_budget)
             }
@@ -10075,7 +10203,7 @@ impl MessageProcessor {
             .await?;
         if session.defers_turn_until_mcp_activation() {
             anyhow::ensure!(
-                binding.runtime_kind == "opencode",
+                pioneer_crud::CrudStore::supports_task_initial_cli_deferred(&binding.runtime_kind),
                 "unexpected deferred Task CLI runtime"
             );
             let native_turn_id = match deferred_turn_id {
@@ -10252,17 +10380,13 @@ impl MessageProcessor {
         let _launch = self
             .acquire_plugin_launch_guards(&binding.workspace_id, &binding.turn_id)
             .await?;
-        let restored = match self.restore_cli_runtime_launch_spec(binding).await {
-            CliRuntimeLaunchSpecRestore::Ready(restored) => restored,
-            CliRuntimeLaunchSpecRestore::Unavailable { diagnostic } => {
-                return Err(CliRuntimeRecoveryStartFailure::Unavailable { diagnostic });
-            }
-            CliRuntimeLaunchSpecRestore::InvalidBinding { diagnostic } => {
-                return Err(CliRuntimeRecoveryStartFailure::InvalidBinding { diagnostic });
-            }
-        };
+        let session_key = crate::cli_runtime::manager::CLIAgentRuntimeSessionKey::new(
+            &binding.workspace_id,
+            &binding.runtime_id,
+            &binding.continuation_thread_id,
+        )?;
         let transition = Arc::new(
-            self.cli_runtime_session_transition_mutex(&restored.session_key)
+            self.cli_runtime_session_transition_mutex(&session_key)
                 .await
                 .lock_owned()
                 .await,
@@ -10285,7 +10409,7 @@ impl MessageProcessor {
         let prepared = match (&full.native_turn_id, attempt.status) {
             (None, Starting) => attempt.native_turn_id.is_none(),
             (Some(id), Running) => {
-                full.runtime_kind == "opencode"
+                pioneer_crud::CrudStore::supports_task_initial_cli_deferred(&full.runtime_kind)
                     && deferred_turn_id.as_ref() == Some(id)
                     && attempt.native_turn_id.as_ref() == Some(id)
             }
@@ -10296,6 +10420,10 @@ impl MessageProcessor {
         }
         if full.native_thread_id != binding.native_thread_id
             || full.runtime_id != binding.runtime_id
+            || full.runtime_kind != binding.runtime_kind
+            || full.workspace_id != binding.workspace_id
+            || full.thread_id != binding.thread_id
+            || full.continuation_thread_id != binding.continuation_thread_id
             || attempt.attempt_index != 1
             || attempt.recovery_attempt_id.is_some()
         {
@@ -10341,8 +10469,12 @@ impl MessageProcessor {
             .await?
         {
             if sent.turn_id != intent.turn_id
+                || sent.thread_id != intent.thread_id
+                || sent.workspace_id != intent.workspace_id
                 || sent.native_thread_id != intent.native_thread_id
                 || sent.runtime_id != intent.runtime_id
+                || sent.runtime_kind != intent.runtime_kind
+                || sent.native_method != intent.native_method
                 || sent.native_turn_id != deferred_turn_id
                 || (deferred_turn_id.is_some() && deferred_turn_id != full.native_turn_id)
             {
@@ -10354,8 +10486,101 @@ impl MessageProcessor {
         } else {
             InitialCliRequest::Unsent
         };
+        if full.runtime_kind == "acp" && !matches!(&request, InitialCliRequest::Unsent) {
+            // ACP v1 has no durable prompt identity to look up after reconnect.
+            // Adopt only exact evidence from the current generation.
+            use crate::cli_runtime::manager::{
+                CLIAgentRuntimeObservedTurnStatus, CLIAgentRuntimeTurnLivenessProbe,
+            };
+            if let Some(manager) = &self.cli_runtime_manager
+                && let Some(handle) = manager.existing_session(&session_key).await
+                && let Some(native_turn_id) = full.native_turn_id.as_deref()
+            {
+                let observed = handle
+                    .session()
+                    .probe_turn_liveness(&full.native_thread_id, native_turn_id)
+                    .await;
+                let running = matches!(
+                    observed,
+                    Ok(CLIAgentRuntimeTurnLivenessProbe::ConfirmedActive)
+                );
+                let terminal = matches!(
+                    observed,
+                    Ok(CLIAgentRuntimeTurnLivenessProbe::SnapshotRequired)
+                ) && handle
+                    .session()
+                    .load_turn_snapshot(&full.native_thread_id, native_turn_id)
+                    .await?
+                    .is_some_and(|snapshot| {
+                        snapshot.status != CLIAgentRuntimeObservedTurnStatus::InProgress
+                    });
+                if running || terminal {
+                    // An exact active owner or terminal snapshot proves the
+                    // prompt was dispatched. Make the receipt durable before
+                    // handing terminal delivery to ordinary observation.
+                    if matches!(&request, InitialCliRequest::Uncertain) {
+                        self.crud_store
+                            .append_cli_runtime_native_event_if_absent(task_initial_cli_event(
+                                &full,
+                                &attempt.id,
+                                TASK_INITIAL_CLI_ACCEPTED,
+                                Some(native_turn_id.to_owned()),
+                            ))
+                            .await?;
+                    }
+                    drop(transition);
+                    self.heartbeat_admitted_subscription_cli(
+                        run_id,
+                        &full.thread_id,
+                        &full.turn_id,
+                    )
+                    .await;
+                    if terminal
+                        && let Some((workspace, turn)) = self
+                            .crud_store
+                            .get_turn(&full.thread_id, &full.turn_id)
+                            .await?
+                        && turn.status == TurnStatus::InProgress
+                        && let Err(error) = Box::pin(
+                            self.reconcile_cli_runtime_turn_from_runtime(&full, &workspace, &turn),
+                        )
+                        .await
+                    {
+                        warn!(%error, "initial ACP Task terminal observation deferred");
+                    }
+                    return Ok(true);
+                }
+            }
+            let reason = "initial ACP prompt outcome is unknown; saved input was not sent again";
+            return if self
+                .mark_turn_blocked_with_transition(
+                    full.thread_id.clone(),
+                    full.turn_id.clone(),
+                    reason.to_owned(),
+                    Some(transition),
+                )
+                .await
+            {
+                Ok(false)
+            } else {
+                Err(CliRuntimeRecoveryStartFailure::Unavailable {
+                    diagnostic: reason.to_owned(),
+                })
+            };
+        }
+        let restored = match self.restore_cli_runtime_launch_spec(binding).await {
+            CliRuntimeLaunchSpecRestore::Ready(restored) => restored,
+            CliRuntimeLaunchSpecRestore::Unavailable { diagnostic } => {
+                return Err(CliRuntimeRecoveryStartFailure::Unavailable { diagnostic });
+            }
+            CliRuntimeLaunchSpecRestore::InvalidBinding { diagnostic } => {
+                return Err(CliRuntimeRecoveryStartFailure::InvalidBinding { diagnostic });
+            }
+        };
         self.restore_cli_runtime_recovery_turn_snapshot(&full)
             .await?;
+        // The prepared provider input already contains the attachment chosen
+        // for each ACP input. Read those descriptors without a new lookup.
         let mapping: JsonValue =
             serde_json::from_str(&full.input_mapping_json).map_err(anyhow::Error::from)?;
         let input = mapping
@@ -10414,6 +10639,11 @@ impl MessageProcessor {
         {
             return Err(CliRuntimeRecoveryStartFailure::Unavailable {
                 diagnostic: "first dispatch belongs to the Task occurrence".to_owned(),
+            });
+        }
+        if request.binding.runtime_kind == "acp" {
+            return Err(CliRuntimeRecoveryStartFailure::InvalidBinding {
+                diagnostic: "ACP cannot prove the outcome of an interrupted prompt; start a new turn to continue the session".into(),
             });
         }
         let _plugin_launch = self
@@ -12294,6 +12524,7 @@ impl MessageProcessor {
                 CLIAgentRuntimeKind::Codex => pioneer_compaction::Transport::Codex,
                 CLIAgentRuntimeKind::Claude => pioneer_compaction::Transport::Claude,
                 CLIAgentRuntimeKind::OpenCode => pioneer_compaction::Transport::OpenCode,
+                CLIAgentRuntimeKind::Acp => pioneer_compaction::Transport::Acp,
             };
             let current = pioneer_compaction::ModelSelection {
                 context_window: None,
@@ -12314,6 +12545,7 @@ impl MessageProcessor {
             let (catalog_provider, catalog_model) = match runtime_kind {
                 CLIAgentRuntimeKind::Codex => ("openai-codex", model),
                 CLIAgentRuntimeKind::Claude => ("anthropic", model),
+                CLIAgentRuntimeKind::Acp => ("acp", model),
                 CLIAgentRuntimeKind::OpenCode => model.split_once('/').unwrap_or(("opencode", model)),
             };
             let limits = pioneer_provider::catalog::model_catalog()?.limits(catalog_provider, catalog_model);
@@ -14701,7 +14933,7 @@ impl MessageProcessor {
         model_id: &str,
     ) -> Option<ProviderModelInfo> {
         let runtime_snapshot = match self
-            .cli_runtime_probe_snapshot(workspace_id, runtime_id)
+            .cli_selected_model_snapshot(workspace_id, runtime_id, model_id)
             .await
         {
             Ok(Some(snapshot)) => snapshot,
@@ -15096,6 +15328,7 @@ fn cli_mcp_client_target(
     match runtime_kind {
         CLIAgentRuntimeKind::Codex => crate::cli_mcp_client_validation::CliMcpClientTarget::Codex,
         CLIAgentRuntimeKind::Claude => crate::cli_mcp_client_validation::CliMcpClientTarget::Claude,
+        CLIAgentRuntimeKind::Acp => crate::cli_mcp_client_validation::CliMcpClientTarget::Acp,
         CLIAgentRuntimeKind::OpenCode => {
             crate::cli_mcp_client_validation::CliMcpClientTarget::OpenCode
         }
@@ -15141,6 +15374,9 @@ fn cli_runtime_kind_matches_config(
         ) | (
             CLIAgentRuntimeKind::OpenCode,
             pioneer_config::GatewayCliAgentRuntimeKindConfig::OpenCode
+        ) | (
+            CLIAgentRuntimeKind::Acp,
+            pioneer_config::GatewayCliAgentRuntimeKindConfig::Acp
         )
     )
 }
@@ -15150,6 +15386,7 @@ fn cli_runtime_protocol_kind_label(kind: CLIAgentRuntimeKind) -> &'static str {
         CLIAgentRuntimeKind::Codex => "codex",
         CLIAgentRuntimeKind::Claude => "claude",
         CLIAgentRuntimeKind::OpenCode => "opencode",
+        CLIAgentRuntimeKind::Acp => "acp",
     }
 }
 
@@ -15158,6 +15395,7 @@ fn cli_runtime_context_label(kind: CLIAgentRuntimeKind) -> &'static str {
         CLIAgentRuntimeKind::Codex => "Codex CLI",
         CLIAgentRuntimeKind::Claude => "Claude CLI",
         CLIAgentRuntimeKind::OpenCode => "OpenCode CLI",
+        CLIAgentRuntimeKind::Acp => "ACP CLI",
     }
 }
 
@@ -15166,6 +15404,7 @@ fn cli_runtime_supports_durable_thread_resume(kind: CLIAgentRuntimeKind) -> bool
         CLIAgentRuntimeKind::Codex => true,
         CLIAgentRuntimeKind::Claude => false,
         CLIAgentRuntimeKind::OpenCode => true,
+        CLIAgentRuntimeKind::Acp => true,
     }
 }
 
@@ -15176,6 +15415,7 @@ fn cli_runtime_config_kind_label(
         pioneer_config::GatewayCliAgentRuntimeKindConfig::Codex => "codex",
         pioneer_config::GatewayCliAgentRuntimeKindConfig::Claude => "claude",
         pioneer_config::GatewayCliAgentRuntimeKindConfig::OpenCode => "opencode",
+        pioneer_config::GatewayCliAgentRuntimeKindConfig::Acp => "acp",
     }
 }
 
@@ -15333,6 +15573,154 @@ mod tests {
             }
             assert!(!serde_json::to_string(&events).unwrap().contains("PRIVATE"));
         }
+    }
+
+    #[tokio::test]
+    async fn acp_admission_projects_implicit_tools_and_skills_without_explicit_refs() {
+        use super::super::tests::{
+            cli_runtime_turn_start_request_with_capabilities,
+            seed_cli_runtime_skill_preflight_thread,
+            setup_postgres_cli_runtime_skill_preflight_harness,
+        };
+        use crate::turn_mcp::native_tools::NativeToolFamily;
+
+        pioneer_postgres_test::with_database(async |fixture| {
+            let kind = CLIAgentRuntimeKind::Acp;
+            let harness =
+                setup_postgres_cli_runtime_skill_preflight_harness(fixture, kind, false).await;
+            let thread_id = "acp-implicit-mcp-thread";
+            seed_cli_runtime_skill_preflight_thread(&harness, thread_id).await;
+            let thread = harness
+                .crud_store
+                .get_thread_model(thread_id)
+                .await?
+                .unwrap();
+            let runtime_config = harness
+                .processor
+                .load_cli_runtime_instances()?
+                .into_iter()
+                .find(|instance| instance.id == harness.runtime_id)
+                .unwrap();
+            let request: JsonValue =
+                serde_json::from_str(&cli_runtime_turn_start_request_with_capabilities(
+                    "A".repeat(21).as_str(),
+                    thread_id,
+                    "acp-implicit-mcp-turn",
+                    &harness.runtime_id,
+                    kind,
+                    Vec::new(),
+                ))?;
+            let params: TurnStartParams = serde_json::from_value(request["params"].clone())?;
+            let prepare = || {
+                harness.processor.prepare_cli_runtime_combined_preflight(
+                    &thread,
+                    &params,
+                    &harness.runtime_id,
+                    kind,
+                    &runtime_config,
+                    crate::cli_runtime::skills::partition_cli_runtime_capabilities(&[]).unwrap(),
+                    [
+                        NativeToolFamily::Html,
+                        NativeToolFamily::Tasks,
+                        NativeToolFamily::Threads,
+                        NativeToolFamily::ComputerUse,
+                    ]
+                    .into_iter()
+                    .flat_map(|family| {
+                        family
+                            .definitions()
+                            .into_iter()
+                            .map(move |spec| (family, spec))
+                    })
+                    .collect(),
+                    false,
+                    true,
+                )
+            };
+            let prepared = prepare()
+                .await
+                .unwrap_or_else(|failure| panic!("{}", failure.diagnostic()));
+            let launch = prepared.acp_mcp_launch_projection.unwrap();
+            assert_eq!(
+                launch.tool_prefix,
+                crate::cli_runtime::acp_provider::GROK_MCP_PREFIX
+            );
+            for name in ["html_render", "task_get", "threads_list"] {
+                assert!(
+                    launch
+                        .canonical
+                        .tools
+                        .iter()
+                        .any(|tool| tool.canonical_callable_name == name)
+                );
+            }
+            assert_eq!(
+                launch
+                    .canonical
+                    .tools
+                    .iter()
+                    .any(|tool| tool.canonical_callable_name == "cua_click"),
+                cfg!(feature = "computer-use"),
+            );
+            for slug in ["tasks", "subagents", "threads", "html"] {
+                assert!(
+                    prepared
+                        .plan
+                        .skill_bindings
+                        .iter()
+                        .any(|binding| binding.skill_slug == slug
+                            && binding.resolved_reason == "implicit")
+                );
+                assert!(
+                    prepared
+                        .plan
+                        .skill_install_plans
+                        .iter()
+                        .any(|plan| plan.install_name == format!("pioneer-system-{slug}"))
+                );
+            }
+
+            let installation = pioneer_crud::McpServerInstallationRecord {
+                id: None,
+                scope_kind: "workspace".into(),
+                scope_key: thread.workspace_id.clone(),
+                name: "required-offline".into(),
+                display_name: None,
+                source_kind: "config".into(),
+                source_ref: "{}".into(),
+                transport_kind: "stdio".into(),
+                transport_json: serde_json::to_string(&pioneer_mcp::McpTransportConfig::Stdio {
+                    command: "unused-fixture-command".into(),
+                    args: Vec::new(),
+                    cwd: None,
+                    env: Default::default(),
+                    startup_timeout_ms: 5000,
+                    tool_timeout_ms: 5000,
+                })?,
+                auth_json: serde_json::to_string(&pioneer_mcp::McpAuthConfig::default())?,
+                secret_refs_json: "[]".into(),
+                enabled: false,
+                allow_implicit_invocation: true,
+                required: true,
+                fingerprint: "required-offline-fingerprint".into(),
+                updated_at_unix: 1,
+            };
+            harness
+                .crud_store
+                .upsert_mcp_server_installation(&installation, 1)
+                .await?;
+            let Err(failure) = prepare().await else {
+                panic!("unavailable required workspace installation must block ACP admission");
+            };
+            assert!(
+                failure
+                    .diagnostic()
+                    .starts_with("cli_runtime.mcp.required_installation_unavailable:")
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

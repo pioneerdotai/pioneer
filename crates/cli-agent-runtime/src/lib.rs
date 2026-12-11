@@ -5,9 +5,9 @@
 //! separate from `pioneer-provider`, which remains the API-provider transport
 //! abstraction.
 //!
-//! ACP integrations should be added as a sibling backend, not as a subtype of
-//! this CLI process/runtime boundary.
+//! ACP adapters share the local CLI process and event boundary.
 
+pub mod acp;
 pub mod approval;
 pub mod capabilities;
 pub mod claude;

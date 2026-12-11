@@ -167,18 +167,16 @@ pub(crate) fn cli_runtime_native_skills_root(
     runtime: &pioneer_config::EffectiveGatewayCliAgentRuntimeInstanceConfig,
     runtime_kind: pioneer_protocol::CLIAgentRuntimeKind,
 ) -> Result<PathBuf> {
-    let configured_root = match runtime_kind {
-        pioneer_protocol::CLIAgentRuntimeKind::Codex => runtime.home_path.as_str(),
-        pioneer_protocol::CLIAgentRuntimeKind::Claude => runtime
-            .shadow_home_path
-            .as_deref()
-            .unwrap_or(runtime.home_path.as_str()),
-        pioneer_protocol::CLIAgentRuntimeKind::OpenCode => runtime
-            .shadow_home_path
-            .as_deref()
-            .unwrap_or(runtime.home_path.as_str()),
+    let expanded = match runtime_kind {
+        pioneer_protocol::CLIAgentRuntimeKind::Codex => {
+            pioneer_cli_agent_runtime::process::expand_home_path(&runtime.home_path, None)?
+        }
+        pioneer_protocol::CLIAgentRuntimeKind::Claude
+        | pioneer_protocol::CLIAgentRuntimeKind::OpenCode
+        | pioneer_protocol::CLIAgentRuntimeKind::Acp => {
+            super::config::selected_cli_profile_path(runtime)?
+        }
     };
-    let expanded = pioneer_cli_agent_runtime::process::expand_home_path(configured_root, None)?;
     normalized_destination(&expanded.join("skills"))
 }
 
@@ -227,6 +225,7 @@ pub(crate) fn build_cli_runtime_skill_install_plans(
                 pioneer_protocol::CLIAgentRuntimeKind::Codex => "codex",
                 pioneer_protocol::CLIAgentRuntimeKind::Claude => "claude",
                 pioneer_protocol::CLIAgentRuntimeKind::OpenCode => "opencode",
+                pioneer_protocol::CLIAgentRuntimeKind::Acp => "acp",
             }
             .to_owned(),
             install_name,
@@ -320,6 +319,7 @@ pub(crate) fn restore_cli_runtime_selected_skills(
         pioneer_protocol::CLIAgentRuntimeKind::Codex => "codex",
         pioneer_protocol::CLIAgentRuntimeKind::Claude => "claude",
         pioneer_protocol::CLIAgentRuntimeKind::OpenCode => "opencode",
+        pioneer_protocol::CLIAgentRuntimeKind::Acp => "acp",
     };
     let native_skills_root = cli_runtime_native_skills_root(runtime, runtime_kind)?;
     let receipt = read_external_runtime_receipt(receipt_path)?;

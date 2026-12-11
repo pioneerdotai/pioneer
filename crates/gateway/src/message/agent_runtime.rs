@@ -10989,6 +10989,10 @@ impl MessageProcessor {
             .await
         {
             Ok(TurnFinalizationCommitOutcome::Committed(committed)) => committed,
+            Ok(TurnFinalizationCommitOutcome::TerminalAttemptsRemaining) => {
+                closing.finish(Fact::Pending);
+                return false;
+            }
             Ok(TurnFinalizationCommitOutcome::DeferredByPredecessor) => {
                 closing.finish(Fact::Pending);
                 debug!(
@@ -13141,20 +13145,12 @@ impl MessageProcessor {
                 .await;
             return Ok(());
         }
-        if let Some(fallback_title) = fallback_title.as_deref() {
-            match self
-                .accept_automatic_thread_title(thread_id, fallback_title, None)
+        if let Some(title) = fallback_title.as_deref()
+            && let Err(error) = self
+                .accept_automatic_thread_title(thread_id, title, None)
                 .await
-            {
-                Ok(_) => {}
-                Err(error) => {
-                    warn!(
-                        thread_id,
-                        error = %format!("{error:#}"),
-                        "failed to persist fallback thread title"
-                    );
-                }
-            }
+        {
+            warn!(thread_id, error = %format!("{error:#}"), "failed to persist fallback thread title");
         }
 
         for attempt in 1..=TITLE_JOB_MAX_ATTEMPTS {
@@ -13271,7 +13267,7 @@ impl MessageProcessor {
         fallback_title: Option<&str>,
     ) -> Result<TitleAttemptOutcome> {
         let background = self.crud_store.with_maintenance_access();
-        let generated_title = summary::generate_thread_title(
+        let generated_title = match summary::generate_thread_title(
             &background,
             &self.provider_registry,
             self,
@@ -13279,10 +13275,10 @@ impl MessageProcessor {
             user_text,
             &self.summary_config,
         )
-        .await?;
-
-        let Some(generated_title) = generated_title else {
-            return Ok(TitleAttemptOutcome::EmptyTitle);
+        .await?
+        {
+            summary::ThreadTitleGeneration::Generated(title) => title,
+            summary::ThreadTitleGeneration::Empty => return Ok(TitleAttemptOutcome::EmptyTitle),
         };
 
         if let Some(fallback_title) = fallback_title

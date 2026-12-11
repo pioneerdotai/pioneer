@@ -64,6 +64,7 @@ pub struct CommittedTurnFinalization {
 pub enum TurnFinalizationCommitOutcome {
     Committed(CommittedTurnFinalization),
     DeferredByPredecessor,
+    TerminalAttemptsRemaining,
     SupersededByTerminalStatus(TurnStatus),
 }
 
@@ -124,6 +125,69 @@ impl CrudStore {
         generation: i64,
         expected_task_finalization_revision: Option<&str>,
         event_timestamp_secs: i64,
+    ) -> Result<PrepareTurnFinalizationOutcome> {
+        self.prepare_turn_finalization_inner(
+            notification,
+            generation,
+            expected_task_finalization_revision,
+            event_timestamp_secs,
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub fn cli_empty_final_item(turn_id: &str, generation: i64) -> pioneer_protocol::TurnItem {
+        pioneer_protocol::TurnItem::AgentMessage {
+            id: crate::canonical_agent_id('M', &format!("cli-empty-final:{turn_id}:{generation}")),
+            text: String::new(),
+            phase: pioneer_protocol::AgentMessagePhase::FinalAnswer,
+            markdown: None,
+            markdown_version: None,
+        }
+    }
+
+    pub async fn prepare_cli_turn_finalization(
+        &self,
+        notification: &pioneer_protocol::ItemCompletedNotification,
+        generation: i64,
+        task_revision: &str,
+        selection_watermark: i64,
+        event_timestamp_secs: i64,
+    ) -> Result<PrepareTurnFinalizationOutcome> {
+        let placeholder = Self::cli_empty_final_item(&notification.turn_id, generation);
+        let empty_watermark = (notification.item == placeholder).then_some(selection_watermark);
+        let expected = if matches!(&notification.item, pioneer_protocol::TurnItem::AgentMessage {text,phase,..} if phase.is_final_answer() && !text.is_empty())
+            && notification.item.item_id() != placeholder.item_id()
+        {
+            let placeholder = pioneer_protocol::ItemCompletedNotification {
+                item: placeholder,
+                ..notification.clone()
+            };
+            let (_, digest) = turn_finalization::item_digest(&placeholder)?;
+            Some((placeholder.item.item_id().to_owned(), digest))
+        } else {
+            None
+        };
+        self.prepare_turn_finalization_inner(
+            notification,
+            generation,
+            Some(task_revision),
+            event_timestamp_secs,
+            expected,
+            empty_watermark,
+        )
+        .await
+    }
+
+    async fn prepare_turn_finalization_inner(
+        &self,
+        notification: &pioneer_protocol::ItemCompletedNotification,
+        generation: i64,
+        expected_task_finalization_revision: Option<&str>,
+        event_timestamp_secs: i64,
+        placeholder: Option<(String, String)>,
+        empty_watermark: Option<i64>,
     ) -> Result<PrepareTurnFinalizationOutcome> {
         let intent = turn_finalization::PreparedIntent::new(notification, generation)?;
         let cleanup_turns = vec![notification.turn_id.clone()];
@@ -205,7 +269,25 @@ impl CrudStore {
                 // crossed the task gate. Let the repository verify the item
                 // identity without rejecting it because task projections
                 // legitimately advanced after that barrier.
-                if existing.is_none() {
+                let replace_placeholder = status == TurnStatus::InProgress
+                    && existing.as_ref().zip(placeholder.as_ref()).is_some_and(|(row, (id, digest))| {
+                        row.status == turn_finalization::STATUS_PREPARED
+                            && row.committed_at.is_none()
+                            && row.generation == generation
+                            && row.thread_id == notification.thread_id
+                            && row.workspace_id == notification.workspace_id
+                            && &row.item_id == id
+                            && &row.item_digest == digest
+                    });
+                if existing.is_none() && let Some(expected) = empty_watermark {
+                    let stream = pioneer_crud_conversations::projection_stream::find(&tx, &notification.turn_id).await?;
+                    anyhow::ensure!(
+                        stream.as_ref().map_or(0, |row| row.projected_through_sequence) == expected
+                        && !pioneer_crud_conversations::event_projection::has_unprojected_event(&tx, &notification.turn_id).await?,
+                        "turn history advanced during empty CLI final selection"
+                    );
+                }
+                if existing.is_none() || replace_placeholder {
                     let current = task_finalization_revision_for_connection(
                         &tx,
                         notification.thread_id.as_str(),
@@ -227,6 +309,10 @@ impl CrudStore {
                     }
                 }
 
+                if replace_placeholder {
+                    // The stream lock also fences preparation and commit by another worker.
+                    anyhow::ensure!(turn_finalization::delete_prepared_by_turn_id(&tx, &notification.turn_id).await?, "prepared finalization disappeared");
+                }
                 turn_finalization::prepare(&tx, &intent, unix_to_datetime(event_timestamp_secs))
                 .await
             }
@@ -361,6 +447,9 @@ impl CrudStore {
                 Ok(TurnFinalizationCommitOutcome::SupersededByTerminalStatus(_)) => {
                     summary.superseded_by_terminal_status =
                         summary.superseded_by_terminal_status.saturating_add(1);
+                }
+                Ok(TurnFinalizationCommitOutcome::TerminalAttemptsRemaining) => {
+                    // The partial commit publishes a keyed projection wake for its next page.
                 }
                 Err(error) => summary.failures.push(std::sync::Arc::new(error)),
             }
@@ -627,6 +716,24 @@ impl CrudStore {
                     return Ok((TurnFinalizationCommitOutcome::DeferredByPredecessor, false));
                 }
 
+                if prepared_completed_event.projection.terminal_running_attempts.has_more {
+                    // Preparation and the canonical prefix were revalidated under the stream lock.
+                    // Keep the accepted final message for the atomic completion transaction.
+                    anyhow::ensure!(
+                        !pioneer_crud_execution::native_cancellation_context::has_accepted(
+                            &transaction, &turn_id,
+                        ).await?,
+                        "finalization superseded by accepted cancellation"
+                    );
+                    let attempts = prepared_completed_event.projection.terminal_running_attempts
+                        .attempts.into_iter()
+                        .filter(|attempt| attempt.item_id() != intent.item_id.as_str())
+                        .collect();
+                    pioneer_crud_execution::turn_item_attempt::apply_terminal_attempt_batch(
+                        &transaction, attempts,
+                    ).await?;
+                    return Ok((TurnFinalizationCommitOutcome::TerminalAttemptsRemaining, true));
+                }
                 let created_at = unix_to_datetime(event_timestamp_secs);
                 let claim_expires_at = unix_to_datetime(
                     event_timestamp_secs.saturating_add(TURN_EVENT_PROJECTION_LEASE_SECS),

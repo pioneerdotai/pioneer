@@ -675,7 +675,10 @@ fn preflight_claude_mcp_projection_with_budget(
     let encoded_allowed_tools_argv_bytes = if allowed_tool_names.is_empty() {
         0
     } else {
+        // Launch replaces the logical server name with a per-session wire name.
+        let extra = encoded_argument_bytes("p000000000000") - encoded_argument_bytes("pioneer");
         encoded_argv_bytes(CLAUDE_ALLOWED_TOOLS_FLAG, allowed_tool_names.as_slice())
+            .saturating_add(extra.saturating_mul(allowed_tool_names.len()))
     };
     if encoded_allowed_tools_argv_bytes > budget.max_allowed_tools_argv_bytes {
         return Err(ClaudeMcpPreflightError::AllowedToolsBudgetExceeded {
@@ -802,7 +805,7 @@ pub(crate) fn build_claude_mcp_session_launch_projection(
         "providerManifestHash": preflight.provider_manifest_hash,
         "allowedToolNames": preflight.allowed_tool_names,
         "managedConfigMode": if preflight.tools.is_empty() { "empty" } else { "pioneer" },
-        "strictMcpConfig": true,
+        "strictMcpConfig": false,
     }))?;
     Ok(ClaudeMcpSessionLaunchProjection {
         canonical_projection: projection,
@@ -825,7 +828,13 @@ pub(crate) fn append_claude_exact_allowed_tools(
     validate_exact_allowed_tool_names(allowed_tool_names)?;
     if !allowed_tool_names.is_empty() {
         args.push(CLAUDE_ALLOWED_TOOLS_FLAG.to_owned());
-        args.extend(allowed_tool_names.iter().cloned());
+        let server = managed_mcp_config
+            .server_name
+            .as_deref()
+            .ok_or(ClaudeMcpPreflightError::ManagedConfigProjectionMismatch)?;
+        args.extend(allowed_tool_names.iter().map(|name| {
+            name.replacen(CLAUDE_QUALIFIED_TOOL_PREFIX, &format!("mcp__{server}__"), 1)
+        }));
     }
     Ok(())
 }
@@ -1374,21 +1383,22 @@ mod tests {
         let document: serde_json::Value =
             serde_json::from_slice(&std::fs::read(exact.config_path).expect("exact contents"))
                 .expect("exact json");
+        let name = exact.server_name.as_deref().unwrap();
         assert_eq!(
             document["mcpServers"]
                 .as_object()
                 .expect("server map")
                 .keys()
                 .collect::<Vec<_>>(),
-            ["pioneer"]
+            [name]
         );
-        assert_eq!(document["mcpServers"]["pioneer"]["type"], "stdio");
+        assert_eq!(document["mcpServers"][name]["type"], "stdio");
         assert_eq!(
-            document["mcpServers"]["pioneer"]["command"],
+            document["mcpServers"][name]["command"],
             helper.to_string_lossy().as_ref()
         );
         assert_eq!(
-            document["mcpServers"]["pioneer"]["args"],
+            document["mcpServers"][name]["args"],
             serde_json::json!([
                 "__cli-mcp-stdio",
                 "--bootstrap-file",
@@ -1446,7 +1456,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(descriptor.config_path).expect("config"))
                 .expect("JSON");
         assert_eq!(
-            document["mcpServers"]["pioneer"]["command"],
+            document["mcpServers"][descriptor.server_name.as_deref().unwrap()]["command"],
             resolve_current_pioneer_cli_mcp_helper()
                 .expect("running helper")
                 .to_string_lossy()

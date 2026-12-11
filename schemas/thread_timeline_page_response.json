@@ -456,7 +456,8 @@
       "enum": [
         "codex",
         "claude",
-        "opencode"
+        "opencode",
+        "acp"
       ]
     },
     "CLIRuntimePendingRequest": {

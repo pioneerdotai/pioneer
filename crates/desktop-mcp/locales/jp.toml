@@ -41,6 +41,7 @@ validation_failed = "MCP 設定の検証に失敗しました"
 diagnostic = "%{name}: %{level}: %{message}%{field}"
 level_error = "エラー"
 level_warning = "警告"
+owned_server_body = "コマンドまたは URL を指定したサーバー設定オブジェクトを 1 つ入力してください。"
 
 [mcp.status]
 not_started = "未起動"
@@ -97,6 +98,7 @@ audit_count = "監査イベント: %{count}"
 source_config = "設定"
 scope_workspace = "ワークスペース"
 scope_user = "ユーザー"
+configure = "設定"
 
 [mcp.audit]
 column_time = "時刻"

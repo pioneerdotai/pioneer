@@ -1,6 +1,105 @@
 use super::*;
 
 #[tokio::test]
+async fn cli_replay_promotes_only_its_prepared_empty_final() {
+    pioneer_postgres_test::with_database(async |fixture| {
+        let (store, _, _) =
+            postgres_store_with_started_turn(fixture, "ws_cli", "thread_cli", "turn_cli").await;
+        let empty = ItemCompletedNotification {
+            workspace_id: "ws_cli".into(),
+            thread_id: "thread_cli".into(),
+            turn_id: "turn_cli".into(),
+            item: CrudStore::cli_empty_final_item("turn_cli", 1),
+        };
+        let answer = ItemCompletedNotification {
+            item: TurnItem::AgentMessage {
+                id: "real_answer".into(),
+                text: "Done".into(),
+                phase: AgentMessagePhase::FinalAnswer,
+                markdown: None,
+                markdown_version: None,
+            },
+            ..empty.clone()
+        };
+        let revision = store
+            .task_finalization_revision("thread_cli", "turn_cli")
+            .await?
+            .token;
+        let head = store
+            .get_turn_event_projection_stream_state("turn_cli")
+            .await?
+            .unwrap()
+            .projected_through_sequence;
+        store
+            .materialize_item_completed(answer.clone(), 1_700_000_100)
+            .await?;
+        assert!(
+            store
+                .prepare_cli_turn_finalization(&empty, 1, &revision, head, 1_700_000_101)
+                .await
+                .is_err()
+        );
+        // Seed the placeholder produced by older releases.
+        store
+            .prepare_turn_finalization(&empty, 1, None, 100)
+            .await?;
+        let resumed = CrudStore::new(store.database_connection());
+        let revision = resumed
+            .task_finalization_revision("thread_cli", "turn_cli")
+            .await?
+            .token;
+        assert!(
+            resumed
+                .prepare_cli_turn_finalization(&answer, 2, &revision, 0, 101)
+                .await
+                .is_err()
+        );
+        assert!(
+            resumed
+                .prepare_cli_turn_finalization(&answer, 1, "stale", 0, 101)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            resumed
+                .prepare_cli_turn_finalization(&answer, 1, &revision, 0, 101)
+                .await?,
+            PrepareTurnFinalizationOutcome::Prepared
+        );
+        assert!(
+            resumed
+                .prepare_cli_turn_finalization(&empty, 1, &revision, 0, 101)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            resumed
+                .prepare_cli_turn_finalization(&answer, 1, &revision, 0, 102)
+                .await?,
+            PrepareTurnFinalizationOutcome::AlreadyPrepared
+        );
+        resumed
+            .commit_prepared_turn_finalization("turn_cli", 103)
+            .await?;
+        assert_eq!(
+            resumed
+                .prepare_cli_turn_finalization(&answer, 1, &revision, 0, 104)
+                .await?,
+            PrepareTurnFinalizationOutcome::AlreadyCommitted
+        );
+        assert_eq!(
+            resumed
+                .completed_turn_final_answer("ws_cli", "thread_cli", "turn_cli")
+                .await?,
+            Some(answer.item)
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn completed_final_selector_uses_committed_intent_and_checks_ownership() {
     for final_id in ["a_final", "z_final"] {
         pioneer_postgres_test::with_database(async |fixture| {

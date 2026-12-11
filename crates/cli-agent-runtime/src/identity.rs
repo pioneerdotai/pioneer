@@ -128,6 +128,7 @@ impl CliRuntimeAgentBinding {
                 CLIAgentRuntimeKind::Codex => "Codex CLI".to_owned(),
                 CLIAgentRuntimeKind::Claude => "Claude CLI".to_owned(),
                 CLIAgentRuntimeKind::OpenCode => "OpenCode CLI".to_owned(),
+                CLIAgentRuntimeKind::Acp => "ACP CLI".to_owned(),
             }),
             source_revision: self.source_revision,
             source_fingerprint: self.source_fingerprint.clone(),
@@ -227,6 +228,7 @@ const fn runtime_kind_name(kind: CLIAgentRuntimeKind) -> &'static str {
         CLIAgentRuntimeKind::Codex => "codex",
         CLIAgentRuntimeKind::Claude => "claude",
         CLIAgentRuntimeKind::OpenCode => "opencode",
+        CLIAgentRuntimeKind::Acp => "acp",
     }
 }
 

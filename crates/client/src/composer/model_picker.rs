@@ -144,6 +144,7 @@ struct ModelPickerWork {
     workspace: String,
     auth: (u64, Option<u64>),
     kind: RequestKind,
+    selected_acp_model: Option<String>,
     refresh: bool,
 }
 enum ModelPickerResult {
@@ -480,6 +481,13 @@ impl ClientCore {
                     return self.reject_intent();
                 }
                 next.selector.set_selected_model(model);
+                if next.selector.selected_acp_model().is_some() {
+                    next.models_request = Default::default();
+                    request = next
+                        .selector
+                        .selected_provider()
+                        .map(|p| RequestKind::Models(p.to_owned()));
+                }
                 next.selected_reasoning_effort = None;
                 next.selected_context_window = None;
                 next.selected_service_mode = None;
@@ -646,9 +654,11 @@ impl ClientCore {
                 next.selector.preload_selected_provider_models();
             }
         }
+        let selected_acp_model = next.selector.selected_acp_model().map(str::to_owned);
         let transition = self.publish_composer_model_picker(&mut store, next);
         drop(store);
         let work = ModelPickerWork {
+            selected_acp_model,
             identity,
             generation,
             workspace,
@@ -875,7 +885,7 @@ impl ClientCore {
                     let read = core.read_provider_collection(key, work.refresh);
                     drop(core);
                     let publication = read.and_then(|read| {
-                        read.wait_while(|| {
+                        read.wait_for_picker(work.selected_acp_model.as_deref(), || {
                             weak.upgrade()
                                 .is_some_and(|core| core.model_picker_work_current(&work))
                         })

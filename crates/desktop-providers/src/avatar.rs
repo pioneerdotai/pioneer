@@ -3,10 +3,7 @@
 use crate::{ports::ProviderAvatarPort, providers::ProviderCatalogView};
 use gpui_kit::{component::theme::ActiveTheme, *};
 use pioneer_client::{
-    avatars::{
-        AgentAvatarCacheResult, AvatarCacheError, AvatarPublication, avatar_identity_key,
-        cli_runtime_avatar_revision,
-    },
+    avatars::{AgentAvatarCacheResult, AvatarCacheError, AvatarPublication, avatar_identity_key},
     core::{ClientCore, ClientScope},
     gateway::identity_authorization::IdentityAuthorizationPublication,
 };
@@ -170,7 +167,7 @@ impl ProviderCatalogView {
             &self.providers.cli_runtimes(),
         )
         .iter()
-        .map(|runtime| cli_runtime_avatar_revision(runtime.kind, dark).to_owned())
+        .map(|runtime| runtime.avatar_revision(dark).to_owned())
         .collect();
         self.cli_avatars.reconcile(scope, revisions);
     }

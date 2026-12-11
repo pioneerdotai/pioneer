@@ -444,6 +444,15 @@ impl CrudStore {
             .await;
         match projection {
             Ok(TurnEventProjectionOutcome::Projected) => {}
+            Ok(TurnEventProjectionOutcome::TerminalAttemptsRemaining) => {
+                return Err(TurnEventProjectionAfterAppendError::pending(
+                    appended_event.id,
+                    appended_event.turn_id,
+                    appended_event.sequence,
+                    "terminal item cleanup continues on the saved projection".to_owned(),
+                )
+                .into());
+            }
             Ok(TurnEventProjectionOutcome::DeferredByPredecessor) => {
                 let pending_record = retry_with_backoff(
                     || {

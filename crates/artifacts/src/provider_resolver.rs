@@ -35,9 +35,16 @@ impl ArtifactService {
             });
         }
 
+        // Resolve the current version only once, so a concurrent update
+        // cannot pair this version's metadata with another version's bytes.
+        let resolved_version_id = summary.artifact.version_id.as_deref().ok_or_else(|| {
+            ArtifactError::InvalidRequest {
+                message: format!("artifact `{artifact_id}` has no resolved version"),
+            }
+        })?;
         let blob = self
             .store
-            .get_artifact_version_blob(workspace_id, artifact_id, version_id)
+            .get_artifact_version_blob(workspace_id, artifact_id, Some(resolved_version_id))
             .await?;
         let safe_name = provider_safe_name(summary.artifact.display_name.as_str());
         let temporary_preview = summary.created_by_kind

@@ -813,7 +813,7 @@ pub struct MessageProcessor {
     #[cfg(test)]
     cli_runtime_skill_preflight_test_events: Arc<Mutex<Vec<String>>>,
     #[cfg(test)]
-    cli_mcp_readiness_overrides: [Option<pioneer_protocol::CliMcpAdapterReadiness>; 3],
+    cli_mcp_readiness_overrides: [Option<pioneer_protocol::CliMcpAdapterReadiness>; 4],
     skill_upload_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     skill_upload_owners: Arc<Mutex<HashMap<String, package_delivery::upload::SkillUploadOwner>>>,
     app_upload_preview_slots: Arc<tokio::sync::Semaphore>,
@@ -1504,7 +1504,7 @@ impl MessageProcessor {
             #[cfg(test)]
             cli_runtime_skill_preflight_test_events: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
-            cli_mcp_readiness_overrides: [None, None, None],
+            cli_mcp_readiness_overrides: [None, None, None, None],
             skill_upload_locks: Arc::new(Mutex::new(HashMap::new())),
             skill_upload_owners: Arc::new(Mutex::new(HashMap::new())),
             app_upload_preview_slots: Arc::new(tokio::sync::Semaphore::new(
@@ -1967,6 +1967,11 @@ impl MessageProcessor {
         self
     }
 
+    pub(crate) fn cli_mcp_service(&self) -> Arc<McpService> {
+        self.mcp_service.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn cli_turn_mcp_invoker(&self) -> Arc<dyn crate::turn_mcp::invoker::TurnMcpInvoker> {
         Arc::new(self.mcp_service.turn_mcp_invoker())
     }
@@ -2003,6 +2008,7 @@ impl MessageProcessor {
             pioneer_protocol::CliMcpInjectionKind::CodexManagedStdioMcp => 0,
             pioneer_protocol::CliMcpInjectionKind::ClaudeStrictStdioMcp => 1,
             pioneer_protocol::CliMcpInjectionKind::OpenCodeDynamicStdioMcp => 2,
+            pioneer_protocol::CliMcpInjectionKind::AcpSessionStdioMcp => 3,
         };
         self.cli_mcp_readiness_overrides[slot] = Some(readiness);
         self
@@ -2017,6 +2023,7 @@ impl MessageProcessor {
             pioneer_protocol::CLIAgentRuntimeKind::Codex => 0,
             pioneer_protocol::CLIAgentRuntimeKind::Claude => 1,
             pioneer_protocol::CLIAgentRuntimeKind::OpenCode => 2,
+            pioneer_protocol::CLIAgentRuntimeKind::Acp => 3,
         };
         self.cli_mcp_readiness_overrides[slot].clone()
     }
@@ -5267,6 +5274,9 @@ impl MessageProcessor {
         Ok(())
     }
 
+    /// Resolves one descriptor per artifact input, in input order, including
+    /// repeated references. ACP binds each descriptor by its position in that
+    /// sequence before saving the provider input for dispatch and recovery.
     async fn resolve_provider_artifact_inputs(
         &self,
         workspace_id: &str,
@@ -6097,7 +6107,7 @@ impl MessageProcessor {
             #[cfg(test)]
             cli_runtime_skill_preflight_test_events: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
-            cli_mcp_readiness_overrides: [None, None, None],
+            cli_mcp_readiness_overrides: [None, None, None, None],
             skill_upload_locks: Arc::new(Mutex::new(HashMap::new())),
             skill_upload_owners: Arc::new(Mutex::new(HashMap::new())),
             app_upload_preview_slots: Arc::new(tokio::sync::Semaphore::new(

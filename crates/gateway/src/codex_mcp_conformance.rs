@@ -162,7 +162,7 @@ pub async fn run_codex_mcp_deterministic_conformance() -> Result<CodexMcpDetermi
 
     let mut exact_event = native_item_event(callable_a.as_str());
     let exact_binding = launch_a
-        .enrich_native_event("codex", 7, &mut exact_event)?
+        .enrich_native_event("pioneer", "codex", 7, &mut exact_event)?
         .context("managed Codex item did not produce a binding")?;
     let exact_native_item_bound = exact_binding.canonical_callable_name == callable_a
         && exact_binding.native_thread_id == NATIVE_THREAD_ID
@@ -175,7 +175,7 @@ pub async fn run_codex_mcp_deterministic_conformance() -> Result<CodexMcpDetermi
 
     let mut unselected_event = native_item_event(callable_b.as_str());
     let unselected_native_item_rejected = matches!(
-        launch_a.enrich_native_event("codex", 7, &mut unselected_event),
+        launch_a.enrich_native_event("pioneer", "codex", 7, &mut unselected_event),
         Err(CodexNativeMcpEventError::ToolOutsideProjection)
     );
     ensure!(

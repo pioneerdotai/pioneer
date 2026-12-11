@@ -3,6 +3,13 @@
   "title": "CLIRuntimeListModelsParams",
   "type": "object",
   "properties": {
+    "model_id": {
+      "description": "Resolve session controls for this selected, already advertised ACP model.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "runtime_id": {
       "type": "string"
     },

@@ -10,9 +10,11 @@ use axum::http::{HeaderMap, Method};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use pioneer_protocol::{
-    CLAUDE_AGENT_AVATAR_REVISION, CODEX_AGENT_AVATAR_REVISION, OPENCODE_AGENT_AVATAR_DARK_REVISION,
-    OPENCODE_AGENT_AVATAR_LIGHT_REVISION, PIONEER_AGENT_AVATAR_REVISION, PrincipalId,
-    ProfileAvatarMediaType, RequestId,
+    ANTIGRAVITY_AGENT_AVATAR_REVISION, CLAUDE_AGENT_AVATAR_REVISION, CODEX_AGENT_AVATAR_REVISION,
+    CURSOR_AGENT_AVATAR_DARK_REVISION, CURSOR_AGENT_AVATAR_LIGHT_REVISION,
+    GROK_AGENT_AVATAR_DARK_REVISION, GROK_AGENT_AVATAR_LIGHT_REVISION,
+    OPENCODE_AGENT_AVATAR_DARK_REVISION, OPENCODE_AGENT_AVATAR_LIGHT_REVISION,
+    PIONEER_AGENT_AVATAR_REVISION, PrincipalId, ProfileAvatarMediaType, RequestId,
 };
 use serde::Deserialize;
 
@@ -35,6 +37,16 @@ const OPENCODE_AGENT_AVATAR_LIGHT_BYTES: &[u8] =
     include_bytes!("../../../assets/opencode-avatar-light.png");
 const OPENCODE_AGENT_AVATAR_DARK_BYTES: &[u8] =
     include_bytes!("../../../assets/opencode-avatar-dark.png");
+
+const ANTIGRAVITY_AGENT_AVATAR_BYTES: &[u8] =
+    include_bytes!("../../../assets/antigravity-avatar.png");
+const GROK_AGENT_AVATAR_LIGHT_BYTES: &[u8] =
+    include_bytes!("../../../assets/grok-avatar-light.png");
+const GROK_AGENT_AVATAR_DARK_BYTES: &[u8] = include_bytes!("../../../assets/grok-avatar-dark.png");
+const CURSOR_AGENT_AVATAR_LIGHT_BYTES: &[u8] =
+    include_bytes!("../../../assets/cursor-avatar-light.png");
+const CURSOR_AGENT_AVATAR_DARK_BYTES: &[u8] =
+    include_bytes!("../../../assets/cursor-avatar-dark.png");
 
 #[derive(Debug, Deserialize)]
 pub(super) struct MemberAvatarPath {
@@ -119,6 +131,11 @@ pub(super) fn system_agent_avatar(revision: &str) -> Option<&'static [u8]> {
         CLAUDE_AGENT_AVATAR_REVISION => CLAUDE_AGENT_AVATAR_BYTES,
         OPENCODE_AGENT_AVATAR_LIGHT_REVISION => OPENCODE_AGENT_AVATAR_LIGHT_BYTES,
         OPENCODE_AGENT_AVATAR_DARK_REVISION => OPENCODE_AGENT_AVATAR_DARK_BYTES,
+        ANTIGRAVITY_AGENT_AVATAR_REVISION => ANTIGRAVITY_AGENT_AVATAR_BYTES,
+        GROK_AGENT_AVATAR_LIGHT_REVISION => GROK_AGENT_AVATAR_LIGHT_BYTES,
+        GROK_AGENT_AVATAR_DARK_REVISION => GROK_AGENT_AVATAR_DARK_BYTES,
+        CURSOR_AGENT_AVATAR_LIGHT_REVISION => CURSOR_AGENT_AVATAR_LIGHT_BYTES,
+        CURSOR_AGENT_AVATAR_DARK_REVISION => CURSOR_AGENT_AVATAR_DARK_BYTES,
         _ => return None,
     })
 }
@@ -261,6 +278,26 @@ mod tests {
     #[test]
     fn embedded_agent_avatars_match_their_shared_immutable_revisions() {
         for (bytes, revision) in [
+            (
+                ANTIGRAVITY_AGENT_AVATAR_BYTES,
+                ANTIGRAVITY_AGENT_AVATAR_REVISION,
+            ),
+            (
+                GROK_AGENT_AVATAR_LIGHT_BYTES,
+                GROK_AGENT_AVATAR_LIGHT_REVISION,
+            ),
+            (
+                GROK_AGENT_AVATAR_DARK_BYTES,
+                GROK_AGENT_AVATAR_DARK_REVISION,
+            ),
+            (
+                CURSOR_AGENT_AVATAR_LIGHT_BYTES,
+                CURSOR_AGENT_AVATAR_LIGHT_REVISION,
+            ),
+            (
+                CURSOR_AGENT_AVATAR_DARK_BYTES,
+                CURSOR_AGENT_AVATAR_DARK_REVISION,
+            ),
             (PIONEER_AGENT_AVATAR_BYTES, PIONEER_AGENT_AVATAR_REVISION),
             (CODEX_AGENT_AVATAR_BYTES, CODEX_AGENT_AVATAR_REVISION),
             (CLAUDE_AGENT_AVATAR_BYTES, CLAUDE_AGENT_AVATAR_REVISION),
@@ -273,6 +310,7 @@ mod tests {
                 OPENCODE_AGENT_AVATAR_DARK_REVISION,
             ),
         ] {
+            assert_eq!(system_agent_avatar(revision), Some(bytes));
             assert_eq!(hex::encode(Sha256::digest(bytes)), revision);
             assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         }

@@ -144,6 +144,30 @@ impl crate::core::ClientCore {
         local_origin_supported: bool,
         remote_origin_supported: bool,
     ) -> anyhow::Result<u64> {
+        self.begin_app_view_for_shell(
+            workspace,
+            app,
+            (local_origin_supported, remote_origin_supported),
+            false,
+        )
+    }
+
+    /// The desktop shell can only host installed apps on a dedicated origin.
+    pub fn begin_desktop_app_view(
+        self: &Arc<Self>,
+        workspace: String,
+        app: String,
+    ) -> anyhow::Result<u64> {
+        self.begin_app_view_for_shell(workspace, app, (true, true), true)
+    }
+
+    fn begin_app_view_for_shell(
+        self: &Arc<Self>,
+        workspace: String,
+        app: String,
+        origins: (bool, bool),
+        require_origin: bool,
+    ) -> anyhow::Result<u64> {
         let epoch = self.provider_runtime_epoch();
         anyhow::ensure!(epoch.2.is_some(), "gateway_not_connected");
         let mut views = self.app_views.lock().unwrap();
@@ -190,7 +214,9 @@ impl crate::core::ClientCore {
                 if let Some(entry) = core.app_views.lock().unwrap().entries.get_mut(&ticket) {
                     entry.opener = Some(std::thread::current());
                 }
-                let result = core.open_app_view(ticket, &workspace, &app, local_origin_supported, remote_origin_supported, &trace);
+                let result = core.open_app_view(
+                    ticket, &workspace, &app, origins, require_origin, &trace,
+                );
                 let mut publish = trace.stage("client.open_view_publish");
                 let mut published = false;
                 let current_epoch = core.provider_runtime_epoch();
@@ -225,6 +251,8 @@ impl crate::core::ClientCore {
                                     .is_some()
                                 {
                                     "denied"
+                                } else if error.to_string() == "apps.origin_required" {
+                                    "origin_required"
                                 } else {
                                     "failed"
                                 }
@@ -503,8 +531,8 @@ impl crate::core::ClientCore {
         ticket: u64,
         workspace: &str,
         app: &str,
-        local_origin_supported: bool,
-        remote_origin_supported: bool,
+        (local_origin_supported, remote_origin_supported): (bool, bool),
+        require_origin: bool,
         trace: &AppTrace,
     ) -> anyhow::Result<(AppViewPublication, pioneer_protocol::AppViewBootstrap)> {
         let epoch = self.provider_runtime_epoch();
@@ -610,7 +638,11 @@ impl crate::core::ClientCore {
                                 }) if message == "apps.view_unavailable"
                             ) =>
                     {
-                        // A legacy Gateway rejects the new field before minting.
+                        // Relay can still retry a separately configured HTTPS app origin.
+                        anyhow::ensure!(
+                            !require_origin || open_params.relay_origin == Some(true),
+                            "apps.origin_required"
+                        );
                         retry_without_app_origin_field(&mut open_params);
                         continue;
                     }
@@ -683,6 +715,10 @@ impl crate::core::ClientCore {
                 endpoint.kind == crate::gateway::types::GatewayEndpointKind::Local
                     && endpoint.gateway_base_url == access.gateway_base_url
             });
+            anyhow::ensure!(
+                !require_origin || bootstrap.development || bootstrap.origin_url.is_some(),
+                "apps.origin_required"
+            );
             view_publication(
                 &access.gateway_base_url,
                 local,

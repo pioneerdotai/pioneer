@@ -55,7 +55,9 @@
       "type": "string",
       "enum": [
         "codex",
-        "claude"
+        "claude",
+        "opencode",
+        "acp"
       ]
     },
     "GatewayBaseUrl": {
@@ -82,6 +84,10 @@
           "type": "string"
         },
         "enabled": {
+          "type": "boolean"
+        },
+        "enabled_automatically": {
+          "description": "Follow executable availability on the Gateway until the user toggles this provider.",
           "type": "boolean"
         },
         "home_path": {
@@ -581,6 +587,42 @@
                 "id": "claude",
                 "kind": "claude",
                 "nickname": "claude"
+              },
+              {
+                "binary_path": "opencode",
+                "display_name": "OpenCode",
+                "enabled": true,
+                "home_path": "~/.config/opencode",
+                "id": "opencode",
+                "kind": "opencode",
+                "nickname": "opencode"
+              },
+              {
+                "binary_path": "agy",
+                "display_name": "Antigravity",
+                "enabled": true,
+                "home_path": "~/.gemini",
+                "id": "antigravity",
+                "kind": "acp",
+                "nickname": "antigravity"
+              },
+              {
+                "binary_path": "grok",
+                "display_name": "Grok",
+                "enabled": false,
+                "home_path": "~/.grok",
+                "id": "grok",
+                "kind": "acp",
+                "nickname": "grok"
+              },
+              {
+                "binary_path": "cursor-agent",
+                "display_name": "Cursor",
+                "enabled": false,
+                "home_path": "~/.cursor",
+                "id": "cursor",
+                "kind": "acp",
+                "nickname": "cursor"
               }
             ]
           }
@@ -1002,7 +1044,9 @@
       "enum": [
         "api",
         "codex",
-        "claude"
+        "claude",
+        "opencode",
+        "acp"
       ]
     },
     "SelfImprovementPhase": {

@@ -54,7 +54,7 @@ type AdmissionKey = (String, String);
 type AdmissionRegistry = StdMutex<HashMap<AdmissionKey, Weak<Mutex<()>>>>;
 static INTENT_ORDINAL_ADMISSION: OnceLock<AdmissionRegistry> = OnceLock::new();
 
-fn turn_admission_lock(identity: &InvocationIdentity) -> Result<Arc<Mutex<()>>> {
+pub(super) fn turn_admission_lock(identity: &InvocationIdentity) -> Result<Arc<Mutex<()>>> {
     let registry = INTENT_ORDINAL_ADMISSION.get_or_init(|| StdMutex::new(HashMap::new()));
     let mut registry = registry
         .lock()
@@ -484,11 +484,17 @@ impl PostgresCommitIntentStore {
         // the authoritative runtime profile, so use them as the durable
         // source once the operational intent row is gone.  DISTINCT keeps
         // this fallback bounded even for a very large turn.
+        let mut saw_report = false;
         let rows = crud::distinct_applied_patch_authorities_for_turn(&self.db, thread_id, turn_id)
             .await
             .context("query applied patch turn authority")?;
         for authority_name in rows {
             let parsed = parse_authority(&authority_name)?;
+            // Report-only edits do not change the mutation authority of this turn.
+            if parsed == super::TurnDiffAuthority::Unsupported {
+                saw_report = true;
+                continue;
+            }
             if let Some(existing) = selected_authority
                 && existing != parsed
             {
@@ -508,7 +514,7 @@ impl PostgresCommitIntentStore {
             }
             selected_authority = Some(parsed);
         }
-        Ok(selected_authority)
+        Ok(selected_authority.or(saw_report.then_some(super::TurnDiffAuthority::Unsupported)))
     }
 
     /// Move a terminal operational intent into a compact marker.  The marker

@@ -10,6 +10,26 @@ pub enum ModelSelectionTransport {
     Claude,
     #[serde(rename = "opencode")]
     OpenCode,
+    Acp,
+}
+
+impl ModelSelectionTransport {
+    pub const fn for_cli_runtime(kind: crate::CLIAgentRuntimeKind) -> Self {
+        use crate::CLIAgentRuntimeKind;
+        match kind {
+            CLIAgentRuntimeKind::Codex => Self::Codex,
+            CLIAgentRuntimeKind::Claude => Self::Claude,
+            CLIAgentRuntimeKind::OpenCode => Self::OpenCode,
+            CLIAgentRuntimeKind::Acp => Self::Acp,
+        }
+    }
+
+    pub const fn supports_compaction(self) -> bool {
+        matches!(
+            self,
+            Self::Api | Self::Codex | Self::Claude | Self::OpenCode | Self::Acp
+        )
+    }
 }
 
 /// Inherit is a real absence of an override. It never stores a resolved fallback.
@@ -79,6 +99,20 @@ impl<'de> Deserialize<'de> for GatewayModelSelection {
 }
 
 impl GatewayModelSelection {
+    pub fn supports_compaction(&self) -> bool {
+        match self {
+            Self::Inherit => true,
+            Self::Explicit { transport, .. } => transport.supports_compaction(),
+        }
+    }
+
+    pub fn normalized_for_compaction(self) -> Result<Self, String> {
+        if !self.supports_compaction() {
+            return Err("The selected provider does not support compaction".to_owned());
+        }
+        self.normalized()
+    }
+
     pub fn normalized(self) -> Result<Self, String> {
         let Self::Explicit {
             transport,
@@ -168,6 +202,7 @@ mod tests {
             ModelSelectionTransport::Codex,
             ModelSelectionTransport::Claude,
             ModelSelectionTransport::OpenCode,
+            ModelSelectionTransport::Acp,
         ] {
             let selected = GatewayModelSelection::Explicit {
                 service_mode: None,

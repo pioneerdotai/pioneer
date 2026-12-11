@@ -27,11 +27,21 @@ pub enum CLIRuntimeInputSource {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum CLIRuntimeFileReferenceLocation {
     Path(String),
     Url(String),
     Reference(String),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CLIRuntimeAttachmentKind {
+    File,
+    Image,
+    Audio,
+    Video,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -44,10 +54,31 @@ pub struct CLIRuntimeTurnInputMapping {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum CLIRuntimeTurnInputItem {
-    Text { text: String },
-    Image { url: String },
-    LocalImage { path: String },
-    Skill { name: String, path: String },
+    Text {
+        text: String,
+    },
+    Image {
+        url: String,
+    },
+    LocalImage {
+        path: String,
+    },
+    Skill {
+        name: String,
+        path: String,
+    },
+    /// A user-supplied locator, distinct from an authorized Artifact.
+    FileReference {
+        kind: CLIRuntimeAttachmentKind,
+        location: CLIRuntimeFileReferenceLocation,
+    },
+    Artifact {
+        location: CLIRuntimeFileReferenceLocation,
+        name: Option<String>,
+        mime_type: Option<String>,
+        size_bytes: Option<u64>,
+        sha256: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -167,7 +198,7 @@ pub fn map_cli_runtime_turn_input_for_runtime(
     Ok(CLIRuntimeTurnInputMapping { input, diagnostics })
 }
 
-fn render_file_reference_text(
+pub fn render_file_reference_text(
     runtime_label: &str,
     location: CLIRuntimeFileReferenceLocation,
     name: Option<String>,

@@ -66,6 +66,7 @@ pub enum CLIRuntimeElevatedInstructionTransport {
     CodexTurnCollaborationMode,
     ClaudeAppendSystemPromptFile,
     OpenCodeInstructionEntry,
+    AcpNegotiated,
 }
 
 impl CLIRuntimeElevatedInstructionTransport {
@@ -74,6 +75,7 @@ impl CLIRuntimeElevatedInstructionTransport {
             CLIAgentRuntimeKind::Codex => Self::CodexTurnCollaborationMode,
             CLIAgentRuntimeKind::Claude => Self::ClaudeAppendSystemPromptFile,
             CLIAgentRuntimeKind::OpenCode => Self::OpenCodeInstructionEntry,
+            CLIAgentRuntimeKind::Acp => Self::AcpNegotiated,
         }
     }
 
@@ -82,6 +84,7 @@ impl CLIRuntimeElevatedInstructionTransport {
             Self::CodexTurnCollaborationMode => "codex_turn_collaboration_mode",
             Self::ClaudeAppendSystemPromptFile => "claude_append_system_prompt_file",
             Self::OpenCodeInstructionEntry => "opencode_instruction_entry",
+            Self::AcpNegotiated => "acp_negotiated",
         }
     }
 }

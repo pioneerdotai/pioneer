@@ -3,10 +3,7 @@ use crate::{
     composer::model_selection::ModelSelectorSelection,
     core::*,
     providers::{
-        list::{
-            ProviderModelSelectorMode, ProviderModelSelectorState,
-            provider_ready_for_model_selector,
-        },
+        list::{ProviderModelSelectorMode, ProviderModelSelectorState},
         presentation,
         runtime::ProviderRuntimeIntent,
         store::{ProviderCollectionKey, ProviderModelKind},
@@ -130,6 +127,7 @@ struct Work {
     generation: u64,
     key: ProviderCollectionKey,
     models: bool,
+    selected_acp_model: Option<String>,
     refresh: bool,
 }
 #[derive(Default)]
@@ -279,10 +277,7 @@ impl ClientCore {
                 *mode,
             );
             selector.mark_providers_loading();
-            let runtime = matches!(
-                *mode,
-                ProviderModelSelectorMode::Chat | ProviderModelSelectorMode::AuxiliaryChat
-            );
+            let runtime = mode.has_cli_runtimes();
             if runtime {
                 observe = Some(workspace_id.clone());
                 selector.sync_cli_runtime_snapshot(runtimes);
@@ -319,10 +314,11 @@ impl ClientCore {
                 generation: 1,
                 key: ProviderCollectionKey::catalog(workspace_id.clone()),
                 models: false,
+                selected_acp_model: None,
                 refresh: true,
             });
             if let Some(provider) = selected {
-                work.push(model_work(&session, provider));
+                work.push(model_work(&session, provider, &session.value.selector));
             }
             store.sessions.insert(id.clone(), session);
         } else {
@@ -360,7 +356,7 @@ impl ClientCore {
                     next.selected_context_authority = None;
                     session.model_generation += 1;
                     session.model_pending = true;
-                    work.push(model_work(session, provider));
+                    work.push(model_work(session, provider, &next.selector));
                 }
                 SettingsModelPickerIntent::SelectModel { model, .. } => {
                     if !next.selector.models().iter().any(|row| row.id == model) {
@@ -368,6 +364,13 @@ impl ClientCore {
                     }
                     if next.selector.selected_model() != Some(model.as_str()) {
                         next.selector.set_selected_model(model);
+                        if next.selector.selected_acp_model().is_some()
+                            && let Some(provider) = next.selector.preload_selected_provider_models()
+                        {
+                            session.model_generation += 1;
+                            session.model_pending = true;
+                            work.push(model_work(session, provider, &next.selector));
+                        }
                         next.selected_reasoning_effort = None;
                         next.selected_context_window = None;
                         next.selected_service_mode = None;
@@ -457,7 +460,7 @@ impl ClientCore {
                             let provider = next.selector.preload_selected_provider_models();
                             session.model_pending = provider.is_some();
                             if let Some(provider) = provider {
-                                let mut models = model_work(session, provider);
+                                let mut models = model_work(session, provider, &next.selector);
                                 models.refresh = false;
                                 work.push(models);
                             }
@@ -471,6 +474,7 @@ impl ClientCore {
                         generation: session.provider_generation,
                         key: ProviderCollectionKey::catalog(next.workspace_id.clone()),
                         models: false,
+                        selected_acp_model: None,
                         refresh: true,
                     });
                 }
@@ -481,7 +485,7 @@ impl ClientCore {
                     if let Some(provider) = next.selector.preload_selected_provider_models() {
                         session.model_generation += 1;
                         session.model_pending = true;
-                        work.push(model_work(session, provider));
+                        work.push(model_work(session, provider, &next.selector));
                     }
                 }
                 SettingsModelPickerIntent::Close { .. } => {
@@ -686,29 +690,29 @@ impl ClientCore {
             match result.and_then(|p| p.models_response().map_err(|error| error.to_string())) {
                 Ok(response) => {
                     next.selector.apply_provider_models_success(response);
+                    let invalid = next
+                        .selector
+                        .models()
+                        .iter()
+                        .find(|row| Some(row.id.as_str()) == next.selector.selected_model())
+                        .is_some_and(|row| {
+                            next.selected_reasoning_effort.is_some()
+                                && !presentation::reasoning_effort_rows_for_model(
+                                    row,
+                                    next.selected_reasoning_effort.as_deref(),
+                                )
+                                .iter()
+                                .any(|row| row.selected)
+                        });
+                    if invalid {
+                        next.selected_reasoning_effort = None;
+                    }
                 }
                 Err(error) => {
                     if let Some(provider) = next.selector.selected_provider().map(str::to_owned) {
                         next.selector.apply_provider_models_error(&provider, error);
                     }
                 }
-            }
-            let invalid = next
-                .selector
-                .models()
-                .iter()
-                .find(|row| Some(row.id.as_str()) == next.selector.selected_model())
-                .is_some_and(|row| {
-                    next.selected_reasoning_effort.is_some()
-                        && !presentation::reasoning_effort_rows_for_model(
-                            row,
-                            next.selected_reasoning_effort.as_deref(),
-                        )
-                        .iter()
-                        .any(|row| row.selected)
-                });
-            if invalid {
-                next.selected_reasoning_effort = None;
             }
         } else {
             match result.and_then(|p| {
@@ -802,23 +806,21 @@ impl ClientCore {
                         && s.value.selector.cli_runtimes() != runtimes.as_slice()
                 }) {
                     let mut next = (*session.value).clone();
-                    let was_ready = provider_ready_for_model_selector(
-                        next.selector.selected_provider(),
-                        next.selector.cli_runtimes(),
-                    );
+                    let was_ready = next
+                        .selector
+                        .provider_ready(next.selector.selected_provider());
                     let catalog_changed = next.selector.selected_cli_catalog_changed(&runtimes);
                     next.selector.sync_cli_runtime_snapshot(runtimes);
-                    let ready = provider_ready_for_model_selector(
-                        next.selector.selected_provider(),
-                        next.selector.cli_runtimes(),
-                    );
+                    let ready = next
+                        .selector
+                        .provider_ready(next.selector.selected_provider());
                     let mut work = None;
                     if was_ready != ready || catalog_changed {
                         session.model_generation += 1;
                         let provider = next.selector.preload_selected_provider_models();
                         session.model_pending = provider.is_some();
                         work = provider.map(|provider| {
-                            let mut work = model_work(session, provider);
+                            let mut work = model_work(session, provider, &next.selector);
                             work.refresh = false;
                             work
                         });
@@ -871,7 +873,11 @@ impl ClientCore {
                     let Some(core) = weak.upgrade() else { return; };
                     if !core.settings_model_picker_work_current(&work) { continue; }
                     let read = core.read_provider_collection(work.key.clone(), work.refresh); drop(core);
-                    let result = read.and_then(|read| read.wait_while(|| weak.upgrade().is_some_and(|core| core.settings_model_picker_work_current(&work)))).map_err(|error| pioneer_protocol::sanitize_runtime_diagnostic_line(&error.to_string()));
+                    let result = read.and_then(|read| {
+                        read.wait_for_picker(work.selected_acp_model.as_deref(), || {
+                            weak.upgrade().is_some_and(|core| core.settings_model_picker_work_current(&work))
+                        })
+                    }).map_err(|error| pioneer_protocol::sanitize_runtime_diagnostic_line(&error.to_string()));
                     if let Some(core) = weak.upgrade() { core.complete_settings_model_picker(work, result); }
                 }
             });
@@ -884,13 +890,14 @@ impl ClientCore {
         store.task = Some(task);
     }
 }
-fn model_work(session: &Session, provider: String) -> Work {
+fn model_work(session: &Session, provider: String, selector: &ProviderModelSelectorState) -> Work {
     let kind = match session.mode {
         ProviderModelSelectorMode::Embeddings => ProviderModelKind::Embeddings,
         ProviderModelSelectorMode::Transcription => ProviderModelKind::Transcription,
         _ => ProviderModelKind::Chat,
     };
     Work {
+        selected_acp_model: selector.selected_acp_model().map(str::to_owned),
         id: session.value.picker_id.clone(),
         owner: session.value.owner_generation,
         generation: session.model_generation,

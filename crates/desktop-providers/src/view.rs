@@ -928,10 +928,7 @@ impl ProviderCatalogView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let revision = pioneer_client::avatars::cli_runtime_avatar_revision(
-            runtime.kind,
-            cx.theme().mode.is_dark(),
-        );
+        let revision = runtime.avatar_revision(cx.theme().mode.is_dark());
         let path = self.cli_avatars.image_path(&self.client, revision);
         let avatar = if let Some(path) = path {
             pioneer_desktop_foundation::AvatarSurface::new(
@@ -994,7 +991,9 @@ pub(crate) fn cli_runtime_displayed_runtimes(
             };
             runtime.kind = instance.kind;
             runtime.display_name = instance.display_name.clone();
-            runtime.enabled = instance.enabled;
+            if !instance.enabled_automatically {
+                runtime.enabled = instance.enabled;
+            }
             runtime.binary_path = Some(instance.binary_path.clone());
             runtime.home_path = Some(instance.home_path.clone());
             runtime.shadow_home_path = instance.shadow_home_path.clone();
@@ -1024,6 +1023,7 @@ fn cli_runtime_default_display_order(runtime_id: &str) -> usize {
         "codex" => 0,
         "claude" => 1,
         "opencode" => 2,
+        "acp" => 3,
         _ => usize::MAX,
     }
 }
@@ -1343,20 +1343,21 @@ fn cli_runtime_inline_field_value(
     runtime: &RuntimeSummary,
     field_id: Option<CLIRuntimeProviderDraftField>,
 ) -> String {
+    let (default_binary, default_home) = cli_provider_settings::cli_runtime_provider_default_paths(
+        runtime.kind,
+        &runtime.runtime_id,
+        runtime.binary_path.as_deref(),
+    );
     match field_id {
         Some(CLIRuntimeProviderDraftField::DisplayName) => runtime.display_name.clone(),
-        Some(CLIRuntimeProviderDraftField::BinaryPath) => {
-            runtime.binary_path.clone().unwrap_or_else(|| {
-                cli_provider_settings::cli_runtime_provider_default_binary_path(runtime.kind)
-                    .to_owned()
-            })
-        }
-        Some(CLIRuntimeProviderDraftField::HomePath) => {
-            runtime.home_path.clone().unwrap_or_else(|| {
-                cli_provider_settings::cli_runtime_provider_default_home_path(runtime.kind)
-                    .to_owned()
-            })
-        }
+        Some(CLIRuntimeProviderDraftField::BinaryPath) => runtime
+            .binary_path
+            .clone()
+            .unwrap_or_else(|| default_binary.to_owned()),
+        Some(CLIRuntimeProviderDraftField::HomePath) => runtime
+            .home_path
+            .clone()
+            .unwrap_or_else(|| default_home.to_owned()),
         Some(CLIRuntimeProviderDraftField::ShadowHomePath) => {
             runtime.shadow_home_path.clone().unwrap_or_default()
         }
@@ -1369,17 +1370,18 @@ fn cli_runtime_inline_field_placeholder(
     runtime: &RuntimeSummary,
     field_id: CLIRuntimeProviderDraftField,
 ) -> String {
+    let (default_binary, default_home) = cli_provider_settings::cli_runtime_provider_default_paths(
+        runtime.kind,
+        &runtime.runtime_id,
+        runtime.binary_path.as_deref(),
+    );
     match field_id {
         CLIRuntimeProviderDraftField::DisplayName => {
             cli_provider_settings::cli_runtime_provider_default_display_name(runtime.kind)
                 .to_owned()
         }
-        CLIRuntimeProviderDraftField::BinaryPath => {
-            cli_provider_settings::cli_runtime_provider_default_binary_path(runtime.kind).to_owned()
-        }
-        CLIRuntimeProviderDraftField::HomePath => {
-            cli_provider_settings::cli_runtime_provider_default_home_path(runtime.kind).to_owned()
-        }
+        CLIRuntimeProviderDraftField::BinaryPath => default_binary.to_owned(),
+        CLIRuntimeProviderDraftField::HomePath => default_home.to_owned(),
         CLIRuntimeProviderDraftField::ShadowHomePath => {
             cli_provider_settings::cli_runtime_provider_default_shadow_home_placeholder(
                 runtime.kind,

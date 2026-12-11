@@ -9,8 +9,10 @@ authors.workspace = true
 test-support = []
 
 [dependencies]
+agent-client-protocol = "=5.7.0"
 anyhow.workspace = true
 chrono.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
 hex.workspace = true
 libc.workspace = true
 process-wrap.workspace = true
@@ -22,6 +24,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 toml.workspace = true
 uuid.workspace = true
 zeroize = { version = "1", features = ["derive"] }

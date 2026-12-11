@@ -81,7 +81,8 @@
       "enum": [
         "codex",
         "claude",
-        "opencode"
+        "opencode",
+        "acp"
       ]
     },
     "GatewayCliRuntimeInstanceSettings": {
@@ -105,6 +106,10 @@
           "type": "string"
         },
         "enabled": {
+          "type": "boolean"
+        },
+        "enabled_automatically": {
+          "description": "Follow executable availability on the Gateway until the user toggles this provider.",
           "type": "boolean"
         },
         "home_path": {
@@ -645,7 +650,8 @@
         "api",
         "codex",
         "claude",
-        "opencode"
+        "opencode",
+        "acp"
       ]
     },
     "NativeServiceModeSelection": {

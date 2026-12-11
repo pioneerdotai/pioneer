@@ -10,7 +10,8 @@ export default {
     const pluginScope = yield* Scope.Scope;
     const catalogLock = Semaphore.makeUnsafe(1);
     let correlationTransform;
-    const managed = tool => tool.id.startsWith('pioneer_') && tool.options?.namespace === 'pioneer';
+    let bridgeNamespace = '';
+    const managed = tool => bridgeNamespace !== '' && tool.options?.namespace === bridgeNamespace && tool.id.startsWith(bridgeNamespace + '_');
     const wrapManaged = editor => {
       for (const current of editor.list().filter(managed)) {
         editor.update(current.id, tool => {
@@ -52,7 +53,7 @@ export default {
         id: '__PIONEER_CATALOG_ID__',
         methods: {
           catalog: {
-            input: { type: 'object', additionalProperties: false },
+            input: { type: 'object', required: ['namespace'], properties: { namespace: { type: 'string' } }, additionalProperties: false },
             output: {
               type: 'array',
               items: {
@@ -72,7 +73,15 @@ export default {
         events: {},
       },
       {
-        catalog: () => Effect.gen(function* () {
+        catalog: request => Effect.gen(function* () {
+          const namespace = request?.namespace ?? request?.input?.namespace;
+          if (typeof namespace !== 'string') {
+            return yield* Effect.die(new Error('Pioneer MCP namespace is missing'));
+          }
+          if (bridgeNamespace && namespace !== bridgeNamespace) {
+            return yield* Effect.die(new Error('Pioneer MCP namespace changed during the session'));
+          }
+          bridgeNamespace = namespace;
           // State transforms replay in registration order. MCP discovery can
           // register after this plugin. Put our transform last at attestation;
           // native reloads then replay it after the MCP registration transform.
@@ -98,7 +107,7 @@ export default {
           if (tools.filter(managed).some(tool => !correlated.has(tool.execute))) {
             return yield* Effect.die(new Error('Pioneer MCP correlation wrapper is not installed'));
           }
-          return tools.filter(tool => tool.id.startsWith('pioneer_')).map(tool => ({
+          return tools.filter(managed).map(tool => ({
             id: tool.id,
             namespace: tool.options?.namespace ?? '',
             codemode: tool.options?.codemode !== false,

@@ -17,6 +17,7 @@ pub(crate) enum CliMcpSessionLaunch {
     /// An isolated process used only for account/model/fork style operations.
     /// It is deliberately a different reuse identity from a turn process.
     ManagementOnly,
+    Acp(super::acp_mcp::AcpMcpProjection),
     Codex(CodexMcpSessionLaunchProjection),
     Claude(ClaudeMcpSessionLaunchProjection),
     OpenCode(OpenCodeMcpSessionLaunchProjection),
@@ -38,6 +39,10 @@ pub(crate) enum CliProviderContinuation {
         boundary_message_uuid: Uuid,
         provider_session_id: Uuid,
     },
+    AcpSession {
+        native_session_id: Option<String>,
+        parameterized_model_picker: bool,
+    },
     OpenCodeServerSession {
         native_session_id: Option<String>,
     },
@@ -58,6 +63,7 @@ impl fmt::Debug for CliProviderContinuation {
                 .debug_struct("ClaudeResume")
                 .field("provider_session_id", &"<redacted>")
                 .finish(),
+            Self::AcpSession { .. } => formatter.debug_struct("AcpSession").finish(),
             Self::OpenCodeServerSession { native_session_id } => formatter
                 .debug_struct("OpenCodeServerSession")
                 .field("native_session_id", native_session_id)
@@ -84,7 +90,7 @@ impl CliProviderContinuation {
                 ..
             } => Some(*provider_session_id),
             Self::CodexRpcThread { .. } => None,
-            Self::OpenCodeServerSession { .. } => None,
+            Self::OpenCodeServerSession { .. } | Self::AcpSession { .. } => None,
         }
     }
 }
@@ -132,6 +138,9 @@ impl CliSessionLaunchSpec {
                 CliMcpSessionLaunch::ManagementOnly,
                 Some(native_thread_id),
             )),
+            pioneer_protocol::CLIAgentRuntimeKind::Acp => {
+                anyhow::bail!("ACP does not implement management operations")
+            }
             pioneer_protocol::CLIAgentRuntimeKind::Claude => {
                 anyhow::bail!("Claude forks require a typed transcript continuation")
             }
@@ -182,6 +191,26 @@ impl CliSessionLaunchSpec {
                 source_session_id,
                 boundary_message_uuid,
                 provider_session_id,
+            },
+            native_event_budget: pioneer_cli_agent_runtime::NativeEventBudget::default(),
+        }
+    }
+
+    pub(crate) fn acp(
+        options: CLIAgentRuntimeSessionStartOptions,
+        mcp: CliMcpSessionLaunch,
+        native_session_id: Option<String>,
+        model: Option<&str>,
+    ) -> Self {
+        Self {
+            options,
+            mcp,
+            continuation: CliProviderContinuation::AcpSession {
+                native_session_id,
+                parameterized_model_picker:
+                    pioneer_cli_agent_runtime::acp::AcpCapabilities::parameterized_model_picker(
+                        model,
+                    ),
             },
             native_event_budget: pioneer_cli_agent_runtime::NativeEventBudget::default(),
         }
@@ -287,6 +316,22 @@ fn continuation_identity_changed(
             CliProviderContinuation::OpenCodeServerSession { .. },
             CliProviderContinuation::OpenCodeServerSession { .. },
         ) => false,
+        (
+            CliProviderContinuation::AcpSession {
+                native_session_id: old,
+                parameterized_model_picker: old_picker,
+            },
+            CliProviderContinuation::AcpSession {
+                native_session_id: new,
+                parameterized_model_picker: new_picker,
+            },
+        ) => {
+            old_picker != new_picker
+                || old
+                    .as_ref()
+                    .zip(new.as_ref())
+                    .is_some_and(|(old, new)| old != new)
+        }
         _ => true,
     }
 }

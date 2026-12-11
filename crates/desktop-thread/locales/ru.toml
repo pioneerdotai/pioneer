@@ -1,3 +1,12 @@
+"approval.origin.cli" = "Запрос от %{provider}"
+"approval.origin.agent" = "Запрос агента"
+"approval.cancel_turn" = "Остановить ход"
+"approval.deny" = "Отклонить"
+"approval.allow_turn" = "Разрешить для этого хода"
+"approval.allow_session" = "Разрешить для этой сессии"
+"approval.allow_once" = "Разрешить один раз"
+"approval.answer" = "Ответить"
+"approval.submit" = "Отправить"
 "artifacts.action.attach_tooltip" = "Использовать этот артефакт как вход для редактора"
 "artifacts.action.cancel_tooltip" = "Отменить скачивание"
 "artifacts.action.download_tooltip" = "Скачать этот артефакт на этот компьютер"
@@ -423,3 +432,16 @@ in_call = "В звонке"
 video_disabled = "Видео выключено"
 more = "Ещё"
 participants = "Участники"
+
+[buttons]
+ok = "ОК"
+
+[timeline.task_review.details]
+permission_mode = "Режим разрешений"
+permission_source = "Источник разрешений"
+
+[timeline.tool]
+mcp_detail_runtime = "Среда выполнения"
+
+[apps]
+view = "Панель приложения"

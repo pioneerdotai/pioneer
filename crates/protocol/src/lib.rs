@@ -338,7 +338,7 @@ pub use provider::{
 };
 pub use public_error::{PUBLIC_ERROR_VERSION, PublicError, PublicErrorCode, PublicErrorStage};
 pub use settings::{
-    GatewayCliRuntimeInstanceSettings, GatewayCliRuntimeSettings, GatewayGeneralSettings,
+    AcpAgent, GatewayCliRuntimeInstanceSettings, GatewayCliRuntimeSettings, GatewayGeneralSettings,
     GatewayGeneralSettingsUpdate, GatewayMemoryModelSelection, GatewayMemoryModelSelectionSource,
     GatewayMemorySettings, GatewayModelCatalogProxyUpdate, GatewayModelCatalogSettings,
     GatewayNativeAgentConfig, GatewayRemoteAccessErrorKind, GatewayRemoteAccessSettings,
@@ -376,9 +376,11 @@ pub use skills::{
     SkillsUploadStartParams, SkillsUploadStartResponse,
 };
 pub use system_assets::{
-    CLAUDE_AGENT_AVATAR_REVISION, CODEX_AGENT_AVATAR_REVISION, OPENCODE_AGENT_AVATAR_DARK_REVISION,
-    OPENCODE_AGENT_AVATAR_LIGHT_REVISION, PIONEER_AGENT_AVATAR_REVISION,
-    cli_runtime_avatar_revision,
+    ANTIGRAVITY_AGENT_AVATAR_REVISION, CLAUDE_AGENT_AVATAR_REVISION, CODEX_AGENT_AVATAR_REVISION,
+    CURSOR_AGENT_AVATAR_DARK_REVISION, CURSOR_AGENT_AVATAR_LIGHT_REVISION,
+    GROK_AGENT_AVATAR_DARK_REVISION, GROK_AGENT_AVATAR_LIGHT_REVISION,
+    OPENCODE_AGENT_AVATAR_DARK_REVISION, OPENCODE_AGENT_AVATAR_LIGHT_REVISION,
+    PIONEER_AGENT_AVATAR_REVISION, cli_runtime_avatar_revision,
 };
 pub use task::{
     CLI_MCP_ACTIVATION_CONTRACT_MISSING, PublicTask, PublicTaskAgendaItem,

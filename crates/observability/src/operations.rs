@@ -11,6 +11,7 @@ pub enum GatewayCliRuntimeKind {
     Codex,
     Claude,
     OpenCode,
+    Acp,
 }
 
 impl GatewayCliRuntimeKind {
@@ -19,6 +20,7 @@ impl GatewayCliRuntimeKind {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::OpenCode => "opencode",
+            Self::Acp => "acp",
         }
     }
 }

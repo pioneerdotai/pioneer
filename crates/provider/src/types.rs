@@ -1186,7 +1186,7 @@ impl TokenUsage {
         if let Some(raw) = &snapshot.raw_usage {
             let cli = matches!(
                 self.provider.as_deref(),
-                Some("codex-cli" | "claude-cli" | "opencode-cli")
+                Some("codex-cli" | "claude-cli" | "opencode-cli" | "acp-cli")
             );
             // A later partial snapshot cannot restore evidence already discarded
             // earlier in this call. This is CLI-only; API merge stays unchanged.

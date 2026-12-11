@@ -31,7 +31,6 @@ use tokio::time::timeout;
 const CLAUDE_EMPTY_MCP_CONFIG_FILE_NAME: &str = "mcp-config.json";
 const CLAUDE_EMPTY_MCP_CONFIG_MARKER_FILE_NAME: &str = ".pioneer-claude-mcp-config.json";
 const CLAUDE_SYSTEM_PROMPT_EXTENSION_FILE_NAME: &str = "pioneer-system-prompt.md";
-const CLAUDE_PIONEER_MCP_SERVER_NAME: &str = "pioneer";
 const CLAUDE_PIONEER_MCP_SERVER_TYPE: &str = "stdio";
 const CLAUDE_PIONEER_HELPER_SUBCOMMAND: &str = "__cli-mcp-stdio";
 const CLAUDE_PIONEER_BOOTSTRAP_OPTION: &str = "--bootstrap-file";
@@ -262,9 +261,7 @@ pub async fn probe_claude_help_contract(
         .map_err(|_| anyhow::anyhow!("Claude help output is not UTF-8"))?;
     let required_flags = [
         "--mcp-config",
-        "--strict-mcp-config",
         "--allowedTools",
-        "--setting-sources",
         "--plugin-dir",
         "--session-id",
         "--resume",
@@ -505,6 +502,7 @@ pub struct ClaudeManagedMcpConfigDescriptor {
     pub config_path: PathBuf,
     pub artifact_digest: String,
     pub has_pioneer_server: bool,
+    pub server_name: Option<String>,
     materialization_nonce: String,
 }
 
@@ -529,6 +527,7 @@ impl ClaudeManagedMcpConfigInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeManagedMcpConfigArtifact {
+    server_name: Option<String>,
     config_json: String,
     artifact_digest: String,
     has_pioneer_server: bool,
@@ -606,7 +605,7 @@ pub fn serialize_claude_managed_mcp_config(
             let helper = claude_validate_managed_helper_path(helper_path.as_path())?;
             let bootstrap = claude_validate_managed_bootstrap_path(bootstrap_path.as_path())?;
             mcp_servers.insert(
-                CLAUDE_PIONEER_MCP_SERVER_NAME.to_owned(),
+                format!("p{}", &claude_sha256_hex(bootstrap.as_bytes())[..12]),
                 ClaudeManagedMcpServer {
                     transport: CLAUDE_PIONEER_MCP_SERVER_TYPE,
                     command: helper,
@@ -625,6 +624,7 @@ pub fn serialize_claude_managed_mcp_config(
             ));
         }
     };
+    let server_name = mcp_servers.keys().next().cloned();
     let document = ClaudeManagedMcpConfigDocument { mcp_servers };
     let mut config_json = serde_json::to_string(&document).map_err(|error| {
         ClaudeManagedMcpConfigError::new(format!(
@@ -634,6 +634,7 @@ pub fn serialize_claude_managed_mcp_config(
     config_json.push('\n');
     let artifact_digest = claude_sha256_hex(config_json.as_bytes());
     Ok(ClaudeManagedMcpConfigArtifact {
+        server_name,
         config_json,
         artifact_digest,
         has_pioneer_server,
@@ -730,6 +731,7 @@ pub fn materialize_claude_managed_mcp_config(
     claude_ensure_exact_owner_only_file(config_path.as_path(), artifact.config_json.as_bytes())?;
 
     Ok(ClaudeManagedMcpConfigDescriptor {
+        server_name: artifact.server_name.clone(),
         identity,
         managed_root_path,
         session_root_path,
@@ -1600,7 +1602,6 @@ async fn run_initialize_probe(
             "stdio",
             "--permission-mode",
             "default",
-            "--setting-sources=",
             "--include-partial-messages",
             "--input-format",
             "stream-json",
@@ -2411,21 +2412,22 @@ mod tests {
             claude_sha256_hex(exact.config_json().as_bytes())
         );
         let value: JsonValue = serde_json::from_str(exact.config_json()).expect("exact JSON");
+        let name = exact.server_name.as_deref().unwrap();
         assert_eq!(
             value["mcpServers"]
                 .as_object()
                 .expect("servers")
                 .keys()
                 .collect::<Vec<_>>(),
-            ["pioneer"]
+            [name]
         );
-        assert_eq!(value["mcpServers"]["pioneer"]["type"], "stdio");
+        assert_eq!(value["mcpServers"][name]["type"], "stdio");
         assert_eq!(
-            value["mcpServers"]["pioneer"]["command"],
+            value["mcpServers"][name]["command"],
             helper.to_string_lossy().as_ref()
         );
         assert_eq!(
-            value["mcpServers"]["pioneer"]["args"],
+            value["mcpServers"][name]["args"],
             json!([
                 "__cli-mcp-stdio",
                 "--bootstrap-file",

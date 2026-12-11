@@ -50,7 +50,7 @@ pub(crate) async fn persist_cli_runtime_instruction_projection(
         .await
         .context("failed to persist CLI runtime instruction projection")?;
     if persisted.runtime_kind != runtime_kind_name
-        || persisted.transport_kind != transport.as_str()
+        || !matches_transport(transport, &persisted.transport_kind)
         || persisted.instruction_text != instructions.text()
         || persisted.instruction_fingerprint != instructions.fingerprint()
         || persisted.section_ids_json != section_ids_json
@@ -88,12 +88,12 @@ fn restore_cli_runtime_instruction_projection_record(
             projection.runtime_kind
         );
     }
-    let expected_transport =
-        CLIRuntimeElevatedInstructionTransport::for_runtime(runtime_kind).as_str();
-    if projection.transport_kind != expected_transport {
+    let expected_transport = CLIRuntimeElevatedInstructionTransport::for_runtime(runtime_kind);
+    if !matches_transport(expected_transport, &projection.transport_kind) {
         bail!(
-            "CLI runtime instruction transport `{}` does not match `{expected_transport}`",
-            projection.transport_kind
+            "CLI runtime instruction transport `{}` does not match `{}`",
+            projection.transport_kind,
+            expected_transport.as_str()
         );
     }
     let section_ids: Vec<String> = serde_json::from_str(projection.section_ids_json.as_str())
@@ -110,11 +110,20 @@ fn restore_cli_runtime_instruction_projection_record(
     )
 }
 
+fn matches_transport(transport: CLIRuntimeElevatedInstructionTransport, stored: &str) -> bool {
+    // The projection is saved before the ACP handshake chooses the wire channel.
+    // Earlier ACP labels also refer to the same fingerprinted instruction text.
+    stored == transport.as_str()
+        || (transport == CLIRuntimeElevatedInstructionTransport::AcpNegotiated
+            && matches!(stored, "acp_prompt" | "acp_system_prompt_append"))
+}
+
 const fn runtime_kind_label(runtime_kind: CLIAgentRuntimeKind) -> &'static str {
     match runtime_kind {
         CLIAgentRuntimeKind::Codex => "codex",
         CLIAgentRuntimeKind::Claude => "claude",
         CLIAgentRuntimeKind::OpenCode => "opencode",
+        CLIAgentRuntimeKind::Acp => "acp",
     }
 }
 
@@ -144,6 +153,25 @@ mod tests {
             compiler_version: "test".to_owned(),
             created_at: now,
             updated_at: now,
+        }
+    }
+
+    #[test]
+    fn legacy_antigravity_projection_restores_the_same_validated_text() {
+        let mut projection = record("original governing instructions");
+        projection.runtime_kind = "acp".into();
+        for transport in ["acp_prompt", "acp_system_prompt_append", "acp_negotiated"] {
+            projection.transport_kind = transport.into();
+            let restored = restore_cli_runtime_instruction_projection_record(
+                &projection,
+                CLIAgentRuntimeKind::Acp,
+            )
+            .unwrap();
+            assert_eq!(restored.text(), projection.instruction_text.as_str());
+            assert_eq!(
+                restored.fingerprint(),
+                projection.instruction_fingerprint.as_str()
+            );
         }
     }
 

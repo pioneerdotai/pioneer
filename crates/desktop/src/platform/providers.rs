@@ -78,6 +78,7 @@ impl ProviderModelPickerPort for DesktopProviderModelPicker {
                 request.on_save(),
             )
             .selection(request.selection().clone())
+            .mode(pioneer_client::providers::list::ProviderModelSelectorMode::Compaction)
             .fixed_provider()
             .with_api_provider_title(Some(pioneer_desktop_providers::api_provider_title))
             .on_refresh(request.on_refresh()),

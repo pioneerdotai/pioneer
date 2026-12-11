@@ -997,9 +997,27 @@ pub async fn distinct_patch_terminal_authorities_for_turn<C: ConnectionTrait>(
     thread_id: &str,
     turn_id: &str,
 ) -> Result<Vec<String>> {
+    use patch_commit_terminal::Column;
+    // Older ACP no-change receipts carried the reporting agent's authority.
+    // Their linked exact record already supplies the turn's durable authority.
+    let exact_records = applied_patch_record::Entity::find()
+        .select_only()
+        .column(applied_patch_record::Column::Id)
+        .filter(applied_patch_record::Column::ThreadId.eq(thread_id))
+        .filter(applied_patch_record::Column::TurnId.eq(turn_id))
+        .filter(applied_patch_record::Column::Exactness.is_in(["exact", "partial"]))
+        .filter(applied_patch_record::Column::Authority.ne("unsupported"))
+        .into_query();
+    let legacy_receipt = Condition::all()
+        .add(Column::InvocationId.starts_with("acp-edit-"))
+        .add(Column::Status.eq("applied_no_change"))
+        .add(Column::Authority.eq("unsupported"))
+        .add(Column::RecordId.is_not_null())
+        .add(Column::RecordId.in_subquery(exact_records));
     patch_commit_terminal::Entity::find()
-        .filter(patch_commit_terminal::Column::ThreadId.eq(thread_id.to_owned()))
-        .filter(patch_commit_terminal::Column::TurnId.eq(turn_id.to_owned()))
+        .filter(Column::ThreadId.eq(thread_id))
+        .filter(Column::TurnId.eq(turn_id))
+        .filter(legacy_receipt.not())
         .select_only()
         .column(patch_commit_terminal::Column::Authority)
         .distinct()
@@ -1638,6 +1656,66 @@ pub async fn replace_applied_patch_change_index<C: ConnectionTrait>(
         .await
         .context("failed to insert applied patch change index")?;
     Ok(())
+}
+
+/// Lock changes touching either side of the path in commit order, so report
+/// correlation can also see when a file moved into or out of the path.
+pub async fn lock_turn_writes_at_path(
+    db: &sea_orm::DatabaseTransaction,
+    thread: &str,
+    turn: &str,
+    relative: &str,
+    absolute: &str,
+    range: &std::ops::Range<i64>,
+    after: Option<(i64, i64)>,
+    limit: u64,
+) -> Result<Vec<AppliedPatchChangeIndexRow>> {
+    use applied_patch_change_index::Column;
+    let mut query = applied_patch_change_index::Entity::find()
+        .filter(Column::ThreadId.eq(thread))
+        .filter(Column::TurnId.eq(turn))
+        .filter(Column::CommitOrdinal.gte(range.start))
+        .filter(Column::CommitOrdinal.lt(range.end))
+        .filter(
+            Condition::any()
+                .add(Column::SourcePath.is_in([relative, absolute]))
+                .add(Column::DestinationPath.is_in([relative, absolute])),
+        );
+    if let Some((ordinal, sequence)) = after {
+        query = query.filter(
+            Condition::any().add(Column::CommitOrdinal.gt(ordinal)).add(
+                Condition::all()
+                    .add(Column::CommitOrdinal.eq(ordinal))
+                    .add(Column::Sequence.gt(sequence)),
+            ),
+        );
+    }
+    Ok(query
+        .order_by_asc(Column::CommitOrdinal)
+        .order_by_asc(Column::Sequence)
+        .limit(limit)
+        .lock_exclusive()
+        .all(db)
+        .await?)
+}
+
+pub async fn has_correlated_patch_report<C: ConnectionTrait>(
+    db: &C,
+    thread: &str,
+    turn: &str,
+    record_id: &str,
+    operations: &str,
+) -> Result<bool> {
+    use patch_commit_terminal::Column;
+    Ok(patch_commit_terminal::Entity::find()
+        .filter(Column::ThreadId.eq(thread))
+        .filter(Column::TurnId.eq(turn))
+        .filter(Column::RecordId.eq(record_id))
+        .filter(Column::Status.eq("applied_no_change"))
+        .filter(Column::OperationsJson.eq(operations))
+        .one(db)
+        .await?
+        .is_some())
 }
 
 pub async fn list_patch_change_index_by_source_paths<C: ConnectionTrait>(
