@@ -4792,8 +4792,11 @@ impl MessageProcessor {
             }
         }
         crate::cli_runtime::thread_binding::completed_context_basis_is_current(
-            self.crud_store.as_ref(), workspace, basis,
-        ).await
+            self.crud_store.as_ref(),
+            workspace,
+            basis,
+        )
+        .await
     }
 
     // Task creation inherits the exact normalized selection from the existing
@@ -4819,9 +4822,15 @@ impl MessageProcessor {
         let (prepared_history, read_authority) = prepared_history.unzip();
         let prepared = match prepared_history {
             Some(prepared) => prepared,
-            None => processor
-                .load_prepared_conversation_history_for_workspace(workspace_id, thread_id, turn_id)
-                .await?,
+            None => {
+                processor
+                    .load_prepared_conversation_history_for_workspace(
+                        workspace_id,
+                        thread_id,
+                        turn_id,
+                    )
+                    .await?
+            }
         };
         let policies = processor
             .crud_store
@@ -12713,7 +12722,9 @@ impl MessageProcessor {
         outcome: &crate::thread::TurnStartOutcome,
         continuation_thread_id: &str,
         bootstrap_provider_context: bool,
-        continuation_context_basis: Option<&crate::cli_runtime::thread_binding::CliRuntimeContextBasis>,
+        continuation_context_basis: Option<
+            &crate::cli_runtime::thread_binding::CliRuntimeContextBasis,
+        >,
         input_mapping: &mut pioneer_cli_agent_runtime::input::CLIRuntimeTurnInputMapping,
         task_history: Option<(String, crate::compaction::frozen::PreparedHistory)>,
         refresh_live: bool,

@@ -265,9 +265,11 @@ impl CrudStore {
             )?;
             self.retry_write_on_conflict(|| async {
                 let validation = match history {
-                    Some(proof) => {
-                        Some(proof.prepare(&self.connection, &binding.workspace_id).await?)
-                    }
+                    Some(proof) => Some(
+                        proof
+                            .prepare(&self.connection, &binding.workspace_id)
+                            .await?,
+                    ),
                     None => None,
                 };
                 let transaction = self

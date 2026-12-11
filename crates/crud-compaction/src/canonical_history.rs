@@ -1294,11 +1294,18 @@ pub async fn compaction_reference_payload_batch(
         };
         exact_canonical_revision(reference, kind)?;
     }
-    match crate::source_payloads::read_page(db, workspace, thread, candidates, SOURCE_PAGE_BYTES).await {
+    match crate::source_payloads::read_page(db, workspace, thread, candidates, SOURCE_PAGE_BYTES)
+        .await
+    {
         Err(error) if !error.is::<sea_orm::DbErr>() => {
             ensure!(
-                crate::source_revision::compaction_sources_current(db, workspace, thread, candidates).await?,
-                crate::HistoryPreparationChanged("selected original changed before its payload was loaded")
+                crate::source_revision::compaction_sources_current(
+                    db, workspace, thread, candidates
+                )
+                .await?,
+                crate::HistoryPreparationChanged(
+                    "selected original changed before its payload was loaded"
+                )
             );
             Err(error)
         }

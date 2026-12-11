@@ -804,7 +804,9 @@ pub async fn compaction_recheck_delivered_output_page<C: ConnectionTrait>(
     // original continuation so refresh neither repeats nor skips a page.
     ensure!(
         refreshed.selected_events == page.selected_events,
-        crate::HistoryPreparationChanged("selected delivery sources changed while refreshing metadata")
+        crate::HistoryPreparationChanged(
+            "selected delivery sources changed while refreshing metadata"
+        )
     );
     ensure!(
         refreshed.unprojected_events.is_empty(),
@@ -814,7 +816,9 @@ pub async fn compaction_recheck_delivered_output_page<C: ConnectionTrait>(
         page.entries
             .iter()
             .all(|entry| refreshed.entries.contains(entry)),
-        crate::HistoryPreparationChanged("selected delivery binding changed while refreshing metadata")
+        crate::HistoryPreparationChanged(
+            "selected delivery binding changed while refreshing metadata"
+        )
     );
     Ok(refreshed)
 }

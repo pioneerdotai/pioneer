@@ -544,7 +544,8 @@ async fn turn_source_metadata(
                 if row.sequence >= bounds[id] {
                     missing.remove(id);
                 }
-                if row.sequence > 0 && row.sequence <= bounds[id]
+                if row.sequence > 0
+                    && row.sequence <= bounds[id]
                     && (!matches!(kind, PagedSource::ProviderContext)
                         || pioneer_crud::compaction::model_history_context_source(&row.source_type))
                 {
@@ -555,9 +556,12 @@ async fn turn_source_metadata(
                 break;
             }
         }
-        ensure!(missing.is_empty(), pioneer_crud::compaction::HistoryPreparationChanged(
-            "source metadata no longer reaches its captured boundary"
-        ));
+        ensure!(
+            missing.is_empty(),
+            pioneer_crud::compaction::HistoryPreparationChanged(
+                "source metadata no longer reaches its captured boundary"
+            )
+        );
     }
     Ok(result)
 }
@@ -2406,7 +2410,7 @@ async fn load_line_history_inner(
     fence: &HistoryReadFence,
     causal_task_context: bool,
     selection: HistorySelection<'_>,
-    observed_turns: Option<&mut serde_json::Map<String,serde_json::Value>>,
+    observed_turns: Option<&mut serde_json::Map<String, serde_json::Value>>,
 ) -> Result<Vec<ChatMessage>> {
     #[cfg(test)]
     let _ = PAYLOAD_BATCH_STATS.try_with(|stats| {

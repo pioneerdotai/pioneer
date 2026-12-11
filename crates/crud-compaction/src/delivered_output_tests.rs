@@ -1150,7 +1150,8 @@ async fn delivered_output_exact_refresh_rejects_source_and_known_binding_changes
                 store
                     .compaction_recheck_delivered_output_page("ws", "thread", &cold, &fence)
                     .await
-                    .unwrap_err().is::<crate::HistoryPreparationChanged>(),
+                    .unwrap_err()
+                    .is::<crate::HistoryPreparationChanged>(),
                 "{mutation} must invalidate the selected page"
             );
         }

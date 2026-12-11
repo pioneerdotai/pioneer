@@ -1,7 +1,6 @@
 //! Current authorization for exact, already acknowledged Task output snapshots.
 //! Delivery identity is a locator, never a grant to read the child's originals.
 use super::*;
-use anyhow::Context;
 use crate::{
     auth::AuthenticatedSessionPrincipal,
     authorization::{
@@ -10,9 +9,8 @@ use crate::{
     },
     message::MessageProcessor,
 };
-use pioneer_crud::compaction::{
-    HistoryReadFence, TaskDeliveryOutputSnapshot,
-};
+use anyhow::Context;
+use pioneer_crud::compaction::{HistoryReadFence, TaskDeliveryOutputSnapshot};
 use pioneer_observability::turn_startup::{Stage, Work, record_work, scope_current_stage};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -163,7 +161,11 @@ impl MessageProcessor {
                         let mut remaining = page.unprojected_events.as_slice();
                         while !remaining.is_empty() {
                             let (count, payloads) = store
-                                .compaction_reference_payload_batch(workspace, destination, remaining)
+                                .compaction_reference_payload_batch(
+                                    workspace,
+                                    destination,
+                                    remaining,
+                                )
                                 .await?;
                             ensure!(
                                 count > 0 && count <= remaining.len() && count == payloads.len(),
@@ -281,13 +283,20 @@ impl MessageProcessor {
                     );
                     let key = format!("d:{}", reference.delivery_id);
                     let selected_output = serde_json::json!([
-                        snapshot.candidate_id, snapshot.output.task_run_turn_id, snapshot.output.source_thread,
-                        snapshot.output.source_turn, snapshot.output.history.manifest_id,
-                        snapshot.output.history.identity_sha256, snapshot.output.history.messages,
+                        snapshot.candidate_id,
+                        snapshot.output.task_run_turn_id,
+                        snapshot.output.source_thread,
+                        snapshot.output.source_turn,
+                        snapshot.output.history.manifest_id,
+                        snapshot.output.history.identity_sha256,
+                        snapshot.output.history.messages,
                     ]);
                     ensure!(
-                        selection.get(&key).and_then(|row| row.get("output")) == Some(&selected_output),
-                        pioneer_crud::compaction::HistoryPreparationChanged("delivery changed after selecting its turn")
+                        selection.get(&key).and_then(|row| row.get("output"))
+                            == Some(&selected_output),
+                        pioneer_crud::compaction::HistoryPreparationChanged(
+                            "delivery changed after selecting its turn"
+                        )
                     );
                     let (source_threads, verified_references, reference_bytes) =
                         super::frozen::accepted_history_scopes_prepared(
@@ -427,7 +436,9 @@ impl MessageProcessor {
             )
             .await?;
             lines.last_mut().expect("destination line").source_turn = basis_turn.map(str::to_owned);
-            let mut use_checkpoint = lines.len() == 1 && excluded_turn.is_some() && policy.is_none_or(|p| p.include_parent_summary);
+            let mut use_checkpoint = lines.len() == 1
+                && excluded_turn.is_some()
+                && policy.is_none_or(|p| p.include_parent_summary);
             loop {
                 let mut outputs = Vec::with_capacity(lines.len());
                 for line in &lines {
@@ -455,7 +466,9 @@ impl MessageProcessor {
                         .iter()
                         .flatten()
                         .all(|outputs| outputs.authorization_revision == authorization_revision),
-                    pioneer_crud::compaction::HistoryPreparationChanged("authorization changed between history lines")
+                    pioneer_crud::compaction::HistoryPreparationChanged(
+                        "authorization changed between history lines"
+                    )
                 );
                 let selections = outputs.iter().map(Option::as_ref).collect::<Vec<_>>();
                 let capture = super::frozen::capture_conversation_lines_prepared(
@@ -471,7 +484,13 @@ impl MessageProcessor {
                         use_checkpoint = false;
                         continue;
                     }
-                    Err(error) if error.is::<sea_orm::DbErr>() || error.is::<pioneer_crud::compaction::HistoryPreparationChanged>() => return Err(error),
+                    Err(error)
+                        if error.is::<sea_orm::DbErr>()
+                            || error
+                                .is::<pioneer_crud::compaction::HistoryPreparationChanged>() =>
+                    {
+                        return Err(error);
+                    }
                     Err(error) => {
                         // A disappearing original can fail decoding or lookup before the normal
                         // end-of-capture check. Retry only if the captured dependencies changed.
@@ -481,9 +500,13 @@ impl MessageProcessor {
                                 authority: Some(authority),
                                 dispatch_epochs: output.source_epochs.clone(),
                                 lanes: vec![pioneer_crud::compaction::LaneHistoryRead {
-                                    thread: line.thread.clone(), excluded: line.excluded_turn.clone(),
-                                    fence: output.fence.clone(), head: Some(output.checkpoint.clone()),
-                                    selection: output.selection.clone(), turns: None, prefix_modes: serde_json::json!([]),
+                                    thread: line.thread.clone(),
+                                    excluded: line.excluded_turn.clone(),
+                                    fence: output.fence.clone(),
+                                    head: Some(output.checkpoint.clone()),
+                                    selection: output.selection.clone(),
+                                    turns: None,
+                                    prefix_modes: serde_json::json!([]),
                                 }],
                             };
                             store.verify_history_for_dispatch(workspace, &proof).await?;
@@ -493,7 +516,9 @@ impl MessageProcessor {
                 };
                 ensure!(
                     self.current_authorization_revision().await? == authorization_revision,
-                    pioneer_crud::compaction::HistoryPreparationChanged("authorization changed while freezing conversation history")
+                    pioneer_crud::compaction::HistoryPreparationChanged(
+                        "authorization changed while freezing conversation history"
+                    )
                 );
                 prepared.publication.authority = Some(authority);
                 return Ok(prepared);

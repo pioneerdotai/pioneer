@@ -81,8 +81,11 @@ fn selection_sql(delivery_bound: &str, checkpoint: bool) -> String {
     } else {
         "task_delivery d"
     };
-    format!(include_str!("history_selection.sql"),
-        delivery_bound = delivery_bound, delivery_relation = delivery_relation)
+    format!(
+        include_str!("history_selection.sql"),
+        delivery_bound = delivery_bound,
+        delivery_relation = delivery_relation
+    )
 }
 const APPENDS: &str = include_str!("history_publication.sql");
 
@@ -151,7 +154,10 @@ impl HistoryPublication {
         // One statement snapshot for all lanes, mutable relations and negative
         // membership. Each key is unique within its section. Equality of the
         // count plus equality at every actual key detects removed keys too.
-        let checkpoint = self.lanes.iter().any(|lane| lane.fence.delivery_checkpoint.is_some());
+        let checkpoint = self
+            .lanes
+            .iter()
+            .any(|lane| lane.fence.delivery_checkpoint.is_some());
         let selection = selection_sql("", checkpoint);
         let mismatch = format!("NOT EXISTS (SELECT 1 FROM thread th WHERE th.id=w.thread AND th.workspace_id=$1)
                OR EXISTS (SELECT 1 FROM compaction_context c WHERE c.owner=w.no_head_owner AND c.head IS NOT NULL)
@@ -183,7 +189,8 @@ impl HistoryPublication {
                         + line["modes"].as_array().map_or(0, |modes| modes.len())
                 })
                 .sum::<usize>();
-        let page_check = if publishing && !checkpoint
+        let page_check = if publishing
+            && !checkpoint
             && lines.len() <= crate::SOURCE_PAGE_ROWS as usize
             && dependencies <= crate::SOURCE_PAGE_ROWS as usize
             && encoded.len() + epochs.len() <= crate::SOURCE_PAGE_BYTES
@@ -548,8 +555,9 @@ impl CompactionStore {
                     let transaction = self
                         .connection
                         .begin_with_config(
-                            (!publication.lanes.is_empty() || !publication.dispatch_epochs.is_empty())
-                                .then_some(sea_orm::IsolationLevel::ReadCommitted),
+                            (!publication.lanes.is_empty()
+                                || !publication.dispatch_epochs.is_empty())
+                            .then_some(sea_orm::IsolationLevel::ReadCommitted),
                             None,
                         )
                         .await?;
@@ -569,10 +577,18 @@ impl CompactionStore {
                         .is_none_or(|(_, workspace)| workspace != &snapshot.workspace_id);
                     let old_root = before.and_then(|(root, _)| root);
 
-                    let result = attach_runtime_snapshot(&transaction, snapshot.clone(), &root).await?;
-                    proof.verify(&transaction, &snapshot.workspace_id, true).await?;
+                    let result =
+                        attach_runtime_snapshot(&transaction, snapshot.clone(), &root).await?;
+                    proof
+                        .verify(&transaction, &snapshot.workspace_id, true)
+                        .await?;
                     if !source_epochs.is_empty() && source_epochs != &publication.dispatch_epochs {
-                        verify_source_epochs(&transaction, &snapshot.workspace_id, &source_epochs_json).await?;
+                        verify_source_epochs(
+                            &transaction,
+                            &snapshot.workspace_id,
+                            &source_epochs_json,
+                        )
+                        .await?;
                     }
                     transaction.commit().await?;
                     Ok((
@@ -755,8 +771,9 @@ impl CompactionStore {
                     let transaction = self
                         .connection
                         .begin_with_config(
-                            (!publication.lanes.is_empty() || !publication.dispatch_epochs.is_empty())
-                                .then_some(sea_orm::IsolationLevel::ReadCommitted),
+                            (!publication.lanes.is_empty()
+                                || !publication.dispatch_epochs.is_empty())
+                            .then_some(sea_orm::IsolationLevel::ReadCommitted),
                             None,
                         )
                         .await?;

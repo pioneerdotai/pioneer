@@ -1933,14 +1933,16 @@ mod historical_grant_delivery_tests {
     }
 
     #[pioneer_postgres_test::postgres_test]
-    async fn thread_delivery_result_and_confirmation_rollback_and_replay_together_on_other_thread() {
+    async fn thread_delivery_result_and_confirmation_rollback_and_replay_together_on_other_thread()
+    {
         check_thread_delivery_rollback_and_replay("historical-delivery-target").await;
     }
 
     async fn check_thread_delivery_rollback_and_replay(destination: &str) {
         use sea_orm::ConnectionTrait;
         let fixture =
-            historical_task_fixture_with_delivery_target(TaskDeliveryMode::Thread, destination).await;
+            historical_task_fixture_with_delivery_target(TaskDeliveryMode::Thread, destination)
+                .await;
         let processor = &fixture.processor;
         let store = &processor.crud_store;
         fixture

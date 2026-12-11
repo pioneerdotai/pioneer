@@ -8454,225 +8454,237 @@ async fn load_task_execution_conversation_scope(
     Vec<pioneer_provider::ChatMessage>,
     Option<crate::compaction::frozen::PreparedHistory>,
 )> {
-    let prepare = || scope_current_stage(Stage::TaskHistory, async {
-        let history_store = ordinary_history_store(processor.crud_store.as_ref());
-        // The Task transition itself retains its narrow Critical writes. History
-        // preparation may register legacy metadata, so give that entire operation
-        // the normal class of its caller rather than inheriting Critical writes.
-        // A Composer snapshot is the next user's root history consumer. Share
-        // priority with root preparation before accepting that immutable input.
-        let history_cancellation = tokio_util::sync::CancellationToken::new();
-        let _conversation_lease = processor
-            .acquire_composer_history_priority(
-                &history_store,
-                &task.workspace_id,
-                execution_thread_id,
-                execution_turn_id,
-                &history_cancellation,
-            )
-            .await?;
+    let prepare = || {
+        scope_current_stage(Stage::TaskHistory, async {
+            let history_store = ordinary_history_store(processor.crud_store.as_ref());
+            // The Task transition itself retains its narrow Critical writes. History
+            // preparation may register legacy metadata, so give that entire operation
+            // the normal class of its caller rather than inheriting Critical writes.
+            // A Composer snapshot is the next user's root history consumer. Share
+            // priority with root preparation before accepting that immutable input.
+            let history_cancellation = tokio_util::sync::CancellationToken::new();
+            let _conversation_lease = processor
+                .acquire_composer_history_priority(
+                    &history_store,
+                    &task.workspace_id,
+                    execution_thread_id,
+                    execution_turn_id,
+                    &history_cancellation,
+                )
+                .await?;
 
-        if let Some(snapshot) = processor
-            .crud_store
-            .get_turn_runtime_snapshot(execution_turn_id)
-            .await?
-        {
-            if snapshot.workspace_id != task.workspace_id
-                || snapshot.thread_id != execution_thread_id
+            if let Some(snapshot) = processor
+                .crud_store
+                .get_turn_runtime_snapshot(execution_turn_id)
+                .await?
             {
-                bail!(
-                    "task child runtime snapshot identity mismatch for turn `{execution_turn_id}`"
-                );
-            }
-            let (mut context, projection) =
+                if snapshot.workspace_id != task.workspace_id
+                    || snapshot.thread_id != execution_thread_id
+                {
+                    bail!(
+                        "task child runtime snapshot identity mismatch for turn `{execution_turn_id}`"
+                    );
+                }
+                let (mut context, projection) =
                 crate::turn_runtime_snapshot::restored_conversation_scope_projection_from_snapshot(
                     &history_store,
                     &snapshot,
                 )
                 .await
                 .context("failed to restore frozen Task conversation scope")?;
-            context =
-                task_cache_routing_context(&history_store, task, &parent.parent_thread_id, context)
-                    .await?;
-            return Ok((context, projection.messages, None));
-        }
-        let expected_hook_context = task_cache_routing_context(
-            &history_store,
-            task,
-            &parent.parent_thread_id,
-            task_hook_runtime_context(task, parent, task_run_turn_kind),
-        )
-        .await?;
-        let source_turn_id = task
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.composer_work.as_ref())
-            .map(|composer_work| composer_work.launch.turn_id.as_str())
-            .or(task.created_by_turn_id.as_deref());
-        if let Some(snapshot) = processor
-            .crud_store
-            .get_task_run_conversation_snapshot(run.id.as_str())
-            .await?
-        {
-            #[cfg(test)]
-            if run.retry_of_run_id.is_none()
-                && let Some(error) = processor
-                    .task_history_preparation_failure
-                    .lock()
-                    .unwrap()
-                    .take()
-            {
-                return Err(error).context("failed to restore accepted Task conversation sources");
-            }
-            let projection = restore_task_run_conversation_snapshot(
-                &history_store,
-                &snapshot,
-                task,
-                parent,
-                source_turn_id,
-                execution_thread_id,
-            )
-            .await?;
-            return Ok((expected_hook_context, projection.messages, None));
-        }
-        if let Some(retry_of_run_id) = run.retry_of_run_id.as_deref()
-            && let Some(snapshot) = processor
-                .crud_store
-                .get_task_run_conversation_snapshot(retry_of_run_id)
-                .await?
-        {
-            let _retry_hold = crate::compaction::frozen::acquire_history_json(
-                &history_store,
-                &snapshot.workspace_id,
-                &snapshot.history_json,
-            )
-            .await?;
-            restore_task_run_conversation_snapshot(
-                &history_store,
-                &snapshot,
-                task,
-                parent,
-                source_turn_id,
-                execution_thread_id,
-            )
-            .await?;
-            let persisted = processor
-                .crud_store
-                .insert_task_run_conversation_snapshot_if_absent(
-                    pioneer_crud::NewTaskRunConversationSnapshot {
-                        run_id: run.id.clone(),
-                        task_id: task.id.clone(),
-                        workspace_id: task.workspace_id.clone(),
-                        conversation_thread_id: parent.parent_thread_id.clone(),
-                        source_turn_id: source_turn_id.map(str::to_owned),
-                        // Retain the accepted snapshot descriptor verbatim across
-                        // retries; materialization must never create a new history.
-                        history_json: snapshot.history_json.clone(),
-                        created_at: chrono::Utc::now().fixed_offset(),
-                    },
+                context = task_cache_routing_context(
+                    &history_store,
+                    task,
+                    &parent.parent_thread_id,
+                    context,
                 )
                 .await?;
-            let projection = restore_task_run_conversation_snapshot(
+                return Ok((context, projection.messages, None));
+            }
+            let expected_hook_context = task_cache_routing_context(
                 &history_store,
-                &persisted,
                 task,
-                parent,
-                source_turn_id,
-                execution_thread_id,
+                &parent.parent_thread_id,
+                task_hook_runtime_context(task, parent, task_run_turn_kind),
             )
             .await?;
-            return Ok((expected_hook_context, projection.messages, None));
-        }
-        let composer = task
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.composer_work.as_ref());
-        let default_policy = crate::compaction::frozen::default_task_context_policy();
-        // First execution prepares the context, including Composer launches. Resolve
-        // the current actor from durable Task admission; a delivery receipt alone
-        // grants no access to child originals. Accepted retry snapshots above stay fixed.
-        let admission = processor
-            .crud_store
-            .get_task_execution_admission(task.id.as_str())
-            .await?
-            .ok_or_else(|| {
-                anyhow::anyhow!("Task has no execution admission for context capture")
-            })?;
-        let authority =
-            crate::authorization::ExecutionAuthorizationContext::load_for_task_admission(
-                &history_store,
-                &admission,
+            let source_turn_id = task
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.composer_work.as_ref())
+                .map(|composer_work| composer_work.launch.turn_id.as_str())
+                .or(task.created_by_turn_id.as_deref());
+            if let Some(snapshot) = processor
+                .crud_store
+                .get_task_run_conversation_snapshot(run.id.as_str())
+                .await?
+            {
+                #[cfg(test)]
+                if run.retry_of_run_id.is_none()
+                    && let Some(error) = processor
+                        .task_history_preparation_failure
+                        .lock()
+                        .unwrap()
+                        .take()
+                {
+                    return Err(error)
+                        .context("failed to restore accepted Task conversation sources");
+                }
+                let projection = restore_task_run_conversation_snapshot(
+                    &history_store,
+                    &snapshot,
+                    task,
+                    parent,
+                    source_turn_id,
+                    execution_thread_id,
+                )
+                .await?;
+                return Ok((expected_hook_context, projection.messages, None));
+            }
+            if let Some(retry_of_run_id) = run.retry_of_run_id.as_deref()
+                && let Some(snapshot) = processor
+                    .crud_store
+                    .get_task_run_conversation_snapshot(retry_of_run_id)
+                    .await?
+            {
+                let _retry_hold = crate::compaction::frozen::acquire_history_json(
+                    &history_store,
+                    &snapshot.workspace_id,
+                    &snapshot.history_json,
+                )
+                .await?;
+                restore_task_run_conversation_snapshot(
+                    &history_store,
+                    &snapshot,
+                    task,
+                    parent,
+                    source_turn_id,
+                    execution_thread_id,
+                )
+                .await?;
+                let persisted = processor
+                    .crud_store
+                    .insert_task_run_conversation_snapshot_if_absent(
+                        pioneer_crud::NewTaskRunConversationSnapshot {
+                            run_id: run.id.clone(),
+                            task_id: task.id.clone(),
+                            workspace_id: task.workspace_id.clone(),
+                            conversation_thread_id: parent.parent_thread_id.clone(),
+                            source_turn_id: source_turn_id.map(str::to_owned),
+                            // Retain the accepted snapshot descriptor verbatim across
+                            // retries; materialization must never create a new history.
+                            history_json: snapshot.history_json.clone(),
+                            created_at: chrono::Utc::now().fixed_offset(),
+                        },
+                    )
+                    .await?;
+                let projection = restore_task_run_conversation_snapshot(
+                    &history_store,
+                    &persisted,
+                    task,
+                    parent,
+                    source_turn_id,
+                    execution_thread_id,
+                )
+                .await?;
+                return Ok((expected_hook_context, projection.messages, None));
+            }
+            let composer = task
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.composer_work.as_ref());
+            let default_policy = crate::compaction::frozen::default_task_context_policy();
+            // First execution prepares the context, including Composer launches. Resolve
+            // the current actor from durable Task admission; a delivery receipt alone
+            // grants no access to child originals. Accepted retry snapshots above stay fixed.
+            let admission = processor
+                .crud_store
+                .get_task_execution_admission(task.id.as_str())
+                .await?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Task has no execution admission for context capture")
+                })?;
+            let authority =
+                crate::authorization::ExecutionAuthorizationContext::load_for_task_admission(
+                    &history_store,
+                    &admission,
+                )
+                .await?;
+            anyhow::ensure!(
+                authority.workspace_id() == task.workspace_id,
+                "Task context admission workspace mismatch"
+            );
+            let policy_generation = processor.current_authorization_revision().await?;
+            let read_authority = pioneer_crud::task_read_authority_revision(
+                &history_store.database_connection(),
+                false,
             )
             .await?;
-        anyhow::ensure!(
-            authority.workspace_id() == task.workspace_id,
-            "Task context admission workspace mismatch"
-        );
-        let policy_generation = processor.current_authorization_revision().await?;
-        let read_authority = pioneer_crud::task_read_authority_revision(
-            &history_store.database_connection(),
-            false,
-        )
-        .await?;
-        let current = processor
-            .execution_leases
-            .revalidate_context(
+            let current = processor
+                .execution_leases
+                .revalidate_context(
+                    &history_store,
+                    &authority,
+                    crate::authorization::ResourceAction::TaskCreate,
+                    policy_generation,
+                )
+                .await?;
+            if u64::try_from(read_authority.policy_generation)?
+                != current.validated_policy_generation()
+            {
+                return Err(pioneer_crud::compaction::HistoryPreparationChanged(
+                    "Task read authority changed during authorization",
+                )
+                .into());
+            }
+            #[cfg(test)]
+            if let Some(error) = processor
+                .task_history_preparation_failure
+                .lock()
+                .unwrap()
+                .take()
+            {
+                return Err(error).context("failed to freeze Task conversation sources");
+            }
+            let prepared_history = processor
+                .capture_authorized_task_basis_prepared(
+                    &history_store,
+                    current.principal(),
+                    task.workspace_id.as_str(),
+                    parent.parent_thread_id.as_str(),
+                    source_turn_id,
+                    composer.map(|work| work.launch.turn_id.as_str()),
+                    composer.is_none().then(|| {
+                        agent_spec
+                            .context_policy
+                            .as_ref()
+                            .unwrap_or(&default_policy)
+                    }),
+                )
+                .await
+                .context("failed to freeze Task conversation sources")?;
+            anyhow::ensure!(
+                prepared_history.publication.authority == Some(read_authority),
+                pioneer_crud::compaction::HistoryPreparationChanged(
+                    "Task authority changed during history capture"
+                )
+            );
+            let (history, _, fresh) = publish_prepared_task_snapshot(
+                processor.crud_store.as_ref(),
                 &history_store,
-                &authority,
-                crate::authorization::ResourceAction::TaskCreate,
-                policy_generation,
-            )
-            .await?;
-        if u64::try_from(read_authority.policy_generation)? != current.validated_policy_generation() {
-            return Err(pioneer_crud::compaction::HistoryPreparationChanged(
-                "Task read authority changed during authorization",
-            ).into());
-        }
-        #[cfg(test)]
-        if let Some(error) = processor
-            .task_history_preparation_failure
-            .lock()
-            .unwrap()
-            .take()
-        {
-            return Err(error).context("failed to freeze Task conversation sources");
-        }
-        let prepared_history = processor
-            .capture_authorized_task_basis_prepared(
-                &history_store,
-                current.principal(),
+                run.id.as_str(),
+                task.id.as_str(),
                 task.workspace_id.as_str(),
                 parent.parent_thread_id.as_str(),
                 source_turn_id,
-                composer.map(|work| work.launch.turn_id.as_str()),
-                composer.is_none().then(|| {
-                    agent_spec
-                        .context_policy
-                        .as_ref()
-                        .unwrap_or(&default_policy)
-                }),
+                execution_thread_id,
+                prepared_history,
+                || async { Ok(()) },
             )
-            .await
-            .context("failed to freeze Task conversation sources")?;
-        anyhow::ensure!(
-            prepared_history.publication.authority == Some(read_authority),
-            pioneer_crud::compaction::HistoryPreparationChanged("Task authority changed during history capture")
-        );
-        let (history, _, fresh) = publish_prepared_task_snapshot(
-            processor.crud_store.as_ref(),
-            &history_store,
-            run.id.as_str(),
-            task.id.as_str(),
-            task.workspace_id.as_str(),
-            parent.parent_thread_id.as_str(),
-            source_turn_id,
-            execution_thread_id,
-            prepared_history,
-            || async { Ok(()) },
-        )
-        .await?;
-        Ok((expected_hook_context, history, fresh))
-    });
+            .await?;
+            Ok((expected_hook_context, history, fresh))
+        })
+    };
     let (hook_context, mut history, fresh) = match prepare().await {
         Err(error) if error.is::<pioneer_crud::compaction::HistoryPreparationChanged>() => {
             prepare().await?
@@ -9622,7 +9634,10 @@ mod prepared_snapshot_tests {
         assert_eq!(history, expected);
         assert_eq!(accepted_json, descriptor);
         let descriptor = serde_json::from_str(&accepted_json).unwrap();
-        let sources = crate::compaction::frozen::frozen_history_direct_sources(&store, "own-ws", &descriptor).await.unwrap();
+        let sources =
+            crate::compaction::frozen::frozen_history_direct_sources(&store, "own-ws", &descriptor)
+                .await
+                .unwrap();
         assert!(!sources.is_empty());
         assert_eq!(restores.calls(), 0, "own accepted snapshot was restored");
         let persisted = store
@@ -9686,7 +9701,13 @@ mod prepared_snapshot_tests {
         assert_eq!(history, expected_winner);
         assert_eq!(accepted_json, winner_json);
         let descriptor = serde_json::from_str(&accepted_json).unwrap();
-        let sources = crate::compaction::frozen::frozen_history_direct_sources(&store, "race-ws", &descriptor).await.unwrap();
+        let sources = crate::compaction::frozen::frozen_history_direct_sources(
+            &store,
+            "race-ws",
+            &descriptor,
+        )
+        .await
+        .unwrap();
         assert!(!sources.is_empty());
         assert_eq!(restores.calls(), 1, "concurrent winner was not restored");
         assert!(
