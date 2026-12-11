@@ -17,6 +17,16 @@ pub(crate) fn from_effective_settings(
                     .find(|configured| configured.id == instance.id)
                     .map(|configured| configured.nickname.clone())
                     .unwrap_or_else(|| instance.id.clone()),
+                avatar_revision: match instance.kind {
+                    pioneer_config::GatewayCliAgentRuntimeKindConfig::Acp => {
+                        pioneer_protocol::AcpAgent::for_instance(
+                            &instance.id,
+                            Some(&instance.binary_path),
+                        )
+                        .map(|agent| agent.avatar_revision(false).to_owned())
+                    }
+                    _ => None,
+                },
                 id: instance.id,
                 kind: match instance.kind {
                     pioneer_config::GatewayCliAgentRuntimeKindConfig::Codex => "codex".to_owned(),

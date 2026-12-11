@@ -10,7 +10,6 @@ use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use pioneer_client::avatars::cli_runtime_avatar_revision;
 use pioneer_desktop_foundation::AvatarSurface;
 use std::path::Path;
 use std::path::PathBuf;
@@ -80,8 +79,7 @@ impl TimelineView {
                 } => {
                     let runtime_revision =
                         super::timeline_cli_runtime_execution_author(author.as_ref())
-                            .and_then(|author| author.cli_runtime_kind)
-                            .map(|kind| cli_runtime_avatar_revision(kind, dark));
+                            .and_then(|author| author.cli_avatar_revision(dark));
                     let agent_revision = super::timeline_agent_execution_author(author.as_ref())
                         .map_or(
                             Some(pioneer_client::timeline::types::PIONEER_AGENT_AVATAR_REVISION),
@@ -282,8 +280,7 @@ impl TimelineView {
             return TimelineAvatarVisual::Agent {
                 display_name: runtime_author.display_name.trim().to_owned(),
                 cached_path: runtime_author
-                    .cli_runtime_kind
-                    .map(|kind| cli_runtime_avatar_revision(kind, dark))
+                    .cli_avatar_revision(dark)
                     .and_then(|revision| self.member_avatar_state.agent_cached_image_path(revision))
                     .map(Path::to_path_buf),
             };
@@ -325,9 +322,9 @@ fn timeline_agent_default_avatar_revision(
         pioneer_client::timeline::types::AgentIdentitySourceKind::NativeAgent => {
             Some(pioneer_client::timeline::types::PIONEER_AGENT_AVATAR_REVISION)
         }
-        pioneer_client::timeline::types::AgentIdentitySourceKind::CliRuntimeInstance => author
-            .cli_runtime_kind
-            .map(|kind| cli_runtime_avatar_revision(kind, dark)),
+        pioneer_client::timeline::types::AgentIdentitySourceKind::CliRuntimeInstance => {
+            author.cli_avatar_revision(dark)
+        }
         pioneer_client::timeline::types::AgentIdentitySourceKind::Ephemeral => None,
     }
 }

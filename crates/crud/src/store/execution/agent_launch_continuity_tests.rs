@@ -31,6 +31,7 @@ async fn sync(store: &crate::CrudStore, enabled: bool, settings: &str) {
             display_name: "CLI".to_owned(),
             nickname: "continuity-cli".to_owned(),
             enabled,
+            avatar_revision: None,
             source_revision_material: settings.to_owned(),
         }],
         utc_now(),

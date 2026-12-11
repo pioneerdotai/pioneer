@@ -71,6 +71,7 @@ async fn sync(store: &FixtureStore, enabled: bool, settings: &str) {
             display_name: "CLI".to_owned(),
             nickname: "continuity-cli".to_owned(),
             enabled,
+            avatar_revision: None,
             source_revision_material: settings.to_owned(),
         }],
         utc_now(),
@@ -485,6 +486,7 @@ async fn existing_cli_graph_replays_technical_revision_but_refuses_changed_engin
                 display_name: "Renamed CLI".to_owned(),
                 nickname: "renamed-cli".to_owned(),
                 enabled: true,
+                avatar_revision: None,
                 source_revision_material: "changed-engine".to_owned(),
             }],
             utc_now(),
@@ -542,6 +544,7 @@ async fn changed_cli_engine_cannot_reuse_an_old_label_to_pass_parent_ceiling() {
                 display_name: "CLI".to_owned(),
                 nickname: "continuity-cli".to_owned(),
                 enabled: true,
+                avatar_revision: None,
                 source_revision_material: "changed-engine".to_owned(),
             }],
             utc_now(),
@@ -714,6 +717,7 @@ async fn new_workspace_executor_is_not_added_to_an_old_parent_grant() {
             display_name: "CLI".to_owned(),
             nickname: id.to_owned(),
             enabled: true,
+            avatar_revision: None,
             source_revision_material: "original".to_owned(),
         });
         sync_cli_runtime_identity_catalog(&store.database_connection(), &seeds, utc_now())

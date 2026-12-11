@@ -22,6 +22,55 @@ pub const OPENCODE_AGENT_AVATAR_LIGHT_REVISION: &str =
 pub const OPENCODE_AGENT_AVATAR_DARK_REVISION: &str =
     "6fbba60dcebe87c2e0f6ff0e3634fdb918c892e9c989f0d72cff6bb806f3ef4b";
 
+pub const ANTIGRAVITY_AGENT_AVATAR_REVISION: &str =
+    "48541372e0226db0a9fe59c0276de3636e265c53d3a431cb804fc73327c6fc3a";
+pub const GROK_AGENT_AVATAR_LIGHT_REVISION: &str =
+    "420fa8b0d4db08beef0af5e2c2bc924d90a80753798dec633ec9cb12ef8aeac2";
+pub const GROK_AGENT_AVATAR_DARK_REVISION: &str =
+    "6228e5eff6f36e5043f369c7d9c1650b5c07df4924e0842c15ad36dca493e9cd";
+pub const CURSOR_AGENT_AVATAR_LIGHT_REVISION: &str =
+    "46ea4904d04a259ee27a58bef0ecf166dd8d86506f4cc4921ae196f0171c2534";
+pub const CURSOR_AGENT_AVATAR_DARK_REVISION: &str =
+    "9bf05b91a51d8d929c1849d45420ae2c39dd6ba4666e826cc86913de5cc6891d";
+
+impl crate::AcpAgent {
+    pub const fn avatar_revision(self, dark: bool) -> &'static str {
+        match self {
+            Self::Antigravity => ANTIGRAVITY_AGENT_AVATAR_REVISION,
+            Self::Grok if dark => GROK_AGENT_AVATAR_DARK_REVISION,
+            Self::Grok => GROK_AGENT_AVATAR_LIGHT_REVISION,
+            Self::Cursor if dark => CURSOR_AGENT_AVATAR_DARK_REVISION,
+            Self::Cursor => CURSOR_AGENT_AVATAR_LIGHT_REVISION,
+        }
+    }
+}
+
+impl crate::RuntimeSummary {
+    pub fn avatar_revision(&self, dark: bool) -> &'static str {
+        if self.kind == crate::CLIAgentRuntimeKind::Acp
+            && let Some(agent) =
+                crate::AcpAgent::for_instance(&self.runtime_id, self.binary_path.as_deref())
+        {
+            return agent.avatar_revision(dark);
+        }
+        cli_runtime_avatar_revision(self.kind, dark)
+    }
+}
+
+impl crate::TurnAuthorSnapshot {
+    pub fn cli_avatar_revision(&self, dark: bool) -> Option<&'static str> {
+        let kind = self.cli_runtime_kind?;
+        if kind == crate::CLIAgentRuntimeKind::Acp
+            && let Some(agent) = crate::AcpAgent::ALL
+                .into_iter()
+                .find(|agent| Some(agent.avatar_revision(false)) == self.avatar_revision.as_deref())
+        {
+            return Some(agent.avatar_revision(dark));
+        }
+        Some(cli_runtime_avatar_revision(kind, dark))
+    }
+}
+
 /// Selects the built-in CLI agent artwork for an appearance.
 pub fn cli_runtime_avatar_revision(kind: crate::CLIAgentRuntimeKind, dark: bool) -> &'static str {
     use crate::CLIAgentRuntimeKind;
@@ -32,5 +81,48 @@ pub fn cli_runtime_avatar_revision(kind: crate::CLIAgentRuntimeKind, dark: bool)
         CLIAgentRuntimeKind::OpenCode if dark => OPENCODE_AGENT_AVATAR_DARK_REVISION,
         CLIAgentRuntimeKind::OpenCode => OPENCODE_AGENT_AVATAR_LIGHT_REVISION,
         CLIAgentRuntimeKind::Acp => PIONEER_AGENT_AVATAR_REVISION,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AcpAgent, CLIAgentRuntimeKind, PersistedActorRef, TurnAuthorSnapshot};
+
+    #[test]
+    fn acp_author_artwork_uses_the_snapshot_revision_in_both_themes() {
+        let mut author = TurnAuthorSnapshot {
+            actor: PersistedActorRef::System,
+            display_name: "Renamed runtime".into(),
+            nickname: "custom".into(),
+            cli_runtime_kind: Some(CLIAgentRuntimeKind::Acp),
+            avatar_revision: None,
+            agent: None,
+        };
+        assert_eq!(
+            author.cli_avatar_revision(true),
+            Some(PIONEER_AGENT_AVATAR_REVISION)
+        );
+        for (agent, light, dark) in [
+            (
+                AcpAgent::Cursor,
+                CURSOR_AGENT_AVATAR_LIGHT_REVISION,
+                CURSOR_AGENT_AVATAR_DARK_REVISION,
+            ),
+            (
+                AcpAgent::Grok,
+                GROK_AGENT_AVATAR_LIGHT_REVISION,
+                GROK_AGENT_AVATAR_DARK_REVISION,
+            ),
+            (
+                AcpAgent::Antigravity,
+                ANTIGRAVITY_AGENT_AVATAR_REVISION,
+                ANTIGRAVITY_AGENT_AVATAR_REVISION,
+            ),
+        ] {
+            author.avatar_revision = Some(agent.avatar_revision(false).into());
+            assert_eq!(author.cli_avatar_revision(false), Some(light));
+            assert_eq!(author.cli_avatar_revision(true), Some(dark));
+        }
     }
 }

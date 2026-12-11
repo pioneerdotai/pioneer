@@ -928,10 +928,7 @@ impl ProviderCatalogView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let revision = pioneer_client::avatars::cli_runtime_avatar_revision(
-            runtime.kind,
-            cx.theme().mode.is_dark(),
-        );
+        let revision = runtime.avatar_revision(cx.theme().mode.is_dark());
         let path = self.cli_avatars.image_path(&self.client, revision);
         let avatar = if let Some(path) = path {
             pioneer_desktop_foundation::AvatarSurface::new(
