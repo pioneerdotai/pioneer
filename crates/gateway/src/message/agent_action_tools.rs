@@ -1724,7 +1724,8 @@ async fn selected_launch_profile(
             return Err(denied());
         }
         let models = if cli {
-            processor.cli_launch_models_catalog(&context.workspace_id, executor, (!unique_cli).then_some(model_id)).await
+            let selected = (!unique_cli && selection.reasoning.is_some()).then_some(model_id);
+            processor.cli_launch_models_catalog(&context.workspace_id, executor, selected).await
                 .map(|models| models.into_iter().map(|model|
                     super::turn_handlers::provider_model_from_runtime_model_for_reasoning_lookup(&provider_id, model)
                 ).collect::<Vec<_>>())

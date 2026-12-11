@@ -1089,16 +1089,18 @@ impl MessageProcessor {
         runtime_id: &str,
         model_id: &str,
     ) -> anyhow::Result<Option<CliRuntimeProbeSnapshot>> {
+        // A nonempty effort list can come from the JSON catalog. Only a
+        // model-specific ACP probe confirms which levels this runtime accepts.
         let needs_probe = |snapshot: &CliRuntimeProbeSnapshot| {
             snapshot.summary.enabled
                 && snapshot.summary.kind == CLIAgentRuntimeKind::Acp
                 && snapshot.models.as_ref().is_some_and(|catalog| {
                     !catalog.resolved_acp_models.contains(model_id)
-                        && catalog.result.models.iter().any(|model| {
-                            model.id == model_id
-                                && model.active != Some(false)
-                                && model.effort_options.is_empty()
-                        })
+                        && catalog
+                            .result
+                            .models
+                            .iter()
+                            .any(|model| model.id == model_id && model.active != Some(false))
                 })
         };
         let snapshot = self

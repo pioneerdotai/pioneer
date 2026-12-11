@@ -22,6 +22,7 @@ use pioneer_config::EffectiveGatewayCliAgentRuntimeInstanceConfig;
 use pioneer_protocol::{
     AcpAgent, RuntimeAccountSnapshot, RuntimeModelInfo, RuntimeStatus, TurnPermissionMode,
 };
+use pioneer_provider::catalog::ModelCatalog;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -453,7 +454,13 @@ pub(crate) async fn probe_model(
         let options = client
             .session_config_options(session_id)
             .unwrap_or_default();
-        let mut discovered = models(&options, &capabilities, scope.agent.id());
+        let catalog = pioneer_provider::catalog::model_catalog().ok();
+        let mut discovered = models(
+            &options,
+            &capabilities,
+            scope.agent.id(),
+            catalog.as_deref(),
+        );
         if let Some(id) = selected_model {
             let row = discovered
                 .iter_mut()
@@ -529,12 +536,14 @@ fn account(authenticated: bool) -> RuntimeAccountSnapshot {
     }
 }
 
-fn effort_levels(options: &Value) -> Vec<String> {
-    config_option(options, "thought_level")
-        .into_iter()
-        .flat_map(reasoning_options)
-        .filter_map(|(public, native)| native.map(|_| public))
-        .collect()
+fn effort_levels(options: &Value) -> Option<Vec<String>> {
+    let control = config_option(options, "thought_level")?;
+    Some(
+        reasoning_options(control)
+            .into_iter()
+            .filter_map(|(public, native)| native.map(|_| public))
+            .collect(),
+    )
 }
 
 fn current_model(selector: &Value) -> Option<&str> {
@@ -556,17 +565,17 @@ async fn selected_model_efforts(
 ) -> Result<Vec<String>> {
     let Some(selector) = config_option(options, "model") else {
         ensure!(model == DEFAULT_MODEL, "ACP model selector is unavailable");
-        return Ok(effort_levels(options));
+        return Ok(effort_levels(options).unwrap_or_default());
     };
     if current_model(selector) == Some(model) {
-        return Ok(effort_levels(options));
+        return Ok(effort_levels(options).unwrap_or_default());
     }
     let entry = option_values(selector)
         .into_iter()
         .find(|entry| entry["value"] == model)
         .context("requested model is absent from ACP discovery")?;
     if entry["configOptions"].is_array() {
-        return Ok(effort_levels(&entry["configOptions"]));
+        return Ok(effort_levels(&entry["configOptions"]).unwrap_or_default());
     }
     // Cursor's standard setter writes the profile preference. Its read-only ACP
     // extension returns the same configOptions schema for each model.
@@ -584,7 +593,7 @@ async fn selected_model_efforts(
                     .and_then(|entry| entry.get("configOptions"))
                     .filter(|options| options.is_array())
                 {
-                    return Ok(effort_levels(config));
+                    return Ok(effort_levels(config).unwrap_or_default());
                 }
             }
             Err(error)
@@ -606,13 +615,14 @@ async fn selected_model_efforts(
         config_option(&selected, "model").and_then(current_model) == Some(model),
         "ACP discovery received options for a different model"
     );
-    Ok(effort_levels(&selected))
+    Ok(effort_levels(&selected).unwrap_or_default())
 }
 
 fn models(
     options: &Value,
     capabilities: &AcpCapabilities,
     authority: &str,
+    catalog: Option<&ModelCatalog>,
 ) -> Vec<RuntimeModelInfo> {
     // A server without a model selector still accepts prompts with its native default.
     let fallback = json!({"currentValue":DEFAULT_MODEL,"options":[{"value":DEFAULT_MODEL,"name":"Provider default"}]});
@@ -625,7 +635,6 @@ fn models(
     if capabilities.audio {
         modalities.push("audio".into());
     }
-    let catalog = pioneer_provider::catalog::model_catalog().ok();
     let values = option_values(option);
     let current = current_model(option);
     values
@@ -637,7 +646,7 @@ fn models(
             if !seen.insert(id) {
                 return None;
             }
-            let known = catalog.as_ref().and_then(|catalog| {
+            let known = catalog.and_then(|catalog| {
                 model["_meta"]["provider"].as_str().map_or_else(
                     || {
                         catalog
@@ -648,11 +657,16 @@ fn models(
                 )
             });
             let limits = known
-                .zip(catalog.as_ref())
+                .zip(catalog)
                 .map(|(entry, catalog)| catalog.limits(&entry.provider, &entry.id));
             let label = model["name"]
                 .as_str()
                 .filter(|name| !name.trim().is_empty() && *name != id);
+            let model_options = if current == Some(id) {
+                options
+            } else {
+                &model["configOptions"]
+            };
             Some(RuntimeModelInfo {
                 id: id.into(),
                 name: label
@@ -672,11 +686,12 @@ fn models(
                 family: None,
                 is_custom: false,
                 active: Some(true),
-                effort_options: if current == Some(id) {
-                    effort_levels(options)
-                } else {
-                    effort_levels(&model["configOptions"])
-                },
+                effort_options: effort_levels(model_options).unwrap_or_else(|| {
+                    known
+                        .filter(|entry| entry.reasoning)
+                        .map(|entry| entry.reasoning_effort_candidates())
+                        .unwrap_or_default()
+                }),
                 input_modalities: modalities.clone(),
                 output_modalities: vec!["text".to_owned()],
                 supports_reasoning: None,
@@ -1106,7 +1121,7 @@ for line in sys.stdin:
             {"id":"thinking","category":"thought_level","options":[{"value":"true"},{"value":"false"}]},
             {"id":"effort","category":"thought_level","options":[{"value":"HIGH"},{"value":"xhigh"}]}
         ]);
-        let rows = models(&options, &AcpCapabilities::default(), "fixture");
+        let rows = models(&options, &AcpCapabilities::default(), "fixture", None);
         assert_eq!(rows[0].effort_options, ["high", "xhigh"]);
         assert!(rows[1].effort_options.is_empty());
         assert_eq!(rows[2].effort_options, ["medium"]);
@@ -1118,6 +1133,41 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn catalog_efforts_are_candidates_until_the_agent_reports_model_controls() {
+        let entries = json!({"vendor": {"model-a": {
+            "id":"model-a","provider":"vendor","api":"custom","baseUrl":"","name":"Model A",
+            "contextWindow":1000,"maxTokens":100,"reasoning":true,"input":["text"],"cost":{},
+            "sourceGeneration":{"reasoningOptions":[{"type":"effort","values":["low","high"]}]}
+        }}});
+        let origins = json!({"vendor":{"model-a":{
+            "contextWindow":{"kind":"source","expression":"context"},
+            "maxTokens":{"kind":"source","expression":"output"}
+        }}});
+        let catalog = ModelCatalog::parse(&entries.to_string(), &origins.to_string()).unwrap();
+        let mut options = json!([{"id":"model","category":"model","currentValue":"model-a",
+            "options":[{"value":"model-a"},{"value":"unknown"}]}]);
+        let discover = |options: &Value| {
+            models(
+                options,
+                &AcpCapabilities::default(),
+                "vendor",
+                Some(&catalog),
+            )
+        };
+        let rows = discover(&options);
+        assert_eq!(rows[0].effort_options, ["low", "high"]);
+        assert!(rows[1].effort_options.is_empty());
+        assert!(effort_levels(&options).is_none());
+
+        options
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"effort","category":"thought_level",
+            "options":[{"value":"low"}]}));
+        assert_eq!(discover(&options)[0].effort_options, ["low"]);
+    }
+
+    #[test]
     fn discovery_offers_only_reasoning_levels_with_a_native_value() {
         let options = serde_json::json!([
             {"id":"active-model","category":"model","options":[{"value":"Model-A"}]},
@@ -1126,7 +1176,7 @@ for line in sys.stdin:
                 {"value":"low"},{"value":"LOW"},
             ]},
         ]);
-        let discovered = models(&options, &AcpCapabilities::default(), "fixture");
+        let discovered = models(&options, &AcpCapabilities::default(), "fixture", None);
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].id, "Model-A");
         assert_eq!(

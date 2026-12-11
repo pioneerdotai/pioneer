@@ -72,6 +72,41 @@ pub struct CatalogModel {
     pub metadata: BTreeMap<String, Value>,
 }
 
+impl CatalogModel {
+    /// Effort names from the catalog, before transport-specific validation.
+    pub fn reasoning_effort_candidates(&self) -> Vec<String> {
+        let mut candidates = Vec::new();
+        if let Some(options) = self
+            .metadata
+            .get("sourceGeneration")
+            .and_then(|s| s["reasoningOptions"].as_array())
+        {
+            candidates.extend(
+                options
+                    .iter()
+                    .filter(|o| o["type"] == "effort")
+                    .flat_map(|o| o["values"].as_array().into_iter().flatten())
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+        if let Some(map) = self
+            .metadata
+            .get("thinkingLevelMap")
+            .and_then(Value::as_object)
+        {
+            for (key, value) in map {
+                let effort = if key == "off" { "none" } else { key };
+                candidates.retain(|e| e != effort);
+                if value.is_string() {
+                    candidates.push(effort.to_owned());
+                }
+            }
+        }
+        candidates
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ModelOrigins {
@@ -630,36 +665,10 @@ fn enrich_reasoning(provider: &str, model: &mut ProviderModelInfo, entry: Option
         .filter(|v| v.is_string() || v.is_null())
         .map(Value::is_null);
     let entry = crate::generation::reasoning_model(provider, entry, &native);
-    let mut candidates = Vec::new();
-    if let Some(entry) = entry.as_ref() {
-        if let Some(options) = entry
-            .metadata
-            .get("sourceGeneration")
-            .and_then(|s| s["reasoningOptions"].as_array())
-        {
-            candidates.extend(
-                options
-                    .iter()
-                    .filter(|o| o["type"] == "effort")
-                    .flat_map(|o| o["values"].as_array().into_iter().flatten())
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned),
-            );
-        }
-        if let Some(map) = entry
-            .metadata
-            .get("thinkingLevelMap")
-            .and_then(Value::as_object)
-        {
-            for (key, value) in map {
-                let effort = if key == "off" { "none" } else { key };
-                candidates.retain(|e| e != effort);
-                if value.is_string() {
-                    candidates.push(effort.to_owned());
-                }
-            }
-        }
-    }
+    let candidates = entry
+        .as_ref()
+        .map(CatalogModel::reasoning_effort_candidates)
+        .unwrap_or_default();
     // A confirmed native enum (including an empty one) is closed. Partial
     // facts override only their keys, leaving missing catalog fields available.
     let closed = native.get("effort.enum").copied().flatten().is_some();
