@@ -74,6 +74,12 @@ impl CrudStore {
         expected_blocking_event_id: &str,
         restored_at_unix: i64,
     ) -> Result<RestoreTurnProjectionStreamOutcome> {
+        let cli_changes = ["gateway.control", "gateway.cli"].map(|domain| {
+            self.control_work_change(
+                domain,
+                &[crate::GatewayControlWake::Turn(turn_id.to_owned())],
+            )
+        });
         let receipt_keys = vec![turn_id.to_owned()];
         let receipt_change = self
             .connection
@@ -201,6 +207,9 @@ impl CrudStore {
         }.await;
         if let Ok(outcome) = &result {
             let changed = matches!(outcome, RestoreTurnProjectionStreamOutcome::Restored);
+            for change in cli_changes {
+                change.completed(changed);
+            }
             task_change.completed(changed);
             receipt_change.completed_keys(if changed { &receipt_keys } else { &[] });
             for change in changes {
@@ -388,6 +397,9 @@ impl CrudStore {
                 match projected {
                     Ok(TurnEventProjectionOutcome::Projected) => {
                         summary.projected += 1;
+                    }
+                    Ok(TurnEventProjectionOutcome::TerminalAttemptsRemaining) => {
+                        summary.deferred += 1;
                     }
                     Ok(TurnEventProjectionOutcome::DeferredByPredecessor) => {
                         let released = self

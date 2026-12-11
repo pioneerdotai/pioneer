@@ -109,6 +109,12 @@ pub struct PreparedTerminalRunningAttempt {
     updated_at: DateTimeWithTimeZone,
 }
 
+impl PreparedTerminalRunningAttempt {
+    pub fn item_id(&self) -> &str {
+        &self.item_id
+    }
+}
+
 #[derive(Debug)]
 pub struct TerminalRunningAttemptsChanged;
 
@@ -1087,6 +1093,12 @@ pub async fn list_running_attempts_for_turn<C: ConnectionTrait>(
     rows.into_iter().map(running_snapshot_from_model).collect()
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PreparedTerminalAttemptBatch {
+    pub attempts: Vec<PreparedTerminalRunningAttempt>,
+    pub has_more: bool,
+}
+
 /// Prepares the payload changes needed to close every still-running item when
 /// its Turn becomes terminal. The potentially expensive JSON work happens on
 /// the reader side before the caller obtains the writer transaction.
@@ -1094,23 +1106,21 @@ pub async fn prepare_terminal_running_attempts<C: ConnectionTrait>(
     db: &C,
     turn_id: &str,
     updated_at: DateTimeWithTimeZone,
-) -> Result<Vec<PreparedTerminalRunningAttempt>> {
+) -> Result<PreparedTerminalAttemptBatch> {
     let running_status = turn_item_attempt_status_to_db(TurnItemAttemptStatus::Running);
-    let attempts = turn_item_attempt::Entity::find()
+    let mut attempts = turn_item_attempt::Entity::find()
         .filter(turn_item_attempt::Column::TurnId.eq(turn_id.to_owned()))
         .filter(turn_item_attempt::Column::Status.eq(running_status))
         .order_by_asc(turn_item_attempt::Column::AttemptNumber)
+        .order_by_asc(turn_item_attempt::Column::Id)
         .limit(MAX_TERMINAL_TURN_RUNNING_ATTEMPTS.saturating_add(1))
         .all(db)
         .await
         .context("failed to prepare running attempts for terminal Turn")?;
-    if attempts.len() > MAX_TERMINAL_TURN_RUNNING_ATTEMPTS as usize {
-        anyhow::bail!(
-            "terminal Turn `{turn_id}` has more than {MAX_TERMINAL_TURN_RUNNING_ATTEMPTS} running attempts"
-        );
-    }
+    let has_more = attempts.len() > MAX_TERMINAL_TURN_RUNNING_ATTEMPTS as usize;
+    attempts.truncate(MAX_TERMINAL_TURN_RUNNING_ATTEMPTS as usize);
     if attempts.is_empty() {
-        return Ok(Vec::new());
+        return Ok(PreparedTerminalAttemptBatch::default());
     }
 
     let item_ids = attempts
@@ -1215,7 +1225,10 @@ pub async fn prepare_terminal_running_attempts<C: ConnectionTrait>(
             updated_at,
         });
     }
-    Ok(prepared)
+    Ok(PreparedTerminalAttemptBatch {
+        attempts: prepared,
+        has_more,
+    })
 }
 
 /// Applies a reader-prepared terminalization plan. All work here is bounded
@@ -1237,9 +1250,7 @@ pub async fn close_prepared_terminal_running_attempts(
         .await
         .context("failed to revalidate running attempts for terminal Turn")?;
     if current.len() > MAX_TERMINAL_TURN_RUNNING_ATTEMPTS as usize {
-        anyhow::bail!(
-            "terminal Turn `{turn_id}` has more than {MAX_TERMINAL_TURN_RUNNING_ATTEMPTS} running attempts"
-        );
+        return Err(TerminalRunningAttemptsChanged.into());
     }
     let prepared_ids = prepared
         .iter()
@@ -1252,6 +1263,16 @@ pub async fn close_prepared_terminal_running_attempts(
         return Err(TerminalRunningAttemptsChanged.into());
     }
 
+    apply_terminal_attempt_batch(db, prepared).await
+}
+
+/// Applies one prepared page under the caller's terminal event claim and stream fence.
+/// Every item write still checks its active attempt and portable revision.
+pub async fn apply_terminal_attempt_batch(
+    db: &sea_orm::DatabaseTransaction,
+    prepared: Vec<PreparedTerminalRunningAttempt>,
+) -> Result<()> {
+    let running_status = turn_item_attempt_status_to_db(TurnItemAttemptStatus::Running);
     let interrupted_status =
         turn_item_attempt_status_to_db(TurnItemAttemptStatus::Interrupted).to_owned();
     for attempt in prepared {

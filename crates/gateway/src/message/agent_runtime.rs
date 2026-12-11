@@ -10950,6 +10950,10 @@ impl MessageProcessor {
             .await
         {
             Ok(TurnFinalizationCommitOutcome::Committed(committed)) => committed,
+            Ok(TurnFinalizationCommitOutcome::TerminalAttemptsRemaining) => {
+                closing.finish(Fact::Pending);
+                return false;
+            }
             Ok(TurnFinalizationCommitOutcome::DeferredByPredecessor) => {
                 closing.finish(Fact::Pending);
                 debug!(

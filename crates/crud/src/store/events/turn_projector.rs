@@ -44,7 +44,7 @@ pub(crate) struct PreparedTurnProjection {
     managed_cli_mcp_completion: bool,
     item_terminal_attempt_status: Option<TurnItemAttemptStatus>,
     input: Option<crate::store::conversations::turn_writes::PreparedTurnInputProjection>,
-    terminal_running_attempts: Vec<turn_item_attempt::PreparedTerminalRunningAttempt>,
+    pub(crate) terminal_running_attempts: turn_item_attempt::PreparedTerminalAttemptBatch,
     message_mutation: Option<PreparedTurnMessageMutationProjection>,
     turn_upsert: Option<pioneer_crud_conversations::turn_writes::PreparedTurnUpsert>,
     thread_preview_author_json: Option<Option<String>>,
@@ -379,7 +379,7 @@ impl TurnProjector {
             let managed_cli_mcp_completion = prepared.managed_cli_mcp_completion;
             let item_terminal_attempt_status = prepared.item_terminal_attempt_status;
             let input_projection = prepared.input;
-            let terminal_running_attempts = prepared.terminal_running_attempts;
+            let terminal_running_attempts = prepared.terminal_running_attempts.attempts;
             let message_mutation = prepared.message_mutation;
             let turn_upsert = prepared.turn_upsert;
             let thread_preview_author_json = prepared.thread_preview_author_json;

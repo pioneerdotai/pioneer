@@ -2275,6 +2275,30 @@ async fn cli_native_terminal_waits_outside_lane_and_active_scan_replays_cancelle
     drop(producer); // The provider may exit or its event pump may be cancelled.
     drop(owned);
     *session.turn_observation.lock().await = None;
+    // A poisoned canonical stream must retain the saved outcome without arming another
+    // stale-turn deadline. A later healthy pass must still be able to deliver it.
+    use pioneer_entity::turn_event_projection_stream_state as stream;
+    for health in ["quarantined", "healthy"] {
+        let changed = stream::Entity::update_many()
+            .col_expr(stream::Column::Status, Expr::value(health))
+            .filter(stream::Column::TurnId.eq(BLOCKED_TURN))
+            .exec(&store.database_connection())
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected, 1);
+        if health == "quarantined" {
+            let readiness = processor
+                .refresh_cli_control_turn(BLOCKED_TURN, chrono::Utc::now().timestamp(), true)
+                .await
+                .unwrap();
+            assert!(matches!(
+                readiness,
+                crate::message::control_work::CliTurnReadiness::Ready(None)
+            ));
+            assert_blocked_observation_active(&store).await;
+            assert!(!has_recovery(&store, BLOCKED_TURN).await);
+        }
+    }
     // The real worker entry processes a fresh active row immediately. No
     // stale age, old process snapshot or manual event resubmission is needed.
     let result = processor

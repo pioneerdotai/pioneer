@@ -6198,6 +6198,19 @@ impl MessageProcessor {
         let native_thread_id = cli_runtime_native_thread_id_for_event(&event);
         let event_label = cli_runtime_event_log_label(&event);
         let terminal_status = cli_runtime_turn_status_for_terminal_event(&event);
+        if terminal_delivery.is_some() && terminal_status.is_some() {
+            match self
+                .cli_terminal_projection_deferred(&turn_binding.turn_id)
+                .await
+            {
+                Ok(true) => return false,
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(turn_id = %turn_binding.turn_id, %error, "failed to check canonical terminal projection");
+                    return false;
+                }
+            }
+        }
         let native_owner = if let Some(native_turn_id) = native_turn_id {
             match self
                 .crud_store
@@ -7411,6 +7424,13 @@ impl MessageProcessor {
             !task_state.blocks_completion(),
             "attached tasks still require observation or action"
         );
+        // A projected final answer can arrive between selection and preparation.
+        // Fence the absence decision if we end up using the synthetic empty item.
+        let selection_watermark = self
+            .crud_store
+            .get_turn_event_projection_stream_state(&binding.turn_id)
+            .await?
+            .map_or(0, |row| row.projected_through_sequence);
         let mut final_item = self
             .crud_store
             .list_completed_agent_messages(binding.turn_id.as_str())
@@ -7472,16 +7492,10 @@ impl MessageProcessor {
                         && !crate::turn_mcp::native_tools::NativeToolFamily::Tasks
                             .is_launch_catalog(&tool.raw_tool_name)
                 }) {
-            Some(TurnItem::AgentMessage {
-                id: pioneer_crud::canonical_agent_id(
-                    'M',
-                    &format!("cli-empty-final:{}:{generation}", binding.turn_id),
-                ),
-                text: String::new(),
-                phase: pioneer_protocol::AgentMessagePhase::FinalAnswer,
-                markdown: None,
-                markdown_version: None,
-            })
+            Some(CrudStore::cli_empty_final_item(
+                &binding.turn_id,
+                generation,
+            ))
         } else {
             final_item
         };
@@ -7498,7 +7512,7 @@ impl MessageProcessor {
         };
         closing
             .correlation()
-            .scope(self.crud_store.prepare_turn_finalization(
+            .scope(self.crud_store.prepare_cli_turn_finalization(
                 &ItemCompletedNotification {
                     workspace_id: binding.workspace_id.clone(),
                     thread_id: binding.thread_id.clone(),
@@ -7506,7 +7520,8 @@ impl MessageProcessor {
                     item: final_item,
                 },
                 generation.max(1),
-                Some(task_state.snapshot.revision.as_str()),
+                task_state.snapshot.revision.as_str(),
+                selection_watermark,
                 now_timestamp_secs(),
             ))
             .await?;
@@ -8342,10 +8357,28 @@ impl MessageProcessor {
             .map(|at| if at <= now { now.saturating_add(2) } else { at }))
     }
 
+    async fn cli_terminal_projection_deferred(&self, turn_id: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .crud_store
+            .with_maintenance_access()
+            .get_turn_event_projection_stream_state(turn_id)
+            .await?
+            .is_some_and(|stream| {
+                stream.terminal_projection_pending
+                    || stream.health == pioneer_crud::TurnProjectionStreamHealth::Quarantined
+            }))
+    }
+
     async fn next_cli_binding_deadline_raw(
         &self,
         binding: &pioneer_crud::CliRuntimeTurnBindingRecord,
     ) -> anyhow::Result<Option<i64>> {
+        if self
+            .cli_terminal_projection_deferred(&binding.turn_id)
+            .await?
+        {
+            return Ok(None);
+        }
         let discovery = self.crud_store.with_maintenance_access();
         let mut next_ms = None::<i64>;
         let mut include = |at: i64| {
@@ -8939,6 +8972,14 @@ impl MessageProcessor {
         binding: pioneer_crud::CliRuntimeTurnBindingRecord,
         now_unix_ms: i64,
     ) -> anyhow::Result<Option<Arc<tokio::sync::Mutex<()>>>> {
+        // Restoration explicitly wakes CLI supervision. Preserve the saved event and its ACK
+        // obligation while the canonical stream cannot project another outcome.
+        if self
+            .cli_terminal_projection_deferred(&binding.turn_id)
+            .await?
+        {
+            return Ok(None);
+        }
         let Some(expected) = self
             .crud_store
             .cli_runtime_turn_terminal_control_guard(&binding)
