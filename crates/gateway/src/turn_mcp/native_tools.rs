@@ -181,6 +181,8 @@ impl NativeToolFamily {
 
     fn legacy_definitions(self, name: &str) -> impl Iterator<Item = &'static ToolSpec> {
         static TASK_OPTIONS: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        static PRE_ACP_TASK_CREATE: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        static PRE_ACP_TASK_UPDATE: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
         static TASK_CREATE: std::sync::OnceLock<[ToolSpec; 3]> = std::sync::OnceLock::new();
         static TASK_UPDATE: std::sync::OnceLock<[ToolSpec; 2]> = std::sync::OnceLock::new();
         static TASK_RESCHEDULE: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
@@ -193,8 +195,23 @@ impl NativeToolFamily {
                 .spec
                 .clone()
         };
+        // Task metadata includes TurnStartParams through composerWork. Its runtime
+        // enum is part of the schema fingerprint for every saved create/update.
+        let pre_acp = match (self, name) {
+            (Self::Tasks, "task_create") => Some(&PRE_ACP_TASK_CREATE),
+            (Self::Tasks, "task_update") => Some(&PRE_ACP_TASK_UPDATE),
+            _ => None,
+        }
+        .map(|slot| {
+            slot.get_or_init(|| {
+                let mut spec = current_spec();
+                spec.parameters["$defs"]["CLIAgentRuntimeKind"]["enum"] =
+                    serde_json::json!(["codex", "claude", "opencode"]);
+                spec
+            })
+        });
         let pre_subscription_spec = || {
-            let mut spec = current_spec();
+            let mut spec = pre_acp.cloned().unwrap_or_else(current_spec);
             crate::task_tools::restore_pre_subscription_catalog(&mut spec);
             spec
         };
@@ -246,7 +263,7 @@ impl NativeToolFamily {
             ],
             _ => [None, None, None],
         };
-        definitions.into_iter().flatten()
+        definitions.into_iter().flatten().chain(pre_acp)
     }
 
     pub(crate) fn timeout_ms(self, name: &str) -> u64 {

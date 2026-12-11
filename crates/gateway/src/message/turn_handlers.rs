@@ -7813,6 +7813,12 @@ impl MessageProcessor {
                 &mut input_mapping,
                 &security_snapshot,
             );
+            #[cfg(test)]
+            if matches!(&success_response, TurnStartSuccessResponse::DurableAgent { .. }) {
+                self.completed_history_preparation_barrier.wait_if_armed(
+                    "__cli_agent_before_context_proof__", &tokio_util::sync::CancellationToken::new(),
+                ).await;
+            }
             let execution_authorization_context = match self
                 .load_turn_execution_authorization_context(
                     outcome.started_notification.turn.id.as_str(),
@@ -8083,12 +8089,6 @@ impl MessageProcessor {
                     "failed to persist CLI elevated instructions: {error:#}"
                 ));
                 return;
-            }
-            #[cfg(test)]
-            if matches!(&success_response, TurnStartSuccessResponse::DurableAgent { .. }) {
-                self.completed_history_preparation_barrier.wait_if_armed(
-                    "__cli_agent_before_context_proof__", &tokio_util::sync::CancellationToken::new(),
-                ).await;
             }
             if bootstrap_provider_context
                 && let Err(error) = manager.close_session(&session_key).await

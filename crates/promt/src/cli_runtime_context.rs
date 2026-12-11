@@ -820,7 +820,7 @@ mod tests {
         assert!(
             plan.provider_instructions
                 .text
-                .contains("matching qualified callable actually exposed by the runtime catalog")
+                .contains("Look up the full callable name in this session's tool catalog")
         );
     }
 
@@ -901,7 +901,7 @@ mod tests {
             codex_plan
                 .provider_instructions
                 .text
-                .contains("current description and input schema exactly")
+                .contains("current description and input schema")
         );
         assert!(
             codex_plan

@@ -4679,7 +4679,7 @@ home_path = "~/.codex"
         let mut original_defaults = GatewayCliRuntimeSettings::default();
         original_defaults
             .instances
-            .retain(|instance| instance.id != "antigravity");
+            .retain(|instance| matches!(instance.id.as_str(), "codex" | "claude" | "opencode"));
         // The legacy settings GET derived its order from the instance map.
         original_defaults
             .instances
@@ -5562,7 +5562,7 @@ mod opencode_migration_tests {
         let mut defaults = super::GatewayCliRuntimeSettingsOverride::default_supported().unwrap();
         defaults
             .instances
-            .retain(|instance| !matches!(instance.id.as_str(), "opencode" | "antigravity"));
+            .retain(|instance| matches!(instance.id.as_str(), "codex" | "claude"));
         let make = || {
             toml::from_str::<super::GatewaySettings>(
                 "version = 1\n[secrets]\nbackend = \"keystore\"\n",
