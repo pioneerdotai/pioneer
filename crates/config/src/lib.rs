@@ -4434,7 +4434,7 @@ request_timeout_ms = 0
                 .expect("load config with multiple codex runtime instances");
         let instances = config.gateway.effective_cli_agent_runtime_instances();
 
-        assert_eq!(instances.len(), 8);
+        assert_eq!(instances.len(), 5 + pioneer_protocol::AcpAgent::all().len());
         assert_eq!(instances[4].id, "opencode");
         assert_eq!(instances[0].id, "codex_personal");
         assert_eq!(instances[0].display_name, "Codex Personal");
