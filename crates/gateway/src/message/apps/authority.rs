@@ -22,7 +22,8 @@ impl MessageProcessor {
         anyhow::ensure!(
             parent.kind == pioneer_protocol::PackageKind::App
                 && parent.enabled
-                && parent.execution_committed()
+                && (parent.execution_committed()
+                    || super::super::packages::validating_app_update(&parent))
                 && parent.workspace_id == scope.workspace_id,
             "host.revoked"
         );

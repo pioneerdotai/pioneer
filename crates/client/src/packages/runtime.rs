@@ -75,6 +75,38 @@ pub struct PluginPublication {
     /// or retry using the retained upload identity; never infer rollback.
     pub mutation_uncertain: bool,
 }
+/// Only admission refusals (or a confirmed rollback) prove a known
+/// outcome. A server-side writer may still commit after an internal error.
+fn package_refusal(error: &anyhow::Error) -> Option<&str> {
+    let crate::rpc::JsonRpcResponseError::Server { message, .. } =
+        crate::rpc::json_rpc_response_error(error)?
+    else {
+        return None;
+    };
+    matches!(
+        message.as_str(),
+        "apps.slug_conflict"
+            | "apps.package_rejected"
+            | "apps.in_use"
+            | "apps.install_busy"
+            | "apps.registry_update_required"
+            | "apps.previous_restored"
+            | "apps.registry_previous_restored"
+            | "apps.registry_installation_changed"
+            | "plugins.use_continue_or_remove"
+            | "plugins.confirm_changes"
+            | "plugins.fingerprint_changed"
+            | "plugins.no_pending_action"
+            | "plugins.invalid_request"
+            | "plugins.package_rejected"
+            | "plugins.staging_failed"
+            | "plugins.busy"
+            | "apps.invalid_request"
+            | "plugins.upload_unavailable_or_invalid_archive"
+    )
+    .then_some(message.as_str())
+}
+
 impl PluginPublication {
     /// Reduce the completed work's keyed outcome independently of catalog reads.
     fn settle_operation(
@@ -85,11 +117,18 @@ impl PluginPublication {
         catalog_read_succeeded: Option<bool>,
         retained_parents: &std::collections::BTreeSet<String>,
     ) {
-        let failed = result.as_ref().err().map(|error| format!("{error:#}"));
+        let refusal = result.as_ref().err().and_then(package_refusal);
+        let failed = result.as_ref().err().map(|error| {
+            refusal
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{error:#}"))
+        });
         if let Some(operation) = self.operations.get_mut(key) {
             operation.busy = false;
-            operation.uncertain =
-                mutation_dispatched && operation.result.is_none() && failed.is_some();
+            operation.uncertain = mutation_dispatched
+                && refusal.is_none()
+                && operation.result.is_none()
+                && failed.is_some();
             operation.error = failed.clone();
         }
         if let Ok(mut next) = result {
@@ -135,6 +174,9 @@ impl PluginPublication {
         self.operations.retain(|operation_key, operation| {
             operation.busy
                 || operation.uncertain
+                || (operation_key.starts_with("upload:")
+                    && operation.error.is_some()
+                    && !key.starts_with("upload:"))
                 || operation_key == key
                 || live_parents.contains(operation_key.as_str())
                 || retained_parents.contains(operation_key)
@@ -956,6 +998,7 @@ impl PackageClient<'_> {
             PluginIntent::SetEnabled { .. }
                 | PluginIntent::Mutate {
                     intent: PluginManagementIntent::Continue
+                        | PluginManagementIntent::CancelUpdate
                         | PluginManagementIntent::Retry { .. }
                         | PluginManagementIntent::Remove { .. },
                     ..
@@ -1426,6 +1469,10 @@ impl PackageClient<'_> {
                 &retained_parents,
             );
         }
+        if mutation_dispatched && !succeeded && owner.consumers.contains_key(&work.workspace) {
+            // Observe exactly once. Never automatically replay a timed-out write.
+            owner.refresh_requested.insert(work.workspace.clone());
+        }
         if observed {
             owner.reconcile_recovery_reads(&work.workspace);
         }
@@ -1528,10 +1575,13 @@ impl PackageClient<'_> {
                     PluginIntent::Install{upload_operation}=>{
                         anyhow::ensure!(preview_target(&core,&work.workspace,*upload_operation)?.package_kind()==Some(kind) && matches!(preview_target(&core,&work.workspace,*upload_operation)?,crate::package_delivery::operations::SkillUploadTarget::PluginPreview|crate::package_delivery::operations::SkillUploadTarget::PluginInstall|crate::package_delivery::operations::SkillUploadTarget::AppPreview),"plugin_install_preview_required");
                         let preview=core.confirm_plugin_upload(&work.workspace,*upload_operation,work.epoch)?;
+                        let previously_unknown = preview.mutation_uncertain;
                         let preview=preview.plugin_preview.ok_or_else(||anyhow::anyhow!("plugin_preview_required"))?;let upload_id=preview.upload_id;let preview=preview.package;
                         mutation_dispatched=true;
                         let result = crate::transport::ws::command_sender::packages_install(&bound,kind,PluginsInstallParams{workspace_id:work.workspace.clone(),upload_id,expected_fingerprint:preview.fingerprint});
-                        core.complete_plugin_upload_confirmation(&work.workspace,*upload_operation,work.epoch,result.is_ok());
+                        core.complete_plugin_upload_confirmation(&work.workspace,*upload_operation,work.epoch,result.is_ok(),result.as_ref().err().and_then(package_refusal).is_some());
+                        // A refusal of the retry cannot settle an earlier lost reply.
+                        if previously_unknown && result.is_err() {anyhow::bail!("package_outcome_unknown");}
                         let item=result?;
                         id=Some(item.id.clone());
                         mutation_result=Some(PluginsMutationResponse{plugin:Some(item),removed:false});
@@ -1539,10 +1589,13 @@ impl PackageClient<'_> {
                     PluginIntent::ApplyUpdate{upload_operation,confirm_changes}=>{
                         let target=preview_target(&core,&work.workspace,*upload_operation)?; anyhow::ensure!(target.package_kind()==Some(kind),"package_kind_mismatch"); let (plugin_id,expected_revision)=match target {crate::package_delivery::operations::SkillUploadTarget::PluginUpdatePreview{plugin_id,expected_revision}|crate::package_delivery::operations::SkillUploadTarget::AppUpdatePreview{app_id:plugin_id,expected_revision}=>(plugin_id,expected_revision),_=>anyhow::bail!("package_update_required")};
                         let preview=core.confirm_plugin_upload(&work.workspace,*upload_operation,work.epoch)?;
+                        let previously_unknown = preview.mutation_uncertain;
                         let preview=preview.plugin_update_preview.ok_or_else(||anyhow::anyhow!("plugin_preview_required"))?;let upload_id=preview.upload_id;let preview=preview.preview;
                         mutation_dispatched=true;
                         let result = crate::transport::ws::command_sender::packages_mutate(&bound,kind,PluginsMutateParams{workspace_id:work.workspace.clone(),plugin_id,expected_revision,intent:PluginManagementIntent::Update{upload_id,expected_fingerprint:preview.package.fingerprint,confirm_changes:*confirm_changes}});
-                        core.complete_plugin_upload_confirmation(&work.workspace,*upload_operation,work.epoch,result.is_ok());
+                        core.complete_plugin_upload_confirmation(&work.workspace,*upload_operation,work.epoch,result.is_ok(),result.as_ref().err().and_then(package_refusal).is_some());
+                        // A refusal of the retry cannot settle an earlier lost reply.
+                        if previously_unknown && result.is_err() {anyhow::bail!("package_outcome_unknown");}
                         mutation_result=Some(result?);
                     },
                     _=>{},
@@ -1649,6 +1702,61 @@ fn preview_target(
 pub(crate) mod tests {
     use super::*;
     use crate::core::ClientSubscriptionEvent;
+    #[test]
+    fn upload_refusals_survive_refresh_without_blocking_other_apps() {
+        let mut state = PluginPublication::default();
+        for (key, code) in [("upload:1", "apps.slug_conflict"), ("app", "apps.in_use")] {
+            state
+                .operations
+                .insert(key.into(), PluginOperationPublication::default());
+            state.settle_operation(
+                key,
+                Err(crate::rpc::JsonRpcResponseError::server(Some(-32000), code, None).into()),
+                true,
+                None,
+                &Default::default(),
+            );
+            assert!(!state.operations[key].uncertain);
+            assert_eq!(state.operations[key].error.as_deref(), Some(code));
+            assert!(!state.mutation_uncertain);
+        }
+        state.settle_operation(
+            "",
+            Ok(PluginPublication::default()),
+            false,
+            Some(true),
+            &Default::default(),
+        );
+        assert_eq!(
+            state.operations["upload:1"].error.as_deref(),
+            Some("apps.slug_conflict")
+        );
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn lost_reply_and_unclassified_internal_error_stay_uncertain() {
+        for error in [
+            anyhow::anyhow!("lost reply"),
+            crate::rpc::JsonRpcResponseError::server(Some(-32603), "apps.internal", None).into(),
+        ] {
+            let mut state = PluginPublication::default();
+            state
+                .operations
+                .insert("upload:1".into(), PluginOperationPublication::default());
+            state.settle_operation("upload:1", Err(error), true, None, &Default::default());
+            assert!(state.operations["upload:1"].uncertain);
+            state.settle_operation(
+                "",
+                Ok(PluginPublication::default()),
+                false,
+                Some(true),
+                &Default::default(),
+            );
+            assert!(state.operations["upload:1"].uncertain);
+        }
+    }
+
     // Shared test fixture only: exercise real native completion owners against
     // a live Plugins consumer without exposing private work or production hooks.
     pub(crate) fn watch_plugin_reads(core: &Arc<ClientCore>) -> (PluginDemand, impl Fn()) {

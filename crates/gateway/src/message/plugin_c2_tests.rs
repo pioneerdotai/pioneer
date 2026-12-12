@@ -1247,6 +1247,232 @@ async fn install_rpc_app(
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn prepared_app_update_cancel_and_legacy_recovery_keep_documents_and_respect_removal() {
+    let mut harness = setup_cli_runtime_security_harness(None).await;
+    let root = tempfile::tempdir().unwrap();
+    let app = install_rpc_app(&mut harness, root.path(), "rpc-recovery", false, true).await;
+    let workspace = harness.workspace_id.clone();
+    let store = harness.crud_store.clone();
+    let before = store
+        .find_package_installation(&app.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let package = std::path::Path::new(&before.package_path);
+    let next = package.with_file_name("package-next");
+    let document = std::path::Path::new(&before.data_path).join("only-copy");
+    std::fs::write(&document, "original").unwrap();
+    for (kind, phase, remove) in [
+        ("update", Some("prepared"), false),
+        ("update", Some("switching"), false),
+        ("update", Some("components"), false),
+        ("rollback_registry", Some("validating"), false),
+        ("rollback_registry", None, false),
+        ("rollback_registry", None, true),
+    ] {
+        let current = store
+            .find_package_installation(&app.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let links = store.list_plugin_components(&app.id).await.unwrap();
+        let journal = serde_json::to_vec(&links).unwrap();
+        std::fs::write(
+            package.with_file_name("registry-previous-components.json"),
+            &journal,
+        )
+        .unwrap();
+        std::fs::create_dir(&next).unwrap();
+        let mut action = json!({
+            "kind":kind, "children":[], "purge_data":false, "retain_after_rollback":remove,
+            "target_fingerprint":"f".repeat(64),
+            "registry_previous":{"fingerprint":before.package_fingerprint, "upload_id":before.source_upload_id,
+                "links_sha256":hex::encode(Sha256::digest(&journal))}
+        });
+        if let Some(phase) = phase {
+            action["update_phase"] = json!(phase);
+        }
+        if phase == Some("switching") {
+            std::fs::rename(package, package.with_file_name("package-backup")).unwrap();
+        }
+        if matches!(phase, Some("components" | "validating")) {
+            let backup = package.with_file_name("data-before-update");
+            std::fs::create_dir(&backup).unwrap();
+            std::fs::copy(&document, backup.join("only-copy")).unwrap();
+            std::fs::write(&document, "candidate").unwrap();
+        }
+        if phase == Some("validating") {
+            action["update_failure"] = json!("apps.runtime_probe_failed");
+            std::fs::write(
+                package.with_file_name("registry-previous-components.json"),
+                "incomplete",
+            )
+            .unwrap();
+        }
+        store
+            .begin_plugin_mutation(
+                &workspace,
+                &app.id,
+                current.revision,
+                "updating",
+                true,
+                &action.to_string(),
+            )
+            .await
+            .unwrap();
+        store.interrupt_unfinished_plugins().await.unwrap();
+        if phase != Some("prepared") {
+            harness
+                .processor
+                .recover_app_update_staging()
+                .await
+                .unwrap();
+            harness
+                .processor
+                .recover_app_update_staging()
+                .await
+                .unwrap();
+        }
+        if phase == Some("components") {
+            for _ in 0..2 {
+                let observed = store
+                    .find_package_installation(&app.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                harness
+                    .processor
+                    .recover_crashed_activation(&observed)
+                    .await
+                    .unwrap();
+            }
+        }
+        if matches!(phase, Some("prepared" | "validating")) || remove {
+            let pending = store
+                .find_package_installation(&app.id)
+                .await
+                .unwrap()
+                .unwrap();
+            if phase == Some("prepared") {
+                // A different App is still installable. An overlapping manual
+                // update may not consume the pending App's journal or upload.
+                let other =
+                    install_rpc_app(&mut harness, root.path(), "rpc-independent", false, true)
+                        .await;
+                assert_eq!(other.state, "installed");
+                let upload = create_finalized_archive_upload_with_purpose(
+                    &harness.processor,
+                    &mut harness.rx,
+                    harness.connection_id,
+                    &workspace,
+                    build_test_directory_archive(&root.path().join("rpc-recovery")),
+                    "rpc-recovery.tar.gz".into(),
+                    "rpc-recovery",
+                    pioneer_protocol::SkillUploadPurpose::App,
+                )
+                .await;
+                let id = pioneer_protocol::generate_id(21);
+                harness
+                    .processor
+                    .process_request_for_connection(
+                        harness.connection_id,
+                        &json!({
+                            "jsonrpc":"2.0","id":id,"method":methods::APPS_PREVIEW,
+                            "params":{"workspace_id":workspace, "upload_id":upload,
+                                "target":{"app_id":app.id, "expected_revision":pending.revision}}
+                        })
+                        .to_string(),
+                    )
+                    .await;
+                assert_eq!(
+                    recv_error_by_id(&mut harness.rx, &id).await.error.message,
+                    "plugins.use_continue_or_remove"
+                );
+                assert_eq!(
+                    store
+                        .find_package_installation(&app.id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .pending_json,
+                    pending.pending_json
+                );
+            }
+            if phase == Some("validating") {
+                let id = pioneer_protocol::generate_id(21);
+                harness.processor.process_request_for_connection(harness.connection_id, &json!({
+                    "jsonrpc":"2.0","id":id,"method":methods::APPS_CONTINUE,
+                    "params":{"workspace_id":workspace, "app_id":app.id, "expected_revision":pending.revision}
+                }).to_string()).await;
+                let _ = recv_jsonrpc_payload_by_id(&mut harness.rx, &id).await;
+                let details: pioneer_protocol::AppItem = serde_json::from_value(
+                    app_rpc(
+                        &mut harness,
+                        methods::APPS_DETAILS,
+                        json!({"workspace_id":workspace,"app_id":app.id}),
+                    )
+                    .await,
+                )
+                .unwrap();
+                assert_eq!(details.state, "interrupted");
+                assert!(
+                    details
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == "app_update_failure"
+                            && d.message == "apps.runtime_probe_failed")
+                );
+                assert!(
+                    details
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == "app_recovery_failure")
+                );
+                std::fs::write(
+                    package.with_file_name("registry-previous-components.json"),
+                    &journal,
+                )
+                .unwrap();
+            }
+            let pending = store
+                .find_package_installation(&app.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(pending.pending_json.is_some());
+            app_rpc(
+                &mut harness,
+                methods::APPS_CONTINUE,
+                json!({
+                    "workspace_id":workspace, "app_id":app.id, "expected_revision":pending.revision,
+                    "cancel_update":kind == "update"
+                }),
+            )
+            .await;
+        }
+        let settled = store
+            .find_package_installation(&app.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&document).unwrap(), "original");
+        assert!(!next.exists());
+        if remove {
+            let result: serde_json::Value =
+                serde_json::from_str(settled.pending_json.as_deref().unwrap()).unwrap();
+            assert_eq!(result["kind"], "retained");
+            assert!(!package.exists());
+        } else {
+            assert_eq!(settled.state, "installed");
+            assert!(settled.pending_json.is_none());
+            assert_eq!(settled.package_fingerprint, before.package_fingerprint);
+            assert_eq!(store.list_plugin_components(&app.id).await.unwrap(), links);
+            assert!(package.is_dir());
+        }
+    }
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn app_rpc_install_read_selection_and_damaged_inventory_removal() {
     let mut harness = setup_cli_runtime_security_harness(None).await;
     let root = unique_temp_dir("app-rpc-correction");
@@ -2735,6 +2961,8 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
         Arc::new(GatewaySecrets::new(secrets.clone())),
     )
     .await;
+    // This signed package fixture exercises the real update owner without a VM.
+    *harness.processor.app_runtime.update_probe.lock().unwrap() = Some(|_| Ok(()));
     let fixture = tempfile::tempdir().unwrap();
     let mut releases = Vec::new();
     let key = Ed25519KeyPair::from_seed_unchecked(&[72; 32]).unwrap();
@@ -4412,6 +4640,35 @@ async fn app_marketplace_sheets_preserves_installation_and_rejects_unverified_re
     );
     assert_eq!(recovered_manual.app_registry_origin_json, None);
     assert_eq!(std::fs::read_to_string(&data).unwrap(), "manual document");
+
+    // A process may migrate its storage before failing HTTP readiness.
+    *harness.processor.app_runtime.update_probe.lock().unwrap() = Some(|root| {
+        std::fs::write(root.join("manual-document.txt"), "migrated")?;
+        std::fs::write(root.join("candidate-only"), "new schema")?;
+        anyhow::bail!("apps.runtime_probe_failed")
+    });
+    let failed = confirmed_manual_update_error(
+        &mut harness,
+        &workspace,
+        &manual.id,
+        recovered_manual.revision,
+        releases[1].3.clone(),
+    )
+    .await;
+    assert_eq!(failed.error.message, "apps.previous_restored");
+    *harness.processor.app_runtime.update_probe.lock().unwrap() = Some(|_| Ok(()));
+    let recovered_manual = store
+        .find_package_installation(&manual.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered_manual.state, "installed");
+    assert_eq!(
+        recovered_manual.package_fingerprint,
+        parent.package_fingerprint
+    );
+    assert_eq!(std::fs::read_to_string(&data).unwrap(), "manual document");
+    assert!(!data.with_file_name("candidate-only").exists());
 
     let original_sheets = store
         .list_plugin_components(&manual.id)

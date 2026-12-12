@@ -1,6 +1,7 @@
 //! Completion ownership for one entry in the existing CLI session registry.
 use super::{
-    CLIAgentRuntimeSession, CLIAgentRuntimeSessionLifecycle, log_session_lifecycle_failure,
+    CLIAgentRuntimeSession, CLIAgentRuntimeSessionKey, CLIAgentRuntimeSessionLifecycle,
+    log_session_lifecycle_failure,
 };
 use crate::cli_runtime::session_instance::CliSessionInstanceId;
 use anyhow::{Result, anyhow, bail};
@@ -417,6 +418,18 @@ impl CliSessionStopOwner {
     pub(crate) fn instance(&self) -> &CliSessionInstanceId {
         &self.0.instance
     }
+    pub(crate) fn conflicts_with_stop<'a>(
+        &self,
+        captured: &[Self],
+        bindings: impl IntoIterator<Item = (&'a CLIAgentRuntimeSessionKey, &'a str)>,
+    ) -> bool {
+        captured
+            .iter()
+            .any(|prior| prior.instance() == self.instance())
+            || bindings
+                .into_iter()
+                .any(|(key, turn)| self.instance().key() == key && self.owns_turn(turn))
+    }
     pub(crate) fn owns_turn(&self, turn: &str) -> bool {
         self.0
             .admitted_turns
@@ -429,9 +442,7 @@ impl CliSessionStopOwner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli_runtime::manager::{
-        CLIAgentRuntimeSessionKey, NoopCLIAgentRuntimeSessionLifecycle,
-    };
+    use crate::cli_runtime::manager::NoopCLIAgentRuntimeSessionLifecycle;
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::Notify;
 
@@ -469,6 +480,22 @@ mod tests {
             .unwrap(),
         )
     }
+    #[test]
+    fn continuation_reuse_only_conflicts_with_an_owned_turn_or_captured_generation() {
+        let previous = CliSessionStopOwner(owner());
+        previous.0.admit_turn("old").unwrap();
+        let key = previous.instance().key();
+        let next = CliSessionStopOwner(CliSessionOwner::new(
+            CliSessionInstanceId::unmanaged_for_test(key.clone(), 2).unwrap(),
+        ));
+        next.0.admit_turn("unrelated").unwrap();
+        let captured = std::slice::from_ref(&previous);
+        assert!(previous.conflicts_with_stop(captured, []));
+        assert!(!next.conflicts_with_stop(captured, [(key, "old")]));
+        next.0.admit_turn("old").unwrap();
+        assert!(next.conflicts_with_stop(captured, [(key, "old")]));
+    }
+
     fn native(release: Arc<Notify>) -> Arc<Native> {
         Arc::new(Native {
             worker: Mutex::new(Some(tokio::spawn(async move {

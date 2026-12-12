@@ -4491,10 +4491,12 @@ pub fn plugins_mutate<T: JsonRpcRequestTransport>(
             },
             RPC_REQUEST_TIMEOUT,
         ),
+        PluginManagementIntent::CancelUpdate => anyhow::bail!("apps.only"),
         PluginManagementIntent::Continue => send_json_rpc_request_typed(
             transport,
             methods::PLUGINS_CONTINUE,
             &PluginsContinueParams {
+                cancel_update: false,
                 workspace_id,
                 plugin_id,
                 expected_revision,
@@ -4671,7 +4673,7 @@ pub fn packages_mutate<T: JsonRpcRequestTransport>(
                 expected_fingerprint,
                 confirm_changes,
             },
-            RPC_REQUEST_TIMEOUT,
+            pioneer_protocol::APPS_CATALOG_INSTALL_TIMEOUT,
         )?,
         PluginManagementIntent::Remove { purge_data } => send_json_rpc_request_typed(
             transport,
@@ -4682,7 +4684,7 @@ pub fn packages_mutate<T: JsonRpcRequestTransport>(
                 expected_revision,
                 purge_data,
             },
-            RPC_REQUEST_TIMEOUT,
+            pioneer_protocol::APPS_CATALOG_INSTALL_TIMEOUT,
         )?,
         PluginManagementIntent::Retry {
             components,
@@ -4697,18 +4699,21 @@ pub fn packages_mutate<T: JsonRpcRequestTransport>(
                 components: (!components.is_empty()).then_some(components),
                 restore_removed,
             },
-            RPC_REQUEST_TIMEOUT,
+            pioneer_protocol::APPS_CATALOG_INSTALL_TIMEOUT,
         )?,
-        PluginManagementIntent::Continue => send_json_rpc_request_typed(
-            transport,
-            methods::APPS_CONTINUE,
-            &AppsContinueParams {
-                workspace_id,
-                app_id,
-                expected_revision,
-            },
-            RPC_REQUEST_TIMEOUT,
-        )?,
+        action @ (PluginManagementIntent::Continue | PluginManagementIntent::CancelUpdate) => {
+            send_json_rpc_request_typed(
+                transport,
+                methods::APPS_CONTINUE,
+                &AppsContinueParams {
+                    cancel_update: matches!(action, PluginManagementIntent::CancelUpdate),
+                    workspace_id,
+                    app_id,
+                    expected_revision,
+                },
+                pioneer_protocol::APPS_CATALOG_INSTALL_TIMEOUT,
+            )?
+        }
     };
     Ok(PluginsMutationResponse {
         plugin: r.app.map(AppItem::into_package),

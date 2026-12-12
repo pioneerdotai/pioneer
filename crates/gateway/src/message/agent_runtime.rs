@@ -10557,7 +10557,7 @@ impl MessageProcessor {
 
         let mut cli_turns = std::collections::BTreeSet::new();
         let mut cli_owners = Vec::new();
-        let mut cli_keys = std::collections::HashSet::new();
+        let mut cli_bindings = std::collections::HashSet::new();
         if completion_deadline.is_some() {
             let mut turns = targets
                 .iter()
@@ -10591,7 +10591,7 @@ impl MessageProcessor {
                         binding.runtime_id,
                         binding.continuation_thread_id,
                     )?;
-                    cli_keys.insert(key.clone());
+                    cli_bindings.insert((key.clone(), turn_id.clone()));
                     let manager = self
                         .cli_runtime_manager
                         .as_ref()
@@ -10813,7 +10813,13 @@ impl MessageProcessor {
                     !manager
                         .stop_inventory(&execution.workspace_id)
                         .iter()
-                        .any(|owner| cli_keys.contains(owner.instance().key())),
+                        // The same continuation can already run an unrelated Turn in
+                        // another generation. Drain captured instances, and reject a new
+                        // publication only if it actually owns a fenced Turn.
+                        .any(|owner| owner.conflicts_with_stop(
+                            &cli_owners,
+                            cli_bindings.iter().map(|(key, turn)| (key, turn.as_str()))
+                        )),
                     "CLI graph publication changed during stop; retry required"
                 );
             }
@@ -10862,7 +10868,7 @@ impl MessageProcessor {
                 !manager
                     .stop_inventory(&binding.workspace_id)
                     .iter()
-                    .any(|owner| owner.instance().key() == &key),
+                    .any(|owner| owner.conflicts_with_stop(&owners, [(&key, turn.id.as_str())])),
                 "CLI fallback publication changed during stop"
             );
             return Ok(());

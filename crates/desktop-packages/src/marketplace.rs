@@ -38,6 +38,10 @@ pub(super) struct Marketplace {
     changes: HashMap<String, Task<()>>,
     pub(super) refresh_queued: bool,
     pub(super) catalog_failed: bool,
+    pub(super) submitted_updates: HashMap<String, (u64, i64, PluginIntent)>,
+    pub(super) choose_after_repair: Option<(String, u64)>,
+    pub(super) diagnostics: Option<String>,
+    pub(super) waiting: HashMap<String, (Option<u64>, Task<()>)>,
     pub(super) errors: HashMap<String, String>,
 }
 
@@ -45,6 +49,41 @@ impl Marketplace {
     pub(super) fn select_tab(&mut self, store: bool) {
         self.visible = store;
         self.tab_selected = true;
+    }
+}
+
+enum WaitingUpdate {
+    Store(AppsCatalogInstallParams),
+    Local {
+        generation: u64,
+        intent: PluginIntent,
+    },
+}
+
+fn is_agent_wait(error: &anyhow::Error) -> bool {
+    matches!(
+        pioneer_client::rpc::json_rpc_response_error(error),
+        Some(pioneer_client::rpc::JsonRpcResponseError::Server { message, .. }) if message == "apps.in_use"
+    )
+}
+
+// An outstanding update is the only reason for this timer. An RPC failure
+// ends the wait, and only an explicit idle response permits another write.
+async fn wait_until_idle<Probe, Timer>(
+    mut probe: impl FnMut() -> Probe,
+    mut timer: impl FnMut(std::time::Duration) -> Timer,
+) -> anyhow::Result<()>
+where
+    Probe: std::future::Future<Output = anyhow::Result<bool>>,
+    Timer: std::future::Future<Output = ()>,
+{
+    let mut delay = 1;
+    loop {
+        timer(std::time::Duration::from_secs(delay)).await;
+        if !probe().await? {
+            return Ok(());
+        }
+        delay = (delay * 2).min(10);
     }
 }
 
@@ -166,9 +205,171 @@ impl PackageCatalogView {
         cx.notify();
     }
 
-    fn change_marketplace_app(&mut self, params: AppsCatalogInstallParams, cx: &mut Context<Self>) {
+    // Only a confirmed admission refusal can schedule a retry. Retain the exact
+    // update the user authorized, never another release or a newer upload.
+    pub(super) fn sync_agent_waits(&mut self, cx: &mut Context<Self>) {
+        if self.marketplace.submitted_updates.is_empty() {
+            return;
+        }
+        let mut waits = Vec::new();
+        self.marketplace
+            .submitted_updates
+            .retain(|id, (generation, revision, intent)| {
+                let Some(op) = self
+                    .input
+                    .operations
+                    .get(id)
+                    .filter(|op| op.generation == *generation)
+                else {
+                    return false;
+                };
+                if op.busy {
+                    return true;
+                }
+                if !op.uncertain
+                    && op.result.is_none()
+                    && op.error.as_deref() == Some("apps.in_use")
+                {
+                    waits.push((
+                        AppPreviewTarget {
+                            app_id: id.clone(),
+                            expected_revision: *revision,
+                        },
+                        WaitingUpdate::Local {
+                            generation: *generation,
+                            intent: intent.clone(),
+                        },
+                    ));
+                }
+                false
+            });
+        for (target, update) in waits {
+            self.wait_for_agents(target, update, cx);
+        }
+    }
+
+    fn wait_for_agents(
+        &mut self,
+        target: AppPreviewTarget,
+        update: WaitingUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
+        let client = self.client.clone();
+        let origin = client.plugin_command_origin();
+        let executor = cx.background_executor().clone();
+        let upload = match &update {
+            WaitingUpdate::Local {
+                intent:
+                    PluginIntent::ApplyUpdate {
+                        upload_operation, ..
+                    },
+                ..
+            } => Some(*upload_operation),
+            _ => None,
+        };
+        let id = target.app_id.clone();
+        let task = cx.spawn(async move |view, cx| {
+            let result = wait_until_idle(
+                || {
+                    let reader = client.clone();
+                    let scope = workspace.clone();
+                    let request = target.clone();
+                    let epoch = origin.clone();
+                    executor.spawn(async move {
+                        anyhow::ensure!(
+                            reader.navigation_snapshot().workspace_id() == Some(&scope),
+                            "app_catalog_stale"
+                        );
+                        reader.app_has_active_agents(&epoch, &scope, &request)
+                    })
+                },
+                |delay| executor.timer(delay),
+            )
+            .await;
+            let _ = view.update(cx, |view, cx| {
+                view.marketplace.waiting.remove(&target.app_id);
+                cx.notify();
+                if view.workspace.as_ref() != Some(&workspace)
+                    || (view.kind != pioneer_client::plugins::PackageKind::App
+                        && matches!(&update, WaitingUpdate::Local { .. }))
+                    || client.navigation_snapshot().workspace_id() != Some(&workspace)
+                    || client.plugin_command_origin() != origin
+                    || !client.plugins_management_allowed(&workspace)
+                {
+                    return;
+                }
+                view.resume_update(target, update, result, cx);
+            });
+        });
+        self.marketplace.waiting.insert(id, (upload, task));
+        cx.notify();
+    }
+
+    fn resume_update(
+        &mut self,
+        target: AppPreviewTarget,
+        update: WaitingUpdate,
+        result: anyhow::Result<()>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = result {
+            match &update {
+                WaitingUpdate::Store(params) => {
+                    self.marketplace
+                        .errors
+                        .insert(params.slug.clone(), error_label(&error));
+                }
+                WaitingUpdate::Local { .. } if self.selected.as_ref() == Some(&target.app_id) => {
+                    self.set_presentation_error(Some(t!("marketplace.changed").to_string()));
+                }
+                _ => {}
+            }
+            if self.kind == pioneer_client::plugins::PackageKind::App {
+                self.refresh(cx);
+            }
+            self.invalidate_marketplace(cx);
+            return;
+        }
+        match update {
+            WaitingUpdate::Store(params) => self.change_marketplace_app(params, cx),
+            WaitingUpdate::Local { generation, intent } => {
+                if !self.input.operations.get(&target.app_id).is_some_and(|op| {
+                    op.generation == generation
+                        && !op.busy
+                        && !op.uncertain
+                        && op.error.as_deref() == Some("apps.in_use")
+                }) {
+                    return;
+                }
+                if let PluginIntent::ApplyUpdate {upload_operation,..} = &intent
+                            && !self.upload.read(cx).publication().is_some_and(|p| {
+                                p.operation_id == *upload_operation
+                                && !p.mutation_uncertain
+                                && p.plugin_update_preview.is_some()
+                                && matches!(&p.target, SkillUploadTarget::AppUpdatePreview {app_id, expected_revision}
+                                    if app_id == &target.app_id && *expected_revision == target.expected_revision)
+                            }) {
+                            return;
+                        }
+                self.send_intent(intent, cx);
+            }
+        }
+    }
+
+    pub(super) fn change_marketplace_app(
+        &mut self,
+        params: AppsCatalogInstallParams,
+        cx: &mut Context<Self>,
+    ) {
         let slug = params.slug.clone();
         if self.marketplace.changes.contains_key(&slug)
+            || params
+                .target
+                .as_ref()
+                .is_some_and(|t| self.marketplace.waiting.contains_key(&t.app_id))
             || !self.connected()
             || !self.client.plugins_management_allowed(&params.workspace_id)
         {
@@ -218,6 +419,13 @@ impl PackageCatalogView {
                         update_available: false,
                         partial: app.status == "partial",
                     };
+                }
+                if let Err(error) = &result
+                    && let Some(target) = params.target.clone()
+                    && is_agent_wait(error)
+                {
+                    view.wait_for_agents(target, WaitingUpdate::Store(params), cx);
+                    return;
                 }
                 let error = match result {
                     Ok(app)
@@ -567,7 +775,6 @@ impl PackageCatalogView {
             .workspace
             .as_deref()
             .is_some_and(|workspace| self.client.plugins_management_allowed(workspace));
-        let pending = self.marketplace.changes.contains_key(&app.slug);
         let (open, action) = match &app.installation {
             AppCatalogInstallation::Available
             | AppCatalogInstallation::Retained { .. }
@@ -580,6 +787,9 @@ impl PackageCatalogView {
             } => (Some(target), update_available.then_some("plugins.update")),
             AppCatalogInstallation::Unavailable => (None, None),
         };
+        let waiting =
+            open.is_some_and(|target| self.marketplace.waiting.contains_key(&target.app_id));
+        let pending = waiting || self.marketplace.changes.contains_key(&app.slug);
         let action = action.filter(|_| app.compatible && manage);
         let partial = action.is_none()
             && matches!(
@@ -767,7 +977,17 @@ impl PackageCatalogView {
                         .disabled(true)
                         .bg(cx.theme().tokens.button_primary)
                         .text_color(foreground)
-                        .accessibility_label(t!("marketplace.working").to_string())
+                        .accessibility_label(
+                            t!(if waiting {
+                                "apps.waiting"
+                            } else {
+                                "marketplace.working"
+                            })
+                            .to_string(),
+                        )
+                        .when(waiting, |button| {
+                            button.tooltip(t!("apps.waiting").to_string())
+                        })
                         .child(
                             div()
                                 .relative()
@@ -808,5 +1028,56 @@ impl PackageCatalogView {
             )
             .when(has_actions, |cell| cell.child(actions))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_agent_wait, wait_until_idle};
+    use gpui_kit::TestAppContext;
+    use pioneer_client::rpc::JsonRpcResponseError;
+
+    #[::core::prelude::v1::test]
+    fn only_a_confirmed_agent_refusal_waits() {
+        assert!(is_agent_wait(
+            &JsonRpcResponseError::server(Some(-32000), "apps.in_use", None).into()
+        ));
+        assert!(!is_agent_wait(
+            &JsonRpcResponseError::server(Some(-32000), "apps.install_busy", None).into()
+        ));
+        assert!(!is_agent_wait(
+            &JsonRpcResponseError::transport("apps.in_use").into()
+        ));
+    }
+
+    #[gpui_kit::test]
+    async fn agent_wait_has_no_attempt_limit_and_stops_at_first_idle(_cx: &mut TestAppContext) {
+        let mut checks = 0;
+        let mut delays = Vec::new();
+        wait_until_idle(
+            || {
+                checks += 1;
+                std::future::ready(Ok(checks <= 100))
+            },
+            |delay| {
+                delays.push(delay.as_secs());
+                std::future::ready(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(checks, 101);
+        assert_eq!(&delays[..5], &[1, 2, 4, 8, 10]);
+        assert!(delays[5..].iter().all(|seconds| *seconds == 10));
+        let mut replies = [Ok(true), Err(anyhow::anyhow!("stale revision")), Ok(false)].into_iter();
+        assert!(
+            wait_until_idle(
+                || std::future::ready(replies.next().unwrap()),
+                |_| std::future::ready(()),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(replies.len(), 1);
     }
 }

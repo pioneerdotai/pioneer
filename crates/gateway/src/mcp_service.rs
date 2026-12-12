@@ -104,6 +104,7 @@ pub(crate) struct McpServiceInner {
     snapshot_version: Arc<AtomicU64>,
     runtime_generation_counter: AtomicU64,
     runtime_generations: Mutex<HashMap<String, u64>>,
+    startup_status: tokio::sync::watch::Sender<()>,
     catalog_publication: tokio::sync::watch::Sender<()>,
     cli_task_mutation_caches:
         Mutex<HashMap<String, std::sync::Weak<crate::task_tools::TaskToolMutationCache>>>,
@@ -510,6 +511,7 @@ impl McpService {
                 snapshot_version,
                 runtime_generation_counter: AtomicU64::new(runtime_generation_seed()),
                 runtime_generations: Mutex::new(HashMap::new()),
+                startup_status: tokio::sync::watch::Sender::new(()),
                 catalog_publication: tokio::sync::watch::Sender::new(()),
                 cli_task_mutation_caches: Mutex::new(HashMap::new()),
                 active_invocation_counter: AtomicU64::new(0),
@@ -862,6 +864,98 @@ impl McpService {
         )
         .await
     }
+    /// Confirm the new actor, never a previous generation's saved tool list.
+    /// A deferred OAuth change must not synchronize external credentials before
+    /// commit. Local processes and App-hosted HTTP use the normal actor owner.
+    pub(crate) async fn verify_app_update_mcp(
+        &self,
+        guard: &crate::message::packages::PluginMutationGuard,
+        deferred: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let parent = guard.parent();
+        let store = self.runtime_store();
+        for link in store.list_plugin_components(&parent.id).await? {
+            let Some(id) = link
+                .mcp_installation_id
+                .filter(|_| link.status == "installed")
+            else {
+                continue;
+            };
+            let _native = self
+                .installation_lifecycle_guard("workspace", &parent.workspace_id, &link.member_key)
+                .await;
+            let row = store
+                .find_mcp_server_installation_by_id("workspace", &parent.workspace_id, &id)
+                .await?
+                .context("apps.mcp_probe_failed")?;
+            anyhow::ensure!(row.name == link.member_key, "apps.mcp_probe_failed");
+            if !row.enabled {
+                continue;
+            }
+            let installation = installation_from_record(&row)?;
+            let external = !installation.is_pioneer()
+                && matches!(
+                    installation.transport,
+                    McpTransportConfig::StreamableHttp { .. }
+                );
+            if external && (deferred || !installation.required) {
+                continue;
+            }
+            if deferred {
+                let fingerprint = self
+                    .effective_secret_fingerprint_for_row(&row)
+                    .map_err(|_| anyhow::anyhow!("apps.mcp_probe_failed"))?;
+                self.stop_admitted_installation(&row).await?;
+                self.start_task(row.clone(), fingerprint, store, Some(guard))
+                    .await?;
+            }
+            let mut changes = self.inner.startup_status.subscribe();
+            let generation = self
+                .inner
+                .runtime_generations
+                .lock()
+                .await
+                .get(&id)
+                .copied()
+                .context("apps.mcp_probe_failed")?;
+            let finished = self
+                .inner
+                .tasks
+                .lock()
+                .await
+                .get(&id)
+                .filter(|handle| {
+                    handle.fingerprint == row.fingerprint && handle.shutdown_tx.is_some()
+                })
+                .map(|handle| handle.completed.clone())
+                .context("apps.mcp_probe_failed")?;
+            loop {
+                let state = self
+                    .inner
+                    .snapshots
+                    .lock()
+                    .await
+                    .get(&id)
+                    .filter(|snapshot| {
+                        snapshot.fingerprint == row.fingerprint
+                            && snapshot.runtime_generation == generation
+                    })
+                    .map(|snapshot| snapshot.state);
+                anyhow::ensure!(!finished.is_cancelled(), "apps.mcp_probe_failed");
+                if app_mcp_started(state)? {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => anyhow::bail!("apps.mcp_probe_failed"),
+                    _ = finished.cancelled() => anyhow::bail!("apps.mcp_probe_failed"),
+                    result = changes.changed() => { result.context("apps.mcp_probe_failed")?; }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn plugin_start_available(
         &self,
         store: &CrudStore,
@@ -3153,6 +3247,7 @@ impl McpService {
             return;
         }
 
+        self.inner.startup_status.send_replace(());
         let snapshot_version = self.next_snapshot_version();
         let notification = McpServerStatusChangedNotification {
             workspace_id: row.scope_key.clone(),
@@ -4972,6 +5067,29 @@ fn protocol_scope_kind(scope_kind: DomainScopeKind) -> McpScopeKind {
     match scope_kind {
         DomainScopeKind::Workspace => McpScopeKind::Workspace,
         DomainScopeKind::User => McpScopeKind::User,
+    }
+}
+
+fn app_mcp_started(state: Option<DomainRuntimeState>) -> Result<bool> {
+    use DomainRuntimeState::*;
+    match state {
+        Some(Ready) => Ok(true),
+        None | Some(NotStarted | Starting | Restarting) => Ok(false),
+        Some(Disabled | Stopping | Stopped | Degraded | Failed | AuthRequired) => {
+            anyhow::bail!("apps.mcp_probe_failed")
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn app_update_waits_for_the_new_actor_and_rejects_an_mcp_startup_failure() {
+    use DomainRuntimeState::*;
+    assert!(!app_mcp_started(None).unwrap());
+    assert!(!app_mcp_started(Some(Starting)).unwrap());
+    assert!(app_mcp_started(Some(Ready)).unwrap());
+    for state in [Failed, AuthRequired, Degraded, Stopped] {
+        assert!(app_mcp_started(Some(state)).is_err());
     }
 }
 

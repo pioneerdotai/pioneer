@@ -243,6 +243,8 @@ impl PackageCatalogView {
             .map(|(_, id, child)| (Some(id.to_owned()), child.cloned()))
             .unwrap_or((None, None));
         if self.selected != selected || self.route_child != child {
+            self.marketplace.choose_after_repair = None;
+            self.marketplace.diagnostics = None;
             self.selected = selected;
             self.route_child = child;
             if let Some(child) = self.child_details.take() {
@@ -383,6 +385,34 @@ impl PackageCatalogView {
             self.select_plugin(None, cx);
             return;
         }
+        if let Some((id, generation)) = self.marketplace.choose_after_repair.clone() {
+            let operation = self
+                .input
+                .operations
+                .get(&id)
+                .filter(|o| o.generation == generation);
+            if !operation.is_some_and(|o| o.busy) {
+                self.marketplace.choose_after_repair = None;
+                if let Some(restored) = operation
+                    .filter(|o| !o.uncertain && o.error.is_none())
+                    .and_then(|o| o.result.as_ref())
+                    .and_then(|r| r.plugin.as_ref())
+                    .filter(|p| p.id == id && matches!(p.state.as_str(), "installed" | "retained"))
+                    && self
+                        .selected_plugin()
+                        .is_some_and(|p| p.id == id && p.revision == restored.revision)
+                {
+                    self.pick_source(
+                        SkillUploadTarget::AppUpdatePreview {
+                            app_id: id,
+                            expected_revision: restored.revision,
+                        },
+                        cx,
+                    );
+                }
+            }
+        }
+        self.sync_agent_waits(cx);
         self.sync_update_upload(cx);
         self.schedule_child_sync(cx);
         if changed {
@@ -399,6 +429,19 @@ impl PackageCatalogView {
             return;
         };
         let exact = matches!(&upload.target, SkillUploadTarget::PluginUpdatePreview { plugin_id, .. } | SkillUploadTarget::AppUpdatePreview {app_id:plugin_id,..} if plugin_id == parent);
+        if exact
+            && self.kind == pioneer_client::plugins::PackageKind::App
+            && self
+                .input
+                .operations
+                .get(parent)
+                .is_some_and(|o| !o.busy && (o.error.is_some() || o.uncertain))
+        {
+            // Keep the exact upload available on this App, but release the picker.
+            self.applying_update = None;
+            cx.notify();
+            return;
+        }
         // Only consumption of this exact preview acknowledges its Apply. A
         // selected parent's older result cannot establish this upload's outcome.
         if exact
@@ -566,6 +609,32 @@ impl PackageCatalogView {
                 }
                 _ => self.selected.clone(),
             };
+            let submitted = if self.kind == pioneer_client::plugins::PackageKind::App {
+                match &intent {
+                    PluginIntent::ApplyUpdate {
+                        upload_operation, ..
+                    } => self
+                        .upload
+                        .read(cx)
+                        .publication()
+                        .filter(|p| p.operation_id == *upload_operation && !p.mutation_uncertain)
+                        .and_then(|p| match &p.target {
+                            SkillUploadTarget::AppUpdatePreview {
+                                app_id,
+                                expected_revision,
+                            } => Some((app_id.clone(), *expected_revision, intent.clone())),
+                            _ => None,
+                        }),
+                    PluginIntent::Mutate {
+                        plugin_id,
+                        expected_revision,
+                        intent: pioneer_protocol::PluginManagementIntent::Continue,
+                    } => Some((plugin_id.clone(), *expected_revision, intent.clone())),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let transition = if let Some(id) = &parent {
                 self.client
                     .packages(self.kind)
@@ -584,10 +653,26 @@ impl PackageCatalogView {
                 .then(|| t!("plugins.change_failed").to_string()),
             );
             cx.notify();
-            if applying_update.is_some()
-                && transition.outcome() == pioneer_client::core::ClientTransitionOutcome::Changed
-            {
-                self.applying_update = applying_update;
+            if transition.outcome() == pioneer_client::core::ClientTransitionOutcome::Changed {
+                if let Some((id, revision, request)) = submitted
+                    && let Some(generation) =
+                        transition
+                            .changes()
+                            .publications()
+                            .iter()
+                            .find_map(|change| {
+                                let publication =
+                                    change.snapshot().payload::<PluginPublication>()?;
+                                Some(publication.operations.get(&id)?.generation)
+                            })
+                {
+                    self.marketplace
+                        .submitted_updates
+                        .insert(id, (generation, revision, request));
+                }
+                if applying_update.is_some() {
+                    self.applying_update = applying_update;
+                }
             }
             self.sync_publications(cx);
         }
@@ -671,6 +756,10 @@ impl PackageCatalogView {
     }
     pub(super) fn busy(&self, cx: &App) -> bool {
         !self.connected()
+            || self
+                .selected
+                .as_ref()
+                .is_some_and(|id| self.marketplace.waiting.contains_key(id))
             || self.operation().is_some_and(|o| {
                 o.busy
                     || (o.uncertain
@@ -685,11 +774,12 @@ impl PackageCatalogView {
                             }))
             })
             || self.upload.read(cx).active()
-            || self
-                .upload
-                .read(cx)
-                .publication()
-                .is_some_and(|p| p.mutation_uncertain)
+            || (self.kind != pioneer_client::plugins::PackageKind::App
+                && self
+                    .upload
+                    .read(cx)
+                    .publication()
+                    .is_some_and(|p| p.mutation_uncertain))
             || self.source_picker.is_some()
             || self.restore_confirmation.is_some()
             || self
@@ -701,14 +791,67 @@ impl PackageCatalogView {
         self.presentation_error = error.map(|error| (self.selected.clone(), error));
     }
 
-    pub(super) fn installation_error(&self, cx: &App) -> Option<String> {
+    pub(super) fn upload_visible(&self, upload: &SkillUploadPublication) -> bool {
+        match &upload.target {
+            SkillUploadTarget::AppPreview => self.selected.is_none(),
+            SkillUploadTarget::AppUpdatePreview { app_id, .. } => {
+                self.selected.as_ref() == Some(app_id)
+            }
+            _ => true,
+        }
+    }
+
+    pub(super) fn dismiss_upload(&mut self, operation: u64, cx: &mut Context<Self>) {
+        let Some(upload) = self.upload.read(cx).publication() else {
+            return;
+        };
+        if upload.operation_id != operation
+            || !self.upload_visible(upload)
+            || self.upload.read(cx).active()
+        {
+            return;
+        }
+        let key = match &upload.target {
+            SkillUploadTarget::AppUpdatePreview { app_id, .. } => app_id.clone(),
+            _ => format!("upload:{operation}"),
+        };
+        if self.input.operations.get(&key).is_some_and(|o| o.busy) {
+            return;
+        }
         if self
+            .marketplace
+            .waiting
+            .get(&key)
+            .is_some_and(|(id, _)| *id == Some(operation))
+        {
+            self.marketplace.waiting.remove(&key);
+        }
+        self.marketplace.submitted_updates.remove(&key);
+        self.applying_update = None;
+        self.upload.update(cx, |view, cx| view.clear(cx));
+        self.set_presentation_error(None);
+        self.refresh(cx);
+    }
+
+    pub(super) fn installation_error(&self, cx: &App) -> Option<String> {
+        if let Some(upload) = self
             .upload
             .read(cx)
             .publication()
-            .is_some_and(|p| p.mutation_uncertain)
+            .filter(|p| self.upload_visible(p))
         {
-            return Some(t!("plugins.uncertain").to_string());
+            if upload.mutation_uncertain {
+                return Some(t!("plugins.uncertain").to_string());
+            }
+            if matches!(upload.target, SkillUploadTarget::AppPreview)
+                && let Some(error) = self
+                    .input
+                    .operations
+                    .get(&format!("upload:{}", upload.operation_id))
+                    .and_then(|o| o.error.as_deref())
+            {
+                return Some(package_error_label(error));
+            }
         }
         self.presentation_error
             .as_ref()
@@ -720,12 +863,20 @@ impl PackageCatalogView {
                         Some(t!("plugins.uncertain").to_string())
                     } else {
                         o.error
-                            .as_ref()
-                            .map(|_| t!("plugins.change_failed").to_string())
+                            .as_deref()
+                            .filter(|code| *code != "apps.in_use")
+                            .map(package_error_label)
                     }
                 })
             })
-            .or_else(|| self.upload.read(cx).error())
+            .or_else(|| {
+                self.upload.read(cx).error().filter(|_| {
+                    self.upload
+                        .read(cx)
+                        .publication()
+                        .is_some_and(|p| self.upload_visible(p))
+                })
+            })
     }
 
     pub(super) fn begin_install(&mut self, cx: &mut Context<Self>) {
@@ -805,6 +956,11 @@ impl PackageCatalogView {
         publication: Option<Arc<SkillUploadPublication>>,
         cx: &mut Context<Self>,
     ) {
+        // Replacing a manual preview retires only its pending retry.
+        let current = publication.as_ref().map(|p| p.operation_id);
+        self.marketplace
+            .waiting
+            .retain(|_, (op, _)| op.is_none() || *op == current);
         if let Some(publication) =
             publication.filter(|publication| publication.state == SkillUploadState::Succeeded)
             && let Some(plugin) = &publication.plugin_result
@@ -813,6 +969,23 @@ impl PackageCatalogView {
         }
         cx.notify();
     }
+}
+
+fn package_error_label(code: &str) -> String {
+    t!(match code {
+        "apps.slug_conflict" => "apps.already_installed",
+        "apps.registry_update_required" => "apps.store_only",
+        "apps.install_busy" | "plugins.busy" => "marketplace.busy",
+        "plugins.use_continue_or_remove" => "plugins.repair_notice",
+        "apps.previous_restored" | "apps.registry_previous_restored" =>
+            "marketplace.previous_restored",
+        "apps.package_rejected"
+        | "plugins.package_rejected"
+        | "plugins.upload_unavailable_or_invalid_archive" => "marketplace.invalid_package",
+        "plugins.staging_failed" => "apps.staging_failed",
+        _ => "plugins.change_failed",
+    })
+    .to_string()
 }
 
 #[cfg(test)]

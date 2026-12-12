@@ -6,6 +6,9 @@
     "app_id": {
       "type": "string"
     },
+    "cancel_update": {
+      "type": "boolean"
+    },
     "expected_revision": {
       "type": "integer",
       "format": "int64"
