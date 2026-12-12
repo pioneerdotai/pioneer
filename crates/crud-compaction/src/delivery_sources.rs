@@ -208,16 +208,19 @@ pub async fn selected_delivery_events(
 ) -> anyhow::Result<Vec<DeliveredOutputRow>> {
     let prefix = pioneer_protocol::task_delivery_result_item_id("");
     let event_type = pioneer_protocol::constants::events::ITEM_COMPLETED;
+    // SeaQuery cannot express these correlated JSON input rows with
+    // per-turn OFFSET 0 barriers. Seek by the foreign key before sorting.
     let sql = r#"WITH quantum AS MATERIALIZED (
         SELECT e.id,e.turn_id,e.thread_id,e.sequence,e.event_type,r.revision AS selected_revision,
                r.capture_order AS selected_order
         FROM json_array_elements_text($1::text::json) ids(id)
         JOIN turn t ON t.id=ids.id AND t.thread_id=$2
         JOIN thread th ON th.id=t.thread_id AND th.workspace_id=$3
-        JOIN turn_event e ON e.turn_id=t.id AND e.thread_id=t.thread_id
-        JOIN compaction_event_revision r ON r.source_id=e.id AND r.turn_id=t.id AND r.present=1
-        WHERE t.id<=$4 AND NOT EXISTS (SELECT 1 FROM compaction_turn_creation c
-            WHERE c.turn_id=t.id AND c.sequence>$5)
+        CROSS JOIN LATERAL (SELECT id,turn_id,thread_id,sequence,event_type,created_at FROM turn_event
+        WHERE turn_id=t.id COLLATE "default" AND event_type=$11 OFFSET 0) e
+        CROSS JOIN LATERAL (SELECT source_id,turn_id,present,revision,capture_order,projection_revision,item_id FROM compaction_event_revision WHERE source_id=e.id LIMIT 1) r
+        WHERE e.thread_id=t.thread_id AND r.turn_id=t.id AND r.present=1 AND t.id<=$4 AND NOT EXISTS (SELECT 1 FROM compaction_turn_creation c
+            WHERE c.turn_id=t.id COLLATE "default" AND c.sequence>$5)
           AND ($6::timestamptz IS NULL OR (t.created_at<$6 AND e.created_at<$6))
           AND r.capture_order<=$7 AND e.event_type=$11
           AND (r.projection_revision IS DISTINCT FROM r.revision OR starts_with(r.item_id,$10))

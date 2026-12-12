@@ -6619,7 +6619,7 @@ impl TaskAgentExecutor {
                         candidate_capabilities,
                     );
                 catalog_binding
-                    .refresh_start_options_catalog(processor, candidate.turn_id.as_str())
+                    .prepare_start_options_catalog(processor, candidate.turn_id.as_str())
                     .await
                     .context("failed to project reviewer launch catalog")?;
                 let nickname = reviewer_spec

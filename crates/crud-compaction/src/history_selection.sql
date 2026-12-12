@@ -3,16 +3,20 @@
 -- The remaining mutable selectors belong to turns in the actual read range.
 -- The bounded publication query supplies its own turn, task and task_delivery
 -- candidate relations. Fetch linked parents/outputs by their real primary keys.
-WITH tail AS NOT MATERIALIZED (
-    SELECT t.* FROM turn t JOIN thread th ON th.id=t.thread_id AND th.workspace_id=$1
-    WHERE t.thread_id=w.thread AND t.id IS DISTINCT FROM w.excluded
-      AND (w.first IS NULL OR t.insertion_ordinal>=w.first)
-      AND (w.cutoff IS NULL OR t.created_at<w.cutoff)
+WITH tail AS MATERIALIZED (
+    SELECT t.id,t.created_at,t.turn_kind,t.send_mode,t.message_revision
+    FROM thread th CROSS JOIN LATERAL (
+     SELECT t.id,t.created_at,t.turn_kind,t.send_mode,t.message_revision FROM turn t
+     WHERE t.thread_id=w.thread
+       AND t.insertion_ordinal>=coalesce(w.first, '-9223372036854775808'::bigint)
+       AND t.id IS DISTINCT FROM w.excluded AND (w.cutoff IS NULL OR t.created_at<w.cutoff)
+     ORDER BY t.insertion_ordinal OFFSET 0
+    ) t WHERE NOT w.deliveries AND th.id=w.thread AND th.workspace_id=$1
 ), deliveries AS NOT MATERIALIZED (
     SELECT d.id,d.task_id,d.run_id,d.delivered_turn_id,d.created_at,d.status,
            a.created_at AS task_created_at,a.created_by_thread_id,a.created_by_turn_id
-    FROM {delivery_relation} JOIN public.turn t ON t.id=d.delivered_turn_id AND t.thread_id=w.thread
-    JOIN public.task a ON a.id=d.task_id AND a.workspace_id=$1
+    FROM {delivery_relation} CROSS JOIN LATERAL (SELECT id,created_at FROM public.turn WHERE id=d.delivered_turn_id AND thread_id=w.thread OFFSET 0) t
+    CROSS JOIN LATERAL (SELECT created_at,created_by_thread_id,created_by_turn_id FROM public.task WHERE id=d.task_id AND workspace_id=$1 OFFSET 0) a
     WHERE w.deliveries AND d.workspace_id=$1 AND d.target_thread_id=w.thread
       AND t.id IS DISTINCT FROM w.excluded AND (w.cutoff IS NULL OR t.created_at<w.cutoff)
       {delivery_bound}
@@ -24,7 +28,10 @@ SELECT 't'::text COLLATE "C" AS kind, t.id COLLATE "C" AS id,
 FROM tail t WHERE NOT w.deliveries AND w.expected <> 'null'::jsonb
 UNION ALL
 SELECT 'a', a.id, jsonb_build_array(a.created_by_turn_id)
-FROM tail t JOIN task a ON a.created_by_turn_id=t.id AND a.created_by_thread_id=w.thread
+FROM tail t CROSS JOIN LATERAL (
+     SELECT id,created_by_turn_id,workspace_id,created_at FROM task
+     WHERE workspace_id=$1 AND created_by_turn_id=t.id COLLATE "default" AND created_by_thread_id=w.thread OFFSET 0
+ ) a
 WHERE NOT w.deliveries AND a.workspace_id=$1 AND (w.cutoff IS NULL OR a.created_at<w.cutoff)
 UNION ALL
 SELECT 'r', r.id,jsonb_build_array(r.task_id)

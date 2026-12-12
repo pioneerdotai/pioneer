@@ -12,7 +12,7 @@ use crate::SOURCE_PAGE_BYTES;
 use HistoricalEventInputEvidenceRow as Event;
 use HistoricalReplayAliasRow as Alias;
 
-#[derive(Clone, Debug, PartialEq, Eq, FromQueryResult)]
+#[derive(Clone, Debug, PartialEq, Eq, FromQueryResult, serde::Deserialize)]
 pub struct CheckpointEdgesRow {
     pub id: String,
     pub proof_version: i64,

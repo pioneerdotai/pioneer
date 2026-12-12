@@ -617,6 +617,10 @@ fn turn_event_projection(
             )
             .filter(thread::Column::WorkspaceId.eq(workspace))
             .filter(turn::Column::ThreadId.eq(thread_id))
+            // Constrain the primary key as well as the foreign key. In a
+            // generic plan the join may otherwise visit the whole thread
+            // again on every page, even for an explicit list of 64 IDs.
+            .filter(turn::Column::Id.is_in(turns.iter().copied()))
             .filter(turn_event::Column::TurnId.is_in(turns.iter().copied())),
         id: turn_event::Column::Id,
         payload: turn_event::Column::Payload,

@@ -157,6 +157,21 @@ impl CompactionStore {
         crate::checkpoint_apply::compaction_checkpoint(&self.connection, id).await
     }
 
+    pub async fn compaction_publish_frozen_suffix(
+        &self,
+        workspace: &str,
+        owner: &str,
+        descriptor: &FrozenHistoryRef,
+        messages: &[FrozenMessageRef],
+        imports: &[(u64, PreparedFrozenImport)],
+        digest: &str,
+    ) -> Result<Option<FrozenReadHold>> {
+        crate::frozen_publication::publish(
+            self, workspace, owner, descriptor, messages, imports, digest,
+        )
+        .await
+    }
+
     pub async fn compaction_begin_frozen_history(
         &self,
         workspace: &str,
@@ -1040,6 +1055,25 @@ impl CompactionStore {
             .await
     }
 
+    pub async fn compaction_prepare_frozen_imports(
+        &self,
+        workspace: &str,
+        destination: &str,
+        delivery: &str,
+        acknowledgement: &SourceRef,
+        requests: &[DeliveryCheckpointImportSource],
+    ) -> Result<Vec<PreparedFrozenImport>> {
+        crate::accepted_import::compaction_prepare_frozen_imports(
+            self,
+            workspace,
+            destination,
+            delivery,
+            acknowledgement,
+            requests,
+        )
+        .await
+    }
+
     pub async fn compaction_prepare_frozen_import(
         &self,
         workspace: &str,
@@ -1083,6 +1117,23 @@ impl CompactionStore {
             sources,
             checkpoint_thread,
             checkpoint,
+        )
+        .await
+    }
+
+    pub async fn compaction_prepare_accepted_imports(
+        &self,
+        workspace: &str,
+        destination: &str,
+        turn: &str,
+        ordinals: &[u64],
+    ) -> Result<Vec<PreparedFrozenImport>> {
+        crate::accepted_import::compaction_prepare_accepted_imports(
+            self,
+            workspace,
+            destination,
+            turn,
+            ordinals,
         )
         .await
     }

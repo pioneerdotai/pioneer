@@ -1,5 +1,7 @@
 //! Permanent selected checkpoint evidence, prepared with the existing writer.
 //! Historical evidence is not a new consumer grant.
+mod published;
+
 use crate::checkpoint_topology::{CheckpointTopology, CheckpointTopologyRead, checkpoint_topology};
 use crate::frozen_import::{self, FrozenImportRecord};
 use crate::frozen_lifetime::FrozenReadHold;
@@ -1713,7 +1715,7 @@ mod tests {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointEdges {
     pub owner: String,
     pub workspace_id: String,
@@ -1740,7 +1742,7 @@ pub struct HistoricalSourceRef {
     pub source: SourceRef,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoricalReplayAlias {
     pub covered: HistoricalSourceRef,
     pub replay: HistoricalSourceRef,
@@ -1764,13 +1766,29 @@ pub async fn compaction_checkpoint_edges(
     };
     let (replay_aliases, event_input_evidence) =
         checkpoint_projection_metadata(store, &row, &ownership).await?;
-    Ok(Some(CheckpointEdges {
+    let fmt = u32::try_from(row.format_version)?;
+    Ok(Some(checkpoint_edges(
+        row,
+        ownership,
+        replay_aliases,
+        event_input_evidence,
+        fmt,
+    )))
+}
+fn checkpoint_edges(
+    row: CheckpointEdgesRow,
+    ownership: Ownership,
+    replay_aliases: Vec<HistoricalReplayAliasRow>,
+    event_input_evidence: Vec<HistoricalEventInputEvidenceRow>,
+    fmt: u32,
+) -> CheckpointEdges {
+    CheckpointEdges {
         owner: row.owner,
         workspace_id: row.workspace_id,
         thread_id: row.thread_id,
         identity_sha256: row.identity_sha256,
         previous: row.previous,
-        format_version: u32::try_from(row.format_version)?,
+        format_version: fmt,
         coverage: ownership
             .into_iter()
             .map(|(source, mut threads)| HistoricalSourceRef {
@@ -1814,7 +1832,7 @@ pub async fn compaction_checkpoint_edges(
                 role: evidence.role,
             })
             .collect(),
-    }))
+    }
 }
 
 // Published operation projections and their logical frozen messages are immutable.

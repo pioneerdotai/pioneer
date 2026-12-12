@@ -1648,6 +1648,26 @@ async fn source_at_max_depth_can_start_only_an_independent_root() {
                 && option.id != target.id
         })
         .unwrap();
+    // Setup can defer scanning the child lineage. Explicit option discovery
+    // must still return the same opaque destination under current authority.
+    let mut lazy = refreshed.clone();
+    lazy.refresh_start_options_catalog(&processor, &context.turn_id)
+        .await
+        .unwrap();
+    let expected = lazy.options.target_options.clone();
+    lazy.prepare_start_options_catalog(&processor, &context.turn_id)
+        .await
+        .unwrap();
+    lazy.refresh_start_options_catalog(&processor, &context.turn_id)
+        .await
+        .unwrap();
+    assert_eq!(lazy.options.target_options, expected);
+    assert!(
+        lazy.options
+            .target_options
+            .iter()
+            .any(|target| target.id == home_target.id)
+    );
     // The new home target is resolved by its opaque option and durable lineage,
     // and still consumes the source graph's next depth.
     assert!(

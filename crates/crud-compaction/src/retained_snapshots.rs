@@ -62,13 +62,13 @@ pub struct LaneHistoryRead {
 
 // SeaQuery cannot expand a JSON array as a named table. Pass the
 // per-request dependency sets as parameters; PostgreSQL compares real keys.
-const LINES: &str = "(SELECT v->>'thread' AS thread, v->>'excluded' AS excluded, v->>'delivery_checkpoint' AS delivery_checkpoint,
+const LINE_QUERY: &str = "SELECT v->>'thread' AS thread, v->>'excluded' AS excluded, v->>'delivery_checkpoint' AS delivery_checkpoint,
     (v->>'cutoff')::timestamptz AS cutoff,(v->>'first')::bigint AS first,
     (v->>'turn_order')::bigint AS turn_order,(v->>'input_order')::bigint AS input_order,
     (v->>'event_order')::bigint AS event_order,(v->>'context_order')::bigint AS context_order,
     (v->>'deliveries')::boolean AS deliveries,(v->>'causal')::boolean AS causal,v->'expected' AS expected,v->'modes' AS modes,
     (v->>'expected_count')::bigint AS expected_count,v->>'no_head_owner' AS no_head_owner
-    FROM jsonb_array_elements($2::text::jsonb) lines(v)) w";
+    FROM jsonb_array_elements($2::text::jsonb) lines(v)";
 // Bound the primary delivery locators before expanding their output dependencies.
 fn selection_sql(delivery_bound: &str, checkpoint: bool) -> String {
     let candidates;
@@ -172,8 +172,10 @@ impl HistoryPublication {
                        OR count(*) FILTER (WHERE w.expected->(d.kind||':'||d.id) IS DISTINCT FROM d.value)>0
                    FROM ({selection}) d)");
         let params = "FROM (VALUES ($1::text,$3::text)) p(workspace,epochs)";
+        // Keep the lane projection outside the per-key aggregate. Pulling it
+        // into the aggregate repeatedly extracts the same large expected map.
         let sql = format!("SELECT pg_current_snapshot()::text AS visibility {params}
-            WHERE NOT EXISTS ({CHANGED_EPOCHS}) AND NOT EXISTS (SELECT 1 FROM {LINES} WHERE {mismatch})");
+            WHERE NOT EXISTS ({CHANGED_EPOCHS}) AND NOT EXISTS (SELECT 1 FROM ({LINE_QUERY} OFFSET 0) w WHERE {mismatch})");
         let encoded = serde_json::to_string(&lines)?;
         let epochs = serde_json::to_string(&self.dispatch_epochs)?;
         let bindings = [
@@ -205,7 +207,7 @@ impl HistoryPublication {
                 "SELECT CASE WHEN EXISTS ({CHANGED_EPOCHS}) THEN false ELSE (
                 SELECT CASE WHEN count(*) FILTER (WHERE changed)>0 THEN false
                             WHEN count(changed)<count(*) THEN NULL ELSE true END
-                FROM {LINES} CROSS JOIN LATERAL (
+                FROM ({LINE_QUERY}) w CROSS JOIN LATERAL (
                     SELECT greatest($4::bigint,w.expected_count) AS budget
                 ) lim CROSS JOIN LATERAL ({scope}) checked
                 ) END AS valid {params}"
@@ -393,6 +395,26 @@ async fn attach_runtime_snapshot<C: ConnectionTrait>(
 }
 
 impl CompactionStore {
+    // The eligibility probe shares the tail reader's PostgreSQL split_part
+    // and substring-from expressions, unavailable in typed Entity filters.
+    pub async fn compaction_history_tail_available(
+        &self,
+        workspace: &str,
+        thread: &str,
+        head: &str,
+        turn: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .connection
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                include_str!("history_tail_available.sql"),
+                [workspace.into(), thread.into(), head.into(), turn.into()],
+            ))
+            .await?
+            .is_some())
+    }
+
     pub async fn history_lane_selection(
         &self,
         workspace: &str,
@@ -407,7 +429,7 @@ impl CompactionStore {
             deliveries && fence.delivery_checkpoint.is_some(),
         );
         let sql = format!("WITH page AS MATERIALIZED (
-            SELECT d.* FROM {LINES} CROSS JOIN LATERAL ({selection}) d
+            SELECT d.* FROM ({LINE_QUERY}) w CROSS JOIN LATERAL ({selection}) d
             WHERE ($3::text IS NULL OR (d.kind,d.id) > ($3,$4::text))
             ORDER BY d.kind,d.id LIMIT $5
         ), sized AS (
@@ -465,7 +487,7 @@ impl CompactionStore {
         let line = line_parameters(thread, excluded, fence, true, None, None);
         let selection = selection_sql("AND d.id=$3", fence.delivery_checkpoint.is_some());
         let sql = format!(
-            "SELECT (SELECT d.value FROM {LINES} CROSS JOIN LATERAL ({selection}) d
+            "SELECT (SELECT d.value FROM ({LINE_QUERY}) w CROSS JOIN LATERAL ({selection}) d
                            WHERE d.kind='d') IS NOT DISTINCT FROM $4::text::jsonb AS matches"
         );
         let row = self

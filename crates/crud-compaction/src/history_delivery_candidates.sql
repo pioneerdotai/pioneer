@@ -50,19 +50,22 @@ UNION
 SELECT d.id FROM event_floor f
 CROSS JOIN LATERAL (
     SELECT source_id,turn_id,item_id,projection_revision,revision FROM compaction_event_revision
-    WHERE capture_order>f.n AND capture_order<=w.event_order AND present=1
-      AND (projection_revision IS DISTINCT FROM revision OR starts_with(item_id,'task_delivery_result_'))
+    -- Match the partial expression index for both ends of the range.
+    WHERE (CASE WHEN present=1 AND (projection_revision IS DISTINCT FROM revision
+              OR starts_with(item_id,'task_delivery_result_')) THEN capture_order END)>f.n
+      AND (CASE WHEN present=1 AND (projection_revision IS DISTINCT FROM revision
+              OR starts_with(item_id,'task_delivery_result_')) THEN capture_order END)<=w.event_order
     OFFSET 0
 ) r
-CROSS JOIN LATERAL (SELECT turn_id FROM public.turn_event WHERE id=r.source_id AND turn_id=r.turn_id AND thread_id=w.thread AND event_type='item/completed' OFFSET 0) e
 CROSS JOIN LATERAL (
     -- A projected completion names exactly one delivery, even if many results
     -- share the receiving turn. Only an unprojected completion needs its turn.
-    SELECT id FROM public.task_delivery
+    SELECT id,delivered_turn_id FROM public.task_delivery
     WHERE r.projection_revision=r.revision AND id=substr(r.item_id,length('task_delivery_result_')+1)
-      AND workspace_id=$1 AND target_thread_id=w.thread AND delivered_turn_id=e.turn_id
+      AND workspace_id=$1 AND target_thread_id=w.thread AND delivered_turn_id=r.turn_id
     UNION ALL
-    SELECT id FROM public.task_delivery
+    SELECT id,delivered_turn_id FROM public.task_delivery
     WHERE r.projection_revision IS DISTINCT FROM r.revision
-      AND workspace_id=$1 AND target_thread_id=w.thread AND delivered_turn_id=e.turn_id
+      AND workspace_id=$1 AND target_thread_id=w.thread AND delivered_turn_id=r.turn_id
 ) d
+CROSS JOIN LATERAL (SELECT turn_id FROM public.turn_event WHERE id=r.source_id AND turn_id=d.delivered_turn_id AND thread_id=w.thread AND event_type='item/completed' OFFSET 0) e

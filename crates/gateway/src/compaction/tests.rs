@@ -8938,7 +8938,7 @@ async fn native_discovers_working_context_head_published_after_inherited_snapsho
         "an output without checkpoint filtering retains both immutable ordinals"
     );
     accepted_output.checkpoint = accepted_checkpoint;
-    let next_parent_projection_json = super::frozen::capture_execution_basis_with_outputs(
+    let next_parent_prepared = super::frozen::capture_execution_basis_prepared_with_outputs(
         &f.store,
         "ws",
         "thread",
@@ -8949,8 +8949,11 @@ async fn native_discovers_working_context_head_published_after_inherited_snapsho
     )
     .await
     .unwrap();
-    let next_parent_projection: pioneer_compaction::frozen::FrozenHistoryRef =
-        serde_json::from_str(&next_parent_projection_json).unwrap();
+    let (next_parent_projection, parent_graphs) = {
+        let prepared = next_parent_prepared;
+        (prepared.descriptor, prepared.checkpoint_graphs)
+    };
+    let next_parent_projection_json = serde_json::to_string(&next_parent_projection).unwrap();
     let next_parent_messages = super::frozen::restore(
         &f.store,
         "ws",
@@ -9175,6 +9178,33 @@ async fn native_discovers_working_context_head_published_after_inherited_snapsho
         .compaction_frozen_import_page("ws", "context-e", &e_projection.descriptor.manifest_id, 0)
         .await
         .unwrap();
+    // A CLI continuation may carry the parent's verified graph forward.
+    // Its own context thread, inherited roles and ordered grants must match
+    // an independent reconstruction of the accepted child basis.
+    {
+        let seeded = super::frozen::prepare_accepted_task_basis_prepared_seeded(
+            &f.store,
+            "ws",
+            "context-e",
+            "turn-e",
+            None,
+            parent_graphs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(seeded.messages, e_history);
+        assert_eq!(
+            seeded.descriptor.identity_sha256,
+            e_projection.descriptor.identity_sha256
+        );
+        assert_eq!(seeded.accepted_scopes, e_projection.accepted_scopes);
+        let grants = f
+            .store
+            .compaction_frozen_import_page("ws", "context-e", &seeded.descriptor.manifest_id, 0)
+            .await
+            .unwrap();
+        assert_eq!(grants, e_imports);
+    }
     assert!(
         e_imports.iter().any(|grant| {
             grant.source == retained_import.source
@@ -10508,6 +10538,39 @@ async fn native_preparation_with_context_cap(selected_cap: bool, wire: bool) {
             .await
             .unwrap()
             .is_none()
+    );
+    // A real runner has published the proof. Compare the complete grouped
+    // projection with the individual reader independently of resolver caching.
+    let grouped = f
+        .store
+        .compaction_published_proofs(&checkpoint_ref.id, "ws")
+        .await
+        .unwrap();
+    let (edges, metadata, operation) = grouped
+        .iter()
+        .find(|(_, metadata, _)| metadata.id == checkpoint_ref.id)
+        .expect("small published root must fit one proof page");
+    assert_eq!(
+        *edges,
+        f.store
+            .compaction_checkpoint_edges(&checkpoint_ref.id)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(metadata.identity_sha256, checkpoint_ref.version);
+    assert_eq!(metadata.selection, published.selection);
+    assert_eq!(operation.id, original.id);
+    assert_eq!(
+        operation.plan.coverage_domain,
+        original.plan.coverage_domain
+    );
+    assert!(
+        f.store
+            .compaction_published_proofs(&checkpoint_ref.id, "other-workspace")
+            .await
+            .unwrap()
+            .is_empty()
     );
     let preparation_work = super::coverage::observe_preparation_work(&f.store, "ws");
     let allowed = std::collections::BTreeSet::from(["thread".to_owned()]);
@@ -13939,6 +14002,7 @@ async fn frozen_fork_uses_compatible_ancestor_without_importing_future_work() {
         "ws",
         &[line],
         &[Some(&current_outputs)],
+        None,
     )
     .await
     .unwrap();
@@ -18397,6 +18461,14 @@ async fn retained_checkpoint_tail_requires_coverage_of_each_earlier_source() {
     let descriptor = super::frozen::capture(&f.store, "ws", "lane", &allowed, &[summary])
         .await
         .unwrap();
+    let candidate = || {
+        f.store
+            .compaction_history_tail_available("ws", "lane", &cp.id, "launch")
+    };
+    assert!(
+        !candidate().await.unwrap(),
+        "the Task alone cannot supply a prefix"
+    );
     f.store
         .insert_task_run_conversation_snapshot_if_absent(
             pioneer_crud::NewTaskRunConversationSnapshot {
@@ -18473,6 +18545,14 @@ async fn retained_checkpoint_tail_requires_coverage_of_each_earlier_source() {
         .await
         .unwrap()
     };
+    assert!(candidate().await.unwrap());
+    assert!(
+        !f.store
+            .compaction_history_tail_available("ws", "lane", &cp.id, "edge")
+            .await
+            .unwrap(),
+        "the launch turn cannot be its own earlier snapshot"
+    );
     let (lower, retained, _, _, _) = select()
         .await
         .unwrap()
@@ -18491,6 +18571,10 @@ async fn retained_checkpoint_tail_requires_coverage_of_each_earlier_source() {
         "INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at)
          VALUES ('unrelated-later','lane','completed','conversation','user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
     ).await.unwrap();
+    assert!(
+        candidate().await.unwrap(),
+        "the hint is independent of later edits"
+    );
     assert!(select().await.unwrap().is_none());
     db.execute_unprepared("DELETE FROM turn WHERE id='unrelated-later'")
         .await

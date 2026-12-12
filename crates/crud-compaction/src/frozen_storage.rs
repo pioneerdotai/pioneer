@@ -62,9 +62,11 @@ pub async fn rows<C: ConnectionTrait>(
     })
 }
 
-async fn candidate<C: ConnectionTrait>(
+pub(crate) async fn candidate<C: ConnectionTrait>(
     db: &C,
-    h: &history::Model,
+    workspace: &str,
+    owner: &str,
+    id: &str,
     kind: i64,
 ) -> Result<Option<String>> {
     let ready_layout = layout::Entity::find()
@@ -80,8 +82,8 @@ async fn candidate<C: ConnectionTrait>(
         );
     use sea_orm::QueryTrait;
     Ok(history::Entity::find()
-        .filter(history::Column::WorkspaceId.eq(&h.workspace_id))
-        .filter(history::Column::OwnerThread.eq(&h.owner_thread))
+        .filter(history::Column::WorkspaceId.eq(workspace))
+        .filter(history::Column::OwnerThread.eq(owner))
         .filter(history::Column::Ready.eq(1_i64))
         .filter(history::Column::Expired.eq(0_i64))
         .filter(
@@ -92,7 +94,7 @@ async fn candidate<C: ConnectionTrait>(
             Expr::col((history::Entity, history::Column::NextImport))
                 .eq(Expr::col((history::Entity, history::Column::ImportCount))),
         )
-        .filter(history::Column::Id.ne(&h.id))
+        .filter(history::Column::Id.ne(id))
         .filter(Expr::exists(ready_layout.into_query()))
         .order_by_desc(if kind == 0 {
             history::Column::MessageCount
@@ -260,7 +262,13 @@ pub async fn prepare(
             h.import_count
         })?);
     }
-    let l = register(db, &h, kind, candidate(db, &h, kind).await?).await?;
+    let l = register(
+        db,
+        &h,
+        kind,
+        candidate(db, workspace, owner, id, kind).await?,
+    )
+    .await?;
     if l.active != 0 {
         return Ok(u64::try_from(if kind == 0 {
             h.next_ordinal
@@ -795,7 +803,13 @@ pub async fn maintain(
         .await?;
     if let Some(h) = h {
         for kind in [0, 1] {
-            register(db, &h, kind, candidate(db, &h, kind).await?).await?;
+            register(
+                db,
+                &h,
+                kind,
+                candidate(db, &h.workspace_id, &h.owner_thread, &h.id, kind).await?,
+            )
+            .await?;
         }
         history::Entity::update_many()
             .col_expr(history::Column::StorageRegistered, Expr::val(1))

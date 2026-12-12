@@ -2620,9 +2620,12 @@ async fn load_line_history_inner(
                 ]));
             }
         }
-        let mut event_rows = turn_source_metadata(store, workspace, thread, &turns, PagedSource::Event, fence).await?;
-        let mut context_rows = turn_source_metadata(store, workspace, thread, &turns, PagedSource::ProviderContext, fence).await?;
-        let mut input_rows = turn_source_metadata(store, workspace, thread, &turns, PagedSource::Input, fence).await?;
+        // Independent, bounded metadata reads share the same history fence.
+        let (mut event_rows, mut context_rows, mut input_rows) = tokio::try_join!(
+            turn_source_metadata(store, workspace, thread, &turns, PagedSource::Event, fence),
+            turn_source_metadata(store, workspace, thread, &turns, PagedSource::ProviderContext, fence),
+            turn_source_metadata(store, workspace, thread, &turns, PagedSource::Input, fence)
+        )?;
         let mut events_by_turn = Vec::with_capacity(turns.len());
         for turn in &turns {
             let covered_turn_items = covered_item_alias_index

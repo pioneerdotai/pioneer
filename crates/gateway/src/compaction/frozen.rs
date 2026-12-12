@@ -1092,6 +1092,25 @@ async fn prepare_accepted_task_basis_prepared(
     turn: &str,
     policy: Option<&pioneer_protocol::TaskAgentContextPolicy>,
 ) -> Result<PreparedHistory> {
+    prepare_accepted_task_basis_prepared_seeded(
+        store,
+        workspace,
+        thread,
+        turn,
+        policy,
+        Default::default(),
+    )
+    .await
+}
+
+pub(crate) async fn prepare_accepted_task_basis_prepared_seeded(
+    store: &CrudStore,
+    workspace: &str,
+    thread: &str,
+    turn: &str,
+    policy: Option<&pioneer_protocol::TaskAgentContextPolicy>,
+    mut graphs: super::coverage::CheckpointGraphResolver,
+) -> Result<PreparedHistory> {
     let basis = store
         .compaction_task_basis_snapshot(workspace, thread, turn)
         .await?
@@ -1161,7 +1180,7 @@ async fn prepare_accepted_task_basis_prepared(
         return Ok(prepared);
     }
     let descriptor: FrozenHistoryRef = serde_json::from_str(&basis.history_json)?;
-    let mut graphs = super::coverage::CheckpointGraphResolver::default();
+
     let mut restored = restore_accepted_execution_basis_prepared(
         store,
         workspace,
@@ -1262,6 +1281,7 @@ async fn prepare_accepted_task_imports(
         }
         records.extend(page);
     }
+    let mut pending = Vec::new();
     let mut imports = BTreeMap::<ScopedHistorySource, Vec<PreparedFrozenImport>>::new();
     for message in messages {
         let origin = message
@@ -1321,19 +1341,24 @@ async fn prepare_accepted_task_imports(
             } else {
                 for (ordinal, record) in records.iter().enumerate() {
                     if record.source_thread == key.thread && record.render_source() == &key.source {
-                        imports.entry(key.clone()).or_default().push(
-                            store
-                                .compaction_prepare_accepted_import(
-                                    workspace,
-                                    thread,
-                                    turn,
-                                    ordinal as u64,
-                                )
-                                .await?,
-                        );
+                        pending.push((key.clone(), ordinal as u64));
                     }
                 }
             }
+        }
+    }
+    if !pending.is_empty() {
+        let ids = pending.iter().map(|(_, i)| *i).collect::<Vec<_>>();
+        let grants = store
+            .compaction_prepare_accepted_imports(workspace, thread, turn, &ids)
+            .await?;
+        ensure!(grants.len() == ids.len(), "missing grant in batch");
+        for ((key, _), v) in pending.into_iter().zip(grants) {
+            ensure!(
+                v.source_thread() == key.thread && v.source() == &key.source,
+                "changed accepted import"
+            );
+            imports.entry(key).or_default().push(v);
         }
     }
     Ok(imports)
@@ -1779,7 +1804,7 @@ pub(crate) async fn capture_execution_basis_prepared_with_outputs(
         .iter()
         .map(|line| (line.thread == thread).then_some(outputs).flatten())
         .collect::<Vec<_>>();
-    capture_conversation_lines_prepared(store, workspace, &lines, &selected).await
+    capture_conversation_lines_prepared(store, workspace, &lines, &selected, None).await
 }
 
 pub(crate) async fn capture_conversation_lines_prepared(
@@ -1787,9 +1812,10 @@ pub(crate) async fn capture_conversation_lines_prepared(
     workspace: &str,
     lines: &[ConversationHistoryLine],
     outputs: &[Option<&super::delivered::AuthorizedOutputSet>],
+    mut prefix: Option<super::delivered::PrefixProbe>,
 ) -> Result<PreparedHistory> {
     ensure!(
-        !lines.is_empty() && lines.len() == outputs.len(),
+        !lines.is_empty() && lines.len() == outputs.len() && (prefix.is_none() || lines.len() == 1),
         "invalid conversation history selection"
     );
     // Keep the previous pin until the next descriptor has acquired its own
@@ -1804,6 +1830,7 @@ pub(crate) async fn capture_conversation_lines_prepared(
             lines,
             prepared.as_ref(),
             *outputs,
+            prefix.take(),
         )
         .await?;
         prepared = Some(next);
@@ -1904,12 +1931,18 @@ async fn capture_history_line_prepared(
     lines: &[ConversationHistoryLine],
     inherited: Option<&PreparedHistory>,
     outputs: Option<&super::delivered::AuthorizedOutputSet>,
+    prefix: Option<super::delivered::PrefixProbe>,
 ) -> Result<PreparedHistory> {
     let thread = line.thread.as_str();
     let excluded_turn = line.excluded_turn.as_deref();
     let policy = line.policy.as_ref();
     scope_current_stage(Stage::HistoryCapture, async {
-        let mut checkpoint_graphs = super::coverage::CheckpointGraphResolver::default();
+        use super::delivered::PrefixProbe;
+        let (mut checkpoint_graphs, may_restore_prefix) = match prefix {
+            Some(PrefixProbe::Candidate(graph)) => (*graph, true),
+            Some(PrefixProbe::NoSnapshot) => (Default::default(), false),
+            None => (Default::default(), true),
+        };
         if let Some(outputs) = outputs {
             ensure!(
                 outputs.workspace == workspace && outputs.destination == thread,
@@ -2045,6 +2078,7 @@ async fn capture_history_line_prepared(
                         .cloned(),
                 );
                 if let Some(current) = excluded_turn
+                    && may_restore_prefix
                     && projection_head == captured_head
                     && outputs.is_some()
                     && line.before.is_none()
@@ -2465,6 +2499,10 @@ async fn capture_history_line_prepared(
             )
             .await?;
             if let Some(outputs) = outputs {
+                let mut requests = BTreeMap::<
+                    usize,
+                    Vec<pioneer_crud::compaction::DeliveryCheckpointImportSource>,
+                >::new();
                 for message in &messages {
                     let origin = message.provenance.as_ref().ok_or_else(|| {
                         anyhow::anyhow!("accepted history lost its source origin")
@@ -2479,19 +2517,13 @@ async fn capture_history_line_prepared(
                         };
                         if let Some(grant) = own_outputs.get(&key) {
                             let (branch_index, ordinal) = *grant;
-                            let branch = &outputs.branches[branch_index];
-                            let prepared = store
-                                .compaction_prepare_frozen_import(
-                                    workspace,
-                                    thread,
-                                    &branch.snapshot.delivery_id,
-                                    &branch.acknowledgement,
-                                    ordinal,
-                                    &key.thread,
-                                    &key.source,
-                                )
-                                .await?;
-                            imports.entry(key).or_default().push(prepared);
+                            requests.entry(branch_index).or_default().push(
+                                pioneer_crud::compaction::DeliveryCheckpointImportSource {
+                                    output_ordinal: ordinal,
+                                    source_thread: key.thread,
+                                    source: key.source,
+                                },
+                            );
                         } else if let Some(branches) = delivery_replacements.get(&key)
                             && !imports.contains_key(&key)
                         {
@@ -2552,6 +2584,40 @@ async fn capture_history_line_prepared(
                                 .await?;
                             imports.entry(key).or_default().extend(prepared);
                         }
+                    }
+                }
+                use futures_util::StreamExt as _;
+                // Preserve branch order and bound concurrent validation on the request pool.
+                const MAX_BRANCH_READS: usize = 3;
+                let read_store = &store;
+                let validations = requests
+                    .into_iter()
+                    .map(|(index, sources)| {
+                        let branch = &outputs.branches[index];
+                        async move {
+                            read_store
+                                .compaction_prepare_frozen_imports(
+                                    workspace,
+                                    thread,
+                                    &branch.snapshot.delivery_id,
+                                    &branch.acknowledgement,
+                                    &sources,
+                                )
+                                .await
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let mut ordered =
+                    futures_util::stream::iter(validations).buffered(MAX_BRANCH_READS);
+                while let Some(validated) = ordered.next().await {
+                    for grant in validated? {
+                        imports
+                            .entry(ScopedHistorySource {
+                                thread: grant.source_thread().to_owned(),
+                                source: grant.source().clone(),
+                            })
+                            .or_default()
+                            .push(grant);
                     }
                 }
             }
@@ -4024,6 +4090,21 @@ async fn capture_with_imports_prepared_using_renderer(
             })
             .await?;
         scope_current_stage(Stage::HistoryFreezePersist, async {
+            let frozen_hold = match frozen_hold {
+                Some(held) => Some(held),
+                None => {
+                    store
+                        .compaction_publish_frozen_suffix(
+                            workspace,
+                            owner_thread,
+                            &descriptor,
+                            &references,
+                            &accepted,
+                            &import_digest,
+                        )
+                        .await?
+                }
+            };
             if let Some(frozen_hold) = frozen_hold {
                 return Ok(PreparedHistory {
                     publication: Default::default(),

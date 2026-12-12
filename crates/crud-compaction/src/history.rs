@@ -1322,15 +1322,35 @@ pub async fn compaction_history_causal_boundaries(
     // The foreign keys on tasks and events use the database default collation,
     // while turn IDs use C. Keep the indexed foreign column unmodified.
     let foreign_id = |id| Expr::cust_with_expr(r#"$1 COLLATE "default""#, id);
-    let mut boundaries = turn::Entity::find()
-        .select_only()
+    // Keep both probes anchored to the requested IDs. A generic plan may
+    // otherwise scan the entire thread for each small page or task outcome.
+    let events_for = |id: Expr| {
+        Query::select()
+            .columns([
+                turn_event::Column::Id,
+                turn_event::Column::ThreadId,
+                turn_event::Column::TurnId,
+                turn_event::Column::EventType,
+                turn_event::Column::CreatedAt,
+            ])
+            .from(turn_event::Entity)
+            .and_where(Expr::col(turn_event::Column::TurnId).eq(foreign_id(id)))
+            .offset(0)
+            .to_owned()
+    };
+    let candidates = Query::select()
+        .columns([turn::Column::Id, turn::Column::ThreadId])
+        .from(turn::Entity)
+        .and_where(Expr::col(turn::Column::Id).is_in(turns.iter().copied()))
+        .offset(0)
+        .to_owned();
+    let statement = Query::select()
+        .from_subquery(candidates, Alias::new("turn"))
         .expr_as(Expr::col((turn::Entity, turn::Column::Id)), "turn_id")
-        .join(
-            JoinType::InnerJoin,
-            turn::Entity::belongs_to(thread::Entity)
-                .from(turn::Column::ThreadId)
-                .to(thread::Column::Id)
-                .into(),
+        .inner_join(
+            thread::Entity,
+            Expr::col((turn::Entity, turn::Column::ThreadId))
+                .eq(Expr::col((thread::Entity, thread::Column::Id))),
         )
         .expr_as(
             Expr::exists(
@@ -1427,19 +1447,12 @@ pub async fn compaction_history_causal_boundaries(
                                     .eq(Expr::col(("task", task::Column::Id))),
                             ),
                     )
-                    .join_as(
+                    .join_lateral(
                         JoinType::InnerJoin,
-                        turn_event::Entity,
+                        events_for(Expr::col(("d", task_delivery::Column::DeliveredTurnId))),
                         "e",
-                        Expr::col(("e", turn_event::Column::TurnId))
-                            .eq(foreign_id(Expr::col((
-                                "d",
-                                task_delivery::Column::DeliveredTurnId,
-                            ))))
-                            .and(
-                                Expr::col(("e", turn_event::Column::ThreadId))
-                                    .eq(Expr::col((turn::Entity, turn::Column::ThreadId))),
-                            ),
+                        Expr::col(("e", turn_event::Column::ThreadId))
+                            .eq(Expr::col((turn::Entity, turn::Column::ThreadId))),
                     )
                     .join_as(
                         JoinType::InnerJoin,
@@ -1548,16 +1561,12 @@ pub async fn compaction_history_causal_boundaries(
                                     .eq(Expr::val("task_run")),
                             ),
                     )
-                    .join_as(
+                    .join_lateral(
                         JoinType::InnerJoin,
-                        turn_event::Entity,
+                        events_for(Expr::col(("occurrence", turn::Column::Id))),
                         "e",
-                        Expr::col(("e", turn_event::Column::TurnId))
-                            .eq(foreign_id(Expr::col(("occurrence", turn::Column::Id))))
-                            .and(
-                                Expr::col(("e", turn_event::Column::ThreadId))
-                                    .eq(Expr::col(("occurrence", turn::Column::ThreadId))),
-                            ),
+                        Expr::col(("e", turn_event::Column::ThreadId))
+                            .eq(Expr::col(("occurrence", turn::Column::ThreadId))),
                     )
                     .join_as(
                         JoinType::InnerJoin,
@@ -1609,18 +1618,16 @@ pub async fn compaction_history_causal_boundaries(
             )),
             "delivered_outcome",
         )
-        .filter(
+        .and_where(
             Expr::col((thread::Entity, thread::Column::WorkspaceId))
-                .eq(Expr::Value(workspace.into()))
-                .and(
-                    Expr::col((turn::Entity, turn::Column::ThreadId))
-                        .eq(Expr::Value(thread.into())),
-                )
-                .and(Expr::col((turn::Entity, turn::Column::Id)).is_in(turns.iter().copied())),
+                .eq(Expr::Value(workspace.into())),
         )
-        .into_model::<HistoryCausalBoundary>()
-        .all(db)
-        .await?;
+        .and_where(Expr::col((turn::Entity, turn::Column::ThreadId)).eq(Expr::Value(thread.into())))
+        .to_owned();
+    let mut boundaries =
+        HistoryCausalBoundary::find_by_statement(db.get_database_backend().build(&statement))
+            .all(db)
+            .await?;
     anyhow::ensure!(
         boundaries.len() == turns.len(),
         "causal history scope unavailable"

@@ -742,6 +742,13 @@ fn classify_legacy_turn_failure(_error_message: &str) -> TurnFailureRecoveryKind
     TurnFailureRecoveryKind::RuntimeFailure
 }
 
+/// Bootstrap projects the shared messages for the provider. A continuation
+/// stores a child-relative manifest and may only reuse validated graph metadata.
+pub(super) enum TaskHistorySeed {
+    Bootstrap((String, crate::compaction::frozen::PreparedHistory)),
+    Continuation((String, crate::compaction::frozen::PreparedHistory)),
+}
+
 impl MessageProcessor {
     async fn close_latest_active_execution_window_for_terminal_turn(
         &self,
@@ -1462,7 +1469,7 @@ impl MessageProcessor {
         turn: &str,
         excluded_turn: Option<&str>,
         reuse_runtime: bool,
-        task_history: Option<(String, crate::compaction::frozen::PreparedHistory)>,
+        task_history: Option<TaskHistorySeed>,
     ) -> Result<crate::compaction::frozen::PreparedHistory> {
         let read_authority =
             pioneer_crud::task_read_authority_revision(&store.database_connection(), false).await?;
@@ -1491,13 +1498,28 @@ impl MessageProcessor {
             )
             .await;
         }
-        if let Some((run, mut prepared)) = task_history {
+        if let Some(seed) = task_history {
+            let continuation = matches!(&seed, TaskHistorySeed::Continuation(_));
+            let (run, mut prepared) = match seed {
+                TaskHistorySeed::Bootstrap(history) | TaskHistorySeed::Continuation(history) => {
+                    history
+                }
+            };
             let messages = std::mem::take(&mut prepared.messages);
             if let Some(shared) = crate::compaction::frozen::reuse_task_preparation(
                 store, workspace, thread, turn, &run, &messages, prepared,
             )
             .await?
             {
+                if continuation {
+                    let graphs = shared.checkpoint_graphs;
+                    // Reconstruct the child's references and imports with the original code.
+                    // Carry only the metadata that was validated during this same preparation.
+                    return crate::compaction::frozen::prepare_accepted_task_basis_prepared_seeded(
+                        store, workspace, thread, turn, None, graphs,
+                    )
+                    .await;
+                }
                 return Ok(shared);
             }
         }

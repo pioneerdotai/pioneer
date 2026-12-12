@@ -2138,7 +2138,7 @@ impl MessageProcessor {
         let processor = Arc::clone(self);
         message_fresh_task(async move {
             binding
-                .refresh_start_options_catalog(processor.as_ref(), turn_id.as_str())
+                .prepare_start_options_catalog(processor.as_ref(), turn_id.as_str())
                 .await?;
             Ok(binding)
         })

@@ -4853,6 +4853,7 @@ impl MessageProcessor {
         outcome: &crate::thread::TurnStartOutcome,
         reasoning_effort: Option<&str>,
         context_thread_id: &str,
+        task_history: Option<(String, crate::compaction::frozen::PreparedHistory)>,
         prepared_history: Option<(
             crate::compaction::frozen::PreparedHistory,
             pioneer_crud::TaskReadAuthorityRevision,
@@ -4867,6 +4868,19 @@ impl MessageProcessor {
         let (prepared_history, read_authority) = prepared_history.unzip();
         let prepared = match prepared_history {
             Some(prepared) => prepared,
+            None if task_history.is_some() => {
+                processor
+                    .capture_context_basis_prepared(
+                        processor.crud_store.as_ref(),
+                        workspace_id,
+                        thread_id,
+                        turn_id,
+                        Some(turn_id),
+                        true,
+                        task_history.map(super::agent_runtime::TaskHistorySeed::Continuation),
+                    )
+                    .await?
+            }
             None => {
                 processor
                     .load_prepared_conversation_history_for_workspace(
@@ -8241,6 +8255,7 @@ impl MessageProcessor {
                         &outcome,
                         effective_cli_runtime_effort.as_deref(),
                         success_response.context_thread_id(outcome.materialization.thread.id.as_str()),
+                        task_history.take(),
                         delivery.prepared_history.take(),
                     ).await {
                         if error.is::<pioneer_crud::compaction::HistoryPreparationChanged>() && std::mem::take(&mut can_rebuild) {
@@ -8610,7 +8625,10 @@ impl MessageProcessor {
                             let proof = delivery.prepared_history.as_ref().map(|(p, _)| p.publication.clone());
                             if task_snapshot {
                                 self.persist_cli_task_runtime_snapshot(&outcome, effective_cli_runtime_effort.as_deref(),
-                                    success_response.context_thread_id(&outcome.materialization.thread.id), delivery.prepared_history.take()).await?;
+                                    success_response.context_thread_id(&outcome.materialization.thread.id),
+                                    None,
+                                    delivery.prepared_history.take(),
+                                ).await?;
                             }
                             Ok::<_, anyhow::Error>((delivery, proof))
                         }.await;
@@ -12510,7 +12528,8 @@ impl MessageProcessor {
                         &history_store, workspace_id, thread_id, active_turn_id, &self.cli_history_shutdown,
                     ).await?;
                     let mut prepared = self.capture_context_basis_prepared(
-                        &history_store, workspace_id, thread_id, active_turn_id, Some(active_turn_id), !refresh_live, task_history,
+                        &history_store, workspace_id, thread_id, active_turn_id, Some(active_turn_id),
+                        !refresh_live, task_history.map(super::agent_runtime::TaskHistorySeed::Bootstrap),
                     ).await?;
                     // Use the shared projector before sizing or sending CLI history.
                     // The frozen descriptor remains the accepted authority boundary.

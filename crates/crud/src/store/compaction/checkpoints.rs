@@ -7,6 +7,16 @@ use pioneer_crud_compaction::checkpoint_proofs::CheckpointEdges;
 use pioneer_crud_compaction::operations::OperationRecord;
 
 impl CrudStore {
+    pub async fn compaction_published_proofs(
+        &self,
+        id: &str,
+        workspace: &str,
+    ) -> Result<Vec<(CheckpointEdges, CheckpointMetadata, OperationSnapshot)>> {
+        self.compaction_store()
+            .compaction_published_proofs(id, workspace)
+            .await
+    }
+
     pub async fn compaction_admit(
         &self,
         workspace: &str,
@@ -169,6 +179,18 @@ impl CrudStore {
     ) -> Result<Option<SourceRef>> {
         self.compaction_store()
             .compaction_checkpoint_source(workspace, thread, checkpoint)
+            .await
+    }
+
+    pub async fn compaction_history_tail_available(
+        &self,
+        workspace: &str,
+        thread: &str,
+        head: &str,
+        turn: &str,
+    ) -> Result<bool> {
+        self.compaction_store()
+            .compaction_history_tail_available(workspace, thread, head, turn)
             .await
     }
 }

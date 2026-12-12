@@ -136,6 +136,9 @@ impl PreparedFrozenImport {
     pub fn source(&self) -> &SourceRef {
         self.record.render_source()
     }
+    pub(crate) fn original_source(&self) -> &SourceRef {
+        &self.record.source
+    }
     pub fn source_thread(&self) -> &str {
         &self.record.source_thread
     }
@@ -177,6 +180,33 @@ pub async fn compaction_prepare_frozen_import(
     source_thread: &str,
     source: &SourceRef,
 ) -> Result<PreparedFrozenImport> {
+    let request = DeliveryCheckpointImportSource {
+        output_ordinal,
+        source_thread: source_thread.to_owned(),
+        source: source.clone(),
+    };
+    compaction_prepare_frozen_imports(
+        store,
+        workspace,
+        destination,
+        delivery,
+        acknowledgement,
+        &[request],
+    )
+    .await?
+    .pop()
+    .ok_or_else(|| anyhow::anyhow!("missing prepared import"))
+}
+
+pub async fn compaction_prepare_frozen_imports(
+    store: &CompactionStore,
+    workspace: &str,
+    destination: &str,
+    delivery: &str,
+    acknowledgement: &SourceRef,
+    requests: &[DeliveryCheckpointImportSource],
+) -> Result<Vec<PreparedFrozenImport>> {
+    ensure!(!requests.is_empty(), "empty delivery import set");
     let snapshot = store
         .compaction_delivery_output(workspace, delivery)
         .await?
@@ -265,7 +295,12 @@ pub async fn compaction_prepare_frozen_import(
         acknowledged,
         "output has no exact acknowledged destination binding"
     );
-    let original_json = compaction_frozen_message::Entity::find()
+    let mut imports = Vec::with_capacity(requests.len());
+    for request in requests {
+        let source = &request.source;
+        let source_thread = request.source_thread.as_str();
+        let output_ordinal = request.output_ordinal;
+        let original_json = compaction_frozen_message::Entity::find()
         .inner_join(compaction_frozen_history::Entity)
         .select_only()
         .column(compaction_frozen_message::Column::ReferenceJson)
@@ -292,79 +327,81 @@ pub async fn compaction_prepare_frozen_import(
         .one(&store.connection)
         .await?
         .ok_or_else(|| anyhow::anyhow!("output origin reference is unavailable"))?;
-    let original: FrozenMessageRef = serde_json::from_str(&original_json)?;
-    original.validate()?;
-    ensure!(
-        !original.inherited
-            && original.complete
-            && !original.protected_input
-            && original
-                .context_thread
-                .as_deref()
-                .unwrap_or(&original.source_thread)
-                == snapshot.output.source_thread,
-        "inherited or unfinished work cannot become accepted own work"
-    );
-    // An independently published summary is the imported source, not a grant
-    // to extract arbitrary raw leaves from its historical coverage. Direct raw
-    // references remain exact-current.
-    let archive = store
-        .html_preview_archived_frozen_result(workspace, &original)
-        .await?;
-    let projection = archive
-        .as_ref()
-        .filter(|(_, _, current)| current == source && source_thread == original.source_thread)
-        .map(|(_, hash, current)| PreviewArchiveProjection {
-            source: current.clone(),
-            wire_sha256: hash.clone(),
-        });
-    let mut found = None;
-    for reference in &original.sources {
-        if projection.is_some()
-            && original.sources.len() == 1
-            && reference.scope.starts_with("context:")
-        {
-            found = Some(reference.clone());
-            break;
-        }
-        let thread = store
-            .compaction_reference_thread(workspace, reference)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("output source changed"))?;
+        let original: FrozenMessageRef = serde_json::from_str(&original_json)?;
+        original.validate()?;
         ensure!(
-            thread == original.source_thread,
-            "output source changed ownership"
+            !original.inherited
+                && original.complete
+                && !original.protected_input
+                && original
+                    .context_thread
+                    .as_deref()
+                    .unwrap_or(&original.source_thread)
+                    == snapshot.output.source_thread,
+            "inherited or unfinished work cannot become accepted own work"
         );
-        if reference == source && thread == source_thread {
-            found = Some(reference.clone());
+        // An independently published summary is the imported source, not a grant
+        // to extract arbitrary raw leaves from its historical coverage. Direct raw
+        // references remain exact-current.
+        let archive = store
+            .html_preview_archived_frozen_result(workspace, &original)
+            .await?;
+        let projection = archive
+            .as_ref()
+            .filter(|(_, _, current)| current == source && source_thread == original.source_thread)
+            .map(|(_, hash, current)| PreviewArchiveProjection {
+                source: current.clone(),
+                wire_sha256: hash.clone(),
+            });
+        let mut found = None;
+        for reference in &original.sources {
+            if projection.is_some()
+                && original.sources.len() == 1
+                && reference.scope.starts_with("context:")
+            {
+                found = Some(reference.clone());
+                break;
+            }
+            let thread = store
+                .compaction_reference_thread(workspace, reference)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("output source changed"))?;
+            ensure!(
+                thread == original.source_thread,
+                "output source changed ownership"
+            );
+            if reference == source && thread == source_thread {
+                found = Some(reference.clone());
+            }
         }
+        let grant = found
+            .ok_or_else(|| anyhow::anyhow!("source is outside the accepted own output message"))?;
+        let record = FrozenImportRecord {
+            message_ordinal: 0,
+            source_thread: source_thread.into(),
+            source: grant,
+            delivery_id: delivery.into(),
+            candidate_id: snapshot.candidate_id.clone(),
+            output_manifest: snapshot.output.history.manifest_id.clone(),
+            output_ordinal,
+            acknowledgement: acknowledgement.clone(),
+            preview_archive: projection,
+        };
+        let archive_guards =
+            prepare_preview_archive_guards(&store.connection, workspace, &record).await?;
+        imports.push(PreparedFrozenImport {
+            _frozen_hold: frozen_hold.clone(),
+            workspace: workspace.into(),
+            destination: destination.into(),
+            accepted_basis: None,
+            target_checkpoint: None,
+            output_digest: snapshot.output.history.identity_sha256.clone(),
+            original_json,
+            archive_guards,
+            record,
+        });
     }
-    let grant = found
-        .ok_or_else(|| anyhow::anyhow!("source is outside the accepted own output message"))?;
-    let record = FrozenImportRecord {
-        message_ordinal: 0,
-        source_thread: source_thread.into(),
-        source: grant,
-        delivery_id: delivery.into(),
-        candidate_id: snapshot.candidate_id,
-        output_manifest: snapshot.output.history.manifest_id,
-        output_ordinal,
-        acknowledgement: acknowledgement.clone(),
-        preview_archive: projection,
-    };
-    let archive_guards =
-        prepare_preview_archive_guards(&store.connection, workspace, &record).await?;
-    Ok(PreparedFrozenImport {
-        _frozen_hold: frozen_hold,
-        workspace: workspace.into(),
-        destination: destination.into(),
-        accepted_basis: None,
-        target_checkpoint: None,
-        output_digest: snapshot.output.history.identity_sha256,
-        original_json,
-        archive_guards,
-        record,
-    })
+    Ok(imports)
 }
 
 /// Attach exact immutable grants from one delivered Task output to the
@@ -404,22 +441,15 @@ pub async fn compaction_prepare_delivery_checkpoint_imports(
         unique.len() == sources.len(),
         "delivery checkpoint imports are duplicated"
     );
-    let mut prepared = Vec::with_capacity(sources.len());
-    for source in sources {
-        prepared.push(
-            compaction_prepare_frozen_import(
-                store,
-                workspace,
-                destination,
-                delivery,
-                acknowledgement,
-                source.output_ordinal,
-                &source.source_thread,
-                &source.source,
-            )
-            .await?,
-        );
-    }
+    let mut prepared = compaction_prepare_frozen_imports(
+        store,
+        workspace,
+        destination,
+        delivery,
+        acknowledgement,
+        sources,
+    )
+    .await?;
     let wanted = prepared
         .iter()
         .map(|import| {
@@ -451,6 +481,16 @@ pub async fn compaction_prepare_delivery_checkpoint_imports(
 /// Preparation reads immutable reference/import metadata outside the writer.
 /// Publication revalidates the TaskRun binding, ready digest, exact proof and
 /// target reference. Direct raw forwarding also remains exact-current.
+pub async fn compaction_prepare_accepted_imports(
+    store: &CompactionStore,
+    workspace: &str,
+    destination: &str,
+    turn: &str,
+    ordinals: &[u64],
+) -> Result<Vec<PreparedFrozenImport>> {
+    prepare_accepted_imports(store, workspace, destination, turn, ordinals, false).await
+}
+
 pub async fn compaction_prepare_accepted_import(
     store: &CompactionStore,
     workspace: &str,
@@ -458,12 +498,10 @@ pub async fn compaction_prepare_accepted_import(
     turn: &str,
     ordinal: u64,
 ) -> Result<PreparedFrozenImport> {
-    let prepared = prepare_accepted_import(store, workspace, destination, turn, ordinal).await?;
-    ensure!(
-        accepted_import_current(&store.connection, &prepared).await?,
-        "accepted import binding changed"
-    );
-    Ok(prepared)
+    compaction_prepare_accepted_imports(store, workspace, destination, turn, &[ordinal])
+        .await?
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("missing accepted import"))
 }
 
 /// Carry an immutable accepted raw grant onto the checkpoint that replaces it.
@@ -516,15 +554,8 @@ pub async fn compaction_prepare_accepted_checkpoint_imports(
         unique.len() == ordinals.len(),
         "checkpoint import ordinals are duplicated"
     );
-    let mut prepared = Vec::with_capacity(ordinals.len());
-    for ordinal in ordinals {
-        let import = prepare_accepted_import(store, workspace, destination, turn, *ordinal).await?;
-        ensure!(
-            accepted_import_binding_current(&store.connection, &import).await?,
-            "accepted checkpoint replacement binding changed"
-        );
-        prepared.push(import);
-    }
+    let mut prepared =
+        prepare_accepted_imports(store, workspace, destination, turn, ordinals, true).await?;
     let wanted = prepared
         .iter()
         .map(|import| {
@@ -552,13 +583,19 @@ pub async fn compaction_prepare_accepted_checkpoint_imports(
     Ok(prepared)
 }
 
-async fn prepare_accepted_import(
+// One immutable Task descriptor and read hold per group. Each ordinal still
+// has its own proof, preview guard and exact binding check at publication.
+async fn prepare_accepted_imports(
     store: &CompactionStore,
     workspace: &str,
     destination: &str,
     turn: &str,
-    ordinal: u64,
-) -> Result<PreparedFrozenImport> {
+    ordinals: &[u64],
+    checkpoint_replacement: bool,
+) -> Result<Vec<PreparedFrozenImport>> {
+    if ordinals.is_empty() {
+        return Ok(Vec::new());
+    }
     let basis = store
         .compaction_task_basis_snapshot(workspace, destination, turn)
         .await?
@@ -574,47 +611,64 @@ async fn prepare_accepted_import(
         .compaction_frozen_import_state(workspace, &basis.parent_thread, &descriptor.manifest_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("accepted import manifest is not ready"))?;
-    ensure!(
-        ordinal < import_count,
-        "accepted import ordinal is outside the manifest"
-    );
-    let ordinal = i64::try_from(ordinal)?;
-    let proof_json =
-        compaction_frozen_import::Entity::find_by_id((descriptor.manifest_id.clone(), ordinal))
-            .select_only()
-            .column(compaction_frozen_import::Column::ProofJson)
-            .filter(compaction_frozen_import::Column::Bytes.lte(SOURCE_PAGE_BYTES as i64))
-            .filter(Expr::cust("octet_length(proof_json)=bytes AND bytes>=0"))
-            .into_tuple::<String>()
-            .one(&store.connection)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("accepted import is unavailable"))?;
-    let record: FrozenImportRecord = serde_json::from_str(&proof_json)?;
-    let archive_guards =
-        prepare_preview_archive_guards(&store.connection, workspace, &record).await?;
-    Ok(PreparedFrozenImport {
-        _frozen_hold: frozen_hold,
-        workspace: workspace.into(),
-        destination: destination.into(),
-        output_digest: String::new(),
-        original_json: String::new(),
-        archive_guards,
-        record,
-        accepted_basis: Some(AcceptedImportBasis {
-            turn: turn.into(),
-            // Hash original bytes before entering any writer transaction.
-            history_sha256: Sha256::digest(basis.history_json.as_bytes()).to_vec(),
-            history_bytes: i64::try_from(basis.history_json.len())?,
-            history_json: basis.history_json,
-            manifest: descriptor.manifest_id,
-            digest: descriptor.identity_sha256,
-            imports_digest,
-            import_count,
-            ordinal,
-            proof_json,
-        }),
-        target_checkpoint: None,
-    })
+    let history_sha256 = Sha256::digest(basis.history_json.as_bytes()).to_vec();
+    let mut result = Vec::with_capacity(ordinals.len());
+    for &ordinal in ordinals {
+        ensure!(
+            ordinal < import_count,
+            "accepted import ordinal is outside the manifest"
+        );
+        let ordinal = i64::try_from(ordinal)?;
+        let proof_json =
+            compaction_frozen_import::Entity::find_by_id((descriptor.manifest_id.clone(), ordinal))
+                .select_only()
+                .column(compaction_frozen_import::Column::ProofJson)
+                .filter(compaction_frozen_import::Column::Bytes.lte(SOURCE_PAGE_BYTES as i64))
+                .filter(Expr::cust("octet_length(proof_json)=bytes AND bytes>=0"))
+                .into_tuple::<String>()
+                .one(&store.connection)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("accepted import is unavailable"))?;
+        let record: FrozenImportRecord = serde_json::from_str(&proof_json)?;
+        let archive_guards =
+            prepare_preview_archive_guards(&store.connection, workspace, &record).await?;
+        let prepared = PreparedFrozenImport {
+            _frozen_hold: frozen_hold.clone(),
+            workspace: workspace.into(),
+            destination: destination.into(),
+            output_digest: String::new(),
+            original_json: String::new(),
+            archive_guards,
+            record,
+            accepted_basis: Some(AcceptedImportBasis {
+                turn: turn.into(),
+                // Hash original bytes before entering any writer transaction.
+                history_sha256: history_sha256.clone(),
+                history_bytes: i64::try_from(basis.history_json.len())?,
+                history_json: basis.history_json.clone(),
+                manifest: descriptor.manifest_id.clone(),
+                digest: descriptor.identity_sha256.clone(),
+                imports_digest: imports_digest.clone(),
+                import_count,
+                ordinal,
+                proof_json,
+            }),
+            target_checkpoint: None,
+        };
+        if checkpoint_replacement {
+            ensure!(
+                accepted_import_binding_current(&store.connection, &prepared).await?,
+                "accepted checkpoint replacement binding changed"
+            );
+        } else {
+            ensure!(
+                accepted_import_current(&store.connection, &prepared).await?,
+                "accepted import binding changed"
+            );
+        }
+        result.push(prepared);
+    }
+    Ok(result)
 }
 
 async fn accepted_import_current<C: ConnectionTrait>(
@@ -1007,6 +1061,31 @@ pub async fn compaction_append_frozen_imports(
     start: u64,
     imports: &[(u64, PreparedFrozenImport)],
 ) -> Result<()> {
+    let batch =
+        prepare_import_batch(store, workspace, owner, manifest, start, imports, None).await?;
+    let tx = store.connection.begin().await?;
+    write_import_batch(&tx, workspace, owner, manifest, start, &batch, None).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) type ImportWrite<'a> = (
+    i64,
+    FrozenImportRecord,
+    &'a PreparedFrozenImport,
+    String,
+    String,
+);
+
+pub(crate) async fn prepare_import_batch<'a>(
+    store: &CompactionStore,
+    workspace: &str,
+    owner: &str,
+    manifest: &str,
+    start: u64,
+    imports: &'a [(u64, PreparedFrozenImport)],
+    targets: Option<&[String]>,
+) -> Result<Vec<ImportWrite<'a>>> {
     ensure!(
         imports.len() as u64 <= SOURCE_PAGE_ROWS,
         "import batch row limit"
@@ -1018,7 +1097,13 @@ pub async fn compaction_append_frozen_imports(
             prepared.workspace == workspace && prepared.destination == owner,
             "import preparation scope mismatch"
         );
-        let target_json = compaction_frozen_message::Entity::find()
+        let target_json = if let Some(targets) = targets {
+            targets
+                .get(usize::try_from(*message)?)
+                .ok_or_else(|| anyhow::anyhow!("target message outside capture"))?
+                .clone()
+        } else {
+            compaction_frozen_message::Entity::find()
             .inner_join(compaction_frozen_history::Entity)
             .select_only()
             .column(compaction_frozen_message::Column::ReferenceJson)
@@ -1031,7 +1116,8 @@ pub async fn compaction_append_frozen_imports(
             .into_tuple::<String>()
             .one(&store.connection)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("target reference is unavailable"))?;
+            .ok_or_else(|| anyhow::anyhow!("target reference is unavailable"))?
+        };
         let target: FrozenMessageRef = serde_json::from_str(&target_json)?;
         target.validate()?;
         let target_matches =
@@ -1072,11 +1158,22 @@ pub async fn compaction_append_frozen_imports(
             json,
         ));
     }
-    let tx = store.connection.begin().await?;
+    Ok(batch)
+}
+
+pub(crate) async fn write_import_batch(
+    tx: &impl ConnectionTrait,
+    workspace: &str,
+    owner: &str,
+    manifest: &str,
+    start: u64,
+    batch: &[ImportWrite<'_>],
+    shared_prefix: Option<usize>,
+) -> Result<()> {
     let row = compaction_frozen_history::Entity::find_by_id(manifest)
         .filter(compaction_frozen_history::Column::WorkspaceId.eq(workspace))
         .filter(compaction_frozen_history::Column::OwnerThread.eq(owner))
-        .one(&tx)
+        .one(tx)
         .await?
         .ok_or_else(|| anyhow::anyhow!("import target manifest is unavailable"))?;
     crate::frozen::logical_bounds(&row)?;
@@ -1091,7 +1188,9 @@ pub async fn compaction_append_frozen_imports(
         start <= next && end <= count && (start == next || end <= next),
         "imports are not a sequential batch or exact retry"
     );
-    for (ordinal, record, prepared, target_json, json) in &batch {
+    let mut new_rows = Vec::new();
+    let mut verified = 0;
+    for (ordinal, record, prepared, target_json, json) in batch {
         if !ready && *ordinal >= next {
             if let Some((current, historical)) = &prepared.archive_guards {
                 let query =
@@ -1110,9 +1209,9 @@ pub async fn compaction_append_frozen_imports(
             let forwarded = if prepared.accepted_basis.is_some() {
                 let binding_current =
                     if let Some((checkpoint_thread, checkpoint)) = &prepared.target_checkpoint {
-                        accepted_import_binding_current(&tx, prepared).await?
+                        accepted_import_binding_current(tx, prepared).await?
                             && compaction_checkpoint_source(
-                                &tx,
+                                tx,
                                 workspace,
                                 checkpoint_thread,
                                 &checkpoint.id,
@@ -1126,7 +1225,7 @@ pub async fn compaction_append_frozen_imports(
                             // outside the bounded writer transaction.
                             && (!record.source.scope.starts_with("checkpoint:")
                                 || compaction_checkpoint_source(
-                                    &tx,
+                                    tx,
                                     workspace,
                                     &record.source_thread,
                                     &record.source.id,
@@ -1135,7 +1234,7 @@ pub async fn compaction_append_frozen_imports(
                                 .as_ref()
                                     == Some(&record.source))
                     } else {
-                        accepted_import_current(&tx, prepared).await?
+                        accepted_import_current(tx, prepared).await?
                     };
                 binding_current
                     && compaction_frozen_message::Entity::find_by_id((
@@ -1145,7 +1244,7 @@ pub async fn compaction_append_frozen_imports(
                     .filter(
                         compaction_frozen_message::Column::ReferenceJson.eq(target_json.clone()),
                     )
-                    .one(&tx)
+                    .one(tx)
                     .await?
                     .is_some()
             } else {
@@ -1153,7 +1252,7 @@ pub async fn compaction_append_frozen_imports(
             };
             let delivery_checkpoint_current = if prepared.accepted_basis.is_none() {
                 if let Some((checkpoint_thread, checkpoint)) = &prepared.target_checkpoint {
-                    compaction_checkpoint_source(&tx, workspace, checkpoint_thread, &checkpoint.id)
+                    compaction_checkpoint_source(tx, workspace, checkpoint_thread, &checkpoint.id)
                         .await?
                         .as_ref()
                         == Some(checkpoint)
@@ -1469,36 +1568,61 @@ pub async fn compaction_append_frozen_imports(
                             ),
                         )
                         .into_tuple::<String>()
-                        .one(&tx)
+                        .one(tx)
                         .await?
                         .is_some())
             {
-                let source =
-                    crate::frozen_storage::append_source(&tx, manifest, 1, *ordinal).await?;
-                compaction_frozen_import_data::Entity::insert(
-                    compaction_frozen_import_data::ActiveModel {
-                        manifest_id: sea_orm::Set(source),
-                        ordinal: sea_orm::Set(*ordinal),
-                        message_ordinal: sea_orm::Set(i64::try_from(record.message_ordinal)?),
-                        source_scope: sea_orm::Set(record.source.scope.clone()),
-                        source_id: sea_orm::Set(record.source.id.clone()),
-                        source_version: sea_orm::Set(record.source.version.clone()),
-                        source_thread: sea_orm::Set(record.source_thread.clone()),
-                        proof_json: sea_orm::Set(json.clone()),
-                        bytes: sea_orm::Set(i64::try_from(json.len())?),
-                    },
-                )
-                .on_conflict(
-                    OnConflict::columns([
-                        compaction_frozen_import_data::Column::ManifestId,
-                        compaction_frozen_import_data::Column::Ordinal,
-                    ])
-                    .do_nothing()
-                    .to_owned(),
-                )
-                .exec_without_returning(&tx)
-                .await?;
+                // Even grants stored in a shared span must still be valid for
+                // this new manifest. Only the physical insertion can be skipped.
+                verified += 1;
+                if let Some(prefix) = shared_prefix
+                    && usize::try_from(*ordinal)? < prefix
+                {
+                    continue;
+                }
+                let source = if shared_prefix.is_some() {
+                    manifest.to_owned()
+                } else {
+                    crate::frozen_storage::append_source(tx, manifest, 1, *ordinal).await?
+                };
+                let row = compaction_frozen_import_data::ActiveModel {
+                    manifest_id: sea_orm::Set(source),
+                    ordinal: sea_orm::Set(*ordinal),
+                    message_ordinal: sea_orm::Set(i64::try_from(record.message_ordinal)?),
+                    source_scope: sea_orm::Set(record.source.scope.clone()),
+                    source_id: sea_orm::Set(record.source.id.clone()),
+                    source_version: sea_orm::Set(record.source.version.clone()),
+                    source_thread: sea_orm::Set(record.source_thread.clone()),
+                    proof_json: sea_orm::Set(json.clone()),
+                    bytes: sea_orm::Set(i64::try_from(json.len())?),
+                };
+                if shared_prefix.is_some() {
+                    new_rows.push(row);
+                    continue;
+                }
+                compaction_frozen_import_data::Entity::insert(row)
+                    .on_conflict(
+                        OnConflict::columns([
+                            compaction_frozen_import_data::Column::ManifestId,
+                            compaction_frozen_import_data::Column::Ordinal,
+                        ])
+                        .do_nothing()
+                        .to_owned(),
+                    )
+                    .exec_without_returning(tx)
+                    .await?;
             }
+        }
+    }
+    if shared_prefix.is_some() {
+        ensure!(
+            !ready && start == next && verified == batch.len(),
+            "import binding changed before atomic publication"
+        );
+        if !new_rows.is_empty() {
+            compaction_frozen_import_data::Entity::insert_many(new_rows)
+                .exec_without_returning(tx)
+                .await?;
         }
     }
     if start == next && !ready {
@@ -1516,10 +1640,13 @@ pub async fn compaction_append_frozen_imports(
                     )
                     .and(Expr::col(compaction_frozen_history::Column::Ready).eq(Expr::val(0_i64))),
             )
-            .exec(&tx)
+            .exec(tx)
             .await?;
     }
-    for (ordinal, _, _, _, json) in &batch {
+    if shared_prefix.is_some() {
+        return Ok(());
+    }
+    for (ordinal, _, _, _, json) in batch {
         ensure!(
             compaction_frozen_import::Entity::find()
                 .select_only()
@@ -1541,13 +1668,12 @@ pub async fn compaction_append_frozen_imports(
                         )
                 )
                 .into_tuple::<i64>()
-                .one(&tx)
+                .one(tx)
                 .await?
                 .is_some(),
             "import binding changed or retry changed immutable metadata"
         );
     }
-    tx.commit().await?;
     Ok(())
 }
 

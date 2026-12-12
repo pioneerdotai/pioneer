@@ -16,6 +16,7 @@ pub mod frozen_expiry;
 pub mod frozen_geometry;
 pub mod frozen_import;
 pub mod frozen_lifetime;
+mod frozen_publication;
 pub mod frozen_reachability;
 pub mod frozen_storage;
 pub mod frozen_storage_reads;

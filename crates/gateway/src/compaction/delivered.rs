@@ -22,6 +22,13 @@ pub(crate) struct AuthorizedOutputBranch {
     pub(super) source_threads: BTreeSet<String>,
 }
 
+/// Only the single-line shortcut performs this probe. Move its result into
+/// that capture once, without caching anything across retries.
+pub(crate) enum PrefixProbe {
+    NoSnapshot,
+    Candidate(Box<super::coverage::CheckpointGraphResolver>),
+}
+
 /// Kept inside this request; this is not a reusable permission token. The
 /// consumer rechecks the authorization generation before publishing its result.
 pub(crate) struct AuthorizedOutputSet {
@@ -99,7 +106,7 @@ impl MessageProcessor {
         use_checkpoint: bool,
         before: Option<chrono::DateTime<chrono::FixedOffset>>,
         excluded_turn: Option<&str>,
-    ) -> Result<AuthorizedOutputSet> {
+    ) -> Result<(AuthorizedOutputSet, Option<PrefixProbe>)> {
         scope_current_stage(Stage::HistoryOutputs, async {
             let authorization_revision = self.current_authorization_revision().await?;
             let resolver = AuthorizationResolver::new(store.clone());
@@ -124,13 +131,37 @@ impl MessageProcessor {
                 .compaction_head(&super::native::native_owner(workspace, destination))
                 .await?;
             let mut fence = store.compaction_history_read_fence().await?;
-            if use_checkpoint {
-                fence.delivery_checkpoint.clone_from(&checkpoint);
+            // The retained prefix must come from an earlier Task snapshot.
+            // A negative probe skips the failed shortcut and its second full
+            // authorization pass. A hit grants nothing: keep all tail checks.
+            let mut prefix = None;
+            if use_checkpoint
+                && let (Some(head), Some(turn)) = (checkpoint.as_deref(), excluded_turn)
+            {
+                if store
+                    .compaction_history_tail_available(workspace, destination, head, turn)
+                    .await?
+                {
+                    fence.delivery_checkpoint.clone_from(&checkpoint);
+                } else {
+                    prefix = Some(PrefixProbe::NoSnapshot);
+                }
             }
             fence.before = before;
-            let selection = store
-                .history_lane_selection(workspace, destination, excluded_turn, &fence, true)
-                .await?;
+            let metadata = async {
+                if let Some(id) = fence.delivery_checkpoint.as_deref() {
+                    let mut graph = Box::<super::coverage::CheckpointGraphResolver>::default();
+                    // Only sealed metadata after approving the destination.
+                    // Permissions and exact source identities are checked at use.
+                    let _ = graph.prefetch_published(store, workspace, id).await?;
+                    prefix = Some(PrefixProbe::Candidate(graph));
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (selection, ()) = tokio::try_join!(
+                store.history_lane_selection(workspace, destination, excluded_turn, &fence, true),
+                metadata
+            )?;
             let mut source_epochs = BTreeMap::from([(destination.to_owned(), epoch)]);
             access.insert(destination.to_owned(), true);
             let turns = selection
@@ -360,16 +391,19 @@ impl MessageProcessor {
                 )
             );
             record_work(Work::Branches, branches.len() as u64);
-            Ok(AuthorizedOutputSet {
-                workspace: workspace.into(),
-                destination: destination.into(),
-                checkpoint,
-                fence,
-                selection,
-                authorization_revision,
-                source_epochs,
-                branches,
-            })
+            Ok((
+                AuthorizedOutputSet {
+                    workspace: workspace.into(),
+                    destination: destination.into(),
+                    checkpoint,
+                    fence,
+                    selection,
+                    authorization_revision,
+                    source_epochs,
+                    branches,
+                },
+                prefix,
+            ))
         })
         .await
     }
@@ -441,25 +475,27 @@ impl MessageProcessor {
                 && policy.is_none_or(|p| p.include_parent_summary);
             loop {
                 let mut outputs = Vec::with_capacity(lines.len());
+                let mut prefix = None;
                 for line in &lines {
-                    outputs.push(
-                        if super::frozen::policy_omits_history(line.policy.as_ref()) {
-                            None
-                        } else {
-                            Some(
-                                self.authorize_delivered_output_branches_before(
-                                    store,
-                                    principal,
-                                    workspace,
-                                    &line.thread,
-                                    use_checkpoint && line.before.is_none(),
-                                    line.before,
-                                    line.excluded_turn.as_deref(),
-                                )
-                                .await?,
-                            )
-                        },
-                    );
+                    if super::frozen::policy_omits_history(line.policy.as_ref()) {
+                        outputs.push(None);
+                        continue;
+                    }
+                    let (authorized, probe) = self
+                        .authorize_delivered_output_branches_before(
+                            store,
+                            principal,
+                            workspace,
+                            &line.thread,
+                            use_checkpoint && line.before.is_none(),
+                            line.before,
+                            line.excluded_turn.as_deref(),
+                        )
+                        .await?;
+                    if probe.is_some() {
+                        prefix = probe;
+                    }
+                    outputs.push(Some(authorized));
                 }
                 ensure!(
                     outputs
@@ -476,6 +512,7 @@ impl MessageProcessor {
                     workspace,
                     &lines,
                     &selections,
+                    prefix,
                 )
                 .await;
                 let mut prepared = match capture {

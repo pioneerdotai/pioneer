@@ -252,3 +252,65 @@ async fn poison_source_progress_and_scope_are_bounded() {
         pioneer_postgres_pools::PostgresWriteClass::Maintenance
     );
 }
+
+#[pioneer_postgres_test::postgres_test]
+async fn context_boundary_respects_capture_time_and_turn_scope() {
+    use crate::history_fence::compaction_history_read_fence;
+    use crate::history_turn_pages::{
+        compaction_history_selected_turn_page, compaction_history_turn_page,
+    };
+    use chrono::Timelike;
+
+    let db = fixture().await;
+    let cutoff = (chrono::Utc::now() + chrono::Duration::days(1))
+        .with_nanosecond(0)
+        .unwrap()
+        .fixed_offset();
+    db.execute_unprepared(
+        "INSERT INTO turn(id,thread_id,status) VALUES ('z-other','thread','completed');
+         INSERT INTO turn_llm_context(id,turn_id,sequence,source,payload)
+         VALUES ('a','turn',1,'fixture','{}'),('z','z-other',17,'fixture','{}')",
+    )
+    .await
+    .unwrap();
+    let first = compaction_history_read_fence(&db).await.unwrap();
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO turn_llm_context(id,turn_id,sequence,source,payload,created_at)
+         VALUES ('b','turn',2,'fixture','{}',$1)",
+        [cutoff.into()],
+    ))
+    .await
+    .unwrap();
+    let mut next = compaction_history_read_fence(&db).await.unwrap();
+    assert!(next.context_order > first.context_order);
+    let at = async |fence| {
+        let page = compaction_history_turn_page(&db, "ws", "thread", "", &fence)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].id, "turn");
+        assert_eq!(page[1].context_high_water, 17);
+        let selected = compaction_history_selected_turn_page(
+            &db,
+            "ws",
+            "thread",
+            &["turn".to_owned()],
+            &fence,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].context_high_water, page[0].context_high_water);
+        page[0].context_high_water
+    };
+    assert_eq!(at(first).await, 1);
+    assert_eq!(at(next.clone()).await, 2);
+    next.before = Some(cutoff);
+    assert_eq!(at(next).await, 1);
+    db.execute_unprepared("DELETE FROM turn_llm_context WHERE turn_id='turn'")
+        .await
+        .unwrap();
+    let empty = compaction_history_read_fence(&db).await.unwrap();
+    assert_eq!(at(empty).await, 0);
+}
