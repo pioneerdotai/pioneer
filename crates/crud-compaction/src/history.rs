@@ -259,7 +259,20 @@ pub async fn compaction_task_basis_thread<C: ConnectionTrait>(
     thread: &str,
     turn: &str,
 ) -> Result<Option<String>> {
-    Ok(task_run_turn::Entity::find()
+    task_basis_thread_matching(db, workspace, thread, turn, None).await
+}
+
+/// Match a shared frozen projection against the exact accepted TaskRun without
+/// fetching a legacy transcript. The final operation binding repeats the
+/// descriptor and lineage checks in its write transaction.
+pub(crate) async fn task_basis_thread_matching<C: ConnectionTrait>(
+    db: &C,
+    workspace: &str,
+    thread: &str,
+    turn: &str,
+    projection: Option<&pioneer_compaction::frozen::FrozenHistoryRef>,
+) -> Result<Option<String>> {
+    let mut query = task_run_turn::Entity::find()
         .select_only()
         .join(
             JoinType::InnerJoin,
@@ -345,10 +358,19 @@ pub async fn compaction_task_basis_thread<C: ConnectionTrait>(
                         task_run_conversation_snapshot::Column::WorkspaceId,
                     ))),
                 ),
-        )
-        .into_tuple::<String>()
-        .one(db)
-        .await?)
+        );
+    if let Some(projection) = projection {
+        query = query
+            .filter(
+                task_run_conversation_snapshot::Column::FrozenManifestId
+                    .eq(&projection.manifest_id),
+            )
+            .filter(
+                task_run_conversation_snapshot::Column::HistoryJson
+                    .eq(serde_json::to_string(projection)?),
+            );
+    }
+    Ok(query.into_tuple::<String>().one(db).await?)
 }
 
 /// For a destination without a creator execution, select the most recent

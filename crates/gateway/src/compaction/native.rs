@@ -778,6 +778,7 @@ async fn prepare_native_projection_with_prepared(
             &store,
             workspace,
             thread,
+            &context.turn_id,
             source_projection.as_ref(),
             &layout,
             &mut plan,

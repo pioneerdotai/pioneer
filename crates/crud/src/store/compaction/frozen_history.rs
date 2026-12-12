@@ -110,6 +110,18 @@ impl CrudStore {
             .await
     }
 
+    pub async fn compaction_replay_projection_owner(
+        &self,
+        workspace: &str,
+        thread: &str,
+        turn: &str,
+        descriptor: &FrozenHistoryRef,
+    ) -> Result<Option<String>> {
+        self.compaction_store()
+            .compaction_replay_projection_owner(workspace, thread, turn, descriptor)
+            .await
+    }
+
     pub async fn compaction_frozen_history_page(
         &self,
         workspace: &str,

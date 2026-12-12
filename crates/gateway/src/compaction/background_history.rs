@@ -718,6 +718,7 @@ pub(crate) async fn prepare_completed_history_owned(
             &store,
             workspace,
             thread,
+            turn,
             Some(&descriptor),
             &layout,
             &mut plan,

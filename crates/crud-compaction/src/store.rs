@@ -934,6 +934,35 @@ impl CompactionStore {
         .await
     }
 
+    /// Local projections need only the frozen header. A different owner must
+    /// be the parent that supplied this exact execution's accepted manifest.
+    pub async fn compaction_replay_projection_owner(
+        &self,
+        workspace: &str,
+        thread: &str,
+        turn: &str,
+        descriptor: &FrozenHistoryRef,
+    ) -> Result<Option<String>> {
+        let Some(owner) = self
+            .compaction_frozen_history_owner(workspace, descriptor)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if owner == thread {
+            return Ok(Some(owner));
+        }
+        let parent = crate::history::task_basis_thread_matching(
+            &self.connection,
+            workspace,
+            thread,
+            turn,
+            Some(descriptor),
+        )
+        .await?;
+        Ok(parent.filter(|parent| parent == &owner))
+    }
+
     pub async fn compaction_frozen_history_page(
         &self,
         workspace: &str,

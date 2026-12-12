@@ -454,6 +454,14 @@ async fn frozen_own_imports_require_exact_output_membership_and_atomic_publicati
         db.execute_unprepared(statement).await.unwrap();
     }
     let operation = admit_import_operation(&store, "own-c", "context-c", "turn-c").await;
+    assert_eq!(
+        store
+            .compaction_replay_projection_owner("ws", "context-c", "turn-c", &context)
+            .await
+            .unwrap(),
+        None,
+        "lineage alone cannot authorize reference reads"
+    );
     assert!(
         store
             .compaction_bind_source_projection(&operation.id, &context)
@@ -464,6 +472,25 @@ async fn frozen_own_imports_require_exact_output_membership_and_atomic_publicati
     db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
         "WITH frozen_root_fixture(run_id,task_id,workspace_id,conversation_thread_id,history_json,created_at) AS (VALUES ('run-c','task','ws','thread',$1,CURRENT_TIMESTAMP)) INSERT INTO task_run_conversation_snapshot(run_id,task_id,workspace_id,conversation_thread_id,history_json,created_at,frozen_manifest_id) SELECT run_id,task_id,workspace_id,conversation_thread_id,history_json,created_at,CASE WHEN history_json IS JSON OBJECT THEN (history_json)::json->>'manifest_id' END FROM frozen_root_fixture",
         [serde_json::to_string(&context).unwrap().into()])).await.unwrap();
+    assert_eq!(
+        store
+            .compaction_replay_projection_owner("ws", "context-c", "turn-c", &context)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("thread")
+    );
+    // The shared copy even has the same digest and message count. Only the
+    // accepted manifest may supply the replay edges for this execution.
+    for (turn, projection) in [("turn-c", &shared), ("other-turn", &context)] {
+        assert_eq!(
+            store
+                .compaction_replay_projection_owner("ws", "context-c", turn, projection)
+                .await
+                .unwrap(),
+            None
+        );
+    }
     assert!(
         store
             .compaction_bind_source_projection(&operation.id, &output)
