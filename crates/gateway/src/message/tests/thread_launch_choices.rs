@@ -1325,6 +1325,18 @@ pub(super) async fn foreground_target_fixture(processor: &Arc<MessageProcessor>,
     );
 }
 
+fn created_launch_target(created: &serde_json::Value) -> pioneer_protocol::AgentToolTargetOption {
+    // thread_create refreshes the catalog, which can also reveal older children
+    // omitted during setup. Only the creation receipt identifies the new target.
+    let thread_id = created["threadResult"]["threadId"].as_str().unwrap();
+    let targets: Vec<pioneer_protocol::AgentToolTargetOption> =
+        serde_json::from_value(created["targetOptions"].clone()).unwrap();
+    targets
+        .into_iter()
+        .find(|target| target.thread_id == thread_id)
+        .expect("the created thread must have a launch option")
+}
+
 async fn delegated_launch_target(
     processor: &Arc<MessageProcessor>,
     tools: &pioneer_agent::TurnToolMaterialization,
@@ -1352,32 +1364,19 @@ async fn delegated_launch_target(
     .unwrap()
     .unwrap();
     let payload: serde_json::Value = serde_json::from_str(&outbox.payload_json).unwrap();
-    foreground_target_fixture(processor, payload["created_thread_id"].as_str().unwrap()).await;
-    let targets: Vec<pioneer_protocol::AgentToolTargetOption> =
-        serde_json::from_value(created["targetOptions"].clone()).unwrap();
-    targets
-        .into_iter()
-        .find(|target| !options.target_options.iter().any(|old| old.id == target.id))
-        .unwrap()
+    let target = created_launch_target(&created);
+    assert_eq!(
+        target.thread_id,
+        payload["created_thread_id"].as_str().unwrap()
+    );
+    foreground_target_fixture(processor, &target.thread_id).await;
+    target
 }
 
 #[pioneer_postgres_test::postgres_test]
 async fn source_at_max_depth_can_start_only_an_independent_root() {
     use sea_orm::PaginatorTrait;
     let (processor, mut context, mut tools) = fixture().await;
-    // This fixture seeds the parent directly in CRUD. Restore its Turn before
-    // exercising the same in-memory terminal lifecycle as subsequent children.
-    let parent_thread = processor
-        .crud_store
-        .get_thread_model(&context.thread_id)
-        .await
-        .unwrap()
-        .unwrap();
-    processor
-        .thread_manager
-        .system_thread_restore_persisted(parent_thread, Some(SandboxMode::FullAccess))
-        .await
-        .unwrap();
     let db = processor.crud_store.database_connection();
     let graph_root = processor
         .agent_action_binding(&context.turn_id)
@@ -1413,18 +1412,7 @@ async fn source_at_max_depth_can_start_only_an_independent_root() {
             json!({"optionId":creation.id}),
         )
         .await;
-        let targets: Vec<pioneer_protocol::AgentToolTargetOption> =
-            serde_json::from_value(created["targetOptions"].clone()).unwrap();
-        let current = targets
-            .iter()
-            .find(|option| {
-                !binding
-                    .options
-                    .target_options
-                    .iter()
-                    .any(|old| old.id == option.id)
-            })
-            .unwrap();
+        let current = created_launch_target(&created);
         let call_id = format!("depth-source-{depth}");
         call(
             &tools,
@@ -1445,6 +1433,7 @@ async fn source_at_max_depth_can_start_only_an_independent_root() {
         .unwrap()
         .unwrap();
         let payload: serde_json::Value = serde_json::from_str(&outbox.payload_json).unwrap();
+        assert_eq!(payload["dispatch"]["thread_id"], current.thread_id);
         assert_eq!(payload["dispatch"]["depth"], depth);
         let mut previous = processor
             .crud_store
@@ -1582,6 +1571,7 @@ async fn source_at_max_depth_can_start_only_an_independent_root() {
             .await
             .unwrap()
             .unwrap();
+    assert_eq!(payload["dispatch"]["thread_id"], target.thread_id);
     assert_eq!(payload["dispatch"]["depth"], 0);
     assert!(execution.parent_execution_id.is_none());
     assert_eq!(execution.work_graph_root_execution_id, execution.id);
@@ -1631,22 +1621,11 @@ async fn source_at_max_depth_can_start_only_an_independent_root() {
         json!({"optionId":home_creation.id}),
     )
     .await;
-    let home_targets: Vec<pioneer_protocol::AgentToolTargetOption> =
-        serde_json::from_value(home["targetOptions"].clone()).unwrap();
+    let home_target = created_launch_target(&home);
+    assert_ne!(home_target.id, target.id);
     let refreshed = processor
         .agent_action_binding(&context.turn_id)
         .await
-        .unwrap();
-    let home_target = home_targets
-        .iter()
-        .find(|option| {
-            !binding
-                .options
-                .target_options
-                .iter()
-                .any(|old| old.id == option.id)
-                && option.id != target.id
-        })
         .unwrap();
     // Setup can defer scanning the child lineage. Explicit option discovery
     // must still return the same opaque destination under current authority.
