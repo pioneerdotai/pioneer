@@ -8,6 +8,7 @@ use gpui_webview::WebView;
 use pioneer_client::{apps::AppViewContextSource, core::ClientCore};
 use pioneer_observability::{app_startup::AppTrace, scenario::Outcome};
 use std::{sync::Arc, time::Duration};
+mod clipboard;
 mod download;
 mod view_bridge;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,6 +54,7 @@ pub struct AppView {
     page_ready: bool,
     host_requests: Option<Task<()>>,
     downloads: Option<Task<()>>,
+    clipboard: clipboard::Session,
     pending_thread_lookups: usize,
     _poll: Option<Task<()>>,
     failed: bool,
@@ -63,6 +65,7 @@ pub struct AppView {
 impl EventEmitter<AppViewEvent> for AppView {}
 impl Drop for AppView {
     fn drop(&mut self) {
+        self.clipboard.set_visible(false);
         for mut wait in [self.publication_wait.take(), self.render_wait.take()]
             .into_iter()
             .flatten()
@@ -146,6 +149,7 @@ impl AppView {
                 page_ready: false,
                 host_requests: None,
                 downloads: None,
+                clipboard: Default::default(),
                 pending_thread_lookups: 0,
                 _poll: Some(poll),
                 failed: false,
@@ -177,8 +181,11 @@ impl AppView {
                 cx.notify();
             });
         }
+        self.clipboard
+            .set_visible(visible && self.webview.as_ref().is_some_and(|v| v.read(cx).visible()));
     }
     pub fn hide(&self, cx: &App) {
+        self.clipboard.set_visible(false);
         if let Some(view) = &self.webview {
             let _ = view.read(cx).set_visible(false);
         }
@@ -386,6 +393,7 @@ impl AppView {
         if self.publication.as_ref().is_none_or(|p| p.state != "ready") {
             self.hide(cx);
             if self.webview.take().is_some() {
+                self.clipboard = Default::default();
                 self.document_binding.lock().unwrap().invalidate();
             }
             self.page_ready = false;
@@ -444,6 +452,7 @@ impl AppView {
                     let document_loaded = self.document_loaded.clone();
                     let document_binding = self.document_binding.clone();
                     let origin = page.origin.clone();
+                    let clipboard = self.clipboard.gate.clone();
                     let builder = page
                         .configure(
                             wry::WebViewBuilder::new_with_web_context(context),
@@ -452,10 +461,12 @@ impl AppView {
                         .with_background_color(native_background(cx))
                         .with_on_page_load_handler(move |event, _| match event {
                             wry::PageLoadEvent::Started => {
+                                clipboard.set_loaded(false);
                                 document_binding.lock().unwrap().begin_document();
                                 document_loaded.store(false, std::sync::atomic::Ordering::Release);
                             }
                             wry::PageLoadEvent::Finished => {
+                                clipboard.set_loaded(true);
                                 document_loaded.store(true, std::sync::atomic::Ordering::Release);
                             }
                         });
@@ -467,11 +478,16 @@ impl AppView {
                         trace.result(&bridge);
                     }
                     let (builder, requests) = bridge?;
-                    let (builder, downloads) = download::install(builder, origin);
+                    let (builder, downloads) = download::install(builder, origin.clone());
                     let native_trace = build
                         .as_ref()
                         .map(|trace| trace.stage("desktop.webview_native_create"));
                     let native = WebView::build(builder, window, cx);
+                    #[cfg(any(target_os = "linux", target_os = "windows"))]
+                    let native = native.and_then(|view| {
+                        self.clipboard.install(&view, origin, window, cx)?;
+                        Ok(view)
+                    });
                     if let Some(trace) = native_trace {
                         trace.result(&native);
                     }
@@ -726,7 +742,10 @@ impl AppPage {
         builder
             .with_incognito(true)
             .with_devtools(development)
+            // Keep the native paste gesture. Wry’s blanket grant would also
+            // authorize programmatic reads without an explicit paste.
             .with_clipboard(false)
+            .with_initialization_script_for_main_only(include_str!("clipboard.js"), false)
             .with_visible(false)
             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
             .with_navigation_handler(self.navigate)

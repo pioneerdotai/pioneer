@@ -16,3 +16,6 @@ denied = "आपके पास इस ऐप की पहुँच नही�
 origin_required = "इस ऐप के लिए अलग ओरिजिन ज़रूरी है। Gateway अपडेट करें या ऐप्स के लिए अलग डोमेन कॉन्फ़िगर करें।"
 download_failed = "फ़ाइल सहेजी नहीं जा सकी।"
 download_dismiss = "ठीक है"
+clipboard_question = "क्या इस ऐप को एक बार क्लिपबोर्ड पढ़ने की अनुमति दें?"
+clipboard_once = "एक बार अनुमति दें"
+clipboard_cancel = "रद्द करें"
