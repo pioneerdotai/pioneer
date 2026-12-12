@@ -86,7 +86,7 @@ current_sources(source_scope,source_id,source_version,thread_id,workspace_id) AS
   AND current_basis.workspace_id=o.workspace_id
 ),
 accepted_imports AS MATERIALIZED (
- SELECT i.source_scope, i.source_id,
+ SELECT i.message_ordinal, i.source_scope, i.source_id,
   CASE WHEN i.bytes BETWEEN 0 AND 262144
     AND octet_length(i.proof_json)=i.bytes AND i.proof_json IS JSON OBJECT
    THEN CASE WHEN
@@ -128,7 +128,7 @@ accepted_imports AS MATERIALIZED (
  -- Seek the import-ordinal range of this one bound manifest before applying
  -- proof predicates. The limit is the already-validated size of that range.
  JOIN LATERAL (
-  SELECT source_scope, source_id, source_version, source_thread, proof_json, bytes
+  SELECT message_ordinal, source_scope, source_id, source_version, source_thread, proof_json, bytes
   FROM compaction_frozen_import entries
   WHERE entries.manifest_id=h.id
    AND entries.ordinal>=0 AND entries.ordinal<h.import_count
@@ -137,18 +137,33 @@ accepted_imports AS MATERIALIZED (
  ) i ON true
 ),
 accepted_basis_messages AS MATERIALIZED (
- SELECT CASE WHEN f.reference_json IS JSON OBJECT
-  THEN f.reference_json::json ELSE '{}'::json END AS document
- FROM current_operation o
- JOIN compaction_operation_projection p ON p.operation_id=o.id
- JOIN compaction_frozen_history h ON h.id=p.manifest_id
-  AND h.workspace_id=o.workspace_id AND h.ready=1 AND h.expired=0
-  AND h.message_count>=0 AND h.import_count>=0 AND h.next_ordinal=h.message_count
-  AND h.identity_sha256=p.identity_sha256 AND h.imports_sha256=p.imports_sha256
-  AND h.import_count=p.import_count AND h.next_import=p.import_count
- JOIN compaction_frozen_message f ON f.manifest_id=h.id AND f.ordinal>=0 AND f.ordinal<h.message_count
-  AND f.manifest_id=(SELECT manifest_id FROM compaction_operation_projection WHERE operation_id=$1)
- LIMIT 65537
+ -- PreparedSourceProjection::bind accepts a different owner only for this
+ -- execution's exact TaskRun snapshot. A shared manifest stores roles from
+ -- the parent's perspective. Its own local messages are inherited here,
+ -- except for ordinals carrying a separate, explicit OWN import.
+ SELECT b.document,
+  (b.document ->> 'inherited')='true' OR (
+   b.parent_thread IS NOT NULL AND (b.document ->> 'inherited')='false'
+   AND (b.document ->> 'source_thread')=b.parent_thread
+   AND COALESCE(b.document ->> 'context_thread',b.parent_thread)=b.parent_thread
+   AND (b.import_count=0 OR b.ordinal NOT IN (SELECT message_ordinal FROM accepted_imports))
+  ) AS inherited
+ FROM (
+  SELECT f.ordinal, h.import_count,
+   CASE WHEN h.owner_thread<>o.thread_id THEN h.owner_thread END AS parent_thread,
+   CASE WHEN f.reference_json IS JSON OBJECT
+    THEN f.reference_json::json ELSE '{}'::json END AS document
+  FROM current_operation o
+  JOIN compaction_operation_projection p ON p.operation_id=o.id
+  JOIN compaction_frozen_history h ON h.id=p.manifest_id
+   AND h.workspace_id=o.workspace_id AND h.ready=1 AND h.expired=0
+   AND h.message_count>=0 AND h.import_count>=0 AND h.next_ordinal=h.message_count
+   AND h.identity_sha256=p.identity_sha256 AND h.imports_sha256=p.imports_sha256
+   AND h.import_count=p.import_count AND h.next_import=p.import_count
+  JOIN compaction_frozen_message f ON f.manifest_id=h.id AND f.ordinal>=0 AND f.ordinal<h.message_count
+   AND f.manifest_id=(SELECT manifest_id FROM compaction_operation_projection WHERE operation_id=$1)
+  LIMIT 65537
+ ) b
 ),
 accepted_basis AS (
  SELECT (f.document #>> '{source_thread}') AS source_thread,
@@ -159,7 +174,7 @@ accepted_basis AS (
   CASE WHEN json_typeof(f.document -> 'sources')='array'
    THEN f.document -> 'sources' ELSE '[]'::json END
  ) AS j(value)
- WHERE (f.document #>> '{inherited}')='true'
+ WHERE f.inherited
  LIMIT 65537
 ),
 basis_within_bound AS (
@@ -269,7 +284,7 @@ accepted_basis_atoms AS (
  WHERE g.source_scope NOT LIKE 'checkpoint:%'
 ),
 basis_input_claims AS MATERIALIZED (
- SELECT f.document AS carrier,
+ SELECT f.document AS carrier, f.inherited,
   (a.value #>> '{represented_thread}') AS represented_thread,
   (a.value #>> '{represented_source,scope}') AS represented_scope,
   (a.value #>> '{represented_source,id}') AS represented_id,
@@ -300,7 +315,7 @@ accepted_basis_input_aliases AS (
  FROM basis_input_claims a,basis_within_bound bound
  WHERE bound.valid AND (SELECT COUNT(*) FROM basis_input_claims)<65537
   AND (SELECT COUNT(*) FROM basis_input_conflicts)<65537
-  AND (a.carrier #>> '{inherited}')='true'
+  AND a.inherited
   AND (a.carrier #>> '{complete}')='true'
   AND (a.carrier #>> '{protected_input}')='false'
   AND a.source_scope LIKE 'input:%' AND a.represented_scope LIKE 'input:%'

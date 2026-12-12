@@ -1705,13 +1705,18 @@ async fn real_composer_native_start_preempts_background_owned_by_the_visible_roo
     if foreground.is_err() {
         let state = harness.crud_store.get_task(&composer.id).await.unwrap().unwrap();
         let runs = state.runs.iter().map(|run| (&run.status, &run.error)).collect::<Vec<_>>();
+        let mut child_turns = Vec::new();
+        for child in &state.task_run_turns {
+            let turn = harness.crud_store.get_turn(&child.thread_id, &child.turn_id).await.unwrap();
+            child_turns.push((&child.turn_id, turn.map(|(_, turn)| (turn.status, turn.error))));
+        }
         let old = check::Entity::find_by_id("priority-old-answer")
             .one(&harness.crud_store.database_connection())
             .await
             .unwrap();
         panic!(
             "technical Composer foreground must preempt root background without manual release, \
-             background={:?}, runs={runs:?}, provider calls={}",
+             background={:?}, runs={runs:?}, child turns={child_turns:?}, provider calls={}",
             old.and_then(|row| row.outcome),
             provider.call_count(),
         );
