@@ -1033,7 +1033,7 @@ impl PackageCatalogView {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{is_agent_wait, wait_until_idle};
     use gpui_kit::TestAppContext;
     use pioneer_client::rpc::JsonRpcResponseError;
 
