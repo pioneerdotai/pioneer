@@ -1,6 +1,7 @@
 //! Completion ownership for one entry in the existing CLI session registry.
 use super::{
-    CLIAgentRuntimeSession, CLIAgentRuntimeSessionLifecycle, log_session_lifecycle_failure,
+    CLIAgentRuntimeSession, CLIAgentRuntimeSessionKey, CLIAgentRuntimeSessionLifecycle,
+    log_session_lifecycle_failure,
 };
 use crate::cli_runtime::session_instance::CliSessionInstanceId;
 use anyhow::{Result, anyhow, bail};
@@ -420,7 +421,7 @@ impl CliSessionStopOwner {
     pub(crate) fn conflicts_with_stop<'a>(
         &self,
         captured: &[Self],
-        bindings: impl IntoIterator<Item = (&'a super::manager::CLIAgentRuntimeSessionKey, &'a str)>,
+        bindings: impl IntoIterator<Item = (&'a CLIAgentRuntimeSessionKey, &'a str)>,
     ) -> bool {
         captured
             .iter()
@@ -441,9 +442,7 @@ impl CliSessionStopOwner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli_runtime::manager::{
-        CLIAgentRuntimeSessionKey, NoopCLIAgentRuntimeSessionLifecycle,
-    };
+    use crate::cli_runtime::manager::NoopCLIAgentRuntimeSessionLifecycle;
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::Notify;
 
