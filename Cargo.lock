@@ -12540,6 +12540,7 @@ dependencies = [
  "dirs 7.0.0",
  "gpui-kit",
  "gpui-webview",
+ "gtk",
  "pioneer-client",
  "pioneer-observability",
  "rand 0.10.5",
@@ -12548,6 +12549,9 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "webkit2gtk",
+ "webview2-com",
+ "windows 0.62.2",
  "wry",
 ]
 
