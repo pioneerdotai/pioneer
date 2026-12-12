@@ -10,11 +10,9 @@ use axum::http::{HeaderMap, Method};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use pioneer_protocol::{
-    ANTIGRAVITY_AGENT_AVATAR_REVISION, CLAUDE_AGENT_AVATAR_REVISION, CODEX_AGENT_AVATAR_REVISION,
-    CURSOR_AGENT_AVATAR_DARK_REVISION, CURSOR_AGENT_AVATAR_LIGHT_REVISION,
-    GROK_AGENT_AVATAR_DARK_REVISION, GROK_AGENT_AVATAR_LIGHT_REVISION,
-    OPENCODE_AGENT_AVATAR_DARK_REVISION, OPENCODE_AGENT_AVATAR_LIGHT_REVISION,
-    PIONEER_AGENT_AVATAR_REVISION, PrincipalId, ProfileAvatarMediaType, RequestId,
+    CLAUDE_AGENT_AVATAR_REVISION, CODEX_AGENT_AVATAR_REVISION, OPENCODE_AGENT_AVATAR_DARK_REVISION,
+    OPENCODE_AGENT_AVATAR_LIGHT_REVISION, PIONEER_AGENT_AVATAR_REVISION, PrincipalId,
+    ProfileAvatarMediaType, RequestId,
 };
 use serde::Deserialize;
 
@@ -38,15 +36,7 @@ const OPENCODE_AGENT_AVATAR_LIGHT_BYTES: &[u8] =
 const OPENCODE_AGENT_AVATAR_DARK_BYTES: &[u8] =
     include_bytes!("../../../assets/opencode-avatar-dark.png");
 
-const ANTIGRAVITY_AGENT_AVATAR_BYTES: &[u8] =
-    include_bytes!("../../../assets/antigravity-avatar.png");
-const GROK_AGENT_AVATAR_LIGHT_BYTES: &[u8] =
-    include_bytes!("../../../assets/grok-avatar-light.png");
-const GROK_AGENT_AVATAR_DARK_BYTES: &[u8] = include_bytes!("../../../assets/grok-avatar-dark.png");
-const CURSOR_AGENT_AVATAR_LIGHT_BYTES: &[u8] =
-    include_bytes!("../../../assets/cursor-avatar-light.png");
-const CURSOR_AGENT_AVATAR_DARK_BYTES: &[u8] =
-    include_bytes!("../../../assets/cursor-avatar-dark.png");
+const ACP_AVATARS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/acp_avatars.rs"));
 
 #[derive(Debug, Deserialize)]
 pub(super) struct MemberAvatarPath {
@@ -131,12 +121,11 @@ pub(super) fn system_agent_avatar(revision: &str) -> Option<&'static [u8]> {
         CLAUDE_AGENT_AVATAR_REVISION => CLAUDE_AGENT_AVATAR_BYTES,
         OPENCODE_AGENT_AVATAR_LIGHT_REVISION => OPENCODE_AGENT_AVATAR_LIGHT_BYTES,
         OPENCODE_AGENT_AVATAR_DARK_REVISION => OPENCODE_AGENT_AVATAR_DARK_BYTES,
-        ANTIGRAVITY_AGENT_AVATAR_REVISION => ANTIGRAVITY_AGENT_AVATAR_BYTES,
-        GROK_AGENT_AVATAR_LIGHT_REVISION => GROK_AGENT_AVATAR_LIGHT_BYTES,
-        GROK_AGENT_AVATAR_DARK_REVISION => GROK_AGENT_AVATAR_DARK_BYTES,
-        CURSOR_AGENT_AVATAR_LIGHT_REVISION => CURSOR_AGENT_AVATAR_LIGHT_BYTES,
-        CURSOR_AGENT_AVATAR_DARK_REVISION => CURSOR_AGENT_AVATAR_DARK_BYTES,
-        _ => return None,
+        _ => {
+            return ACP_AVATARS
+                .iter()
+                .find_map(|&(key, bytes)| (revision == key).then_some(bytes));
+        }
     })
 }
 
@@ -276,28 +265,24 @@ mod tests {
     }
 
     #[test]
+    fn acp_registry_avatars_are_available_in_both_themes() {
+        for agent in pioneer_protocol::AcpAgent::all() {
+            for dark in [false, true] {
+                let revision = agent.avatar_revision(dark);
+                assert_ne!(revision, PIONEER_AGENT_AVATAR_REVISION, "{}", agent.id());
+                let bytes = system_agent_avatar(revision).expect(agent.id());
+                assert!(bytes.len() <= pioneer_protocol::SYSTEM_AGENT_AVATAR_MAX_BYTES);
+                assert_eq!(hex::encode(Sha256::digest(bytes)), revision);
+                assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+                assert_eq!(&bytes[16..20], &1024u32.to_be_bytes());
+                assert_eq!(&bytes[20..24], &1024u32.to_be_bytes());
+            }
+        }
+    }
+
+    #[test]
     fn embedded_agent_avatars_match_their_shared_immutable_revisions() {
         for (bytes, revision) in [
-            (
-                ANTIGRAVITY_AGENT_AVATAR_BYTES,
-                ANTIGRAVITY_AGENT_AVATAR_REVISION,
-            ),
-            (
-                GROK_AGENT_AVATAR_LIGHT_BYTES,
-                GROK_AGENT_AVATAR_LIGHT_REVISION,
-            ),
-            (
-                GROK_AGENT_AVATAR_DARK_BYTES,
-                GROK_AGENT_AVATAR_DARK_REVISION,
-            ),
-            (
-                CURSOR_AGENT_AVATAR_LIGHT_BYTES,
-                CURSOR_AGENT_AVATAR_LIGHT_REVISION,
-            ),
-            (
-                CURSOR_AGENT_AVATAR_DARK_BYTES,
-                CURSOR_AGENT_AVATAR_DARK_REVISION,
-            ),
             (PIONEER_AGENT_AVATAR_BYTES, PIONEER_AGENT_AVATAR_REVISION),
             (CODEX_AGENT_AVATAR_BYTES, CODEX_AGENT_AVATAR_REVISION),
             (CLAUDE_AGENT_AVATAR_BYTES, CLAUDE_AGENT_AVATAR_REVISION),
@@ -311,6 +296,7 @@ mod tests {
             ),
         ] {
             assert_eq!(system_agent_avatar(revision), Some(bytes));
+            assert!(bytes.len() <= pioneer_protocol::SYSTEM_AGENT_AVATAR_MAX_BYTES);
             assert_eq!(hex::encode(Sha256::digest(bytes)), revision);
             assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         }

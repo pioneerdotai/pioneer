@@ -2834,7 +2834,7 @@ async fn setup_cli_runtime_skill_preflight_harness_with_workspace(
                 enabled: true,
                 binary_path: if runtime_kind == CLIAgentRuntimeKind::Acp {
                     temp.path()
-                        .join(pioneer_protocol::AcpAgent::Grok.binary())
+                        .join(pioneer_protocol::AcpAgent::GROK.binary())
                         .display()
                         .to_string()
                 } else {

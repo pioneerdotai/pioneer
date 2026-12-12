@@ -35,6 +35,7 @@ pub(super) struct AcpSession {
     handshake: OnceLock<AcpSessionHandshake>,
     instruction_fingerprint: String,
     bridge: Arc<OnceLock<AcpMcpBridge>>,
+    bridge_skipped: OnceLock<()>,
     scope: super::acp_provider::AcpMcpScope,
     expected_session: Option<String>,
     timeout: Duration,
@@ -208,6 +209,7 @@ impl AcpSession {
             handshake: OnceLock::new(),
             instruction_fingerprint: instructions.fingerprint().to_owned(),
             bridge,
+            bridge_skipped: OnceLock::new(),
             scope,
             expected_session: native_session_id.clone(),
             timeout,
@@ -220,26 +222,24 @@ impl AcpSession {
         // are published to the same owner after the handshake.
         let client = session.client.clone();
         startup.retain_session(session.clone());
-        if let Some(config) = managed_mcp {
-            let bridge = AcpMcpBridge::prepare(config, instance, pid).await?;
-            ensure!(session.bridge.set(bridge).is_ok(), "duplicate ACP bridge");
-        }
         let (capabilities, initialize) = tokio::select! {
             result = AcpCapabilities::initialize_with(&client, json!({"fs":{"readTextFile":true,"writeTextFile":true},"terminal":true}), *parameterized_model_picker, timeout) => result?,
             _ = startup.cancelled() => bail!("ACP startup cancelled"),
         };
-        let bridge_instructions;
-        let text = if let Some(bridge) = session.bridge.get() {
-            bridge_instructions = format!(
-                "{}\n\nPioneer supplies its tools through the MCP server named `{}` in this session. Use its advertised tool names.",
-                instructions.text(),
-                bridge.server_name()
-            );
-            bridge_instructions.as_str()
-        } else {
-            instructions.text()
-        };
-        let instructions = AcpInstructionDelivery::new(agent, &initialize, text, mode);
+        if let Some(config) = managed_mcp {
+            if capabilities.declines_stdio_mcp {
+                ensure!(
+                    config.projection.is_optional(),
+                    "ACP agent does not accept requested MCP tools"
+                );
+                let _ = session.bridge_skipped.set(());
+            } else {
+                let bridge = AcpMcpBridge::prepare(config, instance, pid).await?;
+                ensure!(session.bridge.set(bridge).is_ok(), "duplicate ACP bridge");
+            }
+        }
+        let instructions =
+            AcpInstructionDelivery::new(agent, &initialize, instructions.text(), mode);
         ensure!(
             session
                 .handshake
@@ -258,6 +258,66 @@ impl AcpSession {
         self.handshake.get().expect("ACP handshake before use")
     }
 
+    fn connected_bridge(&self) -> Option<&AcpMcpBridge> {
+        self.bridge
+            .get()
+            .filter(|_| self.bridge_skipped.get().is_none())
+    }
+
+    async fn open_with_bridge(
+        &self,
+        bridge: &AcpMcpBridge,
+        cwd: &str,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let instructions = &self.handshake().instructions;
+        let servers = [bridge.server()?];
+        let stop_waiting = tokio_util::sync::CancellationToken::new();
+        // Stdio MCP has no positive capability bit in ACP v1. Some agents
+        // accept session/new and ignore mcpServers. Allow asynchronous attach
+        // after the reply, but never skip validation once a peer connected.
+        let open = instructions.open(&self.client, cwd, &servers, timeout);
+        let connect = bridge.connect(&self.instance, &stop_waiting);
+        tokio::pin!(open, connect);
+        let (snapshot, connected) = tokio::select! {
+            result = &mut connect => {
+                let connected = result?;
+                (open.await?, connected)
+            }
+            result = &mut open => {
+                let snapshot = result?;
+                let connected = if bridge.is_optional() {
+                    let grace = Duration::from_secs(2).min(timeout / 2);
+                    match tokio::time::timeout(grace, &mut connect).await {
+                        Ok(connected) => connected?,
+                        Err(_) => {
+                            stop_waiting.cancel();
+                            connect.await?
+                        }
+                    }
+                } else {
+                    connect.await?
+                };
+                (snapshot, connected)
+            }
+        };
+        if !connected {
+            self.skip_bridge(bridge).await?;
+        }
+        Ok(snapshot)
+    }
+
+    async fn skip_bridge(&self, bridge: &AcpMcpBridge) -> Result<()> {
+        ensure!(bridge.is_optional(), "Requested MCP tools are required");
+        bridge.retire(&self.instance).await?;
+        let _ = self.bridge_skipped.set(());
+        tracing::warn!(
+            agent = self.agent.id(),
+            "ACP session proceeding without optional Pioneer MCP tools"
+        );
+        Ok(())
+    }
+
     async fn open_thread(
         &self,
         existing: Option<&str>,
@@ -274,15 +334,20 @@ impl AcpSession {
             "ACP thread open mode does not match the session owned by this connection"
         );
         if open.is_none() {
-            let metadata = Some(&self.handshake().instructions.session_fields);
             self.scope.validate()?;
             let snapshot = if let Some(bridge) = self.bridge.get() {
-                let servers = [bridge.server()?];
-                let open = self
-                    .client
-                    .new_session(&params.cwd, &servers, metadata, timeout);
-                match tokio::try_join!(open, bridge.connect(&self.instance)) {
-                    Ok((snapshot, ())) => snapshot,
+                match self.open_with_bridge(bridge, &params.cwd, timeout).await {
+                    Ok(snapshot) => snapshot,
+                    Err(error)
+                        if bridge.is_optional() && super::acp_provider::rejected_params(&error) =>
+                    {
+                        // Only a rejected session/new can be retried. Never replay a prompt.
+                        self.skip_bridge(bridge).await?;
+                        self.handshake()
+                            .instructions
+                            .open(&self.client, &params.cwd, &[], timeout)
+                            .await?
+                    }
                     Err(error) => {
                         self.client.invalidate();
                         bridge.retire(&self.instance).await?;
@@ -291,8 +356,9 @@ impl AcpSession {
                     }
                 }
             } else {
-                self.client
-                    .new_session(&params.cwd, &[], metadata, timeout)
+                self.handshake()
+                    .instructions
+                    .open(&self.client, &params.cwd, &[], timeout)
                     .await?
             };
             *open = Some(OpenSession {
@@ -348,7 +414,7 @@ impl AcpSession {
             self.instruction_fingerprint.as_str() == params.elevated_instructions.fingerprint(),
             "ACP turn instructions do not match its owning session"
         );
-        if self.agent == pioneer_protocol::AcpAgent::Antigravity {
+        if self.agent == pioneer_protocol::AcpAgent::ANTIGRAVITY {
             let native_mode = match self.mode {
                 pioneer_protocol::TurnPermissionMode::FullAccess => None,
                 pioneer_protocol::TurnPermissionMode::AutoAcceptEdits => Some("accept-edits"),
@@ -383,6 +449,16 @@ impl AcpSession {
         )
         .await?;
         let mut prompt = self.handshake().instructions.prompt_blocks();
+        if let Some(bridge) = self.connected_bridge() {
+            prompt.push(pioneer_cli_agent_runtime::acp::text(format!(
+                "Pioneer supplies its tools through the MCP server named `{}` in this session. Use its advertised tool names.\n\n",
+                bridge.server_name()
+            )));
+        } else if self.bridge_skipped.get().is_some() {
+            prompt.push(pioneer_cli_agent_runtime::acp::text(
+                "Pioneer's MCP tools are unavailable in this session. Use only tools you actually have.\n\n"
+            ));
+        }
         super::input_mapping::append_acp_prompt_content(
             &self.handshake().capabilities,
             &params.input,
@@ -432,7 +508,7 @@ impl AcpSession {
             pending.session == session && pending.turn == turn,
             "ACP dispatch identity mismatch"
         );
-        let bridge = self.bridge.get();
+        let bridge = self.connected_bridge();
         self.scope.validate()?;
         if let Some(before_send) = before_send
             && !before_send.await?
@@ -648,7 +724,7 @@ impl CLIAgentRuntimeSession for AcpSession {
             state.pioneer_owner.is_none() && state.active.is_none() && state.pending.is_none(),
             "ACP generation already has a turn owner"
         );
-        let metadata = match self.bridge.get() {
+        let metadata = match self.connected_bridge() {
             Some(bridge) => Some(
                 bridge
                     .reserve(&self.instance, pioneer_thread, pioneer_turn)
@@ -940,7 +1016,13 @@ pub(super) async fn select_config(
         .session_config_options(session_id)
         .context("ACP session config is unavailable")?;
     let option = config_option(&options, category);
-    if option.is_none() && category == "model" && value == super::acp_provider::DEFAULT_MODEL {
+    if category == "model" && value == super::acp_provider::DEFAULT_MODEL {
+        // Discovery may only have had a default, even when this session
+        // now advertises a selector. Keep the agent's own choice.
+        return Ok(());
+    }
+    if option.is_none() && category == "thought_level" {
+        tracing::debug!("ACP session has no reasoning selector, using provider defaults");
         return Ok(());
     }
     let option =
@@ -949,14 +1031,36 @@ pub(super) async fn select_config(
     if option["currentValue"] == value {
         return Ok(());
     }
+    if client.uses_legacy_selector(session_id, category) {
+        let (method, params) = match category {
+            "model" => (
+                "session/set_model",
+                json!({"sessionId":session_id,"modelId":value}),
+            ),
+            "mode" => (
+                "session/set_mode",
+                json!({"sessionId":session_id,"modeId":value}),
+            ),
+            _ => bail!("Unknown legacy ACP selector"),
+        };
+        client.request(method, params, timeout).await?;
+        return Ok(());
+    }
     let id = option["id"].as_str().context("missing ACP config ID")?;
     let result = match client
         .set_config_option(session_id, id, value, false, timeout)
         .await
     {
+        Err(error)
+            if category == "thought_level"
+                && pioneer_cli_agent_runtime::acp::AcpRpcError::method_unavailable(&error) =>
+        {
+            tracing::debug!("ACP agent does not implement optional reasoning selection");
+            return Ok(());
+        }
         // Older Grok agents rejected the standard string during deserialization.
         Err(error)
-            if agent == pioneer_protocol::AcpAgent::Grok
+            if agent == pioneer_protocol::AcpAgent::GROK
                 && error
                     .downcast_ref::<pioneer_cli_agent_runtime::acp::AcpRpcError>()
                     .is_some_and(|error| error.code == -32602) =>
@@ -1007,7 +1111,7 @@ async fn route_events(
                     (Some(active), Some(params)) if params["sessionId"] == active.session => {
                         let mut events = active.ensure_started();
                         let update = &params["update"];
-                        if agent == pioneer_protocol::AcpAgent::Grok
+                        if agent == pioneer_protocol::AcpAgent::GROK
                             && let Some(start) = params["_meta"]["streamStartMs"].as_i64()
                         {
                             active.observe_grok_stream(start, &mut events);

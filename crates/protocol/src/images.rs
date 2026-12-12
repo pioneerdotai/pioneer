@@ -3,6 +3,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub const IMAGE_MAX_BYTES: usize = 256 * 1024;
+/// Budget for immutable, bundled agent PNGs. Uploads keep the smaller image limit.
+pub const SYSTEM_AGENT_AVATAR_MAX_BYTES: usize = 512 * 1024;
 pub const IMAGE_MAX_DIMENSION: u32 = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

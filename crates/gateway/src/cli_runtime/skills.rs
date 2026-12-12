@@ -171,9 +171,19 @@ pub(crate) fn cli_runtime_native_skills_root(
         pioneer_protocol::CLIAgentRuntimeKind::Codex => {
             pioneer_cli_agent_runtime::process::expand_home_path(&runtime.home_path, None)?
         }
+        pioneer_protocol::CLIAgentRuntimeKind::Acp => {
+            let home = super::config::selected_cli_profile_path(runtime)?;
+            // A generic agent uses the OS home. Keep managed skill exports
+            // private to Pioneer rather than creating a shared ~/skills.
+            match pioneer_protocol::AcpAgent::from_executable(&runtime.binary_path) {
+                Some(agent) if agent.profile_variable().is_none() => {
+                    home.join(".pioneer").join("acp").join(agent.id())
+                }
+                _ => home,
+            }
+        }
         pioneer_protocol::CLIAgentRuntimeKind::Claude
-        | pioneer_protocol::CLIAgentRuntimeKind::OpenCode
-        | pioneer_protocol::CLIAgentRuntimeKind::Acp => {
+        | pioneer_protocol::CLIAgentRuntimeKind::OpenCode => {
             super::config::selected_cli_profile_path(runtime)?
         }
     };

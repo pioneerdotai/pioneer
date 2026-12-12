@@ -116,13 +116,16 @@ impl<'de> Deserialize<'de> for GatewaySettings {
         {
             settings.migrate_default_claude_cli_runtime_instance();
             settings.migrate_default_opencode_cli_runtime_instance();
-            for count in 3..3 + pioneer_protocol::AcpAgent::ALL.len() {
+            // Complete the original six-provider list before importing registry entries.
+            for count in 3..6 {
                 settings.migrate_default_cli_runtime_instance(count);
             }
             if let Some(runtimes) = &mut settings.cli_runtimes {
                 runtimes.instances_authoritative = true;
+                runtimes.acp_registry_version = 0;
             }
         }
+        settings.migrate_acp_registry();
         Ok(settings)
     }
 }
@@ -399,6 +402,9 @@ struct GatewayCliRuntimeSettingsOverride {
     /// eligible for the legacy default-provider migrations.
     #[serde(default)]
     instances_authoritative: bool,
+    /// Once the registry is offered, a missing entry means the user removed it.
+    #[serde(default)]
+    acp_registry_version: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     instances: Vec<GatewayCliRuntimeInstanceSettingsOverride>,
 }
@@ -1197,6 +1203,44 @@ impl GatewaySettings {
         config
     }
 
+    fn migrate_acp_registry(&mut self) {
+        let Some(runtimes) = &mut self.cli_runtimes else {
+            return;
+        };
+        if runtimes.acp_registry_version >= 1 {
+            return;
+        }
+        // Only expand a complete previous catalog. A subset (including an
+        // empty list) is an intentional selection. Profiles can be customized.
+        let Ok(defaults) = GatewayCliRuntimeSettingsOverride::default_supported() else {
+            return;
+        };
+        if !defaults.instances.iter().take(6).all(|expected| {
+            runtimes
+                .instances
+                .iter()
+                .any(|row| row.id == expected.id && row.kind == expected.kind)
+        }) {
+            return;
+        }
+        for row in defaults.instances.into_iter().skip(6) {
+            if !runtimes.instances.iter().any(|existing| {
+                existing.id == row.id
+                    || existing.nickname.eq_ignore_ascii_case(&row.nickname)
+                    || existing
+                        .display_name
+                        .eq_ignore_ascii_case(&row.display_name)
+                    || (existing.kind == row.kind
+                        && pioneer_protocol::AcpAgent::from_executable(&existing.binary_path)
+                            .is_some_and(|agent| agent.id() == row.id))
+            }) {
+                runtimes.instances.push(row);
+            }
+        }
+        runtimes.acp_registry_version = 1;
+        self.migrated = true;
+    }
+
     fn migrate_default_opencode_cli_runtime_instance(&mut self) -> bool {
         self.migrate_default_cli_runtime_instance(2)
     }
@@ -1220,7 +1264,10 @@ impl GatewaySettings {
                     runtimes.instances.iter().any(|instance| {
                         instance.id == expected.id
                             && instance.kind == expected.kind
-                            && (instance.enabled.is_none() || instance.enabled == expected.enabled)
+                            && (instance.enabled.is_none()
+                                || instance.enabled == expected.enabled
+                                || (expected.kind == GatewayCliAgentRuntimeKindConfig::Acp
+                                    && instance.enabled == Some(expected.id == "antigravity")))
                             && instance.binary_path == expected.binary_path
                             && instance.home_path == expected.home_path
                             && instance.shadow_home_path.is_none()
@@ -2154,6 +2201,7 @@ impl GatewayCliRuntimeSettingsOverride {
 
         Ok(Self {
             instances_authoritative: true,
+            acp_registry_version: 1,
             instances: normalized_instances,
         })
     }
@@ -4514,7 +4562,10 @@ backend = "keystore"
         .expect("gateway settings should parse");
         let mut config = gateway_config_with_keepawake(false);
         config.cli_agent_runtime.enabled = true;
-        assert_eq!(config.effective_cli_agent_runtime_instances().len(), 6);
+        assert_eq!(
+            config.effective_cli_agent_runtime_instances().len(),
+            3 + pioneer_protocol::AcpAgent::all().len()
+        );
 
         let snapshot = settings.snapshot(&config);
         assert!(snapshot.cli_runtimes.instances.is_empty());
@@ -4548,7 +4599,10 @@ backend = "keystore"
         assert!(config.effective_cli_agent_runtime_instances().is_empty());
 
         let snapshot = settings.snapshot(&config);
-        assert_eq!(snapshot.cli_runtimes.instances.len(), 6);
+        assert_eq!(
+            snapshot.cli_runtimes.instances.len(),
+            3 + pioneer_protocol::AcpAgent::all().len()
+        );
         assert_eq!(snapshot.cli_runtimes.instances[0].id, "codex");
         assert_eq!(snapshot.cli_runtimes.instances[1].id, "claude");
         let applied = settings.apply_to_gateway_config(config);
@@ -4727,7 +4781,10 @@ home_path = "~/.codex"
             .expect("settings should load and migrate");
         let snapshot = settings.snapshot(&gateway_config_with_keepawake(false));
 
-        assert_eq!(snapshot.cli_runtimes.instances.len(), 6);
+        assert_eq!(
+            snapshot.cli_runtimes.instances.len(),
+            3 + pioneer_protocol::AcpAgent::all().len()
+        );
         let codex = snapshot
             .cli_runtimes
             .instances
@@ -4767,6 +4824,32 @@ home_path = "~/.codex"
     }
 
     #[test]
+    fn registry_expansion_keeps_explicit_choices_and_never_resurrects_removed_agents() {
+        let mut old = super::GatewayCliRuntimeSettingsOverride::default_supported().unwrap();
+        old.instances.truncate(6);
+        old.instances[3].enabled = Some(false);
+        old.instances[4].enabled = Some(true);
+        old.instances[5].home_path = "~/cursor-work".into();
+        old.acp_registry_version = 0;
+        let mut settings: super::GatewaySettings =
+            toml::from_str("version = 1\n[secrets]\nbackend = \"keystore\"\n").unwrap();
+        settings.cli_runtimes = Some(old.clone());
+        let reload = |settings: &super::GatewaySettings| {
+            toml::from_str::<super::GatewaySettings>(&toml::to_string(settings).unwrap()).unwrap()
+        };
+        let mut migrated = reload(&settings);
+        assert!(migrated.migrated);
+        let rows = &mut migrated.cli_runtimes.as_mut().unwrap().instances;
+        assert_eq!(&rows[..6], &old.instances);
+        assert_eq!(rows.len(), 3 + pioneer_protocol::AcpAgent::all().len());
+        assert!(rows[6..].iter().all(|row| row.enabled.is_none()));
+        rows.truncate(6);
+        let saved = reload(&migrated);
+        assert!(!saved.migrated);
+        assert_eq!(saved.cli_runtimes.unwrap().instances, old.instances);
+    }
+
+    #[test]
     fn gateway_settings_migrates_legacy_defaults_but_preserves_an_explicit_three_provider_list() {
         use pioneer_protocol::{GatewayCliRuntimeSettings, GatewaySettingsUpdate};
 
@@ -4803,7 +4886,10 @@ home_path = "~/.codex"
         assert!(migrated.migrated);
         assert!(!super::read_gateway_settings(&path, 1).unwrap().migrated);
         let effective = migrated.effective_cli_runtime_settings(&config);
-        assert_eq!(effective.instances.len(), 6);
+        assert_eq!(
+            effective.instances.len(),
+            3 + pioneer_protocol::AcpAgent::all().len()
+        );
         assert!(
             effective
                 .instances
@@ -5261,7 +5347,7 @@ stderr_ring_lines = 73
         let path = directory.path().join("settings.toml");
         let mut settings = load_or_create_gateway_settings(&path, 1, "settings.toml").unwrap();
         let config = gateway_config_with_keepawake(false);
-        let mut instance = pioneer_protocol::AcpAgent::Antigravity.settings();
+        let mut instance = pioneer_protocol::AcpAgent::ANTIGRAVITY.settings();
         let explicit = Selection::Explicit {
             transport: Transport::Acp,
             instance: instance.id.clone(),

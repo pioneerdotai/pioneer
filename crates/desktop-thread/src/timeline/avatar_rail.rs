@@ -356,9 +356,7 @@ fn render_timeline_avatar(visual: &TimelineAvatarVisual) -> AnyElement {
         TimelineAvatarVisual::Agent {
             display_name: _,
             cached_path: Some(path),
-        } => AvatarSurface::new(Avatar::new().with_size(TIMELINE_AVATAR_SIZE).border_0())
-            .source(path.clone())
-            .into_any_element(),
+        } => AvatarSurface::agent(path.as_path(), TIMELINE_AVATAR_SIZE).into_any_element(),
         TimelineAvatarVisual::Agent { display_name, .. } => Avatar::new()
             .name(display_name.clone())
             .size(TIMELINE_AVATAR_SIZE)

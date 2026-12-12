@@ -32,6 +32,11 @@ enum ConfigResponse {
     Other,
     Open,
     Set(String),
+    Legacy {
+        session: String,
+        category: &'static str,
+        value: String,
+    },
 }
 
 impl ConfigResponse {
@@ -39,6 +44,21 @@ impl ConfigResponse {
         let session_id = || params["sessionId"].as_str().map(str::to_owned);
         match method {
             "session/new" => Self::Open,
+            "session/set_model" | "session/set_mode" => {
+                let (category, field) = if method == "session/set_model" {
+                    ("model", "modelId")
+                } else {
+                    ("mode", "modeId")
+                };
+                match (session_id(), params[field].as_str()) {
+                    (Some(session), Some(value)) => Self::Legacy {
+                        session,
+                        category,
+                        value: value.to_owned(),
+                    },
+                    _ => Self::Other,
+                }
+            }
             "session/set_config_option" => session_id().map_or(Self::Other, Self::Set),
             _ => Self::Other,
         }
@@ -51,6 +71,9 @@ impl ConfigResponse {
 struct SessionConfig {
     owned: Option<(String, Value)>,
     opening_updates: HashMap<String, Value>,
+    // Older v1 agents return models/modes separately. Keep the wire method
+    // out of provider-controlled config IDs and prefer current configOptions.
+    legacy: Vec<Value>,
 }
 
 impl SessionConfig {
@@ -58,6 +81,12 @@ impl SessionConfig {
         let (Some(id), Some(config)) = (params["sessionId"].as_str(), params.get("update")) else {
             return;
         };
+        if config["sessionUpdate"] == "current_mode_update" {
+            if let Some(value) = config["currentModeId"].as_str() {
+                self.update_legacy(id, "mode", value);
+            }
+            return;
+        }
         if config["sessionUpdate"] != "config_option_update" || !config["configOptions"].is_array()
         {
             return;
@@ -75,10 +104,32 @@ impl SessionConfig {
         }
     }
 
-    fn response(&mut self, purpose: ConfigResponse, result: &Value) {
-        if !result.is_object() {
-            return;
+    fn update_legacy(&mut self, session: &str, category: &str, value: &str) {
+        if self.is_open_for(session)
+            && let Some(selector) = self
+                .legacy
+                .iter_mut()
+                .find(|row| row["category"] == category)
+        {
+            selector["currentValue"] = json!(value);
         }
+    }
+
+    fn legacy_selector(&self, session: &str, category: &str) -> Option<&Value> {
+        let (owned, current) = self.owned.as_ref()?;
+        if session != owned
+            || current.as_array().is_some_and(|options| {
+                options
+                    .iter()
+                    .any(|option| option["category"] == category || option["id"] == category)
+            })
+        {
+            return None;
+        }
+        self.legacy.iter().find(|row| row["category"] == category)
+    }
+
+    fn response(&mut self, purpose: ConfigResponse, result: &Value) {
         let options = result
             .get("configOptions")
             .filter(|options| options.is_array());
@@ -90,6 +141,25 @@ impl SessionConfig {
                         .or_else(|| self.opening_updates.remove(id))
                         .unwrap_or_default();
                     self.opening_updates.clear();
+                    self.legacy = [
+                        legacy_selector(
+                            &result["models"],
+                            "model",
+                            "availableModels",
+                            "currentModelId",
+                            "modelId",
+                        ),
+                        legacy_selector(
+                            &result["modes"],
+                            "mode",
+                            "availableModes",
+                            "currentModeId",
+                            "id",
+                        ),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
                     self.owned = Some((id.to_owned(), options));
                 }
             }
@@ -100,6 +170,13 @@ impl SessionConfig {
                 {
                     *current = options.clone();
                 }
+            }
+            ConfigResponse::Legacy {
+                session,
+                category,
+                value,
+            } => {
+                self.update_legacy(&session, category, &value);
             }
             ConfigResponse::Other => {}
         }
@@ -113,8 +190,42 @@ impl SessionConfig {
         self.owned
             .as_ref()
             .filter(|(id, _)| id == session_id)
-            .map(|(_, options)| options.clone())
+            .map(|(_, options)| {
+                let mut options = options.as_array().cloned().unwrap_or_default();
+                for category in ["model", "mode"] {
+                    if let Some(legacy) = self.legacy_selector(session_id, category) {
+                        options.push(legacy.clone());
+                    }
+                }
+                Value::Array(options)
+            })
     }
+}
+
+fn legacy_selector(
+    data: &Value,
+    category: &str,
+    available: &str,
+    current: &str,
+    key: &str,
+) -> Option<Value> {
+    let choices = data[available]
+        .as_array()?
+        .iter()
+        .filter_map(|row| {
+            let value = row[key].as_str().filter(|id| !id.is_empty())?;
+            Some(json!({
+                "value":value, "name":row["name"].as_str().unwrap_or(value),
+                "description":row["description"],
+            }))
+        })
+        .collect::<Vec<_>>();
+    (!choices.is_empty()).then(|| {
+        json!({
+            "id":category, "category":category, "type":"select",
+            "currentValue":data[current], "options":choices,
+        })
+    })
 }
 
 #[derive(Debug)]
@@ -140,6 +251,14 @@ impl std::fmt::Display for AcpRpcError {
 }
 
 impl std::error::Error for AcpRpcError {}
+
+impl AcpRpcError {
+    pub fn method_unavailable(error: &anyhow::Error) -> bool {
+        error
+            .downcast_ref::<Self>()
+            .is_some_and(|rpc| rpc.code == -32601)
+    }
+}
 
 fn rpc_error(error: sdk::Error) -> AcpRpcError {
     AcpRpcError {
@@ -211,7 +330,10 @@ impl EventLane {
                 if message.method == "session/update" {
                     let params = &message.params;
                     let mut config = self.config.lock().unwrap();
-                    if params["update"]["sessionUpdate"] == "config_option_update" {
+                    if matches!(
+                        params["update"]["sessionUpdate"].as_str(),
+                        Some("config_option_update" | "current_mode_update")
+                    ) {
                         config.notification(params);
                         return Ok(());
                     }
@@ -394,6 +516,14 @@ impl AcpClient {
         self.config.lock().unwrap().options(session_id)
     }
 
+    pub fn uses_legacy_selector(&self, session: &str, category: &str) -> bool {
+        self.config
+            .lock()
+            .unwrap()
+            .legacy_selector(session, category)
+            .is_some()
+    }
+
     pub fn is_usable(&self) -> bool {
         !self.closed.is_cancelled()
     }
@@ -411,7 +541,25 @@ impl AcpClient {
         ensure!(self.is_usable(), "ACP connection is closed");
         // Validate standard requests with the SDK schema. Preserve their
         // original payload through this bridge for vendor-specific _meta.
-        ClientRequest::parse_message(method, &params).map_err(rpc_error)?;
+        if method == "session/set_model" {
+            // The deprecated selector is no longer in the SDK schema. Permit
+            // only a model offered in this connection's legacy session/new.
+            let session = params["sessionId"]
+                .as_str()
+                .context("missing ACP session ID")?;
+            let model = params["modelId"].as_str().context("missing ACP model ID")?;
+            ensure!(
+                self.config
+                    .lock()
+                    .unwrap()
+                    .legacy_selector(session, "model")
+                    .and_then(|selector| selector["options"].as_array())
+                    .is_some_and(|choices| choices.iter().any(|row| row["value"] == model)),
+                "unadvertised legacy ACP model"
+            );
+        } else {
+            ClientRequest::parse_message(method, &params).map_err(rpc_error)?;
+        }
         if nested_config_value {
             ensure!(
                 method == "session/set_config_option",
@@ -610,6 +758,34 @@ mod tests {
             &json!({"configOptions":b}),
         );
         assert_eq!(config.options("owned"), Some(empty));
+    }
+
+    #[test]
+    fn legacy_selectors_follow_the_session_and_yield_to_modern_controls() {
+        let mut config = SessionConfig::default();
+        config.response(ConfigResponse::Open, &json!({
+            "sessionId":"s",
+            "models":{"currentModelId":"a","availableModels":[{"modelId":"a"},{"modelId":"b","name":"Beta"}]},
+            "modes":{"currentModeId":"ask","availableModes":[{"id":"ask"}]},
+        }));
+        let options = config.options("s").unwrap();
+        assert_eq!(options[0]["options"][1]["value"], "b");
+        assert_eq!(options[1]["currentValue"], "ask");
+        assert!(config.legacy_selector("other", "model").is_none());
+        config.response(
+            ConfigResponse::for_request(
+                "session/set_model",
+                &json!({"sessionId":"s","modelId":"b"}),
+            ),
+            &json!({}),
+        );
+        assert_eq!(config.options("s").unwrap()[0]["currentValue"], "b");
+        config.notification(&update(
+            "s",
+            &json!([{"id":"picker","category":"model","currentValue":"modern"}]),
+        ));
+        assert!(config.legacy_selector("s", "model").is_none());
+        assert_eq!(config.options("s").unwrap().as_array().unwrap().len(), 2);
     }
 
     #[test]
