@@ -15,6 +15,11 @@ pub struct AcpCapabilities {
     pub image: bool,
     pub embedded_context: bool,
     pub audio: bool,
+    pub system_prompt: bool,
+    pub auth_status: bool,
+    /// Stdio is part of the v1 baseline. Missing HTTP/SSE flags do not
+    /// imply a lack of stdio support. Respect an explicit opt-out only.
+    pub declines_stdio_mcp: bool,
 }
 
 impl AcpCapabilities {
@@ -62,17 +67,21 @@ impl AcpCapabilities {
             response["protocolVersion"] == 1,
             "agent did not negotiate ACP v1"
         );
+        Ok((Self::from_initialize(&response), response))
+    }
+
+    pub fn from_initialize(response: &Value) -> Self {
         let agent = &response["agentCapabilities"];
         let prompt = &agent["promptCapabilities"];
-        let supported = |value: &Value| value.as_bool().unwrap_or_default();
-        Ok((
-            Self {
-                image: supported(&prompt["image"]),
-                embedded_context: supported(&prompt["embeddedContext"]),
-                audio: supported(&prompt["audio"]),
-            },
-            response,
-        ))
+        let advertised = |value: &Value| value.is_object() || value == true;
+        Self {
+            image: prompt["image"] == true,
+            embedded_context: prompt["embeddedContext"] == true,
+            audio: prompt["audio"] == true,
+            system_prompt: advertised(&agent["sessionCapabilities"]["systemPrompt"]),
+            auth_status: advertised(&agent["auth"]["status"]),
+            declines_stdio_mcp: agent["mcpCapabilities"]["stdio"] == false,
+        }
     }
 }
 
@@ -120,6 +129,20 @@ pub fn text(value: impl Into<String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_treats_missing_optional_fields_as_a_text_only_agent() {
+        let minimal = AcpCapabilities::from_initialize(&json!({"protocolVersion":1}));
+        assert!(!minimal.image && !minimal.audio && !minimal.embedded_context);
+        assert!(!minimal.auth_status && !minimal.system_prompt && !minimal.declines_stdio_mcp);
+        let full = AcpCapabilities::from_initialize(&json!({"agentCapabilities":{
+            "promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},
+            "sessionCapabilities":{"systemPrompt":{}}, "auth":{"status":{}},
+            "mcpCapabilities":{"http":false,"sse":false},
+        }}));
+        assert!(full.image && full.audio && full.embedded_context);
+        assert!(full.auth_status && full.system_prompt && !full.declines_stdio_mcp);
+    }
 
     #[test]
     fn new_session_preserves_instructions_and_mcp() {

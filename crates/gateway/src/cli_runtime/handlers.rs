@@ -12792,7 +12792,14 @@ impl MessageProcessor {
                         proxy_url.as_deref(),
                     )
                     .await;
-                if probe.status != RuntimeStatus::Ready {
+                if probe.declines_stdio_mcp {
+                    readiness.supported = false;
+                    readiness.diagnostics.push(RuntimeDiagnostic {
+                        level: RuntimeDiagnosticLevel::Info,
+                        code: "cli_runtime.mcp.acp_stdio_unavailable".into(),
+                        message: "This agent does not accept stdio MCP servers. Native tools remain available.".into(),
+                    });
+                } else if probe.status != RuntimeStatus::Ready {
                     readiness.supported = false;
                     readiness.diagnostics.push(RuntimeDiagnostic {
                         level: RuntimeDiagnosticLevel::Warning,

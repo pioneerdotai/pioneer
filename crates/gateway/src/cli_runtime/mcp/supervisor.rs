@@ -542,6 +542,20 @@ impl CliMcpBridgeSupervisor {
         process_instance: &CliSessionInstanceId,
         attach_timeout: Duration,
     ) -> Result<CliMcpBridgeAttachment, CliMcpBridgeSupervisorError> {
+        self.await_attach_until(process_instance, attach_timeout, None)
+            .await?
+            .ok_or(CliMcpBridgeSupervisorError::AttachTimeout)
+    }
+
+    /// The caller can stop waiting for an optional server only until the
+    /// first peer connects. Once connected, all handshake checks are required.
+    /// On None the caller still owns the grant and must retire it.
+    pub(crate) async fn await_attach_until(
+        &self,
+        process_instance: &CliSessionInstanceId,
+        attach_timeout: Duration,
+        stop_waiting: Option<&CancellationToken>,
+    ) -> Result<Option<CliMcpBridgeAttachment>, CliMcpBridgeSupervisorError> {
         if attach_timeout.is_zero() {
             return Err(CliMcpBridgeSupervisorError::InvalidTimeout);
         }
@@ -567,9 +581,19 @@ impl CliMcpBridgeSupervisor {
         };
 
         let outcome = async {
-            let mut connection = timeout_at(deadline, listener.accept())
-                .await
-                .map_err(|_| CliMcpBridgeSupervisorError::AttachTimeout)??;
+            let mut connection = tokio::select! {
+                biased;
+                result = timeout_at(deadline, listener.accept()) => {
+                    match result {
+                        Err(_) if stop_waiting.is_some() => return Ok(None),
+                        Err(_) => return Err(CliMcpBridgeSupervisorError::AttachTimeout),
+                        Ok(peer) => peer?,
+                    }
+                }
+                () = async {
+                    if let Some(stop) = stop_waiting { stop.cancelled().await; }
+                }, if stop_waiting.is_some() => return Ok(None),
+            };
             let frame = timeout_at(deadline, connection.receive_frame())
                 .await
                 .map_err(|_| CliMcpBridgeSupervisorError::AttachTimeout)??
@@ -615,13 +639,14 @@ impl CliMcpBridgeSupervisor {
                 }
                 sleep(BOOTSTRAP_CONSUME_POLL).await;
             }
-            Ok((connection, bound))
+            Ok(Some((connection, bound)))
         }
         .await;
         drop(listener);
 
         let (connection, bound_grant) = match outcome {
-            Ok(attached) => attached,
+            Ok(Some(attached)) => attached,
+            Ok(None) => return Ok(None),
             Err(error) => {
                 if let Err(error) = self.revoke_session_result(process_instance).await {
                     tracing::warn!(error = %error, "CLI MCP cleanup retained");
@@ -643,10 +668,10 @@ impl CliMcpBridgeSupervisor {
         session.connection = Some(connection);
         session.bound_grant = Some(bound_grant.clone());
         session.state = CliMcpBridgeSessionState::Attached;
-        Ok(CliMcpBridgeAttachment {
+        Ok(Some(CliMcpBridgeAttachment {
             process_instance: process_instance.clone(),
             bound_grant,
-        })
+        }))
     }
 
     pub(crate) async fn take_transport(
@@ -1083,6 +1108,34 @@ mod tests {
 
         assert!(!bootstrap_path.exists());
         assert!(!endpoint_root.exists());
+    }
+
+    #[tokio::test]
+    async fn optional_attach_can_end_before_a_peer_connects_and_retire_the_grant() {
+        let root = temporary_root();
+        let supervisor = CliMcpBridgeSupervisor::new(root.path().join("sessions"));
+        let launch = supervisor.prepare(scope(1), expiry()).await.unwrap();
+        supervisor
+            .associate_provider_process(launch.process_instance(), std::process::id(), None)
+            .await
+            .unwrap();
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let attachment = supervisor
+            .await_attach_until(
+                launch.process_instance(),
+                Duration::from_secs(1),
+                Some(&stop),
+            )
+            .await
+            .unwrap();
+        assert!(attachment.is_none());
+        supervisor
+            .revoke_session_result(launch.process_instance())
+            .await
+            .unwrap();
+        assert!(!launch.bootstrap_path().exists());
+        assert!(launch.cleanup_confirmed());
     }
 
     #[tokio::test]

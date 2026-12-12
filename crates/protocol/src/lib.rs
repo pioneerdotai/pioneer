@@ -15,6 +15,7 @@ pub use thread_tool_result::{
 pub mod constants;
 
 mod access;
+mod acp_registry;
 mod agent_action;
 mod agent_authorship;
 mod agent_event;
@@ -39,7 +40,10 @@ mod jsonrpc;
 mod markdown;
 mod mcp;
 mod member;
-pub use images::{IMAGE_MAX_BYTES, IMAGE_MAX_DIMENSION, ImageMediaType, ImageReference};
+pub use images::{
+    IMAGE_MAX_BYTES, IMAGE_MAX_DIMENSION, ImageMediaType, ImageReference,
+    SYSTEM_AGENT_AVATAR_MAX_BYTES,
+};
 mod memory;
 mod notification;
 mod patch_history;
@@ -81,6 +85,7 @@ pub use access::{
     AccessChangeKind, AccessChangeOutcome, AccessChangedNotification, AuthorizationChangeKind,
     AuthorizationChangeScope, AuthorizationProjectionChangedNotification, PolicyGeneration,
 };
+pub use acp_registry::AcpAgent;
 pub use agent_action::{
     AgentActionIntent, AgentActionKind, AgentActionNormalizationError, AgentBoundRuntimeSelection,
     AgentReviewDecision, AgentTaskActionSelection, AgentTaskControl, AgentThreadAudienceTemplate,
@@ -338,7 +343,7 @@ pub use provider::{
 };
 pub use public_error::{PUBLIC_ERROR_VERSION, PublicError, PublicErrorCode, PublicErrorStage};
 pub use settings::{
-    AcpAgent, GatewayCliRuntimeInstanceSettings, GatewayCliRuntimeSettings, GatewayGeneralSettings,
+    GatewayCliRuntimeInstanceSettings, GatewayCliRuntimeSettings, GatewayGeneralSettings,
     GatewayGeneralSettingsUpdate, GatewayMemoryModelSelection, GatewayMemoryModelSelectionSource,
     GatewayMemorySettings, GatewayModelCatalogProxyUpdate, GatewayModelCatalogSettings,
     GatewayNativeAgentConfig, GatewayRemoteAccessErrorKind, GatewayRemoteAccessSettings,

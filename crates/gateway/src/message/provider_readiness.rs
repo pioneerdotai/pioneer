@@ -1122,6 +1122,7 @@ impl MessageProcessor {
         // A bounded pool also serializes selection on the same native profile.
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hasher = DefaultHasher::new();
+        pioneer_protocol::AcpAgent::from_executable(&instance.binary_path).hash(&mut hasher);
         crate::cli_runtime::config::selected_cli_profile_path(&instance)?
             .canonicalize()?
             .hash(&mut hasher);
@@ -2553,11 +2554,11 @@ fn cli_model_source_fingerprint(
         GatewayCliAgentRuntimeKindConfig::Codex => &["auth.json", "config.toml"],
         GatewayCliAgentRuntimeKindConfig::Claude => &[".credentials.json", "settings.json"],
         GatewayCliAgentRuntimeKindConfig::OpenCode => &["opencode.json", "opencode.jsonc"],
-        GatewayCliAgentRuntimeKindConfig::Acp => &[
-            "antigravity-cli/settings.json",
-            "antigravity-cli/oauth_creds.json",
-            "config/settings.json",
-        ],
+        GatewayCliAgentRuntimeKindConfig::Acp => {
+            pioneer_protocol::AcpAgent::from_executable(&instance.binary_path)
+                .map(pioneer_protocol::AcpAgent::profile_files)
+                .unwrap_or_default()
+        }
     };
     let revisions = homes
         .iter()

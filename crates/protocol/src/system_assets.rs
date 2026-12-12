@@ -34,13 +34,16 @@ pub const CURSOR_AGENT_AVATAR_DARK_REVISION: &str =
     "9bf05b91a51d8d929c1849d45420ae2c39dd6ba4666e826cc86913de5cc6891d";
 
 impl crate::AcpAgent {
-    pub const fn avatar_revision(self, dark: bool) -> &'static str {
+    pub fn avatar_revision(self, dark: bool) -> &'static str {
         match self {
-            Self::Antigravity => ANTIGRAVITY_AGENT_AVATAR_REVISION,
-            Self::Grok if dark => GROK_AGENT_AVATAR_DARK_REVISION,
-            Self::Grok => GROK_AGENT_AVATAR_LIGHT_REVISION,
-            Self::Cursor if dark => CURSOR_AGENT_AVATAR_DARK_REVISION,
-            Self::Cursor => CURSOR_AGENT_AVATAR_LIGHT_REVISION,
+            Self::ANTIGRAVITY => ANTIGRAVITY_AGENT_AVATAR_REVISION,
+            Self::GROK if dark => GROK_AGENT_AVATAR_DARK_REVISION,
+            Self::GROK => GROK_AGENT_AVATAR_LIGHT_REVISION,
+            Self::CURSOR if dark => CURSOR_AGENT_AVATAR_DARK_REVISION,
+            Self::CURSOR => CURSOR_AGENT_AVATAR_LIGHT_REVISION,
+            _ => self
+                .registry_avatar_revision(dark)
+                .unwrap_or(PIONEER_AGENT_AVATAR_REVISION),
         }
     }
 }
@@ -61,8 +64,7 @@ impl crate::TurnAuthorSnapshot {
     pub fn cli_avatar_revision(&self, dark: bool) -> Option<&'static str> {
         let kind = self.cli_runtime_kind?;
         if kind == crate::CLIAgentRuntimeKind::Acp
-            && let Some(agent) = crate::AcpAgent::ALL
-                .into_iter()
+            && let Some(agent) = crate::AcpAgent::all()
                 .find(|agent| Some(agent.avatar_revision(false)) == self.avatar_revision.as_deref())
         {
             return Some(agent.avatar_revision(dark));
@@ -105,17 +107,17 @@ mod tests {
         );
         for (agent, light, dark) in [
             (
-                AcpAgent::Cursor,
+                AcpAgent::CURSOR,
                 CURSOR_AGENT_AVATAR_LIGHT_REVISION,
                 CURSOR_AGENT_AVATAR_DARK_REVISION,
             ),
             (
-                AcpAgent::Grok,
+                AcpAgent::GROK,
                 GROK_AGENT_AVATAR_LIGHT_REVISION,
                 GROK_AGENT_AVATAR_DARK_REVISION,
             ),
             (
-                AcpAgent::Antigravity,
+                AcpAgent::ANTIGRAVITY,
                 ANTIGRAVITY_AGENT_AVATAR_REVISION,
                 ANTIGRAVITY_AGENT_AVATAR_REVISION,
             ),

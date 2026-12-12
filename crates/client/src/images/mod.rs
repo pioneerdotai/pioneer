@@ -223,7 +223,8 @@ impl ImageCacheService {
         while let Some(chunk) = response.body.next_chunk().await {
             ensure_not_cancelled(&cancellation)?;
             let chunk = chunk.map_err(map_http_error)?;
-            if bytes.len().saturating_add(chunk.len()) > IMAGE_MAX_BYTES {
+            // The declared length has already passed the route's byte limit.
+            if bytes.len().saturating_add(chunk.len()) > expected_length as usize {
                 return Err(ImageCacheError::InvalidResponse);
             }
             bytes.extend_from_slice(chunk.as_slice());
@@ -336,6 +337,13 @@ impl ImageCacheRequest {
     }
     fn storage_path(&self) -> String {
         self.path.clone()
+    }
+    fn max_bytes(&self) -> usize {
+        if self.path.strip_prefix("storage/system/agent/avatar/") == Some(self.revision.as_str()) {
+            pioneer_protocol::SYSTEM_AGENT_AVATAR_MAX_BYTES
+        } else {
+            IMAGE_MAX_BYTES
+        }
     }
     fn etag(&self) -> String {
         format!("\"{}\"", self.revision)
@@ -474,7 +482,7 @@ fn validate_response_head(
         .head
         .content_length
         .ok_or(ImageCacheError::InvalidResponse)?;
-    if length == 0 || length > IMAGE_MAX_BYTES as u64 {
+    if length == 0 || length > request.max_bytes() as u64 {
         return Err(ImageCacheError::InvalidResponse);
     }
     match response.head.content_type.as_deref() {
@@ -502,7 +510,7 @@ async fn persist_atomically(paths: &ImageCachePaths, bytes: &[u8]) -> Result<(),
         return Err(ImageCacheError::Disk);
     }
     drop(file);
-    if read_regular_file(paths.final_path.as_path())
+    if read_regular_file(paths.final_path.as_path(), bytes.len())
         .await?
         .is_some_and(|existing| existing == bytes)
     {
@@ -554,25 +562,26 @@ async fn verify_cached(
     if metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH) <= cutoff {
         return Ok(None);
     }
-    let Some(bytes) = read_regular_file(path).await? else {
+    let Some(bytes) = read_regular_file(path, request.max_bytes()).await? else {
         return Ok(None);
     };
-    let valid = !bytes.is_empty()
-        && bytes.len() <= IMAGE_MAX_BYTES
-        && sha256_hex(bytes.as_slice()) == request.revision;
+    let valid = !bytes.is_empty() && sha256_hex(bytes.as_slice()) == request.revision;
     Ok(valid
         .then(|| detect_image_media_type(bytes.as_slice()))
         .flatten())
 }
 
-async fn read_regular_file(path: &Path) -> Result<Option<Vec<u8>>, ImageCacheError> {
+async fn read_regular_file(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ImageCacheError> {
     let metadata = match fs::symlink_metadata(path).await {
         Ok(metadata) if metadata_is_plain_file(&metadata) => metadata,
         Ok(_) => return Ok(None),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(ImageCacheError::Disk),
     };
-    if metadata.len() > IMAGE_MAX_BYTES as u64 {
+    if metadata.len() > max_bytes as u64 {
         return Ok(None);
     }
     let mut options = OpenOptions::new();
@@ -584,15 +593,15 @@ async fn read_regular_file(path: &Path) -> Result<Option<Vec<u8>>, ImageCacheErr
         Err(_) => return Err(ImageCacheError::Disk),
     };
     let opened_metadata = file.metadata().await.map_err(|_| ImageCacheError::Disk)?;
-    if !metadata_is_plain_file(&opened_metadata) || opened_metadata.len() > IMAGE_MAX_BYTES as u64 {
+    if !metadata_is_plain_file(&opened_metadata) || opened_metadata.len() > max_bytes as u64 {
         return Ok(None);
     }
     let mut bytes = Vec::with_capacity(opened_metadata.len() as usize);
-    file.take(IMAGE_MAX_BYTES as u64 + 1)
+    file.take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .await
         .map_err(|_| ImageCacheError::Disk)?;
-    if bytes.len() > IMAGE_MAX_BYTES {
+    if bytes.len() > max_bytes {
         return Ok(None);
     }
     Ok(Some(bytes))
@@ -970,7 +979,12 @@ mod tests {
         fs::write(outside.as_path(), png(b"outside")).await.unwrap();
         symlink(outside.as_path(), linked.as_path()).unwrap();
 
-        assert_eq!(read_regular_file(linked.as_path()).await.unwrap(), None);
+        assert_eq!(
+            read_regular_file(linked.as_path(), IMAGE_MAX_BYTES)
+                .await
+                .unwrap(),
+            None
+        );
         assert_eq!(fs::read(outside.as_path()).await.unwrap(), png(b"outside"));
     }
 
@@ -1014,6 +1028,47 @@ mod tests {
         let paths = ImageCachePaths::new(temp.path(), &gateway_id(), &session_id(), &agent_request)
             .unwrap();
         assert!(paths.parent().ends_with("system/agent"));
+    }
+
+    #[tokio::test]
+    async fn large_system_avatars_download_and_revalidate_without_raising_upload_limits() {
+        let temp = tempfile::tempdir().unwrap();
+        let bytes = png(&vec![0; IMAGE_MAX_BYTES]);
+        let avatar = request(&bytes);
+        let agent = ImageCacheRequest::agent(avatar.avatar_revision.clone()).unwrap();
+        let member = ImageCacheRequest::member(avatar.clone()).unwrap();
+        let download = response(200, &avatar, bytes.clone());
+        assert_eq!(
+            validate_response_head(&download, &member),
+            Err(ImageCacheError::InvalidResponse)
+        );
+        let oversized = response(
+            200,
+            &avatar,
+            vec![0; pioneer_protocol::SYSTEM_AGENT_AVATAR_MAX_BYTES + 1],
+        );
+        assert_eq!(
+            validate_response_head(&oversized, &agent),
+            Err(ImageCacheError::InvalidResponse)
+        );
+        let http = Arc::new(FakeHttp {
+            responses: TokioMutex::new(VecDeque::from([
+                Ok(download),
+                Ok(response(304, &avatar, Vec::new())),
+            ])),
+            requests: TokioMutex::new(Vec::new()),
+        });
+        let service = ImageCacheService::with_http(http, temp.path(), gateway_id(), session_id());
+        let first = service
+            .resolve_image(agent.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(fs::read(first.local_path.as_path()).await.unwrap(), bytes);
+        let second = service
+            .resolve_image(agent, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(second.source, ImageCacheSource::Revalidated);
     }
 }
 

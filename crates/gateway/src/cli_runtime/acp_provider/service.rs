@@ -70,10 +70,10 @@ impl AcpSummaryService {
         let (mut config, scope) =
             spawn_config(&self.instance, &self.environment, directory.path())?;
         match scope.agent {
-            AcpAgent::Antigravity => {
+            AcpAgent::ANTIGRAVITY => {
                 config.args.push("--sandbox".into());
             }
-            AcpAgent::Grok => {
+            AcpAgent::GROK => {
                 let profile = directory.path().join("service.md");
                 std::fs::write(&profile, GROK_SERVICE_PROFILE)?;
                 config.args.insert(
@@ -91,7 +91,7 @@ impl AcpSummaryService {
                 config.env.insert_plain("GROK_STORAGE_MODE", "local");
                 config.env.insert_plain("GROK_MEMORY", "0");
             }
-            AcpAgent::Cursor => {}
+            _ => {}
         }
         let mut owner = self.owner.lock().await;
         ensure!(owner.is_none(), "ACP service already owns a process");
@@ -174,7 +174,7 @@ async fn run_prompt(
             instructions,
             TurnPermissionMode::Supervised,
         );
-        if scope.agent == AcpAgent::Antigravity {
+        if scope.agent == AcpAgent::ANTIGRAVITY {
             delivery.session_fields["_meta"]["disableBuiltInTools"] = json!(true);
         }
         scope.validate()?;
@@ -182,13 +182,11 @@ async fn run_prompt(
             .cwd
             .to_str()
             .context("ACP service directory must be UTF-8")?;
-        let opened = client
-            .new_session(cwd, &[], Some(&delivery.session_fields), timeout)
-            .await?;
+        let opened = delivery.open(client, cwd, &[], timeout).await?;
         let session = opened["sessionId"]
             .as_str()
             .context("ACP service session ID missing")?;
-        if scope.agent == AcpAgent::Cursor {
+        if scope.agent == AcpAgent::CURSOR {
             select_config(client, scope.agent, session, "mode", Some("ask"), timeout).await?;
         }
         select_config(client, scope.agent, session, "model", Some(model), timeout).await?;
@@ -297,7 +295,7 @@ fn finish(agent: AcpAgent, text: String, response: Value) -> Result<AcpServiceCo
     let grok_usage = &response["_meta"]["usage"];
     let totals = if response["usage"].is_object() {
         &response["usage"]
-    } else if agent == AcpAgent::Grok && grok_usage["usageIsIncomplete"] != true {
+    } else if agent == AcpAgent::GROK && grok_usage["usageIsIncomplete"] != true {
         grok_usage
     } else {
         &Value::Null
@@ -378,7 +376,7 @@ mod tests {
         assert_eq!(output, "partial");
         assert!(append_service_update(&mut output, &json!({"sessionUpdate":"tool_call"})).is_err());
         let result = finish(
-            AcpAgent::Grok,
+            AcpAgent::GROK,
             output,
             json!({"stopReason":"max_tokens","_meta":{"usage":{"outputTokens":3}}}),
         );
@@ -397,9 +395,9 @@ mod tests {
         let profile = fixture.path().join("account");
         fs::create_dir(&profile)?;
         for (agent, version) in [
-            (AcpAgent::Grok, "1.5.26"),
-            (AcpAgent::Antigravity, "1.5.26"),
-            (AcpAgent::Antigravity, "1.3.0"),
+            (AcpAgent::GROK, "1.5.26"),
+            (AcpAgent::ANTIGRAVITY, "1.5.26"),
+            (AcpAgent::ANTIGRAVITY, "1.3.0"),
         ] {
             fs::write(profile.join("version"), version)?;
             let executable = fixture.path().join(agent.binary());

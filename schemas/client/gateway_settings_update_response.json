@@ -533,7 +533,8 @@
               {
                 "binary_path": "agy",
                 "display_name": "Antigravity",
-                "enabled": true,
+                "enabled": false,
+                "enabled_automatically": true,
                 "home_path": "~/.gemini",
                 "id": "antigravity",
                 "kind": "acp",
@@ -543,6 +544,7 @@
                 "binary_path": "grok",
                 "display_name": "Grok",
                 "enabled": false,
+                "enabled_automatically": true,
                 "home_path": "~/.grok",
                 "id": "grok",
                 "kind": "acp",
@@ -552,10 +554,291 @@
                 "binary_path": "cursor-agent",
                 "display_name": "Cursor",
                 "enabled": false,
+                "enabled_automatically": true,
                 "home_path": "~/.cursor",
                 "id": "cursor",
                 "kind": "acp",
                 "nickname": "cursor"
+              },
+              {
+                "binary_path": "gemini",
+                "display_name": "Gemini CLI",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "gemini",
+                "kind": "acp",
+                "nickname": "gemini"
+              },
+              {
+                "binary_path": "copilot",
+                "display_name": "GitHub Copilot",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "copilot",
+                "kind": "acp",
+                "nickname": "copilot"
+              },
+              {
+                "binary_path": "kimi",
+                "display_name": "Kimi Code",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "kimi",
+                "kind": "acp",
+                "nickname": "kimi"
+              },
+              {
+                "binary_path": "kiro-cli",
+                "display_name": "Kiro CLI",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "kiro",
+                "kind": "acp",
+                "nickname": "kiro"
+              },
+              {
+                "binary_path": "qwen",
+                "display_name": "Qwen Code",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "qwen",
+                "kind": "acp",
+                "nickname": "qwen"
+              },
+              {
+                "binary_path": "droid",
+                "display_name": "Factory Droid",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "droid",
+                "kind": "acp",
+                "nickname": "droid"
+              },
+              {
+                "binary_path": "hermes",
+                "display_name": "Hermes Agent",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "hermes",
+                "kind": "acp",
+                "nickname": "hermes"
+              },
+              {
+                "binary_path": "goose",
+                "display_name": "Goose",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "goose",
+                "kind": "acp",
+                "nickname": "goose"
+              },
+              {
+                "binary_path": "vibe-acp",
+                "display_name": "Mistral Vibe",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "vibe",
+                "kind": "acp",
+                "nickname": "vibe"
+              },
+              {
+                "binary_path": "dsh",
+                "display_name": "DeepSeek Harness",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "dsh",
+                "kind": "acp",
+                "nickname": "dsh"
+              },
+              {
+                "binary_path": "kilo",
+                "display_name": "Kilo Code",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "kilo",
+                "kind": "acp",
+                "nickname": "kilo"
+              },
+              {
+                "binary_path": "muse",
+                "display_name": "Muse Code",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "muse",
+                "kind": "acp",
+                "nickname": "muse"
+              },
+              {
+                "binary_path": "mcode",
+                "display_name": "MiniMax Code",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "minimax",
+                "kind": "acp",
+                "nickname": "minimax"
+              },
+              {
+                "binary_path": "mimo",
+                "display_name": "MiMo Code",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "mimo",
+                "kind": "acp",
+                "nickname": "mimo"
+              },
+              {
+                "binary_path": "qodercli",
+                "display_name": "Qoder CLI",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "qoder",
+                "kind": "acp",
+                "nickname": "qoder"
+              },
+              {
+                "binary_path": "command-code",
+                "display_name": "Command Code",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "command_code",
+                "kind": "acp",
+                "nickname": "command_code"
+              },
+              {
+                "binary_path": "omp",
+                "display_name": "Oh My Pi",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "omp",
+                "kind": "acp",
+                "nickname": "omp"
+              },
+              {
+                "binary_path": "prime-agent",
+                "display_name": "Prime Agent",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "prime_agent",
+                "kind": "acp",
+                "nickname": "prime_agent"
+              },
+              {
+                "binary_path": "devin",
+                "display_name": "Devin",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "devin",
+                "kind": "acp",
+                "nickname": "devin"
+              },
+              {
+                "binary_path": "auggie",
+                "display_name": "Auggie CLI",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "auggie",
+                "kind": "acp",
+                "nickname": "auggie"
+              },
+              {
+                "binary_path": "cline",
+                "display_name": "Cline",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "cline",
+                "kind": "acp",
+                "nickname": "cline"
+              },
+              {
+                "binary_path": "codebuddy",
+                "display_name": "CodeBuddy Code",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "codebuddy",
+                "kind": "acp",
+                "nickname": "codebuddy"
+              },
+              {
+                "binary_path": "traecli",
+                "display_name": "TRAE CLI",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "trae",
+                "kind": "acp",
+                "nickname": "trae"
+              },
+              {
+                "binary_path": "autohand",
+                "display_name": "Autohand Code",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "autohand",
+                "kind": "acp",
+                "nickname": "autohand"
+              },
+              {
+                "binary_path": "jcode",
+                "display_name": "Jcode",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "jcode",
+                "kind": "acp",
+                "nickname": "jcode"
+              },
+              {
+                "binary_path": "reasonix",
+                "display_name": "Reasonix",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "reasonix",
+                "kind": "acp",
+                "nickname": "reasonix"
+              },
+              {
+                "binary_path": "fx",
+                "display_name": "fx",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "fx",
+                "kind": "acp",
+                "nickname": "fx"
+              },
+              {
+                "binary_path": "openclaw",
+                "display_name": "OpenClaw",
+                "enabled": false,
+                "enabled_automatically": true,
+                "home_path": "~",
+                "id": "openclaw",
+                "kind": "acp",
+                "nickname": "openclaw"
               }
             ]
           }

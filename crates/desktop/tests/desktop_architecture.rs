@@ -211,6 +211,7 @@ fn desktop_foundation_is_narrow() {
         dependencies(&manifest),
         [
             "gpui-kit".into(),
+            "image".into(),
             "pioneer-client".into(),
             "tokio".into(),
             "tokio-util".into()

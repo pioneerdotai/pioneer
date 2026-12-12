@@ -52,6 +52,7 @@ fn main() {
     let skills_root = repo_root.join("resources").join("skills");
     let bundled_manifest_path = skills_root.join("bundled-system-skills.toml");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is missing"));
+    embed_acp_avatars(&manifest_dir.join("assets"), &out_dir);
     let generated_path = out_dir.join("bundled_system_skills.rs");
 
     println!("cargo:rerun-if-changed={}", skills_root.display());
@@ -100,6 +101,42 @@ fn main() {
             generated_path.display()
         )
     });
+}
+
+// Keep PNGs out of protocol clients. Only Gateway embeds the bytes, using
+// the same immutable revisions as the runtime picker and author snapshots.
+fn embed_acp_avatars(assets: &Path, out_dir: &Path) {
+    let mut source = String::from("&[\n");
+    for agent in pioneer_protocol::AcpAgent::all() {
+        let id = agent.id();
+        validate_manifest_segment("ACP agent", id).expect("invalid ACP avatar name");
+        let light = agent.avatar_revision(false);
+        let dark = agent.avatar_revision(true);
+        if light == pioneer_protocol::PIONEER_AGENT_AVATAR_REVISION {
+            continue;
+        }
+        let mut embed = |revision: &str, suffix: &str| {
+            let path = assets.join(format!("{id}-avatar{suffix}.png"));
+            println!("cargo:rerun-if-changed={}", path.display());
+            let size = fs::metadata(&path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+                .len();
+            assert!(
+                size <= pioneer_protocol::SYSTEM_AGENT_AVATAR_MAX_BYTES as u64,
+                "{} exceeds the system avatar download limit",
+                path.display()
+            );
+            source.push_str(&format!("    ({revision:?}, include_bytes!({path:?})),\n"));
+        };
+        if light == dark {
+            embed(light, "");
+        } else {
+            embed(light, "-light");
+            embed(dark, "-dark");
+        }
+    }
+    source.push_str("]\n");
+    fs::write(out_dir.join("acp_avatars.rs"), source).expect("write ACP avatar index");
 }
 
 fn validate_manifest(

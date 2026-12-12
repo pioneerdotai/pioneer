@@ -129,33 +129,33 @@ impl ProviderCatalogView {
                                     .dropdown_menu_with_anchor(Anchor::TopRight, {
                                         let desktop_entity = desktop_entity.clone();
                                         move |menu, _, _| {
-                                            cli_provider_settings::CLI_RUNTIME_PROVIDER_SUPPORTED_KINDS
-                                                .iter()
-                                                .fold(menu.min_w(px(180.)), |menu, kind| {
-                                                    let kind = *kind;
-                                                    let desktop_entity = desktop_entity.clone();
-                                                    menu.item(
-                                                        PopupMenuItem::new(
-                                                            cli_provider_settings::cli_runtime_provider_kind_label(
-                                                                kind,
-                                                            )
-                                                            .to_owned(),
-                                                        )
-                                                        .on_click(move |_, window, cx| {
-                                                            let _ = desktop_entity.update(cx, |view, cx| {
-                                                                let draft =
-                                                                    cli_provider_settings::CLIRuntimeProviderDraft::create_for_kind(
-                                                                        view.gateway.settings.as_ref(),
-                                                                        kind,
-                                                                    );
-                                                                view.open_cli_runtime_provider_dialog(
-                                                                    draft, window, cx,
-                                                                );
-                                                                cx.notify();
-                                                            });
-                                                        }),
-                                                    )
-                                                })
+                                            use cli_provider_settings::{AcpAgent, CLIRuntimeProviderDraft};
+                                            use pioneer_client::providers::types::CLIAgentRuntimeKind;
+                                            let native = cli_provider_settings::CLI_RUNTIME_PROVIDER_SUPPORTED_KINDS
+                                                .into_iter()
+                                                .filter(|kind| *kind != CLIAgentRuntimeKind::Acp)
+                                                .map(|kind| (kind, None));
+                                            let mut agents = AcpAgent::all().collect::<Vec<_>>();
+                                            agents.sort_by_key(|agent| agent.display_name().to_ascii_lowercase());
+                                            let acp = agents.into_iter().map(|agent| (CLIAgentRuntimeKind::Acp, Some(agent)));
+                                            native.chain(acp).fold(menu.min_w(px(210.)).scrollable(true), |menu, (kind, agent)| {
+                                                let desktop_entity = desktop_entity.clone();
+                                                let label = match agent {
+                                                    Some(agent) => format!("{} · ACP", agent.display_name()),
+                                                    None => cli_provider_settings::cli_runtime_provider_kind_label(kind).to_owned(),
+                                                };
+                                                menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                                    let _ = desktop_entity.update(cx, |view, cx| {
+                                                        let current = view.gateway.settings.as_ref();
+                                                        let draft = match agent {
+                                                            Some(agent) => CLIRuntimeProviderDraft::create_for_agent(current, agent),
+                                                            None => CLIRuntimeProviderDraft::create_for_kind(current, kind),
+                                                        };
+                                                        view.open_cli_runtime_provider_dialog(draft, window, cx);
+                                                        cx.notify();
+                                                    });
+                                                }))
+                                            })
                                         }
                                     }),
                             )
@@ -931,13 +931,8 @@ impl ProviderCatalogView {
         let revision = runtime.avatar_revision(cx.theme().mode.is_dark());
         let path = self.cli_avatars.image_path(&self.client, revision);
         let avatar = if let Some(path) = path {
-            pioneer_desktop_foundation::AvatarSurface::new(
-                avatar::Avatar::new()
-                    .with_size(window.rem_size() * 2.)
-                    .border_0(),
-            )
-            .source(path)
-            .into_any_element()
+            pioneer_desktop_foundation::AvatarSurface::agent(path, window.rem_size() * 2.)
+                .into_any_element()
         } else {
             avatar::Avatar::new()
                 .name(runtime.display_name.clone())

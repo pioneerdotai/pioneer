@@ -1,6 +1,7 @@
 //! CLI runtime provider settings planning.
 
 use crate::settings::gateway::GatewaySettingsUpdatePlan;
+pub use pioneer_protocol::AcpAgent;
 use pioneer_protocol::{
     CLIAgentRuntimeKind, GatewayCliRuntimeInstanceSettings, GatewayCliRuntimeSettings,
     GatewayModelSelection, GatewaySettingsSnapshot, GatewaySettingsUpdate, ModelSelectionTransport,
@@ -96,6 +97,23 @@ impl CLIRuntimeProviderDraft {
                 defaults.home_path.to_owned()
             },
             shadow_home_path: String::new(),
+            compaction_model: GatewayModelSelection::Inherit,
+        }
+    }
+
+    pub fn create_for_agent(current: Option<&GatewaySettingsSnapshot>, agent: AcpAgent) -> Self {
+        let id = next_available_cli_runtime_id(current, agent.id());
+        Self {
+            mode: CLIRuntimeProviderDraftMode::Create,
+            kind: CLIAgentRuntimeKind::Acp,
+            nickname: id.clone(),
+            id,
+            display_name: next_available_cli_runtime_display_name(current, agent.display_name()),
+            binary_path: agent.binary().to_owned(),
+            home_path: agent.default_home().to_owned(),
+            shadow_home_path: String::new(),
+            enabled: true,
+            enabled_automatically: true,
             compaction_model: GatewayModelSelection::Inherit,
         }
     }
@@ -653,12 +671,12 @@ fn cli_runtime_provider_kind_defaults(kind: CLIAgentRuntimeKind) -> CLIRuntimePr
             shadow_home_placeholder: "~/.pioneer/claude-work",
         },
         CLIAgentRuntimeKind::Acp => CLIRuntimeProviderKindDefaults {
-            id_base: pioneer_protocol::AcpAgent::Antigravity.id(),
+            id_base: "acp",
             kind_label: "ACP",
-            display_name: "Antigravity",
-            binary_path: pioneer_protocol::AcpAgent::Antigravity.binary(),
-            home_path: pioneer_protocol::AcpAgent::Antigravity.default_home(),
-            shadow_home_placeholder: "~/.pioneer/antigravity-work",
+            display_name: "ACP",
+            binary_path: "",
+            home_path: "~",
+            shadow_home_placeholder: "~/.pioneer/acp-work",
         },
         CLIAgentRuntimeKind::OpenCode => CLIRuntimeProviderKindDefaults {
             id_base: "opencode",
@@ -783,8 +801,15 @@ mod tests {
 
     #[test]
     fn acp_preset_forms_submit_the_selected_binary_and_profile() {
-        for agent in pioneer_protocol::AcpAgent::ALL {
+        for agent in pioneer_protocol::AcpAgent::all() {
             let preset = agent.settings();
+            let current = snapshot(vec![preset.clone()]);
+            let additional = CLIRuntimeProviderDraft::create_for_agent(Some(&current), agent);
+            assert_ne!(additional.id, preset.id);
+            assert_ne!(additional.display_name, preset.display_name);
+            assert_eq!(additional.binary_path, preset.binary_path);
+            assert_eq!(additional.home_path, preset.home_path);
+            assert!(additional.enabled_automatically);
             let mut created =
                 CLIRuntimeProviderDraft::create_for_kind(None, CLIAgentRuntimeKind::Acp);
             created.set_text_field(
@@ -820,7 +845,7 @@ mod tests {
 
     #[test]
     fn antigravity_instance_accepts_explicit_and_inherited_compaction_models() {
-        let instance = pioneer_protocol::AcpAgent::Antigravity.settings();
+        let instance = pioneer_protocol::AcpAgent::ANTIGRAVITY.settings();
         let mut draft = CLIRuntimeProviderDraft::edit(&instance);
         draft.compaction_model = GatewayModelSelection::Explicit {
             service_mode: None,

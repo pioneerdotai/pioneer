@@ -1,7 +1,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::VoiceStatus;
+use crate::{AcpAgent, VoiceStatus};
 
 /// Bounded operational projection; contains no history, prompts, or provider error payloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -543,90 +543,6 @@ pub struct GatewayCliRuntimeSettings {
     pub instances: Vec<GatewayCliRuntimeInstanceSettings>,
 }
 
-/// ACP launch contracts shared by settings, discovery, and turn execution.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AcpAgent {
-    Antigravity,
-    Grok,
-    Cursor,
-}
-
-impl AcpAgent {
-    pub const ALL: [Self; 3] = [Self::Antigravity, Self::Grok, Self::Cursor];
-
-    pub fn from_executable(path: &str) -> Option<Self> {
-        let name = std::path::Path::new(path).file_name()?.to_str()?;
-        let name = name.strip_suffix(".exe").unwrap_or(name);
-        Self::ALL.into_iter().find(|agent| agent.binary() == name)
-    }
-
-    pub fn for_instance(id: &str, binary: Option<&str>) -> Option<Self> {
-        match binary {
-            Some(path) => Self::from_executable(path),
-            None => Self::ALL.into_iter().find(|agent| agent.id() == id),
-        }
-    }
-
-    pub const fn binary(self) -> &'static str {
-        match self {
-            Self::Antigravity => "agy",
-            Self::Grok => "grok",
-            Self::Cursor => "cursor-agent",
-        }
-    }
-
-    pub const fn profile_variable(self) -> &'static str {
-        match self {
-            Self::Antigravity => "GEMINI_HOME",
-            Self::Grok => "GROK_HOME",
-            Self::Cursor => "CURSOR_CONFIG_DIR",
-        }
-    }
-
-    pub const fn arguments(self) -> &'static [&'static str] {
-        match self {
-            Self::Antigravity | Self::Cursor => &["acp"],
-            Self::Grok => &["agent", "--no-leader", "stdio"],
-        }
-    }
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::Antigravity => "antigravity",
-            Self::Grok => "grok",
-            Self::Cursor => "cursor",
-        }
-    }
-
-    pub const fn default_home(self) -> &'static str {
-        match self {
-            Self::Antigravity => "~/.gemini",
-            Self::Grok => "~/.grok",
-            Self::Cursor => "~/.cursor",
-        }
-    }
-
-    pub fn settings(self) -> GatewayCliRuntimeInstanceSettings {
-        let id = self.id();
-        let display_name = match self {
-            Self::Antigravity => "Antigravity",
-            Self::Grok => "Grok",
-            Self::Cursor => "Cursor",
-        };
-        GatewayCliRuntimeInstanceSettings {
-            enabled_automatically: false,
-            compaction_model: None,
-            id: id.into(),
-            nickname: id.into(),
-            display_name: display_name.into(),
-            kind: CLIAgentRuntimeKind::Acp,
-            enabled: self == Self::Antigravity,
-            binary_path: self.binary().into(),
-            home_path: self.default_home().into(),
-            shadow_home_path: None,
-        }
-    }
-}
-
 impl Default for GatewayCliRuntimeSettings {
     fn default() -> Self {
         Self {
@@ -636,7 +552,7 @@ impl Default for GatewayCliRuntimeSettings {
                 GatewayCliRuntimeInstanceSettings::default_opencode(),
             ]
             .into_iter()
-            .chain(AcpAgent::ALL.map(AcpAgent::settings))
+            .chain(AcpAgent::all().map(AcpAgent::settings))
             .collect(),
         }
     }
@@ -1037,7 +953,7 @@ mod tests {
     fn cli_runtime_settings_default_to_enabled_cli_runtimes() {
         let settings = GatewayCliRuntimeSettings::default();
 
-        assert_eq!(settings.instances.len(), 6);
+        assert_eq!(settings.instances.len(), 3 + AcpAgent::all().len());
         assert_eq!(settings.instances[0].id, "codex");
         assert_eq!(settings.instances[0].kind, CLIAgentRuntimeKind::Codex);
         assert_eq!(settings.instances[0].display_name, "Codex");
@@ -1058,7 +974,7 @@ mod tests {
             settings.instances[2],
             GatewayCliRuntimeInstanceSettings::default_opencode()
         );
-        assert_eq!(settings.instances[3], AcpAgent::Antigravity.settings());
+        assert_eq!(settings.instances[3], AcpAgent::ANTIGRAVITY.settings());
     }
 
     #[test]

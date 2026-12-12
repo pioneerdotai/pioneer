@@ -111,6 +111,14 @@ impl AcpMcpProjection {
         })
     }
 
+    pub(super) fn is_optional(&self) -> bool {
+        self.canonical.accepted_capabilities.is_empty()
+            && self.canonical.tools.iter().all(|tool| {
+                tool.selection_reason == crate::turn_mcp::McpSelectionReason::ImplicitPolicy
+                    && tool.capability_id.is_none()
+            })
+    }
+
     pub(crate) fn facade(
         &self,
         mut limits: CliMcpFacadeProjectionLimits,
@@ -159,16 +167,29 @@ pub(super) struct AcpToolTimeline {
 
 impl AcpToolTimeline {
     fn new(projection: &AcpMcpProjection) -> Self {
-        Self::from_names(
-            &projection
-                .tool_prefix
-                .replace("pioneer", &projection.server_name),
+        let server = &projection.server_name;
+        let mut timeline = Self::from_names(
+            &projection.tool_prefix.replace("pioneer", server),
             projection
                 .canonical
                 .tools
                 .iter()
                 .map(|tool| tool.canonical_callable_name.as_str()),
-        )
+        );
+        // ACP doesn't standardize the display name for an MCP invocation.
+        // Match only the exact, turn-specific server and a projected tool.
+        for tool in &projection.canonical.tools {
+            let name = &tool.canonical_callable_name;
+            for qualified in [
+                format!("mcp__{server}__{name}"),
+                format!("{server}__{name}"),
+                format!("{server}/{name}"),
+                format!("{server}: {name}"),
+            ] {
+                timeline.names.insert(qualified, name.clone());
+            }
+        }
+        timeline
     }
 
     pub(super) fn from_names<'a>(prefix: &str, names: impl Iterator<Item = &'a str>) -> Self {
@@ -350,17 +371,32 @@ impl AcpMcpBridge {
         )
     }
 
-    pub(super) async fn connect(&self, instance: &CliSessionInstanceId) -> Result<()> {
+    pub(super) fn is_optional(&self) -> bool {
+        self.config.projection.is_optional()
+    }
+
+    pub(super) async fn connect(
+        &self,
+        instance: &CliSessionInstanceId,
+        stop_waiting: &CancellationToken,
+    ) -> Result<bool> {
         let mut state = self.state.lock().await;
         ensure!(
             !state.retired && state.connection.is_none(),
             "ACP MCP connection was already attempted"
         );
-        let attachment = self
+        let Some(attachment) = self
             .config
             .supervisor
-            .await_attach(instance, self.config.timeout)
-            .await?;
+            .await_attach_until(
+                instance,
+                self.config.timeout,
+                self.is_optional().then_some(stop_waiting),
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
         let transport = self.config.supervisor.take_transport(instance).await?;
         let coordinator = self.config.supervisor.coordinator();
         let (handle, facade) = CliMcpBridgeFacadeServer::build(
@@ -387,7 +423,8 @@ impl AcpMcpBridge {
         )
         .await
         .context("ACP agent did not finish initializing the Pioneer MCP connection")?
-        .map_err(|error| anyhow::anyhow!("ACP MCP connection did not become ready: {error:?}"))
+        .map_err(|error| anyhow::anyhow!("ACP MCP connection did not become ready: {error:?}"))?;
+        Ok(true)
     }
 
     pub(super) async fn reserve(
@@ -541,6 +578,44 @@ mod tests {
             .finalize_identity(projection_limits(Default::default(), "mcp_pioneer_"))
             .unwrap();
         projection
+    }
+
+    #[test]
+    fn alternate_tool_names_require_the_exact_session_server() {
+        let launch = AcpMcpProjection::new(
+            projection("turn", "tool"),
+            "a".repeat(64),
+            crate::cli_runtime::acp_provider::MCP_TOOL_PREFIX,
+        )
+        .unwrap();
+        let timeline = AcpToolTimeline::new(&launch);
+        let name = &launch.canonical.tools[0].canonical_callable_name;
+        let qualified = format!("mcp__{}__{name}", launch.server_name);
+        assert_eq!(
+            timeline.reported_name(&json!({"name":qualified})),
+            Some(name.as_str())
+        );
+        assert!(
+            timeline
+                .reported_name(&json!({"name":format!("mcp__foreign__{name}")}))
+                .is_none()
+        );
+        assert!(timeline.reported_name(&json!({"name":name})).is_none());
+    }
+
+    #[test]
+    fn only_implicit_tools_can_be_omitted_if_the_agent_ignores_mcp() {
+        let mut launch = AcpMcpProjection::new(
+            projection("turn", "tool"),
+            "a".repeat(64),
+            crate::cli_runtime::acp_provider::MCP_TOOL_PREFIX,
+        )
+        .unwrap();
+        assert!(!launch.is_optional());
+        launch.canonical.tools[0].selection_reason = McpSelectionReason::ImplicitPolicy;
+        assert!(!launch.is_optional());
+        launch.canonical.tools[0].capability_id = None;
+        assert!(launch.is_optional());
     }
 
     #[test]

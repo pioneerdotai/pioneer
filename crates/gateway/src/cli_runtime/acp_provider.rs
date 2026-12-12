@@ -40,9 +40,9 @@ pub(crate) fn mcp_tool_prefix(
     instance: &EffectiveGatewayCliAgentRuntimeInstanceConfig,
 ) -> Result<&'static str> {
     match adapter(instance)? {
-        AcpAgent::Antigravity => Ok(MCP_TOOL_PREFIX),
-        AcpAgent::Grok => Ok(GROK_MCP_PREFIX),
-        AcpAgent::Cursor => Ok(CURSOR_MCP_PREFIX),
+        AcpAgent::GROK => Ok(GROK_MCP_PREFIX),
+        AcpAgent::CURSOR => Ok(CURSOR_MCP_PREFIX),
+        _ => Ok(MCP_TOOL_PREFIX),
     }
 }
 
@@ -69,7 +69,7 @@ fn bound_mode(agent: AcpAgent, policy: Option<&str>) -> Result<TurnPermissionMod
         Some(AUTO_ACCEPT_EDITS) => TurnPermissionMode::AutoAcceptEdits,
         // Old generic full-access bindings did not authorize native bypass.
         Some(SUPERVISED | "acp_full_access") | None => TurnPermissionMode::Supervised,
-        Some("grok_bypass_permissions") if agent == AcpAgent::Grok => {
+        Some("grok_bypass_permissions") if agent == AcpAgent::GROK => {
             TurnPermissionMode::FullAccess
         }
         _ => anyhow::bail!("Unsupported ACP permission policy"),
@@ -79,6 +79,7 @@ fn bound_mode(agent: AcpAgent, policy: Option<&str>) -> Result<TurnPermissionMod
 pub(super) struct AcpInstructionDelivery {
     pub(super) session_fields: Value,
     prompt_prefix: Option<Value>,
+    rejected_system_prompt: std::sync::OnceLock<Value>,
 }
 
 impl AcpInstructionDelivery {
@@ -89,16 +90,16 @@ impl AcpInstructionDelivery {
         mode: TurnPermissionMode,
     ) -> Self {
         let mut fields = json!({});
-        if agent == AcpAgent::Grok {
+        if agent == AcpAgent::GROK {
             fields["_meta"] =
                 json!({"autoMode":false,"yoloMode":mode == TurnPermissionMode::FullAccess});
         }
-        if initialize["agentCapabilities"]["sessionCapabilities"]["systemPrompt"].is_object() {
+        if AcpCapabilities::from_initialize(initialize).system_prompt {
             fields["systemPrompt"] =
                 json!({"mode":"append","content":[{"type":"text","text":instructions}]});
-        } else if agent == AcpAgent::Grok {
+        } else if agent == AcpAgent::GROK {
             fields["_meta"]["rules"] = json!(instructions);
-        } else if agent == AcpAgent::Antigravity
+        } else if agent == AcpAgent::ANTIGRAVITY
             && initialize["agentInfo"]["version"]
                 .as_str()
                 .and_then(|version| semver::Version::parse(version.trim_start_matches('v')).ok())
@@ -109,6 +110,7 @@ impl AcpInstructionDelivery {
             // ACP v1 accepts text content on every prompt, including reused sessions.
             return Self {
                 session_fields: fields,
+                rejected_system_prompt: Default::default(),
                 prompt_prefix: Some(pioneer_cli_agent_runtime::acp::text(format!(
                     "<pioneer_instructions>\n{instructions}\n</pioneer_instructions>\n\n"
                 ))),
@@ -116,13 +118,57 @@ impl AcpInstructionDelivery {
         }
         Self {
             session_fields: fields,
+            rejected_system_prompt: Default::default(),
             prompt_prefix: None,
         }
     }
 
-    pub(super) fn prompt_blocks(&self) -> Vec<Value> {
-        self.prompt_prefix.iter().cloned().collect()
+    pub(super) async fn open(
+        &self,
+        client: &AcpClient,
+        cwd: &str,
+        servers: &[Value],
+        timeout: Duration,
+    ) -> Result<Value> {
+        let response = client
+            .new_session(cwd, servers, Some(&self.session_fields), timeout)
+            .await;
+        // A few agents advertise systemPrompt before implementing it. Retry
+        // only rejected parameters, preserving permission and sandbox metadata.
+        if let Err(error) = &response
+            && rejected_params(error)
+            && let Some(instructions) =
+                self.session_fields["systemPrompt"]["content"][0]["text"].as_str()
+        {
+            let mut fields = self.session_fields.clone();
+            fields.as_object_mut().unwrap().remove("systemPrompt");
+            let opened = client
+                .new_session(cwd, servers, Some(&fields), timeout)
+                .await?;
+            self.rejected_system_prompt.get_or_init(|| {
+                pioneer_cli_agent_runtime::acp::text(format!(
+                    "<pioneer_instructions>\n{instructions}\n</pioneer_instructions>\n\n"
+                ))
+            });
+            return Ok(opened);
+        }
+        response
     }
+
+    pub(super) fn prompt_blocks(&self) -> Vec<Value> {
+        self.prompt_prefix
+            .as_ref()
+            .or_else(|| self.rejected_system_prompt.get())
+            .cloned()
+            .into_iter()
+            .collect()
+    }
+}
+
+pub(super) fn rejected_params(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<AcpRpcError>()
+        .is_some_and(|rpc| rpc.code == -32602)
 }
 
 pub(super) async fn start(
@@ -167,7 +213,7 @@ pub(super) async fn start(
                 limits,
                 invoker,
                 timeout: Duration::from_millis(instance.startup_probe_timeout_ms.max(1)),
-                server_metadata: if agent == AcpAgent::Antigravity {
+                server_metadata: if agent == AcpAgent::ANTIGRAVITY {
                     json!({"antigravity":{"forceAllToolsEager":true}})
                 } else {
                     json!({})
@@ -178,14 +224,14 @@ pub(super) async fn start(
     };
     let mode = bound_mode(agent, launch.options.approval_policy.as_deref())?;
     match agent {
-        AcpAgent::Antigravity => spawn.args.push(
+        AcpAgent::ANTIGRAVITY => spawn.args.push(
             match mode {
                 TurnPermissionMode::FullAccess => "--dangerously-skip-permissions",
                 TurnPermissionMode::AutoAcceptEdits | TurnPermissionMode::Supervised => "--sandbox",
             }
             .into(),
         ),
-        AcpAgent::Grok => {
+        AcpAgent::GROK => {
             let permission_mode = match mode {
                 TurnPermissionMode::FullAccess => "bypassPermissions",
                 TurnPermissionMode::AutoAcceptEdits => "acceptEdits",
@@ -198,11 +244,13 @@ pub(super) async fn start(
                 .args
                 .splice(0..0, ["--permission-mode".into(), permission_mode.into()]);
         }
-        AcpAgent::Cursor => {
+        AcpAgent::CURSOR => {
             if mode == TurnPermissionMode::FullAccess {
                 spawn.args.insert(0, "--force".into());
             }
         }
+        // Generic ACP agents keep their native permission defaults.
+        _ => {}
     }
     ensure!(
         launch.options.app_server_args.is_empty(),
@@ -284,26 +332,33 @@ fn spawn_config(
     )
     .with_cwd(&scope.cwd)
     .with_environment(environment)
-    .with_env(
-        agent.profile_variable(),
-        scope
-            .profile
-            .to_str()
-            .context("ACP profile path must be UTF-8")?,
-    )
     .with_stderr_ring_lines(0);
-    if environment.expose("HOME").is_none() {
+    let selected = scope
+        .profile
+        .to_str()
+        .context("ACP profile path must be UTF-8")?;
+    if let Some(variable) = agent.profile_variable() {
+        spawn = spawn.with_env(variable, selected);
+    } else if instance.shadow_home_path.is_some() || instance.home_path != agent.default_home() {
+        // Only redirect HOME for an explicitly selected alternate profile.
+        spawn = spawn.with_env("HOME", selected);
+        #[cfg(windows)]
+        {
+            spawn = spawn.with_env("USERPROFILE", selected);
+        }
+    }
+    if spawn.env.expose("HOME").is_none() {
         let home =
             std::env::home_dir().context("Unable to resolve the user home for the ACP agent")?;
         ensure!(home.is_absolute(), "ACP user home must be absolute");
         let home = home.to_str().context("ACP user home must be UTF-8")?;
         spawn = spawn.with_env("HOME", home);
         #[cfg(windows)]
-        if environment.expose("USERPROFILE").is_none() {
+        if spawn.env.expose("USERPROFILE").is_none() {
             spawn = spawn.with_env("USERPROFILE", home);
         }
     }
-    if agent == AcpAgent::Antigravity {
+    if agent == AcpAgent::ANTIGRAVITY {
         spawn.args.extend([
             "--gemini-dir".into(),
             scope.profile.to_string_lossy().into_owned(),
@@ -317,6 +372,7 @@ pub(crate) struct AcpProbe {
     pub account: Option<RuntimeAccountSnapshot>,
     pub version: Option<String>,
     pub models: Vec<RuntimeModelInfo>,
+    pub declines_stdio_mcp: bool,
 }
 
 impl AcpProbe {
@@ -355,6 +411,7 @@ pub(crate) async fn probe_model(
         account: None,
         version: None,
         models: Vec::new(),
+        declines_stdio_mcp: false,
     };
     if !instance.enabled {
         probe.status = RuntimeStatus::Disabled;
@@ -426,13 +483,16 @@ pub(crate) async fn probe_model(
         let (capabilities, initialize) = AcpCapabilities::initialize(&client, timeout)
             .await
             .context("ACP initialize failed")?;
-        let auth = if initialize["agentCapabilities"]["auth"]["status"].is_object() {
-            client
-                .request("auth/status", json!({}), timeout)
-                .await
-                .context("ACP auth/status failed")?["state"]
-                .as_str()
-                .map(str::to_owned)
+        let auth = if capabilities.auth_status {
+            match client.request("auth/status", json!({}), timeout).await {
+                Ok(status) => status["state"].as_str().map(str::to_owned),
+                Err(error)
+                    if AcpRpcError::method_unavailable(&error) || rejected_params(&error) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error.context("ACP auth/status failed")),
+            }
         } else {
             None
         };
@@ -484,6 +544,8 @@ pub(crate) async fn probe_model(
     let stop = client.stop().await;
     match (result, stop) {
         (Ok(Ok((initialize, discovered, auth))), Ok(())) => {
+            probe.declines_stdio_mcp =
+                AcpCapabilities::from_initialize(&initialize).declines_stdio_mcp;
             probe.version = initialize["agentInfo"]["version"]
                 .as_str()
                 .map(str::to_owned);
@@ -563,10 +625,10 @@ async fn selected_model_efforts(
     model: &str,
     timeout: Duration,
 ) -> Result<Vec<String>> {
-    let Some(selector) = config_option(options, "model") else {
-        ensure!(model == DEFAULT_MODEL, "ACP model selector is unavailable");
+    if model == DEFAULT_MODEL {
         return Ok(effort_levels(options).unwrap_or_default());
-    };
+    }
+    let selector = config_option(options, "model").context("ACP model selector is unavailable")?;
     if current_model(selector) == Some(model) {
         return Ok(effort_levels(options).unwrap_or_default());
     }
@@ -579,7 +641,7 @@ async fn selected_model_efforts(
     }
     // Cursor's standard setter writes the profile preference. Its read-only ACP
     // extension returns the same configOptions schema for each model.
-    if agent == AcpAgent::Cursor {
+    if agent == AcpAgent::CURSOR {
         match client
             .request("_cursor/list_available_models", json!({}), timeout)
             .await
@@ -596,17 +658,26 @@ async fn selected_model_efforts(
                     return Ok(effort_levels(config).unwrap_or_default());
                 }
             }
-            Err(error)
-                if error
-                    .downcast_ref::<AcpRpcError>()
-                    .is_some_and(|error| error.code == -32601) => {}
+            Err(error) if AcpRpcError::method_unavailable(&error) || rejected_params(&error) => {}
             Err(error) => return Err(error),
         }
     }
 
-    let original =
-        current_model(selector).context("ACP discovery cannot identify the current model")?;
+    // Legacy selection doesn't return per-model options. Do not mutate
+    // a user's saved model if we cannot observe and restore the selection.
+    let Some(original) = current_model(selector) else {
+        return Ok(Vec::new());
+    };
+    if client.uses_legacy_selector(session, "model") {
+        return Ok(Vec::new());
+    }
     let selection = select_config(client, agent, session, "model", Some(model), timeout).await;
+    if selection
+        .as_ref()
+        .is_err_and(|error| AcpRpcError::method_unavailable(error) || rejected_params(error))
+    {
+        return Ok(Vec::new());
+    }
     let selected = client.session_config_options(session);
     select_config(client, agent, session, "model", Some(original), timeout).await?;
     selection?;
@@ -618,6 +689,12 @@ async fn selected_model_efforts(
     Ok(effort_levels(&selected).unwrap_or_default())
 }
 
+fn valid_model_id(entry: &Value) -> Option<&str> {
+    entry["value"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty() && id.len() <= 512 && !id.chars().any(char::is_control))
+}
+
 fn models(
     options: &Value,
     capabilities: &AcpCapabilities,
@@ -626,7 +703,13 @@ fn models(
 ) -> Vec<RuntimeModelInfo> {
     // A server without a model selector still accepts prompts with its native default.
     let fallback = json!({"currentValue":DEFAULT_MODEL,"options":[{"value":DEFAULT_MODEL,"name":"Provider default"}]});
-    let option = config_option(options, "model").unwrap_or(&fallback);
+    let option = config_option(options, "model")
+        .filter(|selector| {
+            option_values(selector)
+                .iter()
+                .any(|entry| valid_model_id(entry).is_some())
+        })
+        .unwrap_or(&fallback);
     let mut seen = std::collections::HashSet::new();
     let mut modalities = vec!["text".to_owned()];
     if capabilities.image {
@@ -640,9 +723,7 @@ fn models(
     values
         .into_iter()
         .filter_map(|model| {
-            let id = model["value"].as_str().filter(|id| {
-                !id.is_empty() && id.len() <= 512 && !id.chars().any(char::is_control)
-            })?;
+            let id = valid_model_id(model)?;
             if !seen.insert(id) {
                 return None;
             }
@@ -872,19 +953,19 @@ while IFS= read -r ignored; do :; done
         let cwd = root.path().join("work");
         for (agent, profile_file, project_file, contents) in [
             (
-                AcpAgent::Cursor,
+                AcpAgent::CURSOR,
                 "mcp.json",
                 ".cursor/mcp.json",
                 r#"{"mcpServers":{"native":{"command":"example"}}}"#,
             ),
             (
-                AcpAgent::Antigravity,
+                AcpAgent::ANTIGRAVITY,
                 "config/mcp_config.json",
                 ".gemini/config/mcp_config.json",
                 r#"{"mcpServers":{"native":{"command":"example"}}}"#,
             ),
             (
-                AcpAgent::Grok,
+                AcpAgent::GROK,
                 "config.toml",
                 ".grok/config.toml",
                 "[mcp_servers.native]\ncommand='example'",
@@ -939,10 +1020,10 @@ while IFS= read -r ignored; do :; done
                 (SUPERVISED, false),
             ] {
                 let delivery = AcpInstructionDelivery::new(
-                    AcpAgent::Grok,
+                    AcpAgent::GROK,
                     &initialize,
                     instructions.text(),
-                    bound_mode(AcpAgent::Grok, Some(requested)).unwrap(),
+                    bound_mode(AcpAgent::GROK, Some(requested)).unwrap(),
                 );
                 assert!(delivery.prompt_blocks().is_empty());
                 assert_eq!(delivery.session_fields["_meta"]["yoloMode"], yolo);
@@ -952,7 +1033,7 @@ while IFS= read -r ignored; do :; done
 
     #[test]
     fn persisted_modes_round_trip_for_each_supported_agent() {
-        for agent in [AcpAgent::Antigravity, AcpAgent::Grok] {
+        for agent in [AcpAgent::ANTIGRAVITY, AcpAgent::GROK] {
             for mode in [
                 TurnPermissionMode::FullAccess,
                 TurnPermissionMode::AutoAcceptEdits,
@@ -978,7 +1059,7 @@ while IFS= read -r ignored; do :; done
         for version in ["1.4.0", "1.5.26"] {
             let initialize = json!({"agentInfo": {"version": version}});
             let delivery = AcpInstructionDelivery::new(
-                AcpAgent::Antigravity,
+                AcpAgent::ANTIGRAVITY,
                 &initialize,
                 instructions.text(),
                 TurnPermissionMode::Supervised,
@@ -994,7 +1075,7 @@ while IFS= read -r ignored; do :; done
     #[test]
     fn missing_system_channel_sends_instructions_before_each_user_message() {
         let advertised = json!({"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{}}}});
-        for agent in [AcpAgent::Antigravity, AcpAgent::Cursor] {
+        for agent in [AcpAgent::ANTIGRAVITY, AcpAgent::CURSOR] {
             let native = AcpInstructionDelivery::new(
                 agent,
                 &advertised,
@@ -1031,6 +1112,117 @@ while IFS= read -r ignored; do :; done
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn fixture_instance(
+        executable: &Path,
+        profile: &Path,
+    ) -> EffectiveGatewayCliAgentRuntimeInstanceConfig {
+        EffectiveGatewayCliAgentRuntimeInstanceConfig {
+            id: "isolated-instance".into(),
+            kind: pioneer_config::GatewayCliAgentRuntimeKindConfig::Acp,
+            display_name: "Fixture".into(),
+            enabled: true,
+            binary_path: executable.to_string_lossy().into_owned(),
+            home_path: profile.to_string_lossy().into_owned(),
+            shadow_home_path: None,
+            custom_models: Vec::new(),
+            app_server_args: Vec::new(),
+            startup_probe_timeout_ms: 5000,
+            request_timeout_ms: 5000,
+            idle_session_ttl_secs: 60,
+            event_channel_capacity: 32,
+            stderr_ring_lines: 0,
+            debug_native_events: false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn registry_agent_can_decline_extensions_and_still_accept_a_prompt() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir()?;
+        let executable = home.path().join("gemini");
+        std::fs::write(
+            &executable,
+            r#"#!/usr/bin/env python3
+import json, sys
+assert sys.argv[1:] == ["--acp"]
+for line in sys.stdin:
+    request = json.loads(line)
+    method, params = request["method"], request["params"]
+    reply = {"jsonrpc":"2.0","id":request["id"]}
+    if method == "initialize":
+        reply["result"] = {"protocolVersion":1,"agentCapabilities":{
+            "auth":{"status":{}}, "sessionCapabilities":{"systemPrompt":{}}}}
+    elif method == "auth/status":
+        reply["error"] = {"code":-32601,"message":"not implemented"}
+    elif method == "session/new" and "systemPrompt" in params:
+        reply["error"] = {"code":-32602,"message":"unknown systemPrompt"}
+    elif method == "session/new":
+        reply["result"] = {"sessionId":"minimal"}
+    elif method == "session/prompt":
+        assert "trusted instructions" in params["prompt"][0]["text"]
+        assert params["prompt"][1]["text"] == "hello"
+        reply["result"] = {"stopReason":"end_turn"}
+    else:
+        raise AssertionError(method)
+    print(json.dumps(reply), flush=True)
+"#,
+        )?;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
+        let instance = fixture_instance(&executable, home.path());
+        let env = SensitiveEnvironment::new();
+        let probe = probe_model(&instance, &env, Some(DEFAULT_MODEL)).await;
+        assert_eq!(probe.status, RuntimeStatus::Ready);
+        assert!(probe.models[0].effort_options.is_empty());
+        let timeout = Duration::from_secs(5);
+        let (config, scope) = spawn_config(&instance, &env, home.path())?;
+        let (client, mut incoming, _) =
+            AcpClient::spawn(&config, Default::default(), timeout).await?;
+        let (_, init) = AcpCapabilities::initialize(&client, timeout).await?;
+        let delivery = AcpInstructionDelivery::new(
+            scope.agent,
+            &init,
+            "trusted instructions",
+            TurnPermissionMode::Supervised,
+        );
+        let opened = delivery
+            .open(&client, scope.cwd.to_str().unwrap(), &[], timeout)
+            .await?;
+        let id = opened["sessionId"].as_str().unwrap();
+        select_config(
+            &client,
+            scope.agent,
+            id,
+            "model",
+            Some(DEFAULT_MODEL),
+            timeout,
+        )
+        .await?;
+        select_config(
+            &client,
+            scope.agent,
+            id,
+            "thought_level",
+            Some("high"),
+            timeout,
+        )
+        .await?;
+        let mut prompt = delivery.prompt_blocks();
+        prompt.push(pioneer_cli_agent_runtime::acp::text("hello"));
+        let frame = client.prepare_prompt(json!({"sessionId":id,"prompt":prompt}))?;
+        client.send_frame(frame, timeout).await?;
+        let Some(JsonlRpcIncomingMessage::Response(reply)) =
+            tokio::time::timeout(timeout, incoming.recv()).await?
+        else {
+            anyhow::bail!("missing ACP prompt completion");
+        };
+        assert_eq!(reply.result.unwrap()["stopReason"], "end_turn");
+        client.stop().await?;
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -1073,23 +1265,7 @@ for line in sys.stdin:
 "#,
         )?;
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
-        let instance = EffectiveGatewayCliAgentRuntimeInstanceConfig {
-            id: "isolated-instance".into(),
-            kind: pioneer_config::GatewayCliAgentRuntimeKindConfig::Acp,
-            display_name: "Fixture".into(),
-            enabled: true,
-            binary_path: executable.to_string_lossy().into_owned(),
-            home_path: profile.path().to_string_lossy().into_owned(),
-            shadow_home_path: None,
-            custom_models: Vec::new(),
-            app_server_args: Vec::new(),
-            startup_probe_timeout_ms: 5000,
-            request_timeout_ms: 5000,
-            idle_session_ttl_secs: 60,
-            event_channel_capacity: 32,
-            stderr_ring_lines: 0,
-            debug_native_events: false,
-        };
+        let instance = fixture_instance(&executable, profile.path());
         let result = probe_model(&instance, &SensitiveEnvironment::new(), Some("b")).await;
         assert_eq!(result.error_message(), None);
         assert!(result.models[0].effort_options.is_empty());
@@ -1099,6 +1275,22 @@ for line in sys.stdin:
             "b\na\n"
         );
         Ok(())
+    }
+
+    #[test]
+    fn agents_with_minimal_or_empty_controls_still_offer_a_text_prompt() {
+        for options in [
+            Value::Null,
+            json!([]),
+            json!([{"id":"model","options":[]}]),
+            json!([{"id":"model","options":[{"value":""}]}]),
+        ] {
+            let rows = models(&options, &AcpCapabilities::default(), "fixture", None);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, DEFAULT_MODEL);
+            assert_eq!(rows[0].input_modalities, ["text"]);
+            assert!(rows[0].effort_options.is_empty());
+        }
     }
 
     #[test]
