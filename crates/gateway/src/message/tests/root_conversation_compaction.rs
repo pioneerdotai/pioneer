@@ -1640,13 +1640,12 @@ async fn real_composer_native_start_preempts_background_owned_by_the_visible_roo
         .poll_completed_history_checks()
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while provider.call_count() == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), provider.request_recorded.notified())
+        .await
+        .expect("root summarizer must reach the paused provider");
+    assert!(provider.requests.lock().unwrap()[0].messages.first().is_some_and(
+        |message| message.content == pioneer_compaction::summary::INSTRUCTIONS
+    ));
     let background = harness.processor.completed_history_checks.lock().await;
     assert!(background.values().any(|job| {
         job.handle
@@ -1672,9 +1671,14 @@ async fn real_composer_native_start_preempts_background_owned_by_the_visible_roo
         .await;
     let response = recv_response_by_id(&mut rx, &request).await;
     let _: TurnStartResponse = serde_json::from_value(response.result).unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
+    // The paused request contains the large root transcript. Avoid cloning
+    // it on every poll of this current-thread runtime while the child starts.
+    let foreground = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut seen = 1;
         loop {
-            if provider.snapshot_requests().iter().any(|request| {
+            provider.request_recorded.notified().await;
+            let requests = provider.requests.lock().unwrap();
+            if requests[seen..].iter().any(|request| {
                 request.messages.first().is_none_or(|message| {
                     message.content != pioneer_compaction::summary::INSTRUCTIONS
                 }) && request
@@ -1684,11 +1688,34 @@ async fn real_composer_native_start_preempts_background_owned_by_the_visible_roo
             }) {
                 break;
             }
-            tokio::task::yield_now().await;
+            seen = requests.len();
         }
     })
-    .await
-    .expect("technical Composer foreground must preempt root background without manual release");
+    .await;
+    let tasks = harness
+        .crud_store
+        .list_tasks_created_by_turn(
+            &harness.workspace_id,
+            "priority-composer-root",
+            "priority-new-question",
+        )
+        .await
+        .unwrap();
+    let composer = tasks.first().unwrap();
+    if foreground.is_err() {
+        let state = harness.crud_store.get_task(&composer.id).await.unwrap().unwrap();
+        let runs = state.runs.iter().map(|run| (&run.status, &run.error)).collect::<Vec<_>>();
+        let old = check::Entity::find_by_id("priority-old-answer")
+            .one(&harness.crud_store.database_connection())
+            .await
+            .unwrap();
+        panic!(
+            "technical Composer foreground must preempt root background without manual release, \
+             background={:?}, runs={runs:?}, provider calls={}",
+            old.and_then(|row| row.outcome),
+            provider.call_count(),
+        );
+    }
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if harness
@@ -1716,16 +1743,6 @@ async fn real_composer_native_start_preempts_background_owned_by_the_visible_roo
         .unwrap()
         .unwrap();
     assert_eq!(old.outcome.as_deref(), Some("cancelled"));
-    let tasks = harness
-        .crud_store
-        .list_tasks_created_by_turn(
-            &harness.workspace_id,
-            "priority-composer-root",
-            "priority-new-question",
-        )
-        .await
-        .unwrap();
-    let composer = tasks.first().unwrap();
     let status = wait_for_task_status(
         harness.crud_store.clone(),
         &composer.id,

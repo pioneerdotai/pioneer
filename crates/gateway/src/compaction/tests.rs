@@ -3914,7 +3914,8 @@ async fn frozen_equivalent_capture_verifies_selected_payloads_once_on_hit_and_mi
     let first = super::frozen::capture_prepared(&store, "ws", "thread", &allowed, &messages)
         .await
         .unwrap();
-    assert_eq!(observer.page_calls(), (1, 1));
+    // The execution pass authenticates the frozen wire and supplies the model projection.
+    assert_eq!(observer.page_calls(), (0, 1));
     assert_eq!(first.messages, messages);
     assert!(first.frozen_hold.is_some());
     let repeated = super::frozen::capture_prepared(&store, "ws", "thread", &allowed, &messages)
@@ -3926,8 +3927,8 @@ async fn frozen_equivalent_capture_verifies_selected_payloads_once_on_hit_and_mi
     assert!(repeated.frozen_hold.is_some());
     assert_eq!(
         observer.page_calls(),
-        (2, 2),
-        "hit must run each projection once"
+        (0, 2),
+        "a hit must verify the wire digest during execution restore without a literal reread"
     );
     // A different boundary still takes the ordinary new-manifest path.
     let shorter = super::frozen::capture_prepared(&store, "ws", "thread", &allowed, &messages[..1])
@@ -3935,7 +3936,7 @@ async fn frozen_equivalent_capture_verifies_selected_payloads_once_on_hit_and_mi
         .unwrap();
     assert_ne!(shorter.descriptor.manifest_id, first.descriptor.manifest_id);
     assert_eq!(shorter.messages, messages[..1]);
-    assert_eq!(observer.page_calls(), (3, 3));
+    assert_eq!(observer.page_calls(), (0, 3));
     assert_eq!(
         super::frozen::restore(&store, "ws", &allowed, &first.descriptor)
             .await
@@ -12072,7 +12073,7 @@ async fn canonical_line_snapshot_keeps_completed_rounds_and_exact_ui_aliases() {
         .unwrap();
     assert_eq!(snapshot, reused.descriptor);
     assert_eq!(reused.messages, frozen);
-    assert_eq!(observer.page_calls(), (1, 1));
+    assert_eq!(observer.page_calls(), (0, 1));
     drop(observer);
     drop(reused);
     let descriptor_json = serde_json::to_string(&snapshot).unwrap();
@@ -15847,7 +15848,7 @@ async fn exact_task_grants_survive_summary_projection_independently_of_new_conve
     .unwrap();
     assert_eq!(repeated.descriptor, parent_projection.descriptor);
     assert_eq!(repeated.messages, parent_projection.messages);
-    assert_eq!(observer.page_calls(), (1, 1));
+    assert_eq!(observer.page_calls(), (0, 1));
     drop(observer);
     drop(repeated);
     drop(unclaimed);

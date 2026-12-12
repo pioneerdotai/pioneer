@@ -858,6 +858,16 @@ pub(super) struct PreparedCliRuntimeNativeTurnStart {
     )>,
 }
 
+fn publishes_user_message_on_start(outcome: &crate::thread::TurnStartOutcome) -> bool {
+    // Detached Composer published this lifecycle before Task creation.
+    !outcome
+        .materialization
+        .thread
+        .origin_kind
+        .composer_execution_mode()
+        .is_detached_admission(&outcome.started_notification.turn)
+}
+
 struct CliHistoryRebuild {
     original_input: pioneer_cli_agent_runtime::input::CLIRuntimeTurnInputMapping,
     initiating_thread: String,
@@ -4773,6 +4783,41 @@ impl MessageProcessor {
             .await;
     }
 
+    // Only the final dispatch proof crosses publish_turn_start_success. A fresh
+    // user_message is inserted in_progress, then updated to completed. The
+    // compaction_item_epoch_update trigger counts that transition once even
+    // though this turn is excluded from the completed history. Predict exactly
+    // that increment, never replace the fence with a later observed version.
+    // Replayed items and detached starts have no such guaranteed transition.
+    async fn expect_cli_start_publication(
+        &self,
+        outcome: &crate::thread::TurnStartOutcome,
+        proof: &mut pioneer_crud::compaction::HistoryPublication,
+    ) {
+        let start = &outcome.started_notification;
+        if !publishes_user_message_on_start(outcome)
+            || proof.lanes.iter().any(|lane| {
+                lane.thread == start.thread_id
+                    && lane.excluded.as_deref() != Some(start.turn.id.as_str())
+            })
+        {
+            return;
+        }
+        let Some(epoch) = proof.dispatch_epochs.get_mut(&start.thread_id) else {
+            return;
+        };
+        // If absence cannot be established, retain the original proof and
+        // let the normal dispatch check refresh or reject it.
+        if matches!(
+            self.crud_store
+                .get_turn_item_type(&start.turn.id, &user_message_item_id(&start.turn.id))
+                .await,
+            Ok(None)
+        ) {
+            *epoch = epoch.saturating_add(1);
+        }
+    }
+
     async fn cli_history_is_current(
         &self,
         workspace: &str,
@@ -8668,6 +8713,9 @@ impl MessageProcessor {
                     summary: cli_runtime_summary,
                     elevated_instructions,
                 };
+            if let Some(proof) = publication.as_mut() {
+                self.expect_cli_start_publication(&outcome, proof).await;
+            }
             let native_turn_start = PreparedCliRuntimeNativeTurnStart {
                 task_subscription_dispatch: None,
                 plugin_launch_guards,
@@ -13505,13 +13553,7 @@ impl MessageProcessor {
                 None,
             );
         }
-        // Detached Composer published this lifecycle before Task creation.
-        if !outcome
-            .materialization
-            .thread
-            .origin_kind
-            .composer_execution_mode()
-            .is_detached_admission(&outcome.started_notification.turn)
+        if publishes_user_message_on_start(outcome)
             && let Err(error) = message_future(self.emit_user_message_item_lifecycle(
                 outcome.started_notification.workspace_id.as_str(),
                 outcome.started_notification.thread_id.as_str(),
