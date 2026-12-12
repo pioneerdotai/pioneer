@@ -97,6 +97,9 @@ struct VmReservation {
 
 #[derive(Default)]
 pub(crate) struct AppRuntime {
+    #[cfg(test)]
+    pub(in crate::message) update_probe:
+        std::sync::Mutex<Option<fn(&std::path::Path) -> Result<()>>>,
     executions: Mutex<BTreeMap<String, Execution>>,
     failures: Mutex<BTreeMap<String, RuntimeStatus>>,
     // Keep the suspended revision until a package transition. During wake its
@@ -291,7 +294,13 @@ impl MessageProcessor {
                 .map(|(token, _)| token.clone());
             if let Some(token) = token {
                 self.scoped_with_database_class(PostgresWriteClass::Maintenance)
-                    .reconcile_app_with_parent_guard(parent.clone(), &token, true, retry_failed)
+                    .reconcile_app_with_parent_guard(
+                        parent.clone(),
+                        &token,
+                        true,
+                        retry_failed,
+                        None,
+                    )
                     .await?;
             }
         }
@@ -565,6 +574,14 @@ impl MessageProcessor {
                         }
                         if let Some(parent) = parent {
                             if !prefetch_started
+                                && parent.state == "interrupted"
+                                && Box::pin(owner.recover_crashed_activation(&parent))
+                                    .await
+                                    .is_err()
+                            {
+                                tracing::warn!("Interrupted App activation still needs recovery");
+                            }
+                            if !prefetch_started
                                 && parent.state == "installed"
                                 && !super::dev::is_dev(&parent)
                                 && let Some(environment) = parent
@@ -680,7 +697,7 @@ impl MessageProcessor {
         if let Some(current) =
             current.filter(|record| record.kind == pioneer_protocol::PackageKind::App)
         {
-            self.reconcile_app_with_parent_guard(current, shutdown, false, false)
+            self.reconcile_app_with_parent_guard(current, shutdown, false, false, None)
                 .await
         } else {
             let _ = self.stop_app_runtime(&parent.id).await;
@@ -715,10 +732,78 @@ impl MessageProcessor {
             let runtime = self.scoped_with_database_class(PostgresWriteClass::Maintenance);
             let result = launch
                 .correlation()
-                .scope(runtime.reconcile_app_with_parent_guard(parent.clone(), &token, true, false))
+                .scope(runtime.reconcile_app_with_parent_guard(
+                    parent.clone(),
+                    &token,
+                    true,
+                    false,
+                    None,
+                ))
                 .await;
             launch.result(&result);
         }
+    }
+
+    /// Launch the exact candidate under the mutation guard. The database
+    /// continues to reject view, Turn and MCP admission until activation.
+    pub(in crate::message) async fn probe_app_update(
+        &self,
+        parent: &pioneer_crud::PackageRecord,
+        admission: Arc<AppInstallAdmission>,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let worker = self
+            .app_runtime
+            .worker
+            .lock()
+            .await
+            .as_ref()
+            .map(|(token, _)| token.clone());
+        #[cfg(test)]
+        if let Some(probe) = *self.app_runtime.update_probe.lock().unwrap() {
+            return probe(std::path::Path::new(&parent.data_path));
+        }
+        let worker = worker.context("apps.runtime_probe_failed")?;
+        let mut changes = self.app_runtime_changes();
+        let probe = async {
+            self.reconcile_app_with_parent_guard(
+                parent.clone(),
+                &worker,
+                true,
+                false,
+                Some(admission),
+            )
+            .await?;
+            let cancel = self
+                .app_runtime
+                .executions
+                .lock()
+                .await
+                .get(&parent.id)
+                .filter(|e| e.revision == parent.revision)
+                .map(|e| e.cancel.clone())
+                .context("apps.runtime_probe_failed")?;
+            let abort = cancel.clone().drop_guard();
+            loop {
+                let status = self.app_runtime.status(&parent.id).await;
+                match status.state.as_str() {
+                    "ready" if !cancel.is_cancelled() && status.execution_id.is_some() => {
+                        let _ = abort.disarm();
+                        return Ok(());
+                    }
+                    "failed" | "stopped" => bail!("apps.runtime_probe_failed"),
+                    _ => {}
+                }
+                tokio::select! {
+                    _ = worker.cancelled() => bail!("apps.runtime_probe_failed"),
+                    _ = cancel.cancelled() => bail!("apps.runtime_probe_failed"),
+                    result = changes.changed() => {result.context("apps.runtime_probe_failed")?;}
+                }
+            }
+        };
+        tokio::time::timeout_at(deadline, probe)
+            .await
+            .context("apps.runtime_probe_failed")?
     }
 
     async fn reconcile_app_with_parent_guard(
@@ -727,6 +812,7 @@ impl MessageProcessor {
         shutdown: &CancellationToken,
         demand: bool,
         retry_failed: bool,
+        validation: Option<Arc<AppInstallAdmission>>,
     ) -> Result<()> {
         if shutdown.is_cancelled() {
             return Ok(());
@@ -737,7 +823,7 @@ impl MessageProcessor {
         )
         .await?;
         let active = parent.enabled
-            && parent.execution_committed()
+            && (parent.execution_committed() || validation.is_some())
             && workspace.is_some_and(|scope| scope.is_active);
         if active && parent.registry_cleanup_pending() {
             self.recover_app_skill_locks(&parent).await?;
@@ -841,6 +927,7 @@ impl MessageProcessor {
             let workspace_id = record.workspace_id.clone();
             let result = std::panic::AssertUnwindSafe(owner.run_app(
                 record.clone(),
+                validation,
                 &token,
                 &progress,
                 &endpoint,
@@ -1013,8 +1100,9 @@ impl MessageProcessor {
         cancel: &CancellationToken,
         status: &RwLock<RuntimeStatus>,
         trace: &AppTrace,
+        validation: Option<&Arc<AppInstallAdmission>>,
         check_memory: impl Fn() -> F,
-    ) -> Result<(AppInstallAdmission, SandboxLimits)>
+    ) -> Result<(Arc<AppInstallAdmission>, SandboxLimits)>
     where
         F: std::future::Future<Output = Result<Result<SandboxLimits, &'static str>>>,
     {
@@ -1041,10 +1129,14 @@ impl MessageProcessor {
             if changed {
                 self.publish_app_runtime_changed(parent, None).await;
             }
-            let app_install = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => bail!("apps.cancelled"),
-                guard = app_lock.clone().lock_owned() => guard,
+            // A validation launch already owns the very same slug lock.
+            let app_install = match validation {
+                Some(admission) => admission.clone(),
+                None => tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => bail!("apps.cancelled"),
+                    guard = app_lock.clone().lock_owned() => Arc::new(guard),
+                },
             };
             let launch = tokio::select! {
                 biased;
@@ -1161,6 +1253,7 @@ impl MessageProcessor {
     async fn run_app(
         &self,
         parent: pioneer_crud::PackageRecord,
+        mut validation: Option<Arc<AppInstallAdmission>>,
         cancel: &CancellationToken,
         status: &Arc<RwLock<RuntimeStatus>>,
         upstream: &Arc<RwLock<Option<AppUpstream>>>,
@@ -1227,9 +1320,15 @@ impl MessageProcessor {
             // Admission returns the App guard only after atomically charging
             // memory. The image gate is entered with that guard already held.
             let (app_install, limits) = self
-                .wait_for_launch(&parent, reservation, cancel, status, trace, || {
-                    self.check_launch(&parent, &backend)
-                })
+                .wait_for_launch(
+                    &parent,
+                    reservation,
+                    cancel,
+                    status,
+                    trace,
+                    validation.as_ref(),
+                    || self.check_launch(&parent, &backend),
+                )
                 .await?;
             let image_wait = trace.stage("startup.wait_for_image_prefetch");
             let result = tokio::select! {
@@ -1770,6 +1869,7 @@ impl MessageProcessor {
             let attempt_token = cancel.child_token();
             let _cancel_attempt = attempt_token.clone().drop_guard();
             if ready {
+                drop(validation.take());
                 activity.became_ready();
                 *upstream.write().await = Some(AppUpstream {
                     execution_id: execution_id.clone(),
@@ -2154,10 +2254,18 @@ mod backend_execution_access_tests {
             async move {
                 let trace = AppTrace::start("startup");
                 let result = processor
-                    .wait_for_launch(&parent, &reservation, &cancel, &status, &trace, || {
-                        checked.notify_one();
-                        std::future::ready(Ok(Err("apps.waiting_for_memory")))
-                    })
+                    .wait_for_launch(
+                        &parent,
+                        &reservation,
+                        &cancel,
+                        &status,
+                        &trace,
+                        None,
+                        || {
+                            checked.notify_one();
+                            std::future::ready(Ok(Err("apps.waiting_for_memory")))
+                        },
+                    )
                     .await;
                 let _ = completed.send(result.map(|_| ()));
             }

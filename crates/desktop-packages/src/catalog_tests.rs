@@ -760,6 +760,98 @@ fn apps_navigation_uses_its_live_scope_and_ignores_retired_app_publications(
         view.read_with(cx, |view, _| view.input.plugins[0].id.clone()),
         app.id
     );
+    // Only the submitted generation can enter agent wait. Repeated catalog
+    // publications must not create a second update, error banner or repair UI.
+    set_connected(&client);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let mut inventory = (*v.input).clone();
+            let sheets = row("S");
+            inventory.plugins.push(sheets.clone());
+            inventory.operations.insert(
+                sheets.id.clone(),
+                pioneer_client::packages::runtime::PluginOperationPublication {
+                    generation: 9,
+                    error: Some("apps.in_use".into()),
+                    ..Default::default()
+                },
+            );
+            v.input = Arc::new(inventory);
+            let intent = pioneer_client::packages::runtime::PluginIntent::ApplyUpdate {
+                upload_operation: 42,
+                confirm_changes: true,
+            };
+            v.marketplace
+                .submitted_updates
+                .insert(sheets.id.clone(), (8, sheets.revision, intent.clone()));
+            v.sync_agent_waits(cx);
+            assert!(v.marketplace.waiting.is_empty());
+            v.marketplace
+                .submitted_updates
+                .insert(sheets.id.clone(), (9, sheets.revision, intent));
+            v.sync_agent_waits(cx);
+            v.sync_agent_waits(cx);
+            assert_eq!(v.marketplace.waiting.len(), 1);
+            assert!(v.marketplace.submitted_updates.is_empty());
+            assert!(v.marketplace.waiting.contains_key(&sheets.id));
+            assert!(v.app_recovery(&sheets, true, true, cx).is_none());
+            v.selected = Some(sheets.id.clone());
+            assert!(v.installation_error(cx).is_none());
+            v.selected = Some(app.id.clone());
+            assert!(!v.busy(cx));
+            v.selected = None;
+            v.marketplace.waiting.clear();
+            let mut inventory = (*v.input).clone();
+            inventory.plugins.retain(|item| item.id != sheets.id);
+            inventory.operations.remove(&sheets.id);
+            v.input = Arc::new(inventory);
+        })
+    });
+    // An ambiguous Sheets update must not disable another App or the list.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let mut inventory = (*v.input).clone();
+            let mut broken = row("S");
+            broken.state = "interrupted".into();
+            inventory.plugins.push(broken.clone());
+            inventory.operations.insert(
+                broken.id.clone(),
+                pioneer_client::packages::runtime::PluginOperationPublication {
+                    uncertain: true,
+                    ..Default::default()
+                },
+            );
+            inventory.mutation_uncertain = true;
+            v.input = Arc::new(inventory);
+            let upload = pioneer_client::skills::upload_flow::SkillUploadPublication {
+                mutation_uncertain: true,
+                failure: None,
+                plugin_preview: None,
+                plugin_result: None,
+                plugin_update_preview: None,
+                operation_id: 42,
+                generation: 1,
+                revision: 1,
+                state: pioneer_client::skills::upload_flow::SkillUploadState::Succeeded,
+                sent_bytes: 1,
+                total_bytes: 1,
+                pack: false,
+                target: pioneer_client::skills::operations::SkillUploadTarget::AppUpdatePreview {
+                    app_id: broken.id.clone(),
+                    expected_revision: broken.revision,
+                },
+            };
+            assert!(!v.busy(cx));
+            assert!(!v.upload_visible(&upload));
+            v.selected = Some(broken.id.clone());
+            assert!(v.upload_visible(&upload));
+            assert!(v.busy(cx));
+            v.selected = Some(app.id.clone());
+            assert!(!v.upload_visible(&upload));
+            assert!(!v.busy(cx));
+            v.selected = None;
+        })
+    });
     let retired = registrar
         .sinks
         .borrow()

@@ -692,6 +692,7 @@ impl ClientCore {
         operation: u64,
         epoch: (u64, u64, Option<u64>),
         succeeded: bool,
+        rejected: bool,
     ) {
         let mut owner = self
             .capability_operations
@@ -708,7 +709,8 @@ impl ClientCore {
                 upload.flow.publication.plugin_preview = None;
                 upload.flow.publication.plugin_update_preview = None;
             } else {
-                upload.flow.publication.mutation_uncertain = true;
+                // A refusal on a retry cannot acknowledge a previous lost reply.
+                upload.flow.publication.mutation_uncertain |= !rejected;
             }
             self.publish_skill_upload(workspace, upload);
         }
@@ -2024,9 +2026,27 @@ mod tests {
                 confirmed.plugin_preview.as_ref().unwrap().upload_id,
                 "same-upload"
             );
+            core.complete_plugin_upload_confirmation(
+                "workspace",
+                operation.id(),
+                epoch,
+                false,
+                true,
+            );
+            let refused = core
+                .confirm_plugin_upload("workspace", operation.id(), epoch)
+                .unwrap();
+            assert!(!refused.mutation_uncertain);
+            assert!(refused.plugin_preview.is_some());
             core.cancel_skill_upload("workspace", operation.id());
             assert!(receiver.try_recv().is_err());
-            core.complete_plugin_upload_confirmation("workspace", operation.id(), epoch, false);
+            core.complete_plugin_upload_confirmation(
+                "workspace",
+                operation.id(),
+                epoch,
+                false,
+                false,
+            );
             let id = operation.id();
             drop(operation);
             assert!(receiver.try_recv().is_err());
@@ -2036,7 +2056,13 @@ mod tests {
                 retry.plugin_preview.as_ref().unwrap().package.fingerprint,
                 "fingerprint"
             );
-            core.complete_plugin_upload_confirmation("workspace", id, epoch, true);
+            core.complete_plugin_upload_confirmation("workspace", id, epoch, false, true);
+            assert!(
+                core.confirm_plugin_upload("workspace", id, epoch)
+                    .unwrap()
+                    .mutation_uncertain
+            );
+            core.complete_plugin_upload_confirmation("workspace", id, epoch, true, false);
             let done = core.skill_upload_snapshot("workspace", id).unwrap();
             assert_eq!(done.state, SkillUploadState::Succeeded);
             assert!(done.plugin_preview.is_none() && !done.mutation_uncertain);

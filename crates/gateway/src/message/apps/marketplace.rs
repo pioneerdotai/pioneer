@@ -547,6 +547,13 @@ impl MessageProcessor {
             }
             _ => return Err(fail("apps.registry_installation_changed")),
         };
+        if let Some(target) = &target {
+            let parent = parents
+                .iter()
+                .find(|p| p.id == target.app_id)
+                .ok_or_else(invalid)?;
+            self.ensure_app_update_idle(id, parent).await?;
+        }
         self.check_registry_archive_space(&workspace, listing.release.archive_bytes)
             .await
             .map_err(|error| fail(super::storage::AppStorage::error_code(&error)))?;

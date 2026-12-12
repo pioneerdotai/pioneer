@@ -444,6 +444,20 @@ async fn plugin_ready_keeps_resolved_siblings_and_rejects_real_missing_bindings(
         .prepare_plugin_selection("turn", &prepared)
         .await
         .unwrap();
+    // A selected Turn blocks before its response execution is published.
+    assert!(store.app_has_active_agents("ws", &parent_id).await.unwrap());
+    assert!(
+        !store
+            .app_has_active_agents("other", &parent_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .app_has_active_agents("ws", "another-parent")
+            .await
+            .unwrap()
+    );
     // Historical prepared JSON predates the parent kind field. It must remain
     // usable without rewriting frozen selections during schema installation.
     let mut legacy = serde_json::to_value(&prepared).unwrap();
@@ -566,6 +580,17 @@ async fn plugin_ready_keeps_resolved_siblings_and_rejects_real_missing_bindings(
             .phase,
         "prepared"
     );
+    use sea_orm::{ActiveModelTrait as _, EntityTrait as _};
+    let mut finished: pioneer_entity::turn::ActiveModel =
+        pioneer_entity::turn::Entity::find_by_id("turn")
+            .one(&store.connection)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    finished.status = sea_orm::Set("completed".into());
+    finished.update(&store.connection).await.unwrap();
+    assert!(!store.app_has_active_agents("ws", &parent_id).await.unwrap());
 }
 #[tokio::test]
 async fn foreign_scope_stale_revision_and_native_name_collision_cannot_publish() {
