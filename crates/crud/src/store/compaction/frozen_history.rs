@@ -12,6 +12,22 @@ use pioneer_crud_compaction::frozen_maintenance;
 use std::time::{Duration, Instant};
 
 impl CrudStore {
+    pub async fn compaction_publish_frozen_suffix(
+        &self,
+        workspace: &str,
+        owner: &str,
+        descriptor: &FrozenHistoryRef,
+        messages: &[FrozenMessageRef],
+        imports: &[(u64, PreparedFrozenImport)],
+        digest: &str,
+    ) -> Result<Option<FrozenReadHold>> {
+        self.compaction_store()
+            .compaction_publish_frozen_suffix(
+                workspace, owner, descriptor, messages, imports, digest,
+            )
+            .await
+    }
+
     pub async fn compaction_begin_frozen_history(
         &self,
         workspace: &str,
@@ -94,6 +110,18 @@ impl CrudStore {
             .await
     }
 
+    pub async fn compaction_replay_projection_owner(
+        &self,
+        workspace: &str,
+        thread: &str,
+        turn: &str,
+        descriptor: &FrozenHistoryRef,
+    ) -> Result<Option<String>> {
+        self.compaction_store()
+            .compaction_replay_projection_owner(workspace, thread, turn, descriptor)
+            .await
+    }
+
     pub async fn compaction_frozen_history_page(
         &self,
         workspace: &str,
@@ -103,6 +131,25 @@ impl CrudStore {
     ) -> Result<Vec<FrozenMessageRef>> {
         self.compaction_store()
             .compaction_frozen_history_page(workspace, owner_thread, manifest, start)
+            .await
+    }
+
+    pub async fn compaction_prepare_frozen_imports(
+        &self,
+        workspace: &str,
+        destination: &str,
+        delivery: &str,
+        acknowledgement: &SourceRef,
+        requests: &[DeliveryCheckpointImportSource],
+    ) -> Result<Vec<PreparedFrozenImport>> {
+        self.compaction_store()
+            .compaction_prepare_frozen_imports(
+                workspace,
+                destination,
+                delivery,
+                acknowledgement,
+                requests,
+            )
             .await
     }
 
@@ -150,6 +197,18 @@ impl CrudStore {
                 checkpoint_thread,
                 checkpoint,
             )
+            .await
+    }
+
+    pub async fn compaction_prepare_accepted_imports(
+        &self,
+        workspace: &str,
+        destination: &str,
+        turn: &str,
+        ordinals: &[u64],
+    ) -> Result<Vec<PreparedFrozenImport>> {
+        self.compaction_store()
+            .compaction_prepare_accepted_imports(workspace, destination, turn, ordinals)
             .await
     }
 
@@ -253,6 +312,30 @@ impl CrudStore {
     ) -> Result<Option<FrozenHistoryRef>> {
         self.compaction_store()
             .compaction_equivalent_frozen_history(workspace, owner, descriptor, imports, digest)
+            .await
+    }
+
+    pub async fn compaction_share_message_prefix(
+        &self,
+        workspace: &str,
+        owner: &str,
+        manifest: &str,
+        messages: &[pioneer_compaction::frozen::FrozenMessageRef],
+    ) -> Result<u64> {
+        self.compaction_store()
+            .compaction_share_message_prefix(workspace, owner, manifest, messages)
+            .await
+    }
+
+    pub async fn compaction_share_import_prefix(
+        &self,
+        workspace: &str,
+        owner: &str,
+        manifest: &str,
+        imports: &[(u64, PreparedFrozenImport)],
+    ) -> Result<u64> {
+        self.compaction_store()
+            .compaction_share_import_prefix(workspace, owner, manifest, imports)
             .await
     }
 

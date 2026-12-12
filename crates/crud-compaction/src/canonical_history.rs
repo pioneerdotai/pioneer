@@ -258,13 +258,41 @@ pub async fn compaction_source_page_inner_bounded(
     capture_order: i64,
     before: Option<sea_orm::prelude::DateTimeWithTimeZone>,
 ) -> Result<SourcePage> {
+    compaction_source_turn_page(
+        db,
+        workspace,
+        thread,
+        &[turn],
+        kind,
+        turn,
+        after,
+        include_payload,
+        capture_order,
+        before,
+    )
+    .await
+}
+
+pub(crate) async fn compaction_source_turn_page(
+    db: &PostgresDatabase,
+    workspace: &str,
+    thread: &str,
+    turns: &[&str],
+    kind: PagedSource,
+    after_turn: &str,
+    after: i64,
+    include_payload: bool,
+    capture_order: i64,
+    before: Option<sea_orm::prelude::DateTimeWithTimeZone>,
+) -> Result<SourcePage> {
+    ensure!(turns.len() <= 64, "history source page exceeds turn bound");
     match kind {
         PagedSource::Input => {
             read_source_page(
                 db,
-                turn_input_projection(workspace, thread, turn),
+                turn_input_projection(workspace, thread, turns),
                 kind,
-                turn,
+                after_turn,
                 after,
                 include_payload,
                 capture_order,
@@ -275,9 +303,9 @@ pub async fn compaction_source_page_inner_bounded(
         PagedSource::Event => {
             read_source_page(
                 db,
-                turn_event_projection(workspace, thread, turn),
+                turn_event_projection(workspace, thread, turns),
                 kind,
-                turn,
+                after_turn,
                 after,
                 include_payload,
                 capture_order,
@@ -288,9 +316,9 @@ pub async fn compaction_source_page_inner_bounded(
         PagedSource::ProviderContext => {
             read_source_page(
                 db,
-                turn_llm_context_projection(workspace, thread, turn),
+                turn_llm_context_projection(workspace, thread, turns),
                 kind,
-                turn,
+                after_turn,
                 after,
                 include_payload,
                 capture_order,
@@ -325,6 +353,7 @@ struct SourcePaging {
 
 #[derive(FromQueryResult)]
 struct CanonicalSourceMetadata {
+    turn_id: String,
     id: String,
     sequence: i64,
     created_at: sea_orm::prelude::DateTimeWithTimeZone,
@@ -341,7 +370,7 @@ async fn read_source_page<E: EntityTrait>(
     db: &PostgresDatabase,
     projection: CanonicalProjection<E>,
     kind: PagedSource,
-    turn: &str,
+    after_turn: &str,
     after: i64,
     include_payload: bool,
     capture_order: i64,
@@ -354,6 +383,7 @@ async fn read_source_page<E: EntityTrait>(
         .clone()
         .select_only()
         .column(projection.id)
+        .expr_as(Expr::col((turn::Entity, turn::Column::Id)), "turn_id")
         .expr_as(projection.paging.sequence.clone(), "sequence")
         .expr_as(projection.paging.created_at.clone(), "created_at")
         .expr_as(projection.paging.source_type, "source_type")
@@ -369,7 +399,13 @@ async fn read_source_page<E: EntityTrait>(
             },
             "bytes",
         )
-        .filter(projection.paging.sequence.clone().gt(after))
+        .filter(
+            Expr::col((turn::Entity, turn::Column::Id))
+                .gt(after_turn)
+                .or(Expr::col((turn::Entity, turn::Column::Id))
+                    .eq(after_turn)
+                    .and(projection.paging.sequence.clone().gt(after))),
+        )
         .filter(projection.paging.capture_order.lte(capture_order))
         .filter(match before {
             Some(before) if matches!(kind, CanonicalSource::Input) => {
@@ -385,6 +421,7 @@ async fn read_source_page<E: EntityTrait>(
             Some(before) => history::history_before(projection.paging.created_at, before),
             None => Expr::val(true).into(),
         })
+        .order_by(turn::Column::Id, Order::Asc)
         .order_by(projection.paging.sequence, Order::Asc)
         .limit(SOURCE_PAGE_ROWS)
         .into_model::<CanonicalSourceMetadata>()
@@ -438,7 +475,7 @@ async fn read_source_page<E: EntityTrait>(
             tool_name: row.tool_name,
             projection_kind: row.projection_kind,
             reference: SourceRef {
-                scope: format!("{}:{turn}", kind.prefix()),
+                scope: format!("{}:{}", kind.prefix(), row.turn_id),
                 id: row.id,
                 version: format!("{}:{}", kind.version_prefix(), row.revision),
             },
@@ -453,7 +490,7 @@ async fn read_source_page<E: EntityTrait>(
 fn turn_input_projection(
     workspace: &str,
     thread_id: &str,
-    turn_id: &str,
+    turns: &[&str],
 ) -> CanonicalProjection<turn_input::Entity> {
     let null = Expr::val(Option::<String>::None);
 
@@ -491,7 +528,7 @@ fn turn_input_projection(
             )
             .filter(thread::Column::WorkspaceId.eq(workspace))
             .filter(turn::Column::ThreadId.eq(thread_id))
-            .filter(turn_input::Column::TurnId.eq(turn_id)),
+            .filter(turn_input::Column::TurnId.is_in(turns.iter().copied())),
         id: turn_input::Column::Id,
         payload: turn_input::Column::Payload,
         portable: None,
@@ -528,7 +565,7 @@ fn turn_input_projection(
 fn turn_event_projection(
     workspace: &str,
     thread_id: &str,
-    turn_id: &str,
+    turns: &[&str],
 ) -> CanonicalProjection<turn_event::Entity> {
     let null = Expr::val(Option::<String>::None);
     let current_projection = |column| {
@@ -580,7 +617,11 @@ fn turn_event_projection(
             )
             .filter(thread::Column::WorkspaceId.eq(workspace))
             .filter(turn::Column::ThreadId.eq(thread_id))
-            .filter(turn_event::Column::TurnId.eq(turn_id)),
+            // Constrain the primary key as well as the foreign key. In a
+            // generic plan the join may otherwise visit the whole thread
+            // again on every page, even for an explicit list of 64 IDs.
+            .filter(turn::Column::Id.is_in(turns.iter().copied()))
+            .filter(turn_event::Column::TurnId.is_in(turns.iter().copied())),
         id: turn_event::Column::Id,
         payload: turn_event::Column::Payload,
         portable: Some(turn_event::Column::PayloadPayloadId),
@@ -617,7 +658,7 @@ fn turn_event_projection(
 fn turn_llm_context_projection(
     workspace: &str,
     thread_id: &str,
-    turn_id: &str,
+    turns: &[&str],
 ) -> CanonicalProjection<turn_llm_context::Entity> {
     let null = Expr::val(Option::<String>::None);
 
@@ -658,7 +699,7 @@ fn turn_llm_context_projection(
             )
             .filter(thread::Column::WorkspaceId.eq(workspace))
             .filter(turn::Column::ThreadId.eq(thread_id))
-            .filter(turn_llm_context::Column::TurnId.eq(turn_id)),
+            .filter(turn_llm_context::Column::TurnId.is_in(turns.iter().copied())),
         id: turn_llm_context::Column::Id,
         payload: turn_llm_context::Column::Payload,
         portable: None,
@@ -806,7 +847,7 @@ async fn compaction_payload_fragment(
         CanonicalSource::Input => {
             read_source_fragment(
                 db,
-                turn_input_projection(workspace, thread, turn),
+                turn_input_projection(workspace, thread, &[turn]),
                 id,
                 offset,
             )
@@ -815,7 +856,7 @@ async fn compaction_payload_fragment(
         CanonicalSource::Event => {
             read_source_fragment(
                 db,
-                turn_event_projection(workspace, thread, turn),
+                turn_event_projection(workspace, thread, &[turn]),
                 id,
                 offset,
             )
@@ -824,7 +865,7 @@ async fn compaction_payload_fragment(
         CanonicalSource::ProviderContext => {
             read_source_fragment(
                 db,
-                turn_llm_context_projection(workspace, thread, turn),
+                turn_llm_context_projection(workspace, thread, &[turn]),
                 id,
                 offset,
             )
@@ -1111,7 +1152,7 @@ pub async fn compaction_reference_payload(
         CanonicalSource::Input => {
             read_source_payload(
                 db,
-                turn_input_projection(workspace, thread, turn),
+                turn_input_projection(workspace, thread, &[turn]),
                 &reference.id,
                 expected,
             )
@@ -1120,7 +1161,7 @@ pub async fn compaction_reference_payload(
         CanonicalSource::Event => {
             read_source_payload(
                 db,
-                turn_event_projection(workspace, thread, turn),
+                turn_event_projection(workspace, thread, &[turn]),
                 &reference.id,
                 expected,
             )
@@ -1129,7 +1170,7 @@ pub async fn compaction_reference_payload(
         CanonicalSource::ProviderContext => {
             read_source_payload(
                 db,
-                turn_llm_context_projection(workspace, thread, turn),
+                turn_llm_context_projection(workspace, thread, &[turn]),
                 &reference.id,
                 expected,
             )
@@ -1257,7 +1298,23 @@ pub async fn compaction_reference_payload_batch(
         };
         exact_canonical_revision(reference, kind)?;
     }
-    crate::source_payloads::read_page(db, workspace, thread, candidates, SOURCE_PAGE_BYTES).await
+    match crate::source_payloads::read_page(db, workspace, thread, candidates, SOURCE_PAGE_BYTES)
+        .await
+    {
+        Err(error) if !error.is::<sea_orm::DbErr>() => {
+            ensure!(
+                crate::source_revision::compaction_sources_current(
+                    db, workspace, thread, candidates
+                )
+                .await?,
+                crate::HistoryPreparationChanged(
+                    "selected original changed before its payload was loaded"
+                )
+            );
+            Err(error)
+        }
+        result => result,
+    }
 }
 
 pub async fn compaction_projection_version<C: ConnectionTrait>(
@@ -1412,7 +1469,7 @@ pub async fn compaction_replay_item_id<C: ConnectionTrait>(
     } else if let Some(turn) = source.scope.strip_prefix("context:") {
         replay_item_id(
             db,
-            turn_llm_context_projection(workspace, thread, turn),
+            turn_llm_context_projection(workspace, thread, &[turn]),
             turn_llm_context::Column::ItemId,
             turn_llm_context::Column::Source.eq("tool_result_v2"),
             workspace,

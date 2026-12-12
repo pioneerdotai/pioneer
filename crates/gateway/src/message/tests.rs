@@ -4805,6 +4805,7 @@ struct CaptureSummaryProvider {
     name: String,
     pause_first: std::sync::atomic::AtomicBool,
     first_delay_ms: std::sync::atomic::AtomicUsize,
+    request_recorded: Notify,
     release_first: Notify,
     text: String,
     requests: std::sync::Mutex<Vec<ChatRequest>>,
@@ -5190,6 +5191,7 @@ impl CaptureSummaryProvider {
             name: "capture-summary".into(),
             pause_first: std::sync::atomic::AtomicBool::new(false),
             first_delay_ms: std::sync::atomic::AtomicUsize::new(0),
+            request_recorded: Notify::new(),
             release_first: Notify::new(),
             text: text.into(),
             requests: std::sync::Mutex::new(Vec::new()),
@@ -5426,6 +5428,7 @@ impl Provider for CaptureSummaryProvider {
             .lock()
             .expect("capture summary requests lock")
             .push(request);
+        self.request_recorded.notify_one();
         let delay_ms = self.first_delay_ms.swap(0, Ordering::SeqCst);
         if delay_ms > 0 {
             sleep(Duration::from_millis(delay_ms as u64)).await;
@@ -32589,12 +32592,21 @@ fn fitting_codex_input_does_not_compact_or_recapture_history() {
     );
 }
 
+#[test]
+fn cli_dispatch_recaptures_an_edit_between_binding_and_user_message_publication() {
+    run_standard_stack_message_test(
+        "CLI edit after initial binding",
+        cli_input_admission_impl(CliInputAdmissionCase::Edited),
+    );
+}
+
 #[derive(Clone, Copy)]
 enum CliInputAdmissionCase {
     Frame,
     History,
     Current,
     Fits,
+    Edited,
 }
 
 async fn cli_input_admission_impl(case: CliInputAdmissionCase) {
@@ -32667,7 +32679,9 @@ async fn cli_input_admission_impl(case: CliInputAdmissionCase) {
     let (history_turns, chunk_chars) = match case {
         CliInputAdmissionCase::Frame => (12, 730_000),
         CliInputAdmissionCase::History => (2, 64 * 1024),
-        CliInputAdmissionCase::Current | CliInputAdmissionCase::Fits => (1, 32),
+        CliInputAdmissionCase::Current
+        | CliInputAdmissionCase::Fits
+        | CliInputAdmissionCase::Edited => (1, 32),
     };
     let history_chunk = if matches!(case, CliInputAdmissionCase::Frame) {
         // Exercise the frame byte limit with ordinary word boundaries. One
@@ -32789,10 +32803,48 @@ async fn cli_input_admission_impl(case: CliInputAdmissionCase) {
         );
         return;
     }
-    let (_, admission_events) = crate::public_error::test_support::capture_events_async(
-        Arc::clone(&processor).process_owned_request(context, payload),
-    )
-    .await;
+    if matches!(case, CliInputAdmissionCase::Edited) {
+        processor.arm_completed_history_preparation_barrier("__cli_after_initial_binding__");
+    }
+    let edit = async {
+        if matches!(case, CliInputAdmissionCase::Edited) {
+            timeout(
+                Duration::from_secs(30),
+                processor.wait_for_completed_history_preparation_barrier(),
+            )
+            .await
+            .expect("CLI input must be bound before the edit");
+            assert_eq!(
+                processor.cli_transfer_capture_count.load(Ordering::SeqCst),
+                1
+            );
+            store
+                .edit_turn_message(pioneer_crud::EditTurnMessageRequest {
+                    workspace_id: workspace.clone(),
+                    thread_id: thread.to_owned(),
+                    turn_id: "oversized-source-00".to_owned(),
+                    expected_revision: 0,
+                    input: vec![UserInput::Text {
+                        text: "EDITED BEFORE CLI DISPATCH".into(),
+                        text_elements: Vec::new(),
+                    }],
+                    mentions: Vec::new(),
+                    changed_by: pioneer_protocol::PersistedActorRef::Principal(
+                        authenticated_test_superuser().principal_id.clone(),
+                    ),
+                    changed_at_unix: chrono::Utc::now().timestamp(),
+                })
+                .await
+                .unwrap();
+            processor.release_completed_history_preparation_barrier();
+        }
+    };
+    let ((_, admission_events), ()) = tokio::join!(
+        crate::public_error::test_support::capture_events_async(
+            Arc::clone(&processor).process_owned_request(context, payload),
+        ),
+        edit,
+    );
     let response_payload = recv_jsonrpc_payload_by_id(&mut rx, &request_id).await;
     let response: JsonRpcResponse = serde_json::from_str(&response_payload).unwrap_or_else(|error| {
         panic!(
@@ -32813,6 +32865,16 @@ async fn cli_input_admission_impl(case: CliInputAdmissionCase) {
         pioneer_cli_agent_runtime::input::CLIRuntimeTurnInputItem::Text { text }
         if text == &current_input)));
     let input = starts[0].input.to_string();
+    if matches!(case, CliInputAdmissionCase::Edited) {
+        assert_eq!(
+            processor.cli_transfer_capture_count.load(Ordering::SeqCst),
+            2
+        );
+        assert!(input.contains("EDITED BEFORE CLI DISPATCH"));
+        assert!(!input.contains("HISTORICAL HUGE CHUNK 00"));
+        assert_eq!(summarizer.call_count(), 0);
+        return;
+    }
     if matches!(case, CliInputAdmissionCase::Fits) {
         assert!(input.contains("HISTORICAL HUGE CHUNK 00"));
         assert_eq!(summarizer.call_count(), 0);

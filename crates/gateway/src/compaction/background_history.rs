@@ -287,6 +287,7 @@ pub(crate) async fn prepare_completed_history_owned(
             expected_checkpoint: head,
             checkpoint: projection_checkpoint,
             mut checkpoint_graphs,
+            ..
         } = prepared;
         let version = *source_epochs
             .get(thread)
@@ -717,6 +718,7 @@ pub(crate) async fn prepare_completed_history_owned(
             &store,
             workspace,
             thread,
+            turn,
             Some(&descriptor),
             &layout,
             &mut plan,

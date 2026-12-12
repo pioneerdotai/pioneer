@@ -3914,7 +3914,8 @@ async fn frozen_equivalent_capture_verifies_selected_payloads_once_on_hit_and_mi
     let first = super::frozen::capture_prepared(&store, "ws", "thread", &allowed, &messages)
         .await
         .unwrap();
-    assert_eq!(observer.page_calls(), (1, 1));
+    // The execution pass authenticates the frozen wire and supplies the model projection.
+    assert_eq!(observer.page_calls(), (0, 1));
     assert_eq!(first.messages, messages);
     assert!(first.frozen_hold.is_some());
     let repeated = super::frozen::capture_prepared(&store, "ws", "thread", &allowed, &messages)
@@ -3926,8 +3927,8 @@ async fn frozen_equivalent_capture_verifies_selected_payloads_once_on_hit_and_mi
     assert!(repeated.frozen_hold.is_some());
     assert_eq!(
         observer.page_calls(),
-        (2, 2),
-        "hit must run each projection once"
+        (0, 2),
+        "a hit must verify the wire digest during execution restore without a literal reread"
     );
     // A different boundary still takes the ordinary new-manifest path.
     let shorter = super::frozen::capture_prepared(&store, "ws", "thread", &allowed, &messages[..1])
@@ -3935,7 +3936,7 @@ async fn frozen_equivalent_capture_verifies_selected_payloads_once_on_hit_and_mi
         .unwrap();
     assert_ne!(shorter.descriptor.manifest_id, first.descriptor.manifest_id);
     assert_eq!(shorter.messages, messages[..1]);
-    assert_eq!(observer.page_calls(), (3, 3));
+    assert_eq!(observer.page_calls(), (0, 3));
     assert_eq!(
         super::frozen::restore(&store, "ws", &allowed, &first.descriptor)
             .await
@@ -7997,6 +7998,7 @@ async fn native_discovers_working_context_head_published_after_inherited_snapsho
         .unwrap();
     let delivered_fence = f.store.compaction_history_read_fence().await.unwrap();
     let delivered_outputs = super::delivered::AuthorizedOutputSet {
+        selection: serde_json::json!({}),
         workspace: "ws".into(),
         destination: "thread".into(),
         checkpoint: None,
@@ -8013,6 +8015,7 @@ async fn native_discovers_working_context_head_published_after_inherited_snapsho
             ("context-d".into(), delivered_summary_epoch),
         ]),
         branches: vec![super::delivered::AuthorizedOutputBranch {
+            verified_references: None,
             snapshot: delivered.clone(),
             acknowledgement: acknowledgement.clone(),
             acknowledgements: vec![acknowledgement.clone()],
@@ -8599,6 +8602,7 @@ async fn native_discovers_working_context_head_published_after_inherited_snapsho
         "extra historical coverage must remain outside the atomic output grant"
     );
     let atomic_outputs = super::delivered::AuthorizedOutputSet {
+        selection: serde_json::json!({}),
         workspace: "ws".into(),
         destination: "thread".into(),
         checkpoint: None,
@@ -8615,6 +8619,7 @@ async fn native_discovers_working_context_head_published_after_inherited_snapsho
             ("context-d".into(), atomic_epoch),
         ]),
         branches: vec![super::delivered::AuthorizedOutputBranch {
+            verified_references: None,
             snapshot: atomic_delivered.clone(),
             acknowledgement: acknowledgement.clone(),
             acknowledgements: vec![acknowledgement.clone()],
@@ -8887,6 +8892,7 @@ async fn native_discovers_working_context_head_published_after_inherited_snapsho
         );
     }
     let mut accepted_output = super::delivered::AuthorizedOutputSet {
+        selection: serde_json::json!({}),
         workspace: "ws".into(),
         destination: "thread".into(),
         checkpoint: accepted_checkpoint.clone(),
@@ -8894,6 +8900,7 @@ async fn native_discovers_working_context_head_published_after_inherited_snapsho
         authorization_revision: 0,
         source_epochs,
         branches: vec![super::delivered::AuthorizedOutputBranch {
+            verified_references: None,
             snapshot: delivered,
             acknowledgement: acknowledgement.clone(),
             acknowledgements: vec![acknowledgement.clone()],
@@ -8931,7 +8938,7 @@ async fn native_discovers_working_context_head_published_after_inherited_snapsho
         "an output without checkpoint filtering retains both immutable ordinals"
     );
     accepted_output.checkpoint = accepted_checkpoint;
-    let next_parent_projection_json = super::frozen::capture_execution_basis_with_outputs(
+    let next_parent_prepared = super::frozen::capture_execution_basis_prepared_with_outputs(
         &f.store,
         "ws",
         "thread",
@@ -8942,8 +8949,11 @@ async fn native_discovers_working_context_head_published_after_inherited_snapsho
     )
     .await
     .unwrap();
-    let next_parent_projection: pioneer_compaction::frozen::FrozenHistoryRef =
-        serde_json::from_str(&next_parent_projection_json).unwrap();
+    let (next_parent_projection, parent_graphs) = {
+        let prepared = next_parent_prepared;
+        (prepared.descriptor, prepared.checkpoint_graphs)
+    };
+    let next_parent_projection_json = serde_json::to_string(&next_parent_projection).unwrap();
     let next_parent_messages = super::frozen::restore(
         &f.store,
         "ws",
@@ -9168,6 +9178,33 @@ async fn native_discovers_working_context_head_published_after_inherited_snapsho
         .compaction_frozen_import_page("ws", "context-e", &e_projection.descriptor.manifest_id, 0)
         .await
         .unwrap();
+    // A CLI continuation may carry the parent's verified graph forward.
+    // Its own context thread, inherited roles and ordered grants must match
+    // an independent reconstruction of the accepted child basis.
+    {
+        let seeded = super::frozen::prepare_accepted_task_basis_prepared_seeded(
+            &f.store,
+            "ws",
+            "context-e",
+            "turn-e",
+            None,
+            parent_graphs,
+        )
+        .await
+        .unwrap();
+        assert_eq!(seeded.messages, e_history);
+        assert_eq!(
+            seeded.descriptor.identity_sha256,
+            e_projection.descriptor.identity_sha256
+        );
+        assert_eq!(seeded.accepted_scopes, e_projection.accepted_scopes);
+        let grants = f
+            .store
+            .compaction_frozen_import_page("ws", "context-e", &seeded.descriptor.manifest_id, 0)
+            .await
+            .unwrap();
+        assert_eq!(grants, e_imports);
+    }
     assert!(
         e_imports.iter().any(|grant| {
             grant.source == retained_import.source
@@ -9690,6 +9727,7 @@ async fn native_discovers_working_context_head_published_after_inherited_snapsho
     // CLI must project the accepted raw snapshot before frame sizing, while
     // retaining its immutable authority and guarding only the sent summary.
     let mut cli_history = super::frozen::PreparedHistory {
+        publication: Default::default(),
         frozen_hold: None,
         descriptor: frozen.clone(),
         messages: accepted.clone(),
@@ -10500,6 +10538,39 @@ async fn native_preparation_with_context_cap(selected_cap: bool, wire: bool) {
             .await
             .unwrap()
             .is_none()
+    );
+    // A real runner has published the proof. Compare the complete grouped
+    // projection with the individual reader independently of resolver caching.
+    let grouped = f
+        .store
+        .compaction_published_proofs(&checkpoint_ref.id, "ws")
+        .await
+        .unwrap();
+    let (edges, metadata, operation) = grouped
+        .iter()
+        .find(|(_, metadata, _)| metadata.id == checkpoint_ref.id)
+        .expect("small published root must fit one proof page");
+    assert_eq!(
+        *edges,
+        f.store
+            .compaction_checkpoint_edges(&checkpoint_ref.id)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(metadata.identity_sha256, checkpoint_ref.version);
+    assert_eq!(metadata.selection, published.selection);
+    assert_eq!(operation.id, original.id);
+    assert_eq!(
+        operation.plan.coverage_domain,
+        original.plan.coverage_domain
+    );
+    assert!(
+        f.store
+            .compaction_published_proofs(&checkpoint_ref.id, "other-workspace")
+            .await
+            .unwrap()
+            .is_empty()
     );
     let preparation_work = super::coverage::observe_preparation_work(&f.store, "ws");
     let allowed = std::collections::BTreeSet::from(["thread".to_owned()]);
@@ -12065,7 +12136,7 @@ async fn canonical_line_snapshot_keeps_completed_rounds_and_exact_ui_aliases() {
         .unwrap();
     assert_eq!(snapshot, reused.descriptor);
     assert_eq!(reused.messages, frozen);
-    assert_eq!(observer.page_calls(), (1, 1));
+    assert_eq!(observer.page_calls(), (0, 1));
     drop(observer);
     drop(reused);
     let descriptor_json = serde_json::to_string(&snapshot).unwrap();
@@ -12588,6 +12659,7 @@ async fn published_checkpoint_suppresses_saved_tool_replay_alias_after_item_dele
         &f.store,
         "ws",
         "thread",
+        "turn",
         Some(&overfull_projection),
         &layout,
         &mut overfull_plan,
@@ -13836,6 +13908,7 @@ async fn frozen_fork_uses_compatible_ancestor_without_importing_future_work() {
         .await
         .unwrap();
     let accepted_outputs = super::delivered::AuthorizedOutputSet {
+        selection: serde_json::json!({}),
         workspace: "ws".into(),
         destination: "thread".into(),
         branches: Vec::new(),
@@ -13910,6 +13983,7 @@ async fn frozen_fork_uses_compatible_ancestor_without_importing_future_work() {
         policy: None,
     };
     let current_outputs = super::delivered::AuthorizedOutputSet {
+        selection: serde_json::json!({}),
         workspace: "ws".into(),
         destination: "thread".into(),
         branches: vec![],
@@ -13929,6 +14003,7 @@ async fn frozen_fork_uses_compatible_ancestor_without_importing_future_work() {
         "ws",
         &[line],
         &[Some(&current_outputs)],
+        None,
     )
     .await
     .unwrap();
@@ -15838,7 +15913,7 @@ async fn exact_task_grants_survive_summary_projection_independently_of_new_conve
     .unwrap();
     assert_eq!(repeated.descriptor, parent_projection.descriptor);
     assert_eq!(repeated.messages, parent_projection.messages);
-    assert_eq!(observer.page_calls(), (1, 1));
+    assert_eq!(observer.page_calls(), (0, 1));
     drop(observer);
     drop(repeated);
     drop(unclaimed);
@@ -16925,6 +17000,27 @@ async fn publish_projection_checkpoint(
     coverage_domain: pioneer_compaction::CoverageDomain,
     projection: Option<&pioneer_compaction::frozen::FrozenHistoryRef>,
 ) -> Checkpoint {
+    publish_projection_checkpoint_with_retained(
+        f,
+        source_thread,
+        id,
+        inputs,
+        &[],
+        coverage_domain,
+        projection,
+    )
+    .await
+}
+
+async fn publish_projection_checkpoint_with_retained(
+    f: &Fixture,
+    source_thread: &str,
+    id: &str,
+    inputs: &[(String, SourceRef)],
+    retained: &[(String, SourceRef)],
+    coverage_domain: pioneer_compaction::CoverageDomain,
+    projection: Option<&pioneer_compaction::frozen::FrozenHistoryRef>,
+) -> Checkpoint {
     let owner = super::native::native_owner("ws", source_thread);
     let projection_version = f
         .store
@@ -16978,7 +17074,7 @@ async fn publish_projection_checkpoint(
             &operation.id,
             &ModelBudget::new(None, None, None),
             inputs.len() as u64,
-            0,
+            retained.len() as u64,
         )
         .await
         .unwrap();
@@ -16987,11 +17083,12 @@ async fn publish_projection_checkpoint(
             &operation.id,
             &inputs
                 .iter()
+                .chain(retained)
                 .enumerate()
                 .map(|(ordinal, (thread, source))| ManifestEntry {
                     ordinal: ordinal as u64,
                     unit: ordinal as u64,
-                    reference_only: false,
+                    reference_only: ordinal >= inputs.len(),
                     thread_id: thread.clone(),
                     source: source.clone(),
                 })
@@ -17394,6 +17491,7 @@ async fn composer_reuses_late_mixed_checkpoint_before_attached_child_policy() {
         );
     }
     let outputs = super::delivered::AuthorizedOutputSet {
+        selection: serde_json::json!({}),
         workspace: "ws".into(),
         destination: "thread".into(),
         checkpoint: None,
@@ -17401,6 +17499,7 @@ async fn composer_reuses_late_mixed_checkpoint_before_attached_child_policy() {
         authorization_revision: 0,
         source_epochs: epochs,
         branches: vec![super::delivered::AuthorizedOutputBranch {
+            verified_references: None,
             snapshot: delivery.clone(),
             acknowledgement: acknowledgement.clone(),
             acknowledgements: vec![acknowledgement],
@@ -18166,6 +18265,422 @@ async fn insert_projection_event(f: &Fixture, thread: &str) -> SourceRef {
         .entries[0]
         .reference
         .clone()
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn selected_originals_share_pages_across_turns_and_preserve_order() {
+    let f = fixture("seed", vec![], true, false).await;
+    let db = f.store.database_connection();
+    for (id, time) in [("first", 1_i64), ("second", 2), ("third", 3)] {
+        db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+            "INSERT INTO turn(id,thread_id,status,turn_kind,origin,send_mode,created_at,updated_at)
+             VALUES ($1,'thread','completed','conversation','user','agent',to_timestamp($2::bigint),CURRENT_TIMESTAMP)",
+            [id.into(),time.into()])).await.unwrap();
+        db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+            "INSERT INTO turn_input(id,turn_id,input_index,input_type,text,payload,created_at)
+             VALUES ($1,$2,0,'text',$2,json_build_object('type','text','text',$2::text),CURRENT_TIMESTAMP)",
+            [format!("{id}-input").into(),id.into()])).await.unwrap();
+        let event = pioneer_crud::CanonicalTurnEventPayload::ItemCompleted(
+            pioneer_protocol::ItemCompletedNotification {
+                workspace_id: "ws".into(),
+                thread_id: "thread".into(),
+                turn_id: id.into(),
+                item: pioneer_protocol::TurnItem::AgentMessage {
+                    id: format!("{id}-answer"),
+                    text: format!("reply {id}"),
+                    phase: Default::default(),
+                    markdown: None,
+                    markdown_version: None,
+                },
+            },
+        );
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO turn_event(id,thread_id,turn_id,sequence,event_type,payload,created_at)
+             VALUES ($1,'thread',$2,1,'item/completed',$3::text::json,CURRENT_TIMESTAMP)",
+            [
+                format!("{id}-event").into(),
+                id.into(),
+                serde_json::to_string(&event).unwrap().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        let source = f
+            .store
+            .compaction_source_page("ws", "thread", id, PagedSource::Event, 0)
+            .await
+            .unwrap()
+            .entries
+            .remove(0)
+            .reference;
+        assert!(
+            f.store
+                .compaction_record_event_projection("ws", "thread", &source, &event)
+                .await
+                .unwrap()
+        );
+    }
+    let fence = f.store.compaction_history_read_fence().await.unwrap();
+    let (history, pages) = super::history::with_payload_batch_stats(
+        super::history::load_line_history(&f.store, "ws", "thread", Some("turn"), &fence),
+    )
+    .await;
+    let history = history.unwrap();
+    let ids = history
+        .iter()
+        .map(|message| message.provenance.as_ref().unwrap().sources[0].id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        [
+            "first-input",
+            "first-event",
+            "second-input",
+            "second-event",
+            "third-input",
+            "third-event"
+        ]
+    );
+    assert_eq!(pages.calls, 2);
+    assert_eq!(pages.max_rows, 3);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn retained_checkpoint_tail_requires_coverage_of_each_earlier_source() {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
+
+    let f = fixture("checkpoint tail", vec![], true, false).await;
+    let mut lane = f.store.get_thread_model("thread").await.unwrap().unwrap();
+    lane.id = "lane".into();
+    let (_, mut prior) = f.store.get_turn("thread", "turn").await.unwrap().unwrap();
+    prior.id = "lane-turn".into();
+    prior.mode = pioneer_protocol::ThreadMode::Message;
+    f.store
+        .materialize_turn_start(
+            &lane,
+            pioneer_protocol::SandboxMode::FullAccess,
+            &prior,
+            &[pioneer_protocol::UserInput::Text {
+                text: "covered structural input".into(),
+                text_elements: vec![],
+            }],
+            pioneer_protocol::PersistedActorRef::System,
+        )
+        .await
+        .unwrap();
+    let db = f.store.database_connection();
+    db.execute_unprepared(
+        "DELETE FROM turn_input WHERE turn_id='lane-turn';
+         INSERT INTO turn_input(id,turn_id,input_index,input_type,text,payload,created_at)
+         VALUES ('early-input','lane-turn',0,'text','visible','{\"type\":\"text\",\"text\":\"visible\"}',CURRENT_TIMESTAMP);
+         INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at) VALUES
+         ('edge','lane','completed','conversation','user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+         ('launch','lane','in_progress','conversation','user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+         INSERT INTO turn_input(id,turn_id,input_index,input_type,text,payload,created_at)
+         VALUES ('edge-input','edge',0,'text','edge','{\"type\":\"text\",\"text\":\"edge\"}',CURRENT_TIMESTAMP),
+                ('launch-input','launch',0,'text','current','{\"type\":\"text\",\"text\":\"current\"}',CURRENT_TIMESTAMP);
+         INSERT INTO task(id,workspace_id,owner_kind,owner_id,created_by_thread_id,created_by_turn_id,executor_kind,status,title,goal)
+         VALUES ('prior-task','ws','thread','lane','lane','edge','agent','running','history','fixture');
+         INSERT INTO task_run(id,task_id,run_group_id,attempt_number,run_number,status,executor_kind)
+         VALUES ('prior-run','prior-task','prior-run',1,1,'running','agent')",
+    ).await.unwrap();
+    let edge = f
+        .store
+        .compaction_source_page("ws", "lane", "edge", PagedSource::Input, 0)
+        .await
+        .unwrap()
+        .entries
+        .remove(0)
+        .reference;
+    let allowed = BTreeSet::from(["lane".to_owned()]);
+    let fence = f.store.compaction_history_read_fence().await.unwrap();
+    let original =
+        super::history::load_line_history(&f.store, "ws", "lane", Some("launch"), &fence)
+            .await
+            .unwrap();
+    let projection = super::frozen::capture(&f.store, "ws", "lane", &allowed, &original)
+        .await
+        .unwrap();
+    let first = f
+        .store
+        .compaction_source_page("ws", "lane", "lane-turn", PagedSource::Event, 0)
+        .await
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|row| row.projection_kind.as_deref() == Some("input"))
+        .unwrap()
+        .reference;
+    let covered = vec![first.clone(), edge];
+    let inputs = covered
+        .iter()
+        .cloned()
+        .map(|source| ("lane".to_owned(), source))
+        .collect::<Vec<_>>();
+    let retained_input = f
+        .store
+        .compaction_source_page("ws", "lane", "lane-turn", PagedSource::Input, 0)
+        .await
+        .unwrap()
+        .entries
+        .remove(0)
+        .reference;
+    let cp = publish_projection_checkpoint_with_retained(
+        &f,
+        "lane",
+        "applied-tail",
+        &inputs,
+        &[("lane".to_owned(), retained_input)],
+        pioneer_compaction::CoverageDomain::WorkingContext,
+        Some(&projection),
+    )
+    .await;
+    let root = f
+        .store
+        .compaction_checkpoint_source("ws", "lane", &cp.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let summary = super::checkpoint::checkpoint_message_with_resolver(
+        &f.store,
+        super::checkpoint::ProjectionContext {
+            workspace: "ws",
+            context_thread: "lane",
+            source_thread: "lane",
+            owner: &cp.owner,
+            allowed: &allowed,
+            allow_historical_gaps: true,
+        },
+        &cp.id,
+        &mut Default::default(),
+    )
+    .await
+    .unwrap();
+    let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&summary).unwrap()));
+    let descriptor = super::frozen::capture(&f.store, "ws", "lane", &allowed, &[summary])
+        .await
+        .unwrap();
+    let candidate = || {
+        f.store
+            .compaction_history_tail_available("ws", "lane", &cp.id, "launch")
+    };
+    assert!(
+        !candidate().await.unwrap(),
+        "the Task alone cannot supply a prefix"
+    );
+    f.store
+        .insert_task_run_conversation_snapshot_if_absent(
+            pioneer_crud::NewTaskRunConversationSnapshot {
+                run_id: "prior-run".into(),
+                task_id: "prior-task".into(),
+                workspace_id: "ws".into(),
+                conversation_thread_id: "lane".into(),
+                source_turn_id: Some("edge".into()),
+                history_json: serde_json::to_string(&descriptor).unwrap(),
+                created_at: chrono::Utc::now().into(),
+            },
+        )
+        .await
+        .unwrap();
+    db.execute_unprepared(
+        "INSERT INTO turn_llm_context(id,turn_id,item_id,sequence,source,payload,output_policy_snapshot,created_at)
+         VALUES ('recovery','lane-turn','thread-page-dispatch:unit',100,'runtime_context_v1','{}','{}',CURRENT_TIMESTAMP)",
+    ).await.unwrap();
+    let aliases = BTreeSet::new();
+    let mut resolver = super::coverage::CheckpointGraphResolver::default();
+    let graph = resolver
+        .resolve(&f.store, "ws", Some(&allowed), &root)
+        .await
+        .unwrap()
+        .unwrap();
+    let input_evidence =
+        super::history::covered_input_event_turns("lane", &graph.event_input_evidence);
+    assert!(input_evidence.contains("lane-turn"));
+    let select = || {
+        f.store.checkpoint_history_tail(
+            "ws",
+            "lane",
+            &root,
+            &fingerprint,
+            &covered,
+            &aliases,
+            &input_evidence,
+            "launch",
+            pioneer_agent::compaction::thread_pages::DISPATCH_ITEM_PREFIX,
+            true,
+        )
+    };
+    let prepare = || async {
+        let fence = f.store.compaction_history_read_fence().await.unwrap();
+        let output = super::delivered::AuthorizedOutputSet {
+            workspace: "ws".into(),
+            destination: "lane".into(),
+            checkpoint: Some(cp.id.clone()),
+            selection: f
+                .store
+                .history_lane_selection("ws", "lane", Some("launch"), &fence, true)
+                .await
+                .unwrap(),
+            source_epochs: std::collections::BTreeMap::from([(
+                "lane".into(),
+                f.store
+                    .compaction_projection_version("ws", "lane")
+                    .await
+                    .unwrap(),
+            )]),
+            fence,
+            authorization_revision: 0,
+            branches: Vec::new(),
+        };
+        super::frozen::capture_execution_basis_prepared_with_outputs(
+            &f.store,
+            "ws",
+            "lane",
+            Some("launch"),
+            Some("launch"),
+            None,
+            Some(&output),
+        )
+        .await
+        .unwrap()
+    };
+    assert!(candidate().await.unwrap());
+    assert!(
+        !f.store
+            .compaction_history_tail_available("ws", "lane", &cp.id, "edge")
+            .await
+            .unwrap(),
+        "the launch turn cannot be its own earlier snapshot"
+    );
+    let (lower, retained, _, _, _) = select()
+        .await
+        .unwrap()
+        .expect("ordinary existing summary should cover the prefix");
+    assert_eq!(retained.sources, vec![root.clone()]);
+    db.execute_unprepared(
+        "INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at)
+         VALUES ('launch-run','lane','in_progress','conversation','detached_task',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+         INSERT INTO task(id,workspace_id,owner_kind,owner_id,created_by_thread_id,created_by_turn_id,executor_kind,status,title,goal)
+         VALUES ('launch-task','ws','thread','lane','lane','launch','agent','running','launch','fixture');
+         INSERT INTO task_run(id,task_id,run_group_id,attempt_number,run_number,status,executor_kind)
+         VALUES ('launch-run','launch-task','launch-run',1,1,'running','agent')",
+    ).await.unwrap();
+    assert_eq!(select().await.unwrap().unwrap().0, lower);
+    db.execute_unprepared(
+        "INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at)
+         VALUES ('unrelated-later','lane','completed','conversation','user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+    ).await.unwrap();
+    assert!(
+        candidate().await.unwrap(),
+        "the hint is independent of later edits"
+    );
+    assert!(select().await.unwrap().is_none());
+    db.execute_unprepared("DELETE FROM turn WHERE id='unrelated-later'")
+        .await
+        .unwrap();
+    let before_delete = prepare().await;
+    assert_eq!(
+        before_delete.publication.lanes[0]
+            .fence
+            .checkpoint_tail_from,
+        Some(lower)
+    );
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "DELETE FROM turn_event WHERE id=$1",
+        [first.id.into()],
+    ))
+    .await
+    .unwrap();
+    let fast = prepare().await;
+    assert_eq!(fast.messages, before_delete.messages);
+    assert_eq!(
+        fast.publication.lanes[0].fence.checkpoint_tail_from,
+        Some(lower)
+    );
+    assert!(fast.messages[0].content.contains(&cp.summary));
+    assert!(!fast.messages.iter().any(|m| m.content == "visible"));
+    assert!(!fast.messages.iter().any(|m| m.content == "current"));
+    let mut fence = f.store.compaction_history_read_fence().await.unwrap();
+    fence.checkpoint_tail_from = Some(lower);
+    let turns = f
+        .store
+        .compaction_history_turn_page("ws", "lane", "", &fence)
+        .await
+        .unwrap();
+    assert!(turns.iter().any(|t| t.id == "edge"));
+    assert!(!turns.iter().any(|t| t.id == "lane-turn"));
+
+    db.execute_unprepared("UPDATE turn SET send_mode='agent' WHERE id='lane-turn'")
+        .await
+        .unwrap();
+    assert_eq!(select().await.unwrap(), None);
+    let fallback = prepare().await;
+    assert_eq!(
+        fallback.publication.lanes[0].fence.checkpoint_tail_from,
+        None
+    );
+    let visible = fallback
+        .messages
+        .iter()
+        .filter(|m| m.content == "visible")
+        .collect::<Vec<_>>();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].role, pioneer_provider::Role::User);
+    assert_eq!(
+        visible[0].provenance.as_ref().unwrap().sources[0].id,
+        "early-input"
+    );
+    let restored = super::frozen::restore(&f.store, "ws", &allowed, &fallback.descriptor)
+        .await
+        .unwrap();
+    let recovered = restored
+        .iter()
+        .filter(|m| m.content == "visible")
+        .collect::<Vec<_>>();
+    assert_eq!(recovered, visible);
+
+    // One current, typed status card from the admitted run cannot change
+    // causal model history. Unknown projection metadata must still invalidate it.
+    db.execute_unprepared(
+        "INSERT INTO turn_event(id,thread_id,turn_id,sequence,event_type,payload,created_at)
+         VALUES ('card-change','lane','launch-run',1,'item/updated','{}',CURRENT_TIMESTAMP);
+         UPDATE compaction_event_revision SET projection_revision=revision,
+             projection_kind='task_card_update',item_id='task_run_launch-run' WHERE source_id='card-change'",
+    ).await.unwrap();
+    f.store
+        .verify_history_for_dispatch("ws", &fallback.publication)
+        .await
+        .unwrap();
+    db.execute_unprepared(
+        "UPDATE compaction_event_revision SET projection_kind='update' WHERE source_id='card-change'",
+    ).await.unwrap();
+    assert!(
+        f.store
+            .verify_history_for_dispatch("ws", &fallback.publication)
+            .await
+            .unwrap_err()
+            .is::<pioneer_crud::compaction::HistoryPreparationChanged>()
+    );
+    // Complete the same sealed plan. Its one retained source is before the
+    // boundary. A later append to that old turn is outside the plan.
+    db.execute_unprepared(
+        "DELETE FROM turn_event WHERE id='card-change';
+         UPDATE compaction_operation SET status='completed',outcome='applied',next_portion=1
+         WHERE id='applied-tail-operation';
+         INSERT INTO turn_input(id,turn_id,input_index,input_type,text,payload,created_at)
+         VALUES ('late-input','lane-turn',1,'text','late','{\"type\":\"text\",\"text\":\"late\"}',CURRENT_TIMESTAMP)",
+    ).await.unwrap();
+    let with_retained = prepare().await;
+    assert_eq!(
+        with_retained.publication.lanes[0]
+            .fence
+            .checkpoint_tail_from,
+        Some(lower)
+    );
+    assert_eq!(with_retained.messages, fallback.messages);
 }
 
 async fn contained_checkpoint_fixture(
@@ -23254,6 +23769,7 @@ async fn accepted_execution_keeps_conflicting_admitted_and_external_input_proofs
                 );
             }
             let authorized = super::delivered::AuthorizedOutputSet {
+                selection: serde_json::json!({}),
                 workspace: "ws".into(),
                 destination: "execution-output-policy".into(),
                 checkpoint: None,
@@ -23261,6 +23777,7 @@ async fn accepted_execution_keeps_conflicting_admitted_and_external_input_proofs
                 authorization_revision: 0,
                 source_epochs: epochs,
                 branches: vec![super::delivered::AuthorizedOutputBranch {
+                    verified_references: None,
                     snapshot: output,
                     acknowledgement: acknowledgement.clone(),
                     acknowledgements: vec![acknowledgement],
@@ -24440,6 +24957,7 @@ async fn task_input_copy_normalization_survives_capture_restore_and_keeps_distin
         &f.store,
         "ws",
         "child-thread-three",
+        "child-turn-three",
         Some(&above_descriptor),
         &above_layout,
         &mut above_plan,
@@ -27594,6 +28112,7 @@ async fn task_input_copy_normalization_survives_capture_restore_and_keeps_distin
         &f.store,
         "ws",
         "child-thread-three",
+        "child-turn-three",
         Some(&nested_projection),
         &nested_layout,
         &mut nested_plan,

@@ -412,9 +412,26 @@ impl MessageProcessor {
                 delivery
                     .thread_target
                     .context("thread delivery has no thread_target")?;
-                let turn_id = self.deliver_to_occurrence_thread(&delivery).await?;
-                self.complete_delivery(delivery, attempt, Some(turn_id), None, None, None)
-                    .await
+                let title_recovery = self.composer_title_recovery_target(&delivery).await;
+                let (turn_id, appended) =
+                    match self.deliver_to_occurrence_thread(&delivery, &attempt).await {
+                        Err(error) if error.is::<pioneer_crud::ThreadDeliverySuperseded>() => {
+                            return Ok(pioneer_crud::TaskDeliveryTransitionOutcome::Superseded);
+                        }
+                        result => result?,
+                    };
+                if let Some(event) = appended {
+                    let mut delivered = delivery;
+                    delivered.delivered_turn_id = Some(turn_id);
+                    self.task_runtime.event_bus().publish(event).await;
+                    self.notify_confirmed_delivery(&delivered, title_recovery)
+                        .await;
+                    Ok(pioneer_crud::TaskDeliveryTransitionOutcome::Applied(()))
+                } else {
+                    // Retry an already materialized destination, or confirm an error-only Task card.
+                    self.complete_delivery(delivery, attempt, Some(turn_id), None, None, None)
+                        .await
+                }
             }
             TaskDeliveryMode::UserNotification => {
                 let notification = self.deliver_user_notification(&delivery).await?;
@@ -620,27 +637,8 @@ impl MessageProcessor {
                 } else {
                     Fact::Returned
                 });
-                if delivered.mode == TaskDeliveryMode::Thread
-                    && delivered.error_snapshot.is_none()
-                    && let (Some(thread), Some(turn)) = (
-                        delivered.target_thread_id.as_deref(),
-                        delivered.delivered_turn_id.as_deref(),
-                    )
-                {
-                    // The final text may already be visible. The acknowledged
-                    // delivery now authorizes its inline HTML publications.
-                    let item = pioneer_protocol::task_delivery_result_item_id(&delivered.id);
-                    self.notify_semantic_timeline_blocks_changed(
-                        &delivered.workspace_id,
-                        thread,
-                        vec![pioneer_crud::assistant_block_id(turn, &item)],
-                        Vec::new(),
-                    )
+                self.notify_confirmed_delivery(&delivered, title_recovery)
                     .await;
-                }
-                if let Some(thread_id) = title_recovery {
-                    self.recover_thread_title(thread_id).await;
-                }
                 pioneer_crud::TaskDeliveryTransitionOutcome::Applied(())
             }
             pioneer_crud::TaskDeliveryTransitionOutcome::Superseded => {
@@ -648,6 +646,34 @@ impl MessageProcessor {
                 pioneer_crud::TaskDeliveryTransitionOutcome::Superseded
             }
         })
+    }
+
+    async fn notify_confirmed_delivery(
+        &self,
+        delivered: &TaskDelivery,
+        title_recovery: Option<String>,
+    ) {
+        if delivered.mode == TaskDeliveryMode::Thread
+            && delivered.error_snapshot.is_none()
+            && let (Some(thread), Some(turn)) = (
+                delivered.target_thread_id.as_deref(),
+                delivered.delivered_turn_id.as_deref(),
+            )
+        {
+            // The final text may already be visible. The acknowledged
+            // delivery now authorizes its inline HTML publications.
+            let item = pioneer_protocol::task_delivery_result_item_id(&delivered.id);
+            self.notify_semantic_timeline_blocks_changed(
+                &delivered.workspace_id,
+                thread,
+                vec![pioneer_crud::assistant_block_id(turn, &item)],
+                Vec::new(),
+            )
+            .await;
+        }
+        if let Some(thread_id) = title_recovery {
+            self.recover_thread_title(thread_id).await;
+        }
     }
 
     async fn composer_title_recovery_target(&self, delivery: &TaskDelivery) -> Option<String> {
@@ -912,16 +938,36 @@ impl MessageProcessor {
         Ok(notification)
     }
 
-    async fn deliver_to_occurrence_thread(&self, delivery: &TaskDelivery) -> Result<String> {
+    async fn deliver_to_occurrence_thread(
+        &self,
+        delivery: &TaskDelivery,
+        attempt: &TaskDeliveryAttempt,
+    ) -> Result<(String, Option<pioneer_crud::AppendedTaskEvent>)> {
         let thread_id = delivery
             .target_thread_id
             .as_deref()
             .ok_or_else(|| anyhow!("thread delivery has no target_thread_id"))?;
 
-        if let Some(parent_turn_id) = self
+        let parent_turn_id = self
             .lineage_occurrence_turn_for_delivery(delivery, thread_id)
-            .await?
-        {
+            .await?;
+        let destination = parent_turn_id.clone().unwrap_or_else(|| {
+            pioneer_crud::canonical_agent_id('T', &format!("task-delivery-turn\0{}", delivery.id))
+        });
+        let completion = self
+            .task_runtime
+            .background_control_service()
+            .prepare_delivery_completion(
+                delivery.clone(),
+                attempt.clone(),
+                Some(destination),
+                None,
+                None,
+                None,
+                now_timestamp_secs(),
+            )
+            .await?;
+        if let Some(parent_turn_id) = parent_turn_id {
             let agent_action = self
                 .prepare_task_delivery_agent_action(delivery, Some(thread_id))
                 .await?;
@@ -931,19 +977,22 @@ impl MessageProcessor {
             // failed-state presentation. Do not duplicate its internal error
             // as an agent work item beside the card.
             if delivery.error_snapshot.is_none() {
-                self.persist_delivery_item(
-                    delivery.workspace_id.as_str(),
-                    thread_id,
-                    parent_turn_id.as_str(),
-                    delivery_result_item(delivery),
-                    agent_action.map(|prepared| prepared.plan.input),
-                )
-                .await?;
+                let event = self
+                    .persist_delivery_item(
+                        delivery.workspace_id.as_str(),
+                        thread_id,
+                        parent_turn_id.as_str(),
+                        delivery_result_item(delivery),
+                        agent_action.map(|prepared| prepared.plan.input),
+                        completion,
+                    )
+                    .await?;
+                return Ok((parent_turn_id, event));
             }
-            return Ok(parent_turn_id);
+            return Ok((parent_turn_id, None));
         }
 
-        self.deliver_to_thread(delivery).await
+        self.deliver_to_thread(delivery, Some(completion)).await
     }
 
     pub(super) async fn lineage_occurrence_turn_for_delivery(
@@ -987,7 +1036,11 @@ impl MessageProcessor {
         Ok(None)
     }
 
-    async fn deliver_to_thread(&self, delivery: &TaskDelivery) -> Result<String> {
+    async fn deliver_to_thread(
+        &self,
+        delivery: &TaskDelivery,
+        completion: Option<pioneer_protocol::TaskEventPayload>,
+    ) -> Result<(String, Option<pioneer_crud::AppendedTaskEvent>)> {
         let thread_id = delivery
             .target_thread_id
             .as_deref()
@@ -1057,7 +1110,7 @@ impl MessageProcessor {
                     bail!("agent-authored Task delivery Turn has no canonical action receipt");
                 }
             }
-            return Ok(turn_id);
+            return Ok((turn_id, None));
         }
         let turn_params = TurnStartParams {
             service_mode: None,
@@ -1164,6 +1217,7 @@ impl MessageProcessor {
             }
         };
         let started_notification = turn_outcome.started_notification.clone();
+        let appended;
         match item {
             Some(item) => {
                 let item_started = pioneer_protocol::ItemStartedNotification {
@@ -1183,9 +1237,9 @@ impl MessageProcessor {
                     thread_id: finish.thread_id.clone(),
                     turn: finish.turn.clone(),
                 };
-                if let Err(error) = self
+                let materialized = self
                     .crud_store
-                    .materialize_completed_task_delivery_turn(
+                    .materialize_completed_task_delivery_turn_with_completion(
                         pioneer_crud::CompletedTaskDeliveryTurnWrite {
                             thread: &turn_outcome.materialization.thread,
                             sandbox_mode: turn_outcome.materialization.sandbox_mode,
@@ -1197,17 +1251,21 @@ impl MessageProcessor {
                             completed: completed.clone(),
                             agent_action: agent_action.map(|prepared| prepared.plan.input),
                         },
+                        completion,
                     )
-                    .await
-                {
-                    self.thread_manager
-                        .rollback_turn_finish(finish.rollback_context)
-                        .await;
-                    self.thread_manager
-                        .rollback_turn_start(turn_outcome.rollback_context)
-                        .await;
-                    return Err(error);
-                }
+                    .await;
+                appended = match materialized {
+                    Ok(event) => event,
+                    Err(error) => {
+                        self.thread_manager
+                            .rollback_turn_finish(finish.rollback_context)
+                            .await;
+                        self.thread_manager
+                            .rollback_turn_start(turn_outcome.rollback_context)
+                            .await;
+                        return Err(error);
+                    }
+                };
                 if sidebar_visible {
                     self.dirty_push(
                         &delivery.workspace_id,
@@ -1267,9 +1325,9 @@ impl MessageProcessor {
                     thread_id: finish.thread_id.clone(),
                     turn: finish.turn.clone(),
                 };
-                if let Err(error) = self
+                let materialized = self
                     .crud_store
-                    .materialize_failed_task_delivery_turn(
+                    .materialize_failed_task_delivery_turn_with_completion(
                         pioneer_crud::FailedTaskDeliveryTurnWrite {
                             thread: &turn_outcome.materialization.thread,
                             sandbox_mode: turn_outcome.materialization.sandbox_mode,
@@ -1279,17 +1337,21 @@ impl MessageProcessor {
                             failed: failed.clone(),
                             agent_action: agent_action.map(|prepared| prepared.plan.input),
                         },
+                        completion,
                     )
-                    .await
-                {
-                    self.thread_manager
-                        .rollback_turn_finish(finish.rollback_context)
-                        .await;
-                    self.thread_manager
-                        .rollback_turn_start(turn_outcome.rollback_context)
-                        .await;
-                    return Err(error);
-                }
+                    .await;
+                appended = match materialized {
+                    Ok(event) => event,
+                    Err(error) => {
+                        self.thread_manager
+                            .rollback_turn_finish(finish.rollback_context)
+                            .await;
+                        self.thread_manager
+                            .rollback_turn_start(turn_outcome.rollback_context)
+                            .await;
+                        return Err(error);
+                    }
+                };
                 if sidebar_visible {
                     self.dirty_push(
                         &delivery.workspace_id,
@@ -1325,7 +1387,7 @@ impl MessageProcessor {
             self.notify_thread_unread_legacy(&delivery.workspace_id, thread_id)
                 .await;
         }
-        Ok(turn_id)
+        Ok((turn_id, appended))
     }
 
     pub(super) async fn ensure_thread_loaded(
@@ -1373,7 +1435,8 @@ impl MessageProcessor {
         turn_id: &str,
         item: TurnItem,
         agent_action: Option<pioneer_crud::AgentCommitInput>,
-    ) -> Result<()> {
+        completion: pioneer_protocol::TaskEventPayload,
+    ) -> Result<Option<pioneer_crud::AppendedTaskEvent>> {
         // The destination was loaded above. Reuse its materialized visibility;
         // only an unloaded target needs a single row in this operation's scope.
         let sidebar_visible = match self
@@ -1408,8 +1471,15 @@ impl MessageProcessor {
             item,
         };
         let now = now_timestamp_secs();
-        self.crud_store
-            .materialize_task_delivery_item(started.clone(), completed.clone(), now, agent_action)
+        let appended = self
+            .crud_store
+            .materialize_task_delivery_item_with_completion(
+                started.clone(),
+                completed.clone(),
+                now,
+                agent_action,
+                Some(completion),
+            )
             .await?;
         if sidebar_visible {
             self.dirty_push(workspace_id, Some(thread_id), None, None, false, None);
@@ -1442,7 +1512,7 @@ impl MessageProcessor {
             self.notify_thread_unread_legacy(workspace_id, thread_id)
                 .await;
         }
-        Ok(())
+        Ok(appended)
     }
 
     async fn deliver_webhook(
@@ -1858,6 +1928,111 @@ mod historical_grant_delivery_tests {
     };
 
     #[pioneer_postgres_test::postgres_test]
+    async fn thread_delivery_result_and_confirmation_rollback_and_replay_together_on_origin() {
+        check_thread_delivery_rollback_and_replay("continuity-root").await;
+    }
+
+    #[pioneer_postgres_test::postgres_test]
+    async fn thread_delivery_result_and_confirmation_rollback_and_replay_together_on_other_thread()
+    {
+        check_thread_delivery_rollback_and_replay("historical-delivery-target").await;
+    }
+
+    async fn check_thread_delivery_rollback_and_replay(destination: &str) {
+        use sea_orm::ConnectionTrait;
+        let fixture =
+            historical_task_fixture_with_delivery_target(TaskDeliveryMode::Thread, destination)
+                .await;
+        let processor = &fixture.processor;
+        let store = &processor.crud_store;
+        fixture
+            .install_historical_grants(&[&fixture.execution.id])
+            .await;
+        if destination != "continuity-root" {
+            fixture.add_delivery_route().await;
+        }
+        let pending = fixture.complete().await;
+        let pioneer_crud::TaskDeliveryTransitionOutcome::Applied((delivery, attempt)) = processor
+            .task_runtime
+            .service()
+            .start_delivery(&pending.id, now_timestamp_secs())
+            .await
+            .unwrap()
+        else {
+            panic!("fixture must own its attempt")
+        };
+        let target = delivery.target_thread_id.as_deref().unwrap();
+        let turn = processor
+            .lineage_occurrence_turn_for_delivery(&delivery, target)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| {
+                pioneer_crud::canonical_agent_id(
+                    'T',
+                    &format!("task-delivery-turn\0{}", delivery.id),
+                )
+            });
+        let item = pioneer_protocol::task_delivery_result_item_id(&delivery.id);
+        let count = || async {
+            store.get_turn_item_events(target, &turn).await.unwrap().map_or(0, |events|
+                events.events.iter().filter(|e| matches!(&e.payload,
+                    TurnItemEventPayload::ItemCompleted { item: TurnItem::AgentMessage { id, .. }, .. } if id == &item)).count())
+        };
+        let db = store.database_connection();
+        db.execute_unprepared("CREATE FUNCTION reject_thread_confirmation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected confirmation failure'; END $$;
+            CREATE TRIGGER reject_thread_confirmation BEFORE UPDATE OF status ON task_delivery FOR EACH ROW WHEN (NEW.status='delivered') EXECUTE FUNCTION reject_thread_confirmation()").await.unwrap();
+        let error = processor
+            .execute_task_delivery(delivery.clone(), attempt.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("injected confirmation failure"),
+            "{error:#}"
+        );
+        assert_eq!(count().await, 0);
+        assert_eq!(
+            store
+                .get_task_delivery(&delivery.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskDeliveryStatus::Delivering
+        );
+        db.execute_unprepared("DROP TRIGGER reject_thread_confirmation ON task_delivery")
+            .await
+            .unwrap();
+        let mut restarted = processor.as_ref().clone();
+        restarted.thread_manager =
+            Arc::new(crate::thread::ThreadManager::new("test-model", "openai"));
+        assert!(matches!(
+            restarted
+                .execute_task_delivery(delivery.clone(), attempt.clone())
+                .await
+                .unwrap(),
+            pioneer_crud::TaskDeliveryTransitionOutcome::Applied(())
+        ));
+        assert_eq!(count().await, 1);
+        assert_eq!(
+            store
+                .get_task_delivery(&delivery.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            TaskDeliveryStatus::Delivered
+        );
+        assert!(matches!(
+            restarted
+                .execute_task_delivery(delivery.clone(), attempt)
+                .await
+                .unwrap(),
+            pioneer_crud::TaskDeliveryTransitionOutcome::Superseded
+        ));
+        assert_eq!(count().await, 1);
+    }
+
+    #[pioneer_postgres_test::postgres_test]
     async fn historical_result_delivery_and_post_commit_replay_keep_author_receipt_and_originals() {
         for mode in [TaskDeliveryMode::Thread, TaskDeliveryMode::UserNotification] {
             let fixture = historical_task_fixture(mode).await;
@@ -1915,7 +2090,7 @@ mod historical_grant_delivery_tests {
             // acknowledgement outstanding as after a Gateway interruption.
             match mode {
                 TaskDeliveryMode::Thread => {
-                    let turn_id = processor.deliver_to_thread(&delivery).await.unwrap();
+                    let (turn_id, _) = processor.deliver_to_thread(&delivery, None).await.unwrap();
                     let (_, turn) = store
                         .get_turn("continuity-root", &turn_id)
                         .await

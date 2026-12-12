@@ -18,6 +18,12 @@ pub struct HistoryReadFence {
     pub before: Option<sea_orm::prelude::DateTimeWithTimeZone>,
     #[sea_orm(skip)]
     pub source_turn: Option<String>,
+    /// Set only after proving every earlier canonical source can be omitted.
+    #[sea_orm(skip)]
+    pub checkpoint_tail_from: Option<i64>,
+    /// Checkpoint against which delivery output omissions must be revalidated.
+    #[sea_orm(skip)]
+    pub delivery_checkpoint: Option<String>,
 }
 
 /// One read fixes the append boundary before enumerating any turns. Source

@@ -2138,7 +2138,7 @@ impl MessageProcessor {
         let processor = Arc::clone(self);
         message_fresh_task(async move {
             binding
-                .refresh_start_options_catalog(processor.as_ref(), turn_id.as_str())
+                .prepare_start_options_catalog(processor.as_ref(), turn_id.as_str())
                 .await?;
             Ok(binding)
         })
@@ -5400,10 +5400,13 @@ impl MessageProcessor {
         // The borrowed preparation retains its hold through this atomic root
         // handoff; the writer rechecks the epochs read during preparation.
         self.crud_store
-            .upsert_turn_runtime_snapshot_with_source_epochs(
+            .publish_runtime_history(
                 snapshot,
                 accepted_history
                     .map(|prepared| &prepared.source_epochs)
+                    .unwrap_or(&Default::default()),
+                accepted_history
+                    .map(|p| &p.publication)
                     .unwrap_or(&Default::default()),
             )
             .await
@@ -5457,7 +5460,10 @@ impl MessageProcessor {
             .await
         {
             Ok(()) => Ok(()),
-            Err(error) if !agent_skill_overlay.is_empty() => {
+            Err(error)
+                if !agent_skill_overlay.is_empty()
+                    && !error.is::<pioneer_crud::compaction::HistoryPreparationChanged>() =>
+            {
                 warn!(
                     workspace_id,
                     turn_id,

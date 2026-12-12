@@ -484,6 +484,16 @@ impl CrudStore {
         &self,
         write: CompletedTaskDeliveryTurnWrite<'_>,
     ) -> Result<()> {
+        self.materialize_completed_task_delivery_turn_with_completion(write, None)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn materialize_completed_task_delivery_turn_with_completion(
+        &self,
+        write: CompletedTaskDeliveryTurnWrite<'_>,
+        completion: Option<crate::TaskEventPayload>,
+    ) -> Result<Option<crate::AppendedTaskEvent>> {
         let agent_authored = matches!(write.actor, PersistedActorRef::AgentExecution(_));
         let routed_system_diagnostic = matches!(write.actor, PersistedActorRef::System)
             && matches!(&write.item_completed.item, TurnItem::SystemEvent { .. })
@@ -537,7 +547,7 @@ impl CrudStore {
             TurnEventPayload::ItemCompleted(write.item_completed),
             TurnEventPayload::TurnCompleted(write.completed),
         ];
-        self.materialize_turn_events_atomically_with_optional_admission(
+        self.materialize_turn_events_atomically_with_completion(
             events,
             write.thread.updated_at,
             None,
@@ -548,9 +558,10 @@ impl CrudStore {
             write.agent_action,
             None,
             None,
+            completion,
         )
         .await
-        .map(|_| ())
+        .map(|(_, appended)| appended)
     }
 
     /// Commits a failed projection-only Task delivery Turn as one canonical
@@ -561,6 +572,16 @@ impl CrudStore {
         &self,
         write: FailedTaskDeliveryTurnWrite<'_>,
     ) -> Result<()> {
+        self.materialize_failed_task_delivery_turn_with_completion(write, None)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn materialize_failed_task_delivery_turn_with_completion(
+        &self,
+        write: FailedTaskDeliveryTurnWrite<'_>,
+        completion: Option<crate::TaskEventPayload>,
+    ) -> Result<Option<crate::AppendedTaskEvent>> {
         if !matches!(write.actor, PersistedActorRef::System) {
             bail!("failed Task delivery Turn must be System-authored");
         }
@@ -598,7 +619,7 @@ impl CrudStore {
             TurnEventPayload::TurnPermissionAudit(write.audit_event),
             TurnEventPayload::TurnFailed(write.failed),
         ];
-        self.materialize_turn_events_atomically_with_optional_admission(
+        self.materialize_turn_events_atomically_with_completion(
             events,
             write.thread.updated_at,
             None,
@@ -609,9 +630,10 @@ impl CrudStore {
             write.agent_action,
             None,
             None,
+            completion,
         )
         .await
-        .map(|_| ())
+        .map(|(_, appended)| appended)
     }
 
     /// Projects a Task result into an existing origin Turn. The two item
@@ -623,6 +645,25 @@ impl CrudStore {
         event_timestamp_secs: i64,
         agent_action: Option<AgentCommitInput>,
     ) -> Result<()> {
+        self.materialize_task_delivery_item_with_completion(
+            started,
+            completed,
+            event_timestamp_secs,
+            agent_action,
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn materialize_task_delivery_item_with_completion(
+        &self,
+        started: pioneer_protocol::ItemStartedNotification,
+        completed: pioneer_protocol::ItemCompletedNotification,
+        event_timestamp_secs: i64,
+        agent_action: Option<AgentCommitInput>,
+        completion: Option<crate::TaskEventPayload>,
+    ) -> Result<Option<crate::AppendedTaskEvent>> {
         if started.workspace_id != completed.workspace_id
             || started.thread_id != completed.thread_id
             || started.turn_id != completed.turn_id
@@ -630,7 +671,7 @@ impl CrudStore {
         {
             bail!("Task delivery item lifecycle contains inconsistent immutable facts");
         }
-        self.materialize_turn_events_atomically_with_optional_admission(
+        self.materialize_turn_events_atomically_with_completion(
             vec![
                 TurnEventPayload::ItemStarted(started),
                 TurnEventPayload::ItemCompleted(completed),
@@ -644,9 +685,10 @@ impl CrudStore {
             agent_action,
             None,
             None,
+            completion,
         )
         .await
-        .map(|_| ())
+        .map(|(_, appended)| appended)
     }
 
     /// Atomically creates a Member runtime draft and its immediately

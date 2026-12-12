@@ -384,14 +384,51 @@ impl CheckpointGraphResolver {
         self.edges_for_id(store, workspace, id).await
     }
 
+    pub(super) async fn prefetch_published(
+        &mut self,
+        store: &CrudStore,
+        workspace: &str,
+        id: &str,
+    ) -> Result<Option<CheckpointEdges>> {
+        self.observe_edge_load(store, workspace);
+        // Hints only. The caller still checks the exact identity, scopes,
+        // reachability and current root before using a checkpoint.
+        let mut root = None;
+        for (edges, meta, op) in store.compaction_published_proofs(id, workspace).await? {
+            let key = (workspace.to_owned(), meta.id.clone());
+            if meta.id == id {
+                root = Some(edges.clone());
+            } else if self.edges_by_id.contains_key(&key) {
+                continue;
+            }
+            let source = SourceRef {
+                scope: format!("checkpoint:{}", meta.owner),
+                id: meta.id.clone(),
+                version: meta.identity_sha256.clone(),
+            };
+            self.edges_by_id.insert(key, edges);
+            self.operation_semantics.insert(
+                (workspace.to_owned(), meta.operation_id.clone()),
+                (
+                    op.plan.coverage_domain,
+                    op.plan.mode == pioneer_compaction::CompactionMode::Emergency,
+                ),
+            );
+            self.metadata.insert((workspace.to_owned(), source), meta);
+        }
+        Ok(root)
+    }
+
     async fn load_edges(
-        &self,
+        &mut self,
         store: &CrudStore,
         workspace: &str,
         id: &str,
         missing: &'static str,
     ) -> Result<CheckpointEdges> {
-        self.observe_edge_load(store, workspace);
+        if let Some(edges) = self.prefetch_published(store, workspace, id).await? {
+            return Ok(edges);
+        }
         let edges = store
             .compaction_checkpoint_edges(id)
             .await?

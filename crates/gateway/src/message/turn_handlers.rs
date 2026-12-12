@@ -851,6 +851,32 @@ pub(super) struct PreparedCliRuntimeNativeTurnStart {
     turn_start_params: crate::cli_runtime::manager::CLIAgentRuntimeTurnStartParams,
     request_timeout_ms: u64,
     continuation_head: Option<crate::cli_runtime::thread_binding::CliRuntimeDeliveredTurn>,
+    fresh_history: Option<(
+        crate::cli_runtime::thread_binding::CliRuntimeContextBasis,
+        pioneer_crud::compaction::HistoryPublication,
+        CliHistoryRebuild,
+    )>,
+}
+
+fn publishes_user_message_on_start(outcome: &crate::thread::TurnStartOutcome) -> bool {
+    // Detached Composer published this lifecycle before Task creation.
+    !outcome
+        .materialization
+        .thread
+        .origin_kind
+        .composer_execution_mode()
+        .is_detached_admission(&outcome.started_notification.turn)
+}
+
+struct CliHistoryRebuild {
+    original_input: pioneer_cli_agent_runtime::input::CLIRuntimeTurnInputMapping,
+    initiating_thread: String,
+    skills: Vec<String>,
+    projection: Option<crate::turn_mcp::ResolvedMcpTurnProjection>,
+    runtime_kind: CLIAgentRuntimeKind,
+    runtime_cwd: String,
+    max_input_tokens: Option<u64>,
+    deadline_ms: u64,
 }
 
 struct PreparedCliRuntimeCombinedPreflight {
@@ -866,6 +892,10 @@ struct PreparedCliRuntimeCombinedPreflight {
 }
 
 struct PreparedCliRuntimeDelivery {
+    prepared_history: Option<(
+        crate::compaction::frozen::PreparedHistory,
+        pioneer_crud::TaskReadAuthorityRevision,
+    )>,
     frozen_hold: Option<pioneer_crud::FrozenReadHold>,
     plan: pioneer_promt::CompiledInstructionDeliveryPlan,
     sent_context_basis: Option<crate::cli_runtime::thread_binding::CliRuntimeSentContextBasis>,
@@ -1029,6 +1059,7 @@ pub(super) enum TurnStartSuccessResponse {
         session_id: String,
     },
     Task {
+        prepared_history: Option<crate::compaction::frozen::PreparedHistory>,
         permission_profile: pioneer_protocol::TurnPermissionProfileSnapshot,
         execution_security_snapshot: pioneer_protocol::TurnExecutionSecuritySnapshot,
         continuation_thread_id: String,
@@ -3793,7 +3824,7 @@ impl MessageProcessor {
             .await;
             return Err(TurnStartFailure::unavailable(message));
         }
-        let prepared_history = {
+        let prepare_history = || async {
             let _startup_part = pioneer_observability::turn_startup::stage(
                 &outcome.started_notification.turn.id,
                 pioneer_observability::turn_startup::Stage::History,
@@ -3805,7 +3836,18 @@ impl MessageProcessor {
             )
             .await
         };
+        let (prepared_history, skill_policies) = tokio::join!(
+            prepare_history(),
+            self.crud_store
+                .list_workspace_skill_policies(outcome.started_notification.workspace_id.as_str()),
+        );
         let prepared_history = match prepared_history {
+            Err(error) if error.is::<pioneer_crud::compaction::HistoryPreparationChanged>() => {
+                prepare_history().await
+            }
+            result => result,
+        };
+        let mut prepared_history = match prepared_history {
             Ok(history) => history,
             Err(_) => {
                 let message =
@@ -3819,12 +3861,7 @@ impl MessageProcessor {
                 return Err(TurnStartFailure::unavailable(message));
             }
         };
-        let history = prepared_history.messages.clone();
-        let workspace_skill_policies = match self
-            .crud_store
-            .list_workspace_skill_policies(outcome.started_notification.workspace_id.as_str())
-            .await
-        {
+        let workspace_skill_policies = match skill_policies {
             Ok(records) => records
                 .into_iter()
                 .map(|record| {
@@ -3920,26 +3957,45 @@ impl MessageProcessor {
                 ..pioneer_agent::AgentTurnHookRuntimeContext::default()
             },
         );
-        let snapshot_result = self
-            .persist_turn_runtime_snapshot_with_optional_agent_overlay(
-                outcome.started_notification.thread_id.as_str(),
-                outcome.started_notification.workspace_id.as_str(),
-                outcome.started_notification.turn.id.as_str(),
-                outcome.materialization.turn.mode,
-                &hook_runtime_context,
-                &outcome.materialization.thread.model,
-                &outcome.materialization.thread.model_provider,
-                effective_reasoning_effort.as_deref(),
-                &workspace_skill_policies,
-                outcome.materialization.input.as_slice(),
-                outcome.materialization.capabilities.as_slice(),
-                resolved_artifacts.as_slice(),
-                &runtime_environment,
-                history.as_slice(),
-                &mut agent_skill_overlay,
-                Some(&prepared_history),
-            )
-            .await;
+        let mut retried = false;
+        let snapshot_result = loop {
+            let result = self
+                .persist_turn_runtime_snapshot_with_optional_agent_overlay(
+                    outcome.started_notification.thread_id.as_str(),
+                    outcome.started_notification.workspace_id.as_str(),
+                    outcome.started_notification.turn.id.as_str(),
+                    outcome.materialization.turn.mode,
+                    &hook_runtime_context,
+                    &outcome.materialization.thread.model,
+                    &outcome.materialization.thread.model_provider,
+                    effective_reasoning_effort.as_deref(),
+                    &workspace_skill_policies,
+                    outcome.materialization.input.as_slice(),
+                    outcome.materialization.capabilities.as_slice(),
+                    resolved_artifacts.as_slice(),
+                    &runtime_environment,
+                    &prepared_history.messages,
+                    &mut agent_skill_overlay,
+                    Some(&prepared_history),
+                )
+                .await;
+            if !retried
+                && result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<pioneer_crud::compaction::HistoryPreparationChanged>())
+            {
+                retried = true;
+                match prepare_history().await {
+                    Ok(current) => {
+                        prepared_history = current;
+                        continue;
+                    }
+                    Err(error) => break Err(error),
+                }
+            }
+            break result;
+        };
+        let history = prepared_history.messages;
         if let Err(error) = snapshot_result {
             self.block_api_provider_preparation_failure(
                 outcome.started_notification.thread_id.clone(),
@@ -4332,15 +4388,20 @@ impl MessageProcessor {
             .await?;
         self.ensure_agent_listener_task(outcome.started_notification.thread_id.as_str())
             .await?;
-        let prepared_history = self
-            .load_prepared_conversation_history_for_workspace(
+        let prepare_history = || {
+            self.load_prepared_conversation_history_for_workspace(
                 outcome.started_notification.workspace_id.as_str(),
                 outcome.started_notification.thread_id.as_str(),
                 outcome.started_notification.turn.id.as_str(),
             )
-            .await
-            .context("committed Agent conversation history is unavailable")?;
-        let history = prepared_history.messages.clone();
+        };
+        let mut prepared_history = match prepare_history().await {
+            Err(error) if error.is::<pioneer_crud::compaction::HistoryPreparationChanged>() => {
+                prepare_history().await
+            }
+            result => result,
+        }
+        .context("committed Agent conversation history is unavailable")?;
         let workspace_skill_policies = self
             .crud_store
             .list_workspace_skill_policies(outcome.started_notification.workspace_id.as_str())
@@ -4372,25 +4433,41 @@ impl MessageProcessor {
             .into_iter()
             .collect::<HashMap<_, _>>();
         let mut agent_skill_overlay = Vec::new();
-        self.persist_turn_runtime_snapshot_with_optional_agent_overlay(
-            outcome.started_notification.thread_id.as_str(),
-            outcome.started_notification.workspace_id.as_str(),
-            outcome.started_notification.turn.id.as_str(),
-            outcome.materialization.turn.mode,
-            &pioneer_agent::AgentTurnHookRuntimeContext::default(),
-            &outcome.materialization.thread.model,
-            &outcome.materialization.thread.model_provider,
-            effective_reasoning_effort.as_deref(),
-            &workspace_skill_policies,
-            outcome.materialization.input.as_slice(),
-            outcome.materialization.capabilities.as_slice(),
-            resolved_artifacts.as_slice(),
-            &runtime_environment,
-            history.as_slice(),
-            &mut agent_skill_overlay,
-            Some(&prepared_history),
-        )
-        .await?;
+        let mut retried = false;
+        loop {
+            let result = self
+                .persist_turn_runtime_snapshot_with_optional_agent_overlay(
+                    outcome.started_notification.thread_id.as_str(),
+                    outcome.started_notification.workspace_id.as_str(),
+                    outcome.started_notification.turn.id.as_str(),
+                    outcome.materialization.turn.mode,
+                    &pioneer_agent::AgentTurnHookRuntimeContext::default(),
+                    &outcome.materialization.thread.model,
+                    &outcome.materialization.thread.model_provider,
+                    effective_reasoning_effort.as_deref(),
+                    &workspace_skill_policies,
+                    outcome.materialization.input.as_slice(),
+                    outcome.materialization.capabilities.as_slice(),
+                    resolved_artifacts.as_slice(),
+                    &runtime_environment,
+                    &prepared_history.messages,
+                    &mut agent_skill_overlay,
+                    Some(&prepared_history),
+                )
+                .await;
+            if !retried
+                && result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<pioneer_crud::compaction::HistoryPreparationChanged>())
+            {
+                retried = true;
+                prepared_history = prepare_history().await?;
+                continue;
+            }
+            result?;
+            break;
+        }
+        let history = prepared_history.messages;
         let permission_profile = self
             .materialized_turn_permission_profile(&outcome.materialization.turn)
             .map_err(|_| Failure::InvalidStart)?;
@@ -4527,6 +4604,7 @@ impl MessageProcessor {
         agent_author: pioneer_protocol::TurnAuthorSnapshot,
         agent_turn_response: pioneer_crud::AgentTurnResponseInput,
         admitted_outcome: Option<crate::thread::TurnStartOutcome>,
+        prepared_history: Option<crate::compaction::frozen::PreparedHistory>,
     ) -> anyhow::Result<PreparedCliRuntimeNativeTurnStart> {
         scope_current_stage(Stage::TaskCliPrepare, async {
             #[cfg(test)]
@@ -4534,6 +4612,7 @@ impl MessageProcessor {
                 .fetch_add(1, Ordering::SeqCst);
             let (sender, receiver) = tokio::sync::oneshot::channel();
             let response = TurnStartSuccessResponse::Task {
+                prepared_history,
                 permission_profile,
                 execution_security_snapshot,
                 continuation_thread_id,
@@ -4704,6 +4783,67 @@ impl MessageProcessor {
             .await;
     }
 
+    // Only the final dispatch proof crosses publish_turn_start_success. A fresh
+    // user_message is inserted in_progress, then updated to completed. The
+    // compaction_item_epoch_update trigger counts that transition once even
+    // though this turn is excluded from the completed history. Predict exactly
+    // that increment, never replace the fence with a later observed version.
+    // Replayed items and detached starts have no such guaranteed transition.
+    async fn expect_cli_start_publication(
+        &self,
+        outcome: &crate::thread::TurnStartOutcome,
+        proof: &mut pioneer_crud::compaction::HistoryPublication,
+    ) {
+        let start = &outcome.started_notification;
+        if !publishes_user_message_on_start(outcome)
+            || proof.lanes.iter().any(|lane| {
+                lane.thread == start.thread_id
+                    && lane.excluded.as_deref() != Some(start.turn.id.as_str())
+            })
+        {
+            return;
+        }
+        let Some(epoch) = proof.dispatch_epochs.get_mut(&start.thread_id) else {
+            return;
+        };
+        // If absence cannot be established, retain the original proof and
+        // let the normal dispatch check refresh or reject it.
+        if matches!(
+            self.crud_store
+                .get_turn_item_type(&start.turn.id, &user_message_item_id(&start.turn.id))
+                .await,
+            Ok(None)
+        ) {
+            *epoch = epoch.saturating_add(1);
+        }
+    }
+
+    async fn cli_history_is_current(
+        &self,
+        workspace: &str,
+        basis: &crate::cli_runtime::thread_binding::CliRuntimeContextBasis,
+        publication: Option<&pioneer_crud::compaction::HistoryPublication>,
+    ) -> anyhow::Result<bool> {
+        if let Some(proof) = publication {
+            match self
+                .crud_store
+                .verify_history_for_dispatch(workspace, proof)
+                .await
+            {
+                Err(error) if error.is::<pioneer_crud::compaction::HistoryPreparationChanged>() => {
+                    return Ok(false);
+                }
+                result => result?,
+            }
+        }
+        crate::cli_runtime::thread_binding::completed_context_basis_is_current(
+            self.crud_store.as_ref(),
+            workspace,
+            basis,
+        )
+        .await
+    }
+
     // Task creation inherits the exact normalized selection from the existing
     // runtime snapshot. CLI turns need that same durable input before any tool
     // call; reconstructing it from grants could widen a selected MCP tool into
@@ -4713,6 +4853,11 @@ impl MessageProcessor {
         outcome: &crate::thread::TurnStartOutcome,
         reasoning_effort: Option<&str>,
         context_thread_id: &str,
+        task_history: Option<(String, crate::compaction::frozen::PreparedHistory)>,
+        prepared_history: Option<(
+            crate::compaction::frozen::PreparedHistory,
+            pioneer_crud::TaskReadAuthorityRevision,
+        )>,
     ) -> anyhow::Result<()> {
         let materialization = &outcome.materialization;
         let workspace_id = materialization.thread.workspace_id.as_str();
@@ -4720,9 +4865,32 @@ impl MessageProcessor {
         let turn_id = materialization.turn.id.as_str();
         let processor =
             self.scoped_with_crud_store(Arc::new(ordinary_history_store(self.crud_store.as_ref())));
-        let prepared = processor
-            .load_prepared_conversation_history_for_workspace(workspace_id, thread_id, turn_id)
-            .await?;
+        let (prepared_history, read_authority) = prepared_history.unzip();
+        let prepared = match prepared_history {
+            Some(prepared) => prepared,
+            None if task_history.is_some() => {
+                processor
+                    .capture_context_basis_prepared(
+                        processor.crud_store.as_ref(),
+                        workspace_id,
+                        thread_id,
+                        turn_id,
+                        Some(turn_id),
+                        true,
+                        task_history.map(super::agent_runtime::TaskHistorySeed::Continuation),
+                    )
+                    .await?
+            }
+            None => {
+                processor
+                    .load_prepared_conversation_history_for_workspace(
+                        workspace_id,
+                        thread_id,
+                        turn_id,
+                    )
+                    .await?
+            }
+        };
         let policies = processor
             .crud_store
             .list_workspace_skill_policies(workspace_id)
@@ -4765,6 +4933,19 @@ impl MessageProcessor {
                     .unwrap_or(pioneer_protocol::TaskAttachmentMode::Detached),
                 run_turn.kind,
                 context_thread_id,
+            );
+        }
+        if let Some(authority) = read_authority {
+            let current = pioneer_crud::task_read_authority_revision(
+                &processor.crud_store.database_connection(),
+                false,
+            )
+            .await?;
+            anyhow::ensure!(
+                current == authority,
+                pioneer_crud::compaction::HistoryPreparationChanged(
+                    "CLI authority changed before runtime snapshot publication"
+                )
             );
         }
         processor
@@ -7914,33 +8095,50 @@ impl MessageProcessor {
                 ..Default::default()
             };
             let mut bootstrap_provider_context = bootstrap_provider_context;
-            let mut original_acp_input = (runtime_kind == CLIAgentRuntimeKind::Acp && !bootstrap_provider_context)
-                .then(|| input_mapping.clone());
-            let (prepared, elevated_instructions, reusable_acp) = loop {
-                let prepared = match self
+            // A fresh CLI frame can be rebuilt once from the admitted input. A
+            // continuation still follows its provider's native context contract.
+            let mut can_rebuild = bootstrap_provider_context;
+            let mut task_history = match &mut success_response {
+                TurnStartSuccessResponse::Task { task_run_id, prepared_history, .. } => prepared_history.take().map(|p| (task_run_id.clone(), p)),
+                _ => None,
+            };
+            let history_deadline_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
+                .saturating_add(pioneer_compaction::OPERATION_MILLIS);
+            let frame = CliHistoryRebuild {
+                original_input: input_mapping.clone(),
+                initiating_thread: match &execution_authority {
+                    TurnExecutionAuthority::Fresh(admission) => admission.root_thread_id(),
+                    TurnExecutionAuthority::Durable { context, .. } => context.root_thread_id(),
+                }.to_owned(),
+                skills: selected_skill_names.to_vec(),
+                projection: combined_preflight.mcp_projection.clone(),
+                runtime_kind,
+                runtime_cwd: security_snapshot.sandbox.cwd.clone(),
+                max_input_tokens,
+                deadline_ms: history_deadline_ms,
+            };
+            let task_snapshot = frame.projection.as_ref().is_some_and(|projection|
+                projection.tools.iter().any(|tool| crate::turn_mcp::native_tools::is_task_operation(tool)
+                    && tool.raw_tool_name == "task_create"));
+            let (PreparedCliRuntimeDelivery {
+                prepared_history: _,
+                frozen_hold: mut cli_basis_hold,
+                plan: mut delivery_plan,
+                mut sent_context_basis,
+            }, mut publication, elevated_instructions, reusable_acp) = loop {
+                let mut delivery = match self
                     .compile_cli_runtime_delivery_plan_for_turn(
-                        runtime_id.as_str(),
-                        runtime_kind,
-                        &outcome,
-                        continuation_thread_id.as_str(),
-                        bootstrap_provider_context,
-                        combined_preflight.mcp_projection.as_ref(),
-                        match &execution_authority {
-                            TurnExecutionAuthority::Fresh(admission) => admission.root_thread_id(),
-                            TurnExecutionAuthority::Durable { context, .. } => context.root_thread_id(),
-                        },
-                        selected_skill_names.as_slice(),
+                        &frame, &runtime_id, &outcome, &continuation_thread_id, bootstrap_provider_context,
                         if bootstrap_provider_context { None } else { continuation_context_basis.as_ref() },
-                        &mut input_mapping,
-                        security_snapshot.sandbox.cwd.as_str(),
-                        max_input_tokens,
-                        3,
-                        u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0)
-                            .saturating_add(pioneer_compaction::OPERATION_MILLIS),
+                        &mut input_mapping, if bootstrap_provider_context { task_history.take() } else { None }, false, 3,
                     )
                     .await
                 {
                     Ok(delivery_plan) => delivery_plan,
+                    Err(error) if error.is::<pioneer_crud::compaction::HistoryPreparationChanged>() && std::mem::take(&mut can_rebuild) => {
+                        input_mapping.clone_from(&frame.original_input);
+                        continue;
+                    }
                     Err(error) => {
                         self.mark_turn_blocked(
                             outcome.started_notification.thread_id.clone(),
@@ -7955,8 +8153,8 @@ impl MessageProcessor {
                     }
                 };
                 let elevated_instructions = match pioneer_cli_agent_runtime::instructions::CLIRuntimeElevatedInstructions::try_new(
-                    prepared.plan.provider_instructions.text.clone(),
-                    prepared.plan.provider_instructions.fingerprint.clone(),
+                    delivery.plan.provider_instructions.text.clone(),
+                    delivery.plan.provider_instructions.fingerprint.clone(),
                 ) {
                     Ok(instructions) => instructions,
                     Err(error) => {
@@ -7975,100 +8173,104 @@ impl MessageProcessor {
                 if matches!(runtime_kind, CLIAgentRuntimeKind::Claude | CLIAgentRuntimeKind::Acp) {
                     session_options.elevated_instructions = Some(elevated_instructions.clone());
                 }
-                let Some(original) = original_acp_input.take() else {
-                    break (prepared, elevated_instructions, None);
+                let reusable_acp = if runtime_kind == CLIAgentRuntimeKind::Acp && !bootstrap_provider_context {
+                    // A native ACP ID is owned by the open connection. Pin that exact
+                    // process before admitting a delivery which omits Pioneer history.
+                    let launch = crate::cli_runtime::continuation::CliSessionLaunchSpec::acp(
+                        session_options.clone(),
+                        acp_mcp_launch_projection.clone()
+                            .map(crate::cli_runtime::continuation::CliMcpSessionLaunch::Acp)
+                            .unwrap_or(crate::cli_runtime::continuation::CliMcpSessionLaunch::Disabled),
+                        acp_native_session.clone(),
+                        Some(&outcome.materialization.thread.model),
+                    ).with_native_event_budget(native_event_budget);
+                    let Some(handle) = manager.reusable_acp_session(&session_key, &launch).await else {
+                        input_mapping.clone_from(&frame.original_input);
+                        bootstrap_provider_context = true;
+                        can_rebuild = true;
+                        continue;
+                    };
+                    Some(handle)
+                } else {
+                    None
                 };
-                // A native ACP ID is owned by the open connection. Pin that exact
-                // process before admitting a delivery which omits Pioneer history.
-                let launch = crate::cli_runtime::continuation::CliSessionLaunchSpec::acp(
-                    session_options.clone(),
-                    acp_mcp_launch_projection.clone()
-                        .map(crate::cli_runtime::continuation::CliMcpSessionLaunch::Acp)
-                        .unwrap_or(crate::cli_runtime::continuation::CliMcpSessionLaunch::Disabled),
-                    acp_native_session.clone(),
-                    Some(&outcome.materialization.thread.model),
-                ).with_native_event_budget(native_event_budget);
-                if let Some(handle) = manager.reusable_acp_session(&session_key, &launch).await {
-                    break (prepared, elevated_instructions, Some(handle));
-                }
-                input_mapping = original;
-                bootstrap_provider_context = true;
-            };
-            let PreparedCliRuntimeDelivery {
-                frozen_hold: cli_basis_hold,
-                plan: delivery_plan,
-                sent_context_basis,
-            } = prepared;
-            if let Some(sent) = sent_context_basis.as_ref() {
-                let revalidation = scope_current_stage(Stage::CliContextRevalidate, crate::cli_runtime::thread_binding::completed_context_basis_is_current(
-                    self.crud_store.as_ref(),
-                    outcome.started_notification.workspace_id.as_str(),
-                    &sent.completed,
-                ))
-                .await;
-                #[cfg(test)]
-                let revalidation = {
-                    let injected = self.task_cli_history_revalidation_failure.lock().unwrap().take();
-                    injected.map_or(revalidation, Err)
-                };
-                match revalidation {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        self.mark_turn_blocked(
-                            outcome.started_notification.thread_id.clone(),
-                            outcome.started_notification.turn.id.clone(),
-                            "CLI accepted history changed before provider start".to_owned(),
-                        ).await;
-                        send_turn_start_failure!("CLI accepted history changed before provider start; retry will rebuild its context".to_owned());
-                        return;
-                    }
-                    Err(error) => {
-                        if success_response.is_task() {
-                            // Build and report once before the existing Blocked
-                            // transition. The same value then owns completion.
-                            let (_, failure) = TurnStartFailure::internal_typed(
-                                pioneer_tasks::TaskStartStage::CliPreparation,
-                                error.context("failed to revalidate CLI accepted history"),
-                            ).into_task_failure();
-                            self.mark_task_turn_blocked_on_start_failure(
-                                outcome.started_notification.thread_id.clone(),
-                                outcome.started_notification.turn.id.clone(),
-                                failure.descriptor(),
-                            ).await;
-                            success_response.complete_task(Err(anyhow::Error::new(failure)));
-                        } else {
+                if let Some(sent) = delivery.sent_context_basis.as_ref() {
+                    let revalidation = scope_current_stage(Stage::CliContextRevalidate, self.cli_history_is_current(
+                        outcome.started_notification.workspace_id.as_str(),
+                        &sent.completed,
+                        delivery.prepared_history.as_ref().map(|(prepared, _)| &prepared.publication),
+                    )).await;
+                    #[cfg(test)]
+                    let revalidation = {
+                        let injected = self.task_cli_history_revalidation_failure.lock().unwrap().take();
+                        injected.map_or(revalidation, Err)
+                    };
+                    match revalidation {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if std::mem::take(&mut can_rebuild) {
+                                input_mapping.clone_from(&frame.original_input);
+                                continue;
+                            }
                             self.mark_turn_blocked(
                                 outcome.started_notification.thread_id.clone(),
                                 outcome.started_notification.turn.id.clone(),
-                                format!("failed to revalidate CLI accepted history: {error:#}"),
+                                "CLI accepted history changed before provider start".to_owned(),
                             ).await;
-                            send_turn_start_failure!(TurnStartFailure::internal_typed(
-                                pioneer_tasks::TaskStartStage::CliPreparation,
-                                error.context("failed to revalidate CLI accepted history"),
-                            ));
+                            send_turn_start_failure!("CLI accepted history changed before provider start; retry will rebuild its context".to_owned());
+                            return;
                         }
+                        Err(error) => {
+                            if success_response.is_task() {
+                                // Build and report once before the existing Blocked
+                                // transition. The same value then owns completion.
+                                let (_, failure) = TurnStartFailure::internal_typed(
+                                    pioneer_tasks::TaskStartStage::CliPreparation,
+                                    error.context("failed to revalidate CLI accepted history"),
+                                ).into_task_failure();
+                                self.mark_task_turn_blocked_on_start_failure(
+                                    outcome.started_notification.thread_id.clone(),
+                                    outcome.started_notification.turn.id.clone(),
+                                    failure.descriptor(),
+                                ).await;
+                                success_response.complete_task(Err(anyhow::Error::new(failure)));
+                            } else {
+                                self.mark_turn_blocked(
+                                    outcome.started_notification.thread_id.clone(),
+                                    outcome.started_notification.turn.id.clone(),
+                                    format!("failed to revalidate CLI accepted history: {error:#}"),
+                                ).await;
+                                send_turn_start_failure!(TurnStartFailure::internal_typed(
+                                    pioneer_tasks::TaskStartStage::CliPreparation,
+                                    error.context("failed to revalidate CLI accepted history"),
+                                ));
+                            }
+                            return;
+                        }
+                    }
+                }
+                let publication = delivery.prepared_history.as_ref().map(|(prepared, _)| prepared.publication.clone());
+                if task_snapshot {
+                    if let Err(error) = self.persist_cli_task_runtime_snapshot(
+                        &outcome,
+                        effective_cli_runtime_effort.as_deref(),
+                        success_response.context_thread_id(outcome.materialization.thread.id.as_str()),
+                        task_history.take(),
+                        delivery.prepared_history.take(),
+                    ).await {
+                        if error.is::<pioneer_crud::compaction::HistoryPreparationChanged>() && std::mem::take(&mut can_rebuild) {
+                            input_mapping.clone_from(&frame.original_input);
+                            continue;
+                        }
+                        let message = format!("failed to persist CLI task runtime snapshot: {error:#}");
+                        self.mark_turn_blocked(outcome.started_notification.thread_id.clone(),
+                            outcome.started_notification.turn.id.clone(), message.clone()).await;
+                        send_turn_start_failure!(TurnStartFailure::internal(message));
                         return;
                     }
                 }
-            }
-            if combined_preflight.mcp_projection.as_ref().is_some_and(|projection| {
-                projection.tools.iter().any(|tool| {
-                    crate::turn_mcp::native_tools::is_task_operation(tool)
-                        && tool.raw_tool_name == "task_create"
-                })
-            }) {
-                if let Err(error) = self.persist_cli_task_runtime_snapshot(
-                    &outcome,
-                    effective_cli_runtime_effort.as_deref(),
-                    success_response.context_thread_id(outcome.materialization.thread.id.as_str()),
-                ).await {
-                    let message = format!("failed to persist CLI task runtime snapshot: {error:#}");
-                    self.mark_turn_blocked(outcome.started_notification.thread_id.clone(),
-                        outcome.started_notification.turn.id.clone(), message.clone()).await;
-                    send_turn_start_failure!(TurnStartFailure::internal(message));
-                    return;
-                }
-            }
+                break (delivery, publication, elevated_instructions, reusable_acp);
+            };
             if let Err(error) =
                 crate::cli_runtime::instruction_projection::persist_cli_runtime_instruction_projection(
                     self.crud_store.as_ref(),
@@ -8371,73 +8573,93 @@ impl MessageProcessor {
                     ),
                 ).await;
             }
-            let input_mapping_json = match pioneer_crud::serialize_cli_runtime_json(&input_mapping)
-                .and_then(|json| {
-                    let Some(head) = continuation_head.as_ref().filter(|_| {
-                        matches!(&success_response, TurnStartSuccessResponse::Task { .. })
-                    }) else {
-                        return Ok(json);
-                    };
-                    let mut mapping: JsonValue = serde_json::from_str(&json)?;
-                    mapping.as_object_mut().context("CLI input mapping must be an object")?
-                        .insert("taskInitialContinuationHead".to_owned(), serde_json::to_value(head)?);
-                    pioneer_crud::serialize_cli_runtime_json(&mapping)
-                })
-                .and_then(|json| crate::cli_runtime::context::persist_inventory_mapping(&json, &delivery_plan))
-                .and_then(|json| match sent_context_basis.as_ref() {
-                    Some(basis) => crate::cli_runtime::thread_binding::persist_sent_context_basis_in_input_mapping(
-                        json.as_str(),
-                        basis,
-                    ),
-                    None => Ok(json),
-                })
-                .and_then(|json| crate::cli_runtime::turn_binding::persist_cli_model_options(
-                    json,
-                    runtime_kind,
-                    effective_cli_runtime_effort.as_deref(),
-                    cli_runtime_personality.as_deref(),
-                    cli_runtime_summary.as_deref(),
-                ))
-            {
-                Ok(input_mapping_json) => input_mapping_json,
-                Err(error) => {
-                    self.mark_turn_blocked(
-                        outcome.started_notification.thread_id.clone(),
-                        outcome.started_notification.turn.id.clone(),
-                        format!("failed to serialize CLI runtime input mapping: {error:#}"),
-                    )
-                    .await;
-                    send_turn_start_failure!(format!(
-                        "failed to serialize CLI runtime input mapping: {error:#}"
-                    ));
-                    return;
-                }
-            };
             #[cfg(test)]
             self.completed_history_preparation_barrier.wait_if_armed(
                 "__cli_before_initial_binding__", &tokio_util::sync::CancellationToken::new()).await;
-            if let Err(error) = self
-                .persist_cli_runtime_input_mapping_if_thread_bound(
-                    runtime_id.as_str(),
-                    runtime_kind,
-                    continuation_thread_id.as_str(),
-                    input_mapping_json,
-                    sandbox_json,
-                    Some(effective_approval_policy.clone()),
-                    &outcome,
+            loop {
+                let input_mapping_json = match Self::cli_start_mapping(
+                    &input_mapping, &delivery_plan, sent_context_basis.as_ref(), runtime_kind,
+                    effective_cli_runtime_effort.as_deref(), cli_runtime_personality.as_deref(),
+                    cli_runtime_summary.as_deref(), continuation_head.as_ref().filter(|_| success_response.is_task()),
                 )
-                .await
-            {
-                self.mark_turn_blocked(
-                    outcome.started_notification.thread_id.clone(),
-                    outcome.started_notification.turn.id.clone(),
-                    format!("failed to persist CLI runtime input mapping: {error:#}"),
-                )
-                .await;
-                send_turn_start_failure!(format!(
-                    "failed to persist CLI runtime input mapping: {error:#}"
-                ));
-                return;
+                {
+                    Ok(input_mapping_json) => input_mapping_json,
+                    Err(error) => {
+                        self.mark_turn_blocked(
+                            outcome.started_notification.thread_id.clone(),
+                            outcome.started_notification.turn.id.clone(),
+                            format!("failed to serialize CLI runtime input mapping: {error:#}"),
+                        )
+                        .await;
+                        send_turn_start_failure!(format!(
+                            "failed to serialize CLI runtime input mapping: {error:#}"
+                        ));
+                        return;
+                    }
+                };
+                if let Err(error) = self
+                    .persist_cli_runtime_input_mapping_if_thread_bound(
+                        runtime_id.as_str(),
+                        runtime_kind,
+                        continuation_thread_id.as_str(),
+                        input_mapping_json,
+                        sandbox_json.clone(),
+                        Some(effective_approval_policy.clone()),
+                        &outcome,
+                        publication.as_ref(),
+                    )
+                    .await
+                {
+                    if error.is::<pioneer_crud::compaction::HistoryPreparationChanged>() && std::mem::take(&mut can_rebuild) {
+                        input_mapping.clone_from(&frame.original_input);
+                        let refreshed = async {
+                            let mut delivery = self.compile_cli_runtime_delivery_plan_for_turn(
+                                &frame, &runtime_id, &outcome, &continuation_thread_id, bootstrap_provider_context,
+                                if bootstrap_provider_context { None } else { continuation_context_basis.as_ref() },
+                                &mut input_mapping, None,
+                                publication.as_ref().is_some_and(|p| !p.lanes.is_empty()), 3,
+                            ).await?;
+                            crate::cli_runtime::instruction_projection::persist_cli_runtime_instruction_projection(
+                                self.crud_store.as_ref(), &outcome.materialization.turn.id, runtime_kind, &delivery.plan, &elevated_instructions,
+                            ).await?;
+                            let proof = delivery.prepared_history.as_ref().map(|(p, _)| p.publication.clone());
+                            if task_snapshot {
+                                self.persist_cli_task_runtime_snapshot(&outcome, effective_cli_runtime_effort.as_deref(),
+                                    success_response.context_thread_id(&outcome.materialization.thread.id),
+                                    None,
+                                    delivery.prepared_history.take(),
+                                ).await?;
+                            }
+                            Ok::<_, anyhow::Error>((delivery, proof))
+                        }.await;
+                        match refreshed {
+                            Ok((delivery, proof)) => {
+                                delivery_plan = delivery.plan;
+                                sent_context_basis = delivery.sent_context_basis;
+                                cli_basis_hold = delivery.frozen_hold;
+                                publication = proof;
+                                continue;
+                            }
+                            Err(cause) => {
+                                let message = format!("failed to refresh initial CLI frame: {cause:#}");
+                                self.mark_turn_blocked(outcome.started_notification.thread_id.clone(), outcome.started_notification.turn.id.clone(), message.clone()).await;
+                                send_turn_start_failure!(message);
+                                return;
+                            }
+                        }
+                    }
+                    self.mark_turn_blocked(
+                        outcome.started_notification.thread_id.clone(),
+                        outcome.started_notification.turn.id.clone(),
+                        format!("failed to persist CLI runtime input mapping: {error:#}"),
+                    )
+                    .await;
+                    send_turn_start_failure!(format!(
+                        "failed to persist CLI runtime input mapping: {error:#}"
+                    ));
+                    return;
+                }
+                break;
             }
             #[cfg(test)]
             self.completed_history_preparation_barrier.wait_if_armed(
@@ -8509,6 +8731,9 @@ impl MessageProcessor {
                     summary: cli_runtime_summary,
                     elevated_instructions,
                 };
+            if let Some(proof) = publication.as_mut() {
+                self.expect_cli_start_publication(&outcome, proof).await;
+            }
             let native_turn_start = PreparedCliRuntimeNativeTurnStart {
                 task_subscription_dispatch: None,
                 plugin_launch_guards,
@@ -8518,6 +8743,8 @@ impl MessageProcessor {
                 cli_session,
                 native_thread_id,
                 turn_start_params: native_turn_start_params,
+                fresh_history: sent_context_basis.map(|sent| sent.completed).zip(publication)
+                    .map(|(basis, proof)| (basis, proof, frame)),
                 request_timeout_ms: runtime_config.request_timeout_ms,
                 continuation_head,
             };
@@ -8630,9 +8857,10 @@ impl MessageProcessor {
             session_instance,
             cli_session,
             native_thread_id,
-            turn_start_params,
+            mut turn_start_params,
             request_timeout_ms,
             continuation_head,
+            fresh_history,
         } = prepared;
         let pioneer_turn_id = outcome.started_notification.turn.id.clone();
         let transition_mutex = self
@@ -8789,6 +9017,41 @@ impl MessageProcessor {
                     && self.cli_history_shutdown.is_cancelled() =>
             {
                 Some("CLI runtime shut down before provider dispatch".to_owned())
+            }
+            Ok(Some((_, turn)))
+                if turn.status == TurnStatus::InProgress && !cancellation_requested =>
+            {
+                if let Some((basis, authority, rebuild)) = fresh_history {
+                    match self
+                        .cli_history_is_current(
+                            &outcome.started_notification.workspace_id,
+                            &basis,
+                            Some(&authority),
+                        )
+                        .await
+                    {
+                        Ok(true) => None,
+                        Ok(false) => self
+                            .refresh_cli_history_before_dispatch(
+                                &outcome,
+                                &basis,
+                                &authority,
+                                &rebuild,
+                                &mut turn_start_params,
+                                continuation_head.as_ref(),
+                            )
+                            .await
+                            .err()
+                            .map(|error| {
+                                format!("failed to refresh CLI history before dispatch: {error:#}")
+                            }),
+                        Err(error) => Some(format!(
+                            "failed to recheck CLI history before dispatch: {error:#}"
+                        )),
+                    }
+                } else {
+                    None
+                }
             }
             _ => None,
         };
@@ -12209,12 +12472,33 @@ impl MessageProcessor {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn capture_cli_transfer_projection(
         &self,
         workspace_id: &str,
         thread_id: &str,
         active_turn_id: &str,
         deadline_ms: u64,
+    ) -> anyhow::Result<crate::compaction::frozen::PreparedHistory> {
+        self.capture_cli_transfer_with_task_history(
+            workspace_id,
+            thread_id,
+            active_turn_id,
+            deadline_ms,
+            None,
+            false,
+        )
+        .await
+    }
+
+    async fn capture_cli_transfer_with_task_history(
+        &self,
+        workspace_id: &str,
+        thread_id: &str,
+        active_turn_id: &str,
+        deadline_ms: u64,
+        task_history: Option<(String, crate::compaction::frozen::PreparedHistory)>,
+        refresh_live: bool,
     ) -> anyhow::Result<crate::compaction::frozen::PreparedHistory> {
         scope_current_stage(Stage::CliHistory, async {
             let history_store = ordinary_history_store(self.crud_store.as_ref());
@@ -12243,12 +12527,14 @@ impl MessageProcessor {
                     let _conversation_lease = self.acquire_composer_history_priority(
                         &history_store, workspace_id, thread_id, active_turn_id, &self.cli_history_shutdown,
                     ).await?;
-                    let mut prepared = self.capture_running_context_basis_prepared(
+                    let mut prepared = self.capture_context_basis_prepared(
                         &history_store, workspace_id, thread_id, active_turn_id, Some(active_turn_id),
+                        !refresh_live, task_history.map(super::agent_runtime::TaskHistorySeed::Bootstrap),
                     ).await?;
                     // Use the shared projector before sizing or sending CLI history.
                     // The frozen descriptor remains the accepted authority boundary.
                     prepared.project_accepted_checkpoints(&history_store, workspace_id, thread_id).await?;
+                    prepared.freeze_cli_projection(&history_store, workspace_id, thread_id, active_turn_id).await?;
                     Ok(prepared)
                 } => prepared,
             }
@@ -12498,56 +12784,76 @@ impl MessageProcessor {
 
     async fn compile_cli_runtime_delivery_plan_for_turn(
         &self,
+        frame: &CliHistoryRebuild,
         runtime_id: &str,
-        runtime_kind: CLIAgentRuntimeKind,
         outcome: &crate::thread::TurnStartOutcome,
         continuation_thread_id: &str,
         bootstrap_provider_context: bool,
-        mcp_projection: Option<&crate::turn_mcp::ResolvedMcpTurnProjection>,
-        initiating_thread_id: &str,
-        selected_skill_names: &[String],
         continuation_context_basis: Option<
             &crate::cli_runtime::thread_binding::CliRuntimeContextBasis,
         >,
         input_mapping: &mut pioneer_cli_agent_runtime::input::CLIRuntimeTurnInputMapping,
-        runtime_cwd: &str,
-        max_input_tokens: Option<u64>,
+        task_history: Option<(String, crate::compaction::frozen::PreparedHistory)>,
+        refresh_live: bool,
         remaining_compactions: u32,
-        history_deadline_ms: u64,
     ) -> anyhow::Result<PreparedCliRuntimeDelivery> {
+        let runtime_kind = frame.runtime_kind;
+        let runtime_cwd = frame.runtime_cwd.as_str();
+        let max_input_tokens = frame.max_input_tokens;
+        let mcp_projection = frame.projection.as_ref();
+        let initiating_thread_id = frame.initiating_thread.as_str();
+        let selected_skill_names = frame.skills.as_slice();
+        let history_deadline_ms = frame.deadline_ms;
+        let original_input = &frame.original_input;
         scope_current_stage(Stage::CliDeliveryPlan, async {
-            let original_input = input_mapping.clone();
-            let persisted_binding = self
-                .crud_store
-                .get_cli_runtime_thread_binding(continuation_thread_id)
-                .await?;
+            let permission_profile =
+                self.materialized_turn_permission_profile(&outcome.materialization.turn)?;
+            let capture = async {
+                if bootstrap_provider_context {
+                    let authority = pioneer_crud::task_read_authority_revision(
+                        &self.crud_store.database_connection(), false,
+                    ).await?;
+                    self.capture_cli_transfer_with_task_history(
+                        outcome.started_notification.workspace_id.as_str(),
+                        outcome.started_notification.thread_id.as_str(),
+                        outcome.started_notification.turn.id.as_str(),
+                        history_deadline_ms,
+                        task_history, refresh_live,
+                    )
+                    .await
+                    .map(|prepared| Some((prepared, authority)))
+                } else {
+                    Ok(None)
+                }
+            };
+            let (persisted_binding, transfer) = tokio::try_join!(
+                self.crud_store.get_cli_runtime_thread_binding(continuation_thread_id),
+                capture,
+            )?;
             let native_cwd = persisted_binding
                 .as_ref()
                 .and_then(|binding| binding.native_cwd.clone())
                 .or_else(|| Some(runtime_cwd.to_owned()));
-            let permission_profile =
-                self.materialized_turn_permission_profile(&outcome.materialization.turn)?;
             let pending_turn = crate::cli_runtime::thread_binding::CliRuntimeDeliveredTurn {
                 turn_id: outcome.started_notification.turn.id.clone(),
                 thread_id: Some(outcome.started_notification.thread_id.clone()),
                 message_revision: outcome.started_notification.turn.message_revision,
                 message_deleted: outcome.started_notification.turn.message_deleted,
             };
+            let (transfer, read_authority) = transfer.unzip();
             let (history, mut sent_context_basis, mut accepted_projection) =
-                if bootstrap_provider_context {
+                if let Some(mut accepted) = transfer {
+                    anyhow::ensure!(
+                        accepted.publication.authority.is_none() || accepted.publication.authority == read_authority,
+                        pioneer_crud::compaction::HistoryPreparationChanged("CLI authority changed during capture")
+                    );
+                    accepted.publication.authority = read_authority;
+                    accepted.publication.dispatch_epochs.clone_from(&accepted.source_epochs);
                     // One authoritative preparation supplies the bytes sent to the
                     // provider, their exact direct sources, and the separately
                     // accepted authority boundary. Keeping those together prevents an
                     // edit between preparation and completion from being mistaken for
                     // delivered context without reviving covered raw leaves.
-                    let accepted = self
-                        .capture_cli_transfer_projection(
-                            outcome.started_notification.workspace_id.as_str(),
-                            outcome.started_notification.thread_id.as_str(),
-                            outcome.started_notification.turn.id.as_str(),
-                            history_deadline_ms,
-                        )
-                        .await?;
                     let direct_sources = crate::compaction::frozen::frozen_history_projection_sources(
                         self.crud_store.as_ref(),
                         outcome.started_notification.workspace_id.as_str(),
@@ -12563,7 +12869,7 @@ impl MessageProcessor {
                         .await?;
                     let completed = crate::cli_runtime::thread_binding::cli_runtime_context_basis(
                         outcome.started_notification.thread_id.as_str(),
-                        outcome.started_notification.thread_id.as_str(),
+                        &self.crud_store.compaction_frozen_history_owner(&outcome.started_notification.workspace_id, &accepted.descriptor).await?.context("CLI history owner disappeared")?,
                         serde_json::to_string(&accepted.descriptor)?,
                         &direct_sources,
                     );
@@ -12821,22 +13127,10 @@ impl MessageProcessor {
                     // Fits can reuse an existing summary without publishing a new one.
                     // Rebuild and validate the actual CLI frame; the bounded retry
                     // budget still applies if its wire format needs more compression.
-                    *input_mapping = original_input;
+                    input_mapping.clone_from(original_input);
                     return Box::pin(self.compile_cli_runtime_delivery_plan_for_turn(
-                        runtime_id,
-                        runtime_kind,
-                        outcome,
-                        continuation_thread_id,
-                        bootstrap_provider_context,
-                        mcp_projection,
-                        initiating_thread_id,
-                        selected_skill_names,
-                        continuation_context_basis,
-                        input_mapping,
-                        runtime_cwd,
-                        max_input_tokens,
-                        remaining_compactions - 1,
-                        history_deadline_ms,
+                        frame, runtime_id, outcome, continuation_thread_id, bootstrap_provider_context,
+                        continuation_context_basis, input_mapping, None, refresh_live, remaining_compactions - 1,
                     ))
                     .await;
                 }
@@ -12844,6 +13138,7 @@ impl MessageProcessor {
             }
             Ok(PreparedCliRuntimeDelivery {
                 frozen_hold: accepted_projection.as_mut().and_then(|prepared| prepared.frozen_hold.take()).or(continuity_hold),
+                prepared_history: accepted_projection.zip(read_authority),
                 plan,
                 sent_context_basis,
             })
@@ -12944,6 +13239,169 @@ impl MessageProcessor {
         Ok(())
     }
 
+    async fn refresh_cli_history_before_dispatch(
+        &self,
+        outcome: &crate::thread::TurnStartOutcome,
+        old_basis: &crate::cli_runtime::thread_binding::CliRuntimeContextBasis,
+        old_proof: &pioneer_crud::compaction::HistoryPublication,
+        rebuild: &CliHistoryRebuild,
+        params: &mut crate::cli_runtime::manager::CLIAgentRuntimeTurnStartParams,
+        head: Option<&crate::cli_runtime::thread_binding::CliRuntimeDeliveredTurn>,
+    ) -> anyhow::Result<()> {
+        let turn = &outcome.materialization.turn.id;
+        let workspace = &outcome.materialization.thread.workspace_id;
+        let thread = &outcome.materialization.thread.id;
+        let binding = self
+            .crud_store
+            .get_cli_runtime_turn_binding(turn)
+            .await?
+            .context("initial CLI binding disappeared")?;
+        anyhow::ensure!(
+            binding.thread_id == *thread
+                && binding.workspace_id == *workspace
+                && binding.native_thread_id == params.native_thread_id
+                && binding.status == "starting"
+                && binding.native_turn_id.is_none(),
+            "CLI dispatch ownership changed"
+        );
+        let prior: JsonValue = serde_json::from_str(&binding.input_mapping_json)?;
+        let accepted = crate::cli_runtime::thread_binding::sent_context_basis_from_input_mapping(
+            &binding.input_mapping_json,
+        )?;
+        anyhow::ensure!(
+            accepted
+                .as_ref()
+                .is_some_and(|sent| &sent.completed == old_basis),
+            "CLI accepted frame changed"
+        );
+        let mut mapping = rebuild.original_input.clone();
+        let delivery = self
+            .compile_cli_runtime_delivery_plan_for_turn(
+                rebuild,
+                &binding.runtime_id,
+                outcome,
+                &binding.continuation_thread_id,
+                true,
+                None,
+                &mut mapping,
+                None,
+                !old_proof.lanes.is_empty(),
+                3,
+            )
+            .await?;
+        let (prepared, _) = delivery
+            .prepared_history
+            .context("fresh CLI preparation is missing")?;
+        let sent = delivery
+            .sent_context_basis
+            .context("fresh CLI receipt is missing")?;
+        anyhow::ensure!(
+            self.cli_history_is_current(workspace, &sent.completed, Some(&prepared.publication))
+                .await?,
+            "history changed again during CLI refresh"
+        );
+        // An open session already has its governing instructions. Verify the
+        // refreshed plan against that same immutable provider projection.
+        crate::cli_runtime::instruction_projection::persist_cli_runtime_instruction_projection(
+            self.crud_store.as_ref(),
+            turn,
+            rebuild.runtime_kind,
+            &delivery.plan,
+            &params.elevated_instructions,
+        )
+        .await?;
+        let encoded = Self::cli_start_mapping(
+            &mapping,
+            &delivery.plan,
+            Some(&sent),
+            rebuild.runtime_kind,
+            params.effort.as_deref(),
+            params.personality.as_deref(),
+            params.summary.as_deref(),
+            head.filter(|_| prior.get("taskInitialContinuationHead").is_some()),
+        )?;
+        let input = serde_json::to_value(&mapping.input)?;
+        self.crud_store
+            .refresh_cli_start_history(
+                &binding,
+                encoded,
+                &sent.completed.history_json,
+                &prepared.publication,
+            )
+            .await?;
+        self.persist_cli_runtime_prompt_manifest(thread, turn, &delivery.plan)
+            .await?;
+        anyhow::ensure!(
+            !self
+                .user_turn_cancel_intents
+                .lock()
+                .await
+                .contains_key(&(thread.clone(), turn.clone()))
+                && !self.cli_history_shutdown.is_cancelled(),
+            "CLI refresh cancelled"
+        );
+        anyhow::ensure!(
+            self.cli_history_is_current(workspace, &sent.completed, Some(&prepared.publication))
+                .await?,
+            "history changed again before refreshed CLI dispatch"
+        );
+        anyhow::ensure!(
+            self.crud_store
+                .get_turn(thread, turn)
+                .await?
+                .is_some_and(|(_, t)| t.status == TurnStatus::InProgress),
+            "CLI turn ended before refreshed dispatch"
+        );
+        params.input = input;
+        Ok(())
+    }
+
+    fn cli_start_mapping(
+        input_mapping: &pioneer_cli_agent_runtime::input::CLIRuntimeTurnInputMapping,
+        plan: &pioneer_promt::CompiledInstructionDeliveryPlan,
+        sent: Option<&crate::cli_runtime::thread_binding::CliRuntimeSentContextBasis>,
+        runtime_kind: CLIAgentRuntimeKind,
+        effort: Option<&str>,
+        personality: Option<&str>,
+        summary: Option<&str>,
+        task_head: Option<&crate::cli_runtime::thread_binding::CliRuntimeDeliveredTurn>,
+    ) -> anyhow::Result<String> {
+        pioneer_crud::serialize_cli_runtime_json(input_mapping)
+            .and_then(|json| {
+                let Some(head) = task_head else {
+                    return Ok(json);
+                };
+                let mut mapping: JsonValue = serde_json::from_str(&json)?;
+                mapping
+                    .as_object_mut()
+                    .context("CLI input mapping must be an object")?
+                    .insert(
+                        "taskInitialContinuationHead".to_owned(),
+                        serde_json::to_value(head)?,
+                    );
+                pioneer_crud::serialize_cli_runtime_json(&mapping)
+            })
+            .and_then(|json| crate::cli_runtime::context::persist_inventory_mapping(&json, plan))
+            .and_then(|json| match sent {
+                Some(basis) => {
+                    crate::cli_runtime::thread_binding::persist_sent_context_basis_in_input_mapping(
+                        json.as_str(),
+                        basis,
+                    )
+                }
+                None => Ok(json),
+            })
+            .and_then(|json| {
+                crate::cli_runtime::turn_binding::persist_cli_model_options(
+                    json,
+                    runtime_kind,
+                    effort,
+                    personality,
+                    summary,
+                )
+            })
+    }
+
     async fn persist_cli_runtime_input_mapping_if_thread_bound(
         &self,
         runtime_id: &str,
@@ -12953,6 +13411,7 @@ impl MessageProcessor {
         sandbox_json: Option<String>,
         approval_policy: Option<String>,
         outcome: &crate::thread::TurnStartOutcome,
+        proof: Option<&pioneer_crud::compaction::HistoryPublication>,
     ) -> anyhow::Result<()> {
         let Some(thread_binding) = self
             .crud_store
@@ -12963,7 +13422,7 @@ impl MessageProcessor {
         };
         let created_at = cli_runtime_binding_timestamp();
 
-        crate::cli_runtime::turn_binding::persist_cli_runtime_turn_binding_before_native_start(
+        crate::cli_runtime::turn_binding::persist_cli_runtime_binding_with_history(
             self.crud_store.as_ref(),
             crate::cli_runtime::turn_binding::CLIAgentRuntimeTurnBindingStartRequest {
                 workspace_id: outcome.started_notification.workspace_id.clone(),
@@ -12981,6 +13440,7 @@ impl MessageProcessor {
                 input_mapping_json,
                 created_at,
             },
+            proof,
         )
         .await?;
         Ok(())
@@ -13112,13 +13572,7 @@ impl MessageProcessor {
                 None,
             );
         }
-        // Detached Composer published this lifecycle before Task creation.
-        if !outcome
-            .materialization
-            .thread
-            .origin_kind
-            .composer_execution_mode()
-            .is_detached_admission(&outcome.started_notification.turn)
+        if publishes_user_message_on_start(outcome)
             && let Err(error) = message_future(self.emit_user_message_item_lifecycle(
                 outcome.started_notification.workspace_id.as_str(),
                 outcome.started_notification.thread_id.as_str(),
@@ -15078,6 +15532,7 @@ mod tests {
                         let security = pioneer_protocol::TurnExecutionSecuritySnapshot::unrestricted_full_access("/tmp", 1);
                         let (sender, receiver) = tokio::sync::oneshot::channel();
                         let response = TurnStartSuccessResponse::Task {
+                            prepared_history: None,
                             permission_profile: security.permission_profile.clone(), execution_security_snapshot: security,
                             continuation_thread_id: thread_id.to_owned(), context_thread_id: thread_id.to_owned(),
                             task_run_id: "backend-admission-run".to_owned(), execution_id: "backend-admission-execution".to_owned(),

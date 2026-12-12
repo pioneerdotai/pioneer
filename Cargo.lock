@@ -12250,6 +12250,7 @@ dependencies = [
  "futures-util",
  "hex",
  "pioneer-compaction",
+ "pioneer-crud-access",
  "pioneer-crud-artifacts",
  "pioneer-crud-conversations",
  "pioneer-crud-execution",

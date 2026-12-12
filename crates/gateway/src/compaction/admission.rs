@@ -80,7 +80,8 @@ pub(super) fn history_manifest(
 pub(crate) async fn fit_checkpoint_replay_aliases(
     store: &CrudStore,
     workspace: &str,
-    owner_thread: &str,
+    execution_thread: &str,
+    execution_turn: &str,
     descriptor: Option<&FrozenHistoryRef>,
     layout: &NativeHistoryLayout,
     plan: &mut CompactionPlan,
@@ -94,14 +95,12 @@ pub(crate) async fn fit_checkpoint_replay_aliases(
     let Some(descriptor) = descriptor else {
         return Ok(());
     };
-    ensure!(
-        store
-            .compaction_frozen_history_owner(workspace, descriptor)
-            .await?
-            .as_deref()
-            == Some(owner_thread),
-        "compaction source projection owner changed"
-    );
+    // The child plans its own checkpoint, but the accepted references can
+    // still live in its parent's immutable TaskRun manifest.
+    let owner_thread = store
+        .compaction_replay_projection_owner(workspace, execution_thread, execution_turn, descriptor)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("compaction source projection owner changed"))?;
     let mut edges_by_source =
         std::collections::BTreeMap::<SourceRef, BTreeSet<FrozenReplayEdge>>::new();
     let mut ordinal = 0_u64;
@@ -109,7 +108,7 @@ pub(crate) async fn fit_checkpoint_replay_aliases(
         let page = store
             .compaction_frozen_history_page(
                 workspace,
-                owner_thread,
+                &owner_thread,
                 &descriptor.manifest_id,
                 ordinal,
             )

@@ -16,6 +16,7 @@ pub mod frozen_expiry;
 pub mod frozen_geometry;
 pub mod frozen_import;
 pub mod frozen_lifetime;
+mod frozen_publication;
 pub mod frozen_reachability;
 pub mod frozen_storage;
 pub mod frozen_storage_reads;
@@ -41,6 +42,7 @@ pub mod proof_staging;
 #[cfg(any(test, feature = "test-support"))]
 pub mod proof_test_metrics;
 mod retained_snapshots;
+pub use retained_snapshots::{HistoryPreparationChanged, HistoryPublication, LaneHistoryRead};
 pub mod runner_repository;
 pub mod runner_resume;
 pub mod runner_state;

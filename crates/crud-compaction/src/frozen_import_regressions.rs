@@ -388,9 +388,7 @@ async fn frozen_own_imports_require_exact_output_membership_and_atomic_publicati
         frozen_count(&store, "compaction_frozen_import_data").await,
         1
     );
-    // The import still matches, but its target is not stored yet when the
-    // message prefix diverges. Prefix preparation (including retry) must let
-    // the normal message-then-import append path complete the capture.
+    // A mismatch at message zero leaves the import's target at ordinal one intact.
     let mut divergent_messages = context_messages.clone();
     divergent_messages[0].wire_sha256 = "d".repeat(64);
     let divergent = descriptor("assembled-divergent", &divergent_messages);
@@ -401,16 +399,15 @@ async fn frozen_own_imports_require_exact_output_membership_and_atomic_publicati
     for _ in 0..2 {
         assert_eq!(
             store
-                .compaction_share_frozen_prefix(
+                .compaction_share_message_prefix(
                     "ws",
                     "thread",
                     &divergent.manifest_id,
-                    &divergent_messages,
-                    &imports,
+                    &divergent_messages
                 )
                 .await
                 .unwrap(),
-            (0, 0)
+            0
         );
     }
     store
@@ -423,10 +420,15 @@ async fn frozen_own_imports_require_exact_output_membership_and_atomic_publicati
         )
         .await
         .unwrap();
-    store
-        .compaction_append_frozen_imports("ws", "thread", &divergent.manifest_id, 0, &imports)
-        .await
-        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            store
+                .compaction_share_import_prefix("ws", "thread", &divergent.manifest_id, &imports)
+                .await
+                .unwrap(),
+            1
+        );
+    }
     assert!(
         store
             .compaction_finish_frozen_history("ws", "thread", &divergent)
@@ -452,6 +454,14 @@ async fn frozen_own_imports_require_exact_output_membership_and_atomic_publicati
         db.execute_unprepared(statement).await.unwrap();
     }
     let operation = admit_import_operation(&store, "own-c", "context-c", "turn-c").await;
+    assert_eq!(
+        store
+            .compaction_replay_projection_owner("ws", "context-c", "turn-c", &context)
+            .await
+            .unwrap(),
+        None,
+        "lineage alone cannot authorize reference reads"
+    );
     assert!(
         store
             .compaction_bind_source_projection(&operation.id, &context)
@@ -462,6 +472,25 @@ async fn frozen_own_imports_require_exact_output_membership_and_atomic_publicati
     db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
         "WITH frozen_root_fixture(run_id,task_id,workspace_id,conversation_thread_id,history_json,created_at) AS (VALUES ('run-c','task','ws','thread',$1,CURRENT_TIMESTAMP)) INSERT INTO task_run_conversation_snapshot(run_id,task_id,workspace_id,conversation_thread_id,history_json,created_at,frozen_manifest_id) SELECT run_id,task_id,workspace_id,conversation_thread_id,history_json,created_at,CASE WHEN history_json IS JSON OBJECT THEN (history_json)::json->>'manifest_id' END FROM frozen_root_fixture",
         [serde_json::to_string(&context).unwrap().into()])).await.unwrap();
+    assert_eq!(
+        store
+            .compaction_replay_projection_owner("ws", "context-c", "turn-c", &context)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("thread")
+    );
+    // The shared copy even has the same digest and message count. Only the
+    // accepted manifest may supply the replay edges for this execution.
+    for (turn, projection) in [("turn-c", &shared), ("other-turn", &context)] {
+        assert_eq!(
+            store
+                .compaction_replay_projection_owner("ws", "context-c", turn, projection)
+                .await
+                .unwrap(),
+            None
+        );
+    }
     assert!(
         store
             .compaction_bind_source_projection(&operation.id, &output)

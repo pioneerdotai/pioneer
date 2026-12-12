@@ -2202,6 +2202,126 @@ mod tests {
         drop(hold);
         (store, h)
     }
+    #[pioneer_postgres_test::postgres_test]
+    async fn bounded_frozen_publication_shares_only_the_exact_prefix_and_retries_safely() {
+        let (store, original) = fixture(true).await;
+        let reference = store
+            .compaction_frozen_history_page("ws", "thread", &original.manifest_id, 0)
+            .await
+            .unwrap();
+        let digest = crate::accepted_import::EMPTY_FROZEN_IMPORT_SHA256;
+        let descriptor = |id: &str, messages: &[FrozenMessageRef]| {
+            let mut identity = Sha256::new();
+            for message in messages {
+                let bytes = serde_json::to_vec(message).unwrap();
+                identity.update((bytes.len() as u64).to_be_bytes());
+                identity.update(bytes);
+            }
+            FrozenHistoryRef {
+                format: 1,
+                manifest_id: id.to_owned(),
+                messages: messages.len() as u64,
+                identity_sha256: hex::encode(identity.finalize()),
+            }
+        };
+        // The fixture only contains historical identities. A new HTML
+        // preview must pass its live source check inside the writer.
+        let mut stale = reference.clone();
+        stale[0].tool_name = Some("html_preview".into());
+        let rejected = descriptor("batch-rejected", &stale);
+        assert!(
+            store
+                .compaction_publish_frozen_suffix("ws", "thread", &rejected, &stale, &[], digest)
+                .await
+                .is_err()
+        );
+        assert!(
+            history::Entity::find_by_id(&rejected.manifest_id)
+                .one(&store.connection)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let base = descriptor("batch-base", &reference);
+        let _base_hold = store
+            .compaction_publish_frozen_suffix("ws", "thread", &base, &reference, &[], digest)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut changed = reference.clone();
+        changed[1].wire_sha256 = "b".repeat(64);
+        let next = descriptor("batch-next", &changed);
+        assert!(
+            store
+                .compaction_publish_frozen_suffix("ws", "thread", &next, &reference, &[], digest)
+                .await
+                .is_err()
+        );
+        let _next_hold = store
+            .compaction_publish_frozen_suffix("ws", "thread", &next, &changed, &[], digest)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store
+                .compaction_frozen_history_page("ws", "thread", &next.manifest_id, 0)
+                .await
+                .unwrap(),
+            changed
+        );
+        assert_eq!(
+            store
+                .compaction_frozen_history_page("ws", "thread", &base.manifest_id, 0)
+                .await
+                .unwrap(),
+            reference
+        );
+        let spans = store
+            .connection
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                r#"SELECT "start","end",source_manifest FROM compaction_frozen_span
+               WHERE manifest_id=$1 AND kind=0 ORDER BY "start""#,
+                [next.manifest_id.clone().into()],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].try_get::<i64>("", "end").unwrap(), 1);
+        assert_ne!(
+            spans[0].try_get::<String>("", "source_manifest").unwrap(),
+            next.manifest_id
+        );
+        assert_eq!(
+            spans[1].try_get::<String>("", "source_manifest").unwrap(),
+            next.manifest_id
+        );
+        assert!(
+            store
+                .compaction_publish_frozen_suffix("ws", "thread", &next, &changed, &[], digest)
+                .await
+                .unwrap()
+                .is_none(),
+            "existing IDs use the resumable writer"
+        );
+        let large = vec![reference[0].clone(); 4 * crate::SOURCE_PAGE_ROWS as usize + 1];
+        let overflow = descriptor("oversized", &large);
+        assert!(
+            store
+                .compaction_publish_frozen_suffix("ws", "thread", &overflow, &large, &[], digest)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            history::Entity::find_by_id(&overflow.manifest_id)
+                .one(&store.connection)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     async fn value(store: &CompactionStore, table: &str, id: &str) -> i64 {
         store
             .connection

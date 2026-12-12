@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 const REPLAY_ITEM_PREFIX: &str = "result-replay:";
-const DISPATCH_ITEM_PREFIX: &str = "thread-page-dispatch:";
+pub const DISPATCH_ITEM_PREFIX: &str = "thread-page-dispatch:";
 const PENDING_REFERENCE: &str = "pending_thread_page_reference";
 const PRESENTATION_KIND: &str = "thread_page_presentation";
 const PRESENTATION_ITEM_PREFIX: &str = "thread-page-presentation:";

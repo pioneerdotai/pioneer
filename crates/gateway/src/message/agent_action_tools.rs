@@ -153,6 +153,27 @@ impl AgentActionRuntimeBinding {
         processor: &MessageProcessor,
         turn_id: &str,
     ) -> anyhow::Result<()> {
+        self.populate_start_options_catalog(processor, turn_id, true)
+            .await
+    }
+
+    /// Adapter setup needs the launch profiles and creation options. Internal
+    /// child targets are enumerated under current authority on explicit access.
+    pub(super) async fn prepare_start_options_catalog(
+        &mut self,
+        processor: &MessageProcessor,
+        turn_id: &str,
+    ) -> anyhow::Result<()> {
+        self.populate_start_options_catalog(processor, turn_id, false)
+            .await
+    }
+
+    async fn populate_start_options_catalog(
+        &mut self,
+        processor: &MessageProcessor,
+        turn_id: &str,
+        include_children: bool,
+    ) -> anyhow::Result<()> {
         let database = processor.crud_store.database_connection();
         let facts = self.adapter.lock().await.persistence_facts();
         let execution = pioneer_crud::load_agent_execution(&database, facts.execution_id.as_str())
@@ -255,48 +276,50 @@ impl AgentActionRuntimeBinding {
         }
         let mut same_capsule_targets = Vec::new();
         let mut lineage_after = None;
-        loop {
-            let page = processor
-                .crud_store
-                .list_task_thread_lineage_by_root_thread_page(
-                    execution.home_root_thread_id.as_str(),
-                    lineage_after.as_deref(),
-                )
-                .await?;
-            let done = page.len() < 200;
-            lineage_after = page.last().map(|edge| edge.child_thread_id.clone());
-            for lineage in page {
-                if lineage.root_thread_id != execution.home_root_thread_id {
-                    continue;
-                }
-                let Some(thread) = processor
+        if include_children {
+            loop {
+                let page = processor
                     .crud_store
-                    .get_thread_model(lineage.child_thread_id.as_str())
-                    .await?
-                else {
-                    continue;
-                };
-                if thread.workspace_id != execution.workspace_id {
-                    continue;
-                }
-                if let Some(read_authority) = read_authority.as_ref()
-                    && processor
-                        .thread_source_readable(read_authority, &thread.id)
+                    .list_task_thread_lineage_by_root_thread_page(
+                        execution.home_root_thread_id.as_str(),
+                        lineage_after.as_deref(),
+                    )
+                    .await?;
+                let done = page.len() < 200;
+                lineage_after = page.last().map(|edge| edge.child_thread_id.clone());
+                for lineage in page {
+                    if lineage.root_thread_id != execution.home_root_thread_id {
+                        continue;
+                    }
+                    let Some(thread) = processor
+                        .crud_store
+                        .get_thread_model(lineage.child_thread_id.as_str())
                         .await?
-                {
-                    target_titles.insert(thread.id.clone(), thread.name.clone());
+                    else {
+                        continue;
+                    };
+                    if thread.workspace_id != execution.workspace_id {
+                        continue;
+                    }
+                    if let Some(read_authority) = read_authority.as_ref()
+                        && processor
+                            .thread_source_readable(read_authority, &thread.id)
+                            .await?
+                    {
+                        target_titles.insert(thread.id.clone(), thread.name.clone());
+                    }
+                    let label = thread
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("Internal collaboration thread")
+                        .to_owned();
+                    same_capsule_targets.push((thread.id, label));
                 }
-                let label = thread
-                    .name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or("Internal collaboration thread")
-                    .to_owned();
-                same_capsule_targets.push((thread.id, label));
-            }
-            if done {
-                break;
+                if done {
+                    break;
+                }
             }
         }
         let allowed_skill_ids = authority
@@ -3163,7 +3186,7 @@ pub(crate) async fn register_prepared_root_agent_action_binding(
         .map_err(|error| anyhow::anyhow!("failed to bind root Agent tools: {error:?}"))?;
     let mut binding = AgentActionRuntimeBinding::new(adapter, options, capabilities);
     binding
-        .refresh_start_options_catalog(processor, context.turn_id.as_str())
+        .prepare_start_options_catalog(processor, context.turn_id.as_str())
         .await?;
     processor
         .register_agent_action_binding(context.turn_id.clone(), binding)

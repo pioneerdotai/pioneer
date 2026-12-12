@@ -192,9 +192,8 @@ async fn frozen_restore_rejects_missing_authoritative_revisions_without_repair()
         .await
         .unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("selected history source disappeared")
+        error.is::<pioneer_crud::compaction::HistoryPreparationChanged>(),
+        "missing authoritative revisions must invalidate the preparation: {error:#}"
     );
     assert!(
         observer.writes().is_empty(),
@@ -281,18 +280,23 @@ async fn frozen_precheck_keeps_exact_reads_and_fallback_rejects_stale_sources() 
         };
         let (result, ()) = tokio::join!(restore, mutate);
         let error = result.expect_err(change);
-        assert!(
-            error
-                .to_string()
-                .contains("selected history source disappeared"),
-            "{change}: {error:#}"
-        );
-        // One snapshot reads the group after the pause. A stale replay still
-        // requires its own exact dependency read.
-        assert_eq!(
-            take_reads(&observer, PostgresReadClass::Maintenance),
-            if change == "replay" { 2 } else { 1 }
-        );
+        if change == "replay" {
+            // The replay is a separate exact dependency, outside the canonical batch.
+            assert!(
+                error
+                    .to_string()
+                    .contains("selected history source disappeared"),
+                "{change}: {error:#}"
+            );
+        } else {
+            // A failed batch is classified as stale only after rechecking its revisions.
+            assert!(
+                error.is::<pioneer_crud::compaction::HistoryPreparationChanged>(),
+                "{change}: {error:#}"
+            );
+        }
+        // One grouped read followed by either the revision probe or the replay read.
+        assert_eq!(take_reads(&observer, PostgresReadClass::Maintenance), 2);
         assert!(observer.writes().is_empty());
         // A subsequent restore also rejects the changed authoritative revision.
         assert!(

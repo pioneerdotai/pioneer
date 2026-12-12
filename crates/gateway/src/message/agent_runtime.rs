@@ -742,6 +742,13 @@ fn classify_legacy_turn_failure(_error_message: &str) -> TurnFailureRecoveryKind
     TurnFailureRecoveryKind::RuntimeFailure
 }
 
+/// Bootstrap projects the shared messages for the provider. A continuation
+/// stores a child-relative manifest and may only reuse validated graph metadata.
+pub(super) enum TaskHistorySeed {
+    Bootstrap((String, crate::compaction::frozen::PreparedHistory)),
+    Continuation((String, crate::compaction::frozen::PreparedHistory)),
+}
+
 impl MessageProcessor {
     async fn close_latest_active_execution_window_for_terminal_turn(
         &self,
@@ -1422,8 +1429,16 @@ impl MessageProcessor {
         turn: &str,
         excluded_turn: Option<&str>,
     ) -> Result<crate::compaction::frozen::PreparedHistory> {
-        self.capture_context_basis_prepared(store, workspace, thread, turn, excluded_turn, false)
-            .await
+        self.capture_context_basis_prepared(
+            store,
+            workspace,
+            thread,
+            turn,
+            excluded_turn,
+            false,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn capture_running_context_basis_prepared(
@@ -1434,11 +1449,19 @@ impl MessageProcessor {
         turn: &str,
         excluded_turn: Option<&str>,
     ) -> Result<crate::compaction::frozen::PreparedHistory> {
-        self.capture_context_basis_prepared(store, workspace, thread, turn, excluded_turn, true)
-            .await
+        self.capture_context_basis_prepared(
+            store,
+            workspace,
+            thread,
+            turn,
+            excluded_turn,
+            true,
+            None,
+        )
+        .await
     }
 
-    async fn capture_context_basis_prepared(
+    pub(super) async fn capture_context_basis_prepared(
         &self,
         store: &pioneer_crud::CrudStore,
         workspace: &str,
@@ -1446,7 +1469,10 @@ impl MessageProcessor {
         turn: &str,
         excluded_turn: Option<&str>,
         reuse_runtime: bool,
+        task_history: Option<TaskHistorySeed>,
     ) -> Result<crate::compaction::frozen::PreparedHistory> {
+        let read_authority =
+            pioneer_crud::task_read_authority_revision(&store.database_connection(), false).await?;
         let authority =
             crate::authorization::ExecutionAuthorizationContext::load_for_turn(store, turn).await?;
         anyhow::ensure!(
@@ -1472,6 +1498,31 @@ impl MessageProcessor {
             )
             .await;
         }
+        if let Some(seed) = task_history {
+            let continuation = matches!(&seed, TaskHistorySeed::Continuation(_));
+            let (run, mut prepared) = match seed {
+                TaskHistorySeed::Bootstrap(history) | TaskHistorySeed::Continuation(history) => {
+                    history
+                }
+            };
+            let messages = std::mem::take(&mut prepared.messages);
+            if let Some(shared) = crate::compaction::frozen::reuse_task_preparation(
+                store, workspace, thread, turn, &run, &messages, prepared,
+            )
+            .await?
+            {
+                if continuation {
+                    let graphs = shared.checkpoint_graphs;
+                    // Reconstruct the child's references and imports with the original code.
+                    // Carry only the metadata that was validated during this same preparation.
+                    return crate::compaction::frozen::prepare_accepted_task_basis_prepared_seeded(
+                        store, workspace, thread, turn, None, graphs,
+                    )
+                    .await;
+                }
+                return Ok(shared);
+            }
+        }
         if reuse_runtime
             && let Some(prepared) = crate::compaction::frozen::prepare_task_history_for_execution(
                 store, workspace, thread, turn,
@@ -1480,16 +1531,26 @@ impl MessageProcessor {
         {
             return Ok(prepared);
         }
-        self.capture_authorized_task_basis_prepared(
-            store,
-            current.principal(),
-            workspace,
-            thread,
-            Some(turn),
-            excluded_turn,
-            None,
-        )
-        .await
+        let prepared = self
+            .capture_authorized_task_basis_prepared(
+                store,
+                current.principal(),
+                workspace,
+                thread,
+                Some(turn),
+                excluded_turn,
+                None,
+            )
+            .await?;
+        anyhow::ensure!(
+            prepared.publication.authority == Some(read_authority)
+                && u64::try_from(read_authority.policy_generation)?
+                    == current.validated_policy_generation(),
+            pioneer_crud::compaction::HistoryPreparationChanged(
+                "authority changed during history capture"
+            )
+        );
+        Ok(prepared)
     }
 
     async fn initial_stop_handoff_is_current(

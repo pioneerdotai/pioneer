@@ -219,34 +219,63 @@ pub async fn read_import(
     id: &str,
     after: i64,
 ) -> Result<Option<import::Model>> {
-    let size = import::Entity::find()
+    Ok(read_import_page(db, id, after, 1).await?.pop())
+}
+
+pub(super) async fn read_import_page(
+    db: &impl ConnectionTrait,
+    id: &str,
+    after: i64,
+    limit: u64,
+) -> Result<Vec<import::Model>> {
+    ensure!(
+        (1..=32).contains(&limit),
+        "invalid permanent import page limit"
+    );
+    let sizes = import::Entity::find()
         .select_only()
         .columns([import::Column::ImportOrdinal, import::Column::Bytes])
         .filter(import::Column::CheckpointId.eq(id))
         .filter(import::Column::ImportOrdinal.gt(after))
         .order_by_asc(import::Column::ImportOrdinal)
+        .limit(limit)
         .into_tuple::<(i64, i64)>()
-        .one(db)
+        .all(db)
         .await?;
-    let Some((ordinal, bytes)) = size else {
-        return Ok(None);
-    };
-    ensure!(
-        (0..=FROZEN_IMPORT_PAGE_BYTES as i64).contains(&bytes),
-        "invalid permanent import size"
-    );
-    let row = import::Entity::find()
+    if sizes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut remaining = FROZEN_IMPORT_PAGE_BYTES as i64;
+    let mut selection = Condition::any();
+    let mut count = 0;
+    for (ordinal, bytes) in sizes {
+        ensure!(
+            (0..=FROZEN_IMPORT_PAGE_BYTES as i64).contains(&bytes),
+            "invalid permanent import size"
+        );
+        if bytes > remaining {
+            break;
+        }
+        remaining -= bytes;
+        selection = selection.add(
+            import::Column::ImportOrdinal
+                .eq(ordinal)
+                .and(import::Column::Bytes.eq(bytes)),
+        );
+        count += 1;
+    }
+    let rows = import::Entity::find()
         .filter(import::Column::CheckpointId.eq(id))
-        .filter(import::Column::ImportOrdinal.eq(ordinal))
-        .filter(import::Column::Bytes.eq(bytes))
-        .filter(import_payload_size().eq(bytes))
-        .one(db)
+        .filter(selection)
+        .filter(import_payload_size().eq(Expr::col(import::Column::Bytes)))
+        .order_by_asc(import::Column::ImportOrdinal)
+        .all(db)
         .await?;
     ensure!(
-        row.is_some(),
+        rows.len() == count,
         "permanent import readback missing or inconsistent"
     );
-    Ok(row)
+    Ok(rows)
 }
 
 #[derive(Default)]

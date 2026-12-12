@@ -898,11 +898,16 @@ async fn accepted_imports_require_the_bound_ready_manifest_and_exact_metadata() 
     .await;
 }
 
-async fn install_projection(db: &PostgresDatabase, manifest: &str, message_json: &str) {
+async fn install_projection(
+    db: &PostgresDatabase,
+    owner: &str,
+    manifest: &str,
+    message_json: &str,
+) {
     db.execute_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "INSERT INTO compaction_frozen_history(id,workspace_id,owner_thread,identity_sha256,message_count,next_ordinal,import_count,imports_sha256,next_import,ready) VALUES ($1,'ws','root-thread','identity',1,1,0,'imports',0,1)",
-        [manifest.into()],
+        "INSERT INTO compaction_frozen_history(id,workspace_id,owner_thread,identity_sha256,message_count,next_ordinal,import_count,imports_sha256,next_import,ready) VALUES ($1,'ws',$2,'identity',1,1,0,'imports',0,1)",
+        [manifest.into(), owner.into()],
     ))
     .await
     .unwrap();
@@ -920,6 +925,54 @@ async fn install_projection(db: &PostgresDatabase, manifest: &str, message_json:
     ))
     .await
     .unwrap();
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn shared_parent_manifest_inherits_local_sources_only_in_the_child_working_context() {
+    let f = fixture().await;
+    let db = f.db();
+    let [_, _, event, input, _, _] = source_cases();
+    let reference = serde_json::json!({
+        "inherited": false, "complete": true, "protected_input": false,
+        "source_thread": event.thread, "unit_id": "parent-answer",
+        "sources": [{"scope": event.scope, "id": event.id, "version": event.version}],
+        "wire_sha256": "a".repeat(64),
+        "replay_source": null, "tool_call_id": null, "tool_name": null
+    });
+    // The same reference is local in its immutable parent manifest and
+    // inherited when the child compacts its accepted working context.
+    install_projection(&db, event.thread, "parent-basis", &reference.to_string()).await;
+    set_manifest(&db, &event, false).await;
+    assert_manifest_current(
+        &db,
+        "manifest-operation",
+        false,
+        "parent work is not child output",
+    )
+    .await;
+    db.execute_unprepared(
+        r#"UPDATE compaction_operation SET snapshot='{"plan":{"coverage_domain":"working_context"},"source_epochs":{"root-thread":0,"source-thread":0}}' WHERE id='manifest-operation'"#,
+    ).await.unwrap();
+    assert_manifest_current(
+        &db,
+        "manifest-operation",
+        true,
+        "exact accepted parent event",
+    )
+    .await;
+    set_manifest(&db, &input, false).await;
+    assert_manifest_current(
+        &db,
+        "manifest-operation",
+        false,
+        "other input of the same parent turn",
+    )
+    .await;
+    set_manifest(&db, &event, false).await;
+    db.execute_unprepared(
+        r#"UPDATE compaction_operation SET snapshot='{"plan":{"coverage_domain":"working_context"},"source_epochs":{"root-thread":0}}' WHERE id='manifest-operation'"#,
+    ).await.unwrap();
+    assert_manifest_current(&db, "manifest-operation", false, "missing parent epoch").await;
 }
 
 #[pioneer_postgres_test::postgres_test]
@@ -954,7 +1007,13 @@ async fn inherited_input_alias_admits_only_exact_historical_checkpoint_coverage(
         .unwrap()
         .validate()
         .unwrap();
-    install_projection(&db, "input-alias-basis", &reference.to_string()).await;
+    install_projection(
+        &db,
+        "root-thread",
+        "input-alias-basis",
+        &reference.to_string(),
+    )
+    .await;
     assert_manifest_current(
         &db,
         "manifest-operation",
@@ -1231,7 +1290,7 @@ async fn inherited_checkpoint_basis_is_an_atomic_accepted_reference() {
         "sources": [{"scope":"checkpoint:basis-owner","id":"basis-root","version":"basis-version"}]
     })
     .to_string();
-    install_projection(&db, "basis-manifest", &reference).await;
+    install_projection(&db, "root-thread", "basis-manifest", &reference).await;
     for sql in [
         "INSERT INTO compaction_frozen_history(id,workspace_id,owner_thread,identity_sha256,message_count,next_ordinal,import_count,imports_sha256,next_import,ready) VALUES ('empty-basis-manifest','ws','root-thread','identity',1,1,0,'imports',0,1)",
         "INSERT INTO compaction_frozen_message_data(manifest_id,ordinal,reference_json,bytes) VALUES ('empty-basis-manifest',0,'{}',2)",
@@ -1497,7 +1556,7 @@ async fn checkpoint_basis_does_not_grant_direct_access_to_historical_raw_leaves(
         }]
     })
     .to_string();
-    install_projection(&db, "basis-only-manifest", &reference).await;
+    install_projection(&db, "root-thread", "basis-only-manifest", &reference).await;
 
     assert_manifest_current(
         &db,
@@ -1910,7 +1969,7 @@ FROM generate_series($1::bigint,$2::bigint) AS value"#,
         .to_string()
     };
     let within = reference(65534);
-    install_projection(&db, "basis-coverage-boundary", &within).await;
+    install_projection(&db, "root-thread", "basis-coverage-boundary", &within).await;
     assert_manifest_current(
         &db,
         "manifest-operation",

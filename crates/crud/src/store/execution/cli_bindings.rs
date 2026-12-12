@@ -187,6 +187,38 @@ impl CrudStore {
             .await
     }
 
+    pub async fn refresh_cli_start_history(
+        &self,
+        prior: &CliRuntimeTurnBindingRecord,
+        mapping: String,
+        descriptor: &str,
+        proof: &pioneer_crud_compaction::HistoryPublication,
+    ) -> Result<()> {
+        let binding = NewCliRuntimeTurnBinding {
+            turn_id: prior.turn_id.clone(),
+            thread_id: prior.thread_id.clone(),
+            continuation_thread_id: prior.continuation_thread_id.clone(),
+            workspace_id: prior.workspace_id.clone(),
+            runtime_id: prior.runtime_id.clone(),
+            runtime_kind: prior.runtime_kind.clone(),
+            native_thread_id: prior.native_thread_id.clone(),
+            native_turn_id: prior.native_turn_id.clone(),
+            request_id: prior.request_id.clone(),
+            status: prior.status.clone(),
+            model: prior.model.clone(),
+            cwd: prior.cwd.clone(),
+            sandbox_json: prior.sandbox_json.clone(),
+            approval_policy: prior.approval_policy.clone(),
+            input_mapping_json: mapping,
+            created_at: prior.created_at,
+            updated_at: chrono::Utc::now().fixed_offset(),
+        };
+        self.compaction_store()
+            .write_cli_turn_binding(binding, Some((prior, descriptor, proof)))
+            .await?;
+        Ok(())
+    }
+
     pub async fn get_cli_runtime_turn_binding(
         &self,
         turn_id: &str,

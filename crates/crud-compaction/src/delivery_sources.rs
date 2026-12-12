@@ -129,7 +129,7 @@ LEFT JOIN task_result_candidate c
     ON c.id=b.candidate_id AND c.task_run_turn_id=s.task_run_turn_id
    AND c.task_id=s.task_id AND c.run_id=s.run_id
    AND c.thread_id=s.source_thread AND c.turn_id=s.source_turn
-ORDER BY q.sequence
+ORDER BY q.turn_id COLLATE "C",q.sequence
 "#
     )
 }
@@ -193,6 +193,63 @@ pub async fn delivery_events(
     ))
     .all(db)
     .await
+}
+
+/// The caller has already selected delivery turns. Seek a bounded page of
+/// acknowledgements (or cold candidates) across these turns in canonical key
+/// order. Reuse the exact same queue, candidate and source joins as discovery.
+pub async fn selected_delivery_events(
+    db: &impl ConnectionTrait,
+    workspace: &str,
+    thread: &str,
+    turns: &[&str],
+    after: Option<(&str, i64)>,
+    fence: &crate::history_fence::HistoryReadFence,
+) -> anyhow::Result<Vec<DeliveredOutputRow>> {
+    let prefix = pioneer_protocol::task_delivery_result_item_id("");
+    let event_type = pioneer_protocol::constants::events::ITEM_COMPLETED;
+    // SeaQuery cannot express these correlated JSON input rows with
+    // per-turn OFFSET 0 barriers. Seek by the foreign key before sorting.
+    let sql = r#"WITH quantum AS MATERIALIZED (
+        SELECT e.id,e.turn_id,e.thread_id,e.sequence,e.event_type,r.revision AS selected_revision,
+               r.capture_order AS selected_order
+        FROM json_array_elements_text($1::text::json) ids(id)
+        JOIN turn t ON t.id=ids.id AND t.thread_id=$2
+        JOIN thread th ON th.id=t.thread_id AND th.workspace_id=$3
+        CROSS JOIN LATERAL (SELECT id,turn_id,thread_id,sequence,event_type,created_at FROM turn_event
+        WHERE turn_id=t.id COLLATE "default" AND event_type=$11 OFFSET 0) e
+        CROSS JOIN LATERAL (SELECT source_id,turn_id,present,revision,capture_order,projection_revision,item_id FROM compaction_event_revision WHERE source_id=e.id LIMIT 1) r
+        WHERE e.thread_id=t.thread_id AND r.turn_id=t.id AND r.present=1 AND t.id<=$4 AND NOT EXISTS (SELECT 1 FROM compaction_turn_creation c
+            WHERE c.turn_id=t.id COLLATE "default" AND c.sequence>$5)
+          AND ($6::timestamptz IS NULL OR (t.created_at<$6 AND e.created_at<$6))
+          AND r.capture_order<=$7 AND e.event_type=$11
+          AND (r.projection_revision IS DISTINCT FROM r.revision OR starts_with(r.item_id,$10))
+          AND ($8::text IS NULL OR (t.id COLLATE "C",e.sequence)>($8::text COLLATE "C",$9))
+        ORDER BY t.id COLLATE "C",e.sequence LIMIT 127
+    )"#
+    .to_owned()
+        + &delivery_bindings_sql(9);
+    let mut values = vec![
+        serde_json::to_string(turns)?.into(),
+        thread.into(),
+        workspace.into(),
+        fence.turn_id.as_str().into(),
+        fence.turn_order.into(),
+        fence.before.into(),
+        fence.event_order.into(),
+        after.map(|(id, _)| id.to_owned()).into(),
+        after.map(|(_, sequence)| sequence).into(),
+    ];
+    values.extend(delivery_binding_values(workspace, &prefix, event_type));
+    Ok(
+        DeliveredOutputRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            sql,
+            values,
+        ))
+        .all(db)
+        .await?,
+    )
 }
 
 pub async fn recheck_delivery_events(

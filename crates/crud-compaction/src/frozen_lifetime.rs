@@ -52,6 +52,10 @@ pub struct FrozenReadHold {
     manifest: String,
 }
 impl FrozenReadHold {
+    pub fn manifest_id(&self) -> &str {
+        &self.manifest
+    }
+
     pub fn register(readers: &ReaderCounts, manifest: &str) -> Self {
         readers
             .lock()

@@ -2369,7 +2369,7 @@ impl TaskAgentExecutor {
         // Composer already carries its complete input. Prepare its history only
         // after the child Turn exists, so failures and cancellation belong to it.
         // Other Task policies may need history to construct their synthetic input.
-        let frozen_conversation_scope = if composer_launch.is_some() {
+        let mut frozen_conversation_scope = if composer_launch.is_some() {
             None
         } else {
             Some(
@@ -2395,7 +2395,7 @@ impl TaskAgentExecutor {
         };
         let frozen_parent_history = frozen_conversation_scope
             .as_ref()
-            .map(|(_, history)| history.as_slice());
+            .map(|(_, history, _)| history.as_slice());
 
         let child_input = if let Some(launch) = composer_launch.as_ref() {
             launch.input.clone()
@@ -2835,7 +2835,7 @@ impl TaskAgentExecutor {
                 let context_thread_id = parent.parent_thread_id.clone();
                 let task_run_id = run.id.clone();
                 let execution_id = execution.id.clone();
-                let accepted_snapshot_exists = frozen_conversation_scope.is_some();
+                let accepted_scope = frozen_conversation_scope.take();
                 let history_task = (*task).clone();
                 let history_agent_spec = agent_spec.clone();
                 let history_run = (*run).clone();
@@ -2849,8 +2849,9 @@ impl TaskAgentExecutor {
                     prepare_processor.completed_history_preparation_barrier.wait_if_armed(
                         "__task_cli_before_history__", &prepare_processor.cli_history_shutdown,
                     ).await;
-                    if !accepted_snapshot_exists {
-                        load_task_execution_conversation_scope(
+                    let (_, history, prepared) = match accepted_scope {
+                        Some(scope) => scope,
+                        None => load_task_execution_conversation_scope(
                             &prepare_processor,
                             &history_task,
                             &history_agent_spec,
@@ -2864,8 +2865,9 @@ impl TaskAgentExecutor {
                         )
                         .await
                         .map_err(task_history_start_failure)
-                        .context("failed to accept Task conversation history")?;
-                    }
+                        .context("failed to accept Task conversation history")?,
+                    };
+                    let prepared = prepared.map(|mut p| { p.messages = history; p });
                     let mut cli_params = TurnStartParams {
                         input: child_input,
                         model: Some(effective_model.model),
@@ -2895,6 +2897,7 @@ impl TaskAgentExecutor {
                             action_author,
                             turn_response,
                             Some(turn_outcome),
+                            prepared,
                         )
                         .await?;
                     Ok(prepared)
@@ -3183,88 +3186,71 @@ impl TaskAgentExecutor {
             )
             .await?;
         }
-        let resolved_artifacts = close_admitted_task_turn_on_error(
-            processor,
-            child_thread_id.as_str(),
-            child_turn_id.as_str(),
-            processor
+        let artifacts = async {
+            let resolved = processor
                 .resolve_provider_artifact_inputs(
                     task.workspace_id.as_str(),
                     turn_outcome.materialization.input.as_slice(),
                 )
                 .await
-                .context("failed to resolve hidden task artifact input for provider"),
-        )
-        .await?;
-        let runtime_environment = close_admitted_task_turn_on_error(
-            processor,
-            child_thread_id.as_str(),
-            child_turn_id.as_str(),
-            processor
+                .context("failed to resolve hidden task artifact input for provider")?;
+            let environment = processor
                 .create_artifact_output_environment(
                     task.workspace_id.as_str(),
                     child_thread_id.as_str(),
                     child_turn_id.as_str(),
                 )
                 .await
-                .context("failed to prepare hidden task artifact output directory"),
-        )
-        .await?
-        .into_iter()
-        .collect();
-        let (hook_runtime_context, history) = close_admitted_task_turn_on_error(
-            processor,
-            child_thread_id.as_str(),
-            child_turn_id.as_str(),
+                .context("failed to prepare hidden task artifact output directory")?;
+            Ok((resolved, environment.into_iter().collect()))
+        };
+        let conversation = async {
+            if let Some(scope) = frozen_conversation_scope {
+                return Ok(scope);
+            }
             load_task_execution_conversation_scope(
+                processor, task, agent_spec, run, parent, child_runtime.task_run_turn.kind,
+                &child_thread_id, &child_turn_id, &thread_outcome.started_notification.thread.model,
+                &thread_outcome.started_notification.thread.model_provider,
+            ).await
+        };
+        let ((resolved_artifacts, runtime_environment), (hook_runtime_context, history, fresh)) =
+            close_admitted_task_turn_on_error(
                 processor,
-                task,
-                agent_spec,
-                run,
-                parent,
-                child_runtime.task_run_turn.kind,
                 child_thread_id.as_str(),
                 child_turn_id.as_str(),
-                thread_outcome.started_notification.thread.model.as_str(),
-                thread_outcome
-                    .started_notification
-                    .thread
-                    .model_provider
-                    .as_str(),
+                tokio::try_join!(artifacts, conversation),
             )
-            .await,
-        )
-        .await?;
-        if let Err(error) = processor
-            .persist_turn_runtime_snapshot_with_optional_agent_overlay(
-                child_thread_id.as_str(),
-                task.workspace_id.as_str(),
-                child_turn_id.as_str(),
-                child_mode,
-                &hook_runtime_context,
+            .await?;
+        let mut shared = match fresh {
+            Some(prepared) => close_admitted_task_turn_on_error(
+                processor, &child_thread_id, &child_turn_id,
+                crate::compaction::frozen::reuse_task_preparation(
+                    processor.crud_store.as_ref(), &task.workspace_id, &child_thread_id, &child_turn_id,
+                    &run.id, &history, prepared,
+                ).await,
+            ).await?,
+            None => None,
+        };
+        loop {
+            match processor.persist_turn_runtime_snapshot_with_optional_agent_overlay(
+                &child_thread_id, &task.workspace_id, &child_turn_id, child_mode, &hook_runtime_context,
                 &thread_outcome.started_notification.thread.model,
                 &thread_outcome.started_notification.thread.model_provider,
-                reasoning_effort.as_deref(),
-                &workspace_skill_policies,
-                turn_outcome.materialization.input.as_slice(),
-                turn_outcome.materialization.capabilities.as_slice(),
-                resolved_artifacts.as_slice(),
-                &runtime_environment,
-                history.as_slice(),
-                &mut agent_skill_overlay,
-                None,
-            )
-            .await
-        {
-            report_or_block_task_turn_failure(
-                processor,
-                child_thread_id,
-                child_turn_id,
-                TurnFailureRecoveryKind::TaskDispatch,
-                format!("failed to persist child task turn runtime snapshot: {error:#}"),
-            )
-            .await;
-            return Ok(TaskExecutorStartOutcome::Started);
+                reasoning_effort.as_deref(), &workspace_skill_policies,
+                &turn_outcome.materialization.input, &turn_outcome.materialization.capabilities,
+                &resolved_artifacts, &runtime_environment, &history, &mut agent_skill_overlay, shared.as_ref(),
+            ).await {
+                Ok(()) => break,
+                Err(error) if error.is::<pioneer_crud::compaction::HistoryPreparationChanged>() && shared.take().is_some() => continue,
+                Err(error) => {
+                    report_or_block_task_turn_failure(
+                        processor, child_thread_id, child_turn_id, TurnFailureRecoveryKind::TaskDispatch,
+                        format!("failed to persist child task turn runtime snapshot: {error:#}"),
+                    ).await;
+                    return Ok(TaskExecutorStartOutcome::Started);
+                }
+            }
         }
         let runtime_permission_profile = turn_permission_profile;
         let _plugin_launch = processor.acquire_task_plugin_launch_guards(task, child_turn_id.as_str()).await?;
@@ -3754,7 +3740,7 @@ impl TaskAgentExecutor {
                 &child_permission_profile,
                 frozen_conversation_scope
                     .as_ref()
-                    .map(|(_, history)| history.as_slice()),
+                    .map(|(_, history, _)| history.as_slice()),
             )
             .await?,
             agent_spec,
@@ -3904,6 +3890,7 @@ impl TaskAgentExecutor {
                         execution_id,
                         action_author,
                         turn_response,
+                        None,
                         None,
                     )
                     .await
@@ -4429,7 +4416,7 @@ impl TaskAgentExecutor {
             load_execution_checkpoint_context_for_turn(processor, child_turn_id.as_str()).await,
         )
         .await?;
-        let (hook_runtime_context, history) = close_admitted_task_turn_on_error(
+        let (hook_runtime_context, history, _) = close_admitted_task_turn_on_error(
             processor,
             child_thread_id.as_str(),
             child_turn_id.as_str(),
@@ -6632,7 +6619,7 @@ impl TaskAgentExecutor {
                         candidate_capabilities,
                     );
                 catalog_binding
-                    .refresh_start_options_catalog(processor, candidate.turn_id.as_str())
+                    .prepare_start_options_catalog(processor, candidate.turn_id.as_str())
                     .await
                     .context("failed to project reviewer launch catalog")?;
                 let nickname = reviewer_spec
@@ -7032,6 +7019,7 @@ impl TaskAgentExecutor {
                     action_author,
                     turn_response.clone(),
                     None,
+                    None,
                 )
                 .await
                 .context("failed to prepare reviewer CLI runtime turn")?;
@@ -7289,7 +7277,7 @@ impl TaskAgentExecutor {
         .await?
         .into_iter()
         .collect();
-        let (hook_runtime_context, history) = close_admitted_task_turn_on_error(
+        let (hook_runtime_context, history, _) = close_admitted_task_turn_on_error(
             processor,
             task_run_turn.thread_id.as_str(),
             task_run_turn.turn_id.as_str(),
@@ -8464,212 +8452,246 @@ async fn load_task_execution_conversation_scope(
 ) -> Result<(
     AgentTurnHookRuntimeContext,
     Vec<pioneer_provider::ChatMessage>,
+    Option<crate::compaction::frozen::PreparedHistory>,
 )> {
-    let (hook_context, mut history) = scope_current_stage(Stage::TaskHistory, async {
-        let history_store = ordinary_history_store(processor.crud_store.as_ref());
-        // The Task transition itself retains its narrow Critical writes. History
-        // preparation may register legacy metadata, so give that entire operation
-        // the normal class of its caller rather than inheriting Critical writes.
-        // A Composer snapshot is the next user's root history consumer. Share
-        // priority with root preparation before accepting that immutable input.
-        let history_cancellation = tokio_util::sync::CancellationToken::new();
-        let _conversation_lease = processor
-            .acquire_composer_history_priority(
-                &history_store,
-                &task.workspace_id,
-                execution_thread_id,
-                execution_turn_id,
-                &history_cancellation,
-            )
-            .await?;
+    let prepare = || {
+        scope_current_stage(Stage::TaskHistory, async {
+            let history_store = ordinary_history_store(processor.crud_store.as_ref());
+            // The Task transition itself retains its narrow Critical writes. History
+            // preparation may register legacy metadata, so give that entire operation
+            // the normal class of its caller rather than inheriting Critical writes.
+            // A Composer snapshot is the next user's root history consumer. Share
+            // priority with root preparation before accepting that immutable input.
+            let history_cancellation = tokio_util::sync::CancellationToken::new();
+            let _conversation_lease = processor
+                .acquire_composer_history_priority(
+                    &history_store,
+                    &task.workspace_id,
+                    execution_thread_id,
+                    execution_turn_id,
+                    &history_cancellation,
+                )
+                .await?;
 
-        if let Some(snapshot) = processor
-            .crud_store
-            .get_turn_runtime_snapshot(execution_turn_id)
-            .await?
-        {
-            if snapshot.workspace_id != task.workspace_id
-                || snapshot.thread_id != execution_thread_id
+            if let Some(snapshot) = processor
+                .crud_store
+                .get_turn_runtime_snapshot(execution_turn_id)
+                .await?
             {
-                bail!(
-                    "task child runtime snapshot identity mismatch for turn `{execution_turn_id}`"
-                );
-            }
-            let (mut context, projection) =
+                if snapshot.workspace_id != task.workspace_id
+                    || snapshot.thread_id != execution_thread_id
+                {
+                    bail!(
+                        "task child runtime snapshot identity mismatch for turn `{execution_turn_id}`"
+                    );
+                }
+                let (mut context, projection) =
                 crate::turn_runtime_snapshot::restored_conversation_scope_projection_from_snapshot(
                     &history_store,
                     &snapshot,
                 )
                 .await
                 .context("failed to restore frozen Task conversation scope")?;
-            context =
-                task_cache_routing_context(&history_store, task, &parent.parent_thread_id, context)
-                    .await?;
-            return Ok((context, projection.messages));
-        }
-        let expected_hook_context = task_cache_routing_context(
-            &history_store,
-            task,
-            &parent.parent_thread_id,
-            task_hook_runtime_context(task, parent, task_run_turn_kind),
-        )
-        .await?;
-        let source_turn_id = task
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.composer_work.as_ref())
-            .map(|composer_work| composer_work.launch.turn_id.as_str())
-            .or(task.created_by_turn_id.as_deref());
-        if let Some(snapshot) = processor
-            .crud_store
-            .get_task_run_conversation_snapshot(run.id.as_str())
-            .await?
-        {
-            #[cfg(test)]
-            if run.retry_of_run_id.is_none()
-                && let Some(error) = processor
-                    .task_history_preparation_failure
-                    .lock()
-                    .unwrap()
-                    .take()
-            {
-                return Err(error).context("failed to restore accepted Task conversation sources");
-            }
-            let projection = restore_task_run_conversation_snapshot(
-                &history_store,
-                &snapshot,
-                task,
-                parent,
-                source_turn_id,
-                execution_thread_id,
-            )
-            .await?;
-            return Ok((expected_hook_context, projection.messages));
-        }
-        if let Some(retry_of_run_id) = run.retry_of_run_id.as_deref()
-            && let Some(snapshot) = processor
-                .crud_store
-                .get_task_run_conversation_snapshot(retry_of_run_id)
-                .await?
-        {
-            let _retry_hold = crate::compaction::frozen::acquire_history_json(
-                &history_store,
-                &snapshot.workspace_id,
-                &snapshot.history_json,
-            )
-            .await?;
-            restore_task_run_conversation_snapshot(
-                &history_store,
-                &snapshot,
-                task,
-                parent,
-                source_turn_id,
-                execution_thread_id,
-            )
-            .await?;
-            let persisted = processor
-                .crud_store
-                .insert_task_run_conversation_snapshot_if_absent(
-                    pioneer_crud::NewTaskRunConversationSnapshot {
-                        run_id: run.id.clone(),
-                        task_id: task.id.clone(),
-                        workspace_id: task.workspace_id.clone(),
-                        conversation_thread_id: parent.parent_thread_id.clone(),
-                        source_turn_id: source_turn_id.map(str::to_owned),
-                        // Retain the accepted snapshot descriptor verbatim across
-                        // retries; materialization must never create a new history.
-                        history_json: snapshot.history_json.clone(),
-                        created_at: chrono::Utc::now().fixed_offset(),
-                    },
+                context = task_cache_routing_context(
+                    &history_store,
+                    task,
+                    &parent.parent_thread_id,
+                    context,
                 )
                 .await?;
-            let projection = restore_task_run_conversation_snapshot(
+                return Ok((context, projection.messages, None));
+            }
+            let expected_hook_context = task_cache_routing_context(
                 &history_store,
-                &persisted,
                 task,
-                parent,
-                source_turn_id,
-                execution_thread_id,
+                &parent.parent_thread_id,
+                task_hook_runtime_context(task, parent, task_run_turn_kind),
             )
             .await?;
-            return Ok((expected_hook_context, projection.messages));
-        }
-        let composer = task
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.composer_work.as_ref());
-        let default_policy = crate::compaction::frozen::default_task_context_policy();
-        // First execution prepares the context, including Composer launches. Resolve
-        // the current actor from durable Task admission; a delivery receipt alone
-        // grants no access to child originals. Accepted retry snapshots above stay fixed.
-        let admission = processor
-            .crud_store
-            .get_task_execution_admission(task.id.as_str())
-            .await?
-            .ok_or_else(|| {
-                anyhow::anyhow!("Task has no execution admission for context capture")
-            })?;
-        let authority =
-            crate::authorization::ExecutionAuthorizationContext::load_for_task_admission(
-                &history_store,
-                &admission,
+            let source_turn_id = task
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.composer_work.as_ref())
+                .map(|composer_work| composer_work.launch.turn_id.as_str())
+                .or(task.created_by_turn_id.as_deref());
+            if let Some(snapshot) = processor
+                .crud_store
+                .get_task_run_conversation_snapshot(run.id.as_str())
+                .await?
+            {
+                #[cfg(test)]
+                if run.retry_of_run_id.is_none()
+                    && let Some(error) = processor
+                        .task_history_preparation_failure
+                        .lock()
+                        .unwrap()
+                        .take()
+                {
+                    return Err(error)
+                        .context("failed to restore accepted Task conversation sources");
+                }
+                let projection = restore_task_run_conversation_snapshot(
+                    &history_store,
+                    &snapshot,
+                    task,
+                    parent,
+                    source_turn_id,
+                    execution_thread_id,
+                )
+                .await?;
+                return Ok((expected_hook_context, projection.messages, None));
+            }
+            if let Some(retry_of_run_id) = run.retry_of_run_id.as_deref()
+                && let Some(snapshot) = processor
+                    .crud_store
+                    .get_task_run_conversation_snapshot(retry_of_run_id)
+                    .await?
+            {
+                let _retry_hold = crate::compaction::frozen::acquire_history_json(
+                    &history_store,
+                    &snapshot.workspace_id,
+                    &snapshot.history_json,
+                )
+                .await?;
+                restore_task_run_conversation_snapshot(
+                    &history_store,
+                    &snapshot,
+                    task,
+                    parent,
+                    source_turn_id,
+                    execution_thread_id,
+                )
+                .await?;
+                let persisted = processor
+                    .crud_store
+                    .insert_task_run_conversation_snapshot_if_absent(
+                        pioneer_crud::NewTaskRunConversationSnapshot {
+                            run_id: run.id.clone(),
+                            task_id: task.id.clone(),
+                            workspace_id: task.workspace_id.clone(),
+                            conversation_thread_id: parent.parent_thread_id.clone(),
+                            source_turn_id: source_turn_id.map(str::to_owned),
+                            // Retain the accepted snapshot descriptor verbatim across
+                            // retries; materialization must never create a new history.
+                            history_json: snapshot.history_json.clone(),
+                            created_at: chrono::Utc::now().fixed_offset(),
+                        },
+                    )
+                    .await?;
+                let projection = restore_task_run_conversation_snapshot(
+                    &history_store,
+                    &persisted,
+                    task,
+                    parent,
+                    source_turn_id,
+                    execution_thread_id,
+                )
+                .await?;
+                return Ok((expected_hook_context, projection.messages, None));
+            }
+            let composer = task
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.composer_work.as_ref());
+            let default_policy = crate::compaction::frozen::default_task_context_policy();
+            // First execution prepares the context, including Composer launches. Resolve
+            // the current actor from durable Task admission; a delivery receipt alone
+            // grants no access to child originals. Accepted retry snapshots above stay fixed.
+            let admission = processor
+                .crud_store
+                .get_task_execution_admission(task.id.as_str())
+                .await?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Task has no execution admission for context capture")
+                })?;
+            let authority =
+                crate::authorization::ExecutionAuthorizationContext::load_for_task_admission(
+                    &history_store,
+                    &admission,
+                )
+                .await?;
+            anyhow::ensure!(
+                authority.workspace_id() == task.workspace_id,
+                "Task context admission workspace mismatch"
+            );
+            let policy_generation = processor.current_authorization_revision().await?;
+            let read_authority = pioneer_crud::task_read_authority_revision(
+                &history_store.database_connection(),
+                false,
             )
             .await?;
-        anyhow::ensure!(
-            authority.workspace_id() == task.workspace_id,
-            "Task context admission workspace mismatch"
-        );
-        let current = processor
-            .execution_leases
-            .revalidate_context(
+            let current = processor
+                .execution_leases
+                .revalidate_context(
+                    &history_store,
+                    &authority,
+                    crate::authorization::ResourceAction::TaskCreate,
+                    policy_generation,
+                )
+                .await?;
+            if u64::try_from(read_authority.policy_generation)?
+                != current.validated_policy_generation()
+            {
+                return Err(pioneer_crud::compaction::HistoryPreparationChanged(
+                    "Task read authority changed during authorization",
+                )
+                .into());
+            }
+            #[cfg(test)]
+            if let Some(error) = processor
+                .task_history_preparation_failure
+                .lock()
+                .unwrap()
+                .take()
+            {
+                return Err(error).context("failed to freeze Task conversation sources");
+            }
+            let prepared_history = processor
+                .capture_authorized_task_basis_prepared(
+                    &history_store,
+                    current.principal(),
+                    task.workspace_id.as_str(),
+                    parent.parent_thread_id.as_str(),
+                    source_turn_id,
+                    composer.map(|work| work.launch.turn_id.as_str()),
+                    composer.is_none().then(|| {
+                        agent_spec
+                            .context_policy
+                            .as_ref()
+                            .unwrap_or(&default_policy)
+                    }),
+                )
+                .await
+                .context("failed to freeze Task conversation sources")?;
+            anyhow::ensure!(
+                prepared_history.publication.authority == Some(read_authority),
+                pioneer_crud::compaction::HistoryPreparationChanged(
+                    "Task authority changed during history capture"
+                )
+            );
+            let (history, _, fresh) = publish_prepared_task_snapshot(
+                processor.crud_store.as_ref(),
                 &history_store,
-                &authority,
-                crate::authorization::ResourceAction::TaskCreate,
-                processor.current_authorization_revision().await?,
-            )
-            .await?;
-        #[cfg(test)]
-        if let Some(error) = processor
-            .task_history_preparation_failure
-            .lock()
-            .unwrap()
-            .take()
-        {
-            return Err(error).context("failed to freeze Task conversation sources");
-        }
-        let prepared_history = processor
-            .capture_authorized_task_basis_prepared(
-                &history_store,
-                current.principal(),
+                run.id.as_str(),
+                task.id.as_str(),
                 task.workspace_id.as_str(),
                 parent.parent_thread_id.as_str(),
                 source_turn_id,
-                composer.map(|work| work.launch.turn_id.as_str()),
-                composer.is_none().then(|| {
-                    agent_spec
-                        .context_policy
-                        .as_ref()
-                        .unwrap_or(&default_policy)
-                }),
+                execution_thread_id,
+                prepared_history,
+                || async { Ok(()) },
             )
-            .await
-            .context("failed to freeze Task conversation sources")?;
-        let (history, _, _) = publish_prepared_task_snapshot(
-            processor.crud_store.as_ref(),
-            &history_store,
-            run.id.as_str(),
-            task.id.as_str(),
-            task.workspace_id.as_str(),
-            parent.parent_thread_id.as_str(),
-            source_turn_id,
-            execution_thread_id,
-            prepared_history,
-            || async { Ok(()) },
-        )
-        .await?;
-        Ok((expected_hook_context, history))
-    })
-    .await?;
+            .await?;
+            Ok((expected_hook_context, history, fresh))
+        })
+    };
+    let (hook_context, mut history, fresh) = match prepare().await {
+        Err(error) if error.is::<pioneer_crud::compaction::HistoryPreparationChanged>() => {
+            prepare().await?
+        }
+        result => result?,
+    };
+
     // Accepted history may have been captured in the parent context. Express
     // its roles relative to this execution before freezing runtime history,
     // across initial capture, accepted-snapshot restore and retries. Explicit
@@ -8683,7 +8705,7 @@ async fn load_task_execution_conversation_scope(
                 != execution_thread_id;
         }
     }
-    Ok((hook_context, history))
+    Ok((hook_context, history, fresh))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8696,12 +8718,12 @@ async fn publish_prepared_task_snapshot<B, F>(
     conversation_thread: &str,
     source_turn_id: Option<&str>,
     execution_thread_id: &str,
-    prepared_history: crate::compaction::frozen::PreparedHistory,
+    mut prepared_history: crate::compaction::frozen::PreparedHistory,
     before_insert: B,
 ) -> Result<(
     Vec<pioneer_provider::ChatMessage>,
     String,
-    Vec<pioneer_agent::compaction::composition::ScopedHistorySource>,
+    Option<crate::compaction::frozen::PreparedHistory>,
 )>
 where
     B: FnOnce() -> F,
@@ -8711,7 +8733,7 @@ where
         let history_json = serde_json::to_string(&prepared_history.descriptor)?;
         before_insert().await?;
         let persisted = store
-            .insert_task_run_conversation_snapshot_if_absent(
+            .insert_prepared_task_run_snapshot(
                 pioneer_crud::NewTaskRunConversationSnapshot {
                     run_id: run_id.to_owned(),
                     task_id: task_id.to_owned(),
@@ -8721,6 +8743,8 @@ where
                     history_json: history_json.clone(),
                     created_at: chrono::Utc::now().fixed_offset(),
                 },
+                &prepared_history.source_epochs,
+                &prepared_history.publication,
             )
             .await?;
         let history = select_accepted_task_snapshot(
@@ -8734,8 +8758,9 @@ where
                 conversation_thread,
                 source_turn_id,
             )?;
-            let mut history = prepared_history.messages;
-            crate::compaction::frozen::hydrate_accepted_own(
+            let mut history = std::mem::take(&mut prepared_history.messages);
+            // Fresh capture authenticated one visible message per manifest ordinal.
+            crate::compaction::frozen::hydrate_accepted_own_literal(
                 history_store,
                 &persisted.workspace_id,
                 &persisted.conversation_thread_id,
@@ -8775,14 +8800,8 @@ where
         },
     )
     .await?;
-        let descriptor = serde_json::from_str(&persisted.history_json)?;
-        let direct_sources = crate::compaction::frozen::frozen_history_direct_sources(
-            history_store,
-            workspace,
-            &descriptor,
-        )
-        .await?;
-        Ok((history, persisted.history_json, direct_sources))
+        let fresh = (persisted.history_json == history_json).then_some(prepared_history);
+        Ok((history, persisted.history_json, fresh))
     })
     .await
 }
@@ -9295,6 +9314,7 @@ mod prepared_snapshot_tests {
         .await
         .unwrap();
         crate::compaction::frozen::PreparedHistory {
+            publication: Default::default(),
             frozen_hold: None,
             descriptor,
             messages,
@@ -9307,13 +9327,297 @@ mod prepared_snapshot_tests {
     }
 
     #[pioneer_postgres_test::postgres_test]
+    async fn changed_source_epoch_leaves_task_snapshot_unpublished() {
+        let store = fixture("stale-ws").await;
+        let mut history = prepared(&store, "stale-ws", "own-turn", "own history").await;
+        let epoch = store
+            .compaction_projection_version("stale-ws", "parent")
+            .await
+            .unwrap();
+        history.source_epochs.insert("parent".to_owned(), epoch + 1);
+        let result = publish_prepared_task_snapshot(
+            &store,
+            &store,
+            "own-run",
+            "own-task",
+            "stale-ws",
+            "parent",
+            None,
+            "execution",
+            history,
+            || async { Ok(()) },
+        )
+        .await;
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .is::<pioneer_crud::compaction::HistoryPreparationChanged>()
+        );
+        assert!(
+            store
+                .get_task_run_conversation_snapshot("own-run")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[pioneer_postgres_test::postgres_test]
+    async fn appended_event_in_previous_turn_invalidates_first_publication() {
+        publish_during_append(true).await;
+    }
+
+    #[pioneer_postgres_test::postgres_test]
+    async fn concurrent_append_to_another_lane_keeps_prepared_history() {
+        publish_during_append(false).await;
+    }
+
+    #[pioneer_postgres_test::postgres_test]
+    async fn empty_first_launch_certifies_its_lane_during_repeated_foreign_commits() {
+        let store = fixture("busy-ws").await;
+        let db = store.database_connection();
+        db.execute_unprepared("INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at)
+            VALUES ('launch','execution','in_progress','conversation','user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)").await.unwrap();
+        let fence = store.compaction_history_read_fence().await.unwrap();
+        let mut proof = pioneer_crud::compaction::HistoryPublication {
+            lanes: vec![pioneer_crud::compaction::LaneHistoryRead {
+                thread: "execution".into(),
+                excluded: Some("launch".into()),
+                fence,
+                selection: serde_json::json!({}),
+                turns: Some(serde_json::json!({})),
+                prefix_modes: serde_json::json!([]),
+                head: Some(None),
+            }],
+            ..Default::default()
+        };
+        // Exceed even the recent capture-order page outside this lane. Each
+        // verification below must succeed on its first attempt with a new view.
+        db.execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "INSERT INTO turn_event(id,thread_id,turn_id,sequence,event_type,payload,created_at)
+             SELECT 'busy-'||n,'parent','own-turn',n,'item/completed','{}',CURRENT_TIMESTAMP
+             FROM generate_series(1,$1::bigint) n",
+            [(pioneer_crud::compaction::SOURCE_PAGE_ROWS as i64 + 1).into()],
+        ))
+        .await
+        .unwrap();
+        for attempt in 0..=pioneer_postgres_pools::DEFAULT_LOCK_RETRY_ATTEMPTS {
+            let check = proof.prepare(&db, "busy-ws").await.unwrap();
+            db.execute_raw(sea_orm::Statement::from_sql_and_values(sea_orm::DbBackend::Postgres,
+                "INSERT INTO turn_event(id,thread_id,turn_id,sequence,event_type,payload,created_at)
+                 VALUES ('busy-'||$1::bigint,'parent','own-turn',$1,'item/completed','{}',CURRENT_TIMESTAMP)",
+                [(pioneer_crud::compaction::SOURCE_PAGE_ROWS as i64 + 2 + attempt as i64).into()],
+            )).await.unwrap();
+            let tx = db
+                .begin_with_config(Some(sea_orm::IsolationLevel::ReadCommitted), None)
+                .await
+                .unwrap();
+            check.verify(&tx, "busy-ws", true).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        let check = proof.prepare(&db, "busy-ws").await.unwrap();
+        db.execute_unprepared("INSERT INTO turn(id,thread_id,status,turn_kind,origin,send_mode,created_at,updated_at)
+            VALUES ('new-visible','execution','completed','conversation','user','message',to_timestamp(1),CURRENT_TIMESTAMP)").await.unwrap();
+        let tx = db
+            .begin_with_config(Some(sea_orm::IsolationLevel::ReadCommitted), None)
+            .await
+            .unwrap();
+        assert!(
+            check
+                .verify(&tx, "busy-ws", true)
+                .await
+                .unwrap_err()
+                .is::<pioneer_crud::compaction::HistoryPreparationChanged>()
+        );
+        tx.rollback().await.unwrap();
+
+        // A committed change to an existing turn's input mode has no new
+        // turn locator. The same publication check must compare its value.
+        proof.lanes[0].fence = store.compaction_history_read_fence().await.unwrap();
+        proof.lanes[0].turns = Some(serde_json::json!({
+            "t:new-visible": [1_000_000, "conversation", false, false]
+        }));
+        let check = proof.prepare(&db, "busy-ws").await.unwrap();
+        check.verify(&db, "busy-ws", false).await.unwrap();
+        let check = proof.prepare(&db, "busy-ws").await.unwrap();
+        db.execute_unprepared("UPDATE turn SET send_mode='agent' WHERE id='new-visible'")
+            .await
+            .unwrap();
+        let tx = db
+            .begin_with_config(Some(sea_orm::IsolationLevel::ReadCommitted), None)
+            .await
+            .unwrap();
+        assert!(
+            check
+                .verify(&tx, "busy-ws", true)
+                .await
+                .unwrap_err()
+                .is::<pioneer_crud::compaction::HistoryPreparationChanged>()
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    async fn publish_during_append(selected_lane: bool) {
+        use sea_orm::{DbBackend, Statement};
+
+        let store = fixture("append-ws").await;
+        let db = store.database_connection();
+        let (lane, turn) = if selected_lane {
+            ("parent", "own-turn")
+        } else {
+            db.execute_unprepared(
+                "INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at)
+                 VALUES ('other-turn','execution','completed','conversation','user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+            ).await.unwrap();
+            ("execution", "other-turn")
+        };
+        let mut history = prepared(&store, "append-ws", "own-turn", "own history").await;
+        let fence = store.compaction_history_read_fence().await.unwrap();
+        let selection = store
+            .history_lane_selection("append-ws", "parent", None, &fence, true)
+            .await
+            .unwrap();
+        history
+            .publication
+            .lanes
+            .push(pioneer_crud::compaction::LaneHistoryRead {
+                thread: "parent".into(),
+                excluded: None,
+                head: None,
+                turns: None,
+                prefix_modes: serde_json::json!([]),
+                selection,
+                fence,
+            });
+        let append = db.begin().await.unwrap();
+        append.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+            "INSERT INTO turn_event(id,thread_id,turn_id,sequence,event_type,payload,created_at)
+             VALUES ('late',$1,$2,1,'item/completed','{}',CURRENT_TIMESTAMP)",
+            [lane.into(), turn.into()],
+        )).await.unwrap();
+        let pid: i32 = append
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT pg_backend_pid()",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        let expected = history.messages.clone();
+        let publish = publish_prepared_task_snapshot(
+            &store,
+            &store,
+            "own-run",
+            "own-task",
+            "append-ws",
+            "parent",
+            None,
+            "execution",
+            history,
+            || async { Ok(()) },
+        );
+        tokio::pin!(publish);
+        // The publisher has opened its transaction and tried the capture lock.
+        // Commit the append only once PostgreSQL confirms that exact wait.
+        tokio::select! {
+            result = &mut publish => panic!("publication completed before the append committed: {}", result.is_ok()),
+            wait = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let waiting: bool = db.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+                         AND query LIKE '%pg_advisory_xact_lock_shared%' AND $1=ANY(pg_blocking_pids(pid)))", [pid.into()])).await.unwrap().unwrap()
+                        .try_get_by_index(0).unwrap();
+                    if waiting { break; }
+                    tokio::task::yield_now().await;
+                }
+            }) => wait.expect("publisher did not reach the capture-order fence"),
+        }
+        append.commit().await.unwrap();
+        let result = publish.await;
+        if selected_lane {
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .is::<pioneer_crud::compaction::HistoryPreparationChanged>()
+            );
+        } else {
+            let (messages, _, _) = result.unwrap();
+            assert_eq!(messages.as_slice(), expected.as_slice());
+        }
+        assert_eq!(
+            store
+                .get_task_run_conversation_snapshot("own-run")
+                .await
+                .unwrap()
+                .is_some(),
+            !selected_lane
+        );
+    }
+
+    #[pioneer_postgres_test::postgres_test]
+    async fn inherited_cutoff_excludes_later_appends_but_observes_structural_edits() {
+        let store = fixture("cutoff-ws").await;
+        let db = store.database_connection();
+        db.execute_unprepared("UPDATE turn SET created_at=to_timestamp(10) WHERE id='own-turn'")
+            .await
+            .unwrap();
+        let mut fence = store.compaction_history_read_fence().await.unwrap();
+        fence.before = Some(
+            chrono::DateTime::from_timestamp(20, 0)
+                .unwrap()
+                .fixed_offset(),
+        );
+        let proof = pioneer_crud::compaction::HistoryPublication {
+            lanes: vec![pioneer_crud::compaction::LaneHistoryRead {
+                selection: store
+                    .history_lane_selection("cutoff-ws", "parent", None, &fence, true)
+                    .await
+                    .unwrap(),
+                turns: None,
+                prefix_modes: serde_json::json!([]),
+                thread: "parent".into(),
+                excluded: None,
+                head: None,
+                fence,
+            }],
+            ..Default::default()
+        };
+        db.execute_unprepared("INSERT INTO turn_event(id,thread_id,turn_id,sequence,event_type,payload,created_at)
+            VALUES ('after','parent','own-turn',1,'item/completed','{}',to_timestamp(30));
+            INSERT INTO turn_llm_context(id,turn_id,item_id,sequence,source,payload,output_policy_snapshot,created_at)
+            VALUES ('after-context','own-turn','context',1,'runtime_context_v1','{}','{}',to_timestamp(30))").await.unwrap();
+        store
+            .verify_history_for_dispatch("cutoff-ws", &proof)
+            .await
+            .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO turn_event(id,thread_id,turn_id,sequence,event_type,payload,created_at)
+            VALUES ('edit','parent','own-turn',2,'turn/message/edited','{}',to_timestamp(31))",
+        )
+        .await
+        .unwrap();
+        assert!(
+            store
+                .verify_history_for_dispatch("cutoff-ws", &proof)
+                .await
+                .unwrap_err()
+                .is::<pioneer_crud::compaction::HistoryPreparationChanged>()
+        );
+    }
+
+    #[pioneer_postgres_test::postgres_test]
     async fn own_insert_if_absent_snapshot_reuses_only_prepared_messages() {
         let store = fixture("own-ws").await;
         let prepared = prepared(&store, "own-ws", "own-turn", "own history").await;
         let descriptor = serde_json::to_string(&prepared.descriptor).unwrap();
         let expected = prepared.messages.clone();
         let restores = crate::compaction::frozen::observe_store_restores(&store, "own-ws");
-        let (history, accepted_json, direct_sources) = publish_prepared_task_snapshot(
+        let (history, accepted_json, _) = publish_prepared_task_snapshot(
             &store,
             &store,
             "own-run",
@@ -9329,14 +9633,19 @@ mod prepared_snapshot_tests {
         .unwrap();
         assert_eq!(history, expected);
         assert_eq!(accepted_json, descriptor);
-        assert!(!direct_sources.is_empty());
+        let descriptor = serde_json::from_str(&accepted_json).unwrap();
+        let sources =
+            crate::compaction::frozen::frozen_history_direct_sources(&store, "own-ws", &descriptor)
+                .await
+                .unwrap();
+        assert!(!sources.is_empty());
         assert_eq!(restores.calls(), 0, "own accepted snapshot was restored");
         let persisted = store
             .get_task_run_conversation_snapshot("own-run")
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(persisted.history_json, descriptor);
+        assert_eq!(persisted.history_json, accepted_json);
         assert_eq!(persisted.task_id, "own-task");
     }
 
@@ -9370,7 +9679,7 @@ mod prepared_snapshot_tests {
                 .await;
             published.send(result).unwrap();
         });
-        let (history, accepted_json, direct_sources) = publish_prepared_task_snapshot(
+        let (history, accepted_json, _) = publish_prepared_task_snapshot(
             &store,
             &store,
             "race-run",
@@ -9391,7 +9700,15 @@ mod prepared_snapshot_tests {
         competitor.await.unwrap();
         assert_eq!(history, expected_winner);
         assert_eq!(accepted_json, winner_json);
-        assert!(!direct_sources.is_empty());
+        let descriptor = serde_json::from_str(&accepted_json).unwrap();
+        let sources = crate::compaction::frozen::frozen_history_direct_sources(
+            &store,
+            "race-ws",
+            &descriptor,
+        )
+        .await
+        .unwrap();
+        assert!(!sources.is_empty());
         assert_eq!(restores.calls(), 1, "concurrent winner was not restored");
         assert!(
             history

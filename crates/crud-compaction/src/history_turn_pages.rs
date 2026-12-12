@@ -1,8 +1,8 @@
 //! Bounded projections of turn metadata at a captured history fence.
 use anyhow::Result;
 use pioneer_entity::{
-    compaction_event_revision, compaction_input_revision, compaction_source_revision,
-    compaction_turn_creation, thread, turn, turn_event, turn_input, turn_llm_context,
+    compaction_event_revision, compaction_input_revision, compaction_turn_creation, thread, turn,
+    turn_event, turn_input, turn_llm_context,
 };
 use sea_orm::sea_query::{Alias, Expr, ExprTrait, Func, JoinType, Order, Query};
 use sea_orm::{
@@ -24,6 +24,7 @@ pub struct HistoryTurnBoundary {
     pub status: String,
     pub turn_kind: String,
     pub send_mode: Option<String>,
+    pub message_revision: i64,
     pub input_high_water: i64,
     pub event_high_water: i64,
     pub context_high_water: i64,
@@ -124,6 +125,12 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
     {
         return Ok(Vec::new());
     }
+    // Foreign turn_id columns use the database default collation. Match their
+    // indexes for correlated lookups while retaining turn.id's own cursor order.
+    let foreign_turn_id = Expr::cust_with_expr(
+        r#"$1 COLLATE "default""#,
+        Expr::col((turn::Entity, turn::Column::Id)),
+    );
     let mut query = turn::Entity::find()
         .select_only()
         .join(
@@ -145,7 +152,7 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
                                 .from(compaction_turn_creation::Entity)
                                 .and_where(
                                     Expr::col(compaction_turn_creation::Column::TurnId)
-                                        .eq(Expr::col((turn::Entity, turn::Column::Id))),
+                                        .eq(foreign_turn_id.clone()),
                                 )
                                 .to_owned()
                                 .into(),
@@ -164,6 +171,7 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
         .expr(Expr::col((turn::Entity, turn::Column::Status)))
         .expr(Expr::col((turn::Entity, turn::Column::TurnKind)))
         .expr(Expr::col((turn::Entity, turn::Column::SendMode)))
+        .expr(Expr::col((turn::Entity, turn::Column::MessageRevision)))
         .expr_as(
             Expr::SubQuery(
                 None,
@@ -199,7 +207,7 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
                         )
                         .and_where(
                             Expr::col(("s", turn_input::Column::TurnId))
-                                .eq(Expr::col((turn::Entity, turn::Column::Id)))
+                                .eq(foreign_turn_id.clone())
                                 .and(
                                     Expr::col((
                                         "r",
@@ -253,7 +261,7 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
                         )
                         .and_where(
                             Expr::col(("s", turn_event::Column::TurnId))
-                                .eq(Expr::col((turn::Entity, turn::Column::Id)))
+                                .eq(foreign_turn_id.clone())
                                 .and(
                                     Expr::col((
                                         "r",
@@ -277,58 +285,29 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
             "event_high_water",
         )
         .expr_as(
-            Expr::SubQuery(
-                None,
-                Box::new(
-                    Query::select()
-                        .expr(Expr::expr(Func::cust(Alias::new("coalesce")).args(
-                            [
-                                Expr::expr(
-                                    Func::cust(Alias::new("max")).args([Expr::col((
-                                        "s",
-                                        turn_llm_context::Column::Sequence,
-                                    ))]),
-                                ),
-                                Expr::val(0_i64),
-                            ],
-                        )))
-                        .from_as(turn_llm_context::Entity, "s")
-                        .join_as(
-                            JoinType::InnerJoin,
-                            compaction_source_revision::Entity,
-                            "r",
-                            Expr::col(("r", compaction_source_revision::Column::SourceId))
-                                .eq(Expr::col(("s", turn_llm_context::Column::Id)))
-                                .and(
-                                    Expr::col(("r", compaction_source_revision::Column::TurnId))
-                                        .eq(Expr::col(("s", turn_llm_context::Column::TurnId))),
-                                )
-                                .and(
-                                    Expr::col(("r", compaction_source_revision::Column::Present))
-                                        .eq(Expr::val(1_i64)),
-                                ),
-                        )
-                        .and_where(
-                            Expr::col(("s", turn_llm_context::Column::TurnId))
-                                .eq(Expr::col((turn::Entity, turn::Column::Id)))
-                                .and(
-                                    Expr::col((
-                                        "r",
-                                        compaction_source_revision::Column::CaptureOrder,
-                                    ))
-                                    .lte(Expr::Value(fence.context_order.into())),
-                                )
-                                .and(match fence.before {
-                                    Some(before) => history_before(
-                                        Expr::col(("s", turn_llm_context::Column::CreatedAt)),
-                                        before,
-                                    ),
-                                    None => Expr::val(true).into(),
-                                }),
-                        )
-                        .to_owned()
-                        .into(),
-                ),
+            // Bind the revision lookup to the current context ID. With a generic
+            // plan an unbounded capture-order scan can otherwise run per turn.
+            Expr::cust_with_exprs(
+                r#"(SELECT coalesce(max(s.sequence), 0::bigint)
+                    FROM turn_llm_context AS s
+                    CROSS JOIN LATERAL (
+                        SELECT x.capture_order FROM compaction_source_revision AS x
+                        WHERE x.source_id=s.id AND x.turn_id=s.turn_id AND x.present=1
+                        OFFSET 0
+                    ) AS r
+                    WHERE s.turn_id=($1 COLLATE "default")
+                      AND r.capture_order<=$2 AND ($3))"#,
+                [
+                    Expr::col((turn::Entity, turn::Column::Id)),
+                    Expr::Value(fence.context_order.into()),
+                    match fence.before {
+                        Some(before) => history_before(
+                            Expr::col(("s", turn_llm_context::Column::CreatedAt)),
+                            before,
+                        ),
+                        None => Expr::val(true).into(),
+                    },
+                ],
             ),
             "context_high_water",
         )
@@ -347,10 +326,7 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
             Query::select()
                 .expr(Expr::val(1_i64))
                 .from(compaction_turn_creation::Entity)
-                .and_where(
-                    Expr::col(compaction_turn_creation::Column::TurnId)
-                        .eq(Expr::col((turn::Entity, turn::Column::Id))),
-                )
+                .and_where(Expr::col(compaction_turn_creation::Column::TurnId).eq(foreign_turn_id))
                 .and_where(
                     Expr::col(compaction_turn_creation::Column::Sequence).gt(fence.turn_order),
                 )
@@ -358,6 +334,9 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
         )
         .not(),
     );
+    if let Some(first) = fence.checkpoint_tail_from {
+        query = query.filter(turn::Column::InsertionOrdinal.gte(first));
+    }
     if let Some(before) = fence.before {
         query = query.filter(history_before(
             Expr::col((turn::Entity, turn::Column::CreatedAt)),
@@ -367,8 +346,15 @@ async fn compaction_history_turn_page_inner<C: ConnectionTrait>(
     if let Some(selected) = selected {
         query = query.filter(turn::Column::Id.is_in(selected.iter().cloned()));
     }
+    // Restricted to pages with a tail boundary. Preserve the C cursor
+    // while allowing the planner to seek the small range before sorting.
+    let order = if fence.checkpoint_tail_from.is_some() && selected.is_none() {
+        Expr::cust(r#"("turn"."id"||'') COLLATE "C""#)
+    } else {
+        Expr::col((turn::Entity, turn::Column::Id))
+    };
     Ok(query
-        .order_by(Expr::col((turn::Entity, turn::Column::Id)), Order::Asc)
+        .order_by(order, Order::Asc)
         .limit(128)
         .into_model::<HistoryTurnBoundary>()
         .all(db)

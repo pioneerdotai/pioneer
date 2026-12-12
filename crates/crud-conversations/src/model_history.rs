@@ -293,6 +293,7 @@ pub fn event_projection_metadata(
         // attachment references.
         TurnItem::UserMessage { .. } => "input_copy",
         _ if canonical_event_model_projection(event).is_omitted() => "technical",
+        TurnItem::Task { .. } if update => "task_card_update",
         _ if update => "update",
         TurnItem::Reasoning { .. } => "reasoning",
         TurnItem::AgentMessage { .. } => "assistant",

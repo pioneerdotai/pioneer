@@ -9,17 +9,24 @@ use crate::{
     },
     message::MessageProcessor,
 };
-use pioneer_crud::compaction::{
-    DeliveredTaskOutputCursor, HistoryReadFence, TaskDeliveryOutputSnapshot,
-};
+use anyhow::Context;
+use pioneer_crud::compaction::{HistoryReadFence, TaskDeliveryOutputSnapshot};
 use pioneer_observability::turn_startup::{Stage, Work, record_work, scope_current_stage};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct AuthorizedOutputBranch {
     pub(super) snapshot: TaskDeliveryOutputSnapshot,
+    pub(super) verified_references: Option<Vec<pioneer_compaction::frozen::FrozenMessageRef>>,
     pub(super) acknowledgement: SourceRef,
     pub(super) acknowledgements: Vec<SourceRef>,
     pub(super) source_threads: BTreeSet<String>,
+}
+
+/// Only the single-line shortcut performs this probe. Move its result into
+/// that capture once, without caching anything across retries.
+pub(crate) enum PrefixProbe {
+    NoSnapshot,
+    Candidate(Box<super::coverage::CheckpointGraphResolver>),
 }
 
 /// Kept inside this request; this is not a reusable permission token. The
@@ -31,6 +38,7 @@ pub(crate) struct AuthorizedOutputSet {
     /// not import sources beyond this output-selection boundary.
     pub(super) checkpoint: Option<String>,
     pub(super) fence: HistoryReadFence,
+    pub(super) selection: serde_json::Value,
     pub(super) authorization_revision: u64,
     pub(super) source_epochs: BTreeMap<String, u64>,
     pub(super) branches: Vec<AuthorizedOutputBranch>,
@@ -74,6 +82,17 @@ pub(super) async fn can_read_originals(
     Ok(matches!(proof, ProofResolution::Authorized(_)))
 }
 
+#[derive(Debug)]
+pub(super) struct FullDeliveryHistory;
+
+impl std::fmt::Display for FullDeliveryHistory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("delivery selection requires the full checkpoint history")
+    }
+}
+
+impl std::error::Error for FullDeliveryHistory {}
+
 impl MessageProcessor {
     /// Select only a queue-bound manifest acknowledged before the common fence,
     /// then authorize every original source scope before reading any payload.
@@ -84,16 +103,19 @@ impl MessageProcessor {
         principal: &AuthenticatedSessionPrincipal,
         workspace: &str,
         destination: &str,
+        use_checkpoint: bool,
         before: Option<chrono::DateTime<chrono::FixedOffset>>,
         excluded_turn: Option<&str>,
-    ) -> Result<AuthorizedOutputSet> {
+    ) -> Result<(AuthorizedOutputSet, Option<PrefixProbe>)> {
         scope_current_stage(Stage::HistoryOutputs, async {
             let authorization_revision = self.current_authorization_revision().await?;
             let resolver = AuthorizationResolver::new(store.clone());
             let mut access = BTreeMap::new();
             let mut branches: Vec<AuthorizedOutputBranch> = Vec::new();
+            // Retain already verified metadata only for this preparation. Larger
+            // selections can always use the ordinary paged reader again.
+            let mut remaining_reference_bytes = 4 * pioneer_crud::compaction::SOURCE_PAGE_BYTES;
             let mut seen = BTreeMap::<String, Option<usize>>::new();
-            let mut cursor = DeliveredTaskOutputCursor::default();
             let mut references = Vec::new();
             let destination_read =
                 can_read_originals(&resolver, principal, workspace, destination).await?;
@@ -109,154 +131,279 @@ impl MessageProcessor {
                 .compaction_head(&super::native::native_owner(workspace, destination))
                 .await?;
             let mut fence = store.compaction_history_read_fence().await?;
+            // The retained prefix must come from an earlier Task snapshot.
+            // A negative probe skips the failed shortcut and its second full
+            // authorization pass. A hit grants nothing: keep all tail checks.
+            let mut prefix = None;
+            if use_checkpoint
+                && let (Some(head), Some(turn)) = (checkpoint.as_deref(), excluded_turn)
+            {
+                if store
+                    .compaction_history_tail_available(workspace, destination, head, turn)
+                    .await?
+                {
+                    fence.delivery_checkpoint.clone_from(&checkpoint);
+                } else {
+                    prefix = Some(PrefixProbe::NoSnapshot);
+                }
+            }
             fence.before = before;
+            let metadata = async {
+                if let Some(id) = fence.delivery_checkpoint.as_deref() {
+                    let mut graph = Box::<super::coverage::CheckpointGraphResolver>::default();
+                    // Only sealed metadata after approving the destination.
+                    // Permissions and exact source identities are checked at use.
+                    let _ = graph.prefetch_published(store, workspace, id).await?;
+                    prefix = Some(PrefixProbe::Candidate(graph));
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (selection, ()) = tokio::try_join!(
+                store.history_lane_selection(workspace, destination, excluded_turn, &fence, true),
+                metadata
+            )?;
             let mut source_epochs = BTreeMap::from([(destination.to_owned(), epoch)]);
             access.insert(destination.to_owned(), true);
-            loop {
-                let mut page = store
-                    .compaction_delivered_output_page(workspace, destination, &cursor, &fence)
-                    .await?;
-                record_work(Work::Pages, 1);
-                page.unprojected_events
-                    .retain(|source| source.scope.strip_prefix("event:") != excluded_turn);
-                page.entries.retain(|entry| {
-                    entry.acknowledgement.scope.strip_prefix("event:") != excluded_turn
-                });
-                if !page.unprojected_events.is_empty() {
-                    for source in &page.unprojected_events {
-                        let payload = super::history::reference_payload(
-                            &store,
+            let turns = selection
+                .as_object()
+                .context("missing delivery selection")?
+                .values()
+                .filter(|row| row["bound"].as_bool() == Some(true))
+                .filter_map(|row| row["turn"].as_str())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            // Old acknowledgements may still authorize an uncovered import.
+            // Only turns with an actual delivered binding need event discovery.
+            for turns in turns.chunks(pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize) {
+                let mut after: Option<(String, i64)> = None;
+                loop {
+                    let mut page = store
+                        .compaction_selected_delivery_page(
                             workspace,
                             destination,
-                            source,
-                        )
-                        .await?;
-                        let event: pioneer_crud::CanonicalTurnEventPayload =
-                            serde_json::from_str(&payload)?;
-                        ensure!(
-                            store
-                                .compaction_record_event_projection(
-                                    workspace,
-                                    destination,
-                                    source,
-                                    &event
-                                )
-                                .await?,
-                            "delivery event changed while refreshing its metadata"
-                        );
-                    }
-                    page = store
-                        .compaction_recheck_delivered_output_page(
-                            workspace,
-                            destination,
-                            &page,
+                            turns,
+                            after.as_ref().map(|(id, seq)| (id.as_str(), *seq)),
                             &fence,
                         )
                         .await?;
                     record_work(Work::Pages, 1);
-                    page.entries.retain(|entry| {
-                        entry.acknowledgement.scope.strip_prefix("event:") != excluded_turn
-                    });
+                    if !page.unprojected_events.is_empty() {
+                        let mut remaining = page.unprojected_events.as_slice();
+                        while !remaining.is_empty() {
+                            let (count, payloads) = store
+                                .compaction_reference_payload_batch(
+                                    workspace,
+                                    destination,
+                                    remaining,
+                                )
+                                .await?;
+                            ensure!(
+                                count > 0 && count <= remaining.len() && count == payloads.len(),
+                                "invalid delivery event payload page"
+                            );
+                            let (ready, tail) = remaining.split_at(count);
+                            for (source, payload) in ready.iter().zip(payloads) {
+                                let event: pioneer_crud::CanonicalTurnEventPayload =
+                                    serde_json::from_str(&payload)?;
+                                ensure!(
+                                    store
+                                        .compaction_record_event_projection(
+                                            workspace,
+                                            destination,
+                                            source,
+                                            &event
+                                        )
+                                        .await?,
+                                    pioneer_crud::compaction::HistoryPreparationChanged(
+                                        "delivery event changed while refreshing its metadata"
+                                    )
+                                );
+                            }
+                            remaining = tail;
+                        }
+                        page = store
+                            .compaction_recheck_delivered_output_page(
+                                workspace,
+                                destination,
+                                &page,
+                                &fence,
+                            )
+                            .await?;
+                        record_work(Work::Pages, 1);
+                    }
+                    references.extend(page.entries);
+                    if page.done {
+                        break;
+                    }
+                    let next = page
+                        .selected_events
+                        .last()
+                        .context("empty continuation for delivery sources")?;
+                    let turn = next
+                        .source
+                        .scope
+                        .strip_prefix("event:")
+                        .context("invalid acknowledgement scope")?;
+                    after = Some((turn.to_owned(), next.sequence));
                 }
-                references.extend(page.entries);
-                if page.done {
-                    break;
-                }
-                ensure!(
-                    page.next_cursor != cursor,
-                    "Task output discovery made no progress"
-                );
-                cursor = page.next_cursor;
             }
             // Delivery Turn/sequence order is unrelated to capture order. Retain
             // only necessary output references, then recover the original global
             // acknowledgement ordering without loading or sorting event history.
             references.sort_by_key(|reference| reference.capture_order);
-            for reference in references {
-                if let Some(accepted) = seen.get(&reference.delivery_id) {
-                    if let Some(index) = accepted {
-                        branches[*index]
-                            .acknowledgements
-                            .push(reference.acknowledgement);
-                    }
-                    continue;
-                }
-                seen.insert(reference.delivery_id.clone(), None);
-                let snapshot = store
-                    .compaction_delivery_output(workspace, &reference.delivery_id)
+            for page in references.chunks(pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize) {
+                let ids = page
+                    .iter()
+                    .filter(|r| !seen.contains_key(&r.delivery_id))
+                    .map(|r| r.delivery_id.as_str())
+                    .collect::<Vec<_>>();
+                let mut snapshots = store
+                    .compaction_delivery_outputs(workspace, &ids)
                     .await?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("acknowledged Task source binding disappeared")
-                    })?;
-                ensure!(
-                    snapshot.candidate_id == reference.candidate_id
-                        && snapshot.output.task_run_turn_id == reference.task_run_turn_id
-                        && snapshot.output.source_thread == reference.source_thread
-                        && snapshot.output.source_turn == reference.source_turn,
-                    "acknowledged Task source binding changed"
-                );
-                let source_threads = super::frozen::accepted_history_scopes(
-                    &store,
-                    workspace,
-                    &snapshot.output.source_thread,
-                    &serde_json::to_string(&snapshot.output.history)?,
-                )
-                .await?;
-                let mut permitted = true;
-                for thread in &source_threads {
-                    if !access.contains_key(thread) {
-                        access.insert(
-                            thread.clone(),
-                            can_read_originals(&resolver, principal, workspace, thread).await?,
+                    .into_iter()
+                    .map(|snapshot| (snapshot.delivery_id.clone(), snapshot))
+                    .collect::<BTreeMap<_, _>>();
+                for reference in page {
+                    if let Some(accepted) = seen.get(&reference.delivery_id) {
+                        if let Some(index) = accepted {
+                            branches[*index]
+                                .acknowledgements
+                                .push(reference.acknowledgement.clone());
+                        }
+                        continue;
+                    }
+                    seen.insert(reference.delivery_id.clone(), None);
+                    let Some(snapshot) = snapshots.remove(&reference.delivery_id) else {
+                        // A dangling manifest with an unchanged binding is a data
+                        // error. Compare this acknowledgement and its own binding.
+                        let key = format!("d:{}", reference.delivery_id);
+                        let unchanged = store
+                            .history_delivery_matches(
+                                workspace,
+                                destination,
+                                excluded_turn,
+                                &fence,
+                                &reference.delivery_id,
+                                selection.get(&key),
+                            )
+                            .await?;
+                        ensure!(
+                            unchanged
+                                && store
+                                    .compaction_references_current(
+                                        workspace,
+                                        destination,
+                                        std::slice::from_ref(&reference.acknowledgement)
+                                    )
+                                    .await?,
+                            pioneer_crud::compaction::HistoryPreparationChanged(
+                                "acknowledged delivery changed before loading its output"
+                            )
                         );
+                        anyhow::bail!("acknowledged Task binding has no matching output");
+                    };
+                    ensure!(
+                        snapshot.candidate_id == reference.candidate_id
+                            && snapshot.output.task_run_turn_id == reference.task_run_turn_id
+                            && snapshot.output.source_thread == reference.source_thread
+                            && snapshot.output.source_turn == reference.source_turn,
+                        pioneer_crud::compaction::HistoryPreparationChanged(
+                            "selected delivery points to a different output"
+                        )
+                    );
+                    let key = format!("d:{}", reference.delivery_id);
+                    let selected_output = serde_json::json!([
+                        snapshot.candidate_id,
+                        snapshot.output.task_run_turn_id,
+                        snapshot.output.source_thread,
+                        snapshot.output.source_turn,
+                        snapshot.output.history.manifest_id,
+                        snapshot.output.history.identity_sha256,
+                        snapshot.output.history.messages,
+                    ]);
+                    ensure!(
+                        selection.get(&key).and_then(|row| row.get("output"))
+                            == Some(&selected_output),
+                        pioneer_crud::compaction::HistoryPreparationChanged(
+                            "delivery changed after selecting its turn"
+                        )
+                    );
+                    let (source_threads, verified_references, reference_bytes) =
+                        super::frozen::accepted_history_scopes_prepared(
+                            &store,
+                            workspace,
+                            &snapshot.output.source_thread,
+                            &serde_json::to_string(&snapshot.output.history)?,
+                            remaining_reference_bytes,
+                        )
+                        .await?;
+                    let mut permitted = true;
+                    for thread in &source_threads {
+                        if !access.contains_key(thread) {
+                            access.insert(
+                                thread.clone(),
+                                can_read_originals(&resolver, principal, workspace, thread).await?,
+                            );
+                        }
+                        if !access[thread] {
+                            permitted = false;
+                            break;
+                        }
                     }
-                    if !access[thread] {
-                        permitted = false;
-                        break;
+                    if !permitted {
+                        continue;
                     }
-                }
-                if !permitted {
-                    continue;
-                }
-                for thread in &source_threads {
-                    if !source_epochs.contains_key(thread) {
-                        source_epochs.insert(
-                            thread.clone(),
-                            store
-                                .compaction_projection_version(workspace, thread)
-                                .await?,
-                        );
+                    for thread in &source_threads {
+                        if !source_epochs.contains_key(thread) {
+                            source_epochs.insert(
+                                thread.clone(),
+                                store
+                                    .compaction_projection_version(workspace, thread)
+                                    .await?,
+                            );
+                        }
                     }
+                    remaining_reference_bytes -= reference_bytes;
+                    seen.insert(reference.delivery_id.clone(), Some(branches.len()));
+                    branches.push(AuthorizedOutputBranch {
+                        snapshot,
+                        verified_references,
+                        acknowledgements: vec![reference.acknowledgement.clone()],
+                        acknowledgement: reference.acknowledgement.clone(),
+                        source_threads,
+                    });
                 }
-                seen.insert(reference.delivery_id, Some(branches.len()));
-                branches.push(AuthorizedOutputBranch {
-                    snapshot,
-                    acknowledgements: vec![reference.acknowledgement.clone()],
-                    acknowledgement: reference.acknowledgement,
-                    source_threads,
-                });
             }
             ensure!(
                 self.current_authorization_revision().await? == authorization_revision,
-                "authorization changed while selecting Task originals"
+                pioneer_crud::compaction::HistoryPreparationChanged(
+                    "authorization changed while selecting Task originals"
+                )
             );
             ensure!(
                 store
                     .compaction_projection_version(workspace, destination)
                     .await?
                     == epoch,
-                "delivery history changed while selecting Task originals"
+                pioneer_crud::compaction::HistoryPreparationChanged(
+                    "delivery history changed while selecting Task originals"
+                )
             );
             record_work(Work::Branches, branches.len() as u64);
-            Ok(AuthorizedOutputSet {
-                workspace: workspace.into(),
-                destination: destination.into(),
-                checkpoint,
-                fence,
-                authorization_revision,
-                source_epochs,
-                branches,
-            })
+            Ok((
+                AuthorizedOutputSet {
+                    workspace: workspace.into(),
+                    destination: destination.into(),
+                    checkpoint,
+                    fence,
+                    selection,
+                    authorization_revision,
+                    source_epochs,
+                    branches,
+                },
+                prefix,
+            ))
         })
         .await
     }
@@ -305,6 +452,13 @@ impl MessageProcessor {
         let _preview_activity = self.artifact_service.html_preview_activity_signaled().await;
         scope_current_stage(Stage::HistoryAuthority, async {
             let authorization_revision = self.current_authorization_revision().await?;
+            let authority =
+                pioneer_crud::task_read_authority_revision(&store.database_connection(), false)
+                    .await?;
+            ensure!(
+                u64::try_from(authority.policy_generation)? == authorization_revision,
+                pioneer_crud::compaction::HistoryPreparationChanged("history read policy changed")
+            );
             let resolver = AuthorizationResolver::new(store.clone());
             let mut lines = super::frozen::conversation_history_lines(
                 store,
@@ -316,46 +470,96 @@ impl MessageProcessor {
             )
             .await?;
             lines.last_mut().expect("destination line").source_turn = basis_turn.map(str::to_owned);
-            let mut outputs = Vec::with_capacity(lines.len());
-            for line in &lines {
-                outputs.push(
+            let mut use_checkpoint = lines.len() == 1
+                && excluded_turn.is_some()
+                && policy.is_none_or(|p| p.include_parent_summary);
+            loop {
+                let mut outputs = Vec::with_capacity(lines.len());
+                let mut prefix = None;
+                for line in &lines {
                     if super::frozen::policy_omits_history(line.policy.as_ref()) {
-                        None
-                    } else {
-                        Some(
-                            self.authorize_delivered_output_branches_before(
-                                store,
-                                principal,
-                                workspace,
-                                &line.thread,
-                                line.before,
-                                line.excluded_turn.as_deref(),
-                            )
-                            .await?,
+                        outputs.push(None);
+                        continue;
+                    }
+                    let (authorized, probe) = self
+                        .authorize_delivered_output_branches_before(
+                            store,
+                            principal,
+                            workspace,
+                            &line.thread,
+                            use_checkpoint && line.before.is_none(),
+                            line.before,
+                            line.excluded_turn.as_deref(),
                         )
-                    },
+                        .await?;
+                    if probe.is_some() {
+                        prefix = probe;
+                    }
+                    outputs.push(Some(authorized));
+                }
+                ensure!(
+                    outputs
+                        .iter()
+                        .flatten()
+                        .all(|outputs| outputs.authorization_revision == authorization_revision),
+                    pioneer_crud::compaction::HistoryPreparationChanged(
+                        "authorization changed between history lines"
+                    )
                 );
+                let selections = outputs.iter().map(Option::as_ref).collect::<Vec<_>>();
+                let capture = super::frozen::capture_conversation_lines_prepared(
+                    store,
+                    workspace,
+                    &lines,
+                    &selections,
+                    prefix,
+                )
+                .await;
+                let mut prepared = match capture {
+                    Ok(prepared) => prepared,
+                    Err(error) if use_checkpoint && error.is::<FullDeliveryHistory>() => {
+                        use_checkpoint = false;
+                        continue;
+                    }
+                    Err(error)
+                        if error.is::<sea_orm::DbErr>()
+                            || error
+                                .is::<pioneer_crud::compaction::HistoryPreparationChanged>() =>
+                    {
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        // A disappearing original can fail decoding or lookup before the normal
+                        // end-of-capture check. Retry only if the captured dependencies changed.
+                        for (line, output) in lines.iter().zip(&outputs) {
+                            let Some(output) = output else { continue };
+                            let proof = pioneer_crud::compaction::HistoryPublication {
+                                authority: Some(authority),
+                                dispatch_epochs: output.source_epochs.clone(),
+                                lanes: vec![pioneer_crud::compaction::LaneHistoryRead {
+                                    thread: line.thread.clone(),
+                                    excluded: line.excluded_turn.clone(),
+                                    fence: output.fence.clone(),
+                                    head: Some(output.checkpoint.clone()),
+                                    selection: output.selection.clone(),
+                                    turns: None,
+                                    prefix_modes: serde_json::json!([]),
+                                }],
+                            };
+                            store.verify_history_for_dispatch(workspace, &proof).await?;
+                        }
+                        return Err(error);
+                    }
+                };
+                ensure!(
+                    self.current_authorization_revision().await? == authorization_revision,
+                    pioneer_crud::compaction::HistoryPreparationChanged(
+                        "authorization changed while freezing conversation history"
+                    )
+                );
+                prepared.publication.authority = Some(authority);
+                return Ok(prepared);
             }
-            ensure!(
-                outputs
-                    .iter()
-                    .flatten()
-                    .all(|outputs| outputs.authorization_revision == authorization_revision),
-                "authorization changed between history lines"
-            );
-            let selections = outputs.iter().map(Option::as_ref).collect::<Vec<_>>();
-            let prepared = super::frozen::capture_conversation_lines_prepared(
-                store,
-                workspace,
-                &lines,
-                &selections,
-            )
-            .await?;
-            ensure!(
-                self.current_authorization_revision().await? == authorization_revision,
-                "authorization changed while freezing conversation history"
-            );
-            Ok(prepared)
         })
         .await
     }

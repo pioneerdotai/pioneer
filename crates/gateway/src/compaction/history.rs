@@ -1,6 +1,7 @@
 //! Source-aware canonical line loading. All database reads release Maintenance
 //! capacity before decoding. A shared fence can freeze several related lines.
 use super::*;
+use anyhow::Context;
 use pioneer_observability::turn_startup::{Stage, Work, record_work, scope_current_stage};
 
 use pioneer_agent::compaction::composition::{ExactInputClaims, ScopedHistorySource};
@@ -393,52 +394,178 @@ pub(crate) async fn historical_event_projections(
     Ok(projections)
 }
 
+pub(super) fn covered_input_event_turns<'a>(
+    thread: &str,
+    evidence: &'a BTreeMap<ScopedHistorySource, String>,
+) -> BTreeSet<&'a str> {
+    evidence
+        .iter()
+        .filter(|(source, role)| {
+            source.thread == thread && matches!(role.as_str(), "authoritative" | "deleted")
+        })
+        .filter_map(|(source, _)| source_turn(&source.source))
+        .collect()
+}
+
 fn source_turn(source: &SourceRef) -> Option<&str> {
     source.scope.split_once(':').map(|(_, turn)| turn)
 }
 
-async fn metadata(
+struct TurnOriginals {
+    turn: pioneer_crud::compaction::HistoryTurnBoundary,
+    events: Vec<SourceRecord>,
+    alias_events: Vec<SourceRecord>,
+    inputs: Vec<SourceRecord>,
+    contexts: Vec<SourceRecord>,
+    aliases: BTreeSet<String>,
+    presentations: BTreeMap<String, SourceRef>,
+    replays: BTreeMap<String, SourceRef>,
+    has_input_projection: bool,
+    use_input_rows: bool,
+    has_authoritative_event_input: bool,
+}
+
+struct TurnEvents {
+    turn: pioneer_crud::compaction::HistoryTurnBoundary,
+    ordered: Vec<(i64, Vec<ChatMessage>)>,
+    selected_events: Vec<SourceRecord>,
+    authoritative_input: bool,
+    failure_sequences: BTreeSet<i64>,
+    delivery_outcome_sequences: BTreeSet<i64>,
+}
+
+/// The projection consumes exactly the references selected for this phase, in
+/// turn order. Only one byte-limited page of originals is retained at a time.
+struct SelectedOriginals {
+    references: std::vec::IntoIter<SourceRef>,
+    payloads: std::vec::IntoIter<String>,
+    #[cfg(test)]
+    lease: Option<RawPayloadLease>,
+}
+
+impl SelectedOriginals {
+    fn from_rows<'a>(rows: impl Iterator<Item = &'a SourceRecord>) -> Self {
+        Self {
+            references: rows
+                .map(|row| row.reference.clone())
+                .collect::<Vec<_>>()
+                .into_iter(),
+            payloads: Vec::new().into_iter(),
+            #[cfg(test)]
+            lease: None,
+        }
+    }
+
+    async fn take(
+        &mut self,
+        store: &CrudStore,
+        workspace: &str,
+        thread: &str,
+        row: &SourceRecord,
+    ) -> Result<String> {
+        ensure!(
+            self.references.as_slice().first() == Some(&row.reference),
+            "history original order changed"
+        );
+        if self.payloads.len() == 0 {
+            #[cfg(test)]
+            {
+                self.lease = None;
+            }
+            let first = self.references.as_slice();
+            let (count, values) = store
+                .compaction_reference_payload_batch(workspace, thread, first)
+                .await?;
+            ensure!(
+                count > 0 && count == values.len() && count <= first.len(),
+                "invalid history payload page"
+            );
+            record_work(Work::Pages, 1);
+            #[cfg(test)]
+            {
+                self.lease = Some(observe_payload_batch(&values));
+            }
+            self.payloads = values.into_iter();
+        }
+        self.references.next();
+        Ok(self.payloads.next().expect("checked nonempty payload page"))
+    }
+}
+
+async fn turn_source_metadata(
     store: &CrudStore,
     workspace: &str,
     thread: &str,
-    turn: &str,
+    turns: &[pioneer_crud::compaction::HistoryTurnBoundary],
     kind: PagedSource,
-    high_water: i64,
     fence: &HistoryReadFence,
-) -> Result<Vec<SourceRecord>> {
-    let capture_order = match kind {
-        PagedSource::Input => fence.input_order,
-        PagedSource::Event => fence.event_order,
-        PagedSource::ProviderContext => fence.context_order,
-    };
-    let mut records = Vec::new();
-    let mut after = 0;
-    while after < high_water {
-        let page = store
-            .compaction_source_metadata_page_before(
-                workspace,
-                thread,
-                turn,
-                kind,
-                after,
-                capture_order,
-                fence.before,
-            )
-            .await?;
-        record_work(Work::Pages, 1);
+) -> Result<BTreeMap<String, Vec<SourceRecord>>> {
+    let mut result = BTreeMap::<String, Vec<SourceRecord>>::new();
+    for chunk in turns.chunks(64) {
+        let bounds = chunk
+            .iter()
+            .filter_map(|turn| {
+                let bound = match kind {
+                    PagedSource::Input => turn.input_high_water,
+                    PagedSource::Event => turn.event_high_water,
+                    PagedSource::ProviderContext => turn.context_high_water,
+                };
+                (bound > 0).then_some((turn.id.as_str(), bound))
+            })
+            .collect::<BTreeMap<_, _>>();
+        if bounds.is_empty() {
+            continue;
+        }
+        let ids = bounds.keys().copied().collect::<Vec<_>>();
+        let mut missing = bounds.clone();
+        let mut cursor = (String::new(), 0);
+        loop {
+            let page = store
+                .compaction_source_turn_metadata(
+                    workspace, thread, &ids, kind, &cursor.0, cursor.1, fence,
+                )
+                .await?;
+            record_work(Work::Pages, 1);
+            let Some(last) = page.entries.last() else {
+                break;
+            };
+            let full_page =
+                page.entries.len() == pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize;
+            let next = (
+                source_turn(&last.reference)
+                    .context("invalid history turn reference")?
+                    .to_owned(),
+                last.sequence,
+            );
+            ensure!(next != cursor, "history source page made no progress");
+            cursor = next;
+            for row in page.entries {
+                let id = source_turn(&row.reference).context("invalid history turn reference")?;
+                if row.sequence >= bounds[id] {
+                    missing.remove(id);
+                }
+                if row.sequence > 0
+                    && row.sequence <= bounds[id]
+                    && (!matches!(kind, PagedSource::ProviderContext)
+                        || pioneer_crud::compaction::model_history_context_source(&row.source_type))
+                {
+                    result.entry(id.to_owned()).or_default().push(row);
+                }
+            }
+            if !full_page {
+                break;
+            }
+        }
         ensure!(
-            page.next_sequence > after,
-            "history discovery lost its captured boundary"
+            missing.is_empty(),
+            pioneer_crud::compaction::HistoryPreparationChanged(
+                "source metadata no longer reaches its captured boundary"
+            )
         );
-        after = page.next_sequence;
-        records.extend(page.entries.into_iter().filter(|row| {
-            row.sequence <= high_water
-                && (!matches!(kind, PagedSource::ProviderContext)
-                    || pioneer_crud::compaction::model_history_context_source(&row.source_type))
-        }));
     }
-    Ok(records)
+    Ok(result)
 }
+
 /// Exact UI copies for one durable final envelope. Event identity/version is
 /// captured through the repository's released, bounded metadata pages.
 pub(crate) struct FinalResponseAliasEvidence {
@@ -1117,10 +1244,12 @@ pub(crate) async fn load_line_history(
         fence,
         false,
         HistorySelection::All,
+        None,
     )
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn load_task_line_history(
     store: &CrudStore,
     workspace: &str,
@@ -1128,17 +1257,7 @@ pub(crate) async fn load_task_line_history(
     excluded_turn: Option<&str>,
     fence: &HistoryReadFence,
 ) -> Result<Vec<ChatMessage>> {
-    let messages = load_line_history_inner(
-        store,
-        workspace,
-        thread,
-        excluded_turn,
-        fence,
-        true,
-        HistorySelection::All,
-    )
-    .await?;
-    populate_logical_task_turns(store, workspace, thread, messages).await
+    read_task_line(store, workspace, thread, excluded_turn, fence, None, None).await
 }
 
 /// Restore only accepted logical turns. The turn IDs are selected before
@@ -1165,6 +1284,7 @@ pub(crate) async fn load_task_line_history_turns(
         // suppression would otherwise hide its current canonical projection.
         false,
         HistorySelection::Turns(turns),
+        None,
     );
     #[cfg(test)]
     let messages = if let Some(pause) = pause {
@@ -1179,7 +1299,7 @@ pub(crate) async fn load_task_line_history_turns(
     populate_logical_task_turns(store, workspace, thread, messages).await
 }
 
-async fn populate_logical_task_turns(
+pub(super) async fn populate_logical_task_turns(
     store: &CrudStore,
     workspace: &str,
     thread: &str,
@@ -1226,6 +1346,7 @@ pub(crate) struct HistoryCoverageSelection<'a> {
     pub(crate) event_input_evidence: &'a BTreeMap<ScopedHistorySource, String>,
 }
 
+#[cfg(test)]
 pub(crate) async fn load_task_line_history_excluding(
     store: &CrudStore,
     workspace: &str,
@@ -1234,6 +1355,36 @@ pub(crate) async fn load_task_line_history_excluding(
     fence: &HistoryReadFence,
     coverage: HistoryCoverageSelection<'_>,
 ) -> Result<Vec<ChatMessage>> {
+    read_task_line(
+        store,
+        workspace,
+        thread,
+        excluded_turn,
+        fence,
+        Some(coverage),
+        None,
+    )
+    .await
+}
+
+pub(super) async fn read_task_line(
+    store: &CrudStore,
+    workspace: &str,
+    thread: &str,
+    excluded_turn: Option<&str>,
+    fence: &HistoryReadFence,
+    coverage: Option<HistoryCoverageSelection<'_>>,
+    observed_turns: Option<&mut serde_json::Map<String, serde_json::Value>>,
+) -> Result<Vec<ChatMessage>> {
+    let selection = match coverage {
+        Some(coverage) => HistorySelection::AllExcept {
+            covered: coverage.sources,
+            exact_replay_aliases: coverage.exact_replay_aliases,
+            covered_item_aliases: coverage.item_aliases,
+            covered_event_input_evidence: coverage.event_input_evidence,
+        },
+        None => HistorySelection::All,
+    };
     let messages = load_line_history_inner(
         store,
         workspace,
@@ -1241,12 +1392,8 @@ pub(crate) async fn load_task_line_history_excluding(
         excluded_turn,
         fence,
         true,
-        HistorySelection::AllExcept {
-            covered: coverage.sources,
-            exact_replay_aliases: coverage.exact_replay_aliases,
-            covered_item_aliases: coverage.item_aliases,
-            covered_event_input_evidence: coverage.event_input_evidence,
-        },
+        selection,
+        observed_turns,
     )
     .await?;
     populate_logical_task_turns(store, workspace, thread, messages).await
@@ -2199,7 +2346,6 @@ async fn task_input_copy_evidence_with_resolver(
 
 /// Reconstruct only the supplied exact canonical leaves. Later unrelated rows
 /// may contribute metadata to discovery, but their payloads are never decoded.
-#[cfg(test)]
 pub(crate) async fn load_exact_line_history(
     store: &CrudStore,
     workspace: &str,
@@ -2215,6 +2361,7 @@ pub(crate) async fn load_exact_line_history(
         fence,
         false,
         HistorySelection::Sources(selected),
+        None,
     )
     .await
 }
@@ -2237,6 +2384,7 @@ pub(crate) async fn load_task_output_history(
         fence,
         false,
         HistorySelection::ThroughTurn(through_turn),
+        None,
     )
     .await
 }
@@ -2250,7 +2398,6 @@ enum HistorySelection<'a> {
         covered_item_aliases: &'a BTreeSet<(String, String, String)>,
         covered_event_input_evidence: &'a BTreeMap<ScopedHistorySource, String>,
     },
-    #[cfg(test)]
     Sources(&'a BTreeSet<SourceRef>),
     ThroughTurn(&'a str),
 }
@@ -2263,6 +2410,7 @@ async fn load_line_history_inner(
     fence: &HistoryReadFence,
     causal_task_context: bool,
     selection: HistorySelection<'_>,
+    observed_turns: Option<&mut serde_json::Map<String, serde_json::Value>>,
 ) -> Result<Vec<ChatMessage>> {
     #[cfg(test)]
     let _ = PAYLOAD_BATCH_STATS.try_with(|stats| {
@@ -2296,13 +2444,13 @@ async fn load_line_history_inner(
                 Some(covered_event_input_evidence),
                 None,
             ),
-            #[cfg(test)]
             HistorySelection::Sources(sources) => (Some(sources), None, None, None, None, None, None),
             HistorySelection::ThroughTurn(turn) => (None, None, None, None, None, None, Some(turn)),
         };
-        // `Sources` is test-only, so production builds otherwise have no `Some`
-        // branch from which to infer the collection behind `selected`.
-        let selected: Option<&BTreeSet<SourceRef>> = selected;
+        let source_turns = selected.map(|sources| {
+            sources.iter().filter_map(source_turn).map(str::to_owned).collect::<BTreeSet<_>>()
+        });
+        let selected_turns = selected_turns.or(source_turns.as_ref());
         let covered_identities = covered.map(|covered| {
             covered
                 .iter()
@@ -2352,13 +2500,8 @@ async fn load_line_history_inner(
             Vec::new()
         };
         let mut covered_event_input_turns = covered_event_input_evidence
-            .into_iter()
-            .flat_map(|evidence| evidence.iter())
-            .filter(|(source, role)| {
-                source.thread == thread && matches!(role.as_str(), "authoritative" | "deleted")
-            })
-            .filter_map(|(source, _)| source_turn(&source.source).map(str::to_owned))
-            .collect::<BTreeSet<_>>();
+            .map(|evidence| covered_input_event_turns(thread, evidence))
+            .unwrap_or_default();
         covered_event_input_turns.extend(
             covered_event_projections
                 .iter()
@@ -2368,8 +2511,7 @@ async fn load_line_history_inner(
                         "input" | "input_revision" | "input_deleted"
                     )
                 })
-                .filter_map(|projection| source_turn(&projection.reference).map(str::to_owned))
-                .collect::<BTreeSet<_>>(),
+                .filter_map(|projection| source_turn(&projection.reference)),
         );
         let mut covered_authoritative_event_input_turns = covered_event_input_evidence
             .into_iter()
@@ -2469,40 +2611,36 @@ async fn load_line_history_inner(
         // Refresh relationship metadata before deciding whether earlier Task
         // commands are closed by later occurrence/delivery turns. A cold cache
         // must not drop a command merely because its outcome sorts after it.
-        if let Some(selected) = selected {
-            let source_turns = selected
-                .iter()
-                .filter_map(|source| source.scope.split_once(':').map(|(_, turn)| turn))
-                .collect::<BTreeSet<_>>();
-            turns.retain(|turn| source_turns.contains(turn.id.as_str()));
+        if let Some(observed) = observed_turns {
+            for turn in &turns {
+                observed.insert(format!("t:{}", turn.id), serde_json::json!([
+                    turn.created_at.timestamp_micros(),turn.turn_kind,
+                    matches!(turn.send_mode.as_deref(),Some("agent"|"chat")),
+                    fence.before.is_some() && turn.message_revision>0,
+                ]));
+            }
         }
-        if let Some(selected_turns) = selected_turns {
-            turns.retain(|turn| selected_turns.contains(&turn.id));
-        }
+        // Independent, bounded metadata reads share the same history fence.
+        let (mut event_rows, mut context_rows, mut input_rows) = tokio::try_join!(
+            turn_source_metadata(store, workspace, thread, &turns, PagedSource::Event, fence),
+            turn_source_metadata(store, workspace, thread, &turns, PagedSource::ProviderContext, fence),
+            turn_source_metadata(store, workspace, thread, &turns, PagedSource::Input, fence)
+        )?;
         let mut events_by_turn = Vec::with_capacity(turns.len());
         for turn in &turns {
             let covered_turn_items = covered_item_alias_index
                 .as_ref()
                 .and_then(|threads| threads.get(thread))
                 .and_then(|turns| turns.get(turn.id.as_str()));
-            let mut events = metadata(
-                &store,
-                workspace,
-                thread,
-                &turn.id,
-                PagedSource::Event,
-                turn.event_high_water,
-                fence,
-            )
-            .await?;
-            let mut has_event_input = covered_event_input_turns.contains(&turn.id)
+            let mut events = event_rows.remove(&turn.id).unwrap_or_default();
+            let has_event_input = covered_event_input_turns.contains(turn.id.as_str())
                 || events.iter().any(|row| {
                     matches!(
                         row.projection_kind.as_deref(),
                         Some("input" | "input_revision" | "input_deleted")
                     )
                 });
-            let mut has_authoritative_event_input = covered_authoritative_event_input_turns
+            let has_authoritative_event_input = covered_authoritative_event_input_turns
                 .contains(&turn.id)
                 || events.iter().any(|row| {
                     matches!(
@@ -2512,7 +2650,7 @@ async fn load_line_history_inner(
                 });
             // Exact relationship discovery may use all captured metadata, even
             // when the selected view excludes the UI copy's payload.
-            let mut alias_events = events.clone();
+            let alias_events = events.clone();
             events.retain(|event| {
                 !is_covered(&event.reference)
                     && !event.item_id.as_ref().is_some_and(|item| {
@@ -2520,51 +2658,54 @@ async fn load_line_history_inner(
                     })
                     && selected.is_none_or(|sources| sources.contains(&event.reference))
             });
-            for event in &mut events {
-                use pioneer_protocol::constants::events as kinds;
-                let structural_kind = match event.source_type.as_str() {
-                    kinds::TURN_STARTED => Some("input"),
-                    kinds::TURN_MESSAGE_EDITED => Some("input_revision"),
-                    kinds::TURN_MESSAGE_DELETED => Some("input_deleted"),
-                    _ => None,
-                };
-                // Older cached model classifications must not erase structural
-                // message mutations. Refresh only the few source types whose
-                // lifecycle meaning is known from their trusted event type; all
-                // other warm rows retain the bounded metadata-only path.
-                if event.projection_kind.is_none()
-                    || structural_kind
-                        .is_some_and(|kind| event.projection_kind.as_deref() != Some(kind))
-                {
-                    let payload = source_payload(&store, workspace, thread, event).await?;
+            events_by_turn.push((
+                events,
+                alias_events,
+                has_event_input,
+                has_authoritative_event_input,
+            ));
+        }
+        // Classify cold metadata across turn boundaries. The repository limits each
+        // read by both row count and payload bytes, including single large originals.
+        let mut cold = events_by_turn.iter_mut().flat_map(|(events, ..)| events.iter_mut()).filter(|event| {
+            use pioneer_protocol::constants::events as kinds;
+            let structural = match event.source_type.as_str() {
+                kinds::TURN_STARTED => Some("input"),
+                kinds::TURN_MESSAGE_EDITED => Some("input_revision"),
+                kinds::TURN_MESSAGE_DELETED => Some("input_deleted"),
+                _ => None,
+            };
+            event.projection_kind.is_none()
+                || structural.is_some_and(|kind| event.projection_kind.as_deref() != Some(kind))
+        });
+        loop {
+            let mut page = cold.by_ref().take(pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize)
+                .collect::<Vec<_>>();
+            if page.is_empty() { break; }
+            while !page.is_empty() {
+                let references = page.iter().map(|row| row.reference.clone()).collect::<Vec<_>>();
+                let (count, payloads) = store.compaction_reference_payload_batch(workspace, thread, &references).await?;
+                ensure!(count > 0 && count <= page.len() && count == payloads.len(), "invalid cold event batch");
+                #[cfg(test)]
+                let _raw_payloads = observe_payload_batch(&payloads);
+                for (event, payload) in page.drain(..count).zip(payloads) {
                     let parsed: Event = serde_json::from_str(&payload)?;
-                    ensure!(
-                        store
-                            .compaction_record_event_projection(
-                                workspace,
-                                thread,
-                                &event.reference,
-                                &parsed
-                            )
-                            .await?,
-                        "canonical event changed while refreshing history metadata"
-                    );
+                    ensure!(store.compaction_record_event_projection(workspace, thread, &event.reference, &parsed).await?,
+                        pioneer_crud::compaction::HistoryPreparationChanged("event changed during metadata refresh"));
                     let (item, kind) = pioneer_crud::compaction::event_projection_metadata(&parsed);
                     event.item_id = item;
                     event.projection_kind = Some(kind.into());
-                    // Relationship discovery retains metadata only. Bodies that
-                    // survive the later projection filters are loaded on demand.
-                    event.payload = None;
-                    event.incomplete = true;
                 }
             }
-            has_event_input |= events.iter().any(|row| {
+        }
+        for (events, alias_events, has_event_input, has_authoritative_event_input) in &mut events_by_turn {
+            *has_event_input |= events.iter().any(|row| {
                 matches!(
                     row.projection_kind.as_deref(),
                     Some("input" | "input_revision" | "input_deleted")
                 )
             });
-            has_authoritative_event_input |= events.iter().any(|row| {
+            *has_authoritative_event_input |= events.iter().any(|row| {
                 matches!(
                     row.projection_kind.as_deref(),
                     Some("input" | "input_revision")
@@ -2574,251 +2715,339 @@ async fn load_line_history_inner(
                 .iter()
                 .map(|event| (event.reference.clone(), event))
                 .collect();
-            for original in &mut alias_events {
+            for original in alias_events {
                 if let Some(event) = refreshed.get(&original.reference) {
                     original.item_id = event.item_id.clone();
                     original.projection_kind = event.projection_kind.clone();
                 }
             }
-            events_by_turn.push((
-                events,
-                alias_events,
-                has_event_input,
-                has_authoritative_event_input,
-            ));
         }
         let mut history = Vec::new();
-        for (turn, (events, alias_events, has_event_input, has_authoritative_event_input)) in
-            turns.into_iter().zip(events_by_turn)
-        {
-            // A later terminal transition cannot expose the pending portion of an
-            // active parent's already captured snapshot. Use only events below its
-            // fence; mutable turn.status is not a historical boundary.
-            let captured_active = events
-                .iter()
-                .filter_map(|event| {
-                    use pioneer_protocol::constants::events as kinds;
-                    match event.source_type.as_str() {
-                        kinds::TURN_COMPLETED | kinds::TURN_FAILED | kinds::TURN_BLOCKED => Some(false),
-                        kinds::TURN_STARTED
-                        | kinds::TURN_EXECUTION_WINDOW_STARTED
-                        | kinds::TURN_EXECUTION_WINDOW_CONTINUED => Some(true),
-                        kinds::ITEM_STARTED if event.projection_kind.as_deref() == Some("start") => {
-                            Some(true)
-                        }
-                        _ => None,
-                    }
-                })
-                .next_back()
-                .unwrap_or(true);
-            let failure_sequences = events
-                .iter()
-                .filter(|row| {
-                    matches!(
-                        row.source_type.as_str(),
-                        pioneer_protocol::constants::events::TURN_FAILED
-                            | pioneer_protocol::constants::events::TURN_BLOCKED
-                    )
-                })
-                .map(|row| row.sequence)
-                .collect::<BTreeSet<_>>();
-            let delivery_outcome_sequences = events
-                .iter()
-                .filter(|row| {
-                    row.source_type == pioneer_protocol::constants::events::ITEM_COMPLETED
-                        && row
+        let mut causal = BTreeMap::new();
+        if causal_task_context {
+            for page in turns.chunks(64) {
+                let ids = page.iter().map(|turn| turn.id.as_str()).collect::<Vec<_>>();
+                for boundary in store.compaction_history_causal_boundaries(workspace, thread, &ids, fence).await? {
+                    causal.insert(boundary.turn_id.clone(), boundary);
+                }
+            }
+        }
+        let mut remaining_turns = turns.into_iter().zip(events_by_turn);
+        loop {
+            let mut plans = Vec::new();
+            for (turn, (events, alias_events, has_event_input, has_authoritative_event_input)) in
+                remaining_turns.by_ref().take(64)
+            {
+                let mut contexts = context_rows.remove(&turn.id).unwrap_or_default();
+                // Dispatch markers are local recovery metadata and never model messages.
+                contexts.retain(|row| {
+                    row.source_type != "runtime_context_v1"
+                        || row
                             .item_id
                             .as_deref()
-                            .and_then(pioneer_protocol::task_delivery_id_from_result_item_id)
-                            .is_some()
-                })
-                .map(|row| row.sequence)
-                .collect::<BTreeSet<_>>();
-            let starts = events
-                .iter()
-                .filter(|row| row.projection_kind.as_deref() == Some("start"))
-                .filter_map(|row| row.item_id.as_ref().map(|id| (id.clone(), row.sequence)))
-                .collect::<BTreeMap<_, _>>();
-            let mut contexts = metadata(
-                &store,
-                workspace,
-                thread,
-                &turn.id,
-                PagedSource::ProviderContext,
-                turn.context_high_water,
-                fence,
-            )
-            .await?;
-            // Dispatch markers are local recovery metadata and never model messages.
-            contexts.retain(|row| row.source_type != "runtime_context_v1"
-                || row.item_id.as_deref().and_then(pioneer_agent::compaction::thread_pages::dispatch_target).is_none());
-            let has_input_projection = contexts.iter().any(|row| row.source_type == "turn_input_projection_v1");
-            let presentations = contexts.iter().filter_map(|row| {
-                let item = super::thread_pages::presentation_target(&row.source_type, row.item_id.as_deref())?;
-                Some((item.to_owned(), row.reference.clone()))
-            }).collect::<BTreeMap<_, _>>();
-            let replays = contexts.iter().filter_map(|row| {
-                let item = super::thread_pages::replay_target(&row.source_type, row.item_id.as_deref())?;
-                Some((item.to_owned(), row.reference.clone()))
-            }).collect::<BTreeMap<_, _>>();
-            contexts.retain(|row| {
-                let item = row.item_id.as_deref();
-                super::thread_pages::presentation_target(&row.source_type, item).is_none()
-                    && super::thread_pages::replay_target(&row.source_type, item).is_none()
-            });
-            // Covered provider rows are removed before payload reads, but their
-            // durable item relationship must still suppress the corresponding UI
-            // event copy. This is metadata-only and does not make an unrelated
-            // event or item part of checkpoint coverage.
-            let context_aliases = contexts
-                .iter()
-                .filter(|row| matches!(row.source_type.as_str(), "tool_result_v2" | "runtime_context_v1") && is_covered(&row.reference))
-                .filter_map(|row| row.item_id.clone())
-                .collect::<BTreeSet<_>>();
-            if covered.is_some() {
-                let mut uncovered = Vec::with_capacity(contexts.len());
-                for row in contexts {
-                    if is_covered(&row.reference) {
-                        continue;
+                            .and_then(pioneer_agent::compaction::thread_pages::dispatch_target)
+                            .is_none()
+                });
+                let has_input_projection = contexts
+                    .iter()
+                    .any(|row| row.source_type == "turn_input_projection_v1");
+                let presentations = contexts
+                    .iter()
+                    .filter_map(|row| {
+                        let item = super::thread_pages::presentation_target(
+                            &row.source_type,
+                            row.item_id.as_deref(),
+                        )?;
+                        Some((item.to_owned(), row.reference.clone()))
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                let replays = contexts
+                    .iter()
+                    .filter_map(|row| {
+                        let item = super::thread_pages::replay_target(
+                            &row.source_type,
+                            row.item_id.as_deref(),
+                        )?;
+                        Some((item.to_owned(), row.reference.clone()))
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                contexts.retain(|row| {
+                    let item = row.item_id.as_deref();
+                    super::thread_pages::presentation_target(&row.source_type, item).is_none()
+                        && super::thread_pages::replay_target(&row.source_type, item).is_none()
+                });
+                // Covered provider rows are removed before payload reads, but their
+                // durable item relationship must still suppress the corresponding UI
+                // event copy. This is metadata-only and does not make an unrelated
+                // event or item part of checkpoint coverage.
+                let context_aliases = contexts
+                    .iter()
+                    .filter(|row| {
+                        matches!(
+                            row.source_type.as_str(),
+                            "tool_result_v2" | "runtime_context_v1"
+                        ) && is_covered(&row.reference)
+                    })
+                    .filter_map(|row| row.item_id.clone())
+                    .collect::<BTreeSet<_>>();
+                if covered.is_some() {
+                    let mut uncovered = Vec::with_capacity(contexts.len());
+                    for row in contexts {
+                        if is_covered(&row.reference) {
+                            continue;
+                        }
+                        if row.source_type == "tool_result_v2" {
+                            let item_covered = if let Some(item) = row.item_id.as_deref() {
+                                match store
+                                    .compaction_tool_item_reference(workspace, thread, &turn.id, item)
+                                    .await?
+                                {
+                                    Some(reference) => is_covered(&reference),
+                                    // Published checkpoint metadata records the exact
+                                    // replay row as a covered alias. Without that saved
+                                    // link, a missing item is not guessed to be covered.
+                                    None => false,
+                                }
+                            } else {
+                                false
+                            };
+                            if item_covered {
+                                continue;
+                            }
+                        }
+                        uncovered.push(row);
                     }
-                    if row.source_type == "tool_result_v2" {
-                        let item_covered = if let Some(item) = row.item_id.as_deref() {
-                            match store
-                                .compaction_tool_item_reference(workspace, thread, &turn.id, item)
-                                .await?
-                            {
-                                Some(reference) => is_covered(&reference),
-                                // Published checkpoint metadata records the exact
-                                // replay row as a covered alias. Without that saved
-                                // link, a missing item is not guessed to be covered.
-                                None => false,
+                    contexts = uncovered;
+                }
+                if let Some(selected) = selected {
+                    let mut exact = Vec::new();
+                    for row in contexts {
+                        let keep = if selected.contains(&row.reference) {
+                            true
+                        } else if row.source_type == "tool_result_v2" {
+                            if let Some(item) = row.item_id.as_deref() {
+                                store
+                                    .compaction_tool_item_reference(workspace, thread, &turn.id, item)
+                                    .await?
+                                    .is_some_and(|reference| selected.contains(&reference))
+                            } else {
+                                false
                             }
                         } else {
                             false
                         };
-                        if item_covered {
-                            continue;
+                        if keep {
+                            exact.push(row);
                         }
                     }
-                    uncovered.push(row);
+                    contexts = exact;
                 }
-                contexts = uncovered;
-            }
-            if let Some(selected) = selected {
-                let mut exact = Vec::new();
-                for row in contexts {
-                    let keep = if selected.contains(&row.reference) {
-                        true
-                    } else if row.source_type == "tool_result_v2" {
-                        if let Some(item) = row.item_id.as_deref() {
-                            store
-                                .compaction_tool_item_reference(workspace, thread, &turn.id, item)
-                                .await?
-                                .is_some_and(|reference| selected.contains(&reference))
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if keep {
-                        exact.push(row);
-                    }
-                }
-                contexts = exact;
-            }
-            let mut aliases = covered_item_alias_index
-                .as_ref()
-                .and_then(|threads| threads.get(thread))
-                .and_then(|turns| turns.get(turn.id.as_str()))
-                .into_iter()
-                .flat_map(|items| items.iter().copied())
-                .map(str::to_owned)
-                .collect::<BTreeSet<_>>();
-            let mut exact_ui_aliases = BTreeSet::new();
-            aliases.extend(context_aliases);
-            aliases.extend(
-                contexts
-                    .iter()
-                    .filter(|row| matches!(row.source_type.as_str(), "tool_result_v2" | "runtime_context_v1"))
-                    .filter_map(|row| row.item_id.clone()),
-            );
-            let mut ordered = Vec::<(i64, Vec<ChatMessage>)>::new();
-            let use_input_rows = if let Some(selected) = selected {
-                selected
-                    .iter()
-                    .any(|source| source.scope == format!("input:{}", turn.id))
-            } else {
-                turn.input_high_water > 0
-                    && (matches!(turn.send_mode.as_deref(), Some("agent" | "chat")) || !has_event_input)
-            };
-            if use_input_rows {
-                let mut rows = metadata(
-                    &store,
-                    workspace,
-                    thread,
-                    &turn.id,
-                    PagedSource::Input,
-                    turn.input_high_water,
-                    fence,
-                )
-                .await?;
-                rows.retain(|row| {
-                    !is_covered(&row.reference)
-                        && selected.is_none_or(|sources| sources.contains(&row.reference))
+                let mut aliases = covered_item_alias_index
+                    .as_ref()
+                    .and_then(|threads| threads.get(thread))
+                    .and_then(|turns| turns.get(turn.id.as_str()))
+                    .into_iter()
+                    .flat_map(|items| items.iter().copied())
+                    .map(str::to_owned)
+                    .collect::<BTreeSet<_>>();
+                aliases.extend(context_aliases);
+                aliases.extend(
+                    contexts
+                        .iter()
+                        .filter(|row| {
+                            matches!(
+                                row.source_type.as_str(),
+                                "tool_result_v2" | "runtime_context_v1"
+                            )
+                        })
+                        .filter_map(|row| row.item_id.clone()),
+                );
+                let use_input_rows = if let Some(selected) = selected {
+                    selected
+                        .iter()
+                        .any(|source| source.scope == format!("input:{}", turn.id))
+                } else {
+                    turn.input_high_water > 0
+                        && (matches!(turn.send_mode.as_deref(), Some("agent" | "chat"))
+                            || !has_event_input)
+                };
+                let inputs = if use_input_rows {
+                    let mut rows = input_rows.remove(&turn.id).unwrap_or_default();
+                    rows.retain(|row| {
+                        !is_covered(&row.reference)
+                            && selected.is_none_or(|sources| sources.contains(&row.reference))
+                    });
+                    rows
+                } else {
+                    Vec::new()
+                };
+                plans.push(TurnOriginals {
+                    turn,
+                    events,
+                    alias_events,
+                    inputs,
+                    contexts,
+                    aliases,
+                    presentations,
+                    replays,
+                    has_input_projection,
+                    use_input_rows,
+                    has_authoritative_event_input,
                 });
-                let mut inputs = Vec::new();
-                let mut sources = Vec::new();
-                let mut rows = VecDeque::from(rows);
-                while !rows.is_empty() {
-                    for (row, payload) in
-                        take_source_payload_batch(store, workspace, thread, &mut rows).await?
-                    {
+            }
+            if plans.is_empty() {
+                break;
+            }
+
+            let mut originals = SelectedOriginals::from_rows(
+                plans
+                    .iter()
+                    .flat_map(|plan| plan.inputs.iter().chain(&plan.contexts)),
+            );
+            let mut event_plans = Vec::with_capacity(plans.len());
+            for TurnOriginals {
+                turn,
+                events,
+                alias_events,
+                inputs: rows,
+                contexts,
+                mut aliases,
+                presentations,
+                replays,
+                has_input_projection,
+                use_input_rows,
+                has_authoritative_event_input,
+            } in plans
+            {
+                // A later terminal transition cannot expose the pending portion of an
+                // active parent's already captured snapshot. Use only events below its
+                // fence; mutable turn.status is not a historical boundary.
+                let captured_active = events
+                    .iter()
+                    .filter_map(|event| {
+                        use pioneer_protocol::constants::events as kinds;
+                        match event.source_type.as_str() {
+                            kinds::TURN_COMPLETED | kinds::TURN_FAILED | kinds::TURN_BLOCKED => {
+                                Some(false)
+                            }
+                            kinds::TURN_STARTED
+                            | kinds::TURN_EXECUTION_WINDOW_STARTED
+                            | kinds::TURN_EXECUTION_WINDOW_CONTINUED => Some(true),
+                            kinds::ITEM_STARTED
+                                if event.projection_kind.as_deref() == Some("start") =>
+                            {
+                                Some(true)
+                            }
+                            _ => None,
+                        }
+                    })
+                    .next_back()
+                    .unwrap_or(true);
+                let failure_sequences = events
+                    .iter()
+                    .filter(|row| {
+                        matches!(
+                            row.source_type.as_str(),
+                            pioneer_protocol::constants::events::TURN_FAILED
+                                | pioneer_protocol::constants::events::TURN_BLOCKED
+                        )
+                    })
+                    .map(|row| row.sequence)
+                    .collect::<BTreeSet<_>>();
+                let delivery_outcome_sequences = events
+                    .iter()
+                    .filter(|row| {
+                        row.source_type == pioneer_protocol::constants::events::ITEM_COMPLETED
+                            && row
+                                .item_id
+                                .as_deref()
+                                .and_then(pioneer_protocol::task_delivery_id_from_result_item_id)
+                                .is_some()
+                    })
+                    .map(|row| row.sequence)
+                    .collect::<BTreeSet<_>>();
+                let starts = events
+                    .iter()
+                    .filter(|row| row.projection_kind.as_deref() == Some("start"))
+                    .filter_map(|row| row.item_id.as_ref().map(|id| (id.clone(), row.sequence)))
+                    .collect::<BTreeMap<_, _>>();
+                let mut exact_ui_aliases = BTreeSet::new();
+                let mut ordered = Vec::<(i64, Vec<ChatMessage>)>::new();
+                if !rows.is_empty() {
+                    let mut inputs = Vec::new();
+                    let mut sources = Vec::new();
+                    for row in rows {
+                        let payload = originals.take(store, workspace, thread, &row).await?;
                         inputs.push(serde_json::from_str::<pioneer_protocol::UserInput>(
                             &payload,
                         )?);
                         sources.push(row.reference);
                     }
-                }
-                if !inputs.is_empty() {
                     let mut message = input_message(&inputs)?;
                     message.provenance =
                         Some(origin(workspace, thread, &turn.id, "user-input", sources));
                     ordered.push((0, vec![message]));
                 }
-            }
-            let mut pending: Option<Round> = None;
-            let mut contexts = VecDeque::from(contexts);
-            while !contexts.is_empty() {
-                for (row, payload) in
-                    take_source_payload_batch(store, workspace, thread, &mut contexts).await?
-                {
+                let mut pending: Option<Round> = None;
+                for row in contexts {
+                    let payload = originals.take(store, workspace, thread, &row).await?;
                     match row.source_type.as_str() {
-                        "system_snapshot_v1" => {},
+                        "system_snapshot_v1" => {}
                         "turn_input_projection_v1" | "runtime_context_v1" => {
                             if let Some(round) = pending.take() {
-                                finish_round(workspace, thread, &turn.id, round, captured_active, &mut ordered)?;
+                                finish_round(
+                                    workspace,
+                                    thread,
+                                    &turn.id,
+                                    round,
+                                    captured_active,
+                                    &mut ordered,
+                                )?;
                             }
                             let view: pioneer_tools::ToolResultView = serde_json::from_str(&payload)?;
-                            let pioneer_tools::ToolResultView::Json { value, truncated: false } = view else {
+                            let pioneer_tools::ToolResultView::Json {
+                                value,
+                                truncated: false,
+                            } = view
+                            else {
                                 anyhow::bail!("runtime context projection is incomplete")
                             };
                             let mut message: ChatMessage = serde_json::from_value(value)?;
-                            ensure!(message.role == Role::User, "runtime context must be user-level");
+                            ensure!(
+                                message.role == Role::User,
+                                "runtime context must be user-level"
+                            );
                             let input = row.source_type == "turn_input_projection_v1";
-                            let unit = if input { "turn-input-projection".to_owned() } else {
-                                row.item_id.clone().ok_or_else(|| anyhow::anyhow!("runtime context item missing"))?
+                            let unit = if input {
+                                "turn-input-projection".to_owned()
+                            } else {
+                                row.item_id
+                                    .clone()
+                                    .ok_or_else(|| anyhow::anyhow!("runtime context item missing"))?
                             };
-                            message.provenance = Some(origin(workspace, thread, &turn.id, &unit, vec![row.reference]));
+                            message.provenance = Some(origin(
+                                workspace,
+                                thread,
+                                &turn.id,
+                                &unit,
+                                vec![row.reference],
+                            ));
                             if input {
                                 // Cover both the exact model projection and its clean input
                                 // sources so compaction cannot later resurrect the raw command.
-                                let input_sources = ordered.iter().filter(|(sequence, _)| *sequence == 0)
+                                let input_sources = ordered
+                                    .iter()
+                                    .filter(|(sequence, _)| *sequence == 0)
                                     .flat_map(|(_, messages)| messages.iter())
                                     .filter_map(|message| message.provenance.as_ref())
                                     .flat_map(|origin| origin.sources.iter().cloned())
                                     .collect::<Vec<_>>();
-                                message.provenance.as_mut().expect("projection origin assigned").sources.extend(input_sources);
+                                message
+                                    .provenance
+                                    .as_mut()
+                                    .expect("projection origin assigned")
+                                    .sources
+                                    .extend(input_sources);
                                 ordered.retain(|(sequence, _)| *sequence != 0);
                                 ordered.push((0, vec![message]));
                             } else {
@@ -2846,10 +3075,28 @@ async fn load_line_history_inner(
                                 // exact reasoning/final UI copies, keeping stored events.
                                 if envelope.ui_copies.is_none() {
                                     aliases.insert(envelope.round_id.clone());
-                                    if let Some(item)=row.item_id.as_ref(){aliases.insert(item.clone());}
+                                    if let Some(item) = row.item_id.as_ref() {
+                                        aliases.insert(item.clone());
+                                    }
                                 }
-                                let evidence=provider_round_evidence_at_fence(store,workspace,thread,&turn.id,&row.reference,&envelope,row.item_id.as_deref(),&alias_events).await?;
-                                exact_ui_aliases.extend(evidence.aliases.iter().map(|alias| SourceRef{scope:alias.source.scope.clone(),id:alias.source.id.clone(),version:alias.source.version.clone()}));
+                                let evidence = provider_round_evidence_at_fence(
+                                    store,
+                                    workspace,
+                                    thread,
+                                    &turn.id,
+                                    &row.reference,
+                                    &envelope,
+                                    row.item_id.as_deref(),
+                                    &alias_events,
+                                )
+                                .await?;
+                                exact_ui_aliases.extend(evidence.aliases.iter().map(|alias| {
+                                    SourceRef {
+                                        scope: alias.source.scope.clone(),
+                                        id: alias.source.id.clone(),
+                                        version: alias.source.version.clone(),
+                                    }
+                                }));
                                 pending = Some(Round {
                                     sequence: starts
                                         .get(&envelope.round_id)
@@ -2893,14 +3140,26 @@ async fn load_line_history_inner(
                             };
                             let full: ChatMessage = serde_json::from_value(value)?;
                             let reference = serde_json::json!({"workspace_id":workspace,"thread_id":thread,"turn_id":turn.id,"item_id":item}).to_string();
-                            let replay = if pioneer_agent::compaction::thread_pages::is_thread_reader(&full) {
-                                super::thread_pages::read_replay(store, workspace, thread, replays.get(&item)).await?
-                            } else {
-                                None
-                            };
+                            let replay =
+                                if pioneer_agent::compaction::thread_pages::is_thread_reader(&full) {
+                                    super::thread_pages::read_replay(
+                                        store,
+                                        workspace,
+                                        thread,
+                                        replays.get(&item),
+                                    )
+                                    .await?
+                                } else {
+                                    None
+                                };
                             let message = super::thread_pages::restore_tool_result(
-                                store, &full, &reference, presentations.get(&item), replay.as_ref(),
-                            ).await?;
+                                store,
+                                &full,
+                                &reference,
+                                presentations.get(&item),
+                                replay.as_ref(),
+                            )
+                            .await?;
                             let source = store
                                 .compaction_tool_item_reference(workspace, thread, &turn.id, &item)
                                 .await?
@@ -2913,162 +3172,170 @@ async fn load_line_history_inner(
                         _ => anyhow::bail!("unsupported model history context source"),
                     }
                 }
-            }
-            if let Some(round) = pending {
-                finish_round(
-                    workspace,
-                    thread,
-                    &turn.id,
-                    round,
-                    captured_active,
-                    &mut ordered,
-                )?;
-            }
-            let latest_input = events
-                .iter()
-                .filter(|row| {
-                    matches!(
-                        row.projection_kind.as_deref(),
-                        Some("input" | "input_revision" | "input_deleted")
-                    )
-                })
-                .map(|row| row.sequence)
-                .max();
-            let last_input_revision = events
-                .iter()
-                .filter(|row| {
-                    matches!(
-                        row.projection_kind.as_deref(),
-                        Some("input_revision" | "input_deleted")
-                    )
-                })
-                .map(|row| row.sequence)
-                .max();
-            let mut last_attachment_copies = BTreeMap::<String, i64>::new();
-            for row in &events {
-                if row.projection_kind.as_deref() == Some("input_copy")
-                    && let Some(item) = &row.item_id
-                {
-                    last_attachment_copies
-                        .entry(item.clone())
-                        .and_modify(|sequence| *sequence = (*sequence).max(row.sequence))
-                        .or_insert(row.sequence);
+                if let Some(round) = pending {
+                    finish_round(
+                        workspace,
+                        thread,
+                        &turn.id,
+                        round,
+                        captured_active,
+                        &mut ordered,
+                    )?;
                 }
-            }
-            let mut selected_events = events.into_iter().filter(|row| {
-                let kind = row.projection_kind.as_deref().unwrap_or("observation");
-                let superseded_copy = kind == "input_copy"
-                    && (last_input_revision.is_some_and(|revision| row.sequence <= revision)
-                        || row.item_id.as_ref().is_some_and(|item| {
-                            last_attachment_copies.get(item) != Some(&row.sequence)
-                        }));
-                let metadata_only = matches!(kind, "start" | "technical")
-                    || exact_ui_aliases.contains(&row.reference) || row.item_id.as_ref().is_some_and(|id| aliases.contains(id));
-                let superseded_input = matches!(kind, "input" | "input_revision" | "input_deleted")
-                    && (use_input_rows || has_input_projection || Some(row.sequence) != latest_input);
-                let projected_input_copy = has_input_projection && kind == "input_copy";
-                !superseded_copy && !metadata_only && !superseded_input && !projected_input_copy
-            });
-            loop {
-                let mut page = selected_events
-                    .by_ref()
-                    .take(pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize)
-                    .collect::<Vec<_>>();
-                if page.is_empty() {
-                    break;
-                }
-                while !page.is_empty() {
-                    let references = page
-                        .iter()
-                        .map(|row| row.reference.clone())
-                        .collect::<Vec<_>>();
-                    let (consumed, payloads) = store
-                        .compaction_reference_payload_batch(workspace, thread, &references)
-                        .await?;
-                        record_work(Work::Pages, 1);
-                    ensure!(
-                        consumed > 0 && consumed == payloads.len(),
-                        "event payload batch made no progress"
-                    );
-                    let ready = page.drain(..consumed).collect::<Vec<_>>();
-                    for (row, payload) in ready.into_iter().zip(payloads) {
-                        let event: Event = serde_json::from_str(&payload)?;
-                        ensure!(
-                            event.workspace_id() == workspace
-                                && event.thread_id() == thread
-                                && event.turn_id() == turn.id,
-                            "canonical event scope mismatch"
-                        );
-                        let Some(mut message) = event_message_with_input_copy_policy(
-                            event.clone(),
-                            (use_input_rows || has_authoritative_event_input)
-                                && row.projection_kind.as_deref() == Some("input_copy"),
-                            true,
-                            false,
-                        )?
-                        else {
-                            if row.projection_kind.as_deref() != Some("technical")
-                                && pioneer_crud::compaction::event_projection_metadata(&event).1
-                                    == "technical"
-                            {
-                                ensure!(
-                                    store
-                                        .compaction_record_event_projection(
-                                            workspace,
-                                            thread,
-                                            &row.reference,
-                                            &event,
-                                        )
-                                        .await?,
-                                    "canonical event changed while caching model exclusion"
-                                );
-                            }
-                            continue;
-                        };
-                        message.provenance = Some(origin(
-                            workspace,
-                            thread,
-                            &turn.id,
-                            &row.reference.id,
-                            vec![row.reference.clone()],
-                        ));
-                        ordered.push((row.sequence, vec![message]));
+                let latest_input = events
+                    .iter()
+                    .filter(|row| {
+                        matches!(
+                            row.projection_kind.as_deref(),
+                            Some("input" | "input_revision" | "input_deleted")
+                        )
+                    })
+                    .map(|row| row.sequence)
+                    .max();
+                let last_input_revision = events
+                    .iter()
+                    .filter(|row| {
+                        matches!(
+                            row.projection_kind.as_deref(),
+                            Some("input_revision" | "input_deleted")
+                        )
+                    })
+                    .map(|row| row.sequence)
+                    .max();
+                let mut last_attachment_copies = BTreeMap::<String, i64>::new();
+                for row in &events {
+                    if row.projection_kind.as_deref() == Some("input_copy")
+                        && let Some(item) = &row.item_id
+                    {
+                        last_attachment_copies
+                            .entry(item.clone())
+                            .and_modify(|sequence| *sequence = (*sequence).max(row.sequence))
+                            .or_insert(row.sequence);
                     }
                 }
+                let selected_events = events
+                    .into_iter()
+                    .filter(|row| {
+                        let kind = row.projection_kind.as_deref().unwrap_or("observation");
+                        let superseded_copy = kind == "input_copy"
+                            && (last_input_revision.is_some_and(|revision| row.sequence <= revision)
+                                || row.item_id.as_ref().is_some_and(|item| {
+                                    last_attachment_copies.get(item) != Some(&row.sequence)
+                                }));
+                        let metadata_only = matches!(kind, "start" | "technical")
+                            || exact_ui_aliases.contains(&row.reference)
+                            || row.item_id.as_ref().is_some_and(|id| aliases.contains(id));
+                        let superseded_input =
+                            matches!(kind, "input" | "input_revision" | "input_deleted")
+                                && (use_input_rows
+                                    || has_input_projection
+                                    || Some(row.sequence) != latest_input);
+                        let projected_input_copy = has_input_projection && kind == "input_copy";
+                        !superseded_copy && !metadata_only && !superseded_input && !projected_input_copy
+                    })
+                    .collect::<Vec<_>>();
+                event_plans.push(TurnEvents {
+                    turn,
+                    ordered,
+                    selected_events,
+                    authoritative_input: use_input_rows || has_authoritative_event_input,
+                    failure_sequences,
+                    delivery_outcome_sequences,
+                });
             }
-            if causal_task_context {
-                let boundary = store
-                    .compaction_history_causal_boundary(workspace, thread, &turn.id, fence)
-                    .await?;
-                let completed_work = ordered
+            drop(originals);
+            let mut originals = SelectedOriginals::from_rows(
+                event_plans
                     .iter()
-                    .flat_map(|(_, messages)| messages)
-                    .any(|message| matches!(message.role, Role::Assistant | Role::Tool));
-                if boundary.delegated_command
-                    && fence.source_turn.as_deref() != Some(turn.id.as_str())
-                    && !completed_work
-                    && failure_sequences.is_empty()
-                    && !boundary.delivered_outcome
-                {
-                    // An unfinished sibling command is not the next Task's input.
-                    continue;
-                }
-                if boundary.task_transport {
-                    // Task cards/occurrence inputs are UI transport copies. Keep
-                    // the acknowledged outcome and actual failures, with their own
-                    // source IDs, instead of copying the command from the card.
-                    for (sequence, messages) in &mut ordered {
-                        if !failure_sequences.contains(sequence)
-                            && !delivery_outcome_sequences.contains(sequence)
+                    .flat_map(|plan| plan.selected_events.iter()),
+            );
+            for TurnEvents {
+                turn,
+                mut ordered,
+                selected_events,
+                authoritative_input,
+                failure_sequences,
+                delivery_outcome_sequences,
+            } in event_plans
+            {
+                for row in selected_events {
+                    let payload = originals.take(store, workspace, thread, &row).await?;
+                    let event: Event = serde_json::from_str(&payload)?;
+                    ensure!(
+                        event.workspace_id() == workspace
+                            && event.thread_id() == thread
+                            && event.turn_id() == turn.id,
+                        "canonical event scope mismatch"
+                    );
+                    let Some(mut message) = event_message_with_input_copy_policy(
+                        event.clone(),
+                        authoritative_input && row.projection_kind.as_deref() == Some("input_copy"),
+                        true,
+                        false,
+                    )?
+                    else {
+                        if row.projection_kind.as_deref() != Some("technical")
+                            && pioneer_crud::compaction::event_projection_metadata(&event).1
+                                == "technical"
                         {
-                            messages
-                                .retain(|message| matches!(message.role, Role::Assistant | Role::Tool));
+                            ensure!(
+                                store
+                                    .compaction_record_event_projection(
+                                        workspace,
+                                        thread,
+                                        &row.reference,
+                                        &event,
+                                    )
+                                    .await?,
+                                pioneer_crud::compaction::HistoryPreparationChanged("canonical event changed while caching model exclusion")
+                            );
+                        }
+                        continue;
+                    };
+                    message.provenance = Some(origin(
+                        workspace,
+                        thread,
+                        &turn.id,
+                        &row.reference.id,
+                        vec![row.reference.clone()],
+                    ));
+                    ordered.push((row.sequence, vec![message]));
+                }
+                if causal_task_context {
+                    let boundary = causal
+                        .remove(&turn.id)
+                        .ok_or_else(|| anyhow::anyhow!("missing causal history boundary"))?;
+                    let completed_work = ordered
+                        .iter()
+                        .flat_map(|(_, messages)| messages)
+                        .any(|message| matches!(message.role, Role::Assistant | Role::Tool));
+                    if boundary.delegated_command
+                        && fence.source_turn.as_deref() != Some(turn.id.as_str())
+                        && !completed_work
+                        && failure_sequences.is_empty()
+                        && !boundary.delivered_outcome
+                    {
+                        // An unfinished sibling command is not the next Task's input.
+                        continue;
+                    }
+                    if boundary.task_transport {
+                        // Task cards/occurrence inputs are UI transport copies. Keep
+                        // the acknowledged outcome and actual failures, with their own
+                        // source IDs, instead of copying the command from the card.
+                        for (sequence, messages) in &mut ordered {
+                            if !failure_sequences.contains(sequence)
+                                && !delivery_outcome_sequences.contains(sequence)
+                            {
+                                messages.retain(|message| {
+                                    matches!(message.role, Role::Assistant | Role::Tool)
+                                });
+                            }
                         }
                     }
                 }
+                ordered.sort_by_key(|(sequence, _)| *sequence);
+                history.extend(ordered.into_iter().flat_map(|(_, messages)| messages));
             }
-            ordered.sort_by_key(|(sequence, _)| *sequence);
-            history.extend(ordered.into_iter().flat_map(|(_, messages)| messages));
         }
         record_work(Work::Messages, history.len() as u64);
         Ok(history)

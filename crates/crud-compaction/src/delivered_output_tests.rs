@@ -979,6 +979,110 @@ async fn delivered_output_cold_page_refresh_keeps_exact_sources_across_append_bo
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn history_selection_pages_keep_all_delivery_keys_and_recheck_one() {
+    let statements = RecordedStatements::default();
+    let store = store_recording_statements(Some(statements.clone())).await;
+    delivered_output_fixture(&store, "Zseed", "ack-turn").await;
+    let db = store.database_connection();
+    let count = crate::SOURCE_PAGE_ROWS as i64 + 7;
+    // In byte order Zseed precedes all the long a-keys. A byte-limited page
+    // resumes inside the a-keys even when the database locale sorts Z last.
+    db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+        "INSERT INTO task_delivery(id,workspace_id,task_id,run_id,delivery_key,mode,thread_target,
+             target_thread_id,status,attempt_count,max_attempts,delivered_turn_id)
+         SELECT repeat('a',2048)||lpad(n::text,4,'0'),'ws','task-Zseed','run-Zseed','page-'||n,'thread','origin_thread',
+                'thread','delivered',1,1,'ack-turn' FROM generate_series(1,$1::bigint) n",
+        [count.into()],
+    )).await.unwrap();
+    let fence = store.compaction_history_read_fence().await.unwrap();
+    let selected = store
+        .history_lane_selection("ws", "thread", None, &fence, true)
+        .await
+        .unwrap();
+    let mut stale_checkpoint = fence.clone();
+    stale_checkpoint.delivery_checkpoint = Some("no-longer-current".into());
+    assert_eq!(
+        store
+            .history_lane_selection("ws", "thread", None, &stale_checkpoint, true)
+            .await
+            .unwrap(),
+        selected,
+        "an unavailable checkpoint must retain every delivery across page boundaries"
+    );
+    let entries = selected.as_object().unwrap();
+    assert_eq!(entries.len(), count as usize + 1);
+    assert_eq!(entries["d:Zseed"]["turn"], "ack-turn");
+    for n in 1..=count {
+        assert_eq!(
+            entries
+                .get(&format!("d:{}{n:04}", "a".repeat(2048)))
+                .unwrap()["turn"],
+            "ack-turn"
+        );
+    }
+    assert!(
+        statements
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|statement| statement.sql.starts_with("WITH page AS MATERIALIZED"))
+            .count()
+            >= 2
+    );
+    let delivery = format!("{}{count:04}", "a".repeat(2048));
+    let key = format!("d:{delivery}");
+    let old = entries.get(&key).unwrap();
+    let proof = crate::HistoryPublication {
+        lanes: vec![crate::LaneHistoryRead {
+            thread: "thread".into(),
+            excluded: None,
+            head: None,
+            fence: fence.clone(),
+            selection: selected.clone(),
+            turns: None,
+            prefix_modes: serde_json::json!([]),
+        }],
+        ..Default::default()
+    };
+    store
+        .verify_history_for_dispatch("ws", &proof)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .history_delivery_matches("ws", "thread", None, &fence, &delivery, Some(old))
+            .await
+            .unwrap()
+    );
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE task_delivery SET delivered_turn_id='turn' WHERE id=$1",
+        [delivery.as_str().into()],
+    ))
+    .await
+    .unwrap();
+    assert!(
+        !store
+            .history_delivery_matches("ws", "thread", None, &fence, &delivery, Some(old))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .history_delivery_matches("ws", "thread", Some("turn"), &fence, &delivery, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .verify_history_for_dispatch("ws", &proof)
+            .await
+            .unwrap_err()
+            .is::<crate::HistoryPreparationChanged>()
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn delivered_output_exact_refresh_rejects_source_and_known_binding_changes() {
     for compressed in [false, true] {
         for mutation in ["edit", "delete", "scope", "binding"] {
@@ -1046,7 +1150,8 @@ async fn delivered_output_exact_refresh_rejects_source_and_known_binding_changes
                 store
                     .compaction_recheck_delivered_output_page("ws", "thread", &cold, &fence)
                     .await
-                    .is_err(),
+                    .unwrap_err()
+                    .is::<crate::HistoryPreparationChanged>(),
                 "{mutation} must invalidate the selected page"
             );
         }

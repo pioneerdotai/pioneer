@@ -28,6 +28,13 @@ pub enum TaskDeliveryTransition {
     Recover { cutoff: i64 },
 }
 
+pub struct PreparedDeliveryTransition {
+    prepared: crate::task_event::PreparedTaskEvent,
+    boundary: crate::task_projector::PreparedDeliveryAuthorityBoundary,
+    transition: TaskDeliveryTransition,
+    at: i64,
+}
+
 impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
     pub async fn get_task_delivery_attempt(
         &self,
@@ -97,6 +104,62 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         at: i64,
         recovery_snapshot: Option<&DeliveryRecoverySnapshot>,
     ) -> Result<TaskDeliveryTransitionOutcome<AppendedTaskEvent>> {
+        let prepared = self
+            .prepare_delivery_transition(event, transition, at)
+            .await?;
+        let tx = self.connection.begin().await?;
+        let result = self
+            .apply_delivery_transition(&tx, prepared, recovery_snapshot)
+            .await;
+        match result {
+            Ok(TaskDeliveryTransitionOutcome::Applied(event)) => {
+                tx.commit().await?;
+                Ok(TaskDeliveryTransitionOutcome::Applied(event.into_owned()))
+            }
+            Ok(TaskDeliveryTransitionOutcome::Superseded) => {
+                tx.rollback().await?;
+                Ok(TaskDeliveryTransitionOutcome::Superseded)
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn prepare_thread_completion(
+        &self,
+        event: TaskEventPayload,
+    ) -> Result<PreparedDeliveryTransition> {
+        let TaskEventPayload::DeliveryDelivered { delivery, .. } = &event else {
+            bail!("expected a thread delivery completion");
+        };
+        anyhow::ensure!(
+            delivery.mode == pioneer_protocol::TaskDeliveryMode::Thread,
+            "expected a thread destination"
+        );
+        let at = delivery
+            .delivered_at
+            .context("missing delivery completion time")?;
+        self.prepare_delivery_transition(event, TaskDeliveryTransition::Finish, at)
+            .await
+    }
+
+    pub async fn confirm_thread_delivery_in_transaction(
+        &self,
+        tx: &sea_orm::DatabaseTransaction,
+        completion: PreparedDeliveryTransition,
+    ) -> Result<TaskDeliveryTransitionOutcome<crate::event_records::DeferredAppendedTaskEvent>>
+    {
+        self.apply_delivery_transition(tx, completion, None).await
+    }
+
+    async fn prepare_delivery_transition(
+        &self,
+        event: TaskEventPayload,
+        transition: TaskDeliveryTransition,
+        at: i64,
+    ) -> Result<PreparedDeliveryTransition> {
         let prepared = prepare_task_events_for_write(&self.connection, vec![event])
             .await?
             .pop()
@@ -153,154 +216,151 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
                 TaskDeliveryTransition::Recover { .. } => TaskDeliveryCommitTestKind::Recovery,
             })
             .await;
-        let tx = self.connection.begin().await?;
-        let result = async {
-            let (delivery, attempt) = match (prepared.payload(), transition) {
-                (
-                    TaskEventPayload::DeliveryStarted { delivery, attempt },
-                    TaskDeliveryTransition::Start,
-                )
-                | (
-                    TaskEventPayload::DeliveryDelivered { delivery, attempt },
-                    TaskDeliveryTransition::Finish,
-                )
-                | (
-                    TaskEventPayload::DeliveryFailed { delivery, attempt },
-                    TaskDeliveryTransition::Finish | TaskDeliveryTransition::Recover { .. },
-                ) => (delivery, attempt),
-                _ => bail!("invalid delivery lifecycle operation"),
-            };
-            if attempt.delivery_id != delivery.id
-                || attempt.attempt_number != delivery.attempt_count
-            {
-                bail!("delivery transition has inconsistent attempt ownership");
+        Ok(PreparedDeliveryTransition {
+            prepared,
+            boundary,
+            transition,
+            at,
+        })
+    }
+
+    async fn apply_delivery_transition(
+        &self,
+        tx: &sea_orm::DatabaseTransaction,
+        operation: PreparedDeliveryTransition,
+        recovery_snapshot: Option<&DeliveryRecoverySnapshot>,
+    ) -> Result<TaskDeliveryTransitionOutcome<crate::event_records::DeferredAppendedTaskEvent>>
+    {
+        let PreparedDeliveryTransition {
+            prepared,
+            boundary,
+            transition,
+            at,
+        } = operation;
+        let (delivery, attempt) = match (prepared.payload(), transition) {
+            (
+                TaskEventPayload::DeliveryStarted { delivery, attempt },
+                TaskDeliveryTransition::Start,
+            )
+            | (
+                TaskEventPayload::DeliveryDelivered { delivery, attempt },
+                TaskDeliveryTransition::Finish,
+            )
+            | (
+                TaskEventPayload::DeliveryFailed { delivery, attempt },
+                TaskDeliveryTransition::Finish | TaskDeliveryTransition::Recover { .. },
+            ) => (delivery, attempt),
+            _ => bail!("invalid delivery lifecycle operation"),
+        };
+        if attempt.delivery_id != delivery.id || attempt.attempt_number != delivery.attempt_count {
+            bail!("delivery transition has inconsistent attempt ownership");
+        }
+        let row = task_delivery::find_delivery_by_id(tx, &delivery.id)
+            .await?
+            .context("delivery transition has no durable delivery")?;
+        // Immutable facts and authority errors never become Superseded.
+        prepared.validate_delivery_identity(&row)?;
+        task_delivery::validate_durable_delivery(&row)?;
+        let authority = boundary
+            .revalidate(tx)
+            .await?
+            .check_existing(tx, &row.status)
+            .await?;
+        if !matches!(
+            row.status.as_str(),
+            "pending" | "delivering" | "delivered" | "failed" | "cancelled"
+        ) {
+            bail!("delivery has an unknown durable status");
+        }
+        if let Some(snapshot) = recovery_snapshot {
+            if snapshot.delivery.id != row.id {
+                bail!("recovery snapshot belongs to another delivery");
             }
-            let row = task_delivery::find_delivery_by_id(&tx, &delivery.id)
-                .await?
-                .context("delivery transition has no durable delivery")?;
-            // Immutable facts and authority errors never become Superseded.
-            prepared.validate_delivery_identity(&row)?;
-            task_delivery::validate_durable_delivery(&row)?;
-            let authority = boundary
-                .revalidate(&tx)
-                .await?
-                .check_existing(&tx, &row.status)
-                .await?;
-            if !matches!(
-                row.status.as_str(),
-                "pending" | "delivering" | "delivered" | "failed" | "cancelled"
-            ) {
-                bail!("delivery has an unknown durable status");
+            if !crate::delivery_recovery::matches(tx, snapshot).await? {
+                return Ok(TaskDeliveryTransitionOutcome::Superseded);
             }
-            if let Some(snapshot) = recovery_snapshot {
-                if snapshot.delivery.id != row.id {
-                    bail!("recovery snapshot belongs to another delivery");
-                }
-                if !crate::delivery_recovery::matches(&tx, snapshot).await? {
+        }
+        let attempt_row = match transition {
+            TaskDeliveryTransition::Start => {
+                if row.status != "pending"
+                    || row.attempt_count + 1 != i64::from(delivery.attempt_count)
+                    || row
+                        .next_attempt_at
+                        .as_ref()
+                        .is_some_and(|due| due.timestamp() > at)
+                {
+                    validate_current_attempt(tx, &row).await?;
                     return Ok(TaskDeliveryTransitionOutcome::Superseded);
                 }
-            }
-            let attempt_row = match transition {
-                TaskDeliveryTransition::Start => {
-                    if row.status != "pending"
-                        || row.attempt_count + 1 != i64::from(delivery.attempt_count)
-                        || row
-                            .next_attempt_at
-                            .as_ref()
-                            .is_some_and(|due| due.timestamp() > at)
-                    {
-                        validate_current_attempt(&tx, &row).await?;
-                        return Ok(TaskDeliveryTransitionOutcome::Superseded);
-                    }
-                    // A retry may start only after its predecessor has closed.
-                    validate_current_attempt(&tx, &row).await?;
-                    if row.attempt_count >= row.max_attempts {
-                        bail!("pending delivery has exhausted its attempt budget");
-                    }
-                    if task_delivery::find_attempt_by_number(
-                        &tx,
-                        &delivery.id,
-                        delivery.attempt_count,
-                    )
+                // A retry may start only after its predecessor has closed.
+                validate_current_attempt(tx, &row).await?;
+                if row.attempt_count >= row.max_attempts {
+                    bail!("pending delivery has exhausted its attempt budget");
+                }
+                if task_delivery::find_attempt_by_number(tx, &delivery.id, delivery.attempt_count)
                     .await?
                     .is_some()
-                    {
-                        bail!("delivery next attempt already exists");
-                    }
-                    None
+                {
+                    bail!("delivery next attempt already exists");
                 }
-                TaskDeliveryTransition::Finish | TaskDeliveryTransition::Recover { .. } => {
-                    let owned = task_delivery::find_attempt_by_id(&tx, &attempt.id)
-                        .await?
-                        .context("delivery transition has no durable attempt")?;
-                    task_delivery::validate_attempt_identity(&owned, attempt)?;
-                    task_delivery::validate_durable_attempt(&owned)?;
-                    if row.attempt_count < owned.attempt_number {
-                        bail!("delivery attempt is ahead of its durable owner");
-                    }
-                    // A closed exact attempt proves that this result lost ownership.
-                    // An open old attempt is corruption, not an expected race.
-                    if owned.status != "started" {
-                        if row.attempt_count == owned.attempt_number && row.status == "delivering" {
-                            bail!("delivering delivery has a closed active attempt");
-                        }
-                        if !matches!(owned.status.as_str(), "delivered" | "failed") {
-                            bail!("delivery attempt has an unknown durable status");
-                        }
-                        if row.attempt_count == owned.attempt_number {
-                            validate_current_attempt_status(&row, &owned)?;
-                        } else {
-                            if owned.status != "failed" {
-                                bail!("terminal successful attempt has a later attempt");
-                            }
-                            validate_current_attempt(&tx, &row).await?;
-                        }
-                        return Ok(TaskDeliveryTransitionOutcome::Superseded);
-                    }
-                    if row.status != "delivering" || row.attempt_count != owned.attempt_number {
-                        bail!("started delivery attempt has no active durable owner");
-                    }
-                    if let TaskDeliveryTransition::Recover { cutoff } = transition
-                        && row.updated_at.timestamp() > cutoff
-                    {
-                        return Ok(TaskDeliveryTransitionOutcome::Superseded);
-                    }
-                    Some(owned)
+                None
+            }
+            TaskDeliveryTransition::Finish | TaskDeliveryTransition::Recover { .. } => {
+                let owned = task_delivery::find_attempt_by_id(tx, &attempt.id)
+                    .await?
+                    .context("delivery transition has no durable attempt")?;
+                task_delivery::validate_attempt_identity(&owned, attempt)?;
+                task_delivery::validate_durable_attempt(&owned)?;
+                if row.attempt_count < owned.attempt_number {
+                    bail!("delivery attempt is ahead of its durable owner");
                 }
-            };
-            let prepared = prepared
-                .with_delivery_rows(row, attempt_row)
-                .with_delivery_authority(Some(authority));
-            let appended = append_task_events_in_connection_with_delivery_policy(
-                &tx,
-                vec![prepared],
-                at,
-                false,
-                &self.outputs,
-            )
-            .await?
-            .pop()
-            .context("delivery transition returned no event")?;
-            if !appended.append_status.is_inserted() {
-                bail!("active delivery transition unexpectedly reused an existing event");
+                // A closed exact attempt proves that this result lost ownership.
+                // An open old attempt is corruption, not an expected race.
+                if owned.status != "started" {
+                    if row.attempt_count == owned.attempt_number && row.status == "delivering" {
+                        bail!("delivering delivery has a closed active attempt");
+                    }
+                    if !matches!(owned.status.as_str(), "delivered" | "failed") {
+                        bail!("delivery attempt has an unknown durable status");
+                    }
+                    if row.attempt_count == owned.attempt_number {
+                        validate_current_attempt_status(&row, &owned)?;
+                    } else {
+                        if owned.status != "failed" {
+                            bail!("terminal successful attempt has a later attempt");
+                        }
+                        validate_current_attempt(tx, &row).await?;
+                    }
+                    return Ok(TaskDeliveryTransitionOutcome::Superseded);
+                }
+                if row.status != "delivering" || row.attempt_count != owned.attempt_number {
+                    bail!("started delivery attempt has no active durable owner");
+                }
+                if let TaskDeliveryTransition::Recover { cutoff } = transition
+                    && row.updated_at.timestamp() > cutoff
+                {
+                    return Ok(TaskDeliveryTransitionOutcome::Superseded);
+                }
+                Some(owned)
             }
-            Ok(TaskDeliveryTransitionOutcome::Applied(appended))
+        };
+        let prepared = prepared
+            .with_delivery_rows(row, attempt_row)
+            .with_delivery_authority(Some(authority));
+        let appended = append_task_events_in_connection_with_delivery_policy(
+            tx,
+            vec![prepared],
+            at,
+            false,
+            &self.outputs,
+        )
+        .await?
+        .pop()
+        .context("delivery transition returned no event")?;
+        if !appended.append_status.is_inserted() {
+            bail!("active delivery transition unexpectedly reused an existing event");
         }
-        .await;
-        match result {
-            Ok(TaskDeliveryTransitionOutcome::Applied(event)) => {
-                tx.commit().await?;
-                Ok(TaskDeliveryTransitionOutcome::Applied(event.into_owned()))
-            }
-            Ok(TaskDeliveryTransitionOutcome::Superseded) => {
-                tx.rollback().await?;
-                Ok(TaskDeliveryTransitionOutcome::Superseded)
-            }
-            Err(error) => {
-                let _ = tx.rollback().await;
-                Err(error)
-            }
-        }
+        Ok(TaskDeliveryTransitionOutcome::Applied(appended))
     }
 }
 

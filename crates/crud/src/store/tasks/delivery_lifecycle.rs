@@ -14,6 +14,15 @@ use pioneer_crud_tasks::event_records::materialize_task_events;
 use pioneer_protocol::TaskDeliveryAttempt;
 use sea_orm::TransactionTrait;
 
+#[derive(Debug)]
+pub struct ThreadDeliverySuperseded;
+impl std::fmt::Display for ThreadDeliverySuperseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("thread delivery attempt superseded")
+    }
+}
+impl std::error::Error for ThreadDeliverySuperseded {}
+
 impl CrudStore {
     pub async fn get_task_delivery_attempt(
         &self,

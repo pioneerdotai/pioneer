@@ -542,3 +542,28 @@ async fn task_occurrence_schema_and_migration_marker_roll_back_together() -> Res
     })
     .await
 }
+
+#[tokio::test]
+async fn delivery_order_index_upgrades_and_rolls_back_independently() -> Result<()> {
+    with_empty_database(async |database| {
+        let db = database.connection();
+        let preceding = Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m20261212_000018_history_delivery_order")
+            .context("delivery order migration")?;
+        Migrator::up(db, Some(u32::try_from(preceding)?)).await?;
+        let installed = "SELECT EXISTS (SELECT 1 FROM pg_index
+            WHERE indexrelid=to_regclass('public.idx_compaction_event_delivery_order')
+              AND indrelid='public.compaction_event_revision'::regclass
+              AND indisvalid AND indexprs IS NOT NULL AND indpred IS NOT NULL) AS value";
+        assert!(!scalar::<bool>(db, installed, []).await?);
+        Migrator::up(db, Some(1)).await?;
+        assert!(scalar::<bool>(db, installed, []).await?);
+        Migrator::down(db, Some(1)).await?;
+        assert!(!scalar::<bool>(db, installed, []).await?);
+        Migrator::up(db, None).await?;
+        assert!(scalar::<bool>(db, installed, []).await?);
+        Ok(())
+    })
+    .await
+}

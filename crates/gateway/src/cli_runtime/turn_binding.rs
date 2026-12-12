@@ -74,9 +74,18 @@ pub(crate) struct CLIAgentRuntimeNativeTurnStarted {
     pub started_at: DateTimeWithTimeZone,
 }
 
+#[cfg(test)]
 pub(crate) async fn persist_cli_runtime_turn_binding_before_native_start(
     store: &CrudStore,
     request: CLIAgentRuntimeTurnBindingStartRequest,
+) -> Result<CliRuntimeTurnBindingRecord> {
+    persist_cli_runtime_binding_with_history(store, request, None).await
+}
+
+pub(crate) async fn persist_cli_runtime_binding_with_history(
+    store: &CrudStore,
+    request: CLIAgentRuntimeTurnBindingStartRequest,
+    proof: Option<&pioneer_crud::compaction::HistoryPublication>,
 ) -> Result<CliRuntimeTurnBindingRecord> {
     validate_start_request(&request)?;
     let existing = store
@@ -93,7 +102,7 @@ pub(crate) async fn persist_cli_runtime_turn_binding_before_native_start(
     }
 
     let (binding, _attempt) = store
-        .prepare_cli_runtime_initial_turn_attempt(
+        .prepare_cli_runtime_initial_attempt_with_history(
             NewCliRuntimeTurnBinding {
                 turn_id: request.turn_id,
                 thread_id: request.thread_id,
@@ -120,6 +129,7 @@ pub(crate) async fn persist_cli_runtime_turn_binding_before_native_start(
             },
             generate_id(21),
             1,
+            proof,
         )
         .await
         .context(

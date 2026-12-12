@@ -617,7 +617,9 @@ async fn acknowledged_history_is_not_redecoded_and_new_events_survive_restart() 
     }
     let db = store.database_connection();
     // The acknowledged page must never be admitted by size or decoded again.
-    for (sequence, json) in [(91, "界".repeat(BYTES)), (100, "{invalid".into())] {
+    // The reader may reuse this prepared statement for sequence 102 below.
+    // Bind the BIGINT column with the same binary width on every connection.
+    for (sequence, json) in [(91_i64, "界".repeat(BYTES)), (100_i64, "{invalid".into())] {
         let historical = task_event::Entity::find()
             .filter(task_event::Column::TaskId.eq("cutover-old"))
             .filter(task_event::Column::Sequence.eq(sequence))
