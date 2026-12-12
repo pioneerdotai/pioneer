@@ -1194,6 +1194,39 @@ mod view_tests {
 }
 
 impl crate::core::ClientCore {
+    /// Read only. The mutation repeats this check under package admission.
+    pub fn app_has_active_agents(
+        &self,
+        origin: &crate::packages::runtime::PluginCommandOrigin,
+        workspace: &str,
+        target: &pioneer_protocol::AppPreviewTarget,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            self.plugins_management_allowed(workspace),
+            "permission_denied"
+        );
+        let item: pioneer_protocol::AppItem = self.app_catalog_rpc(
+            origin,
+            pioneer_protocol::constants::methods::APPS_DETAILS,
+            &pioneer_protocol::AppsDetailsParams {
+                workspace_id: workspace.into(),
+                app_id: target.app_id.clone(),
+            },
+            crate::rpc::RPC_REQUEST_TIMEOUT,
+        )?;
+        anyhow::ensure!(
+            item.id == target.app_id
+                && item.revision == target.expected_revision
+                && (item.state == "installed"
+                    || item
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == "app_update_pending")),
+            "app_catalog_stale"
+        );
+        Ok(item.diagnostics.iter().any(|d| d.code == "app_in_use"))
+    }
+
     pub fn app_catalog_page(
         &self,
         origin: &crate::packages::runtime::PluginCommandOrigin,

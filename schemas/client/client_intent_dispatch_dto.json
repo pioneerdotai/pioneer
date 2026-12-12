@@ -7510,6 +7510,19 @@
           "properties": {
             "action": {
               "type": "string",
+              "const": "cancel_update"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "action"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
               "const": "remove"
             },
             "purge_data": {

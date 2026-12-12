@@ -358,6 +358,12 @@ impl CrudStore {
             .await
     }
 
+    pub async fn app_has_active_agents(&self, workspace: &str, parent: &str) -> Result<bool> {
+        self.package_store()
+            .app_has_active_agents(workspace, parent)
+            .await
+    }
+
     pub async fn plugin_graph_stop_candidates(
         &self,
         workspace: &str,

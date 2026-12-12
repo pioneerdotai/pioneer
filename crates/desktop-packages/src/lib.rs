@@ -9,6 +9,7 @@ mod list;
 mod management;
 mod marketplace;
 mod policy_settings;
+mod recovery;
 mod sidebar;
 mod upload;
 use gpui_kit::component::{button::*, scroll::ScrollableElement, theme::ActiveTheme, *};

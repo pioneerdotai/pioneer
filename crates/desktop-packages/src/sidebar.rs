@@ -76,17 +76,23 @@ impl Render for PluginsSidebar {
             .map(|plugin| {
                 let open_owner = self.owner.clone();
                 let app_id = plugin.id.clone();
-                open_app_sidebar_action(!available || !plugin.enabled || (manage && busy), cx)
-                    .on_click(move |_, _, cx| {
-                        let _ = open_owner.update(cx, |view, cx| {
-                            if let Some(workspace_id) = view.workspace.clone() {
-                                cx.emit(PackageCatalogEvent::OpenApp {
-                                    workspace_id,
-                                    app_id: app_id.clone(),
-                                });
-                            }
-                        });
-                    })
+                open_app_sidebar_action(
+                    !available
+                        || !plugin.enabled
+                        || plugin.state != "installed"
+                        || (manage && busy),
+                    cx,
+                )
+                .on_click(move |_, _, cx| {
+                    let _ = open_owner.update(cx, |view, cx| {
+                        if let Some(workspace_id) = view.workspace.clone() {
+                            cx.emit(PackageCatalogEvent::OpenApp {
+                                workspace_id,
+                                app_id: app_id.clone(),
+                            });
+                        }
+                    });
+                })
             });
         if let Some(plugin) = selected.filter(|_| manage) {
             let registry_managed = plugin
@@ -94,7 +100,11 @@ impl Render for PluginsSidebar {
                 .app
                 .as_ref()
                 .is_some_and(|app| app.registry_managed);
-            if plugin.state != "removing" && !registry_managed {
+            if plugin.state != "removing"
+                && !registry_managed
+                && (view.kind != pioneer_client::plugins::PackageKind::App
+                    || matches!(plugin.state.as_str(), "installed" | "retained"))
+            {
                 let update_owner = self.owner.clone();
                 let update = plugin.clone();
                 actions = actions.child(
@@ -137,7 +147,15 @@ impl Render for PluginsSidebar {
                 actions = actions.child(
                     sidebar_action(
                         "plugin-sidebar-continue",
-                        t!("plugins.continue").to_string(),
+                        if plugin
+                            .diagnostics
+                            .iter()
+                            .any(|d| d.code == "app_rollback_then_remove")
+                        {
+                            t!("apps.finish_removal").to_string()
+                        } else {
+                            t!("plugins.continue").to_string()
+                        },
                         SidebarIcon::RefreshCw,
                         false,
                         busy,

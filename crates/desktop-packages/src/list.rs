@@ -155,11 +155,13 @@ impl PackageCatalogView {
         let menu_id = id.clone();
         let owner = cx.weak_entity();
         let can_remove = self.can_remove_installed_app(&id, cx);
-        let has_error = self
-            .input
-            .operations
-            .get(&id)
-            .is_some_and(|operation| operation.uncertain || operation.error.is_some());
+        let has_error = self.input.operations.get(&id).is_some_and(|operation| {
+            operation.uncertain
+                || operation
+                    .error
+                    .as_deref()
+                    .is_some_and(|code| code != "apps.in_use")
+        });
         div()
             .id(SharedString::from(format!("installed-app-{id}")))
             .context_menu(move |menu, _, _| {
@@ -273,6 +275,7 @@ impl PackageCatalogView {
             SemanticDestination::Apps
         ) && self.workspace.as_deref().is_some_and(|workspace| {
             self.client.plugins_management_allowed(workspace)
+                && !self.marketplace.waiting.contains_key(id)
                 && self.input.operations.get(id).is_none_or(|operation| {
                     !operation.busy
                         && (!operation.uncertain

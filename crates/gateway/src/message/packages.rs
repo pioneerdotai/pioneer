@@ -11,6 +11,7 @@ mod lifecycle;
 pub(in crate::message) use lifecycle::PAUSE_APP_ACTIVATION;
 pub(crate) use lifecycle::app_oauth_activation_pending;
 pub(super) use lifecycle::retained_app;
+pub(super) use lifecycle::validating_app_update;
 pub(super) use lifecycle::{dev_purge_pending, dev_update_wait_reason};
 use pioneer_crud::PluginOwnershipWrite;
 use pioneer_packages::{ComponentPlan, Entry, Snapshot};
@@ -687,11 +688,35 @@ impl MessageProcessor {
                     .map_err(|_| invalid())?
                     .filter(|p| p.workspace_id == workspace)
                     .ok_or_else(invalid)?;
-                Ok(json!(
-                    self.plugin_item(context, &parent)
+                let mut item = self
+                    .plugin_item(context, &parent)
+                    .await
+                    .map_err(|_| invalid())?;
+                if kind == PackageKind::App
+                    && (parent.execution_committed()
+                        || item
+                            .diagnostics
+                            .iter()
+                            .any(|d| d.code == "app_update_pending"))
+                    && crate::authorization::AuthorizationService::new().role_disclosure_policy(
+                        context.principal().kind,
+                        context.principal().role_key.as_ref(),
+                    ) == Some(crate::authorization::RoleDisclosurePolicy::Administrative)
+                {
+                    if self
+                        .crud_store
+                        .app_has_active_agents(&workspace, &parent.id)
                         .await
-                        .map_err(|_| invalid())?
-                ))
+                        .map_err(|_| plugin_error(id, "plugins.inventory_failed"))?
+                    {
+                        item.diagnostics.push(PluginDiagnostic {
+                            code: "app_in_use".into(),
+                            path: String::new(),
+                            message: "Agent work is still running".into(),
+                        });
+                    }
+                }
+                Ok(json!(item))
             }
             methods::PLUGINS_SET_ENABLED => {
                 let params: PluginsSetEnabledParams =
@@ -751,7 +776,11 @@ impl MessageProcessor {
                             workspace_id: p.workspace_id,
                             plugin_id: p.plugin_id,
                             expected_revision: p.expected_revision,
-                            intent: PluginManagementIntent::Continue,
+                            intent: if p.cancel_update {
+                                PluginManagementIntent::CancelUpdate
+                            } else {
+                                PluginManagementIntent::Continue
+                            },
                         }
                     }
                 };
@@ -1798,6 +1827,9 @@ impl MessageProcessor {
                     Vec::new()
                 }
             });
+        if !member && parent.kind == PackageKind::App {
+            lifecycle::recovery::add_recovery_diagnostics(parent, &mut diagnostics);
+        }
         // Package pointers can name a hidden child even when its ID is removed.
         // Members receive only a neutral parent notice; management retains the
         // complete authored inventory and package diagnostics. Storage
@@ -2204,6 +2236,22 @@ impl MessageProcessor {
 }
 
 impl MessageProcessor {
+    pub(in crate::message) async fn ensure_app_update_idle(
+        &self,
+        request: &RequestId,
+        parent: &pioneer_crud::PackageRecord,
+    ) -> Result<(), JsonRpcErrorResponse> {
+        let in_use = self
+            .crud_store
+            .app_has_active_agents(&parent.workspace_id, &parent.id)
+            .await
+            .map_err(|_| plugin_error(request, "plugins.inventory_failed"))?;
+        if in_use {
+            return Err(plugin_error(request, "apps.in_use"));
+        }
+        Ok(())
+    }
+
     pub(super) async fn stop_plugin_execution(
         &self,
         guard: &PluginMutationGuard,

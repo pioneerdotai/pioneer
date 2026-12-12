@@ -690,6 +690,107 @@ pub async fn prepare_reload(
     Ok(())
 }
 
+/// Read-only preflight under parent admission. Include selected Turns even
+/// before their response execution exists, and live descendants of completed
+/// roots. An open resource scope by itself is not evidence of running work.
+pub async fn app_has_active_agents<C: ConnectionTrait>(
+    db: &C,
+    workspace: &str,
+    parent: &str,
+) -> Result<bool> {
+    use pioneer_entity::{
+        agent_execution as execution, agent_turn_response_execution as response, task, thread, turn,
+    };
+    use sea_orm::sea_query::Alias;
+    use sea_orm::{
+        JoinType,
+        sea_query::{Expr, ExprTrait, Func, Query},
+    };
+    // Attached Tasks are visible before a child execution can be published.
+    // Detached work has its own lifetime and its own package selections.
+    let attached = Query::select()
+        .column(task::Column::CreatedByTurnId)
+        .from(task::Entity)
+        .and_where(task::Column::WorkspaceId.eq(workspace))
+        .and_where(task::Column::Status.is_not_in(["completed", "failed", "blocked", "cancelled"]))
+        .and_where(
+            Func::cust(Alias::new("jsonb_extract_path_text"))
+                .arg(Expr::col(task::Column::LifecyclePolicyJson))
+                .arg(Expr::val("attachment"))
+                .eq("attached"),
+        )
+        .to_owned();
+    let live_roots = Query::select()
+        .column(execution::Column::WorkGraphRootExecutionId)
+        .from(execution::Entity)
+        .and_where(execution::Column::WorkspaceId.eq(workspace))
+        .and_where(execution::Column::Status.is_not_in([
+            "completed",
+            "succeeded",
+            "failed",
+            "blocked",
+            "cancelled",
+            "timed_out",
+        ]))
+        .to_owned();
+    let roots = Query::select()
+        .column(response::Column::TurnId)
+        .from(response::Entity)
+        .and_where(Expr::col(response::Column::ExecutionId).in_subquery(live_roots))
+        .to_owned();
+    Ok(turn::Entity::find()
+        .select_only()
+        .column(turn::Column::Id)
+        .join(
+            JoinType::InnerJoin,
+            turn::Entity::belongs_to(thread::Entity)
+                .from(turn::Column::ThreadId)
+                .to(thread::Column::Id)
+                .into(),
+        )
+        .filter(thread::Column::WorkspaceId.eq(workspace))
+        .filter(
+            Condition::any()
+                .add(turn::Column::Status.eq("in_progress"))
+                .add(Expr::col((turn::Entity, turn::Column::Id)).in_subquery(attached))
+                .add(Expr::col((turn::Entity, turn::Column::Id)).in_subquery(roots)),
+        )
+        .filter(Expr::exists(selected_parent(parent)))
+        .limit(1)
+        .into_tuple::<String>()
+        .one(db)
+        .await?
+        .is_some())
+}
+
+fn selected_parent(parent: &str) -> sea_orm::sea_query::SelectStatement {
+    use pioneer_entity::turn;
+    use sea_orm::sea_query::{Alias, Expr, ExprTrait, Func, Query};
+    let members = Func::cust(Alias::new("json_extract_path"))
+        .arg(Expr::col((turn::Entity, turn::Column::PackageSelectionJson)).cast_as("json"))
+        .arg(Expr::val("parents"));
+    let valid_members = Expr::case(
+        Func::cust(Alias::new("json_typeof"))
+            .arg(members.clone())
+            .eq("array"),
+        members,
+    )
+    .finally(Expr::val("[]").cast_as("json"));
+    Query::select()
+        .expr(Expr::val(1))
+        .from_function(
+            Func::cust(Alias::new("json_array_elements")).arg(valid_members),
+            Alias::new("p"),
+        )
+        .and_where(
+            Func::cust(Alias::new("json_extract_path_text"))
+                .arg(Expr::col((Alias::new("p"), Alias::new("value"))))
+                .arg(Expr::val("id"))
+                .eq(parent),
+        )
+        .to_owned()
+}
+
 /// Queued work graphs can outlive their root actor. Only exact active native
 /// graph roots carrying this trusted parent selection are candidates; terminal
 /// history and unrelated workspace graphs are excluded by the existing scope.
@@ -704,36 +805,14 @@ pub async fn graph_stop_candidates<C: ConnectionTrait>(
     };
     use sea_orm::{
         FromQueryResult, JoinType,
-        sea_query::{Alias, Expr, ExprTrait, Func, Query},
+        sea_query::{Expr, ExprTrait},
     };
     #[derive(FromQueryResult)]
     struct Candidate {
         thread_id: String,
         turn_id: String,
     }
-    let members = Func::cust(Alias::new("json_extract_path"))
-        .arg(Expr::col((turn::Entity, turn::Column::PackageSelectionJson)).cast_as("json"))
-        .arg(Expr::val("parents"));
-    let valid_members = Expr::case(
-        Func::cust(Alias::new("json_typeof"))
-            .arg(members.clone())
-            .eq("array"),
-        members,
-    )
-    .finally(Expr::val("[]").cast_as("json"));
-    let parents = Query::select()
-        .expr(Expr::val(1))
-        .from_function(
-            Func::cust(Alias::new("json_array_elements")).arg(valid_members),
-            Alias::new("p"),
-        )
-        .and_where(
-            Func::cust(Alias::new("json_extract_path_text"))
-                .arg(Expr::col((Alias::new("p"), Alias::new("value"))))
-                .arg(Expr::val("id"))
-                .eq(parent),
-        )
-        .to_owned();
+    let parents = selected_parent(parent);
     let rows = execution::Entity::find()
         .select_only()
         .expr_as(

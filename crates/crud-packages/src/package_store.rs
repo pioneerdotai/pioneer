@@ -850,6 +850,10 @@ impl PackageStore {
 }
 
 impl PackageStore {
+    pub async fn app_has_active_agents(&self, workspace: &str, parent: &str) -> Result<bool> {
+        plugins::app_has_active_agents(&self.connection, workspace, parent).await
+    }
+
     pub async fn plugin_graph_stop_candidates(
         &self,
         workspace: &str,

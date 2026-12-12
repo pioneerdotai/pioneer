@@ -86,6 +86,8 @@ pub struct AppsRetryParams {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AppsContinueParams {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancel_update: bool,
     pub workspace_id: String,
     pub app_id: String,
     pub expected_revision: i64,

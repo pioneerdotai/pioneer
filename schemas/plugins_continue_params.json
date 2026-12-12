@@ -3,6 +3,9 @@
   "title": "PluginsContinueParams",
   "type": "object",
   "properties": {
+    "cancel_update": {
+      "type": "boolean"
+    },
     "expected_revision": {
       "type": "integer",
       "format": "int64"

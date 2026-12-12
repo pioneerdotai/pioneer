@@ -303,6 +303,7 @@ impl PackageCatalogView {
             .when(self.upload.read(cx).active(), |view| {
                 view.child(self.upload.clone())
             })
+            .children(self.app_recovery(plugin, manage, busy, cx))
             .children(self.upload_recovery(cx))
             .children(self.install_preview(cx))
             .when(

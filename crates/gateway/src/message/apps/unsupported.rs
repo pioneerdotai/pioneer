@@ -73,6 +73,14 @@ impl MessageProcessor {
     ) {
     }
 
+    pub(in crate::message) async fn probe_app_update(
+        &self,
+        _: &pioneer_crud::PackageRecord,
+        _: std::sync::Arc<super::storage::AppInstallAdmission>,
+        _: tokio::time::Instant,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!(APPS_UNSUPPORTED_HOST_PLATFORM)
+    }
     pub(in crate::message) async fn stop_app_runtime(&self, app: &str) -> anyhow::Result<bool> {
         self.stop_dev_view(app).await;
         self.host_api.fence_app(app);

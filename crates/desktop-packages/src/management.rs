@@ -106,14 +106,31 @@ impl PackageCatalogView {
             return None;
         }
         let upload = self.upload.read(cx).publication()?;
-        if upload.target != SkillUploadTarget::AppPreview
+        if !self.upload_visible(upload)
+            || upload.mutation_uncertain
+            || upload.target != SkillUploadTarget::AppPreview
             || upload.state != SkillUploadState::Succeeded
         {
             return None;
         }
         let preview = &upload.plugin_preview.as_ref()?.package;
         let operation = upload.operation_id;
+        let key = format!("upload:{operation}");
+        let existing = self
+            .input
+            .plugins
+            .iter()
+            .find(|p| p.name == preview.name)
+            .map(|p| p.id.clone());
+        let inflight = self.input.operations.get(&key).is_some_and(|o| o.busy);
         let disabled = self.busy(cx)
+            || existing.is_some()
+            || inflight
+            || self
+                .input
+                .operations
+                .get(&key)
+                .is_some_and(|o| o.error.as_deref() == Some("apps.slug_conflict"))
             || !self.connected()
             || self
                 .workspace
@@ -141,6 +158,25 @@ impl PackageCatalogView {
                     preview.diagnostics.iter().map(|diagnostic| {
                         div().text_sm().child(diagnostic_label(&diagnostic.code))
                     }),
+                )
+                .when_some(existing, |card, id| {
+                    card.child(t!("apps.already_installed").to_string()).child(
+                        Button::new("app-install-open-existing")
+                            .label(t!("apps.manage_existing").to_string())
+                            .disabled(inflight)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.dismiss_upload(operation, cx);
+                                view.select_plugin(Some(id.clone()), cx);
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("app-install-preview-close")
+                        .label(t!("plugins.cancel").to_string())
+                        .disabled(inflight)
+                        .on_click(
+                            cx.listener(move |view, _, _, cx| view.dismiss_upload(operation, cx)),
+                        ),
                 )
                 .child(
                     Button::new("app-install-preview-confirm")
@@ -393,6 +429,16 @@ impl PackageCatalogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.confirm_removal(parent, false, window, cx)
+    }
+
+    pub(super) fn confirm_removal(
+        &mut self,
+        parent: PluginItem,
+        keep_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let origin = self.client.navigation_snapshot();
         let from_installed = matches!(
             origin.destination(),
@@ -416,6 +462,11 @@ impl PackageCatalogView {
                 Some(&parent.id),
             )
         });
+        let mut buttons = vec![PromptButton::new(t!("plugins.keep_data").to_string())];
+        if !keep_only {
+            buttons.push(PromptButton::new(t!("plugins.purge_data").to_string()));
+        }
+        buttons.push(PromptButton::cancel(t!("plugins.cancel").to_string()));
         let answer = window.prompt(
             PromptLevel::Warning,
             &t!("plugins.remove_title", name = parent.name.as_str()).to_string(),
@@ -427,11 +478,7 @@ impl PackageCatalogView {
                 })
                 .to_string(),
             ),
-            &[
-                PromptButton::new(t!("plugins.keep_data").to_string()),
-                PromptButton::new(t!("plugins.purge_data").to_string()),
-                PromptButton::cancel(t!("plugins.cancel").to_string()),
-            ],
+            &buttons,
             cx,
         );
         let workspace = self.workspace.clone();
@@ -450,7 +497,9 @@ impl PackageCatalogView {
                     cx.notify();
                     return;
                 }
-                if let Ok(choice @ (0 | 1)) = answer {
+                if let Ok(choice @ (0 | 1)) = answer
+                    && (choice == 0 || !keep_only)
+                {
                     let current = if from_installed {
                         view.input.plugins.iter().find(|app| app.id == parent.id)
                     } else {
@@ -480,6 +529,9 @@ impl PackageCatalogView {
 
     pub(super) fn upload_recovery(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let publication = self.upload.read(cx).publication()?;
+        if !self.upload_visible(publication) {
+            return None;
+        }
         let key = match &publication.target {
             SkillUploadTarget::PluginUpdatePreview { plugin_id, .. }
             | SkillUploadTarget::AppUpdatePreview {
@@ -488,8 +540,9 @@ impl PackageCatalogView {
             _ => format!("upload:{}", publication.operation_id),
         };
         let operation = self.input.operations.get(&key);
+        let app = self.kind == pioneer_client::plugins::PackageKind::App;
         if !publication.mutation_uncertain
-            && !operation.is_some_and(|o| o.uncertain || o.error.is_some())
+            && !operation.is_some_and(|o| o.uncertain || (!app && o.error.is_some()))
         {
             return None;
         }
@@ -506,12 +559,34 @@ impl PackageCatalogView {
             },
             _ => return None,
         };
+        let upload_id = publication.operation_id;
         Some(
-            Button::new("plugin-retry-exact-upload")
-                .outline()
-                .label(t!("plugins.retry_upload").to_string())
-                .disabled(!self.connected() || operation.is_some_and(|o| o.busy))
-                .on_click(cx.listener(move |view, _, _, cx| view.send_intent(intent.clone(), cx)))
+            v_flex()
+                .gap_2()
+                .when(app, |row| {
+                    row.child(
+                        Button::new("app-observe-upload")
+                            .label(t!("plugins.refresh").to_string())
+                            .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
+                    )
+                    .child(
+                        Button::new("app-close-upload")
+                            .label(t!("apps.dismiss").to_string())
+                            .disabled(operation.is_some_and(|o| o.busy))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.dismiss_upload(upload_id, cx)
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("plugin-retry-exact-upload")
+                        .outline()
+                        .label(t!("plugins.retry_upload").to_string())
+                        .disabled(!self.connected() || operation.is_some_and(|o| o.busy))
+                        .on_click(
+                            cx.listener(move |view, _, _, cx| view.send_intent(intent.clone(), cx)),
+                        ),
+                )
                 .into_any_element(),
         )
     }
@@ -552,7 +627,10 @@ impl PackageCatalogView {
             else {
                 return None;
             };
-            if plugin_id != &plugin.id || publication.state != SkillUploadState::Succeeded {
+            if plugin_id != &plugin.id
+                || publication.mutation_uncertain
+                || publication.state != SkillUploadState::Succeeded
+            {
                 return None;
             }
             Some((
@@ -656,6 +734,12 @@ impl PackageCatalogView {
                                             Button::new("plugin-confirm-update")
                                                 .primary()
                                                 .label(t!("plugins.confirm_update").to_string())
+                                                .loading(self.marketplace.waiting.contains_key(&plugin.id)
+                                                    || (self.kind == pioneer_client::plugins::PackageKind::App
+                                                        && self.applying_update.as_ref().is_some_and(|(_, op)| *op == operation_id)))
+                                                .when(self.marketplace.waiting.contains_key(&plugin.id), |button| {
+                                                    button.tooltip(t!("apps.waiting").to_string())
+                                                })
                                                 .disabled(busy || stale)
                                                 .on_click(cx.listener(move |view, _, _, cx| {
                                                     view.send_intent(
@@ -681,7 +765,13 @@ impl PackageCatalogView {
                                                         },
                                                     ),
                                                 )
-                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    if view.kind
+                                                        == pioneer_client::plugins::PackageKind::App
+                                                    {
+                                                        view.dismiss_upload(operation_id, cx);
+                                                        return;
+                                                    }
                                                     view.preview_dismissed = true;
                                                     cx.notify();
                                                 })),
