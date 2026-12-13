@@ -387,12 +387,16 @@ async fn single_block_page(
     };
     // SeaQuery has no WITH ORDINALITY for JSON values. Return only one
     // complete, validated, byte-bounded page and release DB before decoding.
+    // Count valid locations with the read router's supported aggregates.
+    // An unrecognized aggregate would queue this read on the writer pool.
     let sources = branches.join(" UNION ALL ");
     let sql = format!("WITH source_page AS MATERIALIZED (
        {sources}
     ), permitted AS (
-       SELECT count(*)=$4 AND bool_and((payload_id IS NULL AND payload IS NOT NULL) OR
-           (payload_id IS NOT NULL AND body IS NOT NULL AND payload IS NULL))
+       SELECT count(*)=$4 AND count(CASE
+           WHEN payload_id IS NULL AND payload IS NOT NULL THEN 1
+           WHEN payload_id IS NOT NULL AND body IS NOT NULL AND payload IS NULL THEN 1
+       END)=$4
           AND sum(coalesce(original_bytes,octet_length(payload)::bigint))<=$5::bigint AS ok FROM source_page
     ) SELECT ordinal, payload, payload_id, original_bytes, original_chars, sha256, codec, body
         FROM source_page WHERE (SELECT ok FROM permitted) ORDER BY ordinal");
