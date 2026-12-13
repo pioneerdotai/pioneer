@@ -1406,6 +1406,110 @@ impl ThreadSidebarView {
                 _ => false,
             };
 
+        let pioneer = self
+            .input
+            .as_ref()
+            .filter(|input| {
+                Some(input.snapshot().workspace_id.as_str()) == self.active_workspace_id()
+            })
+            .and_then(|input| input.snapshot().pioneer_thread());
+        // Keep the ghost hover, but use the selected fill from mouse-down onward.
+        let theme = cx.theme();
+        let inactive_foreground = theme
+            .secondary_foreground
+            .opacity(SIDEBAR_MENU_ITEM_OPACITY);
+        let shortcut_style = ButtonCustomVariant::new(cx)
+            .foreground(theme.secondary_foreground)
+            .hover_foreground(theme.accent_foreground.opacity(SIDEBAR_MENU_ITEM_OPACITY))
+            .hover(if theme.mode.is_dark() {
+                theme.accent.opacity(0.5)
+            } else {
+                theme.accent
+            })
+            .active(theme.secondary_active);
+        let shortcuts = pioneer
+            .into_iter()
+            .map(Some)
+            .chain(std::iter::once(None))
+            .map(|thread| {
+                let (id, label, selected) = if let Some(thread) = thread {
+                    (
+                        "pioneer-thread",
+                        thread.name.clone().unwrap_or_else(|| "Pioneer".to_owned()),
+                        self.main_content_view() == MainContentView::Threads
+                            && self.current_active_thread_id() == Some(thread.id.as_str()),
+                    )
+                } else {
+                    (
+                        "create-thread-session",
+                        t!("sidebar.action.new_thread").to_string(),
+                        is_new_thread_active,
+                    )
+                };
+                let thread_id = thread.map(|thread| thread.id.clone());
+                let icon = if let (Some(_), Some((still, animated))) = (thread, &self.pioneer_icons)
+                {
+                    let image = if selected { animated } else { still };
+                    self.pioneer_images
+                        .element(Some(image))
+                        .size_6()
+                        .into_any_element()
+                } else if thread.is_some() {
+                    img("app-icon-1024.png")
+                        .size_6()
+                        .flex_none()
+                        .rounded_full()
+                        .into_any_element()
+                } else {
+                    let hover = cx.theme().foreground.opacity(0.1);
+                    div()
+                        .size_6()
+                        .flex_none()
+                        .rounded_full()
+                        .bg(cx.theme().foreground.opacity(0.075))
+                        .group_hover(id, move |style| style.bg(hover))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(IconName::Plus).size_4())
+                        .into_any_element()
+                };
+                Button::new(id)
+                    .custom(shortcut_style)
+                    .justify_start()
+                    .px_2()
+                    .group(id)
+                    .selected(selected)
+                    .when(!selected, |button| button.text_color(inactive_foreground))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_start()
+                            .gap_2()
+                            .child(icon)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .line_height(relative(1.))
+                                    .child(label),
+                            ),
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Some(thread_id) = &thread_id {
+                            view.open_thread_from_sidebar(thread_id.clone(), window, cx);
+                        } else {
+                            view.open_or_create_new_thread_from_sidebar(window, cx);
+                        }
+                        // The click already published navigation. Read it before mouse-up
+                        // paints a hover frame using the previous selection.
+                        view.sync(cx);
+                    }))
+            })
+            .collect::<Vec<_>>();
+
         let row_owner = cx.weak_entity();
         let blocks = self.sidebar_blocks.clone();
         let tree_view = div()
@@ -1503,60 +1607,7 @@ impl ThreadSidebarView {
                     .when(!self.independent_selection, |header| {
                         header.child(div().w_full().child(self.render_workspaces_popover(cx)))
                     })
-                    .child(
-                        v_flex().gap_2().child(
-                            Button::new("create-thread-session")
-                                .ghost()
-                                .justify_start()
-                                .px_2()
-                                .group("new-agent-btn")
-                                .selected(is_new_thread_active)
-                                .child({
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_start()
-                                        .gap_2()
-                                        .child({
-                                            let icon_bg = cx.theme().foreground.opacity(0.075);
-                                            let icon_bg_hover = cx.theme().foreground.opacity(0.1);
-                                            div()
-                                                .id("new-agent-icon")
-                                                .size_6()
-                                                .rounded_full()
-                                                .bg(icon_bg)
-                                                .group_hover("new-agent-btn", move |s| {
-                                                    s.bg(icon_bg_hover)
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(
-                                                    Icon::new(IconName::Plus)
-                                                        .size_4()
-                                                        .opacity(SIDEBAR_MENU_ITEM_OPACITY)
-                                                        .when(is_new_thread_active, |this| {
-                                                            this.opacity(1.0)
-                                                        }),
-                                                )
-                                        })
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .line_height(relative(1.))
-                                                .opacity(SIDEBAR_MENU_ITEM_OPACITY)
-                                                .when(is_new_thread_active, |this| {
-                                                    this.opacity(1.0)
-                                                })
-                                                .child(t!("sidebar.action.new_thread").to_string()),
-                                        )
-                                })
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.open_or_create_new_thread_from_sidebar(window, cx);
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
+                    .child(v_flex().gap_2().children(shortcuts)),
             )
             .child(
                 div().flex_1().min_h_0().w_full().overflow_hidden().child(

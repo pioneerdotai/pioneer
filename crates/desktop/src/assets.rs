@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 #[derive(RustEmbed)]
 #[folder = "assets"]
+#[include = "app-icon-1024.png"]
 #[include = "dino-dark.webp"]
 #[include = "dino-light.webp"]
 #[include = "icons/**/*.svg"]

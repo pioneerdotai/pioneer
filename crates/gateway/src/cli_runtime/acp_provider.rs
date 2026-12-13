@@ -23,6 +23,7 @@ use pioneer_protocol::{
     AcpAgent, RuntimeAccountSnapshot, RuntimeModelInfo, RuntimeStatus, TurnPermissionMode,
 };
 use pioneer_provider::catalog::ModelCatalog;
+use pioneer_tasks::{AcpProbeStep, TaskStartReason};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -373,9 +374,37 @@ pub(crate) struct AcpProbe {
     pub version: Option<String>,
     pub models: Vec<RuntimeModelInfo>,
     pub declines_stdio_mcp: bool,
+    failure_reason: Option<TaskStartReason>,
+}
+
+fn probe_failure(step: AcpProbeStep, error: &anyhow::Error) -> TaskStartReason {
+    TaskStartReason::AcpProbeFailed {
+        step,
+        rpc_code: error.downcast_ref::<AcpRpcError>().map(|rpc| rpc.code),
+        timed_out: error.is::<tokio::time::error::Elapsed>(),
+    }
 }
 
 impl AcpProbe {
+    // RuntimeStatus can contain raw diagnostics. Keep the typed cause before
+    // the error is formatted, including which request was pending at timeout.
+    pub(crate) fn failure_reason(&self) -> Option<TaskStartReason> {
+        match self.status {
+            RuntimeStatus::Ready if self.models.is_empty() => Some(TaskStartReason::AcpNoModels),
+            RuntimeStatus::Ready => None,
+            RuntimeStatus::NeedsAuth => Some(
+                self.failure_reason
+                    .unwrap_or(TaskStartReason::AcpAuthRequired),
+            ),
+            RuntimeStatus::MissingBinary { .. } => Some(TaskStartReason::AcpBinaryMissing),
+            RuntimeStatus::Disabled => Some(TaskStartReason::RuntimeDisabled),
+            _ => Some(
+                self.failure_reason
+                    .unwrap_or(TaskStartReason::RuntimeNotReady),
+            ),
+        }
+    }
+
     pub fn error_message(&self) -> Option<String> {
         match &self.status {
             RuntimeStatus::Ready if self.models.is_empty() => {
@@ -412,6 +441,7 @@ pub(crate) async fn probe_model(
         version: None,
         models: Vec::new(),
         declines_stdio_mcp: false,
+        failure_reason: None,
     };
     if !instance.enabled {
         probe.status = RuntimeStatus::Disabled;
@@ -427,6 +457,7 @@ pub(crate) async fn probe_model(
     let (_directory, config, scope) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
+            probe.failure_reason = Some(probe_failure(AcpProbeStep::Prepare, &error));
             probe.status = RuntimeStatus::Error {
                 message: error.to_string(),
             };
@@ -437,6 +468,7 @@ pub(crate) async fn probe_model(
         match AcpClient::spawn(&config, Default::default(), timeout).await {
             Ok(started) => started,
             Err(error) => {
+                probe.failure_reason = Some(probe_failure(AcpProbeStep::Spawn, &error));
                 probe.status = if error.chain().any(|cause| {
                     cause
                         .downcast_ref::<std::io::Error>()
@@ -479,11 +511,13 @@ pub(crate) async fn probe_model(
             }
         }
     };
+    let mut step = AcpProbeStep::Initialize;
     let discovery = async {
         let (capabilities, initialize) = AcpCapabilities::initialize(&client, timeout)
             .await
             .context("ACP initialize failed")?;
         let auth = if capabilities.auth_status {
+            step = AcpProbeStep::AuthStatus;
             match client.request("auth/status", json!({}), timeout).await {
                 Ok(status) => status["state"].as_str().map(str::to_owned),
                 Err(error)
@@ -499,15 +533,18 @@ pub(crate) async fn probe_model(
         if auth.as_deref() == Some("unauthenticated") {
             return Ok((initialize, Vec::new(), auth));
         }
+        step = AcpProbeStep::ValidateProfile;
         scope.validate()?;
         let cwd = scope
             .cwd
             .to_str()
             .context("ACP discovery path must be UTF-8")?;
+        step = AcpProbeStep::NewSession;
         let opened = client
             .new_session(cwd, &[], None, timeout)
             .await
             .context("ACP session/new failed")?;
+        step = AcpProbeStep::ReadSessionId;
         let session_id = opened["sessionId"]
             .as_str()
             .context("missing ACP discovery session ID")?;
@@ -522,13 +559,21 @@ pub(crate) async fn probe_model(
             catalog.as_deref(),
         );
         if let Some(id) = selected_model {
+            step = AcpProbeStep::FindModel;
             let row = discovered
                 .iter_mut()
                 .find(|row| row.id == id)
                 .context("requested model is absent from ACP discovery")?;
-            row.effort_options =
-                selected_model_efforts(&client, scope.agent, session_id, &options, id, timeout)
-                    .await?;
+            row.effort_options = selected_model_efforts(
+                &client,
+                scope.agent,
+                session_id,
+                &options,
+                id,
+                timeout,
+                &mut step,
+            )
+            .await?;
         }
         Ok::<_, anyhow::Error>((initialize, discovered, auth))
     };
@@ -565,20 +610,28 @@ pub(crate) async fn probe_model(
                 .downcast_ref::<AcpRpcError>()
                 .is_some_and(|error| error.code == -32000) =>
         {
+            probe.failure_reason = Some(probe_failure(step, &error));
             probe.status = RuntimeStatus::NeedsAuth;
             probe.account = Some(account(false));
         }
         (Ok(Err(error)), _) => {
+            probe.failure_reason = Some(probe_failure(step, &error));
             probe.status = RuntimeStatus::Error {
                 message: format!("{error:#}"),
             };
         }
         (Err(_), _) => {
+            probe.failure_reason = Some(TaskStartReason::AcpProbeFailed {
+                step,
+                rpc_code: None,
+                timed_out: true,
+            });
             probe.status = RuntimeStatus::Error {
                 message: format!("ACP discovery timed out after {} ms", timeout.as_millis()),
             };
         }
         (Ok(Ok(_)), Err(error)) => {
+            probe.failure_reason = Some(probe_failure(AcpProbeStep::Stop, &error));
             probe.status = RuntimeStatus::Error {
                 message: format!("Could not stop the ACP discovery process: {error:#}"),
             };
@@ -624,7 +677,9 @@ async fn selected_model_efforts(
     options: &Value,
     model: &str,
     timeout: Duration,
+    step: &mut AcpProbeStep,
 ) -> Result<Vec<String>> {
+    *step = AcpProbeStep::ReadModelOptions;
     if model == DEFAULT_MODEL {
         return Ok(effort_levels(options).unwrap_or_default());
     }
@@ -671,6 +726,7 @@ async fn selected_model_efforts(
     if client.uses_legacy_selector(session, "model") {
         return Ok(Vec::new());
     }
+    *step = AcpProbeStep::SelectModel;
     let selection = select_config(client, agent, session, "model", Some(model), timeout).await;
     if selection
         .as_ref()
@@ -679,8 +735,11 @@ async fn selected_model_efforts(
         return Ok(Vec::new());
     }
     let selected = client.session_config_options(session);
+    *step = AcpProbeStep::RestoreModel;
     select_config(client, agent, session, "model", Some(original), timeout).await?;
+    *step = AcpProbeStep::SelectModel;
     selection?;
+    *step = AcpProbeStep::VerifyModel;
     let selected = selected.context("missing ACP model configuration")?;
     ensure!(
         config_option(&selected, "model").and_then(current_model) == Some(model),
@@ -1268,13 +1327,46 @@ for line in sys.stdin:
         let instance = fixture_instance(&executable, profile.path());
         let result = probe_model(&instance, &SensitiveEnvironment::new(), Some("b")).await;
         assert_eq!(result.error_message(), None);
+        assert_eq!(result.failure_reason(), None);
         assert!(result.models[0].effort_options.is_empty());
         assert_eq!(result.models[1].effort_options, ["high"]);
         assert_eq!(
             std::fs::read_to_string(profile.path().join("selected"))?,
             "b\na\n"
         );
+        let missing = probe_model(&instance, &SensitiveEnvironment::new(), Some("absent")).await;
+        assert_eq!(
+            missing.failure_reason(),
+            Some(TaskStartReason::AcpProbeFailed {
+                step: AcpProbeStep::FindModel,
+                rpc_code: None,
+                timed_out: false,
+            })
+        );
         Ok(())
+    }
+
+    #[test]
+    fn probe_failure_keeps_only_typed_rpc_details() {
+        let source =
+            anyhow::Error::new(AcpRpcError { code: -32603 }).context("PRIVATE provider output");
+        assert_eq!(
+            probe_failure(AcpProbeStep::RestoreModel, &source),
+            TaskStartReason::AcpProbeFailed {
+                step: AcpProbeStep::RestoreModel,
+                rpc_code: Some(-32603),
+                timed_out: false,
+            }
+        );
+        let forged = anyhow::anyhow!("ACP request timed out (code -32603)");
+        assert_eq!(
+            probe_failure(AcpProbeStep::SelectModel, &forged),
+            TaskStartReason::AcpProbeFailed {
+                step: AcpProbeStep::SelectModel,
+                rpc_code: None,
+                timed_out: false,
+            }
+        );
     }
 
     #[test]

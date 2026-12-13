@@ -820,6 +820,18 @@ impl MessageProcessor {
                     .await;
                 return;
             };
+            if thread.origin_kind == pioneer_protocol::ThreadOriginKind::Pioneer {
+                response
+                    .send_error(
+                        self,
+                        connection_id,
+                        INVALID_PARAMS_CODE,
+                        pioneer_protocol::PublicErrorCode::InvalidInput,
+                        "personal threads require Agent or Ask mode".to_owned(),
+                    )
+                    .await;
+                return;
+            }
             let request_actor = request_context.persisted_actor();
             match existing_message_turn(self.crud_store.as_ref(), &request_actor, &params).await {
                 Ok(ExistingMessageTurn::Idempotent(turn_response)) => {

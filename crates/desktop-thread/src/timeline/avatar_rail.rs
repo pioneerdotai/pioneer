@@ -10,6 +10,7 @@ use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use pioneer_client::timeline::types::PIONEER_AGENT_AVATAR_REVISION;
 use pioneer_desktop_foundation::AvatarSurface;
 use std::path::Path;
 use std::path::PathBuf;
@@ -26,6 +27,7 @@ enum TimelineAvatarVisual {
         display_name: String,
         cached_path: Option<PathBuf>,
     },
+    Pioneer(PathBuf),
     RunningAgent {
         dino: Option<Entity<RunningDinoView>>,
     },
@@ -81,10 +83,9 @@ impl TimelineView {
                         super::timeline_cli_runtime_execution_author(author.as_ref())
                             .and_then(|author| author.cli_avatar_revision(dark));
                     let agent_revision = super::timeline_agent_execution_author(author.as_ref())
-                        .map_or(
-                            Some(pioneer_client::timeline::types::PIONEER_AGENT_AVATAR_REVISION),
-                            |author| timeline_agent_default_avatar_revision(author, dark),
-                        );
+                        .map_or(Some(PIONEER_AGENT_AVATAR_REVISION), |author| {
+                            timeline_agent_default_avatar_revision(author, dark)
+                        });
                     let revision = runtime_revision.or(agent_revision);
                     (None, revision.map(str::to_owned))
                 }
@@ -116,6 +117,29 @@ impl TimelineView {
                 visible_agents.push(agent.clone());
             }
         }
+        if visible_agents
+            .iter()
+            .any(|revision| revision == PIONEER_AGENT_AVATAR_REVISION)
+        {
+            let scope = self
+                .client
+                .thread_coordinator_snapshot(&self.thread_id)
+                .filter(|c| c.root_thread_id.is_some() || c.is_pioneer_thread());
+            self.member_avatar_state.observe_pioneer_avatar(
+                scope.as_ref().map(|c| c.workspace_id.as_str()),
+                scope.as_ref().and_then(|c| c.root_thread_id.as_deref()),
+            );
+            if let Some(revision) = self
+                .member_avatar_state
+                .pioneer_revision(cx.reduce_motion())
+            {
+                for agent in &mut visible_agents {
+                    if agent == PIONEER_AGENT_AVATAR_REVISION {
+                        agent.clone_from(&revision);
+                    }
+                }
+            }
+        }
         self.sync_timeline_avatar_demand(visible_members, visible_agents, cx);
         for group in groups.iter().skip(first_group) {
             if layout
@@ -144,6 +168,9 @@ impl TimelineView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let dark = cx.theme().mode.is_dark();
+        let pioneer = self
+            .member_avatar_state
+            .pioneer_revision(cx.reduce_motion());
         let visuals = Rc::new(
             layout
                 .grouping()
@@ -154,7 +181,11 @@ impl TimelineView {
                         if let Some(author) =
                             super::timeline_agent_execution_author(author.as_ref())
                         {
-                            return self.timeline_agent_avatar_visual(author, dark);
+                            return self.timeline_agent_avatar_visual(
+                                Some(author),
+                                dark,
+                                pioneer.as_deref(),
+                            );
                         }
                         let (display_name, cached_path) =
                             self.timeline_author_avatar_parts(author.as_ref());
@@ -167,26 +198,14 @@ impl TimelineView {
                         shows_running_dino: true,
                         ..
                     } => TimelineAvatarVisual::RunningAgent {
-                        dino: self.running_turn_dino_view(
-                            group.activity_id.clone(),
-                            cx,
-                        ),
+                        dino: self.running_turn_dino_view(group.activity_id.clone(), cx),
                     },
                     TimelineAvatarSource::Agent { author, .. } => {
-                        let presented = super::timeline_cli_runtime_execution_author(author.as_ref())
-                            .or_else(|| super::timeline_agent_execution_author(author.as_ref()));
-                        presented.map_or_else(
-                            || TimelineAvatarVisual::Agent {
-                                display_name: t!("chat.composer.mode.agent_label").to_string(),
-                                cached_path: self
-                                    .member_avatar_state
-                                    .agent_cached_image_path(
-                                        pioneer_client::timeline::types::PIONEER_AGENT_AVATAR_REVISION,
-                                    )
-                                    .map(Path::to_path_buf),
-                            },
-                            |author| self.timeline_agent_avatar_visual(author, dark),
+                        let presented = super::timeline_cli_runtime_execution_author(
+                            author.as_ref(),
                         )
+                        .or_else(|| super::timeline_agent_execution_author(author.as_ref()));
+                        self.timeline_agent_avatar_visual(presented, dark, pioneer.as_deref())
                     }
                 })
                 .collect::<Vec<_>>(),
@@ -226,7 +245,7 @@ impl TimelineView {
                         continue;
                     }
 
-                    let mut avatar = render_timeline_avatar(visual);
+                    let mut avatar = render_timeline_avatar(visual, &group.activity_id);
                     avatar.prepaint_as_root(
                         bounds.origin + point(content_left, avatar_top),
                         size(
@@ -273,42 +292,44 @@ impl TimelineView {
 
     fn timeline_agent_avatar_visual(
         &self,
-        author: &pioneer_client::timeline::types::TurnAuthorSnapshot,
+        author: Option<&pioneer_client::timeline::types::TurnAuthorSnapshot>,
         dark: bool,
+        pioneer: Option<&str>,
     ) -> TimelineAvatarVisual {
-        if let Some(runtime_author) = super::timeline_cli_runtime_execution_author(Some(author)) {
-            return TimelineAvatarVisual::Agent {
-                display_name: runtime_author.display_name.trim().to_owned(),
-                cached_path: runtime_author
-                    .cli_avatar_revision(dark)
-                    .and_then(|revision| self.member_avatar_state.agent_cached_image_path(revision))
-                    .map(Path::to_path_buf),
+        let (display_name, revision) =
+            if let Some(runtime) = super::timeline_cli_runtime_execution_author(author) {
+                (
+                    runtime.display_name.trim().to_owned(),
+                    runtime.cli_avatar_revision(dark),
+                )
+            } else if let Some(author) =
+                author.filter(|a| super::timeline_agent_presentation(Some(a)).is_some())
+            {
+                let name = author.display_name.trim();
+                if name.is_empty() {
+                    return TimelineAvatarVisual::Absent;
+                }
+                (
+                    name.to_owned(),
+                    timeline_agent_default_avatar_revision(author, dark),
+                )
+            } else {
+                (
+                    t!("chat.composer.mode.agent_label").to_string(),
+                    Some(PIONEER_AGENT_AVATAR_REVISION),
+                )
             };
+        if revision == Some(PIONEER_AGENT_AVATAR_REVISION)
+            && let Some(revision) = pioneer
+            && let Some(path) = self.member_avatar_state.agent_cached_image_path(revision)
+        {
+            return TimelineAvatarVisual::Pioneer(path.to_owned());
         }
-        let Some(_) = super::timeline_agent_presentation(Some(author)) else {
-            return TimelineAvatarVisual::Agent {
-                display_name: t!("chat.composer.mode.agent_label").to_string(),
-                cached_path: self
-                    .member_avatar_state
-                    .agent_cached_image_path(
-                        pioneer_client::timeline::types::PIONEER_AGENT_AVATAR_REVISION,
-                    )
-                    .map(Path::to_path_buf),
-            };
-        };
-        let display_name = author.display_name.trim().to_owned();
-        if display_name.is_empty() {
-            return TimelineAvatarVisual::Absent;
-        }
-        let cached_path =
-            timeline_agent_default_avatar_revision(author, dark).and_then(|revision| {
-                self.member_avatar_state
-                    .agent_cached_image_path(revision)
-                    .map(Path::to_path_buf)
-            });
         TimelineAvatarVisual::Agent {
             display_name,
-            cached_path,
+            cached_path: revision
+                .and_then(|id| self.member_avatar_state.agent_cached_image_path(id))
+                .map(Path::to_path_buf),
         }
     }
 }
@@ -320,7 +341,7 @@ fn timeline_agent_default_avatar_revision(
     let agent = super::timeline_agent_presentation(Some(author))?;
     match agent.identity_source_kind {
         pioneer_client::timeline::types::AgentIdentitySourceKind::NativeAgent => {
-            Some(pioneer_client::timeline::types::PIONEER_AGENT_AVATAR_REVISION)
+            Some(PIONEER_AGENT_AVATAR_REVISION)
         }
         pioneer_client::timeline::types::AgentIdentitySourceKind::CliRuntimeInstance => {
             author.cli_avatar_revision(dark)
@@ -329,8 +350,13 @@ fn timeline_agent_default_avatar_revision(
     }
 }
 
-fn render_timeline_avatar(visual: &TimelineAvatarVisual) -> AnyElement {
+fn render_timeline_avatar(visual: &TimelineAvatarVisual, activity_id: &str) -> AnyElement {
     match visual {
+        // GPUI keeps animated WebP playback state under the stable group id.
+        TimelineAvatarVisual::Pioneer(path) => img(path.clone())
+            .id(SharedString::from(activity_id.to_owned()))
+            .size(TIMELINE_AVATAR_SIZE)
+            .into_any_element(),
         TimelineAvatarVisual::Absent => div()
             .w(TIMELINE_AVATAR_SIZE)
             .h(TIMELINE_AVATAR_SIZE)

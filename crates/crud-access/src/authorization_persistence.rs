@@ -511,6 +511,13 @@ where
             || model.sidebar_visibility == "hidden"
             || lineage_children.contains(model.id.as_str());
         let consistent = match access_class {
+            _ if model.origin_kind == "pioneer" => {
+                access_class == Some(PersistedThreadAccessClass::Private)
+                    && model.created_by_actor_kind.as_deref() == Some("principal")
+                    && model.created_by_actor_id.is_some()
+                    && model.sidebar_visibility == "visible"
+                    && !lineage_children.contains(model.id.as_str())
+            }
             Some(PersistedThreadAccessClass::Private | PersistedThreadAccessClass::Workspace) => {
                 is_user_origin
                     && model.sidebar_visibility == "visible"
@@ -535,9 +542,17 @@ where
             && let Some(creator) = principal_by_id.get(creator_id.as_str())
             && principal_kind_from_db(creator.kind.as_str()).ok() == Some(PrincipalKind::User)
         {
-            if !workspace_membership_keys
-                .contains(&(creator_id.as_str(), model.workspace_id.as_str()))
+            let granted = workspace_membership_keys
+                .contains(&(creator_id.as_str(), model.workspace_id.as_str()));
+            // Revocation removes both grants. Keep the private conversation so a
+            // future grant restores the same thread, including its history.
+            if model.origin_kind == "pioneer"
+                && !granted
+                && !thread_membership_keys.contains(&(model.id.as_str(), creator_id.as_str()))
             {
+                continue;
+            }
+            if !granted {
                 push_violation(
                     &mut violations,
                     AuthorizationPersistenceInvariantKind::PrivateCreatorWorkspaceMembershipMissing,
@@ -573,10 +588,14 @@ where
             );
             continue;
         };
-        if !matches!(
-            persisted_thread_access_class_from_db(parent_thread.access_class.as_str()).ok(),
-            Some(PersistedThreadAccessClass::Private | PersistedThreadAccessClass::Workspace)
-        ) {
+        if (parent_thread.origin_kind == "pioneer"
+            && parent_thread.created_by_actor_id.as_deref()
+                != Some(membership.principal_id.as_str()))
+            || !matches!(
+                persisted_thread_access_class_from_db(parent_thread.access_class.as_str()).ok(),
+                Some(PersistedThreadAccessClass::Private | PersistedThreadAccessClass::Workspace)
+            )
+        {
             push_violation(
                 &mut violations,
                 AuthorizationPersistenceInvariantKind::ThreadMembershipInvalidParentAccessClass,

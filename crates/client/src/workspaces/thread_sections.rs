@@ -117,7 +117,11 @@ impl ThreadSectionState {
         if self.snapshot_pending {
             return projection;
         }
-        let mut rows = self.rows.values().collect::<Vec<_>>();
+        let mut rows = self
+            .rows
+            .values()
+            .filter(|row| row.thread.origin_kind != pioneer_protocol::ThreadOriginKind::Pioneer)
+            .collect::<Vec<_>>();
         rows.sort_unstable_by(|a, b| {
             b.last_activity_at
                 .cmp(&a.last_activity_at)

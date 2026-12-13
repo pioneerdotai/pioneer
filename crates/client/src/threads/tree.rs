@@ -197,6 +197,8 @@ pub struct ThreadTreeThreadAction {
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ThreadTreeRefreshSuccessReduction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pioneer_avatar: Option<pioneer_protocol::PioneerAvatar>,
     #[serde(default)]
     pub running_task_thread_ids: Vec<String>,
     pub workspace_id: String,
@@ -262,6 +264,7 @@ pub fn reduce_thread_tree_refresh_success(
     }
 
     ThreadTreeRefreshSuccessReduction {
+        pioneer_avatar: response.pioneer_avatar,
         running_task_thread_ids: response.running_task_thread_ids,
         workspace_id: response.workspace_id,
         threads: response.threads,
@@ -1224,6 +1227,7 @@ mod tests {
 
         let reduction = reduce_thread_tree_refresh_success(
             ThreadTreeResponse {
+                pioneer_avatar: None,
                 running_task_thread_ids: Vec::new(),
                 workspace_id: "ws_a".to_owned(),
                 threads: vec![response_thread.clone()],
@@ -1275,6 +1279,7 @@ mod tests {
     fn thread_tree_refresh_success_restores_active_thread_subscription_and_timeline() {
         let reduction = reduce_thread_tree_refresh_success(
             ThreadTreeResponse {
+                pioneer_avatar: None,
                 running_task_thread_ids: Vec::new(),
                 workspace_id: "ws_a".to_owned(),
                 threads: Vec::new(),

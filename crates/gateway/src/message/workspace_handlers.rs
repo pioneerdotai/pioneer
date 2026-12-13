@@ -4,6 +4,41 @@ use crate::authorization::{
 };
 
 impl MessageProcessor {
+    pub(super) async fn provision_pioneer_threads(
+        &self,
+        context: &RequestContext,
+        request: &RequestId,
+        workspaces: &[String],
+    ) -> bool {
+        let principal = context.principal();
+        let member = (principal.kind == pioneer_protocol::PrincipalKind::User)
+            .then_some(&principal.gateway_id);
+        if let Err(error) = self
+            .crud_store
+            .ensure_pioneer_threads(
+                workspaces,
+                &principal.principal_id,
+                member,
+                self.thread_manager.model_defaults(),
+            )
+            .await
+        {
+            tracing::warn!(%error, "failed to provision personal thread");
+            self.send_error(
+                context.connection_id(),
+                JsonRpcErrorResponse::new(
+                    Some(request.clone()),
+                    INVALID_REQUEST_CODE,
+                    "failed to prepare workspace threads",
+                ),
+            )
+            .await;
+            return false;
+        }
+        self.provision_pioneer_avatars(&principal.principal_id, workspaces);
+        true
+    }
+
     pub(super) async fn workspace_list(
         &self,
         request_context: &RequestContext,
@@ -39,6 +74,13 @@ impl MessageProcessor {
             }
         };
 
+        let ids = workspaces.iter().map(|w| w.id.clone()).collect::<Vec<_>>();
+        if !self
+            .provision_pioneer_threads(request_context, &request_id, &ids)
+            .await
+        {
+            return;
+        }
         let response = WorkspaceListResponse { workspaces };
         let response = match JsonRpcResponse::from_result(request_id, &response) {
             Ok(response) => response,
@@ -120,6 +162,16 @@ impl MessageProcessor {
             }
         };
 
+        if !self
+            .provision_pioneer_threads(
+                request_context,
+                &request_id,
+                std::slice::from_ref(&workspace.id),
+            )
+            .await
+        {
+            return;
+        }
         self.session_manager
             .set_connection_workspace(connection_id, Some(workspace.id.clone()))
             .await;

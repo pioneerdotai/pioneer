@@ -56,6 +56,23 @@ impl TaskStartCause {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpProbeStep {
+    Prepare,
+    Spawn,
+    Initialize,
+    AuthStatus,
+    ValidateProfile,
+    NewSession,
+    ReadSessionId,
+    FindModel,
+    ReadModelOptions,
+    SelectModel,
+    RestoreModel,
+    VerifyModel,
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStartReason {
     RuntimeNotReady,
     ReadinessSnapshotMissing,
@@ -63,6 +80,36 @@ pub enum TaskStartReason {
     CapabilityResolutionUncertain,
     LaunchSourceUnavailable,
     ProviderAuthorityUnavailable,
+    RuntimeKindMismatch,
+    RuntimeDisabled,
+    ReadinessReadFailed,
+    ModelIdMissing,
+    ModelCatalogMissing,
+    ModelNotFound,
+    ReasoningEffortUnrecognized,
+    ReasoningMetadataMissing,
+    ReasoningUnsupported,
+    ReasoningEffortsUnknown,
+    ReasoningEffortRequired,
+    ReasoningEffortUnsupported,
+    AcpConfigChanged,
+    AcpConfigUnavailable,
+    AcpProfileUnavailable,
+    AcpProxyUnavailable,
+    AcpModelSourceUnavailable,
+    AcpModelSourceChanged,
+    AcpRuntimeIdentityChanged,
+    AcpRuntimeChanged,
+    AcpModelCatalogChanged,
+    AcpModelRemoved,
+    AcpAuthRequired,
+    AcpBinaryMissing,
+    AcpNoModels,
+    AcpProbeFailed {
+        step: AcpProbeStep,
+        rpc_code: Option<i64>,
+        timed_out: bool,
+    },
 }
 impl TaskStartReason {
     pub const fn label(self) -> &'static str {
@@ -73,6 +120,46 @@ impl TaskStartReason {
             Self::CapabilityResolutionUncertain => "capability_resolution_uncertain",
             Self::LaunchSourceUnavailable => "launch_source_unavailable",
             Self::ProviderAuthorityUnavailable => "provider_authority_unavailable",
+            Self::RuntimeKindMismatch => "runtime_kind_mismatch",
+            Self::RuntimeDisabled => "runtime_disabled",
+            Self::ReadinessReadFailed => "readiness_read_failed",
+            Self::ModelIdMissing => "model_id_missing",
+            Self::ModelCatalogMissing => "model_catalog_missing",
+            Self::ModelNotFound => "model_not_found",
+            Self::ReasoningEffortUnrecognized => "reasoning_effort_unrecognized",
+            Self::ReasoningMetadataMissing => "reasoning_metadata_missing",
+            Self::ReasoningUnsupported => "reasoning_unsupported",
+            Self::ReasoningEffortsUnknown => "reasoning_efforts_unknown",
+            Self::ReasoningEffortRequired => "reasoning_effort_required",
+            Self::ReasoningEffortUnsupported => "reasoning_effort_unsupported",
+            Self::AcpConfigChanged => "acp_config_changed",
+            Self::AcpConfigUnavailable => "acp_config_unavailable",
+            Self::AcpProfileUnavailable => "acp_profile_unavailable",
+            Self::AcpProxyUnavailable => "acp_proxy_unavailable",
+            Self::AcpModelSourceUnavailable => "acp_model_source_unavailable",
+            Self::AcpModelSourceChanged => "acp_model_source_changed",
+            Self::AcpRuntimeIdentityChanged => "acp_runtime_identity_changed",
+            Self::AcpRuntimeChanged => "acp_runtime_changed",
+            Self::AcpModelCatalogChanged => "acp_model_catalog_changed",
+            Self::AcpModelRemoved => "acp_model_removed",
+            Self::AcpAuthRequired => "acp_auth_required",
+            Self::AcpBinaryMissing => "acp_binary_missing",
+            Self::AcpNoModels => "acp_no_models",
+            Self::AcpProbeFailed { step, .. } => match step {
+                AcpProbeStep::Prepare => "acp_probe_prepare_failed",
+                AcpProbeStep::Spawn => "acp_probe_spawn_failed",
+                AcpProbeStep::Initialize => "acp_probe_initialize_failed",
+                AcpProbeStep::AuthStatus => "acp_probe_auth_status_failed",
+                AcpProbeStep::ValidateProfile => "acp_probe_validate_profile_failed",
+                AcpProbeStep::NewSession => "acp_probe_new_session_failed",
+                AcpProbeStep::ReadSessionId => "acp_probe_read_session_id_failed",
+                AcpProbeStep::FindModel => "acp_probe_find_model_failed",
+                AcpProbeStep::ReadModelOptions => "acp_probe_read_model_options_failed",
+                AcpProbeStep::SelectModel => "acp_probe_select_model_failed",
+                AcpProbeStep::RestoreModel => "acp_probe_restore_model_failed",
+                AcpProbeStep::VerifyModel => "acp_probe_verify_model_failed",
+                AcpProbeStep::Stop => "acp_probe_stop_failed",
+            },
         }
     }
 }
@@ -83,12 +170,13 @@ pub enum TaskStartReporting {
     Reported,
 }
 
-/// No raw text or domain identifiers. Diagnostic codes come from typed
-/// database errors, and correlation is allocated at the typed failure boundary.
+/// No raw text or domain identifiers. Operations are compile-time labels and
+/// diagnostic codes come from typed failures, never provider error messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskStartFailureDescriptor {
     pub stage: TaskStartStage,
     pub cause: TaskStartCause,
+    pub operation: Option<&'static str>,
     pub reason: Option<TaskStartReason>,
     pub postgres_sqlstate: Option<String>,
 
@@ -96,12 +184,35 @@ pub struct TaskStartFailureDescriptor {
 }
 
 impl TaskStartFailureDescriptor {
+    fn acp_rpc_code(&self) -> Option<i64> {
+        match self.reason {
+            Some(TaskStartReason::AcpProbeFailed { rpc_code, .. }) => rpc_code,
+            _ => None,
+        }
+    }
+
+    fn acp_timed_out(&self) -> Option<bool> {
+        match self.reason {
+            Some(TaskStartReason::AcpProbeFailed { timed_out, .. }) => Some(timed_out),
+            _ => None,
+        }
+    }
+
     pub fn task_error(&self, failed_run_id: Option<String>) -> TaskError {
         let code = format!("task_{}_{}_failed", self.stage.label(), self.cause.label());
         let mut fields = BTreeMap::from([
             ("stage".to_owned(), TaskValue::from(self.stage.label())),
             ("cause".to_owned(), TaskValue::from(self.cause.label())),
         ]);
+        if let Some(operation) = self.operation {
+            fields.insert("operation".to_owned(), TaskValue::from(operation));
+        }
+        if let Some(code) = self.acp_rpc_code() {
+            fields.insert("acp_rpc_code".to_owned(), TaskValue::from(code));
+        }
+        if let Some(timed_out) = self.acp_timed_out() {
+            fields.insert("acp_timed_out".to_owned(), TaskValue::from(timed_out));
+        }
         if let Some(reason) = self.reason {
             fields.insert("reason".to_owned(), TaskValue::from(reason.label()));
         }
@@ -144,6 +255,7 @@ impl TaskStartFailure {
             descriptor: TaskStartFailureDescriptor {
                 stage,
                 cause,
+                operation: None,
                 reason: None,
                 postgres_sqlstate: None,
 
@@ -202,6 +314,14 @@ impl TaskStartFailure {
         failure
     }
 
+    /// The operation is a static code label from the launch site.
+    pub fn with_operation(mut self, operation: &'static str) -> Self {
+        if self.reporting() == TaskStartReporting::Unreported {
+            self.descriptor.operation.get_or_insert(operation);
+        }
+        self
+    }
+
     pub fn with_reason(mut self, reason: TaskStartReason) -> Self {
         self.descriptor.reason.get_or_insert(reason);
         self
@@ -257,7 +377,10 @@ impl TaskStartFailure {
                     tracing::warn!(
                         stage = descriptor.stage.label(),
                         cause = descriptor.cause.label(),
+                        operation = descriptor.operation,
                         reason = descriptor.reason.map(TaskStartReason::label),
+                        acp_rpc_code = descriptor.acp_rpc_code(),
+                        acp_timed_out = descriptor.acp_timed_out(),
                         correlation_id = descriptor.correlation_id.as_deref(),
                         "Task preparation or launch refused"
                     );
@@ -266,7 +389,10 @@ impl TaskStartFailure {
                     tracing::error!(
                         stage = descriptor.stage.label(),
                         cause = descriptor.cause.label(),
+                        operation = descriptor.operation,
                         reason = descriptor.reason.map(TaskStartReason::label),
+                        acp_rpc_code = descriptor.acp_rpc_code(),
+                        acp_timed_out = descriptor.acp_timed_out(),
                         postgres_sqlstate = descriptor.postgres_sqlstate.as_deref(),
                         correlation_id = descriptor.correlation_id.as_deref(),
                         "Task preparation or launch failed"

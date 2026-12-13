@@ -141,6 +141,7 @@ async fn start_member_thread(
     let response: ThreadStartResponse =
         serde_json::from_value(result).expect("typed Member thread/start response");
     assert_eq!(response.thread.visibility, Some(visibility));
+    assert!(response.root_thread_id.is_none());
     response.thread
 }
 
@@ -540,6 +541,7 @@ async fn hermetic_member_shared_client_covers_policy_and_access_loss_without_log
         )
         .expect("typed internal child thread/start response");
         assert_eq!(child_start.thread.id, INTERNAL_CHILD_THREAD_ID);
+        assert_eq!(child_start.root_thread_id.as_deref(), Some(INTERNAL_ROOT_THREAD_ID));
 
         let child_timeline_id = generate_test_request_id("memberclient", "childtimeline");
         processor

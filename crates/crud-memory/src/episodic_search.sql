@@ -15,6 +15,9 @@ WITH scoped AS MATERIALIZED (
       AND ($2::text IS NULL OR i.thread_id = $2)
       AND ($3::text IS NULL OR r.id = $3)
       AND ($4 OR i.thread_id = r.id OR i.thread_id = $5)
+      AND (r.origin_kind <> 'pioneer' OR r.created_by_actor_id = COALESCE(
+          $6::text, (SELECT id FROM gateway_principal WHERE kind = 'superuser')
+      ))
       AND ($6::text IS NULL OR (
           EXISTS (SELECT 1 FROM workspace_membership wm
                   WHERE wm.workspace_id = i.workspace_id AND wm.principal_id = $6)

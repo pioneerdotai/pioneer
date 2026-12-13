@@ -51,8 +51,10 @@ impl ComposerView {
         } else if let Some(target) = self.composer_domain().reply_target.clone() {
             vec![self.render_composer_reply_target(target, cx)]
         } else {
+            let personal = self.client.is_pioneer_thread(&self.thread_id);
             composer_model_selection::composer_turn_mode_options()
                 .into_iter()
+                .filter(|mode| !personal || *mode != ThreadMode::Message)
                 .map(|mode| {
                     let id = match mode {
                         ThreadMode::Agent => "composer-mode-agent",

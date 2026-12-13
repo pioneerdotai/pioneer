@@ -208,6 +208,7 @@ impl SidebarProjectionStore {
         }
         if previous.is_some_and(|p| {
             changes.is_empty()
+                && before.pioneer_avatar == next.pioneer_avatar
                 && before.thread_sections == next.thread_sections
                 && p.loading == loading
                 && p.error == error
@@ -289,9 +290,18 @@ struct DirectoryRequestBaseline {
     touched_placements: std::collections::HashSet<String>,
 }
 
+// Only the load that opened the workspace can request Pioneer. A later
+// directory refresh must not override the user's thread selection.
+#[derive(Clone, Copy)]
+pub(super) enum InitialThread {
+    Pioneer,
+    Restore,
+}
+
 // One already-started selection load may continue after a partial read merge.
 // Kept with directory/navigation lifecycle, never with an ordinary tree hint.
 pub(super) struct InitialDirectoryRestore {
+    pub initial_thread: InitialThread,
     pub workspace: String,
     pub connection: Option<u64>,
     pub navigation_revision: u64,
@@ -337,6 +347,7 @@ pub struct ThreadDirectoryStore {
     folders: HashMap<String, ThreadFolder>,
     agents_docs: HashMap<(String, Option<String>), ThreadAgentsDocSummary>,
     unread: HashMap<String, u64>,
+    pioneer_avatars: HashMap<String, pioneer_protocol::PioneerAvatar>,
     running_task_thread_ids: std::collections::HashSet<String>,
     cursors: HashMap<String, pioneer_protocol::ThreadReadCursor>,
     read_revisions: HashMap<String, u64>,
@@ -587,6 +598,7 @@ impl ThreadDirectoryStore {
                 .cloned()
                 .collect(),
         );
+        snapshot.pioneer_avatar = self.pioneer_avatars.get(workspace).cloned();
         if let Some(sections) = self.section_states.get(workspace) {
             snapshot.thread_sections = sections.project(super::thread_sections::unix_now());
         }
@@ -747,6 +759,9 @@ impl ThreadDirectoryStore {
             self.confirm_surface_turn(thread);
         }
         let mut response = response.into_directory_summary();
+        if let Some(avatar) = response.pioneer_avatar.take() {
+            self.pioneer_avatars.insert(workspace.to_owned(), avatar);
+        }
         // A valid old snapshot can still contain IDs moved to another workspace
         // locally. Keep those row fences without discarding independent fresh
         // indicators. A payload whose own workspace fields disagree was rejected
@@ -1328,6 +1343,7 @@ mod tests {
             workspace,
             generation,
             ThreadTreeResponse {
+                pioneer_avatar: None,
                 running_task_thread_ids: Vec::new(),
                 workspace_id: workspace.into(),
                 threads,
@@ -1387,6 +1403,7 @@ mod tests {
         unread: &[(&str, u64)],
     ) -> ThreadTreeResponse {
         ThreadTreeResponse {
+            pioneer_avatar: None,
             workspace_id: "a".into(),
             threads,
             running_task_thread_ids: running.iter().map(|id| (*id).into()).collect(),
@@ -1401,6 +1418,28 @@ mod tests {
             placements: vec![],
             agents_docs: vec![],
         }
+    }
+
+    #[test]
+    fn pioneer_avatar_survives_reprojection_and_is_scoped_to_the_authorized_workspace() {
+        let mut directory = ThreadDirectoryStore::default();
+        let mut reply = response(vec![], &[], &[]);
+        let pair = pioneer_protocol::PioneerAvatar {
+            static_revision: "a".repeat(64),
+            animated_revision: "b".repeat(64),
+        };
+        reply.pioneer_avatar = Some(pair.clone());
+        let generation = directory.begin("a");
+        assert!(directory.complete("a", generation, reply));
+        for loading in [false, true] {
+            let tree = directory.project("a", None, loading, None).unwrap();
+            assert_eq!(tree.snapshot().pioneer_avatar.as_ref(), Some(&pair));
+        }
+        let other = directory.project("b", None, false, None).unwrap();
+        assert!(other.snapshot().pioneer_avatar.is_none());
+        directory.invalidate();
+        let fresh = directory.project("a", None, false, None).unwrap();
+        assert!(fresh.snapshot().pioneer_avatar.is_none());
     }
 
     #[test]
@@ -2290,6 +2329,7 @@ mod tests {
         let mut hidden = thread("hidden", "a", 1);
         hidden.sidebar_visibility = pioneer_protocol::ThreadSidebarVisibility::Hidden;
         let response = |ids: Vec<&str>| ThreadTreeResponse {
+            pioneer_avatar: None,
             workspace_id: "a".into(),
             threads: vec![thread("t", "a", 1), hidden.clone()],
             running_task_thread_ids: ids.into_iter().map(str::to_owned).collect(),
@@ -2536,6 +2576,7 @@ mod tests {
             "a",
             generation,
             ThreadTreeResponse {
+                pioneer_avatar: None,
                 running_task_thread_ids: Vec::new(),
                 workspace_id: "a".into(),
                 threads: vec![],
@@ -2606,6 +2647,7 @@ mod tests {
         directory.threads.get_mut("a1").unwrap().name = Some("new title".into());
         directory.project("a", None, true, None);
         let response = |threads| ThreadTreeResponse {
+            pioneer_avatar: None,
             running_task_thread_ids: Vec::new(),
             workspace_id: "a".into(),
             threads,
@@ -2655,6 +2697,7 @@ mod tests {
         let first = directory.begin("a");
         let second = directory.begin("a");
         let response = |workspace: &str| ThreadTreeResponse {
+            pioneer_avatar: None,
             running_task_thread_ids: Vec::new(),
             workspace_id: workspace.into(),
             threads: vec![],

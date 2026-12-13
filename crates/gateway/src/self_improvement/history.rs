@@ -363,7 +363,8 @@ pub(crate) fn build_model_safe_full_thread_snapshot(
                             | CanonicalTurnEventPayload::TurnBlocked(_)
                     )
             }
-            pioneer_protocol::ThreadOriginKind::Collaborative => {
+            pioneer_protocol::ThreadOriginKind::Collaborative
+            | pioneer_protocol::ThreadOriginKind::Pioneer => {
                 if exchange.mode == pioneer_protocol::ThreadMode::Message {
                     record.thread_id == exchange.conversation_thread_id
                         && record.turn_id == exchange.parent_turn_id

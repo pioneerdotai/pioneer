@@ -384,6 +384,7 @@ pub async fn move_thread_to_folder(
         .select_only()
         .column(thread::Column::Id)
         .filter(thread::Column::WorkspaceId.eq(workspace_id))
+        .filter(thread::Column::OriginKind.ne("pioneer"))
         .lock(LockType::Share)
         .into_tuple::<String>()
         .one(&transaction)

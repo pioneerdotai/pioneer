@@ -764,6 +764,7 @@ pub(super) mod tests {
                 })
                 .collect();
             tx.send(Ok(serde_json::to_value(ThreadTreeResponse {
+                pioneer_avatar: None,
                 workspace_id: "ws".into(),
                 threads,
                 unread: vec![],

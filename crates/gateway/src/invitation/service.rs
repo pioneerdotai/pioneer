@@ -1024,7 +1024,7 @@ async fn accept_in_transaction(
         .await?;
     }
     for workspace_id in &workspace_ids {
-        pioneer_crud::insert_workspace_membership(
+        pioneer_crud::grant_workspace_with_pioneer(
             transaction,
             &NewWorkspaceMembership {
                 gateway_id: gateway_id.clone(),

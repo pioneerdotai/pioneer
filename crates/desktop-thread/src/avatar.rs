@@ -21,25 +21,64 @@ pub(crate) struct ThreadAvatarChanged;
 impl gpui_kit::EventEmitter<ThreadAvatarChanged> for TimelineView {}
 use gpui_kit::{AppContext as _, AsyncApp, Context, WeakEntity};
 use pioneer_client::core::{ClientPublicationReference, ClientScope};
+use pioneer_client::workspaces::directory::ThreadTreePublication;
 use pioneer_desktop_foundation::{
     ClientBindingRegistrar, ClientBindingRegistration, ClientPublicationSink,
 };
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 
 struct AvatarBinding {
+    pioneer_root_id: RefCell<Option<String>>,
+    pioneer_avatar: RefCell<Option<pioneer_client::avatars::PioneerAvatar>>,
+    pioneer_changed: Cell<bool>,
     publications: RefCell<HashMap<String, ClientPublicationReference>>,
     changed: tokio::sync::watch::Sender<u64>,
 }
 impl Default for AvatarBinding {
     fn default() -> Self {
         Self {
+            pioneer_root_id: RefCell::default(),
+            pioneer_avatar: RefCell::default(),
+            pioneer_changed: Cell::new(false),
             publications: RefCell::default(),
             changed: tokio::sync::watch::channel(0).0,
         }
     }
 }
+impl AvatarBinding {
+    fn pioneer_avatar_in(
+        &self,
+        tree: &ThreadTreePublication,
+    ) -> Option<pioneer_client::avatars::PioneerAvatar> {
+        let snapshot = tree.snapshot();
+        if let Some(root) = self.pioneer_root_id.borrow().as_deref()
+            && !snapshot.is_pioneer_thread(root)
+        {
+            return None;
+        }
+        snapshot.pioneer_avatar.clone()
+    }
+}
 impl ClientPublicationSink for AvatarBinding {
     fn publish(&self, publication: ClientPublicationReference) {
+        if let ClientScope::WorkspaceTree {
+            workspace_id: Some(_),
+        } = publication.scope()
+        {
+            let avatar = publication
+                .snapshot()
+                .payload::<ThreadTreePublication>()
+                .and_then(|tree| self.pioneer_avatar_in(&tree));
+            if *self.pioneer_avatar.borrow() != avatar {
+                self.pioneer_avatar.replace(avatar);
+                self.pioneer_changed.set(true);
+                self.changed.send_modify(|serial| *serial += 1);
+            }
+            return;
+        }
         let ClientScope::Image { key: principal_id } = publication.scope() else {
             return;
         };
@@ -83,6 +122,7 @@ pub(crate) struct DesktopMemberAvatarState {
     client: Option<Arc<pioneer_client::core::ClientCore>>,
     registrar: Option<Arc<dyn ClientBindingRegistrar>>,
     registrations: HashMap<String, ClientBindingRegistration>,
+    pioneer_workspace: Option<(String, ClientBindingRegistration)>,
     publications_task: Option<gpui_kit::Task<()>>,
 }
 
@@ -100,6 +140,7 @@ impl Default for DesktopMemberAvatarState {
             client: None,
             registrar: None,
             registrations: HashMap::new(),
+            pioneer_workspace: None,
             publications_task: None,
         }
     }
@@ -132,6 +173,42 @@ impl DesktopMemberAvatarState {
         }));
         state
     }
+    // Direct thread opens can precede the first workspace tree response.
+    pub(crate) fn observe_pioneer_avatar(&mut self, workspace: Option<&str>, root: Option<&str>) {
+        if self.pioneer_workspace.as_ref().map(|(id, _)| id.as_str()) == workspace
+            && self.binding.pioneer_root_id.borrow().as_deref() == root
+        {
+            return;
+        }
+        self.binding
+            .pioneer_root_id
+            .replace(root.map(str::to_owned));
+        let avatar = workspace
+            .and_then(|id| self.client.as_ref()?.workspace_tree(id))
+            .and_then(|tree| self.binding.pioneer_avatar_in(&tree));
+        self.binding.pioneer_avatar.replace(avatar);
+        self.pioneer_workspace = workspace
+            .zip(self.registrar.as_ref())
+            .map(|(id, registrar)| {
+                let sink: Arc<dyn ClientPublicationSink> = self.binding.clone();
+                let scope = ClientScope::WorkspaceTree {
+                    workspace_id: Some(id.to_owned()),
+                };
+                (
+                    id.to_owned(),
+                    registrar.register(scope, Arc::downgrade(&sink)),
+                )
+            });
+    }
+    pub(crate) fn pioneer_revision(&self, reduced_motion: bool) -> Option<String> {
+        let avatar = self.binding.pioneer_avatar.borrow();
+        let avatar = avatar.as_ref()?;
+        Some(if reduced_motion {
+            avatar.static_revision.clone()
+        } else {
+            avatar.animated_revision.clone()
+        })
+    }
     fn register(&mut self, key: &str) {
         if self.registrations.contains_key(key) {
             return;
@@ -152,7 +229,7 @@ impl DesktopMemberAvatarState {
     }
     fn apply_publications(&mut self) -> bool {
         let inputs = self.binding.publications.borrow().clone();
-        let mut changed = false;
+        let mut changed = self.binding.pioneer_changed.replace(false);
         for (key, input) in inputs {
             if !self.registrations.contains_key(&key) {
                 continue;
@@ -272,6 +349,9 @@ impl DesktopMemberAvatarState {
             cancellation.cancel();
         }
         self.registrations.clear();
+        self.pioneer_workspace = None;
+        self.binding.pioneer_root_id.take();
+        self.binding.pioneer_avatar.take();
         self.binding.publications.borrow_mut().clear();
         self.visible.clear();
         self.historical.clear();
