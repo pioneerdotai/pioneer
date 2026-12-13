@@ -1,11 +1,13 @@
 //! Exact frozen imports against persisted canonical delivery evidence.
 use super::*;
 use crate::accepted_import::{PreparedFrozenImport, frozen_import_identity};
+use pioneer_compaction::frozen::{FrozenHistoryRef, FrozenMessageRef};
 use pioneer_crud_conversations::events::TurnEventPayload;
 use pioneer_crud_execution::{
     event_append::{PreparedTurnEvent, append_prepared_event},
     time::unix_to_datetime,
 };
+use sha2::{Digest, Sha256};
 
 async fn append_item_completion(
     store: &CompactionStore,
@@ -20,27 +22,32 @@ async fn append_item_completion(
     Ok(())
 }
 
-// Complete TaskRunTurn evidence and a ready frozen manifest let discovery
-// resolve exact outputs without reading a mutable Task result payload.
-#[pioneer_postgres_test::postgres_test]
-async fn frozen_own_imports_require_exact_output_membership_and_atomic_publication() {
-    let mut frozen_conversion_progress = FrozenStorageLifetimeProgress::default();
-    use pioneer_compaction::frozen::{FrozenHistoryRef, FrozenMessageRef};
-    use sha2::{Digest, Sha256};
-    fn descriptor(id: &str, messages: &[FrozenMessageRef]) -> FrozenHistoryRef {
-        let mut digest = Sha256::new();
-        for message in messages {
-            let bytes = serde_json::to_vec(message).unwrap();
-            digest.update((bytes.len() as u64).to_be_bytes());
-            digest.update(bytes);
-        }
-        FrozenHistoryRef {
-            format: 1,
-            manifest_id: id.into(),
-            messages: messages.len() as u64,
-            identity_sha256: hex::encode(digest.finalize()),
-        }
+fn descriptor(id: &str, messages: &[FrozenMessageRef]) -> FrozenHistoryRef {
+    let mut digest = Sha256::new();
+    for message in messages {
+        let bytes = serde_json::to_vec(message).unwrap();
+        digest.update((bytes.len() as u64).to_be_bytes());
+        digest.update(bytes);
     }
+    FrozenHistoryRef {
+        format: 1,
+        manifest_id: id.into(),
+        messages: messages.len() as u64,
+        identity_sha256: hex::encode(digest.finalize()),
+    }
+}
+
+struct DeliveredImportFixture {
+    store: CompactionStore,
+    inherited: SourceRef,
+    own_source: SourceRef,
+    target: FrozenMessageRef,
+    basis: FrozenMessageRef,
+    output: FrozenHistoryRef,
+    prepared: PreparedFrozenImport,
+}
+
+async fn delivered_import_fixture() -> DeliveredImportFixture {
     let store = store().await;
     let db = store.database_connection();
     source(&store, "basis-source", 1, "{}").await;
@@ -269,43 +276,77 @@ async fn frozen_own_imports_require_exact_output_membership_and_atomic_publicati
         context_thread: Some("thread".into()),
         ..own
     };
+    DeliveredImportFixture {
+        store,
+        inherited,
+        own_source,
+        target,
+        basis,
+        output,
+        prepared,
+    }
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn frozen_import_batch_retry_preserves_every_target_ordinal() {
+    let DeliveredImportFixture {
+        store,
+        target,
+        prepared,
+        ..
+    } = delivered_import_fixture().await;
     // Two distinct target positions use the same valid source grant.
     // Reversing their order must fail even though both grants still resolve.
-    {
-        let rows = [target.clone(), target.clone()];
-        let page = descriptor("ordered-imports", &rows);
-        let proofs = [(0, prepared.clone()), (1, prepared.clone())];
-        let digest = frozen_import_identity(&proofs).unwrap();
+    let rows = [target.clone(), target];
+    let page = descriptor("ordered-imports", &rows);
+    let proofs = [(0, prepared.clone()), (1, prepared)];
+    let digest = frozen_import_identity(&proofs).unwrap();
+    store
+        .compaction_begin_frozen_history_with_imports("ws", "thread", &page, 2, &digest)
+        .await
+        .unwrap();
+    assert_eq!(
         store
-            .compaction_begin_frozen_history_with_imports("ws", "thread", &page, 2, &digest)
+            .compaction_share_frozen_prefix("ws", "thread", &page.manifest_id, &rows, &proofs)
+            .await
+            .unwrap(),
+        (0, 0)
+    );
+    store
+        .compaction_append_frozen_history("ws", "thread", &page.manifest_id, 0, &rows)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        store
+            .compaction_append_frozen_imports("ws", "thread", &page.manifest_id, 0, &proofs)
             .await
             .unwrap();
-        assert_eq!(
-            store
-                .compaction_share_frozen_prefix("ws", "thread", &page.manifest_id, &rows, &proofs)
-                .await
-                .unwrap(),
-            (0, 0)
-        );
-        store
-            .compaction_append_frozen_history("ws", "thread", &page.manifest_id, 0, &rows)
-            .await
-            .unwrap();
-        for _ in 0..2 {
-            store
-                .compaction_append_frozen_imports("ws", "thread", &page.manifest_id, 0, &proofs)
-                .await
-                .unwrap();
-        }
-        let mut reversed = proofs;
-        reversed.reverse();
-        assert!(
-            store
-                .compaction_append_frozen_imports("ws", "thread", &page.manifest_id, 0, &reversed)
-                .await
-                .is_err()
-        );
     }
+    let mut reversed = proofs;
+    reversed.reverse();
+    assert!(
+        store
+            .compaction_append_frozen_imports("ws", "thread", &page.manifest_id, 0, &reversed)
+            .await
+            .is_err()
+    );
+}
+
+// Complete TaskRunTurn evidence and a ready frozen manifest let discovery
+// resolve exact outputs without reading a mutable Task result payload.
+#[pioneer_postgres_test::postgres_test]
+async fn frozen_own_imports_require_exact_output_membership_and_atomic_publication() {
+    let mut frozen_conversion_progress = FrozenStorageLifetimeProgress::default();
+    let DeliveredImportFixture {
+        store,
+        inherited,
+        own_source,
+        target,
+        basis,
+        output,
+        prepared,
+    } = delivered_import_fixture().await;
+    let db = store.database_connection();
     // H is already represented by a published checkpoint S in the accepted
     // snapshot. The checkpoint is an atomic accepted-basis source; its saved
     // coverage is used only for boundary/grant membership.
