@@ -299,29 +299,9 @@ pub async fn require_history_scope<C: sea_orm::ConnectionTrait>(
     Ok(())
 }
 
-/// One bounded statement snapshot for homogeneous, single-block pages. The
-/// four relation choices mirror compaction_live_sources; no caller supplies
-/// identifiers. Use the normal paged transaction for other storage shapes.
-async fn single_block_page(
-    db: &pioneer_postgres_pools::PostgresDatabase,
-    workspace: &str,
-    thread: &str,
-    candidates: &[pioneer_compaction::SourceRef],
-    encoded: &str,
-    max_bytes: usize,
-) -> anyhow::Result<Option<(usize, Vec<String>)>> {
-    if candidates.is_empty() || candidates.len() as u64 > crate::SOURCE_PAGE_ROWS {
-        return Ok(None);
-    }
-    let Some((kind, _)) = candidates[0].scope.split_once(':') else {
-        return Ok(None);
-    };
-    if !candidates
-        .iter()
-        .all(|x| x.scope.split_once(':').is_some_and(|(it, _)| it == kind))
-    {
-        return Ok(None);
-    }
+// The four static choices mirror compaction_live_sources. Only a kind
+// matched below can select table names and revision prefixes.
+fn source_page_branch(kind: &str) -> Option<String> {
     let (table, revisions, version, portable) = match kind {
         "context" => (
             "turn_llm_context",
@@ -347,7 +327,7 @@ async fn single_block_page(
             "input-revision:",
             false,
         ),
-        _ => return Ok(None),
+        _ => return None,
     };
     let (select, join, loc) = if portable {
         (
@@ -362,10 +342,8 @@ async fn single_block_page(
             "NULL::bigint AS original_bytes,NULL::bigint AS original_chars,NULL::bytea AS sha256,NULL::smallint AS codec,NULL::bytea AS body",
         )
     };
-    // SeaQuery has no WITH ORDINALITY for JSON values. Return only one
-    // complete, validated, byte-bounded page and release DB before decoding.
-    let sql = format!("WITH source_page AS MATERIALIZED (
-        SELECT w.pos-1 AS ordinal, {select} {loc}, s.payload
+    Some(format!("
+        SELECT w.pos-1 AS ordinal, {select} {loc}, s.payload::text AS payload
         FROM json_array_elements($1::text::json) WITH ORDINALITY AS w(v,pos)
         CROSS JOIN LATERAL (SELECT r.source_id,r.turn_id FROM {revisions} r
             WHERE r.source_id=w.v->>'id' AND r.present=1 AND '{kind}:'||r.turn_id=w.v->>'scope'
@@ -374,23 +352,64 @@ async fn single_block_page(
             WHERE t.id=r.turn_id AND t.thread_id=$3 AND th.workspace_id=$2 LIMIT 1) t
         CROSS JOIN LATERAL (SELECT a.* FROM {table} a WHERE a.id=r.source_id AND a.turn_id=r.turn_id LIMIT 1) s
         {join}
+        WHERE starts_with(w.v->>'scope', '{kind}:')
+          AND (s.payload IS NULL OR octet_length(s.payload::text) <= $5::bigint)"))
+}
+
+/// Keep mixed event/item restores in one statement too. Only include the
+/// branches needed by this page and restore input order across branches.
+/// Larger values and incomplete pages use the ordinary snapshot reader.
+async fn single_block_page(
+    db: &pioneer_postgres_pools::PostgresDatabase,
+    workspace: &str,
+    thread: &str,
+    candidates: &[pioneer_compaction::SourceRef],
+    encoded: &str,
+    max_bytes: usize,
+) -> anyhow::Result<Option<(usize, Vec<String>)>> {
+    if candidates.is_empty() || candidates.len() as u64 > crate::SOURCE_PAGE_ROWS {
+        return Ok(None);
+    }
+    let mut kinds = std::collections::BTreeSet::new();
+    for candidate in candidates {
+        let Some((kind, _)) = candidate.scope.split_once(':') else {
+            return Ok(None);
+        };
+        kinds.insert(kind);
+    }
+    let has_portable = kinds.contains("item") || kinds.contains("event");
+    let Some(branches) = kinds
+        .into_iter()
+        .map(source_page_branch)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    // SeaQuery has no WITH ORDINALITY for JSON values. Return only one
+    // complete, validated, byte-bounded page and release DB before decoding.
+    let sources = branches.join(" UNION ALL ");
+    let sql = format!("WITH source_page AS MATERIALIZED (
+       {sources}
     ), permitted AS (
        SELECT count(*)=$4 AND bool_and((payload_id IS NULL AND payload IS NOT NULL) OR
            (payload_id IS NOT NULL AND body IS NOT NULL AND payload IS NULL))
-          AND sum(coalesce(original_bytes,octet_length(payload::text)::bigint))<=$5 AS ok FROM source_page
-    ) SELECT ordinal, payload::text AS payload, payload_id, original_bytes, original_chars, sha256, codec, body
+          AND sum(coalesce(original_bytes,octet_length(payload)::bigint))<=$5::bigint AS ok FROM source_page
+    ) SELECT ordinal, payload, payload_id, original_bytes, original_chars, sha256, codec, body
         FROM source_page WHERE (SELECT ok FROM permitted) ORDER BY ordinal");
+    let mut values = vec![
+        sea_orm::Value::from(encoded),
+        workspace.into(),
+        thread.into(),
+        (candidates.len() as i64).into(),
+        i64::try_from(max_bytes.min(crate::SOURCE_PAGE_BYTES))?.into(),
+    ];
+    if has_portable {
+        values.push(i64::try_from(pioneer_crud_payloads::BLOCK_BYTES)?.into());
+    }
     let rows = PayloadLocation::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
         sql,
-        [
-            encoded.into(),
-            workspace.into(),
-            thread.into(),
-            (candidates.len() as i64).into(),
-            i64::try_from(max_bytes.min(crate::SOURCE_PAGE_BYTES))?.into(),
-            i64::try_from(pioneer_crud_payloads::BLOCK_BYTES)?.into(),
-        ],
+        values,
     ))
     .all(db)
     .await?;
