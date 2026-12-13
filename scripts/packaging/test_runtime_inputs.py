@@ -9,11 +9,13 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-import shutil
 
 from test_collect_symbols import pe, embedded
 from test_cua_payload import ready_inputs
@@ -150,9 +152,23 @@ class RuntimeInputTests(unittest.TestCase):
         self.assertEqual((destination / asset).read_bytes(), (approved / asset).read_bytes())
         self.assertEqual({path.name for path in destination.iterdir()},
                          {asset, "SHA256SUMS", "provenance.json"})
+
+        # Windows runners provide Python and Git but may lack unzip.
+        tools = self.root / "tools"
+        tools.mkdir()
+        (tools / "python").symlink_to(sys.executable)
+        (tools / "git").symlink_to(shutil.which("git"))
+        for binary in self.metadata["binaries"]:
+            shutil.copy2(self.ready / binary["filename"], destination.parent)
+        check = [shutil.which("bash"), "scripts/packaging/desktop/check-package-contents.sh",
+                 "windows-stage", str(destination.parent), TARGET]
+        env = dict(os.environ, PATH=str(tools), PIONEER_GATEWAY_RUNTIME_DIR=str(approved))
+        subprocess.run(check, cwd=RUNTIME["ROOT"], env=env, check=True)
+
         (destination / asset).write_bytes((destination / asset).read_bytes() + b"changed delivery")
-        with self.assertRaisesRegex(ValueError, "changed approved Gateway payload"):
-            DESKTOP["verify_bundle"](approved, destination, TARGET)
+        result = subprocess.run(check, cwd=RUNTIME["ROOT"], env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed approved Gateway payload", result.stderr)
 
         # A self-consistent transport receipt must still reject a replacement
         # executable that does not map to the retained compiler's module.

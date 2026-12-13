@@ -92,11 +92,8 @@ case "$mode" in
       echo "missing bundled Windows gateway asset in $target/gateway" >&2
       exit 1
     fi
-    for asset in "$target"/gateway/pioneer-gateway-windows-*-computer-use-package.zip; do
-      require_zip_entry "$asset" '^runtime/cua/cua-driver\.exe$'
-      require_zip_entry "$asset" '^runtime/cua/cua-driver-uia\.exe$'
-      require_zip_entry "$asset" '^runtime/cua/manifest\.json$'
-    done
+    # desktop-inputs.py verify below validates both drivers and the manifest
+    # in the approved ZIP and checks the staged copy byte-for-byte.
     ;;
   *)
     usage
