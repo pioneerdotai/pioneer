@@ -26,8 +26,15 @@ and capabilities come from each agent's `initialize` response.
   Otherwise the agent uses its normal OS home. An explicit alternate home
   applies only to the launched process. Optional `profile_files` are relative
   paths whose file metadata marks cached model choices as stale.
-- Keep the original three entries first for legacy settings migration.
-  Refresh the protocol and client schema snapshots when defaults change.
+- Give each batch of new agents the next `introduced_in` number, one above
+  the largest value in the file. Keep it unchanged when updating an existing
+  agent's launch recipe, icon or upstream version.
+- Gateway saves the latest Pioneer catalog version with the provider list.
+  On upgrade, it offers only profiles introduced since that version, preserving
+  existing profiles and earlier removals. Version zero predates this history,
+  so nonempty lists get all missing ACP profiles once. An explicitly empty
+  list keeps all providers disabled.
+- Refresh the protocol and client schema snapshots when defaults change.
 
 ## Avatars
 

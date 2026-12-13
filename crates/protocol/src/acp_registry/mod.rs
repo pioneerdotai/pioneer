@@ -3,6 +3,7 @@
 
 use crate::{CLIAgentRuntimeKind, GatewayCliRuntimeInstanceSettings};
 use serde::Deserialize;
+use std::num::NonZeroU32;
 use std::sync::LazyLock;
 
 #[derive(Deserialize)]
@@ -26,6 +27,9 @@ struct AvatarRevisions<'a> {
 #[serde(deny_unknown_fields)]
 struct Entry<'a> {
     id: &'a str,
+    /// First Pioneer catalog version to offer this profile. Zero is reserved
+    /// for settings that predate the registry.
+    introduced_in: NonZeroU32,
     binary: &'a str,
     #[serde(borrow)]
     avatar: Option<AvatarRevisions<'a>>,
@@ -58,6 +62,29 @@ impl AcpAgent {
 
     pub fn all() -> impl ExactSizeIterator<Item = Self> {
         ENTRIES.iter().map(|entry| Self(entry.id))
+    }
+
+    pub fn catalog_version() -> u32 {
+        ENTRIES
+            .iter()
+            .map(|entry| entry.introduced_in.get())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Only offer agents that weren't in the user's last saved catalog.
+    pub fn added_since(version: u32) -> impl Iterator<Item = Self> {
+        Self::additions(&ENTRIES, version)
+    }
+
+    fn additions<'a>(
+        entries: &'a [Entry<'static>],
+        version: u32,
+    ) -> impl Iterator<Item = Self> + 'a {
+        entries
+            .iter()
+            .filter(move |entry| entry.introduced_in.get() > version)
+            .map(|entry| Self(entry.id))
     }
 
     fn entry(self) -> &'static Entry<'static> {
@@ -163,6 +190,28 @@ impl AcpAgent {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn catalog_upgrades_only_offer_new_agents_even_when_skipping_releases() {
+        let entries: Vec<Entry<'static>> = serde_json::from_str(
+            r#"[
+            {"id":"cursor","binary":"cursor-agent","introduced_in":3},
+            {"id":"grok","binary":"grok","introduced_in":1},
+            {"id":"antigravity","binary":"agy","introduced_in":2}
+        ]"#,
+        )
+        .unwrap();
+        let additions = |version| AcpAgent::additions(&entries, version).collect::<Vec<_>>();
+        assert_eq!(additions(1), [AcpAgent::CURSOR, AcpAgent::ANTIGRAVITY]);
+        assert_eq!(additions(2), [AcpAgent::CURSOR]);
+        assert!(additions(3).is_empty());
+        assert!(AcpAgent::added_since(0).eq(AcpAgent::all()));
+        assert!(
+            AcpAgent::added_since(AcpAgent::catalog_version())
+                .next()
+                .is_none()
+        );
+    }
 
     #[test]
     fn registry_preserves_runtime_identity_and_resolves_unambiguous_commands() {

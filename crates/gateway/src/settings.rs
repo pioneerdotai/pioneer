@@ -109,20 +109,13 @@ impl<'de> Deserialize<'de> for GatewaySettings {
             voice_input: wire.voice_input,
             migrated: migrated_legacy_self_improvement || retired,
         };
-        if settings
-            .cli_runtimes
-            .as_ref()
-            .is_some_and(|runtimes| !runtimes.instances_authoritative)
-        {
+        if settings.cli_runtimes.as_ref().is_some_and(|runtimes| {
+            !runtimes.instances_authoritative && runtimes.acp_registry_version == 0
+        }) {
             settings.migrate_default_claude_cli_runtime_instance();
             settings.migrate_default_opencode_cli_runtime_instance();
-            // Complete the original six-provider list before importing registry entries.
-            for count in 3..6 {
-                settings.migrate_default_cli_runtime_instance(count);
-            }
             if let Some(runtimes) = &mut settings.cli_runtimes {
                 runtimes.instances_authoritative = true;
-                runtimes.acp_registry_version = 0;
             }
         }
         settings.migrate_acp_registry();
@@ -398,8 +391,8 @@ struct GatewayWorkspaceThreadEpisodicSettingsOverride {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct GatewayCliRuntimeSettingsOverride {
-    /// Stored with complete lists. Only preexisting unmarked lists are
-    /// eligible for the legacy default-provider migrations.
+    /// Only unmarked lists are eligible for the legacy Claude and OpenCode
+    /// migrations. The ACP registry has its own version marker.
     #[serde(default)]
     instances_authoritative: bool,
     /// Once the registry is offered, a missing entry means the user removed it.
@@ -929,6 +922,10 @@ impl GatewaySettings {
             // A full-list save from a stale settings page can carry an automatic
             // row after another client has already made an explicit choice.
             if let Some(stored) = &self.cli_runtimes {
+                // An older Gateway must not roll back a newer catalog marker.
+                cli_runtimes.acp_registry_version = cli_runtimes
+                    .acp_registry_version
+                    .max(stored.acp_registry_version);
                 for row in &mut cli_runtimes.instances {
                     if row.enabled.is_none() {
                         row.enabled = stored
@@ -1204,26 +1201,27 @@ impl GatewaySettings {
     }
 
     fn migrate_acp_registry(&mut self) {
+        use pioneer_protocol::{AcpAgent, GatewayCliRuntimeSettings};
+
         let Some(runtimes) = &mut self.cli_runtimes else {
             return;
         };
-        if runtimes.acp_registry_version >= 1 {
+        // An explicit empty list disables all providers. Otherwise the saved
+        // catalog version alone determines which agents are new.
+        if runtimes.instances.is_empty()
+            || runtimes.acp_registry_version >= AcpAgent::catalog_version()
+        {
             return;
         }
-        // Only expand a complete previous catalog. A subset (including an
-        // empty list) is an intentional selection. Profiles can be customized.
-        let Ok(defaults) = GatewayCliRuntimeSettingsOverride::default_supported() else {
+        let additions = GatewayCliRuntimeSettings {
+            instances: AcpAgent::added_since(runtimes.acp_registry_version)
+                .map(AcpAgent::settings)
+                .collect(),
+        };
+        let Ok(additions) = GatewayCliRuntimeSettingsOverride::from_protocol(additions) else {
             return;
         };
-        if !defaults.instances.iter().take(6).all(|expected| {
-            runtimes
-                .instances
-                .iter()
-                .any(|row| row.id == expected.id && row.kind == expected.kind)
-        }) {
-            return;
-        }
-        for row in defaults.instances.into_iter().skip(6) {
+        for row in additions.instances {
             if !runtimes.instances.iter().any(|existing| {
                 existing.id == row.id
                     || existing.nickname.eq_ignore_ascii_case(&row.nickname)
@@ -1231,21 +1229,18 @@ impl GatewaySettings {
                         .display_name
                         .eq_ignore_ascii_case(&row.display_name)
                     || (existing.kind == row.kind
-                        && pioneer_protocol::AcpAgent::from_executable(&existing.binary_path)
+                        && AcpAgent::from_executable(&existing.binary_path)
                             .is_some_and(|agent| agent.id() == row.id))
             }) {
                 runtimes.instances.push(row);
             }
         }
-        runtimes.acp_registry_version = 1;
+        runtimes.acp_registry_version = additions.acp_registry_version;
         self.migrated = true;
     }
 
     fn migrate_default_opencode_cli_runtime_instance(&mut self) -> bool {
-        self.migrate_default_cli_runtime_instance(2)
-    }
-
-    fn migrate_default_cli_runtime_instance(&mut self, legacy_count: usize) -> bool {
+        let legacy_count = 2;
         let Some(runtimes) = &mut self.cli_runtimes else {
             return false;
         };
@@ -1264,10 +1259,7 @@ impl GatewaySettings {
                     runtimes.instances.iter().any(|instance| {
                         instance.id == expected.id
                             && instance.kind == expected.kind
-                            && (instance.enabled.is_none()
-                                || instance.enabled == expected.enabled
-                                || (expected.kind == GatewayCliAgentRuntimeKindConfig::Acp
-                                    && instance.enabled == Some(expected.id == "antigravity")))
+                            && (instance.enabled.is_none() || instance.enabled == expected.enabled)
                             && instance.binary_path == expected.binary_path
                             && instance.home_path == expected.home_path
                             && instance.shadow_home_path.is_none()
@@ -2201,7 +2193,7 @@ impl GatewayCliRuntimeSettingsOverride {
 
         Ok(Self {
             instances_authoritative: true,
-            acp_registry_version: 1,
+            acp_registry_version: pioneer_protocol::AcpAgent::catalog_version(),
             instances: normalized_instances,
         })
     }
@@ -4824,6 +4816,88 @@ home_path = "~/.codex"
     }
 
     #[test]
+    fn registry_upgrade_fills_an_authoritative_pre_acp_list_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("gateway-settings.toml");
+        let mut settings =
+            load_or_create_gateway_settings(&path, 1, "gateway-settings.toml").unwrap();
+        let mut old = super::GatewayCliRuntimeSettingsOverride::default_supported().unwrap();
+        old.instances
+            .retain(|row| matches!(row.id.as_str(), "codex" | "claude" | "opencode"));
+        old.instances.sort_by(|a, b| a.id.cmp(&b.id));
+        for row in &mut old.instances {
+            row.enabled = Some(row.id == "codex");
+        }
+        old.acp_registry_version = 0;
+        assert!(old.instances_authoritative);
+        settings.cli_runtimes = Some(old.clone());
+        save_gateway_settings(&path, &settings).unwrap();
+
+        let migrated = load_or_create_gateway_settings(&path, 1, "gateway-settings.toml").unwrap();
+        assert!(migrated.migrated);
+        let stored = migrated.cli_runtimes.as_ref().unwrap();
+        assert_eq!(
+            stored.acp_registry_version,
+            pioneer_protocol::AcpAgent::catalog_version()
+        );
+        assert_eq!(&stored.instances[..3], &old.instances);
+        let effective =
+            migrated.effective_cli_runtime_settings(&gateway_config_with_keepawake(false));
+        assert_eq!(
+            effective.instances.len(),
+            3 + pioneer_protocol::AcpAgent::all().len()
+        );
+        for agent in pioneer_protocol::AcpAgent::all() {
+            assert!(
+                effective
+                    .instances
+                    .iter()
+                    .any(|row| row.id == agent.id() && row.enabled_automatically),
+                "missing automatic ACP profile for {}",
+                agent.id()
+            );
+        }
+        let saved = super::read_gateway_settings(&path, 1).unwrap();
+        assert!(!saved.migrated);
+        assert_eq!(saved.cli_runtimes, migrated.cli_runtimes);
+    }
+
+    #[test]
+    fn registry_upgrade_accepts_four_profiles_without_claude_and_keeps_custom_agents() {
+        let mut old = super::GatewayCliRuntimeSettingsOverride::default_supported().unwrap();
+        old.acp_registry_version = 0;
+        old.instances
+            .retain(|row| matches!(row.id.as_str(), "codex" | "opencode" | "grok" | "gemini"));
+        assert_eq!(old.instances.len(), 4);
+        let grok = old
+            .instances
+            .iter_mut()
+            .find(|row| row.id == "grok")
+            .unwrap();
+        grok.id = "grok_work".into();
+        grok.nickname = "grok-work".into();
+        grok.display_name = "Grok Work".into();
+        grok.binary_path = "/opt/bin/grok".into();
+        grok.enabled = Some(false);
+        let mut settings: super::GatewaySettings =
+            toml::from_str("version = 1\n[secrets]\nbackend = \"keystore\"\n").unwrap();
+        settings.cli_runtimes = Some(old.clone());
+
+        let migrated: super::GatewaySettings =
+            toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert!(migrated.migrated);
+        let rows = migrated.cli_runtimes.unwrap().instances;
+        assert_eq!(&rows[..old.instances.len()], &old.instances);
+        assert_eq!(rows.len(), 2 + pioneer_protocol::AcpAgent::all().len());
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row.id.as_str(), "grok" | "claude"))
+        );
+        assert_eq!(rows.iter().filter(|row| row.id == "gemini").count(), 1);
+    }
+
+    #[test]
     fn registry_expansion_keeps_explicit_choices_and_never_resurrects_removed_agents() {
         let mut old = super::GatewayCliRuntimeSettingsOverride::default_supported().unwrap();
         old.instances.truncate(6);
@@ -4878,6 +4952,7 @@ home_path = "~/.codex"
             .as_table_mut()
             .unwrap();
         assert!(cli.remove("instances_authoritative").is_some());
+        assert!(cli.remove("acp_registry_version").is_some());
         fs::write(&path, toml::to_string(&legacy).unwrap()).unwrap();
 
         let config = gateway_config_with_keepawake(false);
@@ -4937,16 +5012,19 @@ home_path = "~/.codex"
             .expect("settings should load without default Claude migration");
         let snapshot = settings.snapshot(&gateway_config_with_keepawake(false));
 
-        assert_eq!(snapshot.cli_runtimes.instances.len(), 1);
-        assert_eq!(snapshot.cli_runtimes.instances[0].id, "codex_work");
-        assert!(
-            !snapshot
-                .cli_runtimes
-                .instances
-                .iter()
-                .any(|instance| instance.id == "claude")
+        // A custom native profile still receives new ACP agents, without
+        // recreating any of the built-in native profiles.
+        let mut native = snapshot
+            .cli_runtimes
+            .instances
+            .iter()
+            .filter(|row| row.kind != pioneer_protocol::CLIAgentRuntimeKind::Acp);
+        assert_eq!(native.next().unwrap().id, "codex_work");
+        assert!(native.next().is_none());
+        assert_eq!(
+            snapshot.cli_runtimes.instances.len(),
+            1 + pioneer_protocol::AcpAgent::all().len()
         );
-
         let content = fs::read_to_string(&path).expect("read settings");
         assert!(!content.contains("id = \"claude\""));
 
