@@ -1564,6 +1564,31 @@ mod tests {
                 .is_none()
         );
     }
+    // GPUI registers component state by window ID. Replacing the Root for a
+    // measurement lets the previous Root unregister the new one's state.
+    struct MeasurementHost(Option<AnyView>);
+
+    impl Render for MeasurementHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().children(self.0.clone())
+        }
+    }
+
+    fn measurement_window(
+        cx: &mut TestAppContext,
+    ) -> (Entity<MeasurementHost>, &mut VisualTestContext) {
+        let host = cx.new(|_| MeasurementHost(None));
+        let (_, cx) = cx.add_window_view(|window, cx| Root::new(host.clone(), window, cx));
+        (host, cx)
+    }
+
+    fn show_in_host(host: &Entity<MeasurementHost>, child: impl Into<AnyView>, cx: &mut App) {
+        host.update(cx, |host, cx| {
+            host.0 = Some(child.into());
+            cx.notify();
+        });
+    }
+
     struct RowHost {
         row: Entity<TimelineRowView>,
         width: Pixels,
@@ -1598,27 +1623,29 @@ mod tests {
             .size_full()
         }
     }
-    fn measure(element: AnyElement, width: Pixels, cx: &mut VisualTestContext) -> Size<Pixels> {
-        measure_space(element, AvailableSpace::Definite(width), cx)
+    fn measure(
+        host: &Entity<MeasurementHost>,
+        element: AnyElement,
+        width: Pixels,
+        cx: &mut VisualTestContext,
+    ) -> Size<Pixels> {
+        measure_space(host, element, AvailableSpace::Definite(width), cx)
     }
     fn measure_space(
+        host: &Entity<MeasurementHost>,
         element: AnyElement,
         width: AvailableSpace,
         cx: &mut VisualTestContext,
     ) -> Size<Pixels> {
         let result = std::rc::Rc::new(std::cell::Cell::new(Size::default()));
         cx.update(|window, cx| {
-            window.replace_root(cx, |window, cx| {
-                Root::new(
-                    cx.new(|_| MeasurementProbe {
-                        element: std::rc::Rc::new(std::cell::RefCell::new(Some(element))),
-                        width,
-                        result: result.clone(),
-                    }),
-                    window,
-                    cx,
-                )
+            let probe = cx.new(|_| MeasurementProbe {
+                element: std::rc::Rc::new(std::cell::RefCell::new(Some(element))),
+                width,
+                result: result.clone(),
             });
+            show_in_host(host, probe, cx);
+            window.refresh();
             window.draw(cx).clear(cx);
         });
         cx.run_until_parked();
@@ -1628,7 +1655,7 @@ mod tests {
     fn elapsed_uses_intrinsic_width_and_keeps_long_labels_on_one_line(cx: &mut TestAppContext) {
         use super::super::running_indicator::{ElapsedPlacement, RunningElapsedView};
         cx.update(gpui_kit::init);
-        let (_, cx) = cx.add_window_view(|window, cx| Root::new(cx.new(|_| Empty), window, cx));
+        let (host, cx) = measurement_window(cx);
         for placement in [
             ElapsedPlacement::Inline,
             ElapsedPlacement::Running { show_dino: true },
@@ -1644,6 +1671,7 @@ mod tests {
             // Use the same header container for both measurements, including
             // the running label's existing bottom margin.
             let intrinsic = measure_space(
+                &host,
                 gpui_kit::component::h_flex()
                     .child(elapsed.clone())
                     .into_any_element(),
@@ -1655,6 +1683,7 @@ mod tests {
                 "long elapsed must grow to fit its text: {intrinsic:?}"
             );
             let narrow = measure(
+                &host,
                 gpui_kit::component::h_flex()
                     .child(elapsed.clone())
                     .into_any_element(),
@@ -1666,12 +1695,6 @@ mod tests {
                 "elapsed must not wrap in a narrow header"
             );
             elapsed.update(cx, |view, cx| view.set_visible(false, cx));
-        }
-    }
-    struct Empty;
-    impl Render for Empty {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
         }
     }
     struct NarrowThread(Entity<ThreadView>);
@@ -2190,23 +2213,22 @@ mod tests {
         install_thread_timeline(&client, "a", "message");
         publish_work(&client, 1, false);
         let (registrar, deliver) = binding_router(client.clone());
-        let (root, cx) = cx.add_window_view(|window, cx| {
-            Root::new(
-                ThreadView::new(
-                    ThreadViewConfig::new(
-                        client.clone(),
-                        "a".into(),
-                        registrar,
-                        Arc::new(ThreadPorts),
-                        Arc::new(ThreadPorts),
-                        Arc::new(ThreadPorts),
-                    ),
-                    window,
-                    cx,
+        let (host, cx) = measurement_window(cx);
+        let thread = cx.update(|window, cx| {
+            let thread = ThreadView::new(
+                ThreadViewConfig::new(
+                    client.clone(),
+                    "a".into(),
+                    registrar,
+                    Arc::new(ThreadPorts),
+                    Arc::new(ThreadPorts),
+                    Arc::new(ThreadPorts),
                 ),
                 window,
                 cx,
-            )
+            );
+            show_in_host(&host, thread.clone(), cx);
+            thread
         });
         deliver();
         cx.run_until_parked();
@@ -2214,9 +2236,6 @@ mod tests {
             cx.update(|window, cx| window.draw(cx).clear(cx));
             cx.run_until_parked();
         }
-        let thread = root.read_with(cx, |root, _| {
-            root.view().clone().downcast::<ThreadView>().unwrap()
-        });
         let timeline = thread.read_with(cx, |view, _| view.timeline_for_test());
         let slots = timeline.read_with(cx, |view, _| view.row_registry.slots());
         let rows = slots
@@ -2234,35 +2253,30 @@ mod tests {
                 input.key.expanded = true;
                 input.body = None;
                 let (_, body_width, body) = cx.update(|_, cx| input.body_measurement(cx).unwrap());
-                let height = measure(body, body_width, cx).height;
+                let height = measure(&host, body, body_width, cx).height;
                 assert!(
                     height > px(0.),
                     "nonempty body must reserve height: {:?}",
                     input.snapshot.id()
                 );
                 let natural_element = cx.update(|_, cx| input.render(cx));
-                let natural = measure(natural_element, width, cx);
+                let natural = measure(&host, natural_element, width, cx);
                 row.update(cx, |view, cx| view.synchronize(input, Some(height), cx));
                 let retained_input = row.read_with(cx, |view, _| view.presentation.clone());
                 let retained_element = cx.update(|_, cx| retained_input.render(cx));
-                let retained = measure(retained_element, width, cx);
+                let retained = measure(&host, retained_element, width, cx);
                 assert!(
                     (natural.height - retained.height).abs() < px(1.),
                     "at {width:?}: natural {natural:?}, retained {retained:?}"
                 );
                 assert_eq!(natural.width, retained.width);
                 row.update(cx, |view, cx| view.set_visible(true, cx));
-                cx.update(|window, cx| {
-                    window.replace_root(cx, |window, cx| {
-                        Root::new(
-                            cx.new(|_| RowHost {
-                                row: row.clone(),
-                                width,
-                            }),
-                            window,
-                            cx,
-                        )
+                cx.update(|_, cx| {
+                    let row_host = cx.new(|_| RowHost {
+                        row: row.clone(),
+                        width,
                     });
+                    show_in_host(&host, row_host, cx);
                 });
                 cx.run_until_parked();
                 cx.update(|window, cx| window.draw(cx).clear(cx));
