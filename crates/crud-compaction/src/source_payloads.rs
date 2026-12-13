@@ -10,7 +10,7 @@ pub struct PayloadSize {
 
 #[derive(FromQueryResult)]
 struct PayloadLocation {
-    ordinal: i64,
+    ordinal: Option<i64>,
     payload: Option<String>,
     payload_id: Option<String>,
     original_bytes: Option<i64>,
@@ -157,7 +157,7 @@ pub async fn capture(
     .await?;
     let mut captured = Vec::with_capacity(rows.len());
     for row in rows {
-        let ordinal = row.ordinal;
+        let ordinal = row.ordinal.context("missing canonical payload ordinal")?;
         let body = if row.body.is_none()
             && let Some(id) = &row.payload_id
         {
@@ -333,7 +333,7 @@ fn source_page_branch(kind: &str) -> Option<String> {
         (
             "s.payload_payload_id AS payload_id,",
             "LEFT JOIN portable_payload_value p ON p.id=s.payload_payload_id",
-            "p.original_bytes,p.original_chars,p.sha256,p.codec, CASE WHEN p.original_bytes BETWEEN 1 AND $6 AND octet_length(p.body)<=p.original_bytes THEN p.body END AS body",
+            "p.original_bytes,p.original_chars,p.sha256,p.codec, CASE WHEN s.payload IS NULL AND p.original_bytes BETWEEN 1 AND $6 AND octet_length(p.body)<=p.original_bytes THEN p.body END AS body",
         )
     } else {
         (
@@ -343,7 +343,8 @@ fn source_page_branch(kind: &str) -> Option<String> {
         )
     };
     Some(format!("
-        SELECT w.pos-1 AS ordinal, {select} {loc}, s.payload::text AS payload
+        SELECT w.pos-1 AS ordinal, {select} {loc},
+               CASE WHEN octet_length(s.payload::text) <= $5::bigint THEN s.payload::text END AS payload
         FROM json_array_elements($1::text::json) WITH ORDINALITY AS w(v,pos)
         CROSS JOIN LATERAL (SELECT r.source_id,r.turn_id FROM {revisions} r
             WHERE r.source_id=w.v->>'id' AND r.present=1 AND '{kind}:'||r.turn_id=w.v->>'scope'
@@ -352,8 +353,7 @@ fn source_page_branch(kind: &str) -> Option<String> {
             WHERE t.id=r.turn_id AND t.thread_id=$3 AND th.workspace_id=$2 LIMIT 1) t
         CROSS JOIN LATERAL (SELECT a.* FROM {table} a WHERE a.id=r.source_id AND a.turn_id=r.turn_id LIMIT 1) s
         {join}
-        WHERE starts_with(w.v->>'scope', '{kind}:')
-          AND (s.payload IS NULL OR octet_length(s.payload::text) <= $5::bigint)"))
+        WHERE starts_with(w.v->>'scope', '{kind}:')"))
 }
 
 /// Keep mixed event/item restores in one statement too. Only include the
@@ -393,13 +393,14 @@ async fn single_block_page(
     let sql = format!("WITH source_page AS MATERIALIZED (
        {sources}
     ), permitted AS (
-       SELECT count(*)=$4 AND count(CASE
+       SELECT count(CASE
            WHEN payload_id IS NULL AND payload IS NOT NULL THEN 1
            WHEN payload_id IS NOT NULL AND body IS NOT NULL AND payload IS NULL THEN 1
        END)=$4
-          AND sum(coalesce(original_bytes,octet_length(payload)::bigint))<=$5::bigint AS ok FROM source_page
-    ) SELECT ordinal, payload, payload_id, original_bytes, original_chars, sha256, codec, body
-        FROM source_page WHERE (SELECT ok FROM permitted) ORDER BY ordinal");
+          AND sum(coalesce(original_bytes,octet_length(payload)::bigint))<=$5::bigint AS ok
+       FROM source_page HAVING count(*)=$4
+    ) SELECT s.ordinal, s.payload, s.payload_id, s.original_bytes, s.original_chars, s.sha256, s.codec, s.body
+        FROM permitted p LEFT JOIN source_page s ON p.ok ORDER BY s.ordinal");
     let mut values = vec![
         sea_orm::Value::from(encoded),
         workspace.into(),
@@ -417,12 +418,21 @@ async fn single_block_page(
     ))
     .all(db)
     .await?;
-    if rows.len() != candidates.len() {
+    // HAVING returns no row if a requested identity or revision is gone.
+    // Let the caller classify that failure with its usual revision probe.
+    // A complete but oversized or multiblock page produces one NULL-extended
+    // row instead, so only that case opens the paged read transaction.
+    anyhow::ensure!(!rows.is_empty(), "selected history source disappeared");
+    if rows.len() == 1 && rows[0].ordinal.is_none() {
         return Ok(None);
     }
+    anyhow::ensure!(
+        rows.len() == candidates.len(),
+        "partial canonical source page"
+    );
     let mut payloads = Vec::with_capacity(rows.len());
     for (i, row) in rows.into_iter().enumerate() {
-        anyhow::ensure!(row.ordinal == i as i64, "payload ordinal changed");
+        anyhow::ensure!(row.ordinal == Some(i as i64), "payload ordinal changed");
         payloads.push(row.single_block()?.into_text()?);
     }
     Ok(Some((payloads.len(), payloads)))
