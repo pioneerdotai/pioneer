@@ -822,7 +822,7 @@ impl MemberService {
             .is_none();
             if changed {
                 let now = chrono::Utc::now().fixed_offset();
-                pioneer_crud::insert_workspace_membership(
+                pioneer_crud::grant_workspace_with_pioneer(
                     &transaction,
                     &pioneer_crud::NewWorkspaceMembership {
                         gateway_id: principal.gateway_id.clone(),

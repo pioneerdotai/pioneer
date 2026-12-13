@@ -275,6 +275,7 @@ async fn roster<C: ConnectionTrait>(
     let row = thread::Entity::find_by_id(scope.thread)
         .filter(thread::Column::WorkspaceId.eq(scope.workspace))
         .filter(thread::Column::SidebarVisibility.eq("visible"))
+        .filter(thread::Column::OriginKind.ne("pioneer"))
         .filter(thread::Column::AccessClass.is_in(["workspace", "private"]))
         .join(
             JoinType::InnerJoin,

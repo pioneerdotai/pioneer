@@ -266,7 +266,7 @@ pub async fn list_for_frozen_range(
                     )
                     .await?
                 }
-                ThreadOriginKind::Collaborative => {
+                ThreadOriginKind::Collaborative | ThreadOriginKind::Pioneer => {
                     collaborative_exchange_bundle(
                         db,
                         workspace_id,

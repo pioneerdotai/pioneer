@@ -83,6 +83,7 @@ pub(crate) struct TurnStartFailure {
     diagnostic: String,
     expected_failure: Option<&'static str>,
     task_failure: Option<pioneer_tasks::TaskStartFailure>,
+    task_operation: Option<&'static str>,
 }
 
 impl TurnStartFailure {
@@ -92,6 +93,7 @@ impl TurnStartFailure {
             diagnostic: diagnostic.into(),
             expected_failure: None,
             task_failure: None,
+            task_operation: None,
         }
     }
 
@@ -113,6 +115,13 @@ impl TurnStartFailure {
         error: anyhow::Error,
     ) -> Self {
         self.task_failure = Some(pioneer_tasks::TaskStartFailure::from_error(stage, error));
+        self
+    }
+
+    // A diagnostic alone must not turn a public or durable Agent rejection
+    // into a typed Task failure. Attach it only at the Task boundary.
+    fn with_task_operation(mut self, operation: &'static str) -> Self {
+        self.task_operation.get_or_insert(operation);
         self
     }
 
@@ -150,16 +159,18 @@ impl TurnStartFailure {
                     pioneer_protocol::PublicErrorStage::Admission,
                 )
             });
-        let failure = self
-            .task_failure
-            .unwrap_or_else(|| {
-                pioneer_tasks::TaskStartFailure::new(
-                    pioneer_tasks::TaskStartStage::CliAdmission,
-                    pioneer_tasks::TaskStartCause::Unclassified,
-                )
-            })
-            .with_public_error(public_error.clone())
-            .report();
+        let failure = self.task_failure.unwrap_or_else(|| {
+            pioneer_tasks::TaskStartFailure::new(
+                pioneer_tasks::TaskStartStage::CliAdmission,
+                pioneer_tasks::TaskStartCause::Unclassified,
+            )
+        });
+        let failure = match self.task_operation {
+            Some(operation) => failure.with_operation(operation),
+            None => failure,
+        }
+        .with_public_error(public_error.clone())
+        .report();
         (
             failure
                 .public_error()
@@ -3491,7 +3502,7 @@ impl MessageProcessor {
             .await
         {
             Ok(effort) => effort,
-            Err(message) => {
+            Err((_, message)) => {
                 self.thread_manager
                     .rollback_turn_start(outcome.rollback_context.clone())
                     .await;
@@ -4588,6 +4599,51 @@ impl MessageProcessor {
         }
     }
 
+    async fn block_cli_start_failure(
+        &self,
+        connection_id: ConnectionId,
+        request_id: RequestId,
+        success_response: &TurnStartSuccessResponse,
+        started: &pioneer_protocol::TurnStartedNotification,
+        mut failure: TurnStartFailure,
+        blocked_message: Option<String>,
+    ) {
+        if success_response.is_task() {
+            // The Blocked transition may finish the Task before completion is
+            // received. Give both paths the same descriptor and reporting owner.
+            failure.task_failure.get_or_insert_with(|| {
+                pioneer_tasks::TaskStartFailure::new(
+                    pioneer_tasks::TaskStartStage::CliPreparation,
+                    pioneer_tasks::TaskStartCause::Unclassified,
+                )
+            });
+            let (_, failure) = failure.into_task_failure();
+            self.mark_task_turn_blocked_on_start_failure(
+                started.thread_id.clone(),
+                started.turn.id.clone(),
+                failure.descriptor(),
+            )
+            .await;
+            success_response.complete_task(Err(anyhow::Error::new(failure)));
+            return;
+        }
+        self.mark_turn_blocked(
+            started.thread_id.clone(),
+            started.turn.id.clone(),
+            blocked_message.unwrap_or_else(|| failure.diagnostic.clone()),
+        )
+        .await;
+        self.send_turn_start_failure(
+            connection_id,
+            request_id,
+            success_response,
+            &started.thread_id,
+            &started.turn.id,
+            failure,
+        )
+        .await;
+    }
+
     pub(super) async fn prepare_task_cli_runtime_turn(
         &self,
         params: TurnStartParams,
@@ -5268,6 +5324,7 @@ impl MessageProcessor {
                         pioneer_tasks::TaskStartStage::CliAdmission,
                         error.context("failed to load CLI runtime readiness snapshot"),
                     )
+                    .with_task_operation("load_runtime_readiness")
                 })?
             };
             // Discovery metadata is optional and never grants execution rights.
@@ -5359,7 +5416,8 @@ impl MessageProcessor {
                         error.rejected_capabilities.as_slice(),
                     )
                     .await;
-                    return Err(TurnStartFailure::cli_mcp_materialization(error, code));
+                    return Err(TurnStartFailure::cli_mcp_materialization(error, code)
+                        .with_task_operation("materialize_mcp"));
                 }
             };
             let combined_preflight_input =
@@ -5437,7 +5495,8 @@ impl MessageProcessor {
                             .with_task_error(
                                 pioneer_tasks::TaskStartStage::CliAdmission,
                                 error.context("failed to resolve CLI runtime skills"),
-                            ));
+                            )
+                            .with_task_operation("resolve_runtime_skills"));
                     }
                 };
                 if let Err(error) =
@@ -5528,7 +5587,8 @@ impl MessageProcessor {
                             return Err(TurnStartFailure::internal_typed(
                                 pioneer_tasks::TaskStartStage::CliAdmission,
                                 error.context("failed to plan CLI runtime skills"),
-                            ));
+                            )
+                            .with_task_operation("plan_runtime_skills"));
                         }
                     };
                 (plans, resolved_skill_bindings)
@@ -5558,6 +5618,7 @@ impl MessageProcessor {
                             TurnStartFailure::internal(format!(
                                 "failed to load CLI runtime proxy configuration: {error:#}"
                             ))
+                            .with_task_operation("load_preflight_proxy")
                         })?;
                     let readiness = self
                         .cli_runtime_mcp_readiness_for_instance(
@@ -5575,6 +5636,7 @@ impl MessageProcessor {
                                 pioneer_tasks::TaskStartStage::CliAdmission,
                                 error.context("failed to revalidate CLI runtime configuration"),
                             )
+                            .with_task_operation("revalidate_runtime_config")
                         })?
                         .iter()
                         .any(|current| current == runtime_config);
@@ -5621,7 +5683,8 @@ impl MessageProcessor {
                             rejection_reason = ?rejection.reason,
                             "combined MCP and skill preflight rejected the client MCP claim"
                         );
-                        return Err(TurnStartFailure::cli_mcp_rejection(rejection));
+                        return Err(TurnStartFailure::cli_mcp_rejection(rejection)
+                            .with_task_operation("validate_mcp_readiness"));
                     }
                     if !readiness.supported {
                         let diagnostic = readiness
@@ -5636,7 +5699,8 @@ impl MessageProcessor {
                             diagnostic
                                 .map(|diagnostic| diagnostic.message.as_str())
                                 .unwrap_or("MCP tool readiness is not available")
-                        )));
+                        ))
+                        .with_task_operation("check_mcp_readiness"));
                     }
                     if runtime_kind == CLIAgentRuntimeKind::Codex {
                         codex_mcp_launch_projection = Some(
@@ -5647,7 +5711,7 @@ impl MessageProcessor {
                             .map_err(|error| {
                                 TurnStartFailure::internal(format!(
                                     "failed to prepare Codex MCP schema projection: {error}"
-                                ))
+                                )).with_task_operation("project_codex_mcp")
                             })?,
                         );
                     } else if runtime_kind == CLIAgentRuntimeKind::Claude {
@@ -5659,7 +5723,7 @@ impl MessageProcessor {
                             .map_err(|error| {
                                 TurnStartFailure::internal(format!(
                                     "failed to prepare Claude MCP schema projection: {error}"
-                                ))
+                                )).with_task_operation("project_claude_mcp")
                             })?,
                         );
                     } else if runtime_kind == CLIAgentRuntimeKind::Acp
@@ -5670,12 +5734,16 @@ impl MessageProcessor {
                                 projection.clone(),
                                 readiness.contract_fingerprint,
                                 crate::cli_runtime::acp_provider::mcp_tool_prefix(runtime_config)
-                                    .map_err(|e| TurnStartFailure::internal(e.to_string()))?,
+                                    .map_err(|e| {
+                                    TurnStartFailure::internal(e.to_string())
+                                        .with_task_operation("resolve_acp_mcp_prefix")
+                                })?,
                             )
                             .map_err(|error| {
                                 TurnStartFailure::internal(format!(
                                     "failed to prepare ACP MCP projection: {error}"
                                 ))
+                                .with_task_operation("project_acp_mcp")
                             })?,
                         );
                     } else if runtime_kind == CLIAgentRuntimeKind::OpenCode {
@@ -5687,7 +5755,7 @@ impl MessageProcessor {
                             .map_err(|error| {
                                 TurnStartFailure::internal(format!(
                                     "failed to prepare OpenCode MCP schema projection: {error}"
-                                ))
+                                )).with_task_operation("project_opencode_mcp")
                             })?,
                         );
                     }
@@ -5700,6 +5768,7 @@ impl MessageProcessor {
                         pioneer_tasks::TaskStartStage::CliAdmission,
                         error.context("failed to revalidate CLI runtime configuration"),
                     )
+                    .with_task_operation("revalidate_runtime_config")
                 })?
                 .iter()
                 .any(|current| current == runtime_config)
@@ -5708,7 +5777,8 @@ impl MessageProcessor {
                     "CLI runtime configuration changed during preparation; submit again",
                 )
                 .with_task_cause(pioneer_tasks::TaskStartCause::Refusal)
-                .with_task_reason(pioneer_tasks::TaskStartReason::RuntimeNotReady));
+                .with_task_reason(pioneer_tasks::TaskStartReason::RuntimeNotReady)
+                .with_task_operation("runtime_config_changed"));
             }
             Ok(PreparedCliRuntimeCombinedPreflight {
                 plan,
@@ -5767,15 +5837,23 @@ impl MessageProcessor {
             );
             let response_thread_id = params.thread_id.clone();
             let submitted_model_provider = params.model_provider.clone();
+            // Persist only the operation identifier, never a formatted CLI diagnostic.
             macro_rules! send_turn_start_failure {
-                ($message:expr) => {{
+                ($operation:ident, $message:expr $(, $reason:expr)?) => {{
+                    let failure: TurnStartFailure = ($message).into();
+                    let failure = failure.with_task_operation(stringify!($operation));
+                    $(let failure = if success_response.is_task() {
+                        failure.with_task_reason($reason)
+                    } else {
+                        failure
+                    };)?
                     self.send_turn_start_failure(
                         connection_id,
                         request_id.clone(),
                         &success_response,
                         response_thread_id.as_str(),
                         response_turn_id.as_str(),
-                        $message,
+                        failure,
                     )
                     .await;
                 }};
@@ -5788,9 +5866,12 @@ impl MessageProcessor {
                     ..
                 }
             ) {
-                send_turn_start_failure!(TurnStartFailure::internal(
-                    "committed Agent CLI preparation requires its admitted outcome",
-                ));
+                send_turn_start_failure!(
+                    missing_admitted_outcome,
+                    TurnStartFailure::internal(
+                        "committed Agent CLI preparation requires its admitted outcome",
+                    )
+                );
                 return;
             }
             let already_materialized = matches!(
@@ -5816,9 +5897,12 @@ impl MessageProcessor {
                 )
             );
             if !authority_matches_response {
-                send_turn_start_failure!(TurnStartFailure::internal(
-                    "CLI runtime response and execution authority variants differ",
-                ));
+                send_turn_start_failure!(
+                    check_execution_authority,
+                    TurnStartFailure::internal(
+                        "CLI runtime response and execution authority variants differ",
+                    )
+                );
                 return;
             }
 
@@ -5851,7 +5935,7 @@ impl MessageProcessor {
                 .thread_get(params.thread_id.trim())
                 .await
             else {
-                send_turn_start_failure!(format!(
+                send_turn_start_failure!(thread_not_loaded, format!(
                     "thread `{}` is not loaded",
                     params.thread_id.trim()
                 ));
@@ -5862,10 +5946,10 @@ impl MessageProcessor {
                 match self.crud_store.get_plugin_selection(params.turn_id.as_str()).await {
                     Ok(Some(snapshot)) => match self.plugin_presentation_from_selection(&thread.workspace_id, &snapshot, &params.capabilities).await {
                         Ok(presentation) => params.capabilities = presentation,
-                        Err(error) => { send_turn_start_failure!(format!("durable plugin selection unavailable: {error:#}")); return None; }
+                        Err(error) => { send_turn_start_failure!(project_plugin_selection, format!("durable plugin selection unavailable: {error:#}")); return None; }
                     },
                     Ok(None) => {},
-                    Err(error) => { send_turn_start_failure!(format!("durable plugin selection unavailable: {error:#}")); return None; }
+                    Err(error) => { send_turn_start_failure!(load_plugin_selection, format!("durable plugin selection unavailable: {error:#}")); return None; }
                 }
             }
             let mut normalized_capabilities = match self
@@ -5877,7 +5961,7 @@ impl MessageProcessor {
             {
                 Ok(normalized) => normalized,
                 Err(message) => {
-                    send_turn_start_failure!(message);
+                    send_turn_start_failure!(normalize_skills, message);
                     return None;
                 }
             };
@@ -5904,7 +5988,7 @@ impl MessageProcessor {
                     )
                     .await
             {
-                send_turn_start_failure!(message);
+                send_turn_start_failure!(enforce_skill_projection, message);
                 return None;
             }
             let plugin_selection = normalized_capabilities.plugin_selection;
@@ -5913,7 +5997,7 @@ impl MessageProcessor {
                     self.crud_store.as_ref(), &self.plugin_mutation_locks, &thread.workspace_id, snapshot,
                 ).await {
                     Ok(guards) => guards,
-                    Err(error) => { send_turn_start_failure!(format!("plugin admission changed; refresh selection: {error}")); return None; }
+                    Err(error) => { send_turn_start_failure!(acquire_plugin_admission, format!("plugin admission changed; refresh selection: {error}")); return None; }
                 }
             } else { Vec::new() };
             let normalized_presentation_capabilities = normalized_capabilities.presentation;
@@ -5928,11 +6012,11 @@ impl MessageProcessor {
                 launch.execution.mcp_server_ids.retain(|id| !normalized_capabilities.plugin_capability_ids.contains(id));
             }
             if let Err(failure) = project_plugin_root_launch(&mut params, &normalized_capabilities.plugin_capability_ids) {
-                send_turn_start_failure!(failure);
+                send_turn_start_failure!(project_plugin_launch, failure);
                 return None;
             }
             if let Err(failure) = validate_root_agent_launch_capabilities(&params) {
-                send_turn_start_failure!(failure);
+                send_turn_start_failure!(validate_launch_capabilities, failure);
                 return None;
             }
 
@@ -5946,7 +6030,7 @@ impl MessageProcessor {
                 )
                 .await
             {
-                send_turn_start_failure!(failure);
+                send_turn_start_failure!(validate_skills, failure);
                 return None;
             }
 
@@ -5956,7 +6040,7 @@ impl MessageProcessor {
                 ) {
                     Ok(partition) => partition,
                     Err(message) => {
-                        send_turn_start_failure!(message);
+                        send_turn_start_failure!(partition_capabilities, message);
                         return None;
                     }
                 };
@@ -5987,7 +6071,7 @@ impl MessageProcessor {
                 )
                 .await
             {
-                send_turn_start_failure!(TurnStartFailure::cli_mcp_rejection(rejection));
+                send_turn_start_failure!(validate_mcp_client, TurnStartFailure::cli_mcp_rejection(rejection));
                 return None;
             }
             if let Some(input_kind) = params
@@ -5995,14 +6079,14 @@ impl MessageProcessor {
                 .iter()
                 .find_map(cli_runtime_forbidden_input_kind)
             {
-                send_turn_start_failure!(format!(
+                send_turn_start_failure!(unsupported_input, format!(
                     "CLI runtime providers only support text and attachment inputs; `{input_kind}` input is not supported"
                 ));
                 return None;
             }
 
             let Some(manager) = self.cli_runtime_manager.clone() else {
-                send_turn_start_failure!(
+                send_turn_start_failure!(runtime_manager_unavailable,
                     "CLI runtime manager is not available for turn start".to_owned()
                 );
                 return None;
@@ -6017,7 +6101,7 @@ impl MessageProcessor {
             ) {
                 Ok(session_key) => session_key,
                 Err(error) => {
-                    send_turn_start_failure!(format!("invalid CLI runtime session key: {error:#}"));
+                    send_turn_start_failure!(build_session_key, format!("invalid CLI runtime session key: {error:#}"));
                     return None;
                 }
             };
@@ -6042,14 +6126,14 @@ impl MessageProcessor {
                                 Ok(true) => {}
                                 Ok(false) => {
                                     self.report_cli_admission_wait_owner(&session_key, &response_turn_id).await;
-                                    send_turn_start_failure!(
+                                    send_turn_start_failure!(run_ended_waiting_for_lease,
                                         "task run ended while waiting for its CLI runtime continuation"
                                             .to_owned()
                                     );
                                     return None;
                                 }
                                 Err(error) => {
-                                    send_turn_start_failure!(format!(
+                                    send_turn_start_failure!(renew_lease_wait, format!(
                                         "failed to maintain queued task CLI runtime execution: {error:#}"
                                     ));
                                     return None;
@@ -6062,7 +6146,7 @@ impl MessageProcessor {
                 match session_turn_mutex.try_lock_owned() {
                     Ok(lease) => lease,
                     Err(_) => {
-                        send_turn_start_failure!(format!(
+                        send_turn_start_failure!(continuation_busy, format!(
                             "CLI runtime continuation `{}` already has an active turn",
                             session_key.thread_id
                         ));
@@ -6091,14 +6175,14 @@ impl MessageProcessor {
                                 Ok(true) => {}
                                 Ok(false) => {
                                     self.report_cli_admission_wait_owner(&session_key, &response_turn_id).await;
-                                    send_turn_start_failure!(
+                                    send_turn_start_failure!(run_ended_waiting_for_turn,
                                         "task run ended while waiting for its CLI runtime continuation"
                                             .to_owned()
                                     );
                                     return None;
                                 }
                                 Err(error) => {
-                                    send_turn_start_failure!(format!(
+                                    send_turn_start_failure!(renew_turn_wait, format!(
                                         "failed to maintain queued task CLI runtime execution: {error:#}"
                                     ));
                                     return None;
@@ -6108,12 +6192,12 @@ impl MessageProcessor {
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     }
                     Ok(Some(message)) => {
-                        send_turn_start_failure!(message);
+                        send_turn_start_failure!(active_turn_blocker, message);
                         return None;
                     }
                     Ok(None) => break,
                     Err(error) => {
-                        send_turn_start_failure!(format!(
+                        send_turn_start_failure!(check_active_turns, format!(
                             "failed to check active CLI runtime turns: {error:#}"
                         ));
                         return None;
@@ -6127,13 +6211,13 @@ impl MessageProcessor {
                 {
                     Ok(true) => {}
                     Ok(false) => {
-                        send_turn_start_failure!(
+                        send_turn_start_failure!(run_ended_before_start,
                             "task run ended before its CLI runtime turn started".to_owned()
                         );
                         return None;
                     }
                     Err(error) => {
-                        send_turn_start_failure!(format!(
+                        send_turn_start_failure!(validate_task_execution, format!(
                             "failed to validate task CLI runtime execution: {error:#}"
                         ));
                         return None;
@@ -6154,7 +6238,7 @@ impl MessageProcessor {
                 match self.crud_store.get_task_run_turn_by_turn(&thread.id, &response_turn_id).await {
                     Ok(link) => link.as_ref().is_some_and(pioneer_protocol::TaskRunTurn::is_retried_revision_execution),
                     Err(error) => {
-                        send_turn_start_failure!(format!("failed to identify CLI Task revision execution: {error:#}"));
+                        send_turn_start_failure!(identify_task_revision, format!("failed to identify CLI Task revision execution: {error:#}"));
                         return None;
                     }
                 }
@@ -6169,7 +6253,7 @@ impl MessageProcessor {
                 {
                     Ok(binding) => binding,
                     Err(error) => {
-                        send_turn_start_failure!(format!(
+                        send_turn_start_failure!(inspect_continuity, format!(
                             "failed to inspect CLI runtime context continuity: {error:#}"
                         ));
                         return None;
@@ -6236,7 +6320,7 @@ impl MessageProcessor {
                 match recovered {
                     Ok(binding) => persisted_context_binding = binding,
                     Err(error) => {
-                        send_turn_start_failure!(format!("failed to reconcile pending Codex fork: {error:#}"));
+                        send_turn_start_failure!(reconcile_codex_fork, format!("failed to reconcile pending Codex fork: {error:#}"));
                         return None;
                     }
                 }
@@ -6253,11 +6337,11 @@ impl MessageProcessor {
                         let run = match self.crud_store.get_task_run(run_id).await {
                             Ok(Some(run)) => run,
                             Ok(None) => {
-                                send_turn_start_failure!("Composer TaskRun is missing".to_owned());
+                                send_turn_start_failure!(composer_run_missing, "Composer TaskRun is missing".to_owned());
                                 return None;
                             }
                             Err(error) => {
-                                send_turn_start_failure!(format!("failed to load Composer TaskRun: {error:#}"));
+                                send_turn_start_failure!(load_composer_run, format!("failed to load Composer TaskRun: {error:#}"));
                                 return None;
                             }
                         };
@@ -6266,11 +6350,11 @@ impl MessageProcessor {
                                 .and_then(|metadata| metadata.composer_work.as_ref())
                                 .map(|work| (work.launch.turn_id.clone(), run_id.to_owned())),
                             Ok(None) => {
-                                send_turn_start_failure!("Composer Task is missing".to_owned());
+                                send_turn_start_failure!(composer_task_missing, "Composer Task is missing".to_owned());
                                 return None;
                             }
                             Err(error) => {
-                                send_turn_start_failure!(format!("failed to load Composer Task: {error:#}"));
+                                send_turn_start_failure!(load_composer_task, format!("failed to load Composer Task: {error:#}"));
                                 return None;
                             }
                         }
@@ -6295,7 +6379,7 @@ impl MessageProcessor {
             let latest_parent_turn_id = match latest_parent_turn {
                 Ok(id) => id,
                 Err(error) => {
-                    send_turn_start_failure!(format!("failed to order CLI continuation turns: {error:#}"));
+                    send_turn_start_failure!(order_continuation_turns, format!("failed to order CLI continuation turns: {error:#}"));
                     return None;
                 }
             };
@@ -6305,15 +6389,15 @@ impl MessageProcessor {
                 ).await {
                     Ok(Some((previous, false))) => previous,
                     Ok(Some((_, true))) => {
-                        send_turn_start_failure!("parent conversation changed after Composer launch".to_owned());
+                        send_turn_start_failure!(composer_parent_changed, "parent conversation changed after Composer launch".to_owned());
                         return None;
                     }
                     Ok(None) => {
-                        send_turn_start_failure!("Composer launch is missing from parent history".to_owned());
+                        send_turn_start_failure!(composer_launch_missing, "Composer launch is missing from parent history".to_owned());
                         return None;
                     }
                     Err(error) => {
-                        send_turn_start_failure!(format!("failed to order Composer continuation: {error:#}"));
+                        send_turn_start_failure!(order_composer_continuation, format!("failed to order Composer continuation: {error:#}"));
                         return None;
                     }
                 }
@@ -6323,7 +6407,7 @@ impl MessageProcessor {
             ).await {
                 Ok(previous) => previous,
                 Err(error) => {
-                    send_turn_start_failure!(format!("failed to resolve CLI continuation before undispatched attempts: {error:#}"));
+                    send_turn_start_failure!(resolve_undispatched_continuation, format!("failed to resolve CLI continuation before undispatched attempts: {error:#}"));
                     return None;
                 }
             };
@@ -6331,11 +6415,11 @@ impl MessageProcessor {
                 Some(id) => match self.crud_store.get_turn(continuation_thread_id.as_str(), id).await {
                     Ok(Some((_, turn))) => Some(turn),
                     Ok(None) => {
-                        send_turn_start_failure!("ordered CLI continuation turn is missing".to_owned());
+                        send_turn_start_failure!(continuation_turn_missing, "ordered CLI continuation turn is missing".to_owned());
                         return None;
                     }
                     Err(error) => {
-                        send_turn_start_failure!(format!("failed to load CLI continuation turn: {error:#}"));
+                        send_turn_start_failure!(load_continuation_turn, format!("failed to load CLI continuation turn: {error:#}"));
                         return None;
                     }
                 },
@@ -6358,7 +6442,7 @@ impl MessageProcessor {
                 {
                     Ok(binding) => binding,
                     Err(error) => {
-                        send_turn_start_failure!(format!(
+                        send_turn_start_failure!(inspect_prior_turn, format!(
                             "failed to inspect prior CLI turn: {error:#}"
                         ));
                         return None;
@@ -6374,7 +6458,7 @@ impl MessageProcessor {
                 && let Some(run) = match self.crud_store.get_task_run(parent_turn.id.as_str()).await {
                     Ok(run) => run,
                     Err(error) => {
-                        send_turn_start_failure!(format!("failed to inspect previous Composer run: {error:#}"));
+                        send_turn_start_failure!(inspect_composer_run, format!("failed to inspect previous Composer run: {error:#}"));
                         return None;
                     }
                 }
@@ -6382,7 +6466,7 @@ impl MessageProcessor {
                 let task = match self.crud_store.get_task_record(run.task_id.as_str()).await {
                     Ok(task) => task,
                     Err(error) => {
-                        send_turn_start_failure!(format!("failed to inspect previous Composer task: {error:#}"));
+                        send_turn_start_failure!(inspect_composer_task, format!("failed to inspect previous Composer task: {error:#}"));
                         return None;
                     }
                 };
@@ -6392,7 +6476,7 @@ impl MessageProcessor {
                     let anchor = match self.crud_store.get_task_run_child_anchor(run.id.as_str()).await {
                         Ok(anchor) => anchor,
                         Err(error) => {
-                            send_turn_start_failure!(format!("failed to inspect previous Composer answer: {error:#}"));
+                            send_turn_start_failure!(inspect_composer_answer, format!("failed to inspect previous Composer answer: {error:#}"));
                             return None;
                         }
                     };
@@ -6401,7 +6485,7 @@ impl MessageProcessor {
                             .get_cli_runtime_turn_binding(child_turn_id.as_str()).await {
                             Ok(binding) => binding,
                             Err(error) => {
-                                send_turn_start_failure!(format!("failed to inspect previous Composer CLI answer: {error:#}"));
+                                send_turn_start_failure!(inspect_composer_cli_answer, format!("failed to inspect previous Composer CLI answer: {error:#}"));
                                 return None;
                             }
                         };
@@ -6419,7 +6503,7 @@ impl MessageProcessor {
                 let source = match crate::cli_runtime::thread_binding::prepared_child_fork_source(binding) {
                     Ok(source) => source,
                     Err(error) => {
-                        send_turn_start_failure!(format!("failed to inspect confirmed fork boundary: {error:#}"));
+                        send_turn_start_failure!(inspect_fork_boundary, format!("failed to inspect confirmed fork boundary: {error:#}"));
                         return None;
                     }
                 };
@@ -6428,7 +6512,7 @@ impl MessageProcessor {
                 let source_exists = match self.crud_store.get_turn(continuation_thread_id.as_str(), source_turn_id.as_str()).await {
                     Ok(source) => source.is_some(),
                     Err(error) => {
-                        send_turn_start_failure!(format!("failed to load confirmed fork source: {error:#}"));
+                        send_turn_start_failure!(load_confirmed_fork_source, format!("failed to load confirmed fork source: {error:#}"));
                         return None;
                     }
                 };
@@ -6443,7 +6527,7 @@ impl MessageProcessor {
                 ).await {
                     Ok(ids) => ids,
                     Err(error) => {
-                        send_turn_start_failure!(format!("failed to inspect CLI fork retry order: {error:#}"));
+                        send_turn_start_failure!(inspect_fork_retry_order, format!("failed to inspect CLI fork retry order: {error:#}"));
                         return None;
                     }
                 };
@@ -6452,7 +6536,7 @@ impl MessageProcessor {
                     let Some((_, attempt)) = (match self.crud_store.get_turn(continuation_thread_id.as_str(), attempt_id.as_str()).await {
                         Ok(turn) => turn,
                         Err(error) => {
-                            send_turn_start_failure!(format!("failed to load prepared fork attempt: {error:#}"));
+                            send_turn_start_failure!(load_prepared_fork_attempt, format!("failed to load prepared fork attempt: {error:#}"));
                             return None;
                         }
                     }) else {
@@ -6466,14 +6550,14 @@ impl MessageProcessor {
                     let execution = match self.crud_store.get_turn_execution(attempt.id.as_str()).await {
                         Ok(execution) => execution,
                         Err(error) => {
-                            send_turn_start_failure!(format!("failed to inspect prepared fork retry: {error:#}"));
+                            send_turn_start_failure!(inspect_prepared_fork_retry, format!("failed to inspect prepared fork retry: {error:#}"));
                             return None;
                         }
                     };
                     let turn_binding = match self.crud_store.get_cli_runtime_turn_binding_control(attempt.id.as_str()).await {
                         Ok(binding) => binding,
                         Err(error) => {
-                            send_turn_start_failure!(format!("failed to inspect prepared fork attempt: {error:#}"));
+                            send_turn_start_failure!(inspect_prepared_fork_attempt, format!("failed to inspect prepared fork attempt: {error:#}"));
                             return None;
                         }
                     };
@@ -6492,7 +6576,7 @@ impl MessageProcessor {
                         .get_cli_runtime_turn_binding(source_turn_id.as_str()).await {
                         Ok(source) => source,
                         Err(error) => {
-                            send_turn_start_failure!(format!("failed to recover confirmed fork source: {error:#}"));
+                            send_turn_start_failure!(recover_fork_source, format!("failed to recover confirmed fork source: {error:#}"));
                             return None;
                         }
                     };
@@ -6512,7 +6596,7 @@ impl MessageProcessor {
                 ).await {
                     Ok(basis) => basis,
                     Err(error) => {
-                        send_turn_start_failure!(format!("failed to validate prior CLI attempt: {error:#}"));
+                        send_turn_start_failure!(validate_prior_attempt, format!("failed to validate prior CLI attempt: {error:#}"));
                         return None;
                     }
                 }
@@ -6529,7 +6613,7 @@ impl MessageProcessor {
                 ).await {
                     Ok(basis) => basis,
                     Err(error) => {
-                        send_turn_start_failure!(format!("failed to validate service child CLI continuity: {error:#}"));
+                        send_turn_start_failure!(validate_service_continuity, format!("failed to validate service child CLI continuity: {error:#}"));
                         return None;
                     }
                 }
@@ -6546,7 +6630,7 @@ impl MessageProcessor {
                 ).await {
                     Ok(basis) => basis,
                     Err(error) => {
-                        send_turn_start_failure!(format!("failed to validate CLI runtime context continuity: {error:#}"));
+                        send_turn_start_failure!(validate_context_continuity, format!("failed to validate CLI runtime context continuity: {error:#}"));
                         return None;
                     }
                 }
@@ -6573,13 +6657,13 @@ impl MessageProcessor {
                             Ok(true) => Some(basis),
                             Ok(false) => None,
                             Err(error) => {
-                                send_turn_start_failure!(format!("failed to validate legacy CLI context: {error:#}"));
+                                send_turn_start_failure!(validate_legacy_context, format!("failed to validate legacy CLI context: {error:#}"));
                                 return None;
                             }
                         },
                         Ok(None) => None,
                         Err(error) => {
-                            send_turn_start_failure!(format!("failed to recover legacy CLI context: {error:#}"));
+                            send_turn_start_failure!(recover_legacy_context, format!("failed to recover legacy CLI context: {error:#}"));
                             return None;
                         }
                     }
@@ -6592,7 +6676,7 @@ impl MessageProcessor {
                 let prior_execution = match self.crud_store.get_turn_execution(turn_id).await {
                     Ok(execution) => execution,
                     Err(error) => {
-                        send_turn_start_failure!(format!(
+                        send_turn_start_failure!(inspect_prior_runtime, format!(
                             "failed to inspect prior runtime: {error:#}"
                         ));
                         return None;
@@ -6607,7 +6691,7 @@ impl MessageProcessor {
                     // no provable continuation. A terminal failed attempt has
                     // no accepted provider answer: bridge the accepted Pioneer
                     // history into a fresh session on the next start.
-                    send_turn_start_failure!(
+                    send_turn_start_failure!(provider_binding_missing,
                         "existing CLI conversation has no recoverable provider binding or fork boundary"
                             .to_owned()
                     );
@@ -6620,7 +6704,7 @@ impl MessageProcessor {
             let native_definitions = match self.cli_native_tool_definitions(&execution_authority, &params, params.mode.unwrap_or(thread.mode)).await {
                 Ok(definitions) => definitions,
                 Err(error) => {
-                    send_turn_start_failure!(format!("failed to project native CLI task permissions: {error:#}"));
+                    send_turn_start_failure!(project_task_permissions, format!("failed to project native CLI task permissions: {error:#}"));
                     return None;
                 }
             };
@@ -6647,7 +6731,7 @@ impl MessageProcessor {
             {
                 Ok(prepared) => prepared,
                 Err(message) => {
-                    send_turn_start_failure!(message);
+                    send_turn_start_failure!(prepare_mcp_and_skills, message);
                     return None;
                 }
             };
@@ -6666,13 +6750,13 @@ impl MessageProcessor {
                     ).await {
                         Ok(current) => current,
                         Err(error) => {
-                            send_turn_start_failure!(format!("failed to validate CLI fork source: {error:#}"));
+                            send_turn_start_failure!(validate_fork_source, format!("failed to validate CLI fork source: {error:#}"));
                             return None;
                         }
                     },
                     Ok(None) => false,
                     Err(error) => {
-                        send_turn_start_failure!(format!("failed to reconstruct CLI fork source: {error:#}"));
+                        send_turn_start_failure!(reconstruct_fork_source, format!("failed to reconstruct CLI fork source: {error:#}"));
                         return None;
                     }
                 }
@@ -6685,7 +6769,7 @@ impl MessageProcessor {
                 ).await {
                     Ok(boundary) => boundary,
                     Err(error) => {
-                        send_turn_start_failure!(format!("failed to inspect Claude fork boundary: {error:#}"));
+                        send_turn_start_failure!(inspect_claude_fork, format!("failed to inspect Claude fork boundary: {error:#}"));
                         return None;
                     }
                 }
@@ -6852,7 +6936,7 @@ impl MessageProcessor {
                 })
                 .await;
                 if let Err(error) = fork_result {
-                    send_turn_start_failure!(format!(
+                    send_turn_start_failure!(prepare_child_fork, format!(
                         "failed to prepare bounded CLI child fork: {error:#}"
                     ));
                     return None;
@@ -6874,7 +6958,7 @@ impl MessageProcessor {
                 }.await {
                     Ok(prepared) => prepared,
                     Err(error) => {
-                        send_turn_start_failure!(format!("failed to inspect prepared CLI fork: {error:#}"));
+                        send_turn_start_failure!(inspect_prepared_fork, format!("failed to inspect prepared CLI fork: {error:#}"));
                         return None;
                     }
                 },
@@ -6884,7 +6968,7 @@ impl MessageProcessor {
                 Some(binding) => match crate::cli_runtime::thread_binding::provider_receipt_head_state(binding, previous_turn) {
                     Ok(state) => state,
                     Err(error) => {
-                        send_turn_start_failure!(format!(
+                        send_turn_start_failure!(inspect_provider_receipt, format!(
                             "failed to inspect CLI provider receipt: {error:#}"
                         ));
                         return None;
@@ -6942,11 +7026,11 @@ impl MessageProcessor {
                         message_deleted: turn.message_deleted,
                     }),
                     Ok(None) => {
-                        send_turn_start_failure!("ordered CLI continuation head is missing".to_owned());
+                        send_turn_start_failure!(continuation_head_missing, "ordered CLI continuation head is missing".to_owned());
                         return None;
                     }
                     Err(error) => {
-                        send_turn_start_failure!(format!("failed to load CLI continuation head: {error:#}"));
+                        send_turn_start_failure!(load_continuation_head, format!("failed to load CLI continuation head: {error:#}"));
                         return None;
                     }
                 },
@@ -7006,7 +7090,7 @@ impl MessageProcessor {
             {
                 Ok(proxy_url) => proxy_url,
                 Err(error) => {
-                    send_turn_start_failure!(format!(
+                    send_turn_start_failure!(prepare_runtime_proxy, format!(
                         "failed to prepare CLI runtime proxy settings: {error:#}"
                     ));
                     return None;
@@ -7029,7 +7113,7 @@ impl MessageProcessor {
                 )
                 .await
             {
-                send_turn_start_failure!(format!(
+                send_turn_start_failure!(validate_artifact_input, format!(
                     "failed to validate CLI runtime artifact input: {error:#}"
                 ));
                 return None;
@@ -7043,7 +7127,7 @@ impl MessageProcessor {
             {
                 Ok(resolved_artifacts) => resolved_artifacts,
                 Err(error) => {
-                    send_turn_start_failure!(format!(
+                    send_turn_start_failure!(materialize_artifact_input, format!(
                         "failed to materialize CLI runtime artifact input: {error:#}"
                     ));
                     return None;
@@ -7076,7 +7160,7 @@ impl MessageProcessor {
             } {
                 Ok(input_mapping) => input_mapping,
                 Err(error) => {
-                    send_turn_start_failure!(format!("{error}"));
+                    send_turn_start_failure!(map_turn_input, format!("{error}"));
                     return None;
                 }
             };
@@ -7087,7 +7171,7 @@ impl MessageProcessor {
             if let Err(error) =
                 super::message_turn::normalize_turn_collaboration_params(&mut params)
             {
-                send_turn_start_failure!(format!("invalid Turn collaboration metadata: {error}"));
+                send_turn_start_failure!(validate_collaboration, format!("invalid Turn collaboration metadata: {error}"));
                 return None;
             }
             let resolved_permission_profile = match &execution_authority {
@@ -7137,7 +7221,7 @@ impl MessageProcessor {
             ) {
                 Ok(effort) => effort,
                 Err(message) => {
-                    send_turn_start_failure!(message);
+                    send_turn_start_failure!(reconcile_reasoning_effort, message);
                     return None;
                 }
             };
@@ -7164,7 +7248,7 @@ impl MessageProcessor {
             {
                 Ok(author) => author,
                 Err(error) => {
-                    send_turn_start_failure!(format!("failed to resolve Turn author: {error:#}"));
+                    send_turn_start_failure!(resolve_author, format!("failed to resolve Turn author: {error:#}"));
                     return None;
                 }
             };
@@ -7177,7 +7261,7 @@ impl MessageProcessor {
             {
                 Ok(mentions) => mentions,
                 Err(error) => {
-                    send_turn_start_failure!(format!(
+                    send_turn_start_failure!(resolve_collaboration, format!(
                         "invalid Turn collaboration metadata: {error}"
                     ));
                     return None;
@@ -7234,7 +7318,7 @@ impl MessageProcessor {
             let outcome = match outcome_result {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    send_turn_start_failure!(format!(
+                    send_turn_start_failure!(start_runtime_turn, format!(
                         "failed to start CLI runtime turn: {error:#}"
                     ));
                     return None;
@@ -7252,7 +7336,7 @@ impl MessageProcessor {
                         .rollback_turn_start(outcome.rollback_context.clone())
                         .await;
                 }
-                send_turn_start_failure!(message);
+                send_turn_start_failure!(validate_materialized_skills, message);
                 return None;
             }
             let user_message_capability_attachments =
@@ -7268,7 +7352,7 @@ impl MessageProcessor {
                                 .rollback_turn_start(outcome.rollback_context.clone())
                                 .await;
                         }
-                        send_turn_start_failure!(format!(
+                        send_turn_start_failure!(snapshot_skill_presentation, format!(
                             "failed to snapshot selected skill presentation: {error:#}"
                         ));
                         return None;
@@ -7287,13 +7371,13 @@ impl MessageProcessor {
                 .await
             {
                 Ok(effort) => effort,
-                Err(message) => {
+                Err((reason, message)) => {
                     if !already_materialized {
                         self.thread_manager
                             .rollback_turn_start(outcome.rollback_context.clone())
                             .await;
                     }
-                    send_turn_start_failure!(message);
+                    send_turn_start_failure!(resolve_reasoning_effort, message, reason);
                     return None;
                 }
             };
@@ -7328,6 +7412,23 @@ impl MessageProcessor {
             else {
                 return;
             };
+            macro_rules! block_cli_start_failure {
+                ($operation:ident, $message:expr) => {
+                    block_cli_start_failure!($operation, $message, None)
+                };
+                ($operation:ident, $message:expr, $blocked_message:expr) => {{
+                    let failure: TurnStartFailure = ($message).into();
+                    message_future(self.block_cli_start_failure(
+                        connection_id,
+                        request_id.clone(),
+                        &success_response,
+                        &outcome.started_notification,
+                        failure.with_task_operation(stringify!($operation)),
+                        $blocked_message,
+                    ))
+                    .await;
+                }};
+            }
             let materialized_phase = message_future(scope_current_stage(Stage::CliMaterialize, async {
             let mut installed_skills =
                 Vec::with_capacity(combined_preflight.skill_install_plans.len());
@@ -7351,7 +7452,7 @@ impl MessageProcessor {
                         .rollback_turn_start(outcome.rollback_context.clone())
                         .await;
                 }
-                send_turn_start_failure!(message);
+                send_turn_start_failure!(admit_execution, message);
                 return None;
             }
             let profile_selected_audit = match self.turn_profile_selected_audit_event(&outcome) {
@@ -7362,7 +7463,7 @@ impl MessageProcessor {
                             .rollback_turn_start(outcome.rollback_context.clone())
                             .await;
                     }
-                    send_turn_start_failure!(format!(
+                    send_turn_start_failure!(resolve_permission_profile, format!(
                         "failed to resolve turn permission profile: {error:#}"
                     ));
                     return None;
@@ -7384,7 +7485,7 @@ impl MessageProcessor {
                             .rollback_turn_start(outcome.rollback_context.clone())
                             .await;
                     }
-                    send_turn_start_failure!(failure);
+                    send_turn_start_failure!(resolve_execution_security, failure);
                     return None;
                 }
             };
@@ -7425,7 +7526,7 @@ impl MessageProcessor {
                                     .rollback_turn_start(outcome.rollback_context.clone())
                                     .await;
                             }
-                            send_turn_start_failure!(format!(
+                            send_turn_start_failure!(finalize_agent_authority, format!(
                                 "failed to finalize root CLI Agent authority: {error:#}"
                             ));
                             return None;
@@ -7455,7 +7556,7 @@ impl MessageProcessor {
                                     .rollback_turn_start(outcome.rollback_context.clone())
                                     .await;
                             }
-                            send_turn_start_failure!(format!(
+                            send_turn_start_failure!(admit_agent_execution, format!(
                                 "failed to admit root CLI Agent execution: {error:#}"
                             ));
                             return None;
@@ -7526,7 +7627,7 @@ impl MessageProcessor {
                             .await;
                     }
 
-                    send_turn_start_failure!(format!(
+                    send_turn_start_failure!(persist_turn_start, format!(
                         "failed to persist CLI runtime turn/start state and permission audit: {error:#}"
                     ));
                     return None;
@@ -7534,14 +7635,15 @@ impl MessageProcessor {
             };
             if let Some(snapshot) = &plugin_selection {
                 if let Err(error) = self.crud_store.prepare_plugin_selection(&outcome.materialization.turn.id, snapshot).await {
-                    self.mark_turn_blocked(outcome.materialization.thread.id.clone(), outcome.materialization.turn.id.clone(),
-                        format!("plugin selection could not be prepared: {error:#}")).await;
-                    send_turn_start_failure!(format!("plugin selection could not be prepared: {error:#}"));
+                    block_cli_start_failure!(
+                        commit_plugin_selection,
+                        format!("plugin selection could not be prepared: {error:#}")
+                    );
                     return None;
                 }
             }
             if graph_result.as_ref().is_some_and(|result| result.queued) {
-                send_turn_start_failure!("root CLI Agent execution was unexpectedly queued");
+                send_turn_start_failure!(unexpected_agent_queue, "root CLI Agent execution was unexpectedly queued");
                 return None;
             }
             if let Some(prepared) = prepared_root_execution {
@@ -7557,15 +7659,10 @@ impl MessageProcessor {
                     )
                     .await
                 {
-                    self.mark_turn_blocked(
-                        outcome.materialization.thread.id.clone(),
-                        outcome.materialization.turn.id.clone(),
-                        format!("failed to bind admitted root CLI Agent execution: {error:#}"),
-                    )
-                    .await;
-                    send_turn_start_failure!(format!(
-                        "failed to bind admitted root CLI Agent execution: {error:#}"
-                    ));
+                    block_cli_start_failure!(
+                        bind_agent_execution,
+                        format!("failed to bind admitted root CLI Agent execution: {error:#}")
+                    );
                     return None;
                 }
             }
@@ -7583,19 +7680,13 @@ impl MessageProcessor {
             {
                 if matches!(&success_response, TurnStartSuccessResponse::DurableAgent { .. })
                     && super::agent_action_tools::agent_start_has_storage_failure(&error) {
-                    send_turn_start_failure!(TurnStartFailure::internal_typed(
+                    send_turn_start_failure!(register_execution_lease, TurnStartFailure::internal_typed(
                         pioneer_tasks::TaskStartStage::CliPreparation, error,
                     ));
                     return None;
                 }
                 let message = format!("failed to register execution lease: {error:#}");
-                self.mark_turn_blocked(
-                    outcome.started_notification.thread_id.clone(),
-                    outcome.started_notification.turn.id.clone(),
-                    message.clone(),
-                )
-                .await;
-                send_turn_start_failure!(TurnStartFailure::internal(message));
+                block_cli_start_failure!(register_execution_lease, message);
                 return None;
             }
             if success_response.is_task() {
@@ -7609,9 +7700,7 @@ impl MessageProcessor {
                     Ok(binding) => self.register_agent_action_binding(outcome.materialization.turn.id.clone(), binding).await,
                     Err(error) => {
                         let message = format!("failed to prepare CLI Task launch options: {error:#}");
-                        self.mark_turn_blocked(outcome.started_notification.thread_id.clone(),
-                            outcome.started_notification.turn.id.clone(), message.clone()).await;
-                        send_turn_start_failure!(TurnStartFailure::internal(message));
+                        block_cli_start_failure!(prepare_action_binding, message);
                         return None;
                     }
                 }
@@ -7625,13 +7714,7 @@ impl MessageProcessor {
                     let message = format!(
                         "failed to resolve CLI native event resource policy: {error:#}"
                     );
-                    self.mark_turn_blocked(
-                        outcome.started_notification.thread_id.clone(),
-                        outcome.started_notification.turn.id.clone(),
-                        message.clone(),
-                    )
-                    .await;
-                    send_turn_start_failure!(message);
+                    block_cli_start_failure!(resolve_native_event_policy, message);
                     return None;
                 }
             };
@@ -7650,14 +7733,13 @@ impl MessageProcessor {
                 ).await;
                 if matches!(&success_response, TurnStartSuccessResponse::DurableAgent { .. })
                     && super::agent_action_tools::agent_start_has_storage_failure(&error) {
-                    send_turn_start_failure!(TurnStartFailure::internal_typed(
+                    send_turn_start_failure!(finalize_native_tools, TurnStartFailure::internal_typed(
                         pioneer_tasks::TaskStartStage::CliPreparation, error,
                     ));
                     return None;
                 }
                 let message = format!("failed to finalize native CLI tool projection: {error:#}");
-                self.mark_turn_blocked(outcome.started_notification.thread_id.clone(), outcome.started_notification.turn.id.clone(), message.clone()).await;
-                send_turn_start_failure!(TurnStartFailure::internal(message));
+                block_cli_start_failure!(finalize_native_tools, message);
                 return None;
             }
             if let Some(projection) = combined_preflight.mcp_projection.as_ref() {
@@ -7745,17 +7827,11 @@ impl MessageProcessor {
                 {
                     Ok(persisted) => persisted,
                     Err(error) => {
-                        self.mark_turn_blocked(
-                            outcome.started_notification.thread_id.clone(),
-                            outcome.started_notification.turn.id.clone(),
-                            format!(
-                                "failed to persist resolved MCP projection before CLI provider start: {error}"
-                            ),
-                        )
-                        .await;
-                        send_turn_start_failure!(format!(
-                            "failed to persist resolved MCP projection: {error}"
-                        ));
+                        block_cli_start_failure!(
+                            persist_mcp_projection,
+                            format!("failed to persist resolved MCP projection: {error}"),
+                            Some(format!("failed to persist resolved MCP projection before CLI provider start: {error}"))
+                        );
                         return None;
                     }
                 };
@@ -7763,16 +7839,9 @@ impl MessageProcessor {
                     || persisted.manifest_hash != projection.manifest_hash
                     || persisted.tool_count != provider_bindings.len().max(projection.tools.len())
                 {
-                    self.mark_turn_blocked(
-                        outcome.started_notification.thread_id.clone(),
-                        outcome.started_notification.turn.id.clone(),
+                    block_cli_start_failure!(
+                        verify_mcp_projection,
                         "persisted MCP projection acknowledgement did not match CLI preflight"
-                            .to_owned(),
-                    )
-                    .await;
-                    send_turn_start_failure!(
-                        "persisted MCP projection acknowledgement did not match CLI preflight"
-                            .to_owned()
                     );
                     return None;
                 }
@@ -7801,15 +7870,7 @@ impl MessageProcessor {
                         .collect(),
                 };
                 if !self.handle_durable_agent_event(event).await {
-                    self.mark_turn_blocked(
-                        outcome.started_notification.thread_id.clone(),
-                        outcome.started_notification.turn.id.clone(),
-                        "failed to emit durable CLI MCP capability result".to_owned(),
-                    )
-                    .await;
-                    send_turn_start_failure!(
-                        "failed to emit durable CLI MCP capability result".to_owned()
-                    );
+                    block_cli_start_failure!(emit_mcp_result, "failed to emit durable CLI MCP capability result");
                     return None;
                 }
             }
@@ -7873,13 +7934,7 @@ impl MessageProcessor {
                             elapsed_ms = install_started.elapsed().as_millis(),
                             "CLI runtime skill preflight failed"
                         );
-                        self.mark_turn_blocked(
-                            outcome.started_notification.thread_id.clone(),
-                            outcome.started_notification.turn.id.clone(),
-                            failure_reason.clone(),
-                        )
-                        .await;
-                        send_turn_start_failure!(failure_reason);
+                        block_cli_start_failure!(install_skill, failure_reason);
                         return None;
                     }
                 }
@@ -7890,15 +7945,7 @@ impl MessageProcessor {
                 bindings: combined_preflight.skill_bindings.clone(),
             };
             if !self.handle_durable_agent_event(event).await {
-                self.mark_turn_blocked(
-                    outcome.started_notification.thread_id.clone(),
-                    outcome.started_notification.turn.id.clone(),
-                    "failed to commit CLI runtime turn skill bindings".to_owned(),
-                )
-                .await;
-                send_turn_start_failure!(
-                    "failed to commit CLI runtime turn skill bindings".to_owned()
-                );
+                block_cli_start_failure!(commit_skill_bindings, "failed to commit CLI runtime turn skill bindings");
                 return None;
             }
 
@@ -7917,15 +7964,10 @@ impl MessageProcessor {
                     .close_session_if_started_at_or_before(&session_key, cutoff_ms)
                     .await
             {
-                self.mark_turn_blocked(
-                    outcome.started_notification.thread_id.clone(),
-                    outcome.started_notification.turn.id.clone(),
-                    format!("failed to refresh CLI runtime session for selected skills: {error:#}"),
-                )
-                .await;
-                send_turn_start_failure!(format!(
-                    "failed to refresh CLI runtime session for selected skills: {error:#}"
-                ));
+                block_cli_start_failure!(
+                    refresh_skill_session,
+                    format!("failed to refresh CLI runtime session for selected skills: {error:#}")
+                );
                 return None;
             }
             Some(CliRuntimeMaterializedPhase {
@@ -7976,13 +8018,7 @@ impl MessageProcessor {
                             let message = format!(
                                 "failed to serialize CLI runtime sandbox policy: {error:#}"
                             );
-                            self.mark_turn_blocked(
-                                outcome.started_notification.thread_id.clone(),
-                                outcome.started_notification.turn.id.clone(),
-                                message.clone(),
-                            )
-                            .await;
-                            send_turn_start_failure!(message);
+                            block_cli_start_failure!(serialize_sandbox_policy, message);
                             return;
                         }
                     }
@@ -8010,23 +8046,16 @@ impl MessageProcessor {
                 Err(error) => {
                     if matches!(&success_response, TurnStartSuccessResponse::DurableAgent { .. })
                         && super::agent_action_tools::agent_start_has_storage_failure(&error) {
-                        send_turn_start_failure!(TurnStartFailure::internal_typed(
+                        send_turn_start_failure!(load_authorization_context, TurnStartFailure::internal_typed(
                             pioneer_tasks::TaskStartStage::CliPreparation, error,
                         ));
                         return;
                     }
 
-                    self.mark_turn_blocked(
-                        outcome.started_notification.thread_id.clone(),
-                        outcome.started_notification.turn.id.clone(),
-                        format!(
-                            "failed to bind CLI runtime session authorization scope: {error:#}"
-                        ),
-                    )
-                    .await;
-                    send_turn_start_failure!(format!(
-                        "failed to bind CLI runtime session authorization scope: {error:#}"
-                    ));
+                    block_cli_start_failure!(
+                        bind_authorization_scope,
+                        format!("failed to bind CLI runtime session authorization scope: {error:#}")
+                    );
                     return;
                 }
             };
@@ -8037,17 +8066,10 @@ impl MessageProcessor {
                 ) {
                     Ok(fingerprint) => fingerprint,
                     Err(error) => {
-                        self.mark_turn_blocked(
-                            outcome.started_notification.thread_id.clone(),
-                            outcome.started_notification.turn.id.clone(),
-                            format!(
-                                "failed to fingerprint CLI runtime session authorization scope: {error:#}"
-                            ),
-                        )
-                        .await;
-                        send_turn_start_failure!(format!(
-                            "failed to fingerprint CLI runtime session authorization scope: {error:#}"
-                        ));
+                        block_cli_start_failure!(
+                            fingerprint_authorization_scope,
+                            format!("failed to fingerprint CLI runtime session authorization scope: {error:#}")
+                        );
                         return;
                     }
                 };
@@ -8060,10 +8082,10 @@ impl MessageProcessor {
             ).await {
                 Ok(selection) => selection,
                 Err(error) => {
-                    self.mark_turn_blocked(outcome.started_notification.thread_id.clone(),
-                        outcome.started_notification.turn.id.clone(),
-                        format!("CLI plugin selection is not ready: {error:#}")).await;
-                    send_turn_start_failure!(format!("CLI plugin selection is not ready: {error:#}"));
+                    block_cli_start_failure!(
+                        validate_plugin_selection,
+                        format!("CLI plugin selection is not ready: {error:#}")
+                    );
                     return;
                 }
             };
@@ -8080,12 +8102,7 @@ impl MessageProcessor {
                         Ok(selected) => selected,
                         Err(error) => {
                             let message = format!("failed to build CLI runtime skill projection: {error:#}");
-                            self.mark_turn_blocked(
-                                outcome.started_notification.thread_id.clone(),
-                                outcome.started_notification.turn.id.clone(),
-                                message.clone(),
-                            ).await;
-                            send_turn_start_failure!(message);
+                            block_cli_start_failure!(normalize_selected_skills, message);
                             return;
                         }
                     }
@@ -8140,15 +8157,10 @@ impl MessageProcessor {
                         continue;
                     }
                     Err(error) => {
-                        self.mark_turn_blocked(
-                            outcome.started_notification.thread_id.clone(),
-                            outcome.started_notification.turn.id.clone(),
-                            format!("failed to compile CLI runtime delivery plan: {error:#}"),
-                        )
-                        .await;
-                        send_turn_start_failure!(format!(
-                            "failed to compile CLI runtime delivery plan: {error:#}"
-                        ));
+                        block_cli_start_failure!(
+                            compile_delivery_plan,
+                            format!("failed to compile CLI runtime delivery plan: {error:#}")
+                        );
                         return;
                     }
                 };
@@ -8158,15 +8170,10 @@ impl MessageProcessor {
                 ) {
                     Ok(instructions) => instructions,
                     Err(error) => {
-                        self.mark_turn_blocked(
-                            outcome.started_notification.thread_id.clone(),
-                            outcome.started_notification.turn.id.clone(),
-                            format!("failed to project CLI elevated instructions: {error:#}"),
-                        )
-                        .await;
-                        send_turn_start_failure!(format!(
-                            "failed to project CLI elevated instructions: {error:#}"
-                        ));
+                        block_cli_start_failure!(
+                            project_elevated_instructions,
+                            format!("failed to project CLI elevated instructions: {error:#}")
+                        );
                         return;
                     }
                 };
@@ -8212,39 +8219,21 @@ impl MessageProcessor {
                                 input_mapping.clone_from(&frame.original_input);
                                 continue;
                             }
-                            self.mark_turn_blocked(
-                                outcome.started_notification.thread_id.clone(),
-                                outcome.started_notification.turn.id.clone(),
-                                "CLI accepted history changed before provider start".to_owned(),
-                            ).await;
-                            send_turn_start_failure!("CLI accepted history changed before provider start; retry will rebuild its context".to_owned());
+                            block_cli_start_failure!(
+                                accepted_history_changed,
+                                "CLI accepted history changed before provider start; retry will rebuild its context".to_owned(),
+                                Some("CLI accepted history changed before provider start".to_owned())
+                            );
                             return;
                         }
                         Err(error) => {
-                            if success_response.is_task() {
-                                // Build and report once before the existing Blocked
-                                // transition. The same value then owns completion.
-                                let (_, failure) = TurnStartFailure::internal_typed(
+                            block_cli_start_failure!(
+                                revalidate_accepted_history,
+                                TurnStartFailure::internal_typed(
                                     pioneer_tasks::TaskStartStage::CliPreparation,
                                     error.context("failed to revalidate CLI accepted history"),
-                                ).into_task_failure();
-                                self.mark_task_turn_blocked_on_start_failure(
-                                    outcome.started_notification.thread_id.clone(),
-                                    outcome.started_notification.turn.id.clone(),
-                                    failure.descriptor(),
-                                ).await;
-                                success_response.complete_task(Err(anyhow::Error::new(failure)));
-                            } else {
-                                self.mark_turn_blocked(
-                                    outcome.started_notification.thread_id.clone(),
-                                    outcome.started_notification.turn.id.clone(),
-                                    format!("failed to revalidate CLI accepted history: {error:#}"),
-                                ).await;
-                                send_turn_start_failure!(TurnStartFailure::internal_typed(
-                                    pioneer_tasks::TaskStartStage::CliPreparation,
-                                    error.context("failed to revalidate CLI accepted history"),
-                                ));
-                            }
+                                )
+                            );
                             return;
                         }
                     }
@@ -8263,9 +8252,7 @@ impl MessageProcessor {
                             continue;
                         }
                         let message = format!("failed to persist CLI task runtime snapshot: {error:#}");
-                        self.mark_turn_blocked(outcome.started_notification.thread_id.clone(),
-                            outcome.started_notification.turn.id.clone(), message.clone()).await;
-                        send_turn_start_failure!(TurnStartFailure::internal(message));
+                        block_cli_start_failure!(persist_task_runtime_snapshot, message);
                         return;
                     }
                 }
@@ -8281,29 +8268,19 @@ impl MessageProcessor {
                 )
                 .await
             {
-                self.mark_turn_blocked(
-                    outcome.started_notification.thread_id.clone(),
-                    outcome.started_notification.turn.id.clone(),
-                    format!("failed to persist CLI elevated instructions: {error:#}"),
-                )
-                .await;
-                send_turn_start_failure!(format!(
-                    "failed to persist CLI elevated instructions: {error:#}"
-                ));
+                block_cli_start_failure!(
+                    persist_elevated_instructions,
+                    format!("failed to persist CLI elevated instructions: {error:#}")
+                );
                 return;
             }
             if bootstrap_provider_context
                 && let Err(error) = manager.close_session(&session_key).await
             {
-                self.mark_turn_blocked(
-                    outcome.started_notification.thread_id.clone(),
-                    outcome.started_notification.turn.id.clone(),
-                    format!("failed to close stale CLI provider session: {error:#}"),
-                )
-                .await;
-                send_turn_start_failure!(format!(
-                    "failed to close stale CLI provider session: {error:#}"
-                ));
+                block_cli_start_failure!(
+                    close_stale_session,
+                    format!("failed to close stale CLI provider session: {error:#}")
+                );
                 return;
             }
             let session_result = { let _startup_part = pioneer_observability::turn_startup::stage(&response_turn_id, pioneer_observability::turn_startup::Stage::CliAcquire); if let Some(handle) = reusable_acp { Ok(handle) } else { match runtime_kind {
@@ -8315,15 +8292,10 @@ impl MessageProcessor {
                     {
                         Ok(binding) => binding,
                         Err(error) => {
-                            self.mark_turn_blocked(
-                                outcome.started_notification.thread_id.clone(),
-                                outcome.started_notification.turn.id.clone(),
-                                format!("failed to load CLI continuation binding: {error:#}"),
-                            )
-                            .await;
-                            send_turn_start_failure!(format!(
-                                "failed to load CLI continuation binding: {error:#}"
-                            ));
+                            block_cli_start_failure!(
+                                load_continuation_binding,
+                                format!("failed to load CLI continuation binding: {error:#}")
+                            );
                             return;
                         }
                     };
@@ -8341,16 +8313,9 @@ impl MessageProcessor {
                                 && binding.workspace_id == outcome.started_notification.workspace_id
                                 && binding.status == "active" => None,
                         Some(_) => {
-                            self.mark_turn_blocked(
-                                outcome.started_notification.thread_id.clone(),
-                                outcome.started_notification.turn.id.clone(),
+                            block_cli_start_failure!(
+                                continuation_binding_mismatch,
                                 "persisted CLI continuation binding does not match the requested runtime"
-                                    .to_owned(),
-                            )
-                            .await;
-                            send_turn_start_failure!(
-                                "persisted CLI continuation binding does not match the requested runtime"
-                                    .to_owned()
                             );
                             return;
                         }
@@ -8425,15 +8390,10 @@ impl MessageProcessor {
                     {
                         Ok(continuation) => continuation,
                         Err(error) => {
-                            self.mark_turn_blocked(
-                                outcome.started_notification.thread_id.clone(),
-                                outcome.started_notification.turn.id.clone(),
-                                format!("failed to prepare Claude provider session: {error:#}"),
-                            )
-                            .await;
-                            send_turn_start_failure!(format!(
-                                "failed to prepare Claude provider session: {error:#}"
-                            ));
+                            block_cli_start_failure!(
+                                prepare_claude_session,
+                                format!("failed to prepare Claude provider session: {error:#}")
+                            );
                             return;
                         }
                     };
@@ -8495,22 +8455,15 @@ impl MessageProcessor {
             let session_handle = match session_result {
                 Ok(handle) => handle,
                 Err(error) => {
-                    self.mark_turn_blocked(
-                        outcome.started_notification.thread_id.clone(),
-                        outcome.started_notification.turn.id.clone(),
-                        format!("failed to start CLI runtime session: {error:#}"),
-                    )
-                    .await;
-                    send_turn_start_failure!(format!(
-                        "failed to start CLI runtime session: {error:#}"
-                    ));
+                    block_cli_start_failure!(
+                        start_runtime_session,
+                        format!("failed to start CLI runtime session: {error:#}")
+                    );
                     return;
                 }
             };
             if let Err(error) = manager.admit_turn_owner(session_handle.instance(), &outcome.started_notification.turn.id) {
-                self.mark_turn_blocked(outcome.started_notification.thread_id.clone(), outcome.started_notification.turn.id.clone(),
-                    format!("CLI actual turn ownership unavailable: {error:#}")).await;
-                send_turn_start_failure!(format!("CLI actual turn ownership unavailable: {error:#}"));
+                block_cli_start_failure!(acquire_turn_ownership, format!("CLI actual turn ownership unavailable: {error:#}"));
                 return;
             }
             let cli_session = session_handle.session();
@@ -8550,15 +8503,10 @@ impl MessageProcessor {
                 {
                     Ok(opened) => opened,
                     Err(error) => {
-                        self.mark_turn_blocked(
-                            outcome.started_notification.thread_id.clone(),
-                            outcome.started_notification.turn.id.clone(),
-                            format!("failed to open CLI runtime thread: {error:#}"),
-                        )
-                        .await;
-                        send_turn_start_failure!(format!(
-                            "failed to open CLI runtime thread: {error:#}"
-                        ));
+                        block_cli_start_failure!(
+                            open_runtime_thread,
+                            format!("failed to open CLI runtime thread: {error:#}")
+                        );
                         return;
                     }
                 } };
@@ -8585,15 +8533,10 @@ impl MessageProcessor {
                 {
                     Ok(input_mapping_json) => input_mapping_json,
                     Err(error) => {
-                        self.mark_turn_blocked(
-                            outcome.started_notification.thread_id.clone(),
-                            outcome.started_notification.turn.id.clone(),
-                            format!("failed to serialize CLI runtime input mapping: {error:#}"),
-                        )
-                        .await;
-                        send_turn_start_failure!(format!(
-                            "failed to serialize CLI runtime input mapping: {error:#}"
-                        ));
+                        block_cli_start_failure!(
+                            serialize_input_mapping,
+                            format!("failed to serialize CLI runtime input mapping: {error:#}")
+                        );
                         return;
                     }
                 };
@@ -8642,21 +8585,15 @@ impl MessageProcessor {
                             }
                             Err(cause) => {
                                 let message = format!("failed to refresh initial CLI frame: {cause:#}");
-                                self.mark_turn_blocked(outcome.started_notification.thread_id.clone(), outcome.started_notification.turn.id.clone(), message.clone()).await;
-                                send_turn_start_failure!(message);
+                                block_cli_start_failure!(refresh_initial_frame, message);
                                 return;
                             }
                         }
                     }
-                    self.mark_turn_blocked(
-                        outcome.started_notification.thread_id.clone(),
-                        outcome.started_notification.turn.id.clone(),
-                        format!("failed to persist CLI runtime input mapping: {error:#}"),
-                    )
-                    .await;
-                    send_turn_start_failure!(format!(
-                        "failed to persist CLI runtime input mapping: {error:#}"
-                    ));
+                    block_cli_start_failure!(
+                        persist_input_mapping,
+                        format!("failed to persist CLI runtime input mapping: {error:#}")
+                    );
                     return;
                 }
                 break;
@@ -8669,15 +8606,10 @@ impl MessageProcessor {
             let native_turn_input = match serde_json::to_value(&input_mapping.input) {
                 Ok(input) => input,
                 Err(error) => {
-                    self.mark_turn_blocked(
-                        outcome.started_notification.thread_id.clone(),
-                        outcome.started_notification.turn.id.clone(),
-                        format!("failed to encode CLI runtime turn input: {error:#}"),
-                    )
-                    .await;
-                    send_turn_start_failure!(format!(
-                        "failed to encode CLI runtime turn input: {error:#}"
-                    ));
+                    block_cli_start_failure!(
+                        encode_turn_input,
+                        format!("failed to encode CLI runtime turn input: {error:#}")
+                    );
                     return;
                 }
             };
@@ -8689,15 +8621,10 @@ impl MessageProcessor {
                 )
                 .await
             {
-                self.mark_turn_blocked(
-                    outcome.started_notification.thread_id.clone(),
-                    outcome.started_notification.turn.id.clone(),
-                    format!("failed to persist CLI runtime prompt manifest: {error:#}"),
-                )
-                .await;
-                send_turn_start_failure!(format!(
-                    "failed to persist CLI runtime prompt manifest: {error:#}"
-                ));
+                block_cli_start_failure!(
+                    persist_prompt_manifest,
+                    format!("failed to persist CLI runtime prompt manifest: {error:#}")
+                );
                 return;
             }
             let native_thread_id = native_thread.binding.native_thread_id;
@@ -8706,15 +8633,10 @@ impl MessageProcessor {
                     .reset_native_thread_goal(native_thread_id.as_str())
                     .await
             {
-                self.mark_turn_blocked(
-                    outcome.started_notification.thread_id.clone(),
-                    outcome.started_notification.turn.id.clone(),
-                    format!("failed to reset Codex Goal before turn start: {error:#}"),
-                )
-                .await;
-                send_turn_start_failure!(format!(
-                    "failed to reset Codex Goal before turn start: {error:#}"
-                ));
+                block_cli_start_failure!(
+                    reset_codex_goal,
+                    format!("failed to reset Codex Goal before turn start: {error:#}")
+                );
                 return;
             }
             let native_turn_start_params =
@@ -11552,7 +11474,8 @@ impl MessageProcessor {
                 turn_id,
                 TurnStartFailure::internal(cli_runtime_execution_disabled_message())
                     .with_task_cause(pioneer_tasks::TaskStartCause::Refusal)
-                    .with_task_reason(pioneer_tasks::TaskStartReason::LaunchSourceUnavailable),
+                    .with_task_reason(pioneer_tasks::TaskStartReason::LaunchSourceUnavailable)
+                    .with_task_operation("runtime_manager_unavailable"),
             )
             .await;
             return None;
@@ -11570,7 +11493,8 @@ impl MessageProcessor {
                     TurnStartFailure::internal_typed(
                         pioneer_tasks::TaskStartStage::CliAdmission,
                         error.context("failed to load CLI runtime config"),
-                    ),
+                    )
+                    .with_task_operation("load_runtime_config"),
                 )
                 .await;
                 return None;
@@ -11585,7 +11509,8 @@ impl MessageProcessor {
                 turn_id,
                 TurnStartFailure::internal(cli_runtime_execution_disabled_message())
                     .with_task_cause(pioneer_tasks::TaskStartCause::Refusal)
-                    .with_task_reason(pioneer_tasks::TaskStartReason::LaunchSourceUnavailable),
+                    .with_task_reason(pioneer_tasks::TaskStartReason::LaunchSourceUnavailable)
+                    .with_task_operation("runtime_config_empty"),
             )
             .await;
             return None;
@@ -11603,7 +11528,8 @@ impl MessageProcessor {
                 turn_id,
                 TurnStartFailure::internal(format!("unknown CLI runtime `{runtime_id}`"))
                     .with_task_cause(pioneer_tasks::TaskStartCause::Refusal)
-                    .with_task_reason(pioneer_tasks::TaskStartReason::LaunchSourceUnavailable),
+                    .with_task_reason(pioneer_tasks::TaskStartReason::LaunchSourceUnavailable)
+                    .with_task_operation("runtime_not_found"),
             )
             .await;
             return None;
@@ -11617,7 +11543,8 @@ impl MessageProcessor {
                 turn_id,
                 TurnStartFailure::internal(format!("CLI runtime `{runtime_id}` is disabled"))
                     .with_task_cause(pioneer_tasks::TaskStartCause::Refusal)
-                    .with_task_reason(pioneer_tasks::TaskStartReason::RuntimeNotReady),
+                    .with_task_reason(pioneer_tasks::TaskStartReason::RuntimeNotReady)
+                    .with_task_operation("runtime_disabled"),
             )
             .await;
             return None;
@@ -11635,7 +11562,8 @@ impl MessageProcessor {
                     cli_runtime_protocol_kind_label(runtime_kind)
                 ))
                 .with_task_cause(pioneer_tasks::TaskStartCause::Validation)
-                .with_task_reason(pioneer_tasks::TaskStartReason::CapabilityProjectionInvalid),
+                .with_task_reason(pioneer_tasks::TaskStartReason::CapabilityProjectionInvalid)
+                .with_task_operation("runtime_kind_mismatch"),
             )
             .await;
             return None;
@@ -14830,21 +14758,21 @@ impl MessageProcessor {
         workspace_id: &str,
         backend: ReasoningModelLookupBackend<'_>,
         model_id: &str,
-    ) -> Option<ProviderModelInfo> {
+    ) -> Result<ProviderModelInfo, pioneer_tasks::TaskStartReason> {
         let model_id = model_id.trim();
         if model_id.is_empty() {
             debug!(
                 workspace_id,
                 "skipping reasoning model capability lookup because model id is empty"
             );
-            return None;
+            return Err(pioneer_tasks::TaskStartReason::ModelIdMissing);
         }
 
         let model = match backend {
-            ReasoningModelLookupBackend::ApiProvider { provider } => {
-                self.lookup_api_provider_model_for_reasoning(workspace_id, provider, model_id)
-                    .await
-            }
+            ReasoningModelLookupBackend::ApiProvider { provider } => self
+                .lookup_api_provider_model_for_reasoning(workspace_id, provider, model_id)
+                .await
+                .ok_or(pioneer_tasks::TaskStartReason::ModelNotFound),
             ReasoningModelLookupBackend::CliRuntime {
                 runtime_id,
                 runtime_kind,
@@ -14861,6 +14789,7 @@ impl MessageProcessor {
 
         match model
             .as_ref()
+            .ok()
             .and_then(|model| model.capabilities.reasoning.as_ref())
         {
             Some(reasoning) => {
@@ -14873,7 +14802,7 @@ impl MessageProcessor {
                     "resolved reasoning model capability metadata"
                 );
             }
-            None if model.is_some() => {
+            None if model.is_ok() => {
                 debug!(
                     workspace_id,
                     model_id,
@@ -14900,7 +14829,7 @@ impl MessageProcessor {
         backend: ReasoningModelLookupBackend<'_>,
         model_id: &str,
         effort: Option<&str>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, (pioneer_tasks::TaskStartReason, String)> {
         let Some(effort) = effort.map(str::trim).filter(|effort| !effort.is_empty()) else {
             return Ok(None);
         };
@@ -14915,11 +14844,11 @@ impl MessageProcessor {
             backend_label.as_str(),
             model_id,
             effort,
-            model.as_ref(),
+            model.as_ref().map_err(|reason| *reason),
         )
         .map(Some);
-        let capability_source = reasoning_capability_source_for_model(model.as_ref());
-        let supported_efforts = reasoning_effort_options_for_model(model.as_ref());
+        let capability_source = reasoning_capability_source_for_model(model.as_ref().ok());
+        let supported_efforts = reasoning_effort_options_for_model(model.as_ref().ok());
         match &result {
             Ok(_) => {
                 debug!(
@@ -14932,7 +14861,7 @@ impl MessageProcessor {
                     "accepted reasoning effort selection"
                 );
             }
-            Err(message) => {
+            Err((reason, _)) => {
                 debug!(
                     workspace_id,
                     backend = backend_label.as_str(),
@@ -14940,7 +14869,7 @@ impl MessageProcessor {
                     effort,
                     capability_source,
                     supported_efforts = ?supported_efforts,
-                    error = message.as_str(),
+                    reason = reason.label(),
                     "rejected reasoning effort selection"
                 );
             }
@@ -15003,9 +14932,10 @@ impl MessageProcessor {
         runtime_id: &str,
         runtime_kind: CLIAgentRuntimeKind,
         model_id: &str,
-    ) -> Option<ProviderModelInfo> {
+    ) -> Result<ProviderModelInfo, pioneer_tasks::TaskStartReason> {
+        use pioneer_tasks::TaskStartReason as Reason;
         let runtime_snapshot = match self
-            .cli_selected_model_snapshot(workspace_id, runtime_id, model_id)
+            .cli_selected_model_snapshot_with_reason(workspace_id, runtime_id, model_id)
             .await
         {
             Ok(Some(snapshot)) => snapshot,
@@ -15014,17 +14944,14 @@ impl MessageProcessor {
                     workspace_id,
                     runtime_id, model_id, "CLI runtime readiness is absent for reasoning lookup"
                 );
-                return None;
+                return Err(Reason::ReadinessSnapshotMissing);
             }
-            Err(error) => {
+            Err((reason, _)) => {
                 debug!(
-                    workspace_id,
-                    runtime_id,
-                    model_id,
-                    error = %format!("{error:#}"),
+                    ?reason,
                     "failed to read CLI runtime readiness for reasoning lookup"
                 );
-                return None;
+                return Err(reason);
             }
         };
         if runtime_snapshot.summary.kind != runtime_kind || !runtime_snapshot.summary.enabled {
@@ -15036,7 +14963,11 @@ impl MessageProcessor {
                 model_id,
                 "CLI runtime readiness does not permit reasoning metadata lookup"
             );
-            return None;
+            return Err(if runtime_snapshot.summary.kind != runtime_kind {
+                Reason::RuntimeKindMismatch
+            } else {
+                Reason::RuntimeDisabled
+            });
         }
 
         let Some(model_snapshot) = runtime_snapshot.models else {
@@ -15044,7 +14975,7 @@ impl MessageProcessor {
                 workspace_id,
                 runtime_id, model_id, "Gateway CLI model cache is unavailable for reasoning lookup"
             );
-            return None;
+            return Err(Reason::ModelCatalogMissing);
         };
 
         model_snapshot
@@ -15058,14 +14989,14 @@ impl MessageProcessor {
                     model,
                 )
             })
-            .or_else(|| {
+            .ok_or_else(|| {
                 debug!(
                     workspace_id,
                     runtime_id,
                     model_id,
                     "CLI runtime model list did not contain selected model for reasoning lookup"
                 );
-                None
+                Reason::ModelNotFound
             })
     }
 }
@@ -15181,44 +15112,55 @@ fn resolve_reasoning_effort_for_model(
     backend_label: &str,
     model_id: &str,
     effort: &str,
-    model: Option<&ProviderModelInfo>,
-) -> Result<String, String> {
+    model: Result<&ProviderModelInfo, pioneer_tasks::TaskStartReason>,
+) -> Result<String, (pioneer_tasks::TaskStartReason, String)> {
+    use pioneer_tasks::TaskStartReason as Reason;
     let normalized_effort = normalized_reasoning_effort_for_policy(policy, effort).ok_or_else(|| {
-        format!(
+        (Reason::ReasoningEffortUnrecognized, format!(
             "reasoning effort `{effort}` is not recognized by Pioneer for {backend_label} model `{model_id}`"
-        )
+        ))
     })?;
     let normalized_effort_key = reasoning_effort_comparison_key(normalized_effort.as_str());
-    let Some(model) = model else {
-        return Err(format!(
+    let model = model.map_err(|reason| (reason, format!(
             "reasoning effort `{effort}` cannot be used with {backend_label} model `{model_id}` because model capability metadata is unavailable; capability source: unknown"
-        ));
-    };
+        )))?;
 
     let Some(reasoning) = model.capabilities.reasoning.as_ref() else {
-        return Err(format!(
-            "reasoning effort `{effort}` cannot be used with {backend_label} model `{model_id}` because reasoning capability metadata is missing; capability source: unknown"
+        return Err((
+            Reason::ReasoningMetadataMissing,
+            format!(
+                "reasoning effort `{effort}` cannot be used with {backend_label} model `{model_id}` because reasoning capability metadata is missing; capability source: unknown"
+            ),
         ));
     };
     let capability_source = reasoning_capability_source_label(reasoning.source);
 
     if reasoning.supported == Some(false) {
-        return Err(format!(
-            "reasoning effort `{effort}` is not supported by {backend_label} model `{model_id}`; supported efforts: {}; capability source: {capability_source}",
-            supported_efforts_for_error(reasoning, policy)
+        return Err((
+            Reason::ReasoningUnsupported,
+            format!(
+                "reasoning effort `{effort}` is not supported by {backend_label} model `{model_id}`; supported efforts: {}; capability source: {capability_source}",
+                supported_efforts_for_error(reasoning, policy)
+            ),
         ));
     }
 
     if reasoning.supported.is_none() || reasoning.effort_options.is_empty() {
-        return Err(format!(
-            "reasoning effort `{effort}` cannot be used with {backend_label} model `{model_id}` because supported reasoning efforts are unknown; capability source: {capability_source}"
+        return Err((
+            Reason::ReasoningEffortsUnknown,
+            format!(
+                "reasoning effort `{effort}` cannot be used with {backend_label} model `{model_id}` because supported reasoning efforts are unknown; capability source: {capability_source}"
+            ),
         ));
     }
 
     if reasoning.mandatory == Some(true) && normalized_effort_key == "none" {
-        return Err(format!(
-            "reasoning effort `{effort}` is not supported by {backend_label} model `{model_id}`; supported efforts: {}; capability source: {capability_source}",
-            supported_efforts_for_error(reasoning, policy)
+        return Err((
+            Reason::ReasoningEffortRequired,
+            format!(
+                "reasoning effort `{effort}` is not supported by {backend_label} model `{model_id}`; supported efforts: {}; capability source: {capability_source}",
+                supported_efforts_for_error(reasoning, policy)
+            ),
         ));
     }
 
@@ -15239,9 +15181,12 @@ fn resolve_reasoning_effort_for_model(
             reasoning_effort_comparison_key(supported_effort.as_str()) == normalized_effort_key
         });
     let Some(matched_effort) = matched_effort else {
-        return Err(format!(
-            "reasoning effort `{effort}` is not supported by {backend_label} model `{model_id}`; supported efforts: {}; capability source: {capability_source}",
-            supported_efforts_for_error(reasoning, policy)
+        return Err((
+            Reason::ReasoningEffortUnsupported,
+            format!(
+                "reasoning effort `{effort}` is not supported by {backend_label} model `{model_id}`; supported efforts: {}; capability source: {capability_source}",
+                supported_efforts_for_error(reasoning, policy)
+            ),
         ));
     };
 
@@ -15260,9 +15205,10 @@ fn validate_reasoning_effort_for_model(
         backend_label,
         model_id,
         effort,
-        model,
+        model.ok_or(pioneer_tasks::TaskStartReason::ModelNotFound),
     )
     .map(|_| ())
+    .map_err(|(_, message)| message)
 }
 
 fn effective_cli_runtime_effort(
@@ -15862,6 +15808,126 @@ mod tests {
     }
 
     #[test]
+    fn task_model_lookup_failure_survives_admission_and_scheduler_reporting() {
+        use pioneer_protocol::TaskValue;
+        use pioneer_tasks::{AcpProbeStep, TaskStartFailure, TaskStartReason};
+
+        for (reason, label) in [
+            (
+                TaskStartReason::AcpModelCatalogChanged,
+                "acp_model_catalog_changed",
+            ),
+            (
+                TaskStartReason::AcpRuntimeIdentityChanged,
+                "acp_runtime_identity_changed",
+            ),
+            (
+                TaskStartReason::AcpProbeFailed {
+                    step: AcpProbeStep::NewSession,
+                    rpc_code: Some(-32603),
+                    timed_out: false,
+                },
+                "acp_probe_new_session_failed",
+            ),
+            (
+                TaskStartReason::AcpProbeFailed {
+                    step: AcpProbeStep::SelectModel,
+                    rpc_code: None,
+                    timed_out: true,
+                },
+                "acp_probe_select_model_failed",
+            ),
+        ] {
+            let (reason, message) = resolve_reasoning_effort_for_model(
+                ReasoningEffortValidationPolicy::MetadataDefined,
+                "PRIVATE backend",
+                "PRIVATE model",
+                "medium",
+                Err(reason),
+            )
+            .unwrap_err();
+            assert!(message.contains("PRIVATE"));
+            let ((public, saved), events) =
+                crate::public_error::test_support::capture_events(|| {
+                    let (public, failure) = TurnStartFailure::internal(message)
+                        .with_task_operation("resolve_reasoning_effort")
+                        .with_task_reason(reason)
+                        .into_task_failure();
+                    let mut source = anyhow::Error::new(failure).context("PRIVATE context");
+                    let descriptor = TaskStartFailure::report_for_scheduler(&mut source);
+                    (public, descriptor.task_error(None))
+                });
+            assert_eq!(events.len(), 1);
+            let sentry::protocol::Context::Other(fields) =
+                &events[0].contexts["Rust Tracing Fields"]
+            else {
+                panic!("missing diagnostic");
+            };
+            let Some(TaskValue::Object(details)) = &saved.details else {
+                panic!("missing task details");
+            };
+            assert_eq!(saved.code, "task_cli_admission_unclassified_failed");
+            assert_eq!(
+                details["operation"],
+                TaskValue::from("resolve_reasoning_effort")
+            );
+            assert_eq!(details["reason"], TaskValue::from(label));
+            assert_eq!(
+                details["correlation_id"],
+                TaskValue::from(public.correlation_id.clone())
+            );
+            assert_eq!(fields["operation"], "resolve_reasoning_effort");
+            assert_eq!(fields["reason"], label);
+            assert_eq!(fields["correlation_id"], public.correlation_id.as_str());
+            if let TaskStartReason::AcpProbeFailed {
+                rpc_code,
+                timed_out,
+                ..
+            } = reason
+            {
+                assert_eq!(details["acp_timed_out"], TaskValue::from(timed_out));
+                assert_eq!(
+                    details.get("acp_rpc_code"),
+                    rpc_code.map(TaskValue::from).as_ref()
+                );
+            } else {
+                assert!(!details.contains_key("acp_timed_out"));
+                assert!(!details.contains_key("acp_rpc_code"));
+            }
+            assert!(
+                !serde_json::to_string(&(public, saved, events))
+                    .unwrap()
+                    .contains("PRIVATE")
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_reasoning_effort_is_distinct_from_missing_metadata() {
+        use pioneer_tasks::TaskStartReason;
+        for (model, expected) in [
+            (
+                reasoning_test_model(None),
+                TaskStartReason::ReasoningMetadataMissing,
+            ),
+            (
+                reasoning_test_model(Some(reasoning_capabilities(Some(true), &["high"]))),
+                TaskStartReason::ReasoningEffortUnsupported,
+            ),
+        ] {
+            let (reason, _) = resolve_reasoning_effort_for_model(
+                ReasoningEffortValidationPolicy::MetadataDefined,
+                "CLI runtime",
+                "model",
+                "medium",
+                Ok(&model),
+            )
+            .unwrap_err();
+            assert_eq!(reason, expected);
+        }
+    }
+
+    #[test]
     fn task_expected_causes_are_explicit_and_public_admission_does_not_imply_policy() {
         use crate::public_error::test_support::capture_events;
         use pioneer_tasks::{TaskStartCause, TaskStartReporting};
@@ -16295,7 +16361,7 @@ mod tests {
                     "provider `openai`",
                     model_id,
                     effort,
-                    Some(&model),
+                    Ok(&model),
                 );
                 assert_eq!(
                     accepted.is_ok(),
@@ -16345,7 +16411,7 @@ mod tests {
             "CLI runtime `codex`",
             "gpt-5.6-sol",
             "Ultra",
-            Some(&model),
+            Ok(&model),
         )
         .expect("runtime-defined effort should pass validation");
 
@@ -16357,12 +16423,12 @@ mod tests {
         let model =
             reasoning_test_model(Some(reasoning_capabilities(Some(true), &["low", "ultra"])));
 
-        let error = resolve_reasoning_effort_for_model(
+        let (_, error) = resolve_reasoning_effort_for_model(
             ReasoningEffortValidationPolicy::KnownOnly,
             "provider `openai`",
             "gpt-future",
             "ultra",
-            Some(&model),
+            Ok(&model),
         )
         .expect_err("API providers require an implemented Pioneer effort mapping");
 

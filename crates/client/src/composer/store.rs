@@ -612,10 +612,8 @@ impl ClientCore {
         thread: &str,
         draft: DraftId,
     ) -> Option<(ClientTransition, bool)> {
-        let workspace = self
-            .thread_coordinator_snapshot(composer_target_thread(thread))?
-            .workspace_id
-            .clone();
+        let coordinator = self.thread_coordinator_snapshot(composer_target_thread(thread))?;
+        let workspace = coordinator.workspace_id.clone();
         let snapshot = self
             .thread_capability_snapshot(composer_target_thread(thread))
             .and_then(|p| p.snapshot.clone())
@@ -637,21 +635,33 @@ impl ClientCore {
             .get(thread)
             .filter(|p| p.draft_id() == draft)?
             .clone();
-        if current.authorization_fingerprint() == Some(policy.fingerprint.as_str())
+        // A direct link can mount the composer before the thread metadata arrives.
+        let needs_agent = current.domain().selected_mode == pioneer_protocol::ThreadMode::Message
+            && coordinator
+                .thread()
+                .is_some_and(|t| t.origin_kind == pioneer_protocol::ThreadOriginKind::Pioneer);
+        if !needs_agent
+            && current.authorization_fingerprint() == Some(policy.fingerprint.as_str())
             && current.permission_options == options
         {
             return None;
         }
         let mut next = (*current).clone();
         next.permission_options = options;
+        if needs_agent {
+            next.draft.domain.selected_mode = pioneer_protocol::ThreadMode::Agent;
+            next.draft.domain.reply_target = None;
+            next.draft.domain.selected_mentions.clear();
+        }
         let result = super::reconciliation::reconcile_composer_policy(
             &mut next.draft.domain,
             &mut next.authorization_fingerprint,
             &policy,
         );
-        let selections_changed = result.reasons.iter().any(|r| {
-            r.kind != super::reconciliation::ExecutionDraftReconciliationKind::PolicyGeneration
-        });
+        let selections_changed = needs_agent
+            || result.reasons.iter().any(|r| {
+                r.kind != super::reconciliation::ExecutionDraftReconciliationKind::PolicyGeneration
+            });
         next.reconciliation = Some(result);
         store.policies.insert(thread.into(), policy);
         if next.authorization_fingerprint != current.authorization_fingerprint
@@ -1143,6 +1153,42 @@ impl ClientCore {
             }
             intent => intent,
         };
+        let mut intent = intent;
+        match &mut intent {
+            ComposerIntent::Open {
+                thread_id,
+                defaults,
+            }
+            | ComposerIntent::Domain {
+                thread_id,
+                action: ComposerDomainAction::Reset { defaults },
+                ..
+            } if self.is_pioneer_thread(composer_target_thread(thread_id)) => {
+                if defaults.selected_mode == pioneer_protocol::ThreadMode::Message {
+                    defaults.selected_mode = pioneer_protocol::ThreadMode::Agent;
+                }
+            }
+            ComposerIntent::Domain {
+                thread_id,
+                action:
+                    ComposerDomainAction::SetModeFromUser {
+                        mode: pioneer_protocol::ThreadMode::Message,
+                    }
+                    | ComposerDomainAction::SetReplyTarget { .. }
+                    | ComposerDomainAction::SelectMention { .. },
+                ..
+            } if self.is_pioneer_thread(composer_target_thread(thread_id)) => {
+                return self.reject_intent();
+            }
+            ComposerIntent::Domain {
+                thread_id, action, ..
+            } if matches!(action, ComposerDomainAction::SendSucceeded)
+                && self.is_pioneer_thread(composer_target_thread(thread_id)) =>
+            {
+                *action = ComposerDomainAction::ClearPayload;
+            }
+            _ => {}
+        }
         let authorization_scope = match &intent {
             ComposerIntent::Domain {
                 thread_id,
@@ -2346,6 +2392,36 @@ mod tests {
                     &replacement.identity
                 );
             }
+        }
+    }
+
+    #[test]
+    fn personal_composer_skips_message_mode_and_keeps_ask() {
+        use pioneer_protocol::ThreadMode;
+        let core = ClientCore::new();
+        core.upsert_thread(
+            serde_json::from_value(serde_json::json!({
+                "id":"mine", "workspace_id":"ws", "origin_kind":"pioneer", "name":"Renamed",
+                "preview":"", "mode":"Agent", "model":"model", "model_provider":"provider",
+                "created_at":1, "updated_at":1, "status":"Idle", "turns":[]
+            }))
+            .unwrap(),
+        );
+        let input = open(&core, "mine");
+        assert_eq!(input.domain().selected_mode, ThreadMode::Agent);
+        for mode in [ThreadMode::Chat, ThreadMode::Message] {
+            core.composer_intent(ComposerIntent::Domain {
+                thread_id: "mine".into(),
+                draft_id: input.draft_id(),
+                action: ComposerDomainAction::SetModeFromUser { mode },
+            });
+            assert_eq!(
+                core.composer_snapshot("mine")
+                    .unwrap()
+                    .domain()
+                    .selected_mode,
+                ThreadMode::Chat
+            );
         }
     }
 

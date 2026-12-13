@@ -87,6 +87,9 @@ hmac.workspace = true
 # Confidential stateless read cursors must not disclose filtered candidate IDs.
 ring = "0.17.14"
 image.workspace = true
+dicebear-core = "=11.2.0"
+dicebear-styles = { version = "=11.2.0", features = ["gaze"] }
+resvg = { version = "0.49", default-features = false }
 fs4.workspace = true
 transcribe-rs.workspace = true
 once_cell = "1.21"

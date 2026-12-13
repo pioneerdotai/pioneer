@@ -1089,6 +1089,22 @@ impl MessageProcessor {
         runtime_id: &str,
         model_id: &str,
     ) -> anyhow::Result<Option<CliRuntimeProbeSnapshot>> {
+        self.cli_selected_model_snapshot_with_reason(workspace_id, runtime_id, model_id)
+            .await
+            .map_err(|(_, error)| error)
+    }
+
+    /// Discovery callers keep their original error. Task admission also needs a
+    /// stable reason that can be persisted without exposing the source text.
+    pub(super) async fn cli_selected_model_snapshot_with_reason(
+        &self,
+        workspace_id: &str,
+        runtime_id: &str,
+        model_id: &str,
+    ) -> Result<Option<CliRuntimeProbeSnapshot>, (pioneer_tasks::TaskStartReason, anyhow::Error)>
+    {
+        use pioneer_tasks::TaskStartReason as Reason;
+
         // A nonempty effort list can come from the JSON catalog. Only a
         // model-specific ACP probe confirms which levels this runtime accepts.
         let needs_probe = |snapshot: &CliRuntimeProbeSnapshot| {
@@ -1105,77 +1121,106 @@ impl MessageProcessor {
         };
         let snapshot = self
             .cli_runtime_probe_snapshot(workspace_id, runtime_id)
-            .await?;
+            .await
+            .map_err(|error| (Reason::ReadinessReadFailed, error))?;
         if !snapshot.as_ref().is_some_and(&needs_probe) {
             return Ok(snapshot);
         }
 
         let instance = self
-            .load_cli_runtime_instances()?
+            .load_cli_runtime_instances()
+            .map_err(|error| (Reason::AcpConfigUnavailable, error))?
             .into_iter()
             .find(|instance| {
                 instance.id == runtime_id
                     && instance.enabled
                     && instance.kind == pioneer_config::GatewayCliAgentRuntimeKindConfig::Acp
             })
-            .ok_or_else(|| anyhow::anyhow!("ACP runtime configuration changed"))?;
+            .ok_or_else(|| {
+                (
+                    Reason::AcpConfigChanged,
+                    anyhow::anyhow!("ACP runtime configuration changed"),
+                )
+            })?;
         // A bounded pool also serializes selection on the same native profile.
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hasher = DefaultHasher::new();
         pioneer_protocol::AcpAgent::from_executable(&instance.binary_path).hash(&mut hasher);
-        crate::cli_runtime::config::selected_cli_profile_path(&instance)?
-            .canonicalize()?
+        crate::cli_runtime::config::selected_cli_profile_path(&instance)
+            .map_err(|error| (Reason::AcpProfileUnavailable, error))?
+            .canonicalize()
+            .map_err(|error| (Reason::AcpProfileUnavailable, anyhow::Error::from(error)))?
             .hash(&mut hasher);
         let locks = &self.provider_readiness.acp_model_probe_locks;
         let _guard = locks[hasher.finish() as usize % locks.len()].lock().await;
         let generation = self.provider_readiness.cli_generation(workspace_id).await;
         let snapshot = self
             .cli_runtime_probe_snapshot(workspace_id, runtime_id)
-            .await?;
+            .await
+            .map_err(|error| (Reason::ReadinessReadFailed, error))?;
         let Some(mut snapshot) = snapshot else {
             return Ok(None);
         };
         if !needs_probe(&snapshot) {
             return Ok(Some(snapshot));
         }
-        let before = snapshot
-            .models
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing ACP model catalog"))?;
+        let before = snapshot.models.as_ref().ok_or_else(|| {
+            (
+                Reason::ModelCatalogMissing,
+                anyhow::anyhow!("missing ACP model catalog"),
+            )
+        })?;
         let proxy = self
             .prepare_cli_runtime_proxy_url(workspace_id, runtime_id)
-            .await?;
-        let fingerprint = cli_model_source_fingerprint(&instance, proxy.as_deref())?;
-        anyhow::ensure!(
-            before.source_fingerprint.as_deref() == Some(fingerprint.as_str()),
-            "ACP model source changed"
-        );
+            .await
+            .map_err(|error| (Reason::AcpProxyUnavailable, error))?;
+        let fingerprint = cli_model_source_fingerprint(&instance, proxy.as_deref())
+            .map_err(|error| (Reason::AcpModelSourceUnavailable, error))?;
+        if before.source_fingerprint.as_deref() != Some(fingerprint.as_str()) {
+            return Err((
+                Reason::AcpModelSourceChanged,
+                anyhow::anyhow!("ACP model source changed"),
+            ));
+        }
         let probe = crate::cli_runtime::acp_provider::probe_model(
             &instance,
             &crate::cli_runtime::config::proxy_env(proxy.as_deref()),
             Some(model_id),
         )
         .await;
-        if let Some(error) = probe.error_message() {
-            tracing::debug!(runtime_id, model_id, %error, "ACP model settings lookup failed");
-            anyhow::bail!("ACP model settings are unavailable");
+        if let Some(reason) = probe.failure_reason() {
+            tracing::debug!(?reason, "ACP model settings lookup failed");
+            return Err((
+                reason,
+                anyhow::anyhow!("ACP model settings are unavailable"),
+            ));
         }
-        anyhow::ensure!(
-            snapshot.summary.version == probe.version && before.account == probe.account,
-            "ACP runtime identity changed during discovery"
-        );
+        if snapshot.summary.version != probe.version || before.account != probe.account {
+            return Err((
+                Reason::AcpRuntimeIdentityChanged,
+                anyhow::anyhow!("ACP runtime identity changed during discovery"),
+            ));
+        }
         let selected = probe
             .models
             .into_iter()
             .find(|model| model.id == model_id)
-            .ok_or_else(|| anyhow::anyhow!("ACP model is no longer available"))?;
+            .ok_or_else(|| {
+                (
+                    Reason::AcpModelRemoved,
+                    anyhow::anyhow!("ACP model is no longer available"),
+                )
+            })?;
         let generations = self.provider_readiness.cli_generations.read().await;
-        anyhow::ensure!(
-            generations
-                .get(workspace_id)
-                .is_some_and(|state| state.accepts(generation, runtime_id)),
-            "ACP runtime changed during discovery"
-        );
+        if !generations
+            .get(workspace_id)
+            .is_some_and(|state| state.accepts(generation, runtime_id))
+        {
+            return Err((
+                Reason::AcpRuntimeChanged,
+                anyhow::anyhow!("ACP runtime changed during discovery"),
+            ));
+        }
         let mut snapshots = self.provider_readiness.cli_snapshots.write().await;
         let catalog = snapshots
             .get_mut(workspace_id)
@@ -1185,13 +1230,23 @@ impl MessageProcessor {
                     && s.source_fingerprint == before.source_fingerprint
                     && s.account == before.account
             })
-            .ok_or_else(|| anyhow::anyhow!("ACP model catalog changed during discovery"))?;
+            .ok_or_else(|| {
+                (
+                    Reason::AcpModelCatalogChanged,
+                    anyhow::anyhow!("ACP model catalog changed during discovery"),
+                )
+            })?;
         let model = catalog
             .result
             .models
             .iter_mut()
             .find(|m| m.id == model_id)
-            .ok_or_else(|| anyhow::anyhow!("ACP model is no longer available"))?;
+            .ok_or_else(|| {
+                (
+                    Reason::AcpModelRemoved,
+                    anyhow::anyhow!("ACP model is no longer available"),
+                )
+            })?;
         model.effort_options = selected.effort_options;
         catalog.resolved_acp_models.insert(model_id.to_owned());
         snapshot.models = Some(catalog.clone());

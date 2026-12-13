@@ -27,6 +27,7 @@ pub(crate) struct ThreadAccessFacts {
     pub(crate) resource_class: ThreadResourceClass,
     pub(crate) thread_member: bool,
     pub(crate) thread_creator: bool,
+    pub(crate) is_pioneer: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -590,6 +591,27 @@ impl AuthorizationService {
         action: ResourceAction,
         access: ResolvedResourceAccess,
     ) -> AuthorizationDecision {
+        // A personal conversation and its derived resources belong exclusively
+        // to its creator, including when the caller has administrative access.
+        let thread = match access {
+            ResolvedResourceAccess::Thread(facts) | ResolvedResourceAccess::Turn(facts) => {
+                Some(facts)
+            }
+            ResolvedResourceAccess::Artifact { thread, .. } => thread,
+            ResolvedResourceAccess::Task { root_thread, .. } => root_thread,
+            _ => None,
+        };
+        if let Some(facts) = thread.filter(|facts| facts.is_pioneer) {
+            if !facts.thread_creator {
+                return deny_not_found(DenyReason::MissingAuthoritativeResource);
+            }
+            if matches!(
+                action,
+                ResourceAction::ThreadParticipantsManage | ResourceAction::ThreadMove
+            ) {
+                return deny_forbidden(DenyReason::ManagementDenied);
+            }
+        }
         match action_gate {
             ActionGateDecision::AllowAbsolute => AuthorizationDecision::AllowAbsolute,
             ActionGateDecision::Deny { reason, disclosure } => AuthorizationDecision::Deny {
@@ -1271,6 +1293,36 @@ mod tests {
     }
 
     #[test]
+    fn absolute_access_does_not_disclose_another_users_personal_thread() {
+        let policy = AuthorizationService::new();
+        let allowed = |action, thread_creator| {
+            policy
+                .authorize_resource(
+                    &ActionGateDecision::AllowAbsolute,
+                    action,
+                    ResolvedResourceAccess::Thread(ThreadAccessFacts {
+                        workspace: WorkspaceAccessFacts {
+                            workspace_active: true,
+                            workspace_member: false,
+                        },
+                        thread_creator,
+                        thread_member: false,
+                        is_pioneer: true,
+                        resource_class: ThreadResourceClass::Root,
+                        access_class: ThreadAccessClass::Private,
+                    }),
+                )
+                .is_allowed()
+        };
+        assert!(!allowed(ResourceAction::ThreadRead, false));
+        assert!(!allowed(ResourceAction::AgentTurnStart, false));
+        assert!(allowed(ResourceAction::ThreadManage, true));
+        assert!(allowed(ResourceAction::AgentTurnStart, true));
+        assert!(!allowed(ResourceAction::ThreadMove, true));
+        assert!(!allowed(ResourceAction::ThreadParticipantsManage, true));
+    }
+
+    #[test]
     fn superuser_is_absolute_without_memberships_but_requires_a_valid_shape() {
         let service = AuthorizationService::new();
 
@@ -1506,6 +1558,7 @@ mod tests {
                         workspace,
                         access_class: ThreadAccessClass::Workspace,
                         resource_class: ThreadResourceClass::Root,
+                        is_pioneer: false,
                         thread_member: false,
                         thread_creator: false,
                     }),
@@ -1520,6 +1573,7 @@ mod tests {
                     workspace,
                     access_class: ThreadAccessClass::Private,
                     resource_class: ThreadResourceClass::Root,
+                    is_pioneer: false,
                     thread_member: false,
                     thread_creator: false,
                 }),
@@ -1537,6 +1591,7 @@ mod tests {
                     workspace,
                     access_class: ThreadAccessClass::Internal,
                     resource_class: ThreadResourceClass::Root,
+                    is_pioneer: false,
                     thread_member: true,
                     thread_creator: true,
                 }),
@@ -1560,6 +1615,7 @@ mod tests {
             workspace,
             access_class: ThreadAccessClass::Private,
             resource_class: ThreadResourceClass::Root,
+            is_pioneer: false,
             thread_member: true,
             thread_creator: false,
         };

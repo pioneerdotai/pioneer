@@ -105,9 +105,11 @@ impl RowPresentation {
                 format!("{} · @{}", author.display_name, author.nickname)
             }
         });
-        let reply_target = presentation.and_then(|presentation| {
-            composer_reply_target_from_visible_message(presentation, raw_text)
-        });
+        let reply_target = presentation
+            .filter(|_| !self.personal)
+            .and_then(|presentation| {
+                composer_reply_target_from_visible_message(presentation, raw_text)
+            });
         let context_reply_target = reply_target.clone();
         let context_editable_message = editable_message.clone();
         let context_deletable_message = deletable_message.clone();

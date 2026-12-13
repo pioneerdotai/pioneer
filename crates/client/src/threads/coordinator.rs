@@ -5,6 +5,8 @@ use pioneer_protocol::{Thread, Turn};
 
 pub struct ThreadCoordinator {
     pub workspace_id: String,
+    // Subscription metadata, independent of later ThreadUpdated snapshots.
+    pub root_thread_id: Option<String>,
     pub conversation: Conversation,
     pub resume: ThreadResumeCoordinator,
     pub history_loaded: bool,
@@ -26,6 +28,7 @@ impl ThreadCoordinator {
     pub(crate) fn snapshot_copy(&self) -> Self {
         Self {
             workspace_id: self.workspace_id.clone(),
+            root_thread_id: self.root_thread_id.clone(),
             conversation: self.conversation.snapshot_copy(),
             resume: self.resume.clone(),
             history_loaded: self.history_loaded,
@@ -42,6 +45,7 @@ impl ThreadCoordinator {
 
         Self {
             workspace_id,
+            root_thread_id: None,
             last_known_turn: thread.turns.last().cloned(),
             thread_state: ThreadState::Ready(thread),
             conversation,
@@ -54,6 +58,7 @@ impl ThreadCoordinator {
     pub fn pending(thread_id: &str, workspace_id: &str) -> Self {
         Self {
             workspace_id: workspace_id.to_owned(),
+            root_thread_id: None,
             thread_state: ThreadState::Pending,
             last_known_turn: None,
             conversation: Conversation::new(thread_id),
@@ -87,6 +92,11 @@ impl ThreadCoordinator {
             ThreadState::Pending => None,
             ThreadState::Ready(thread) => Some(thread),
         }
+    }
+
+    pub fn is_pioneer_thread(&self) -> bool {
+        self.thread()
+            .is_some_and(|t| t.origin_kind == pioneer_protocol::ThreadOriginKind::Pioneer)
     }
 
     pub(crate) fn last_known_turn(&self) -> Option<&Turn> {

@@ -10,6 +10,127 @@ use pioneer_protocol::{
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
 
 #[tokio::test]
+async fn personal_threads_are_unique_private_and_keep_their_name() {
+    pioneer_postgres_test::with_database(async |test_database| {
+        let fixture = membership_fixture(test_database.connection()).await;
+        let store = crate::CrudStore::new(fixture.database.clone());
+        let workspaces = [
+            fixture.red_workspace_id.clone(),
+            fixture.blue_workspace_id.clone(),
+        ];
+        let member = &fixture.member_id;
+        let admin = &fixture.superuser_id;
+        let grant = |id: &str| NewWorkspaceMembership {
+            gateway_id: fixture.gateway_id.clone(),
+            principal_id: member.clone(),
+            workspace_id: id.to_owned(),
+            granted_by: PersistedActorRef::Principal(admin.clone()),
+            now: chrono::Utc::now().fixed_offset(),
+        };
+        for id in &workspaces {
+            let tx = fixture.database.begin().await?;
+            super::grant_workspace_with_pioneer(&tx, &grant(id)).await?;
+            tx.commit().await?;
+        }
+        let ensure =
+            || store.ensure_pioneer_threads(&workspaces, admin, None, ("model", "provider"));
+        let (first, second) = tokio::join!(ensure(), ensure());
+        first?;
+        second?;
+        for workspace in &workspaces {
+            let all = store.list_threads_for_workspace(workspace, 20).await?;
+            let admin_rows = all
+                .iter()
+                .filter(|t| t.origin_kind == ThreadOriginKind::Pioneer)
+                .collect::<Vec<_>>();
+            assert_eq!(admin_rows.len(), 1);
+            let mine = store
+                .list_accessible_threads_for_principal(member, workspace, 20)
+                .await?;
+            let personal = mine
+                .iter()
+                .filter(|t| t.origin_kind == ThreadOriginKind::Pioneer)
+                .collect::<Vec<_>>();
+            assert_eq!(personal.len(), 1);
+            let thread = personal[0];
+            assert_ne!(thread.id, admin_rows[0].id);
+            assert_eq!(thread.visibility, Some(ThreadVisibility::Private));
+            assert_eq!(thread.mode, ThreadMode::Agent);
+            assert_eq!(thread.name.as_deref(), Some("Pioneer"));
+            assert!(thread.turns.is_empty());
+            assert!(
+                store
+                    .update_user_thread_management(
+                        workspace,
+                        &thread.id,
+                        Some(member),
+                        None,
+                        Some(PersistedThreadAccessClass::Workspace),
+                        None
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(
+                store
+                    .update_user_thread_management(
+                        workspace,
+                        &thread.id,
+                        Some(member),
+                        None,
+                        None,
+                        Some(true)
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(
+                store
+                    .move_thread_to_folder(workspace, &thread.id, None)
+                    .await
+                    .is_err()
+            );
+            store
+                .update_user_thread_management(
+                    workspace,
+                    &thread.id,
+                    Some(member),
+                    Some("Mine"),
+                    None,
+                    None,
+                )
+                .await?
+                .expect("renamed");
+            store
+                .ensure_pioneer_threads(&workspaces, member, Some(&fixture.gateway_id), ("", ""))
+                .await?;
+            let tx = fixture.database.begin().await?;
+            delete_workspace_membership(&tx, &fixture.gateway_id, member, workspace).await?;
+            assert!(
+                find_thread_membership(&tx, &thread.id, member)
+                    .await?
+                    .is_none()
+            );
+            super::grant_workspace_with_pioneer(&tx, &grant(workspace)).await?;
+            assert!(
+                find_thread_membership(&tx, &thread.id, member)
+                    .await?
+                    .is_some()
+            );
+            tx.commit().await?;
+            let renamed = store
+                .get_thread_model(&thread.id)
+                .await?
+                .expect("same thread");
+            assert_eq!(renamed.name.as_deref(), Some("Mine"));
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn member_thread_creation_is_private_and_rolls_back_without_parent_membership() {
     pioneer_postgres_test::with_database(async |test_database| {
         let fixture = membership_fixture(test_database.connection()).await;

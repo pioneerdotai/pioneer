@@ -43,6 +43,8 @@ pub enum ThreadOriginKind {
     User,
     TaskRun,
     System,
+    // Gateway-provisioned personal thread. Only its owner can access it.
+    Pioneer,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,7 +71,7 @@ impl ThreadOriginKind {
     /// execution behavior independently from visibility or lineage.
     pub const fn composer_execution_mode(self) -> ThreadComposerExecutionMode {
         match self {
-            Self::Collaborative => ThreadComposerExecutionMode::DetachedTask,
+            Self::Collaborative | Self::Pioneer => ThreadComposerExecutionMode::DetachedTask,
             Self::DirectMessage | Self::User | Self::TaskRun | Self::System => {
                 ThreadComposerExecutionMode::ForegroundTurn
             }
@@ -141,6 +143,9 @@ impl SandboxPolicy {
 pub struct ThreadStartResponse {
     pub thread: Thread,
     pub sandbox: SandboxPolicy,
+    /// Authorized collaboration root for a child thread, regardless of depth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_thread_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq, Default)]
@@ -213,7 +218,16 @@ pub struct ThreadParticipantsChangedNotification {
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
+pub struct PioneerAvatar {
+    pub static_revision: String,
+    pub animated_revision: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
 pub struct ThreadTreeResponse {
+    /// Authenticated viewer's immutable Pioneer images in this workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pioneer_avatar: Option<PioneerAvatar>,
     /// Authorized visible threads with at least one Starting or Running TaskRun.
     #[serde(default)]
     pub running_task_thread_ids: Vec<String>,
@@ -725,6 +739,10 @@ mod tests {
             ThreadOriginKind::Collaborative.composer_execution_mode(),
             ThreadComposerExecutionMode::DetachedTask
         );
+        assert_eq!(
+            ThreadOriginKind::Pioneer.composer_execution_mode(),
+            ThreadComposerExecutionMode::DetachedTask
+        );
         for kind in [
             ThreadOriginKind::DirectMessage,
             ThreadOriginKind::TaskRun,
@@ -751,6 +769,7 @@ mod tests {
         assert!(decoded.running_task_thread_ids.is_empty());
 
         let encoded = serde_json::to_value(ThreadTreeResponse {
+            pioneer_avatar: None,
             running_task_thread_ids: Vec::new(),
             workspace_id: "ws_123".to_owned(),
             threads: Vec::new(),

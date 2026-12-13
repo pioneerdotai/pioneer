@@ -316,6 +316,7 @@ pub async fn thread_activity_candidates<C: ConnectionTrait>(
     use sea_orm::sea_query::Alias;
 
     let mut query = visible_workspace_threads(workspace_id, principal_id)
+        .filter(thread::Column::OriginKind.ne("pioneer"))
         .select_only()
         .column(thread::Column::Id)
         .expr_as(
@@ -349,7 +350,21 @@ pub fn ordered_visible_workspace_threads(
 ) -> Select<thread::Entity> {
     let query = match principal_id {
         Some(principal_id) => visible_workspace_threads(workspace_id, Some(principal_id)),
+        // Only the singleton Superuser uses the unscoped directory.
         None => thread::Entity::find()
+            .filter(
+                Condition::any()
+                    .add(thread::Column::OriginKind.ne("pioneer"))
+                    .add(
+                        thread::Column::CreatedByActorId.in_subquery(
+                            Query::select()
+                                .column(gateway_principal::Column::Id)
+                                .from(gateway_principal::Entity)
+                                .and_where(gateway_principal::Column::Kind.eq("superuser"))
+                                .to_owned(),
+                        ),
+                    ),
+            )
             .filter(thread::Column::WorkspaceId.eq(workspace_id))
             .filter(thread::Column::SidebarVisibility.eq("visible")),
     };
@@ -824,8 +839,13 @@ pub async fn insert_thread_membership(
     validate_scope_id("thread", input.thread_id.as_str())?;
     validate_member_principal(db, &input.gateway_id, &input.principal_id).await?;
     validate_actor(db, &input.gateway_id, &input.added_by).await?;
-    validate_private_thread_scope(db, input.workspace_id.as_str(), input.thread_id.as_str())
-        .await?;
+    validate_private_thread_scope(
+        db,
+        input.workspace_id.as_str(),
+        input.thread_id.as_str(),
+        Some(&input.principal_id),
+    )
+    .await?;
     if workspace_grant(&input.principal_id, input.workspace_id.as_str())
         .lock_shared()
         .one(db)
@@ -882,7 +902,7 @@ pub async fn delete_thread_membership(
     validate_scope_id("workspace", workspace_id)?;
     validate_scope_id("thread", thread_id)?;
     validate_persisted_member_principal(db, gateway_id, principal_id).await?;
-    validate_private_thread_scope(db, workspace_id, thread_id).await?;
+    validate_private_thread_scope(db, workspace_id, thread_id, None).await?;
     if find_workspace_membership(db, principal_id, workspace_id)
         .await?
         .is_none()
@@ -963,6 +983,7 @@ pub async fn authorize_private_participant_scope<C: ConnectionTrait>(
         return Ok(None);
     };
     if model.workspace_id != workspace_id
+        || model.origin_kind == "pioneer"
         || model.sidebar_visibility != "visible"
         || persisted_thread_access_class_from_db(model.access_class.as_str())?
             != PersistedThreadAccessClass::Private
@@ -1111,6 +1132,7 @@ async fn validate_private_thread_scope<C: ConnectionTrait>(
     db: &C,
     workspace_id: &str,
     thread_id: &str,
+    adding: Option<&PrincipalId>,
 ) -> Result<()> {
     let model = thread::Entity::find_by_id(thread_id.to_owned())
         .filter(thread::Column::WorkspaceId.eq(workspace_id.to_owned()))
@@ -1119,6 +1141,11 @@ async fn validate_private_thread_scope<C: ConnectionTrait>(
         .await
         .context("failed to validate membership thread scope")?
         .context("membership thread does not belong to the requested workspace")?;
+    if model.origin_kind == "pioneer"
+        && !adding.is_some_and(|id| model.created_by_actor_id.as_deref() == Some(id.as_str()))
+    {
+        bail!("personal thread membership is immutable");
+    }
     if persisted_thread_access_class_from_db(model.access_class.as_str())?
         != PersistedThreadAccessClass::Private
     {

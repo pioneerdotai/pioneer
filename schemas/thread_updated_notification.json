@@ -534,7 +534,8 @@
           "type": "string",
           "enum": [
             "task_run",
-            "system"
+            "system",
+            "pioneer"
           ]
         },
         {

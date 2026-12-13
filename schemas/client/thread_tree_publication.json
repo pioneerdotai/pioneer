@@ -197,6 +197,21 @@
         }
       ]
     },
+    "PioneerAvatar": {
+      "type": "object",
+      "properties": {
+        "animated_revision": {
+          "type": "string"
+        },
+        "static_revision": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "static_revision",
+        "animated_revision"
+      ]
+    },
     "PrincipalId": {
       "type": "string",
       "maxLength": 21,
@@ -743,7 +758,8 @@
           "type": "string",
           "enum": [
             "task_run",
-            "system"
+            "system",
+            "pioneer"
           ]
         },
         {
@@ -885,6 +901,16 @@
           "additionalProperties": {
             "$ref": "#/$defs/ThreadFolder"
           }
+        },
+        "pioneer_avatar": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PioneerAvatar"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "placements_by_thread_id": {
           "type": "object",

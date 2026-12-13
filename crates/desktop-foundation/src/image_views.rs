@@ -78,6 +78,23 @@ impl ImageViews {
     pub fn new() -> Self {
         Self::default()
     }
+    /// Retain both revisions across selection changes. Only the mounted
+    /// animation advances, and its still image covers loading or decode failure.
+    pub fn animated_pair(still: &ImageReference, animated: &ImageReference, cx: &mut App) -> Self {
+        let mut images = Self::new();
+        images.reconcile([still.clone(), animated.clone()], cx);
+        if still != animated
+            && let Some(still_view) = images.view(still)
+            && let Some(animated_view) = images.view(animated)
+        {
+            animated_view.update(cx, |view, _| view.still = Some(still_view.clone()));
+        }
+        images
+    }
+    fn view(&self, image: &ImageReference) -> Option<&Entity<ImageView>> {
+        self.views
+            .get(&image_identity_key(&image.path, &image.revision))
+    }
     pub fn placeholder(mut self, path: impl Into<SharedString>) -> Self {
         self.placeholder_path = Some(path.into());
         self
@@ -101,6 +118,7 @@ impl ImageViews {
                     let changed = cx.observe(&state, |_, _, cx| cx.notify());
                     ImageView {
                         state,
+                        still: None,
                         placeholder_path: self.placeholder_path.clone(),
                         _changed: changed,
                     }
@@ -110,17 +128,15 @@ impl ImageViews {
         }
     }
     pub fn element(&self, icon: Option<&ImageReference>) -> Div {
-        div().size_4().flex_none().map(|surface| {
-            match icon.and_then(|icon| {
-                self.views
-                    .get(&image_identity_key(&icon.path, &icon.revision))
-            }) {
+        div()
+            .size_4()
+            .flex_none()
+            .map(|surface| match icon.and_then(|icon| self.view(icon)) {
                 Some(view) => surface.child(view.clone()),
                 None => surface.when_some(self.placeholder_path.clone(), |surface, path| {
                     surface.child(Icon::default().path(path).size_full().opacity(0.8))
                 }),
-            }
-        })
+            })
     }
 }
 
@@ -241,12 +257,26 @@ impl ImageViewState {
 
 struct ImageView {
     state: Entity<ImageViewState>,
+    still: Option<Entity<ImageView>>,
     placeholder_path: Option<SharedString>,
     _changed: Subscription,
 }
 impl Render for ImageView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let source = self.state.read(cx).source();
+        if let Some(still) = &self.still {
+            if !cx.reduce_motion()
+                && let Some(path) = source
+                && let Some(Ok(frames)) =
+                    window.use_asset::<ImgResourceLoader>(&Resource::Path(path.into()), cx)
+            {
+                return img(frames)
+                    .id("animated-image")
+                    .size_full()
+                    .into_any_element();
+            }
+            return still.clone().into_any_element();
+        }
         ImageSurface::new()
             .size_full()
             .when_some(self.placeholder_path.clone(), |image, path| {
@@ -254,5 +284,6 @@ impl Render for ImageView {
             })
             .text_color(cx.theme().foreground)
             .when_some(source, |image, path| image.source(path))
+            .into_any_element()
     }
 }

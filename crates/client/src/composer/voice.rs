@@ -926,6 +926,7 @@ mod tests {
             assert_eq!(request["params"]["workspace_id"], self.0.workspace_id);
             response
                 .send(Ok(serde_json::to_value(ThreadStartResponse {
+                    root_thread_id: None,
                     thread: self.0.clone(),
                     sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
                 })

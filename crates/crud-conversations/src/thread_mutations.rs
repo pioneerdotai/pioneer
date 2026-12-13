@@ -88,7 +88,9 @@ pub async fn upsert_agent_thread_with_creator<C: ConnectionTrait>(
                     == Some(pioneer_protocol::ThreadVisibility::Workspace)
                 && !matches!(
                     thread_model.origin_kind,
-                    ThreadOriginKind::TaskRun | ThreadOriginKind::System
+                    ThreadOriginKind::TaskRun
+                        | ThreadOriginKind::System
+                        | ThreadOriginKind::Pioneer
                 ) => {}
         _ => anyhow::bail!("agent-created thread has an inconsistent access projection"),
     }
@@ -140,6 +142,14 @@ pub async fn insert_user_thread_with_creator<C: ConnectionTrait>(
         anyhow::bail!("internal origin or visibility is not valid for a user thread");
     }
 
+    if thread_model.origin_kind == ThreadOriginKind::Pioneer {
+        anyhow::ensure!(
+            access_class == PersistedThreadAccessClass::Private
+                && matches!(creator, PersistedActorRef::Principal(_))
+                && thread_model.mode != pioneer_protocol::ThreadMode::Message,
+            "personal threads require a private owner and an agent mode"
+        );
+    }
     let (created_by_actor_kind, created_by_actor_id) = actor_ref_to_db(creator);
     let preview_author_json = prepare_preview_author_json(thread_model.preview_author.as_ref())?;
     anyhow::ensure!(
@@ -414,6 +424,9 @@ pub async fn update_user_thread_management(
         }
     }
 
+    if model.origin_kind == "pioneer" && (access_class.is_some() || archived.is_some()) {
+        anyhow::bail!("only the name of a personal thread can be changed");
+    }
     let current_name = model.name.clone();
     let current_status = model.status.clone();
     // Metadata timestamps can be ahead of this operation. Access begins at

@@ -59,6 +59,7 @@ mod package_delivery;
 pub(crate) mod packages;
 mod patch_history_handlers;
 mod permission_handlers;
+mod pioneer_avatar;
 mod projection_work;
 mod provider_handlers;
 mod provider_readiness;

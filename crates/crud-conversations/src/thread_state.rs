@@ -28,6 +28,24 @@ pub async fn lock_thread_creation(tx: &DatabaseTransaction, thread_id: &str) -> 
     Ok(())
 }
 
+/// The partial unique index also serves this read-only bootstrap fast path.
+pub async fn pioneer_threads<C: ConnectionTrait>(
+    db: &C,
+    owner: &PrincipalId,
+    workspaces: &[String],
+) -> Result<Vec<(String, String)>> {
+    Ok(thread::Entity::find()
+        .select_only()
+        .columns([thread::Column::WorkspaceId, thread::Column::Id])
+        .filter(thread::Column::OriginKind.eq("pioneer"))
+        .filter(thread::Column::CreatedByActorKind.eq("principal"))
+        .filter(thread::Column::CreatedByActorId.eq(owner.as_str()))
+        .filter(thread::Column::WorkspaceId.is_in(workspaces.iter().cloned()))
+        .into_tuple::<(String, String)>()
+        .all(db)
+        .await?)
+}
+
 pub async fn find_thread_read_cursor<C: ConnectionTrait>(
     db: &C,
     principal_id: &PrincipalId,
@@ -110,6 +128,7 @@ pub async fn update_automatic_thread_name<C: ConnectionTrait>(
         .col_expr(Field::Name, Expr::val(name))
         .col_expr(Field::UpdatedAt, Expr::val(updated_at))
         .filter(Field::Id.eq(thread_id))
+        .filter(Field::OriginKind.ne("pioneer"))
         .filter(
             Condition::any()
                 .add(Field::Name.is_null())

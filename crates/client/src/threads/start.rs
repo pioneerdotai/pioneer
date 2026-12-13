@@ -381,6 +381,7 @@ mod tests {
 
     fn thread_start_response(thread: Thread) -> ThreadStartResponse {
         ThreadStartResponse {
+            root_thread_id: None,
             thread,
             sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
         }

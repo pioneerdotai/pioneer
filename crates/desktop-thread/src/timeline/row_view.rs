@@ -43,6 +43,7 @@ pub(crate) struct RowPresentation {
         Option<PathBuf>,
     )>,
     file_opener: String,
+    pub(super) personal: bool,
     task_child: bool,
     pub(super) pending_request_views:
         HashMap<(String, String), Entity<crate::approvals::PendingRequestView>>,
@@ -194,6 +195,7 @@ impl RowPresentation {
             artifact_policy,
             artifact_paths,
             file_opener: screen.active_thread_file_opener(cx),
+            personal: screen.client.is_pioneer_thread(&screen.thread_id),
             task_child: screen.active_task_thread_navigation().is_some(),
             pending_request_views: screen.pending_request_views.iter().filter(|((thread,id),_)| thread == &screen.thread_id && matches!(slot.snapshot().value(), TimelineRenderRow::PendingRequest(row) if &row.request.request_id == id)).map(|(id,view)|(id.clone(),view.clone())).collect(),
             task_review_views: screen.task_review_views.iter().filter(|((thread,id),_)| thread == &screen.thread_id && slot.snapshot().content().and_then(|c|c.tool.as_ref()).and_then(|t|t.task_review.as_ref()).is_some_and(|review| review.items.iter().any(|item| &item.candidate_id == id))).map(|(id,view)|(id.clone(),view.clone())).collect(),
@@ -1564,6 +1566,37 @@ mod tests {
                 .is_none()
         );
     }
+    // GPUI Kit registers component state by window ID for the lifetime of Root.
+    // Replacing Root drops that registration, so swap only the content beneath it.
+    struct MeasurementHost(AnyView);
+    impl Render for MeasurementHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.clone()
+        }
+    }
+    fn measurement_window<V: Render>(
+        cx: &mut TestAppContext,
+        build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+    ) -> (Entity<MeasurementHost>, &mut VisualTestContext) {
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let view = build(window, cx);
+            Root::new(cx.new(|_| MeasurementHost(view.into())), window, cx)
+        });
+        let host = root.read_with(cx, |root, _| {
+            root.view().clone().downcast::<MeasurementHost>().unwrap()
+        });
+        (host, cx)
+    }
+    fn show_view<V: Render>(
+        host: &Entity<MeasurementHost>,
+        view: Entity<V>,
+        cx: &mut VisualTestContext,
+    ) {
+        host.update(cx, |host, cx| {
+            host.0 = view.into();
+            cx.notify();
+        });
+    }
     struct RowHost {
         row: Entity<TimelineRowView>,
         width: Pixels,
@@ -1598,29 +1631,28 @@ mod tests {
             .size_full()
         }
     }
-    fn measure(element: AnyElement, width: Pixels, cx: &mut VisualTestContext) -> Size<Pixels> {
-        measure_space(element, AvailableSpace::Definite(width), cx)
+    fn measure(
+        host: &Entity<MeasurementHost>,
+        element: AnyElement,
+        width: Pixels,
+        cx: &mut VisualTestContext,
+    ) -> Size<Pixels> {
+        measure_space(host, element, AvailableSpace::Definite(width), cx)
     }
     fn measure_space(
+        host: &Entity<MeasurementHost>,
         element: AnyElement,
         width: AvailableSpace,
         cx: &mut VisualTestContext,
     ) -> Size<Pixels> {
         let result = std::rc::Rc::new(std::cell::Cell::new(Size::default()));
-        cx.update(|window, cx| {
-            window.replace_root(cx, |window, cx| {
-                Root::new(
-                    cx.new(|_| MeasurementProbe {
-                        element: std::rc::Rc::new(std::cell::RefCell::new(Some(element))),
-                        width,
-                        result: result.clone(),
-                    }),
-                    window,
-                    cx,
-                )
-            });
-            window.draw(cx).clear(cx);
+        let probe = cx.new(|_| MeasurementProbe {
+            element: std::rc::Rc::new(std::cell::RefCell::new(Some(element))),
+            width,
+            result: result.clone(),
         });
+        show_view(host, probe, cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.run_until_parked();
         result.get()
     }
@@ -1628,7 +1660,7 @@ mod tests {
     fn elapsed_uses_intrinsic_width_and_keeps_long_labels_on_one_line(cx: &mut TestAppContext) {
         use super::super::running_indicator::{ElapsedPlacement, RunningElapsedView};
         cx.update(gpui_kit::init);
-        let (_, cx) = cx.add_window_view(|window, cx| Root::new(cx.new(|_| Empty), window, cx));
+        let (host, cx) = measurement_window(cx, |_, cx| cx.new(|_| Empty));
         for placement in [
             ElapsedPlacement::Inline,
             ElapsedPlacement::Running { show_dino: true },
@@ -1644,6 +1676,7 @@ mod tests {
             // Use the same header container for both measurements, including
             // the running label's existing bottom margin.
             let intrinsic = measure_space(
+                &host,
                 gpui_kit::component::h_flex()
                     .child(elapsed.clone())
                     .into_any_element(),
@@ -1655,6 +1688,7 @@ mod tests {
                 "long elapsed must grow to fit its text: {intrinsic:?}"
             );
             let narrow = measure(
+                &host,
                 gpui_kit::component::h_flex()
                     .child(elapsed.clone())
                     .into_any_element(),
@@ -2190,19 +2224,15 @@ mod tests {
         install_thread_timeline(&client, "a", "message");
         publish_work(&client, 1, false);
         let (registrar, deliver) = binding_router(client.clone());
-        let (root, cx) = cx.add_window_view(|window, cx| {
-            Root::new(
-                ThreadView::new(
-                    ThreadViewConfig::new(
-                        client.clone(),
-                        "a".into(),
-                        registrar,
-                        Arc::new(ThreadPorts),
-                        Arc::new(ThreadPorts),
-                        Arc::new(ThreadPorts),
-                    ),
-                    window,
-                    cx,
+        let (host, cx) = measurement_window(cx, |window, cx| {
+            ThreadView::new(
+                ThreadViewConfig::new(
+                    client.clone(),
+                    "a".into(),
+                    registrar,
+                    Arc::new(ThreadPorts),
+                    Arc::new(ThreadPorts),
+                    Arc::new(ThreadPorts),
                 ),
                 window,
                 cx,
@@ -2214,8 +2244,8 @@ mod tests {
             cx.update(|window, cx| window.draw(cx).clear(cx));
             cx.run_until_parked();
         }
-        let thread = root.read_with(cx, |root, _| {
-            root.view().clone().downcast::<ThreadView>().unwrap()
+        let thread = host.read_with(cx, |host, _| {
+            host.0.clone().downcast::<ThreadView>().unwrap()
         });
         let timeline = thread.read_with(cx, |view, _| view.timeline_for_test());
         let slots = timeline.read_with(cx, |view, _| view.row_registry.slots());
@@ -2234,36 +2264,29 @@ mod tests {
                 input.key.expanded = true;
                 input.body = None;
                 let (_, body_width, body) = cx.update(|_, cx| input.body_measurement(cx).unwrap());
-                let height = measure(body, body_width, cx).height;
+                let height = measure(&host, body, body_width, cx).height;
                 assert!(
                     height > px(0.),
                     "nonempty body must reserve height: {:?}",
                     input.snapshot.id()
                 );
                 let natural_element = cx.update(|_, cx| input.render(cx));
-                let natural = measure(natural_element, width, cx);
+                let natural = measure(&host, natural_element, width, cx);
                 row.update(cx, |view, cx| view.synchronize(input, Some(height), cx));
                 let retained_input = row.read_with(cx, |view, _| view.presentation.clone());
                 let retained_element = cx.update(|_, cx| retained_input.render(cx));
-                let retained = measure(retained_element, width, cx);
+                let retained = measure(&host, retained_element, width, cx);
                 assert!(
                     (natural.height - retained.height).abs() < px(1.),
                     "at {width:?}: natural {natural:?}, retained {retained:?}"
                 );
                 assert_eq!(natural.width, retained.width);
                 row.update(cx, |view, cx| view.set_visible(true, cx));
-                cx.update(|window, cx| {
-                    window.replace_root(cx, |window, cx| {
-                        Root::new(
-                            cx.new(|_| RowHost {
-                                row: row.clone(),
-                                width,
-                            }),
-                            window,
-                            cx,
-                        )
-                    });
+                let row_host = cx.new(|_| RowHost {
+                    row: row.clone(),
+                    width,
                 });
+                show_view(&host, row_host, cx);
                 cx.run_until_parked();
                 cx.update(|window, cx| window.draw(cx).clear(cx));
                 cx.run_until_parked();

@@ -558,6 +558,11 @@ fn gateway_completion_executor_scheduler_admission_reports_once_and_keeps_correl
         _ => panic!("fields"),
     };
     assert_eq!(fields["correlation_id"], json!(correlation));
+    assert_eq!(fields["operation"], json!("prepare_mcp_and_skills"));
+    assert_eq!(
+        details["operation"],
+        TaskValue::from("prepare_mcp_and_skills")
+    );
     assert!(!fields.contains_key("run_id"));
     assert!(!serde_json::to_string(fields).unwrap().contains(&run_id));
 }
@@ -591,6 +596,10 @@ fn gateway_history_lock_keeps_sqlstate_context_and_one_safe_event() {
             TaskValue::from("55P03".to_owned())
         );
         if stage != "history_preparation" {
+            assert_eq!(
+                details["operation"],
+                TaskValue::from("load_runtime_readiness")
+            );
             let TaskValue::String(correlation) = &details["correlation_id"] else {
                 panic!("completion correlation must be retained")
             };
@@ -1899,6 +1908,10 @@ async fn assert_persisted_late_cli_failure(
         panic!("details")
     };
     assert_eq!(details["stage"], TaskValue::from("cli_preparation"));
+    assert_eq!(
+        details["operation"],
+        TaskValue::from("revalidate_accepted_history")
+    );
     assert_eq!(details["cause"], TaskValue::from("storage"));
     assert_eq!(
         details["postgres_sqlstate"],

@@ -17,6 +17,17 @@
         "$ref": "#/$defs/ThreadFolder"
       }
     },
+    "pioneer_avatar": {
+      "description": "Authenticated viewer's immutable Pioneer images in this workspace.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PioneerAvatar"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "placements": {
       "type": "array",
       "default": [],
@@ -199,6 +210,21 @@
             "kind"
           ]
         }
+      ]
+    },
+    "PioneerAvatar": {
+      "type": "object",
+      "properties": {
+        "animated_revision": {
+          "type": "string"
+        },
+        "static_revision": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "static_revision",
+        "animated_revision"
       ]
     },
     "PrincipalId": {
@@ -655,7 +681,8 @@
           "type": "string",
           "enum": [
             "task_run",
-            "system"
+            "system",
+            "pioneer"
           ]
         },
         {

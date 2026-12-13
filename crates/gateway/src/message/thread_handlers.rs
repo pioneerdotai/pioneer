@@ -383,7 +383,7 @@ impl MessageProcessor {
         let workspace_id = authorization.workspace_id().to_owned();
         let runtime_subscribe_stage =
             trace.stage(pioneer_observability::GatewayOperationStage::ThreadOpenRuntimeSubscribe);
-        let outcome = match self
+        let mut outcome = match self
             .thread_manager
             .thread_start_seeded_authenticated(
                 connection_id,
@@ -417,6 +417,10 @@ impl MessageProcessor {
                 return;
             }
         };
+        let root = authorization.collaboration_root_thread_id();
+        if root != authorization.thread_id() {
+            outcome.response.root_thread_id = Some(root.to_owned());
+        }
         let connection_workspace_stage = trace
             .stage(pioneer_observability::GatewayOperationStage::ThreadOpenConnectionWorkspaceSet);
         self.session_manager
@@ -894,7 +898,11 @@ impl MessageProcessor {
                 }
             };
 
+        let pioneer_avatar = self
+            .pioneer_avatar(&request_context.principal().principal_id, &workspace_id)
+            .await;
         let response_payload = ThreadTreeResponse {
+            pioneer_avatar,
             running_task_thread_ids,
             workspace_id,
             threads,

@@ -10,6 +10,8 @@ const THREAD_TREE_ROOT_FOLDER_KEY: &str = "__root__";
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadTreeSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pioneer_avatar: Option<pioneer_protocol::PioneerAvatar>,
     pub workspace_id: String,
     #[serde(default)]
     pub thread_sections: super::thread_sections::ThreadSections,
@@ -27,6 +29,20 @@ pub struct ThreadTreeSnapshot {
     pub child_folder_ids_by_parent_id: HashMap<String, Vec<String>>,
     pub thread_ids_by_folder_id: HashMap<String, Vec<String>>,
     pub agents_doc_summaries_by_folder_key: HashMap<String, ThreadAgentsDocSummary>,
+}
+
+impl ThreadTreeSnapshot {
+    pub fn is_pioneer_thread(&self, id: &str) -> bool {
+        self.threads_by_id
+            .get(id)
+            .is_some_and(|thread| thread.origin_kind == pioneer_protocol::ThreadOriginKind::Pioneer)
+    }
+
+    pub fn pioneer_thread(&self) -> Option<&Thread> {
+        self.threads_by_id
+            .values()
+            .find(|thread| thread.origin_kind == pioneer_protocol::ThreadOriginKind::Pioneer)
+    }
 }
 
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
@@ -65,7 +81,7 @@ pub fn thread_tree_snapshot_from_reduction(
             .then_with(|| lhs.id.cmp(&rhs.id))
     });
 
-    thread_tree_snapshot_from_parts(
+    let mut snapshot = thread_tree_snapshot_from_parts(
         workspace_id,
         threads,
         reduction.running_task_thread_ids,
@@ -73,7 +89,9 @@ pub fn thread_tree_snapshot_from_reduction(
         folders,
         placements,
         agents_docs,
-    )
+    );
+    snapshot.pioneer_avatar = reduction.pioneer_avatar;
+    snapshot
 }
 
 pub fn thread_tree_snapshot_from_parts(
@@ -130,7 +148,13 @@ pub fn thread_tree_snapshot_from_parts(
     unread.retain(|summary| threads_by_id.contains_key(summary.thread_id.as_str()));
     unread.sort_by(|lhs, rhs| lhs.thread_id.cmp(&rhs.thread_id));
 
-    let mut sorted_thread_ids = threads_by_id.keys().cloned().collect::<Vec<_>>();
+    // Retain Pioneer in the directory for selection, updates and rename,
+    // but never insert its dedicated shortcut into a folder or the root list.
+    let mut sorted_thread_ids = threads_by_id
+        .values()
+        .filter(|thread| thread.origin_kind != pioneer_protocol::ThreadOriginKind::Pioneer)
+        .map(|thread| thread.id.clone())
+        .collect::<Vec<_>>();
     sorted_thread_ids.sort_by(|lhs, rhs| {
         let lhs_updated = threads_by_id
             .get(lhs.as_str())
@@ -195,6 +219,7 @@ pub fn thread_tree_snapshot_from_parts(
         .collect();
 
     ThreadTreeSnapshot {
+        pioneer_avatar: None,
         thread_sections: Default::default(),
         running_task_thread_ids,
         running_task_folder_ids,
@@ -371,8 +396,33 @@ mod tests {
     }
 
     #[test]
+    fn pioneer_root_lookup_uses_workspace_and_origin_even_after_rename() {
+        let mut pioneer = thread("root", "ws", 1);
+        pioneer.origin_kind = ThreadOriginKind::Pioneer;
+        pioneer.name = Some("Renamed".into());
+        let mut regular = thread("regular", "ws", 2);
+        regular.name = Some("Pioneer".into());
+        let mut foreign = thread("foreign", "another", 3);
+        foreign.origin_kind = ThreadOriginKind::Pioneer;
+        let tree = thread_tree_snapshot_from_parts(
+            "ws".into(),
+            vec![pioneer, regular, foreign],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        );
+        assert!(tree.is_pioneer_thread("root"));
+        assert!(!tree.is_pioneer_thread("regular"));
+        assert!(!tree.is_pioneer_thread("foreign"));
+        assert!(!tree.is_pioneer_thread("missing"));
+    }
+
+    #[test]
     fn thread_tree_snapshot_filters_existing_draft_thread() {
         let reduction = ThreadTreeRefreshSuccessReduction {
+            pioneer_avatar: None,
             running_task_thread_ids: Vec::new(),
             workspace_id: "workspace_a".to_owned(),
             threads: vec![
@@ -414,6 +464,7 @@ mod tests {
     #[test]
     fn thread_tree_snapshot_keeps_unread_only_for_visible_authoritative_threads() {
         let reduction = ThreadTreeRefreshSuccessReduction {
+            pioneer_avatar: None,
             running_task_thread_ids: Vec::new(),
             workspace_id: "workspace_a".to_owned(),
             threads: vec![

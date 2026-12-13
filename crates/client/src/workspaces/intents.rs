@@ -1,4 +1,5 @@
 //! Workspace commands share one domain owner across pointer, keyboard and FFI callers.
+use super::directory::InitialThread;
 use crate::{core::ClientCore, threads::tree};
 use serde::{Deserialize, Serialize};
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
@@ -174,8 +175,10 @@ impl ClientCore {
             if let super::commands::WorkspaceCreateResult::Created { reduction } =
                 self.create_and_select_workspace(name)?
             {
-                let workspace = reduction.switch_workspace_id;
-                self.load_selected_workspace_directory(&workspace);
+                self.load_selected_workspace_directory(
+                    &reduction.switch_workspace_id,
+                    InitialThread::Pioneer,
+                );
             }
             return Ok(());
         }
@@ -195,7 +198,7 @@ impl ClientCore {
         anyhow::ensure!(!self.is_stopped(), "Workspace capability is closed");
         if let WorkspaceIntent::SelectWorkspace { workspace_id } = intent {
             self.switch_workspace(workspace_id.clone())?;
-            self.load_selected_workspace_directory(&workspace_id);
+            self.load_selected_workspace_directory(&workspace_id, InitialThread::Restore);
             return Ok(());
         }
         let connection = self.gateway_http_generation();

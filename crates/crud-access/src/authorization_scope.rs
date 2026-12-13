@@ -31,6 +31,7 @@ pub struct ThreadAuthorizationScope {
     pub workspace_is_active: bool,
     pub access_class: PersistedThreadAccessClass,
     pub creator_principal_id: Option<PrincipalId>,
+    pub is_pioneer: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,6 +127,7 @@ pub async fn resolve_thread_authorization_scope<C: ConnectionTrait>(
             thread::Column::AccessClass,
             thread::Column::CreatedByActorKind,
             thread::Column::CreatedByActorId,
+            thread::Column::OriginKind,
         ])
         .join(
             JoinType::InnerJoin,
@@ -144,9 +146,18 @@ pub async fn resolve_thread_authorization_scope<C: ConnectionTrait>(
         access_class,
         created_by_kind,
         created_by_id,
+        origin,
         workspace_is_active,
     )) = query
-        .into_tuple::<(String, String, String, Option<String>, Option<String>, bool)>()
+        .into_tuple::<(
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            bool,
+        )>()
         .one(db)
         .await
         .context("failed to resolve thread authorization scope")?
@@ -171,6 +182,7 @@ pub async fn resolve_thread_authorization_scope<C: ConnectionTrait>(
         workspace_is_active,
         access_class,
         creator_principal_id,
+        is_pioneer: origin == "pioneer",
     }))
 }
 
@@ -215,9 +227,17 @@ pub async fn load_internal_thread_authorization_facts<C: ConnectionTrait>(
                 thread::Column::AccessClass,
                 thread::Column::CreatedByActorKind,
                 thread::Column::CreatedByActorId,
+                thread::Column::OriginKind,
             ])
             .filter(thread::Column::Id.is_in(thread_ids.iter().cloned()))
-            .into_tuple::<(String, String, String, Option<String>, Option<String>)>()
+            .into_tuple::<(
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                String,
+            )>()
             .all(db)
             .await?;
         let workspace_ids = rows.iter().map(|r| r.1.clone()).collect::<BTreeSet<_>>();
@@ -263,7 +283,7 @@ pub async fn load_internal_thread_authorization_facts<C: ConnectionTrait>(
             .map(|l| (l.child_thread_id.clone(), l))
             .collect::<HashMap<_, _>>();
         let mut scopes = HashMap::new();
-        for (id, workspace_id, access, kind, actor) in rows {
+        for (id, workspace_id, access, kind, actor, origin) in rows {
             let Some(active) = workspaces.get(&workspace_id) else {
                 continue;
             };
@@ -282,6 +302,7 @@ pub async fn load_internal_thread_authorization_facts<C: ConnectionTrait>(
                     thread_id: id,
                     workspace_is_active: *active,
                     access_class,
+                    is_pioneer: origin == "pioneer",
                     creator_principal_id,
                 },
             );
@@ -1111,6 +1132,7 @@ async fn list_running_task_scopes_for_ids<C: ConnectionTrait>(
                     thread_id,
                     workspace_is_active,
                     access_class: persisted_thread_access_class_from_db(&row.access_class)?,
+                    is_pioneer: row.origin_kind == "pioneer",
                     creator_principal_id,
                 }),
                 initiating_principal_id,
@@ -1142,10 +1164,19 @@ pub async fn principal_current_thread_access_kind<C: ConnectionTrait>(
     }
 
     match principal.kind {
-        pioneer_protocol::PrincipalKind::Superuser => Ok(principal
-            .role_key
-            .is_none()
-            .then_some(pioneer_protocol::PrincipalKind::Superuser)),
+        pioneer_protocol::PrincipalKind::Superuser => {
+            if principal.role_key.is_some() {
+                return Ok(None);
+            }
+            let scope =
+                resolve_thread_authorization_scope(transaction, thread_id, Some(workspace_id))
+                    .await?;
+            Ok(scope
+                .filter(|scope| {
+                    !scope.is_pioneer || scope.creator_principal_id.as_ref() == Some(principal_id)
+                })
+                .map(|_| pioneer_protocol::PrincipalKind::Superuser))
+        }
         pioneer_protocol::PrincipalKind::User => {
             let role = principal
                 .role_key

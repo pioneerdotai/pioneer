@@ -210,6 +210,7 @@ async fn start(store: &HistoryFixture, thread: &Thread, turn: &Turn, text: &str)
     let actor = match thread.origin_kind {
         ThreadOriginKind::TaskRun | ThreadOriginKind::System => PersistedActorRef::System,
         ThreadOriginKind::Collaborative
+        | ThreadOriginKind::Pioneer
         | ThreadOriginKind::DirectMessage
         | ThreadOriginKind::User => PersistedActorRef::Principal(
             PrincipalId::new(TEST_PRINCIPAL_ID).expect("test principal id should be valid"),
