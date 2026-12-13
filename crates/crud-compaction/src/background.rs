@@ -419,6 +419,7 @@ pub async fn root_for_history_execution<C: ConnectionTrait>(
         .and_where(Expr::col((H, thread::Column::OriginKind)).is_in([
             "user",
             "collaborative",
+            "pioneer",
             "direct_message",
         ]))
         .and_where(no_child_lineage(Expr::col((H, thread::Column::Id))))

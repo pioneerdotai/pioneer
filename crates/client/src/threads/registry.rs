@@ -58,6 +58,7 @@ pub struct ThreadDomainSnapshot {
 
 fn same_coordinator_content(left: &ThreadCoordinator, right: &ThreadCoordinator) -> bool {
     left.workspace_id == right.workspace_id
+        && left.root_thread_id == right.root_thread_id
         && left.thread() == right.thread()
         && left.last_known_turn() == right.last_known_turn()
         && left
@@ -126,6 +127,7 @@ impl Serialize for ThreadDomainSnapshot {
         #[derive(Serialize)]
         struct Source<'a> {
             thread_id: &'a str,
+            root_thread_id: Option<&'a str>,
             draft_thread_id: Option<&'a str>,
             domain_revision: u64,
             timeline_revision: u64,
@@ -158,6 +160,7 @@ impl Serialize for ThreadDomainSnapshot {
             });
         Source {
             thread_id: &self.thread_id,
+            root_thread_id: self.coordinator.root_thread_id.as_deref(),
             draft_thread_id: self.draft_thread_id.as_deref(),
             domain_revision: self.revision,
             timeline_revision: self.timeline_revision,
@@ -2261,6 +2264,21 @@ impl ClientCore {
 }
 
 impl ClientCore {
+    pub fn is_pioneer_thread(&self, id: &str) -> bool {
+        let registry = self
+            .thread_registry
+            .lock()
+            .expect("thread registry poisoned");
+        if let Some(thread) = registry.directory.threads.get(id) {
+            return thread.origin_kind == pioneer_protocol::ThreadOriginKind::Pioneer;
+        }
+        registry
+            .stores
+            .get(id)
+            .and_then(|s| s.snapshot.as_ref())
+            .is_some_and(|s| s.coordinator.is_pioneer_thread())
+    }
+
     pub fn thread_coordinator_snapshot(&self, id: &str) -> Option<Arc<ThreadCoordinator>> {
         let registry = self
             .thread_registry
@@ -6360,6 +6378,7 @@ mod tests {
                 tx: crate::rpc::JsonRpcResponseSender,
             ) -> Result<(), String> {
                 tx.send(Ok(serde_json::to_value(ThreadStartResponse {
+                    root_thread_id: None,
                     thread: thread("visible", "workspace"),
                     sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
                 })
@@ -7488,6 +7507,7 @@ mod tests {
         response
             .send(Ok(serde_json::to_value(
                 pioneer_protocol::ThreadStartResponse {
+                    root_thread_id: None,
                     thread: thread("c", "ws"),
                     sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
                 },
@@ -8975,6 +8995,7 @@ mod tests {
         }
         response
             .send(Ok(serde_json::to_value(ThreadStartResponse {
+                root_thread_id: None,
                 thread: thread(&id, "ws"),
                 sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
             })
@@ -10628,6 +10649,7 @@ mod tests {
                     }
                     response
                         .send(Ok(serde_json::to_value(ThreadStartResponse {
+                            root_thread_id: None,
                             thread: snapshot,
                             sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
                         })
@@ -10890,6 +10912,7 @@ mod tests {
                     }
                     response
                         .send(Ok(serde_json::to_value(ThreadStartResponse {
+                            root_thread_id: None,
                             thread: self.snapshot.clone(),
                             sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
                         })
@@ -13925,6 +13948,7 @@ mod tests {
                 serde_json::from_value(request["params"].clone()).unwrap();
             response
                 .send(Ok(serde_json::to_value(ThreadStartResponse {
+                    root_thread_id: None,
                     thread: thread(&params.thread_id, &params.workspace_id),
                     sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
                 })
@@ -13958,6 +13982,7 @@ mod tests {
                 );
                 response
                     .send(Ok(serde_json::to_value(ThreadStartResponse {
+                        root_thread_id: None,
                         thread,
                         sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
                     })
@@ -15357,6 +15382,7 @@ mod tests {
             ));
             response
                 .send(Ok(serde_json::to_value(ThreadStartResponse {
+                    root_thread_id: None,
                     thread: self.0.clone(),
                     sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
                 })
@@ -15467,6 +15493,7 @@ mod tests {
     fn subscription_reply(response: &crate::rpc::JsonRpcResponseSender) {
         response
             .send(Ok(serde_json::to_value(ThreadStartResponse {
+                root_thread_id: None,
                 thread: thread("a", "ws"),
                 sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
             })
@@ -15492,6 +15519,45 @@ mod tests {
     > {
         let core = core.clone();
         std::thread::spawn(move || core.wait_thread_subscription(&request, false, &budget))
+    }
+
+    #[test]
+    fn direct_child_open_keeps_the_authorized_root_across_metadata_updates() {
+        let (core, transport, responses, _requests) = shared_subscription_core();
+        let open = {
+            let core = core.clone();
+            std::thread::spawn(move || core.open_thread_by_id("leaf"))
+        };
+        let mut leaf = thread("leaf", "ws");
+        leaf.origin_kind = ThreadOriginKind::TaskRun;
+        leaf.sidebar_visibility = ThreadSidebarVisibility::Hidden;
+        let response = responses.recv_timeout(Duration::from_secs(2)).unwrap();
+        response
+            .send(Ok(serde_json::to_value(ThreadStartResponse {
+                thread: leaf.clone(),
+                sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
+                root_thread_id: Some("root".into()),
+            })
+            .unwrap()))
+            .unwrap();
+        open.join().unwrap().unwrap();
+
+        // Neither the root nor any intermediate parent was opened.
+        assert_eq!(transport.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(core.navigation_snapshot().lineage().is_empty());
+        leaf.name = Some("Renamed child".into());
+        leaf.updated_at += 1;
+        core.upsert_thread(leaf);
+        let snapshot = core.thread_snapshot("leaf").unwrap();
+        assert_eq!(
+            snapshot.coordinator().root_thread_id.as_deref(),
+            Some("root")
+        );
+        assert_eq!(
+            serde_json::to_value(snapshot.as_ref()).unwrap()["root_thread_id"],
+            "root"
+        );
+        assert!(!core.is_pioneer_thread("leaf"));
     }
 
     #[test]
@@ -15580,6 +15646,7 @@ mod tests {
         );
         response
             .send(Ok(serde_json::to_value(ThreadStartResponse {
+                root_thread_id: None,
                 thread: stale,
                 sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
             })
@@ -15850,6 +15917,7 @@ mod tests {
         assert!(responses.try_recv().is_err());
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(Ok(serde_json::to_value(ThreadStartResponse {
+            root_thread_id: None,
             thread: thread("a", "ws"),
             sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
         })
@@ -15991,6 +16059,7 @@ mod tests {
                     replacement.preview = "replacement".into();
                     core.upsert_thread(replacement);
                     let _ = response.send(Ok(serde_json::to_value(ThreadStartResponse {
+                        root_thread_id: None,
                         thread: thread("a", "ws"),
                         sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
                     })
@@ -16212,6 +16281,7 @@ mod tests {
         assert!(first.join().unwrap().is_err());
         b_response
             .send(Ok(serde_json::to_value(ThreadStartResponse {
+                root_thread_id: None,
                 thread: thread("b", "ws"),
                 sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
             })
@@ -16262,6 +16332,7 @@ mod tests {
         let latest = responses.recv_timeout(Duration::from_secs(2)).unwrap();
         latest
             .send(Ok(serde_json::to_value(ThreadStartResponse {
+                root_thread_id: None,
                 thread: thread("b", "ws"),
                 sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
             })
@@ -16751,6 +16822,7 @@ mod tests {
             );
             let current = responses.recv_timeout(Duration::from_secs(2)).unwrap();
             let _ = old.send(Ok(serde_json::to_value(ThreadStartResponse {
+                root_thread_id: None,
                 thread: thread("a", "ws"),
                 sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
             })
@@ -21318,6 +21390,7 @@ impl ClientCore {
                 .turns
                 .iter()
                 .any(|turn| turn.turn_kind == pioneer_protocol::TurnKind::Conversation);
+            store.coordinator.root_thread_id = response.root_thread_id;
             store.reconcile_subscription_snapshot(flight.baseline.take().as_ref(), response.thread);
             // The snapshot and all captured LIVE state share this one registry
             // commit. No independently locking ClientCore helper runs here.

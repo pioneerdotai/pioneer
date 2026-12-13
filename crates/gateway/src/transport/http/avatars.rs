@@ -99,14 +99,25 @@ pub(super) async fn agent_avatar_route(
         .request_id()
         .cloned()
         .expect("native HTTP authentication always assigns a request ID");
-    let content = system_agent_avatar(path.avatar_revision.as_str()).ok_or_else(|| {
+    let revision = path.avatar_revision.as_str();
+    let generated;
+    let (content, media_type) = if let Some(content) = system_agent_avatar(revision) {
+        (content, ProfileAvatarMediaType::Png)
+    } else if let Some(bytes) = state
+        .message_processor
+        .pioneer_avatar_bytes(&context.principal().principal_id, revision)
+        .await
+    {
+        generated = bytes;
+        (generated.as_slice(), ProfileAvatarMediaType::Webp)
+    } else {
         record_avatar_hidden(&request_id, "invalid_revision");
-        HttpError::not_found(request_id.clone())
-    })?;
+        return Err(HttpError::not_found(request_id));
+    };
 
     avatar_representation_response(
         content,
-        ProfileAvatarMediaType::Png,
+        media_type,
         path.avatar_revision.as_str(),
         method,
         &headers,

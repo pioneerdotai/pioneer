@@ -3859,6 +3859,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "dicebear-core"
+version = "11.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "262b31dcdc5a6ee41be3c3f0a4524352b35f53990b7040a604c8e099adf5faec"
+dependencies = [
+ "dicebear-schema",
+ "indexmap 2.15.0",
+ "jsonschema 0.46.10",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "dicebear-schema"
+version = "3.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72d304656becdcefe1fbbc2bb583e7cdabb6e6fca56c4365caec2d7b2b2e8a90"
+
+[[package]]
+name = "dicebear-styles"
+version = "11.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b03377d50af7d9ca8cdcdcf409d18713d2a06bd85680d35d8a49b3ddc77684bb"
+
+[[package]]
 name = "diff"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8193,6 +8219,8 @@ dependencies = [
  "percent-encoding",
  "referencing 0.46.10",
  "regex",
+ "reqwest 0.13.5",
+ "rustls",
  "serde",
  "serde_json",
  "unicode-general-category",
@@ -12963,6 +12991,8 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "cua-driver-sdk",
+ "dicebear-core",
+ "dicebear-styles",
  "flate2",
  "fs4",
  "futures-util",
@@ -13023,6 +13053,7 @@ dependencies = [
  "process-wrap 10.0.2",
  "rand 0.10.5",
  "reqwest 0.13.5",
+ "resvg",
  "ring",
  "same-file",
  "schemars 1.2.3",

@@ -460,10 +460,11 @@ pub use task_actor::{
     migrate_task_derived_child_launch_grant_json_to_current,
 };
 pub use thread::{
-    SandboxMode, SandboxPolicy, Thread, ThreadClosedNotification, ThreadComposerExecutionMode,
-    ThreadFolder, ThreadFolderCreateParams, ThreadFolderCreateResponse, ThreadFolderDeleteParams,
-    ThreadFolderDeleteResponse, ThreadFolderMoveParams, ThreadFolderMoveResponse, ThreadGetParams,
-    ThreadGetResponse, ThreadHistoryEvent, ThreadHistoryEventPayload, ThreadMode, ThreadMoveParams,
+    PioneerAvatar, SandboxMode, SandboxPolicy, Thread, ThreadClosedNotification,
+    ThreadComposerExecutionMode, ThreadFolder, ThreadFolderCreateParams,
+    ThreadFolderCreateResponse, ThreadFolderDeleteParams, ThreadFolderDeleteResponse,
+    ThreadFolderMoveParams, ThreadFolderMoveResponse, ThreadGetParams, ThreadGetResponse,
+    ThreadHistoryEvent, ThreadHistoryEventPayload, ThreadMode, ThreadMoveParams,
     ThreadMoveResponse, ThreadOriginKind, ThreadParticipantChangeKind,
     ThreadParticipantMutationParams, ThreadParticipantSummary,
     ThreadParticipantsChangedNotification, ThreadParticipantsListParams,

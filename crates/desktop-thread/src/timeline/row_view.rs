@@ -43,6 +43,7 @@ pub(crate) struct RowPresentation {
         Option<PathBuf>,
     )>,
     file_opener: String,
+    pub(super) personal: bool,
     task_child: bool,
     pub(super) pending_request_views:
         HashMap<(String, String), Entity<crate::approvals::PendingRequestView>>,
@@ -194,6 +195,7 @@ impl RowPresentation {
             artifact_policy,
             artifact_paths,
             file_opener: screen.active_thread_file_opener(cx),
+            personal: screen.client.is_pioneer_thread(&screen.thread_id),
             task_child: screen.active_task_thread_navigation().is_some(),
             pending_request_views: screen.pending_request_views.iter().filter(|((thread,id),_)| thread == &screen.thread_id && matches!(slot.snapshot().value(), TimelineRenderRow::PendingRequest(row) if &row.request.request_id == id)).map(|(id,view)|(id.clone(),view.clone())).collect(),
             task_review_views: screen.task_review_views.iter().filter(|((thread,id),_)| thread == &screen.thread_id && slot.snapshot().content().and_then(|c|c.tool.as_ref()).and_then(|t|t.task_review.as_ref()).is_some_and(|review| review.items.iter().any(|item| &item.candidate_id == id))).map(|(id,view)|(id.clone(),view.clone())).collect(),

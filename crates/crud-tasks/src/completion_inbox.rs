@@ -215,16 +215,28 @@ fn access_condition(access: &TaskCompletionInboxAccess<'_>, unread: bool) -> Con
                 thread::Column::InboxWorkspaceAfterSequence,
             ))));
     }
-    Condition::any().add(Expr::val(access.absolute)).add(
-        Condition::all()
-            .add(Expr::col((S::Workspace, workspace::Column::IsActive)).eq(true))
-            .add(Expr::exists(workspace_member))
-            .add(
+    Condition::any()
+        .add(
+            Condition::all().add(Expr::val(access.absolute)).add(
                 Condition::any()
-                    .add(public)
-                    .add(Expr::exists(thread_member)),
+                    .add(Expr::col((S::Thread, thread::Column::Id)).is_null())
+                    .add(Expr::col((S::Thread, thread::Column::OriginKind)).ne("pioneer"))
+                    .add(
+                        Expr::col((S::Thread, thread::Column::CreatedByActorId))
+                            .eq(access.principal_id),
+                    ),
             ),
-    )
+        )
+        .add(
+            Condition::all()
+                .add(Expr::col((S::Workspace, workspace::Column::IsActive)).eq(true))
+                .add(Expr::exists(workspace_member))
+                .add(
+                    Condition::any()
+                        .add(public)
+                        .add(Expr::exists(thread_member)),
+                ),
+        )
 }
 
 fn read_at(access: &TaskCompletionInboxAccess<'_>) -> Expr {

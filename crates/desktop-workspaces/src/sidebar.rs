@@ -10,6 +10,7 @@ pub(super) use pioneer_client::{
 };
 use pioneer_client::{
     core::{ClientCore, ClientScope},
+    images::ImageReference,
     navigation::{ClientNavigationState, SemanticDestination},
     workspaces::{
         ThreadAgentsDocSummary, ThreadFolder, ThreadPlacement, Workspace,
@@ -70,6 +71,8 @@ pub(super) struct ThreadSidebarView {
     tree_registration: Option<ClientBindingRegistration>,
     composer_registration: Option<ClientBindingRegistration>,
     pub input: Option<Arc<ThreadTreePublication>>,
+    pub pioneer_icons: Option<(ImageReference, ImageReference)>,
+    pub pioneer_images: pioneer_desktop_foundation::ImageViews,
     pub catalog: Arc<WorkspaceCatalogPublication>,
     navigation: Arc<ClientNavigationState>,
     pub thread_tree_state: Entity<TreeState>,
@@ -185,6 +188,8 @@ impl ThreadSidebarView {
             tree_registration: None,
             composer_registration: None,
             input: None,
+            pioneer_icons: None,
+            pioneer_images: Default::default(),
             catalog,
             navigation,
             thread_tree_state,
@@ -394,6 +399,26 @@ impl ThreadSidebarView {
             .navigation
             .workspace_id()
             .and_then(|workspace| self.client.workspace_tree(workspace));
+        let icons = self
+            .input
+            .as_ref()
+            .and_then(|input| input.snapshot().pioneer_avatar.as_ref())
+            .map(|avatar| {
+                (
+                    ImageReference::agent_avatar(&avatar.static_revision),
+                    ImageReference::agent_avatar(&avatar.animated_revision),
+                )
+            });
+        let icon_changed = icons != self.pioneer_icons;
+        if icon_changed {
+            self.pioneer_images =
+                icons
+                    .as_ref()
+                    .map_or_else(Default::default, |(still, animated)| {
+                        pioneer_desktop_foundation::ImageViews::animated_pair(still, animated, cx)
+                    });
+            self.pioneer_icons = icons;
+        }
         let previous_thread_capabilities = self.thread_scope_capabilities;
         self.thread_scope_capabilities_thread_id =
             self.navigation.active_thread_id().map(str::to_owned);
@@ -429,6 +454,7 @@ impl ThreadSidebarView {
             self.refresh_sidebar_row_views(cx);
         }
         if tree_changed
+            || icon_changed
             || navigation_changed
             || catalog_changed
             || capabilities_changed
@@ -516,6 +542,8 @@ impl ThreadSidebarView {
         self.registrations.clear();
         self.binding.publications.borrow_mut().clear();
         self.input = None;
+        self.pioneer_icons = None;
+        self.pioneer_images = Default::default();
         self.retained_sidebar_rows.clear();
         self.prepared_sidebar = Default::default();
         self.task_activity_indicators = Rc::default();

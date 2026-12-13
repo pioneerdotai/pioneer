@@ -137,7 +137,7 @@ impl ThreadHeaderView {
         else {
             return;
         };
-        if coordinator.thread().is_none() {
+        if coordinator.thread().is_none() || self.client.is_pioneer_thread(&self.thread_id) {
             return;
         }
         let scope = (connection, coordinator.workspace_id.clone());
@@ -290,7 +290,9 @@ impl Render for ThreadHeaderView {
             _ => ThreadScopePendingAction::Idle,
         };
         let connected = self.binding.publication(&ClientScope::Session).and_then(|p| p.snapshot().payload::<pioneer_client::gateway::session_controller::GatewaySessionPublication>()).and_then(|p| p.status.clone()).is_some_and(|status| status.connection_state == crate::screen::GatewayConnectionState::Connected);
+        let personal = self.client.is_pioneer_thread(&self.thread_id);
         let call = if connected
+            && !personal
             && !draft
             && lineage.is_none()
             && thread.is_some_and(|thread| thread.status != ThreadStatus::Closed)
@@ -319,7 +321,9 @@ impl Render for ThreadHeaderView {
                 task_child: lineage.is_some(),
                 materialized: !draft && thread.is_some(),
                 can_manage: self.can_manage(),
-                visibility: thread.and_then(|thread| thread.visibility),
+                visibility: thread
+                    .filter(|_| !personal)
+                    .and_then(|thread| thread.visibility),
                 status: thread.map(|thread| thread.status),
                 connected,
                 pending,

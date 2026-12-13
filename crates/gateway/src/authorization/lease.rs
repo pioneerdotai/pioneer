@@ -657,6 +657,7 @@ async fn project_lease(store: &CrudStore, mut lease: ExecutionLease) -> Result<E
             },
             resource_class: ThreadResourceClass::Root,
             thread_member,
+            is_pioneer: scope.is_pioneer,
             thread_creator: scope.creator_principal_id.as_ref() == Some(&principal_id),
         };
         let mut principal_has_action = false;

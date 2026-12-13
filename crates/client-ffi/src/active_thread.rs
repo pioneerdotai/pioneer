@@ -69,6 +69,7 @@ pub struct ClientActiveThreadClearResult {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ClientActiveThreadSnapshot {
     pub thread_id: String,
+    pub root_thread_id: Option<String>,
     pub workspace_id: String,
     pub draft_thread_id: Option<String>,
     pub thread: Option<Thread>,

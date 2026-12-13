@@ -3,6 +3,13 @@
   "title": "ThreadStartResponse",
   "type": "object",
   "properties": {
+    "root_thread_id": {
+      "description": "Authorized collaboration root for a child thread, regardless of depth.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "sandbox": {
       "$ref": "#/$defs/SandboxPolicy"
     },
@@ -545,7 +552,8 @@
           "type": "string",
           "enum": [
             "task_run",
-            "system"
+            "system",
+            "pioneer"
           ]
         },
         {

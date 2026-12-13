@@ -1,5 +1,6 @@
 pub use crate::store::access::{
-    create_superuser, insert_thread_membership, insert_workspace_membership,
+    create_superuser, grant_workspace_with_pioneer, insert_thread_membership,
+    insert_workspace_membership,
 };
 
 pub use pioneer_crud_access::actor_nickname::claim_actor_nickname;

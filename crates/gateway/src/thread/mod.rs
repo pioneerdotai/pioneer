@@ -219,6 +219,10 @@ impl ThreadManager {
         }
     }
 
+    pub(crate) fn model_defaults(&self) -> (&str, &str) {
+        (&self.default_model, &self.default_model_provider)
+    }
+
     pub fn from_app_config(config: &AppConfig) -> Self {
         Self::new(
             config
@@ -254,7 +258,7 @@ impl ThreadManager {
         }
         if matches!(
             params.origin_kind,
-            Some(ThreadOriginKind::TaskRun | ThreadOriginKind::System)
+            Some(ThreadOriginKind::TaskRun | ThreadOriginKind::System | ThreadOriginKind::Pioneer)
         ) || matches!(
             params.sidebar_visibility,
             Some(ThreadSidebarVisibility::Hidden)
@@ -776,6 +780,7 @@ impl ThreadManager {
         };
 
         let response = ThreadStartResponse {
+            root_thread_id: None,
             thread: thread.clone(),
             sandbox: SandboxPolicy::from_mode(effective_sandbox_mode),
         };
@@ -963,6 +968,7 @@ impl ThreadManager {
                     .clone(),
             ],
             response: ThreadStartResponse {
+                root_thread_id: None,
                 thread: thread.clone(),
                 sandbox: SandboxPolicy::from_mode(entry.sandbox_mode),
             },

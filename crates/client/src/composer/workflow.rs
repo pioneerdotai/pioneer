@@ -2011,6 +2011,7 @@ mod tests {
                         self.subscriptions
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         serde_json::to_value(ThreadStartResponse {
+                            root_thread_id: None,
                             thread: self.thread.clone(),
                             sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
                         })

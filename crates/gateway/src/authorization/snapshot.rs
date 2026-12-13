@@ -441,7 +441,8 @@ impl AuthorizationCapabilitySnapshotService {
             thread_id: thread_id.to_owned(),
             capabilities: AuthorizationThreadCapabilities {
                 can_read,
-                can_write: thread_allows(ResourceAction::MessageCreate),
+                can_write: !capability_facts.access.is_pioneer
+                    && thread_allows(ResourceAction::MessageCreate),
                 can_edit_own_message: thread_allows(ResourceAction::MessageEditOwn),
                 can_delete_own_message: thread_allows(ResourceAction::MessageDeleteOwn),
                 can_start_turn: thread_allows(ResourceAction::AgentTurnStart),

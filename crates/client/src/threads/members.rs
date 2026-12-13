@@ -235,6 +235,9 @@ impl ClientCore {
         let Some(thread) = coordinator.thread() else {
             return self.transition(&ClientMutationAuthority { _private: () }, vec![], vec![]);
         };
+        if thread.origin_kind == pioneer_protocol::ThreadOriginKind::Pioneer {
+            return self.transition(&ClientMutationAuthority { _private: () }, vec![], vec![]);
+        }
         let Some(auth) = self.current_auth() else {
             return self.transition(&ClientMutationAuthority { _private: () }, vec![], vec![]);
         };

@@ -196,7 +196,10 @@ impl AuthorizationResolver {
         else {
             return Ok(ProofResolution::Denied(missing_resource()));
         };
-        if thread.access_class == PersistedThreadAccessClass::Internal {
+        if thread.access_class == PersistedThreadAccessClass::Internal
+            || (thread.is_pioneer
+                && thread.creator_principal_id.as_ref() != Some(&principal.principal_id))
+        {
             return Ok(ProofResolution::Denied(missing_resource()));
         }
         let folder_id = self
@@ -694,6 +697,7 @@ impl AuthorizationResolver {
                         .runtime_principal_policy(principal.kind, principal.role_key.as_ref())
                         == Some(super::RuntimePrincipalPolicy::ScopedCollaboration),
                     thread_creator: true,
+                    is_pioneer: false,
                 }),
             )
             .map(AuthorizedThread))
@@ -1234,6 +1238,7 @@ impl AuthorizationResolver {
                         },
                         resource_class: ThreadResourceClass::Root,
                         thread_member,
+                        is_pioneer: root.is_pioneer,
                         thread_creator: root.creator_principal_id.as_ref()
                             == Some(&principal.principal_id),
                     };
@@ -1586,6 +1591,25 @@ impl AuthorizationResolver {
         principal: &AuthenticatedSessionPrincipal,
         scope: &pioneer_crud::ThreadAuthorizationScope,
     ) -> Result<ThreadAccessFacts> {
+        // An absolute principal can normally access internal children directly.
+        // Apply the personal root's owner check here as well as on the root path.
+        if scope.access_class == PersistedThreadAccessClass::Internal
+            && principal.kind == pioneer_protocol::PrincipalKind::Superuser
+            && let Some(lineage) = self.store.get_task_thread_lineage(&scope.thread_id).await?
+            && let Some(root) = resolve_thread_authorization_scope(
+                &self.store.database_connection(),
+                &lineage.root_thread_id,
+                Some(&scope.workspace_id),
+            )
+            .await?
+            && root.is_pioneer
+        {
+            let mut facts = self.thread_facts_from_memberships(principal, scope, false, false);
+            facts.is_pioneer = true;
+            facts.thread_creator =
+                root.creator_principal_id.as_ref() == Some(&principal.principal_id);
+            return Ok(facts);
+        }
         let workspace = self
             .workspace_facts(
                 principal,
@@ -1640,6 +1664,7 @@ impl AuthorizationResolver {
             },
             resource_class: ThreadResourceClass::Root,
             thread_member: scoped && thread_member,
+            is_pioneer: scope.is_pioneer,
             thread_creator: scope.creator_principal_id.as_ref() == Some(&principal.principal_id),
         }
     }

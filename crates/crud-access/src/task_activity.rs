@@ -10,6 +10,7 @@ pub struct RunningTaskScope {
     pub task_id: String,
     pub root_thread_id: String,
     pub access_class: String,
+    pub origin_kind: String,
     pub root_actor_kind: Option<String>,
     pub root_actor_id: Option<String>,
     pub cause_actor_kind: Option<String>,
@@ -78,6 +79,10 @@ pub async fn running_task_scopes<C: ConnectionTrait>(
         .expr_as(
             Expr::col((Scope::Thread, thread::Column::AccessClass)),
             "access_class",
+        )
+        .expr_as(
+            Expr::col((Scope::Thread, thread::Column::OriginKind)),
+            "origin_kind",
         )
         .expr_as(
             Expr::col((Scope::Thread, thread::Column::CreatedByActorKind)),

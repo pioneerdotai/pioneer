@@ -1,6 +1,6 @@
 //! Workspace request lifecycle, independent from shell transport delivery.
 use super::{
-    directory::{InitialDirectoryRestore, ThreadTreeLoadState},
+    directory::{InitialDirectoryRestore, InitialThread, ThreadTreeLoadState},
     intents::WorkspaceIntent,
 };
 use crate::core::{ClientCore, ClientMutationAuthority, ClientTransition};
@@ -315,7 +315,7 @@ impl ClientCore {
             }
             WorkspaceRequest::ReconcileDraft => {
                 if let Some(workspace) = core.navigation_snapshot().workspace_id() {
-                    core.restore_selected_workspace_thread(workspace);
+                    core.restore_selected_workspace_thread(workspace, InitialThread::Restore);
                 }
             }
             WorkspaceRequest::RetryDraft(retry) => {
@@ -332,7 +332,10 @@ impl ClientCore {
                 connection,
             } if core.gateway_http_generation() == connection => {
                 if let Ok(reduction) = core.bootstrap_workspace_catalog(preferred) {
-                    core.load_selected_workspace_directory(&reduction.selected.workspace_id);
+                    core.load_selected_workspace_directory(
+                        &reduction.selected.workspace_id,
+                        InitialThread::Pioneer,
+                    );
                 }
             }
             WorkspaceRequest::Refresh {
@@ -417,15 +420,21 @@ impl ClientCore {
     pub fn request_workspace_tree_refresh(&self, workspace: &str) {
         self.queue_directory_refresh(workspace);
     }
-    pub(crate) fn load_selected_workspace_directory(&self, workspace: &str) {
+    pub(super) fn load_selected_workspace_directory(
+        &self,
+        workspace: &str,
+        initial_thread: InitialThread,
+    ) {
         self.load_selected_workspace_directory_with_transport(
             workspace,
+            initial_thread,
             &self.transport_runtime().ws_command_sender(),
         );
     }
     fn load_selected_workspace_directory_with_transport(
         &self,
         workspace: &str,
+        initial_thread: InitialThread,
         transport: &impl crate::rpc::JsonRpcRequestTransport,
     ) {
         {
@@ -435,6 +444,7 @@ impl ClientCore {
                 .expect("thread registry poisoned");
             if !self.is_stopped() && registry.navigation.workspace_id() == Some(workspace) {
                 registry.directory.initial_restore = Some(InitialDirectoryRestore {
+                    initial_thread,
                     workspace: workspace.to_owned(),
                     connection: self.gateway_http_generation(),
                     navigation_revision: registry.navigation_revision,
@@ -460,7 +470,7 @@ impl ClientCore {
             .and_then(|p| p.load())
             .map(|load| load.state);
         let ready = state == Some(ThreadTreeLoadState::Ready);
-        let mut continue_initial = false;
+        let mut initial_thread = None;
         if let Some(initial) = &registry.directory.initial_restore
             && initial.workspace == workspace
         {
@@ -470,34 +480,46 @@ impl ClientCore {
                 && registry.navigation.workspace_id() == Some(workspace);
             if !current || state != Some(ThreadTreeLoadState::Pending) {
                 // Consume before restore can mutate navigation or start a draft.
-                continue_initial = current && ready;
+                initial_thread = current.then_some(initial.initial_thread);
                 registry.directory.initial_restore = None;
             }
         }
         let remembered = registry.navigation.last_active(workspace).is_some()
             || registry.navigation.draft(workspace).is_some();
         drop(registry);
-        if ready && (continue_initial || remembered) {
-            self.restore_selected_workspace_thread(workspace);
+        if ready
+            && let Some(selection) =
+                initial_thread.or_else(|| remembered.then_some(InitialThread::Restore))
+        {
+            self.restore_selected_workspace_thread(workspace, selection);
         }
     }
-    fn restore_selected_workspace_thread(&self, workspace: &str) {
-        if self.workspace_tree(workspace).is_none_or(|directory| {
-            directory.is_loading()
-                || directory.error().is_some()
-                || directory
-                    .load()
-                    .is_some_and(|load| load.state != ThreadTreeLoadState::Ready)
-        }) {
+    fn restore_selected_workspace_thread(&self, workspace: &str, initial_thread: InitialThread) {
+        let Some(directory) = self.workspace_tree(workspace) else {
+            return;
+        };
+        if directory.is_loading()
+            || directory.error().is_some()
+            || directory
+                .load()
+                .is_some_and(|load| load.state != ThreadTreeLoadState::Ready)
+        {
             return;
         }
         let navigation = self.navigation_snapshot();
         if navigation.workspace_id() != Some(workspace) || navigation.active_thread_id().is_some() {
             return;
         }
+        let initial = match initial_thread {
+            InitialThread::Pioneer => directory
+                .snapshot()
+                .pioneer_thread()
+                .map(|thread| thread.id.as_str()),
+            InitialThread::Restore => None,
+        };
         let restored = crate::threads::tree::restore_workspace_thread_state(
             workspace,
-            navigation.last_active(workspace),
+            initial.or_else(|| navigation.last_active(workspace)),
             navigation.draft(workspace),
             |id, workspace| {
                 self.thread_snapshot(id)
@@ -827,6 +849,7 @@ mod tests {
             let thread = serde_json::from_value(serde_json::json!({"id":params.thread_id,"workspace_id":params.workspace_id,"preview":"","mode":"Chat","model":"model","model_provider":"provider","created_at":1,"updated_at":1,"status":"Idle","turns":[]})).unwrap();
             response
                 .send(Ok(serde_json::to_value(ThreadStartResponse {
+                    root_thread_id: None,
                     thread,
                     sandbox: SandboxPolicy::from_mode(SandboxMode::FullAccess),
                 })
@@ -1019,7 +1042,7 @@ mod tests {
             .lock()
             .unwrap()
             .next(Instant::now());
-        core.restore_selected_workspace_thread("ws");
+        core.restore_selected_workspace_thread("ws", InitialThread::Restore);
         assert!(!core.thread_start_snapshot().in_progress);
         assert!(core.thread_start_snapshot().next_attempt_at.is_none());
         assert!(
@@ -1062,7 +1085,7 @@ mod tests {
         ));
         // No connection/endpoints are configured: the actual command path reaches
         // thread/start, fails locally, and schedules its first transport retry.
-        core.restore_selected_workspace_thread("ws");
+        core.restore_selected_workspace_thread("ws", InitialThread::Restore);
         assert_eq!(core.thread_start_snapshot().retry_attempt, 1);
         assert!(
             core.workspace_controller
@@ -1090,7 +1113,7 @@ mod tests {
             core.workspace_controller.lock().unwrap().next(now),
             Some(WorkspaceRequest::ReconcileDraft)
         ));
-        core.restore_selected_workspace_thread("ws");
+        core.restore_selected_workspace_thread("ws", InitialThread::Restore);
         assert!(!core.thread_start_snapshot().in_progress);
         assert!(
             core.workspace_controller
@@ -1412,6 +1435,7 @@ mod tests {
 
         core.load_selected_workspace_directory_with_transport(
             "ws",
+            InitialThread::Restore,
             &TreeReply {
                 core: &core,
                 read_during_request: true,
@@ -1498,6 +1522,7 @@ mod tests {
             {
                 let mut registry = core.thread_registry.lock().unwrap();
                 registry.directory.initial_restore = Some(InitialDirectoryRestore {
+                    initial_thread: InitialThread::Pioneer,
                     workspace: "ws".into(),
                     connection: core.gateway_http_generation(),
                     navigation_revision: registry.navigation_revision,
@@ -1528,6 +1553,92 @@ mod tests {
     }
 
     #[test]
+    fn startup_and_creation_open_pioneer_but_switching_restores_the_last_thread() {
+        struct Tree(&'static str);
+        impl crate::rpc::JsonRpcRequestTransport for Tree {
+            fn send_json_rpc_request(
+                &self,
+                _: String,
+                payload: String,
+                response: crate::rpc::JsonRpcResponseSender,
+            ) -> Result<(), String> {
+                let request: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                assert_eq!(request["method"], "thread/tree");
+                let workspace = self.0;
+                let thread = |id: &str, origin: &str, name: &str| {
+                    serde_json::json!({
+                        "id":id, "workspace_id":workspace, "origin_kind":origin, "name":name,
+                        "preview":"", "mode":"Agent", "model":"model", "model_provider":"provider",
+                        "created_at":1, "updated_at":1, "status":"Idle", "turns":[]
+                    })
+                };
+                let threads = if workspace == "created" {
+                    vec![thread("new-personal", "pioneer", "Pioneer")]
+                } else {
+                    vec![
+                        thread("normal", "collaborative", "Pioneer"),
+                        thread("mine", "pioneer", "Renamed"),
+                    ]
+                };
+                response.send(Ok(serde_json::json!({
+                    "workspace_id":workspace, "threads":threads,
+                    "running_task_thread_ids":[], "unread":[], "folders":[], "placements":[], "agents_docs":[]
+                }))).unwrap();
+                Ok(())
+            }
+        }
+
+        let core = crate::catalog_test_support::client();
+        let load = |workspace: &'static str, initial_thread| {
+            core.navigate(
+                crate::navigation::NavigationIntent::SelectWorkspace {
+                    workspace_id: Some(workspace.into()),
+                },
+                None,
+            );
+            core.load_selected_workspace_directory_with_transport(
+                workspace,
+                initial_thread,
+                &Tree(workspace),
+            );
+        };
+        core.navigate(
+            crate::navigation::NavigationIntent::RememberLast {
+                workspace_id: "ws".into(),
+                thread_id: Some("normal".into()),
+            },
+            None,
+        );
+        load("ws", InitialThread::Pioneer);
+        assert_eq!(core.navigation_snapshot().active_thread_id(), Some("mine"));
+        let tree = core.workspace_tree("ws").unwrap();
+        assert_eq!(
+            tree.snapshot()
+                .thread_ids_by_folder_id
+                .values()
+                .flatten()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["normal"]
+        );
+
+        core.activate_thread(Some("normal"), Some("ws"));
+        load("created", InitialThread::Pioneer);
+        assert_eq!(
+            core.navigation_snapshot().active_thread_id(),
+            Some("new-personal")
+        );
+        assert!(core.navigation_snapshot().draft("created").is_none());
+        assert!(core.thread_start_snapshot().pending_thread_id.is_none());
+
+        load("ws", InitialThread::Restore);
+        assert_eq!(
+            core.navigation_snapshot().active_thread_id(),
+            Some("normal")
+        );
+    }
+
+    #[test]
     fn last_active_thread_restores_from_directory_without_creating_other_stores() {
         let core = crate::catalog_test_support::client();
         core.navigate(
@@ -1552,7 +1663,7 @@ mod tests {
             registry.directory.project("ws", None, false, None);
         }
         assert!(core.thread_snapshots().is_empty());
-        core.restore_selected_workspace_thread("ws");
+        core.restore_selected_workspace_thread("ws", InitialThread::Restore);
         assert_eq!(core.navigation_snapshot().active_thread_id(), Some("last"));
         assert!(core.thread_snapshot("last").is_some());
         assert!(core.thread_snapshot("unopened").is_none());
