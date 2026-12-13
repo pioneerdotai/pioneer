@@ -421,7 +421,17 @@ pub(crate) async fn publish(
                 .exec(&tx)
                 .await?;
             if !batch.is_empty() {
-                write_import_batch(&tx, workspace, owner, id, 0, &batch, Some(proof.count)).await?;
+                write_import_batch(
+                    &tx,
+                    workspace,
+                    owner,
+                    id,
+                    0,
+                    &batch,
+                    Some(proof.count),
+                    None,
+                )
+                .await?;
             }
             // Activation and progress updates advance the consumer generations. Certify the
             // final, transaction-local ranges only after both tails are complete.

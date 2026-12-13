@@ -1,5 +1,6 @@
 //! Reference-only TaskRun context snapshots. Serialization never saves message
 //! bodies; restoration verifies each referenced revision and its rendered hash.
+use super::delivered::VerifiedOutputReferences;
 use super::*;
 use anyhow::Context;
 use pioneer_agent::compaction::composition::ScopedHistorySource;
@@ -2291,6 +2292,8 @@ async fn capture_history_line_prepared(
             if !omits_history && let Some(outputs) = outputs {
                 messages = scope_current_stage(Stage::HistoryOutputsRestore, async {
                     record_work(Work::Branches, outputs.branches.len() as u64);
+                    verify_output_acknowledgements(&store, workspace, thread, &outputs.branches)
+                        .await?;
                     for (branch_index, branch) in outputs.branches.iter().enumerate() {
                         allowed.extend(branch.source_threads.iter().cloned());
                         let RestoredFrozenSelection {
@@ -2905,6 +2908,31 @@ async fn remove_delivered_projection_with_resolver(
         .collect())
 }
 
+/// Both planning and rendering recheck the current workspace, thread and
+/// revision. Only the primary acknowledgement supplies the logical turn.
+async fn verify_output_acknowledgements(
+    store: &CrudStore,
+    workspace: &str,
+    thread: &str,
+    branches: &[super::delivered::AuthorizedOutputBranch],
+) -> Result<()> {
+    for chunk in branches.chunks(pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize) {
+        let acks = chunk
+            .iter()
+            .map(|b| b.acknowledgement.clone())
+            .collect::<Vec<_>>();
+        for page in bounded_context_source_pages(&acks)? {
+            ensure!(
+                store
+                    .compaction_references_current(workspace, thread, page)
+                    .await?,
+                "accepted delivery acknowledgement changed"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Both the payload-free policy plan and execution must observe the same
 /// authorized output body, logical turn and acknowledgement identity.
 async fn restore_authorized_output_branch(
@@ -2916,21 +2944,13 @@ async fn restore_authorized_output_branch(
     coverage: FrozenCoverageSelection<'_>,
     checkpoint_graphs: &mut super::coverage::CheckpointGraphResolver,
 ) -> Result<RestoredFrozenSelection> {
-    ensure!(
-        store
-            .compaction_reference_thread(workspace, &branch.acknowledgement)
-            .await?
-            .as_deref()
-            == Some(thread),
-        "accepted delivery acknowledgement changed"
-    );
     let mut restored = restore_frozen_excluding_coverage(
         store,
         workspace,
         &branch.snapshot.output.source_thread,
         allowed,
         &branch.snapshot.output.history,
-        branch.verified_references.as_deref(),
+        branch.verified_references.as_ref(),
         coverage,
         checkpoint_graphs,
     )
@@ -2939,6 +2959,10 @@ async fn restore_authorized_output_branch(
         restored.messages.len() == restored.original_ordinals.len(),
         "filtered Task output lost its immutable ordinals"
     );
+    // The command only projects provenance onto retained messages.
+    if restored.messages.is_empty() && restored.boundary_messages.is_empty() {
+        return Ok(restored);
+    }
     let logical = store
         .compaction_task_delivery_command(workspace, thread, &branch.acknowledgement)
         .await?;
@@ -3498,6 +3522,8 @@ async fn select_task_metadata_after_composition(
     };
     let mut output_allowed = allowed.clone();
     if let Some(outputs) = outputs {
+        verify_output_acknowledgements(store, workspace, execution_thread, &outputs.branches)
+            .await?;
         for branch in &outputs.branches {
             output_allowed.extend(branch.source_threads.iter().cloned());
             let imported = restore_authorized_output_branch(
@@ -4621,6 +4647,24 @@ struct FrozenCoverageSelection<'a> {
     event_input_evidence: &'a BTreeMap<ScopedHistorySource, String>,
 }
 
+fn check_output_scopes(
+    allowed: &BTreeSet<String>,
+    owner: &str,
+    descriptor: &FrozenHistoryRef,
+    saved: &[FrozenMessageRef],
+) -> Result<()> {
+    ensure!(
+        allowed.contains(owner)
+            && saved.len() as u64 == descriptor.messages
+            && saved.iter().all(|r| allowed.contains(&r.source_thread)
+                && r.context_thread
+                    .as_ref()
+                    .is_none_or(|thread| allowed.contains(thread))),
+        "prepared output manifest no longer matches its owner and scope"
+    );
+    Ok(())
+}
+
 /// Verify an immutable manifest and its import proofs at original ordinals,
 /// then restore only messages not wholly represented by an already accepted
 /// checkpoint. This is an execution-preparation projection; literal restore
@@ -4631,50 +4675,50 @@ async fn restore_frozen_excluding_coverage(
     owner: &str,
     allowed: &BTreeSet<String>,
     descriptor: &FrozenHistoryRef,
-    verified_references: Option<&[FrozenMessageRef]>,
+    verified_references: Option<&VerifiedOutputReferences>,
     coverage: FrozenCoverageSelection<'_>,
     checkpoint_graphs: &mut super::coverage::CheckpointGraphResolver,
 ) -> Result<RestoredFrozenSelection> {
-    let frozen_hold = store
-        .compaction_acquire_frozen_history(workspace, descriptor)
-        .await?;
-    // The output selector already verified these exact immutable references
-    // and their digest when collecting the original authorization scopes.
-    let references = match verified_references {
-        Some(saved) => {
+    // A held output includes a verified empty import stream. Other layouts
+    // require a fresh hold and the full accepted-import validation.
+    let frozen_hold;
+    let references = if let Some(VerifiedOutputReferences::Held(held)) = verified_references {
+        let saved = held.references(workspace, owner, descriptor)?;
+        check_output_scopes(allowed, owner, descriptor, saved)?;
+        saved.to_vec()
+    } else {
+        frozen_hold = store
+            .compaction_acquire_frozen_history(workspace, descriptor)
+            .await?;
+        let references = if let Some(VerifiedOutputReferences::Paged(saved)) = verified_references {
             ensure!(
                 store
                     .compaction_frozen_history_owner(workspace, descriptor)
                     .await?
                     .as_deref()
-                    == Some(owner)
-                    && allowed.contains(owner)
-                    && saved.len() as u64 == descriptor.messages
-                    && saved.iter().all(|r| allowed.contains(&r.source_thread)
-                        && r.context_thread
-                            .as_ref()
-                            .is_none_or(|thread| allowed.contains(thread))),
+                    == Some(owner),
                 "prepared output manifest no longer matches its owner and scope"
             );
-            saved.to_vec()
-        }
-        None => {
+            check_output_scopes(allowed, owner, descriptor, saved)?;
+            saved.clone()
+        } else {
             frozen_manifest_references(store, workspace, Some(owner), descriptor, Some(allowed))
                 .await?
                 .1
-        }
+        };
+        read_accepted_imports(
+            &frozen_hold,
+            store,
+            workspace,
+            owner,
+            descriptor,
+            &references,
+            None,
+            checkpoint_graphs,
+        )
+        .await?;
+        references
     };
-    let _accepted = read_accepted_imports(
-        &frozen_hold,
-        store,
-        workspace,
-        owner,
-        descriptor,
-        &references,
-        None,
-        checkpoint_graphs,
-    )
-    .await?;
     let mut selected = BTreeSet::new();
     if !coverage.sources.is_empty() {
         for (ordinal, reference) in references.iter().enumerate() {
@@ -5687,15 +5731,32 @@ async fn restore_accepted_execution_basis_prepared(
         let mut output_allowed = allowed.clone();
         for branch in &outputs.branches {
             output_allowed.extend(branch.source_threads.iter().cloned());
-            let (_, output_references) = frozen_manifest_references(
-                store,
-                workspace,
-                Some(&branch.snapshot.output.source_thread),
-                &branch.snapshot.output.history,
-                Some(&output_allowed),
-            )
-            .await?;
-            for reference in &output_references {
+            let output = &branch.snapshot.output;
+            let loaded;
+            let output_references = if let Some(VerifiedOutputReferences::Held(held)) =
+                &branch.verified_references
+            {
+                let saved = held.references(workspace, &output.source_thread, &output.history)?;
+                check_output_scopes(
+                    &output_allowed,
+                    &output.source_thread,
+                    &output.history,
+                    saved,
+                )?;
+                saved
+            } else {
+                loaded = frozen_manifest_references(
+                    store,
+                    workspace,
+                    Some(&output.source_thread),
+                    &output.history,
+                    Some(&output_allowed),
+                )
+                .await?
+                .1;
+                loaded.as_slice()
+            };
+            for reference in output_references {
                 let leaves = frozen_reference_leaves(
                     store,
                     workspace,

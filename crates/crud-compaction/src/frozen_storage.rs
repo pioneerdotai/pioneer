@@ -581,13 +581,48 @@ pub async fn append_source<C: ConnectionTrait>(
     kind: i64,
     ordinal: i64,
 ) -> Result<String> {
-    if crate::frozen::find_layout(id.to_owned(), kind)
+    let end = ordinal
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("ordinal overflow"))?;
+    reserve_source(db, id, kind, ordinal, end)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing append source"))
+}
+
+/// The caller locks an unpublished header and checks the contiguous batch
+/// against its counters. A shared, occupied or legacy tail still needs the
+/// individual append path. None is returned before any span is changed.
+pub(crate) async fn reserve_local_tail(
+    db: &impl ConnectionTrait,
+    id: &str,
+    kind: i64,
+    start: i64,
+    end: i64,
+) -> Result<bool> {
+    ensure!(
+        (2..=crate::SOURCE_PAGE_ROWS as i64).contains(&(end - start)),
+        "invalid append range"
+    );
+    Ok(reserve_source(db, id, kind, start, end).await?.is_some())
+}
+
+async fn reserve_source(
+    db: &impl ConnectionTrait,
+    id: &str,
+    kind: i64,
+    ordinal: i64,
+    end: i64,
+) -> Result<Option<String>> {
+    let bulk = end - ordinal > 1;
+    let Some(layout) = crate::frozen::find_layout(id.to_owned(), kind)
         .filter(layout::Column::Active.eq(1_i64))
         .one(db)
         .await?
-        .is_none()
-    {
-        return Ok(id.to_owned());
+    else {
+        return Ok((!bulk).then(|| id.to_owned()));
+    };
+    if bulk && layout.failed != 0 {
+        return Ok(None);
     }
     let last = span::Entity::find()
         .filter(span::Column::ManifestId.eq(id))
@@ -596,8 +631,11 @@ pub async fn append_source<C: ConnectionTrait>(
         .one(db)
         .await?;
     if let Some(s) = last {
+        if bulk && (s.source_manifest != id || ordinal != s.end) {
+            return Ok(None);
+        }
         if ordinal < s.end {
-            return Ok(s.source_manifest);
+            return Ok(Some(s.source_manifest));
         }
         ensure!(ordinal == s.end, "range append is not sequential");
         let max = if kind == 0 {
@@ -620,14 +658,20 @@ pub async fn append_source<C: ConnectionTrait>(
                 .await?
         };
         if max == Some(ordinal - 1) {
-            span::Entity::update_many()
-                .col_expr(span::Column::End, Expr::val(ordinal + 1))
+            let updated = span::Entity::update_many()
+                .col_expr(span::Column::End, Expr::val(end))
                 .filter(span::Column::ManifestId.eq(id))
                 .filter(span::Column::Kind.eq(kind))
                 .filter(span::Column::Start.eq(s.start))
+                .filter(span::Column::End.eq(ordinal))
+                .filter(span::Column::SourceManifest.eq(&s.source_manifest))
                 .exec(db)
                 .await?;
-            return Ok(s.source_manifest);
+            ensure!(updated.rows_affected == 1, "append range moved");
+            return Ok(Some(s.source_manifest));
+        }
+        if bulk {
+            return Ok(None);
         }
     } else {
         ensure!(ordinal == 0, "initial range ordinal mismatch");
@@ -636,13 +680,13 @@ pub async fn append_source<C: ConnectionTrait>(
         manifest_id: Set(id.into()),
         kind: Set(kind),
         start: Set(ordinal),
-        end: Set(ordinal + 1),
+        end: Set(end),
         source_manifest: Set(id.into()),
         ..Default::default()
     })
     .exec(db)
     .await?;
-    Ok(id.into())
+    Ok(Some(id.into()))
 }
 
 #[derive(Default)]
@@ -988,4 +1032,45 @@ async fn maintain_layout(
         return Ok(deleted);
     }
     Ok(None)
+}
+
+// Ordinality is part of the contract. Preserve exact bytes at every position.
+pub(crate) async fn verify_frozen_batch(
+    db: &impl ConnectionTrait,
+    id: &str,
+    kind: i64,
+    start: i64,
+    count: usize,
+    values: &str,
+) -> Result<()> {
+    let (table, col, mismatch) = if kind == 0 {
+        (
+            "compaction_frozen_message",
+            "reference_json",
+            "frozen history retry changed an immutable entry",
+        )
+    } else {
+        (
+            "compaction_frozen_import",
+            "proof_json",
+            "import binding changed or retry changed immutable metadata",
+        )
+    };
+    // SeaQuery has no JSON WITH ORDINALITY. Whitelist both logical relations.
+    let sql=format!("SELECT count(*) AS matches FROM json_array_elements_text($1::text::json) WITH ORDINALITY q(val,i)
+       WHERE EXISTS(SELECT 1 FROM {table} m WHERE m.manifest_id=$2 AND m.ordinal=$3::bigint+q.i-1
+            AND m.bytes=octet_length(q.val) AND m.{col}=q.val)");
+    let row = db
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            sql,
+            [values.into(), id.into(), start.into()],
+        ))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing readback result"))?;
+    ensure!(
+        row.try_get::<i64>("", "matches")? == count as i64,
+        "{mismatch}"
+    );
+    Ok(())
 }

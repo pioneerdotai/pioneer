@@ -99,6 +99,19 @@ async fn frozen_own_imports_require_exact_output_membership_and_atomic_publicati
         .compaction_begin_frozen_history("ws", "child", &output)
         .await
         .unwrap();
+    assert_eq!(
+        store
+            .compaction_share_frozen_prefix(
+                "ws",
+                "child",
+                &output.manifest_id,
+                &[own.clone(), basis.clone()],
+                &[]
+            )
+            .await
+            .unwrap(),
+        (0, 0)
+    );
     store
         .compaction_append_frozen_history(
             "ws",
@@ -119,6 +132,41 @@ async fn frozen_own_imports_require_exact_output_membership_and_atomic_publicati
         .compaction_record_task_output("ws", "rt", &output)
         .await
         .unwrap();
+    {
+        let snapshot = store
+            .compaction_task_output("ws", "rt")
+            .await
+            .unwrap()
+            .unwrap();
+        let held = store
+            .compaction_prepare_task_outputs("ws", &[&snapshot], SOURCE_PAGE_BYTES)
+            .await
+            .unwrap();
+        let exact = held.get(&output.manifest_id).expect("eligible single span");
+        assert_eq!(
+            exact.references("ws", "child", &output).unwrap(),
+            &[own.clone(), basis.clone()]
+        );
+        assert!(exact.references("ws", "thread", &output).is_err());
+        assert!(exact.references("other", "child", &output).is_err());
+        let mut changed = output.clone();
+        changed.identity_sha256 = "0".repeat(64);
+        assert!(exact.references("ws", "child", &changed).is_err());
+        assert!(
+            store
+                .compaction_prepare_task_outputs("ws", &[&snapshot], exact.bytes() - 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .compaction_prepare_task_outputs("ws", &[&snapshot, &snapshot], SOURCE_PAGE_BYTES)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     db.execute_unprepared("INSERT INTO compaction_delivery_output(delivery_id,candidate_id,task_run_turn_id) VALUES ('delivery','candidate','rt')").await.unwrap();
     append_item_completion(
         &store,
@@ -221,6 +269,43 @@ async fn frozen_own_imports_require_exact_output_membership_and_atomic_publicati
         context_thread: Some("thread".into()),
         ..own
     };
+    // Two distinct target positions use the same valid source grant.
+    // Reversing their order must fail even though both grants still resolve.
+    {
+        let rows = [target.clone(), target.clone()];
+        let page = descriptor("ordered-imports", &rows);
+        let proofs = [(0, prepared.clone()), (1, prepared.clone())];
+        let digest = frozen_import_identity(&proofs).unwrap();
+        store
+            .compaction_begin_frozen_history_with_imports("ws", "thread", &page, 2, &digest)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .compaction_share_frozen_prefix("ws", "thread", &page.manifest_id, &rows, &proofs)
+                .await
+                .unwrap(),
+            (0, 0)
+        );
+        store
+            .compaction_append_frozen_history("ws", "thread", &page.manifest_id, 0, &rows)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            store
+                .compaction_append_frozen_imports("ws", "thread", &page.manifest_id, 0, &proofs)
+                .await
+                .unwrap();
+        }
+        let mut reversed = proofs;
+        reversed.reverse();
+        assert!(
+            store
+                .compaction_append_frozen_imports("ws", "thread", &page.manifest_id, 0, &reversed)
+                .await
+                .is_err()
+        );
+    }
     // H is already represented by a published checkpoint S in the accepted
     // snapshot. The checkpoint is an atomic accepted-basis source; its saved
     // coverage is used only for boundary/grant membership.

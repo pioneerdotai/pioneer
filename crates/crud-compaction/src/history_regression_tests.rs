@@ -118,6 +118,48 @@ async fn source_with_storage(
     }
 }
 
+#[pioneer_postgres_test::postgres_test]
+async fn single_block_page_preserves_order_revisions_and_byte_limits() {
+    let store = store().await;
+    let db = store.database_connection();
+    let first = source(&store, "inline", 1, "first").await;
+    let second = source_with_storage(&store, "portable", 2, &"text".repeat(2000), true).await;
+    let mut refs = [second.reference(), first.reference(), second.reference()];
+    let read = crate::source_payloads::read_page;
+    let (count, values) = read(&db, "ws", "thread", &refs, SOURCE_PAGE_BYTES)
+        .await
+        .unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(
+        values,
+        [
+            second.payload.clone(),
+            first.payload.clone(),
+            second.payload.clone()
+        ]
+    );
+    // A single large head remains readable, and no second value leaks in.
+    let (count, values) = read(&db, "ws", "thread", &refs, 1).await.unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(values, [second.payload]);
+    assert!(
+        read(&db, "other", "thread", &refs, SOURCE_PAGE_BYTES)
+            .await
+            .is_err()
+    );
+    assert!(
+        read(&db, "ws", "other", &refs, SOURCE_PAGE_BYTES)
+            .await
+            .is_err()
+    );
+    refs[1].version = "event-revision:0".into();
+    assert!(
+        read(&db, "ws", "thread", &refs, SOURCE_PAGE_BYTES)
+            .await
+            .is_err()
+    );
+}
+
 async fn candidate(
     store: &CompactionStore,
     op: &str,
@@ -1145,6 +1187,21 @@ async fn frozen_history_is_paged_immutable_scoped_and_restart_safe() {
             .await
             .unwrap()
             .is_empty()
+    );
+    // Equal counts and byte sizes cannot hide a reordered retry.
+    let mut reordered = messages[..128].to_vec();
+    reordered.swap(60, 61);
+    assert!(
+        store
+            .compaction_append_frozen_history(
+                "ws",
+                "thread",
+                &descriptor.manifest_id,
+                0,
+                &reordered
+            )
+            .await
+            .is_err()
     );
     // Restart retries the same immutable metadata, then finishes the remaining quantum.
     store

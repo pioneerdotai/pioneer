@@ -157,41 +157,56 @@ pub async fn capture(
     .await?;
     let mut captured = Vec::with_capacity(rows.len());
     for row in rows {
+        let ordinal = row.ordinal;
+        let body = if row.body.is_none()
+            && let Some(id) = &row.payload_id
+        {
+            CapturedSource::Portable(
+                storage::capture(db, id, Selection::Full)
+                    .await?
+                    .context("missing canonical history payload")?,
+            )
+        } else {
+            row.single_block()?
+        };
+        captured.push((ordinal, body));
+    }
+    Ok(captured)
+}
+
+impl PayloadLocation {
+    fn single_block(self) -> anyhow::Result<CapturedSource> {
+        use anyhow::Context;
         // Small portable values live in the joined row. Decode them after the
         // transaction using the same checks as a single-block portable read.
-        let body = if let Some(bytes) = row.body {
+        Ok(if let Some(bytes) = self.body {
             CapturedSource::Frame(pioneer_crud_payloads::Frame {
-                encoding: row
+                encoding: self
                     .codec
                     .context("missing portable payload codec")?
                     .try_into()?,
                 bytes,
                 original_bytes: usize::try_from(
-                    row.original_bytes.context("missing portable byte length")?,
+                    self.original_bytes
+                        .context("missing portable byte length")?,
                 )?,
                 original_chars: usize::try_from(
-                    row.original_chars
+                    self.original_chars
                         .context("missing portable character length")?,
                 )?,
-                sha256: row
+                sha256: self
                     .sha256
                     .context("missing portable checksum")?
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("invalid portable checksum length"))?,
             })
-        } else if let Some(id) = row.payload_id {
-            CapturedSource::Portable(
-                storage::capture(db, &id, Selection::Full)
-                    .await?
-                    .context("missing canonical history payload")?,
-            )
         } else {
-            CapturedSource::Inline(row.payload.context("missing inline history payload")?)
-        };
-        captured.push((row.ordinal, body));
+            anyhow::ensure!(self.payload_id.is_none(), "missing portable block");
+            CapturedSource::Inline(self.payload.context("missing inline history payload")?)
+        })
     }
-    Ok(captured)
 }
+
 /// Read a bounded page of already validated canonical source identities.
 pub async fn read_page(
     db: &pioneer_postgres_pools::PostgresDatabase,
@@ -203,6 +218,11 @@ pub async fn read_page(
     use anyhow::ensure;
     let batchable = candidates.len();
     let encoded = serde_json::to_string(candidates)?;
+    if let Some(result) =
+        single_block_page(db, workspace, thread, candidates, &encoded, max_bytes).await?
+    {
+        return Ok(result);
+    }
     let reader = db.begin_read().await?;
     let sizes = sizes(
         &reader,
@@ -277,4 +297,110 @@ pub async fn require_history_scope<C: sea_orm::ConnectionTrait>(
         "history preparation thread is unavailable"
     );
     Ok(())
+}
+
+/// One bounded statement snapshot for homogeneous, single-block pages. The
+/// four relation choices mirror compaction_live_sources; no caller supplies
+/// identifiers. Use the normal paged transaction for other storage shapes.
+async fn single_block_page(
+    db: &pioneer_postgres_pools::PostgresDatabase,
+    workspace: &str,
+    thread: &str,
+    candidates: &[pioneer_compaction::SourceRef],
+    encoded: &str,
+    max_bytes: usize,
+) -> anyhow::Result<Option<(usize, Vec<String>)>> {
+    if candidates.is_empty() || candidates.len() as u64 > crate::SOURCE_PAGE_ROWS {
+        return Ok(None);
+    }
+    let Some((kind, _)) = candidates[0].scope.split_once(':') else {
+        return Ok(None);
+    };
+    if !candidates
+        .iter()
+        .all(|x| x.scope.split_once(':').is_some_and(|(it, _)| it == kind))
+    {
+        return Ok(None);
+    }
+    let (table, revisions, version, portable) = match kind {
+        "context" => (
+            "turn_llm_context",
+            "compaction_source_revision",
+            "revision:",
+            false,
+        ),
+        "item" => (
+            "turn_item",
+            "compaction_item_revision",
+            "item-revision:",
+            true,
+        ),
+        "event" => (
+            "turn_event",
+            "compaction_event_revision",
+            "event-revision:",
+            true,
+        ),
+        "input" => (
+            "turn_input",
+            "compaction_input_revision",
+            "input-revision:",
+            false,
+        ),
+        _ => return Ok(None),
+    };
+    let (select, join, loc) = if portable {
+        (
+            "s.payload_payload_id AS payload_id,",
+            "LEFT JOIN portable_payload_value p ON p.id=s.payload_payload_id",
+            "p.original_bytes,p.original_chars,p.sha256,p.codec, CASE WHEN p.original_bytes BETWEEN 1 AND $6 AND octet_length(p.body)<=p.original_bytes THEN p.body END AS body",
+        )
+    } else {
+        (
+            "NULL::text AS payload_id,",
+            "",
+            "NULL::bigint AS original_bytes,NULL::bigint AS original_chars,NULL::bytea AS sha256,NULL::smallint AS codec,NULL::bytea AS body",
+        )
+    };
+    // SeaQuery has no WITH ORDINALITY for JSON values. Return only one
+    // complete, validated, byte-bounded page and release DB before decoding.
+    let sql = format!("WITH source_page AS MATERIALIZED (
+        SELECT w.pos-1 AS ordinal, {select} {loc}, s.payload
+        FROM json_array_elements($1::text::json) WITH ORDINALITY AS w(v,pos)
+        CROSS JOIN LATERAL (SELECT r.source_id,r.turn_id FROM {revisions} r
+            WHERE r.source_id=w.v->>'id' AND r.present=1 AND '{kind}:'||r.turn_id=w.v->>'scope'
+            AND '{version}'||r.revision=w.v->>'version' LIMIT 1) r
+        CROSS JOIN LATERAL (SELECT t.thread_id FROM turn t JOIN thread th ON th.id=t.thread_id
+            WHERE t.id=r.turn_id AND t.thread_id=$3 AND th.workspace_id=$2 LIMIT 1) t
+        CROSS JOIN LATERAL (SELECT a.* FROM {table} a WHERE a.id=r.source_id AND a.turn_id=r.turn_id LIMIT 1) s
+        {join}
+    ), permitted AS (
+       SELECT count(*)=$4 AND bool_and((payload_id IS NULL AND payload IS NOT NULL) OR
+           (payload_id IS NOT NULL AND body IS NOT NULL AND payload IS NULL))
+          AND sum(coalesce(original_bytes,octet_length(payload::text)::bigint))<=$5 AS ok FROM source_page
+    ) SELECT ordinal, payload::text AS payload, payload_id, original_bytes, original_chars, sha256, codec, body
+        FROM source_page WHERE (SELECT ok FROM permitted) ORDER BY ordinal");
+    let rows = PayloadLocation::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        sql,
+        [
+            encoded.into(),
+            workspace.into(),
+            thread.into(),
+            (candidates.len() as i64).into(),
+            i64::try_from(max_bytes.min(crate::SOURCE_PAGE_BYTES))?.into(),
+            i64::try_from(pioneer_crud_payloads::BLOCK_BYTES)?.into(),
+        ],
+    ))
+    .all(db)
+    .await?;
+    if rows.len() != candidates.len() {
+        return Ok(None);
+    }
+    let mut payloads = Vec::with_capacity(rows.len());
+    for (i, row) in rows.into_iter().enumerate() {
+        anyhow::ensure!(row.ordinal == i as i64, "payload ordinal changed");
+        payloads.push(row.single_block()?.into_text()?);
+    }
+    Ok(Some((payloads.len(), payloads)))
 }
