@@ -127,6 +127,7 @@ impl Serialize for ThreadDomainSnapshot {
         #[derive(Serialize)]
         struct Source<'a> {
             thread_id: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
             root_thread_id: Option<&'a str>,
             draft_thread_id: Option<&'a str>,
             domain_revision: u64,
