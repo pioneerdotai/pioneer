@@ -10,6 +10,20 @@ pub const PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION: u32 = 2;
 pub const PORTABLE_TASK_BASIS_SOURCE_TEXT_PROJECTION_VERSION: u32 = 3;
 /// Adds typed commentary projection while preserving every earlier cursor representation.
 pub const COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION: u32 = 4;
+/// Pinned at admission, including across partial source retries.
+pub const TRANSFER_SOURCE_TEXT_PROJECTION_VERSION: u32 = 5;
+
+/// Pending entries are this operation's own immutable checkpoint IDs (or
+/// the admitted basis). No text or cross-owner ancestry enters runner state.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Reduction {
+    pub pending: Vec<String>,
+    pub proofs: Vec<Option<[u8; 32]>>,
+    pub continuing: bool,
+    pub join: bool,
+    pub done: bool,
+    pub chain: Option<[u8; 32]>,
+}
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SourceCursor {
@@ -120,6 +134,8 @@ pub struct RunnerState {
     pub source_text_projection_version: u32,
     pub cursor: SourceCursor,
     pub previous_checkpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduction: Option<Reduction>,
     pub phase: RunnerPhase,
     /// Safe phase before a resumable failure; legacy portions recover from their cursor.
     #[serde(default)]
@@ -172,6 +188,7 @@ impl RunnerState {
             source_text_projection_version: COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION,
             cursor: SourceCursor::default(),
             previous_checkpoint,
+            reduction: None,
             phase: RunnerPhase::Ready {
                 purpose: AttemptPurpose::Portion,
             },
@@ -373,7 +390,16 @@ impl RunnerState {
             "late or superseded completion"
         );
         anyhow::ensure!(
-            purpose == AttemptPurpose::Correction || cursor > self.cursor,
+            if purpose == AttemptPurpose::Portion && self.reduction.as_ref().is_some_and(|r| r.join)
+            {
+                cursor == self.cursor
+                    && self
+                        .reduction
+                        .as_ref()
+                        .is_some_and(|r| !r.pending.is_empty() && (!final_portion || r.done))
+            } else {
+                purpose == AttemptPurpose::Correction || cursor > self.cursor
+            },
             "portion made no source progress"
         );
         anyhow::ensure!(

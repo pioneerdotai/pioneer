@@ -530,6 +530,17 @@ pub(crate) async fn admit_operation(
         store
             .compaction_append_manifest(&snapshot.id, &prepared.manifest[start..end])
             .await?;
+        if snapshot.plan.mode == pioneer_compaction::CompactionMode::Normal {
+            let keys = shared::page_boundaries(
+                workspace,
+                &snapshot,
+                &prepared.manifest[start..end],
+                prepared.manifest.get(end),
+            )?;
+            if !keys.is_empty() {
+                store.compaction_note_boundaries(&keys).await?;
+            }
+        }
         start = end;
     }
     if !store
@@ -543,7 +554,7 @@ pub(crate) async fn admit_operation(
             "compaction source revisions or accepted imports do not match the admitted manifest"
         );
     }
-    let initial = RunnerState::new(
+    let mut initial = RunnerState::new(
         snapshot.admission.deadline_ms,
         &budget,
         prepared.target_tokens,
@@ -554,6 +565,30 @@ pub(crate) async fn admit_operation(
             == pioneer_compaction::runner::COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION,
         "runner and commentary source projections disagree"
     );
+    if snapshot.plan.mode == pioneer_compaction::CompactionMode::Normal {
+        let basis_in_manifest = prepared
+            .manifest
+            .iter()
+            .find(|e| !e.reference_only)
+            .is_some_and(|e| {
+                e.source.scope.starts_with("checkpoint:")
+                    && Some(&e.source.id) == initial.previous_checkpoint.as_ref()
+            });
+        initial.reduction = Some(pioneer_compaction::runner::Reduction {
+            proofs: vec![
+                None;
+                usize::from(initial.previous_checkpoint.is_some() && !basis_in_manifest)
+            ],
+            pending: initial
+                .previous_checkpoint
+                .clone()
+                .filter(|_| !basis_in_manifest)
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        });
+        initial.source_text_projection_version = TRANSFER_SOURCE_TEXT_PROJECTION_VERSION;
+    }
     store
         .compaction_activate_runner(&snapshot.id, &initial)
         .await?;

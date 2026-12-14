@@ -298,6 +298,7 @@ async fn operation(
     db.execute_unprepared("INSERT INTO compaction_context(owner,workspace_id,thread_id,format_version) VALUES('owner','ws','thread',1) ON CONFLICT (owner) DO NOTHING").await.unwrap();
     sql(store,"INSERT INTO compaction_operation(id,owner,fingerprint,status,snapshot,deadline_ms,attempts,transient_retries,correction,next_portion) VALUES($1,'owner',$1,$2,'{}',1000,0,0,0,0)",vec![id.into(),status.into()]).await;
     let state = pioneer_compaction::runner::RunnerState {
+        reduction: None,
         generation: 0,
         deadline_ms: 1000,
         attempts: 0,

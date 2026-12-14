@@ -165,3 +165,38 @@ pub async fn trigger_publication_test_hook(
     )
     .await;
 }
+
+use pioneer_crud_compaction::shared_summary::{SummaryAccess, SummaryTicket};
+impl CrudStore {
+    pub async fn compaction_summary_access(
+        &self,
+        anchor: [u8; 32],
+        keys: &[[u8; 32]],
+    ) -> Result<SummaryAccess> {
+        self.compaction_store()
+            .compaction_summary_access(anchor, keys)
+            .await
+    }
+    pub async fn compaction_summary_finish(
+        &self,
+        lease: &SummaryTicket,
+        checkpoint: Option<&pioneer_compaction::Checkpoint>,
+    ) -> Result<bool> {
+        self.compaction_store()
+            .compaction_summary_finish(lease, checkpoint)
+            .await
+    }
+}
+
+impl CrudStore {
+    pub async fn compaction_note_boundaries(&self, keys: &[[u8; 32]]) -> Result<()> {
+        self.compaction_store()
+            .compaction_note_boundaries(keys)
+            .await
+    }
+    pub async fn compaction_first_boundary(&self, keys: &[[u8; 32]]) -> Result<Option<usize>> {
+        self.compaction_store()
+            .compaction_first_boundary(keys)
+            .await
+    }
+}

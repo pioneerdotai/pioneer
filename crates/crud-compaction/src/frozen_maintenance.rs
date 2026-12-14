@@ -2140,6 +2140,7 @@ mod tests {
         let status = if published { "completed" } else { "failed" };
         db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,"INSERT INTO compaction_operation(id,owner,fingerprint,status,snapshot,deadline_ms,attempts,transient_retries,correction,next_portion) VALUES('op','owner','op',$1,'{}',1000,0,0,0,0)",[status.into()])).await.unwrap();
         let state = RunnerState {
+            reduction: None,
             generation: 0,
             deadline_ms: 1000,
             attempts: 0,

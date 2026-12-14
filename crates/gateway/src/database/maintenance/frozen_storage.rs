@@ -1180,6 +1180,7 @@ mod tests {
                 .unwrap();
         }
         let state = RunnerState {
+            reduction: None,
             generation: 0,
             deadline_ms: 1000,
             attempts: 0,

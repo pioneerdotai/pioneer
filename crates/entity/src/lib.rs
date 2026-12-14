@@ -81,6 +81,7 @@ pub mod compaction_projection_epoch;
 pub mod compaction_root_activity;
 pub mod compaction_runner_plan;
 pub mod compaction_runner_state;
+pub mod compaction_shared_summary;
 pub mod compaction_source_revision;
 pub mod compaction_task_basis_revision;
 pub mod compaction_task_output;

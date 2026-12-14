@@ -31055,3 +31055,6 @@ fn completed_history_retains_media_estimates_for_candidate_projection() {
     assert!(full.message_input_tokens[1] > 875);
     assert!(full.message_input_tokens[1] < 1200);
 }
+
+#[path = "shared_tests.rs"]
+mod shared_tests;

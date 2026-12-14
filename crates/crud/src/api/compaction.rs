@@ -60,3 +60,4 @@ pub(super) mod root_exports {
 
     pub use pioneer_crud_compaction::frozen_lifetime::FrozenReadHold;
 }
+pub use pioneer_crud_compaction::shared_summary::{SummaryAccess, SummaryTicket};
