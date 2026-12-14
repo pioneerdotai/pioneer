@@ -154,7 +154,11 @@ async fn frozen_prepared_event_item_group_saves_metadata_reads_for_both_projecti
                     .unwrap();
             let grouped_reads = take_reads(&observer, class);
             assert_eq!(actual, expected);
-            assert_eq!(individual_reads - grouped_reads, references.len() - 1);
+            assert_eq!(
+                individual_reads,
+                grouped_reads + (references.len() - 1),
+                "a mixed page must save one read per additional entry, individual={individual_reads}, grouped={grouped_reads}"
+            );
             assert_eq!(
                 actual
                     .iter()

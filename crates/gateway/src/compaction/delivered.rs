@@ -14,9 +14,14 @@ use pioneer_crud::compaction::{HistoryReadFence, TaskDeliveryOutputSnapshot};
 use pioneer_observability::turn_startup::{Stage, Work, record_work, scope_current_stage};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) enum VerifiedOutputReferences {
+    Paged(Vec<pioneer_compaction::frozen::FrozenMessageRef>),
+    Held(pioneer_crud::compaction::PreparedTaskOutput),
+}
+
 pub(crate) struct AuthorizedOutputBranch {
     pub(super) snapshot: TaskDeliveryOutputSnapshot,
-    pub(super) verified_references: Option<Vec<pioneer_compaction::frozen::FrozenMessageRef>>,
+    pub(super) verified_references: Option<VerifiedOutputReferences>,
     pub(super) acknowledgement: SourceRef,
     pub(super) acknowledgements: Vec<SourceRef>,
     pub(super) source_threads: BTreeSet<String>,
@@ -264,6 +269,15 @@ impl MessageProcessor {
                     .into_iter()
                     .map(|snapshot| (snapshot.delivery_id.clone(), snapshot))
                     .collect::<BTreeMap<_, _>>();
+                // Hold immutable references only for this capture. Delivery
+                // bindings and source permissions are checked below as usual.
+                let mut prepared = store
+                    .compaction_prepare_task_outputs(
+                        workspace,
+                        &snapshots.values().map(|s| &s.output).collect::<Vec<_>>(),
+                        remaining_reference_bytes,
+                    )
+                    .await?;
                 for reference in page {
                     if let Some(accepted) = seen.get(&reference.delivery_id) {
                         if let Some(index) = accepted {
@@ -329,15 +343,32 @@ impl MessageProcessor {
                             "delivery changed after selecting its turn"
                         )
                     );
-                    let (source_threads, verified_references, reference_bytes) =
-                        super::frozen::accepted_history_scopes_prepared(
-                            &store,
-                            workspace,
-                            &snapshot.output.source_thread,
-                            &serde_json::to_string(&snapshot.output.history)?,
-                            remaining_reference_bytes,
-                        )
-                        .await?;
+                    let output = &snapshot.output;
+                    let (source_threads, verified_references, reference_bytes) = if let Some(held) =
+                        prepared.remove(&output.history.manifest_id)
+                        && held.bytes() <= remaining_reference_bytes
+                    {
+                        let mut scopes = BTreeSet::from([output.source_thread.clone()]);
+                        for item in
+                            held.references(workspace, &output.source_thread, &output.history)?
+                        {
+                            scopes.insert(item.source_thread.clone());
+                            scopes.extend(item.context_thread.iter().cloned());
+                        }
+                        let bytes = held.bytes();
+                        (scopes, Some(VerifiedOutputReferences::Held(held)), bytes)
+                    } else {
+                        let (scopes, items, bytes) =
+                            super::frozen::accepted_history_scopes_prepared(
+                                &store,
+                                workspace,
+                                &output.source_thread,
+                                &serde_json::to_string(&output.history)?,
+                                remaining_reference_bytes,
+                            )
+                            .await?;
+                        (scopes, items.map(VerifiedOutputReferences::Paged), bytes)
+                    };
                     let mut permitted = true;
                     for thread in &source_threads {
                         if !access.contains_key(thread) {

@@ -21,6 +21,7 @@ pub use pioneer_crud_compaction::checkpoint_projection::{CheckpointBody, Checkpo
 pub use pioneer_crud_compaction::checkpoint_proofs::{
     CheckpointEdges, HistoricalEventInputEvidence, HistoricalReplayAlias, HistoricalSourceRef,
 };
+pub use pioneer_crud_compaction::frozen_output::PreparedTaskOutput;
 pub use pioneer_crud_compaction::history::{
     AcceptedTaskBasis, CheckpointPrefixEvent, ChildHistoryParent, HistoryCausalBoundary,
     HistoryReadFence, HistoryTurnBoundary, TaskInputCopyAlias, event_projection_metadata,

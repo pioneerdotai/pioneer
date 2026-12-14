@@ -143,6 +143,13 @@ pub async fn compaction_append_frozen_history(
             sources.len() as i64,
         ));
     }
+    let packed = if batch.len() > 1 {
+        Some(serde_json::to_string(
+            &batch.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(),
+        )?)
+    } else {
+        None
+    };
     let tx = db.begin().await?;
     let row = compaction_frozen_history::Entity::find_by_id(manifest)
         .filter(compaction_frozen_history::Column::WorkspaceId.eq(workspace))
@@ -175,31 +182,43 @@ pub async fn compaction_append_frozen_history(
         start <= next && end <= count && (start == next || end <= next),
         "frozen history append is not sequential or an exact retry"
     );
-    for (ordinal, json) in &batch {
-        ensure!(
-            *ordinal < count,
-            "frozen history ordinal exceeds declared count"
-        );
-        if !ready && *ordinal >= next {
-            let source = append_source(&tx, manifest, 0, *ordinal).await?;
-            compaction_frozen_message_data::Entity::insert(
-                compaction_frozen_message_data::ActiveModel {
-                    manifest_id: sea_orm::Set(source),
-                    ordinal: sea_orm::Set(*ordinal),
-                    reference_json: sea_orm::Set((json.clone()).to_owned()),
-                    bytes: sea_orm::Set(json.len() as i64),
-                },
-            )
-            .on_conflict(
-                OnConflict::columns([
-                    compaction_frozen_message_data::Column::ManifestId,
-                    compaction_frozen_message_data::Column::Ordinal,
-                ])
-                .do_nothing()
-                .to_owned(),
-            )
-            .exec_without_returning(&tx)
-            .await?;
+    if !ready && start == next && !batch.is_empty() {
+        let local = packed.is_some()
+            && crate::frozen_storage::reserve_local_tail(&tx, manifest, 0, start, end).await?;
+        let mut rows = Vec::with_capacity(batch.len());
+        for (ordinal, json) in &batch {
+            let source = if local {
+                manifest.to_owned()
+            } else {
+                append_source(&tx, manifest, 0, *ordinal).await?
+            };
+            let row = compaction_frozen_message_data::ActiveModel {
+                manifest_id: sea_orm::Set(source),
+                ordinal: sea_orm::Set(*ordinal),
+                reference_json: sea_orm::Set(json.clone()),
+                bytes: sea_orm::Set(json.len() as i64),
+            };
+            if local {
+                rows.push(row);
+            } else {
+                // The next reservation may depend on this physical ordinal.
+                compaction_frozen_message_data::Entity::insert(row)
+                    .on_conflict(
+                        OnConflict::columns([
+                            compaction_frozen_message_data::Column::ManifestId,
+                            compaction_frozen_message_data::Column::Ordinal,
+                        ])
+                        .do_nothing()
+                        .to_owned(),
+                    )
+                    .exec_without_returning(&tx)
+                    .await?;
+            }
+        }
+        if !rows.is_empty() {
+            compaction_frozen_message_data::Entity::insert_many(rows)
+                .exec_without_returning(&tx)
+                .await?;
         }
     }
     if start == next && !ready {
@@ -220,18 +239,23 @@ pub async fn compaction_append_frozen_history(
             .exec(&tx)
             .await?;
     }
-    for (ordinal, json) in &batch {
-        let matches =
-            compaction_frozen_message::Entity::find_by_id((manifest.to_owned(), *ordinal))
-                .select_only()
-                .column(compaction_frozen_message::Column::Ordinal)
-                .filter(compaction_frozen_message::Column::ReferenceJson.eq(json.clone()))
-                .filter(compaction_frozen_message::Column::Bytes.eq(i64::try_from(json.len())?))
-                .into_tuple::<i64>()
-                .one(&tx)
-                .await?
-                .is_some();
-        ensure!(matches, "frozen history retry changed an immutable entry");
+    if let Some(values) = packed.as_deref() {
+        crate::frozen_storage::verify_frozen_batch(&tx, manifest, 0, start, batch.len(), values)
+            .await?;
+    } else {
+        for (ordinal, json) in &batch {
+            let matches =
+                compaction_frozen_message::Entity::find_by_id((manifest.to_owned(), *ordinal))
+                    .select_only()
+                    .column(compaction_frozen_message::Column::Ordinal)
+                    .filter(compaction_frozen_message::Column::ReferenceJson.eq(json.clone()))
+                    .filter(compaction_frozen_message::Column::Bytes.eq(i64::try_from(json.len())?))
+                    .into_tuple::<i64>()
+                    .one(&tx)
+                    .await?
+                    .is_some();
+            ensure!(matches, "frozen history retry changed an immutable entry");
+        }
     }
     tx.commit().await?;
     Ok(())

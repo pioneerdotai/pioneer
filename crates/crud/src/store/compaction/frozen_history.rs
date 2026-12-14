@@ -9,9 +9,22 @@ use pioneer_crud_compaction::accepted_import::{
 };
 use pioneer_crud_compaction::frozen_lifetime::FrozenReadHold;
 use pioneer_crud_compaction::frozen_maintenance;
+use pioneer_crud_compaction::frozen_output::PreparedTaskOutput;
+use pioneer_crud_compaction::task_output::TaskOutputSnapshot;
 use std::time::{Duration, Instant};
 
 impl CrudStore {
+    pub async fn compaction_prepare_task_outputs(
+        &self,
+        workspace: &str,
+        outputs: &[&TaskOutputSnapshot],
+        budget: usize,
+    ) -> Result<std::collections::BTreeMap<String, PreparedTaskOutput>> {
+        self.compaction_store()
+            .compaction_prepare_task_outputs(workspace, outputs, budget)
+            .await
+    }
+
     pub async fn compaction_publish_frozen_suffix(
         &self,
         workspace: &str,

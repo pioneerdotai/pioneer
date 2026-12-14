@@ -1063,8 +1063,25 @@ pub async fn compaction_append_frozen_imports(
 ) -> Result<()> {
     let batch =
         prepare_import_batch(store, workspace, owner, manifest, start, imports, None).await?;
+    let packed = if batch.len() > 1 {
+        Some(serde_json::to_string(
+            &batch.iter().map(|x| x.4.as_str()).collect::<Vec<_>>(),
+        )?)
+    } else {
+        None
+    };
     let tx = store.connection.begin().await?;
-    write_import_batch(&tx, workspace, owner, manifest, start, &batch, None).await?;
+    write_import_batch(
+        &tx,
+        workspace,
+        owner,
+        manifest,
+        start,
+        &batch,
+        None,
+        packed.as_deref(),
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -1169,10 +1186,12 @@ pub(crate) async fn write_import_batch(
     start: u64,
     batch: &[ImportWrite<'_>],
     shared_prefix: Option<usize>,
+    packed: Option<&str>,
 ) -> Result<()> {
     let row = compaction_frozen_history::Entity::find_by_id(manifest)
         .filter(compaction_frozen_history::Column::WorkspaceId.eq(workspace))
         .filter(compaction_frozen_history::Column::OwnerThread.eq(owner))
+        .lock(sea_orm::sea_query::LockType::NoKeyUpdate)
         .one(tx)
         .await?
         .ok_or_else(|| anyhow::anyhow!("import target manifest is unavailable"))?;
@@ -1188,6 +1207,11 @@ pub(crate) async fn write_import_batch(
         start <= next && end <= count && (start == next || end <= next),
         "imports are not a sequential batch or exact retry"
     );
+    let local = packed.is_some()
+        && shared_prefix.is_none()
+        && !ready
+        && start == next
+        && crate::frozen_storage::reserve_local_tail(tx, manifest, 1, start, end).await?;
     let mut new_rows = Vec::new();
     let mut verified = 0;
     for (ordinal, record, prepared, target_json, json) in batch {
@@ -1580,7 +1604,7 @@ pub(crate) async fn write_import_batch(
                 {
                     continue;
                 }
-                let source = if shared_prefix.is_some() {
+                let source = if shared_prefix.is_some() || local {
                     manifest.to_owned()
                 } else {
                     crate::frozen_storage::append_source(tx, manifest, 1, *ordinal).await?
@@ -1596,7 +1620,7 @@ pub(crate) async fn write_import_batch(
                     proof_json: sea_orm::Set(json.clone()),
                     bytes: sea_orm::Set(i64::try_from(json.len())?),
                 };
-                if shared_prefix.is_some() {
+                if shared_prefix.is_some() || local {
                     new_rows.push(row);
                     continue;
                 }
@@ -1614,7 +1638,7 @@ pub(crate) async fn write_import_batch(
             }
         }
     }
-    if shared_prefix.is_some() {
+    if shared_prefix.is_some() || local {
         ensure!(
             !ready && start == next && verified == batch.len(),
             "import binding changed before atomic publication"
@@ -1645,6 +1669,17 @@ pub(crate) async fn write_import_batch(
     }
     if shared_prefix.is_some() {
         return Ok(());
+    }
+    if let Some(values) = packed {
+        return crate::frozen_storage::verify_frozen_batch(
+            tx,
+            manifest,
+            1,
+            start,
+            batch.len(),
+            values,
+        )
+        .await;
     }
     for (ordinal, _, _, _, json) in batch {
         ensure!(
