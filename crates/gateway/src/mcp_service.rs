@@ -9028,24 +9028,38 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn mcp_timeout_is_typed_and_cancels_the_active_upstream_request() {
+        const TOOL_TIMEOUT_MS: u64 = 2_000;
+
         pioneer_postgres_test::with_database(async |db_fixture| {
             let control = Arc::new(PausingMcpControl::default());
             let fixture = turn_mcp_invoker_fixture_with_connector(
                 db_fixture,
                 Arc::new(PausingMcpRuntimeConnector {
                     control: control.clone(),
-                    catalog_timeout_ms: 25,
+                    catalog_timeout_ms: TOOL_TIMEOUT_MS,
                 }),
             )
             .await;
 
-            let error = fixture
-                .service
-                .turn_mcp_invoker()
-                .invoke(native_mcp_invocation(&fixture), CancellationToken::new())
+            // The deadline includes the audit write and dispatch. Keep real time
+            // for database I/O and expire the deadline only once the call is active.
+            let invoker = fixture.service.turn_mcp_invoker();
+            let request = native_mcp_invocation(&fixture);
+            let invocation = invoker.invoke(request, CancellationToken::new());
+            tokio::pin!(invocation);
+            tokio::select! {
+                _ = wait_for_test_notification(&control.started, "upstream MCP request") => {},
+                result = &mut invocation => panic!("MCP call ended before dispatch: {result:?}"),
+            }
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_millis(TOOL_TIMEOUT_MS + 1)).await;
+            tokio::time::resume();
+
+            let error = tokio::time::timeout(Duration::from_secs(2), invocation)
                 .await
+                .expect("MCP invocation should finish after its deadline")
                 .expect_err("timed-out MCP request must not succeed");
             wait_for_test_notification(&control.cancelled, "timed-out upstream cancellation").await;
 
