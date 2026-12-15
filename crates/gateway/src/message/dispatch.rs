@@ -3305,7 +3305,6 @@ impl MessageProcessor {
             super::message_turn::contains_client_author_snapshot(&params_value);
         match serde_json::from_value::<TurnStartParams>(params_value) {
             Ok(mut params) => message_future(async move {
-                let root_route_requests = std::mem::take(&mut params.agent_delegation_routes);
                 if client_author_override {
                     self.send_error(
                         connection_id,
@@ -3340,6 +3339,15 @@ impl MessageProcessor {
                 let effective_mode =
                     super::message_turn::effective_turn_mode(params.mode, thread.mode);
                 params.mode = Some(effective_mode);
+                if let Err(error) = super::message_turn::normalize_ask_turn_params(&mut params) {
+                    self.send_error(
+                        connection_id,
+                        JsonRpcErrorResponse::new(Some(request.id), INVALID_PARAMS_CODE, error),
+                    )
+                    .await;
+                    return;
+                }
+                let root_route_requests = std::mem::take(&mut params.agent_delegation_routes);
 
                 if effective_mode == pioneer_protocol::ThreadMode::Message {
                     if !root_route_requests.is_empty() {

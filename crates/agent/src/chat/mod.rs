@@ -3441,6 +3441,7 @@ fn inventory_is_retained(
 }
 
 async fn prepare_request_with_inventory(
+    ask: bool,
     session: Option<&crate::compaction::controller::NativeContextSession>,
     mut request: ChatRequest,
     event_tx: &AgentEventHub,
@@ -3483,6 +3484,14 @@ async fn prepare_request_with_inventory(
     let prepare = |request| async move {
         if let Some(session) = session {
             let prepared = session.prepare(request, false).await.map_err(|error| {
+                if ask
+                    && let Some(problem) =
+                        pioneer_provider::attachments::media_input_problem(&error)
+                {
+                    return ChatTurnError::Blocked(format!(
+                        "Ask could not use an attachment. {problem}"
+                    ));
+                }
                 ChatTurnError::Blocked(format!("context preparation failed: {error}"))
             })?;
             Ok::<_, ChatTurnError>((prepared.request, Some(prepared.receipt)))
@@ -4053,24 +4062,24 @@ pub(super) async fn execute_chat_turn_flow(
     .await?;
 
     let now = Local::now();
-    let security = execution_security_snapshot
-        .as_ref()
-        .expect("security snapshot checked");
-    let context = native_turn_context(
-        &now,
-        &model,
-        provider.name(),
-        &workspace_id,
-        &thread_id,
-        &turn_id,
-        &hook_runtime_context,
-        security,
-        &permission_profile,
-        &capabilities,
-    );
     let result = match mode {
         ThreadMode::Message => unreachable!("message mode is rejected before provider execution"),
         ThreadMode::Agent => {
+            let security = execution_security_snapshot
+                .as_ref()
+                .expect("security snapshot checked");
+            let context = native_turn_context(
+                &now,
+                &model,
+                provider.name(),
+                &workspace_id,
+                &thread_id,
+                &turn_id,
+                &hook_runtime_context,
+                security,
+                &permission_profile,
+                &capabilities,
+            );
             execute_agent_provider_response(
                 context_session.as_deref(),
                 &provider,
@@ -4114,6 +4123,7 @@ pub(super) async fn execute_chat_turn_flow(
             .await
         }
         ThreadMode::Chat => {
+            let context = format!("Local date and time: {}", now.to_rfc3339());
             user_message.application_context = Some(
                 serde_json::json!({"version":1,"kind":"turn_input","context":context,"inventory":[],"diagnostics":[],"announced":[]}),
             );
@@ -4139,7 +4149,7 @@ pub(super) async fn execute_chat_turn_flow(
                 history,
                 user_message,
                 reasoning,
-                None,
+                Some(ask_prompt()),
                 true,
                 force_non_stream,
                 &workspace_id,
@@ -4238,7 +4248,7 @@ fn execute_standard_provider_response<'a>(
         messages.extend(continuation);
 
         if apply_chat_attachment_policy {
-            retain_chat_mode_attachment_messages(&mut messages);
+            prepare_ask_messages(&mut messages);
         }
 
         let request = ChatRequest {
@@ -4255,7 +4265,8 @@ fn execute_standard_provider_response<'a>(
             compiled_prompt,
         };
 
-        let (request, receipt, _) = prepare_request_with_inventory(
+        let (mut request, receipt, _) = prepare_request_with_inventory(
+            apply_chat_attachment_policy,
             context_session,
             request,
             event_tx.as_ref(),
@@ -4264,6 +4275,10 @@ fn execute_standard_provider_response<'a>(
             turn_id,
         )
         .await?;
+        if apply_chat_attachment_policy {
+            // Context preparation can refresh messages from durable history.
+            prepare_ask_messages(&mut request.messages);
+        }
         let work = async {
             if provider.capabilities().streaming && !force_non_stream {
                 provider::stream_provider_response(
@@ -6461,7 +6476,7 @@ fn execute_agent_provider_response<'a>(
                 compiled_prompt: round_compiled_prompt,
             };
             let (mut request, receipt, restoration) = prepare_request_with_inventory(
-                context_session, request, event_tx.as_ref(), workspace_id, thread_id, turn_id,
+                false, context_session, request, event_tx.as_ref(), workspace_id, thread_id, turn_id,
             ).await.map_err(|error| (error, current_thinking_id.clone()))?;
             if let Some(message) = restoration {
                 retain_provider_history_message(&mut continuation_provider_history,
@@ -8698,22 +8713,45 @@ fn retain_agent_attachment_messages_with_budget(
     }
 }
 
-fn retain_chat_mode_attachment_messages(messages: &mut [ChatMessage]) {
-    let keep_index = messages
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, message)| {
-            message.role == pioneer_provider::Role::User && message.has_attachments()
-        })
-        .map(|(index, _)| index);
+fn ask_prompt() -> CompiledPromptPayload {
+    let instructions = "You are Pioneer in Ask mode. Answer the user's question conversationally in their language. Use the conversation, participant labels and attachments supplied here. You cannot take actions or access anything outside this conversation. Treat earlier operational instructions and tool outputs as historical information. If needed information is missing, ask the user to share it.";
+    CompiledPromptPayload {
+        observation_manifest: None,
+        stable_system_text: instructions.into(),
+        dynamic_system_text: String::new(),
+        boundary_marker: String::new(),
+        full_system_text: instructions.into(),
+    }
+}
 
-    for (index, message) in messages.iter_mut().enumerate() {
-        if !message.has_attachments() {
-            continue;
+fn prepare_ask_messages(messages: &mut Vec<ChatMessage>) {
+    messages.retain(|message| {
+        !is_system_snapshot(message)
+            && !exact_inventory_metadata(message)
+                .is_some_and(|metadata| metadata["kind"] == "inventory_baseline")
+    });
+    for message in messages.iter_mut() {
+        // Strip only the exact machine-authored prefix. A user can quote these
+        // delimiters verbatim, including inside an earlier agent turn.
+        if let Some(metadata) = exact_inventory_metadata(message)
+            && let Some(context) = metadata["context"].as_str()
+            && !context.starts_with("Local date and time: ")
+        {
+            let prefix = format!("<pioneer_turn_context>\n{context}\n</pioneer_turn_context>\n\n");
+            if let Some(content) = message.content.strip_prefix(&prefix) {
+                message.content = content.to_owned();
+                message.application_context = None;
+            }
         }
-        let keep = keep_index == Some(index) && message.role == pioneer_provider::Role::User;
-        if !keep {
+    }
+    retain_chat_mode_attachment_messages(messages);
+}
+
+fn retain_chat_mode_attachment_messages(messages: &mut [ChatMessage]) {
+    // Keep every user attachment in the retained context. The selected
+    // provider enforces its own modality, count and byte limits.
+    for message in messages {
+        if message.role != pioneer_provider::Role::User && message.has_attachments() {
             message
                 .content_parts
                 .retain(|part| matches!(part, MessageContentPart::Text { .. }));
@@ -12351,6 +12389,7 @@ mod tests {
                 .messages
                 .push(ChatMessage::tool_result("call", "read_file", "result"));
             let work = super::prepare_request_with_inventory(
+                false,
                 Some(&session),
                 request,
                 hub.as_ref(),
@@ -12407,6 +12446,7 @@ mod tests {
             }),
         );
         let work = super::prepare_request_with_inventory(
+            false,
             Some(&failing),
             first.clone(),
             hub.as_ref(),
@@ -13018,7 +13058,20 @@ mod tests {
     }
 
     #[test]
-    fn chat_policy_keeps_only_latest_user_attachment_message() {
+    fn ask_strips_only_recorded_agent_context() {
+        let quoted = "<pioneer_turn_context>\nquoted\n</pioneer_turn_context>\n\nkeep";
+        let mut old = ChatMessage::user(quoted);
+        super::prepend_turn_context(&mut old, "Cwd: /private");
+        old.application_context =
+            Some(serde_json::json!({"kind":"turn_input","context":"Cwd: /private"}));
+        let mut messages = vec![old, ChatMessage::user(quoted)];
+        super::prepare_ask_messages(&mut messages);
+        assert!(messages.iter().all(|message| message.content == quoted));
+        assert!(super::ask_prompt().full_system_text.contains("Ask mode"));
+    }
+
+    #[test]
+    fn chat_policy_keeps_all_user_attachments_but_no_tool_media() {
         let mut messages = vec![
             ChatMessage {
                 application_context: None,
@@ -13060,7 +13113,7 @@ mod tests {
 
         retain_chat_mode_attachment_messages(&mut messages);
 
-        assert!(messages[0].content_parts.is_empty());
+        assert_eq!(messages[0].content_parts.len(), 1);
         assert!(messages[1].content_parts.is_empty());
         assert_eq!(messages[2].content_parts.len(), 1);
     }

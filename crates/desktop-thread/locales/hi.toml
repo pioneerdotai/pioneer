@@ -137,6 +137,8 @@
 "chat.composer.model.reasoning_default" = "डिफ़ॉल्ट"
 "chat.composer.model.reasoning_label" = "रीज़निंग प्रयास"
 "chat.composer.model.select_label" = "मॉडल चुनें"
+"chat.composer.ask_placeholder" = "सवाल पूछें"
+"chat.composer.ask_runtime_unavailable" = "यह CLI Ask के लिए सभी टूल बंद नहीं कर सकता। कोई API मॉडल चुनें।"
 "chat.composer.placeholder" = "संदेश लिखें"
 "chat.composer.reply.cancel" = "जवाब रद्द करें"
 "chat.composer.send_failed" = "भेजते समय त्रुटि हुई। फिर प्रयास करने से पहले बातचीत जाँचें।"

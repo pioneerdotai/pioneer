@@ -174,6 +174,42 @@ pub(super) const fn effective_turn_mode(
     }
 }
 
+/// Normalize legacy presets before admission and before persisting composer work.
+/// Attachments must be supplied by the user, never opened from a gateway path.
+pub(super) fn normalize_ask_turn_params(params: &mut TurnStartParams) -> Result<(), &'static str> {
+    if params.mode != Some(pioneer_protocol::ThreadMode::Chat) {
+        return Ok(());
+    }
+    params.permission_profile = None;
+    params.sandbox_policy = None;
+    params.cli_runtime_options = None;
+    if !params.capabilities.is_empty()
+        || params.agent_launch.is_some()
+        || !params.agent_delegation_routes.is_empty()
+        || !params.mentioned_principal_ids.is_empty()
+    {
+        return Err(
+            "Ask only accepts questions and attachments. Remove tools, agents and mentions.",
+        );
+    }
+    for input in &params.input {
+        match input {
+            UserInput::AppContext { .. } | UserInput::Text { .. } | UserInput::Artifact { .. } => {}
+            UserInput::Image { url }
+            | UserInput::Audio { url }
+            | UserInput::Video { url }
+            | UserInput::File { url }
+                if url.starts_with("https://") || url.starts_with("data:") => {}
+            _ => {
+                return Err(
+                    "Ask cannot open local paths or mentions. Upload the file as an attachment.",
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn contains_client_author_snapshot(params: &JsonValue) -> bool {
     params.as_object().is_some_and(|object| {
         object.keys().any(|key| {
@@ -609,6 +645,26 @@ mod tests {
             permission_profile: None,
             cli_runtime_options: None,
         }
+    }
+
+    #[test]
+    fn ask_discards_legacy_grants_and_requires_uploaded_files() {
+        let mut params = message_params();
+        params.mode = Some(ThreadMode::Chat);
+        params.permission_profile =
+            Some(pioneer_protocol::TurnPermissionProfileSelection::full_access());
+        super::normalize_ask_turn_params(&mut params).unwrap();
+        assert!(params.permission_profile.is_none());
+        params.input.push(UserInput::LocalFile {
+            path: "/tmp/document".into(),
+        });
+        assert!(super::normalize_ask_turn_params(&mut params).is_err());
+        params.input.pop();
+        params.input.push(UserInput::Artifact {
+            artifact_id: "uploaded".into(),
+            version_id: Some("v1".into()),
+        });
+        super::normalize_ask_turn_params(&mut params).unwrap();
     }
 
     #[test]

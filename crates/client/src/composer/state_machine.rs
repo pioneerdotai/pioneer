@@ -375,6 +375,9 @@ pub fn reduce_composer_domain_state(
             .selections;
         }
         ComposerDomainAction::SetModeFromUser { mode } => {
+            if mode == ThreadMode::Chat {
+                next.selected_mentions.clear();
+            }
             next.selected_mode = mode;
             next.mode_manually_selected = true;
             if mode == ThreadMode::Message {
@@ -413,7 +416,9 @@ pub fn reduce_composer_domain_state(
                 .retain(|selection| text.contains(selection.text_token.as_str()));
         }
         ComposerDomainAction::SetPermissionMode { mode } => {
-            next.selected_permission_mode = mode;
+            if next.selected_mode == ThreadMode::Agent {
+                next.selected_permission_mode = mode;
+            }
         }
         ComposerDomainAction::SetModelSelectionFromUser {
             provider,
@@ -499,8 +504,14 @@ pub fn reduce_composer_domain_state(
         }
     }
 
-    if next.selected_mode == ThreadMode::Message {
-        clear_execution_only_state(&mut next);
+    match next.selected_mode {
+        ThreadMode::Message => clear_execution_only_state(&mut next),
+        ThreadMode::Chat => {
+            // Keep the model, attachments and the Agent preference for the next switch.
+            next.capabilities.clear();
+            next.skill_selections.clear();
+        }
+        ThreadMode::Agent => {}
     }
 
     let payload_changed = next.attachments != state.attachments
@@ -952,6 +963,57 @@ mod tests {
         assert_eq!(
             cleared.state.selected_permission_mode,
             default_composer_permission_mode()
+        );
+    }
+
+    #[test]
+    fn ask_discards_tools_but_preserves_the_agent_preference_model_and_files() {
+        let agent = ComposerDomainState {
+            attachments: vec![ComposerAttachment {
+                path: "/tmp/file.txt".into(),
+                file_name: "file.txt".into(),
+                kind: super::super::attachments::ComposerAttachmentKind::File,
+                upload_state: super::super::attachments::ComposerAttachmentUploadState::Local,
+            }],
+            selected_mode: ThreadMode::Agent,
+            capabilities: vec![mcp_capability(), skill_capability()],
+            selected_provider: Some("openai".into()),
+            selected_model: Some("gpt-5".into()),
+            selected_reasoning_effort: Some("high".into()),
+            selected_permission_mode: TurnPermissionMode::AutoAcceptEdits,
+            ..Default::default()
+        };
+        let ask = reduce_composer_domain_state(
+            &agent,
+            ComposerDomainAction::SetModeFromUser {
+                mode: ThreadMode::Chat,
+            },
+        )
+        .state;
+        assert!(ask.capabilities.is_empty());
+        assert_eq!(ask.attachments, agent.attachments);
+        assert_eq!(ask.selected_model, agent.selected_model);
+        assert_eq!(
+            ask.selected_reasoning_effort,
+            agent.selected_reasoning_effort
+        );
+        let stale = reduce_composer_domain_state(
+            &ask,
+            ComposerDomainAction::SetPermissionMode {
+                mode: TurnPermissionMode::FullAccess,
+            },
+        )
+        .state;
+        let restored = reduce_composer_domain_state(
+            &stale,
+            ComposerDomainAction::SetModeFromUser {
+                mode: ThreadMode::Agent,
+            },
+        )
+        .state;
+        assert_eq!(
+            restored.selected_permission_mode,
+            agent.selected_permission_mode
         );
     }
 

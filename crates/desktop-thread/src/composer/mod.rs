@@ -37,7 +37,7 @@ impl ComposerView {
     }
 
     pub(crate) fn can_submit_message(&self, cx: &Context<Self>) -> bool {
-        if self.app_context_state().blocks_send() {
+        if self.app_context_state().blocks_send() || self.ask_runtime_unavailable() {
             return false;
         }
         let composer_text = self.composer_state.read(cx).value();

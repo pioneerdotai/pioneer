@@ -137,6 +137,8 @@
 "chat.composer.model.reasoning_default" = "Predeterminado"
 "chat.composer.model.reasoning_label" = "Esfuerzo de razonamiento"
 "chat.composer.model.select_label" = "Seleccionar modelo"
+"chat.composer.ask_placeholder" = "Haz una pregunta"
+"chat.composer.ask_runtime_unavailable" = "Esta CLI no puede desactivar todas las herramientas en Ask. Elige un modelo de API."
 "chat.composer.placeholder" = "Escribe un mensaje"
 "chat.composer.reply.cancel" = "Cancelar respuesta"
 "chat.composer.send_failed" = "Se produjo un error al enviar. Revisa la conversación antes de volver a intentarlo."

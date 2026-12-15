@@ -90,6 +90,7 @@ pub fn text_user_input(text: &str) -> Option<UserInput> {
 
 pub fn turn_start_params_from_plan(plan: TurnStartParamsPlan) -> TurnStartParams {
     let is_message = plan.mode == Some(ThreadMode::Message);
+    let agent = !matches!(plan.mode, Some(ThreadMode::Message | ThreadMode::Chat));
     TurnStartParams {
         service_mode: if is_message
             || matches!(
@@ -122,7 +123,7 @@ pub fn turn_start_params_from_plan(plan: TurnStartParamsPlan) -> TurnStartParams
         thread_id: plan.thread_id,
         turn_id: plan.turn_id,
         input: plan.input,
-        capabilities: if is_message {
+        capabilities: if !agent {
             Vec::new()
         } else {
             plan.capabilities
@@ -135,17 +136,21 @@ pub fn turn_start_params_from_plan(plan: TurnStartParamsPlan) -> TurnStartParams
         },
         sandbox_policy: None,
         mode: plan.mode,
-        agent_launch: if is_message { None } else { plan.agent_launch },
+        agent_launch: if agent { plan.agent_launch } else { None },
         reply_to_turn_id: plan.reply_to_turn_id,
-        mentioned_principal_ids: plan.mentioned_principal_ids,
+        mentioned_principal_ids: if plan.mode == Some(ThreadMode::Chat) {
+            Vec::new()
+        } else {
+            plan.mentioned_principal_ids
+        },
         execution_backend: if is_message {
             None
         } else {
             plan.execution_backend
         },
         reasoning: if is_message { None } else { plan.reasoning },
-        permission_profile: (!is_message).then_some(plan.permission_profile),
-        cli_runtime_options: if is_message {
+        permission_profile: agent.then_some(plan.permission_profile),
+        cli_runtime_options: if !agent {
             None
         } else {
             plan.cli_runtime_options
@@ -341,6 +346,34 @@ mod tests {
         let blank = prepare_text_turn("   ");
         assert!(blank.input.is_empty());
         assert!(blank.user_text.is_empty());
+    }
+
+    #[test]
+    fn ask_omits_tools_and_permission_selection() {
+        let params = turn_start_params_from_plan(TurnStartParamsPlan {
+            service_mode: None,
+            context_authority: None,
+            context_window: None,
+            thread_id: "thread".to_owned(),
+            turn_id: "turn".to_owned(),
+            input: vec![text_user_input("hello").expect("text input")],
+            capabilities: vec![skill_capability()],
+            model: Some("gpt-5.4".to_owned()),
+            model_provider: Some("openai".to_owned()),
+            mode: Some(ThreadMode::Chat),
+            agent_launch: None,
+            reply_to_turn_id: None,
+            mentioned_principal_ids: Vec::new(),
+            execution_backend: None,
+            reasoning: None,
+            permission_profile: permission_profile_selection(TurnPermissionMode::FullAccess),
+            cli_runtime_options: None,
+        });
+
+        assert!(params.permission_profile.is_none());
+        assert!(params.capabilities.is_empty());
+        assert_eq!(params.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(params.input.len(), 1);
     }
 
     #[test]

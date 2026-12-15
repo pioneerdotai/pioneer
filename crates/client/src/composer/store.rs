@@ -1716,7 +1716,10 @@ impl ClientCore {
                             return self.reject_intent();
                         }
                         if operation == ComposerOperationKind::Steer
-                            && (steer_target.is_none() || next.draft.text.trim().is_empty())
+                            && (next.draft.domain.selected_mode
+                                == pioneer_protocol::ThreadMode::Chat
+                                || steer_target.is_none()
+                                || next.draft.text.trim().is_empty())
                         {
                             return self.reject_intent();
                         }

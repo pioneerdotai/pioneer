@@ -54,6 +54,7 @@ pub(crate) struct ComposerView {
         Option<Arc<pioneer_client::threads::capabilities::ThreadCapabilityPublication>>,
     pub(super) connection_state: GatewayConnectionState,
     pub(super) composer_state: Entity<TextareaState>,
+    ask_placeholder: bool,
     pub(super) composer_editor_draft: Option<DraftId>,
     pub(super) composer_mention_select: MemberPickerState,
     pub(super) composer_mention_items: Vec<ComposerMentionCandidate>,
@@ -258,6 +259,7 @@ impl ComposerView {
                 thread_capability_input: None,
                 connection_state: GatewayConnectionState::Disconnected,
                 composer_state,
+                ask_placeholder: false,
                 composer_editor_draft: None,
                 composer_mention_select,
                 composer_mention_items: Vec::new(),
@@ -429,7 +431,23 @@ impl ComposerView {
             });
             self.composer_input = self.client.composer_snapshot(&self.composer_key);
         }
-        if let Some(input) = &self.composer_input {
+        let ask = self.composer_input.as_ref().is_some_and(|p| {
+            p.domain().selected_mode == pioneer_client::timeline::types::ThreadMode::Chat
+        });
+        if ask != self.ask_placeholder {
+            self.ask_placeholder = ask;
+            let placeholder = if ask {
+                t!("chat.composer.ask_placeholder")
+            } else {
+                t!("chat.composer.placeholder")
+            };
+            self.composer_state.update(cx, |state, cx| {
+                state.set_placeholder(placeholder.to_string(), window, cx)
+            });
+        }
+        if let Some(input) = &self.composer_input
+            && !ask
+        {
             self.client.composer_catalog_intent(
                 pioneer_client::composer::catalog::ComposerCatalogIntent::Observe {
                     thread_id: self.composer_key.clone(),

@@ -30,6 +30,18 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 pub(crate) use contracts::MediaInputRejection;
+
+/// Only return controlled messages, without paths, URLs or file contents.
+pub fn media_input_problem(error: &anyhow::Error) -> Option<&'static str> {
+    error
+        .downcast_ref::<MediaInputRejection>()
+        .map(|error| error.0)
+        .or_else(|| {
+            error
+                .is::<AttachmentPipelineError>()
+                .then_some("Check the attachment size, format and number of files.")
+        })
+}
 pub(crate) use normalize::canonical_mime as canonical_media_mime;
 pub(crate) use normalize::normalize_mime as normalized_media_mime;
 use std::sync::Arc;
@@ -51,7 +63,9 @@ fn attachment_blocking_governor() -> Arc<tokio::sync::Semaphore> {
         .clone()
 }
 
-pub use input_estimate::{MediaInputEstimate, PreparedInputBudget, image_tokens};
+pub use input_estimate::{
+    MediaInputEstimate, PreparedInputBudget, image_tokens, prepare_ask_cli_input,
+};
 pub use normalize::infer_mime_from_reference;
 pub use registry::{
     ArtifactExternalRefCacheBackend, ArtifactExternalRefLookupRequest,

@@ -1037,7 +1037,7 @@ impl ClientCore {
                 )?
                 .execution_backend
             };
-            let capabilities = if message_mode {
+            let capabilities = if selection.selected_mode != ThreadMode::Agent {
                 vec![]
             } else {
                 plan_composer_submission(
@@ -1157,7 +1157,11 @@ impl ClientCore {
                 workspace_id: context.workspace_id,
                 thread_id: identity.target_thread_id().to_owned(),
                 turn_id: context.turn_id,
-                endpoint_kind: context.endpoint_kind,
+                endpoint_kind: if domain.selected_mode == ThreadMode::Chat {
+                    None
+                } else {
+                    context.endpoint_kind
+                },
                 text: plan.draft.text,
                 attachments: domain.attachments,
                 capabilities: submission.capabilities,

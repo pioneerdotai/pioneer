@@ -14,6 +14,30 @@ pub fn compile_turn_permission_profile(
     }
 }
 
+/// Ask has no user-selectable permission preset. Supervised is the narrowest
+/// legacy mode on the wire. Its *entire* policy is replaced, including reads.
+pub fn ask_turn_permission_profile() -> TurnPermissionProfileSnapshot {
+    let mut policy = ToolPermissionPolicySnapshot::all(PermissionBehavior::Deny);
+    policy.allowed_tools_restricted = true;
+    policy.allowed_paths_restricted = true;
+    TurnPermissionProfileSnapshot {
+        mode: TurnPermissionMode::Supervised,
+        source: TurnPermissionProfileSource::System,
+        effective_policy: policy,
+    }
+}
+
+impl TurnPermissionProfileSnapshot {
+    /// A narrower parent may also name tools explicitly denied by its cap.
+    pub fn denies_all_actions(&self) -> bool {
+        let mut denied = ask_turn_permission_profile().effective_policy;
+        denied
+            .denied_tools
+            .clone_from(&self.effective_policy.denied_tools);
+        self.effective_policy == denied
+    }
+}
+
 pub fn default_turn_permission_profile_snapshot() -> TurnPermissionProfileSnapshot {
     compile_turn_permission_profile(
         TurnPermissionMode::FullAccess,

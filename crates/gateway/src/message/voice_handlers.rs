@@ -662,7 +662,7 @@ impl MessageProcessor {
                             return;
                         }
                     };
-                    let turn_params = match voice_turn_start_params_from_transcript(
+                    let mut turn_params = match voice_turn_start_params_from_transcript(
                         &params.context,
                         transcript,
                     ) {
@@ -743,6 +743,30 @@ impl MessageProcessor {
                             return;
                         }
                     };
+                    turn_params.mode = Some(super::message_turn::effective_turn_mode(
+                        turn_params.mode,
+                        thread.mode,
+                    ));
+                    if let Err(error) =
+                        super::message_turn::normalize_ask_turn_params(&mut turn_params)
+                    {
+                        self.send_voice_session_result_notification(
+                            connection_id,
+                            session.thread_id.as_str(),
+                            VoiceSessionResultNotification {
+                                session_id: session.session_id.clone(),
+                                outcome: VoiceSessionOutcome::Failed,
+                                turn_id: Some(session.turn_id.clone()),
+                                error: Some(VoiceError {
+                                    kind: VoiceErrorKind::InvalidSession,
+                                    message: error.into(),
+                                    public_error: None,
+                                }),
+                            },
+                        )
+                        .await;
+                        return;
+                    }
                     if let Err(error) = execution_admission.validate_provider_request(
                         thread.model_provider.as_str(),
                         thread.model.as_str(),
@@ -791,6 +815,8 @@ impl MessageProcessor {
 
                     if let Some(backend) = turn_params.execution_backend.clone() {
                         match backend {
+                            AgentExecutionBackend::CLIAgentRuntime { .. }
+                                if turn_params.mode == Some(ThreadMode::Chat) => {}
                             AgentExecutionBackend::ApiProvider { .. } => {}
                             AgentExecutionBackend::CLIAgentRuntime {
                                 runtime_id,

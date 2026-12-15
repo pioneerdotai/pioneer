@@ -61,6 +61,7 @@ pub struct CodexServiceCompletion {
     pub output_tokens: Option<u64>,
 }
 pub struct CodexService {
+    ask_images: Option<Vec<Vec<u8>>>,
     config: CodexServiceConfig,
     attempt: Mutex<Option<ServiceAttempt>>,
 }
@@ -77,7 +78,15 @@ impl CodexService {
     pub fn new(config: CodexServiceConfig) -> Self {
         Self {
             config,
+            ask_images: None,
             attempt: Mutex::new(None),
+        }
+    }
+    /// A fresh conversation-only invocation, with external tool configuration disabled.
+    pub fn for_ask(config: CodexServiceConfig, images: Vec<Vec<u8>>) -> Self {
+        Self {
+            ask_images: Some(images),
+            ..Self::new(config)
         }
     }
     pub async fn summarize(
@@ -137,8 +146,41 @@ impl CodexService {
                 &request.instructions,
             )
             .context(ServiceStage("cli_configuration"))?;
-            let config = process_config(&self.config, directory.path(), request)
+            let mut config = process_config(&self.config, directory.path(), request)
                 .context(ServiceStage("cli_configuration"))?;
+            if let Some(images) = self.ask_images.as_ref() {
+                // Keep the selected account. Never import user MCP servers or
+                // plugins. A CLI lacking these controls must reject the invocation.
+                config.args.pop(); // stdin marker
+                config.args.push("--ignore-user-config".into());
+                for setting in [
+                    "features.plugins=false",
+                    "features.apps=false",
+                    "features.memories=false",
+                    "features.apply_patch_freeform=false",
+                    "features.code_mode=false",
+                    "mcp_servers={}",
+                ] {
+                    config.args.extend(["--config".into(), setting.into()]);
+                }
+                for (index, bytes) in images.iter().enumerate() {
+                    let extension = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                        "png"
+                    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+                        "jpg"
+                    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(&b"WEBP"[..]) {
+                        "webp"
+                    } else {
+                        bail!("Codex Ask requires a PNG, JPEG or WebP attachment");
+                    };
+                    let path = directory.path().join(format!("image-{index}.{extension}"));
+                    std::fs::write(&path, bytes)?;
+                    config
+                        .args
+                        .extend(["--image".into(), path.to_string_lossy().into_owned()]);
+                }
+                config.args.push("-".into());
+            }
             let mut process =
                 spawn_cli_agent_process(&config).context(ServiceStage("cli_spawn"))?;
             let (stdout, mut stdin) = process.take_stdio().context(ServiceStage("cli_stdio"))?;

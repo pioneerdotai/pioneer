@@ -3,6 +3,7 @@ pub(crate) mod agent_action_tools;
 mod agent_route_handlers;
 mod agent_runtime;
 mod apps;
+mod ask;
 pub(crate) use apps::idle::{AppActivityHold, AppIdleSettings};
 mod artifact_finalization_diagnostics;
 mod artifact_registration;
@@ -2105,6 +2106,11 @@ impl MessageProcessor {
     }
 
     pub async fn bind_agent_tool_bridges(self: &Arc<Self>) {
+        let processor = Arc::downgrade(self);
+        self.agent_manager
+            .bind_ask_cli(Arc::new(move |workspace, provider, backend| {
+                ask::provider(processor.clone(), workspace, provider, backend)
+            }));
         self.tool_loop_config
             .computer_use
             .image_admission

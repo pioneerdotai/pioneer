@@ -2759,7 +2759,17 @@ impl NativeRuntimeDependencyState {
     }
 }
 
+/// An isolated completion transport. Never inserted into the shared API registry.
+pub type AskCliProviderFactory = dyn Fn(
+        &str,
+        &str,
+        &pioneer_protocol::TurnSecurityBackendSnapshot,
+    ) -> anyhow::Result<Arc<dyn pioneer_provider::Provider>>
+    + Send
+    + Sync;
+
 pub(crate) struct NativeRuntimeDependencies {
+    ask_cli: std::sync::OnceLock<Arc<AskCliProviderFactory>>,
     state: RwLock<NativeRuntimeDependencyState>,
     tool_bundle_artifacts: Arc<AgentToolBundleArtifactStore>,
 }
@@ -2771,6 +2781,7 @@ impl NativeRuntimeDependencies {
         memory_provider: Option<Arc<dyn AgentMemoryProvider>>,
     ) -> Self {
         Self {
+            ask_cli: std::sync::OnceLock::new(),
             state: RwLock::new(NativeRuntimeDependencyState {
                 context_controller: None,
                 generation: initial_native_runtime_generation(),
@@ -3181,6 +3192,24 @@ impl AgentManager {
             .await
             .context_controller
             .is_some()
+    }
+
+    pub fn bind_ask_cli(&self, factory: Arc<AskCliProviderFactory>) {
+        let _ = self.runtime_dependencies.ask_cli.set(factory);
+    }
+
+    pub fn ask_cli_provider(
+        &self,
+        workspace: &str,
+        provider: &str,
+        backend: &pioneer_protocol::TurnSecurityBackendSnapshot,
+    ) -> anyhow::Result<Arc<dyn pioneer_provider::Provider>> {
+        let factory = self
+            .runtime_dependencies
+            .ask_cli
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("Isolated Ask CLI service is unavailable"))?;
+        factory(workspace, provider, backend)
     }
 
     pub async fn set_context_controller(

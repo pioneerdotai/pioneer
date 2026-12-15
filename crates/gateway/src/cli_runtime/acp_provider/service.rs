@@ -39,6 +39,7 @@ pub(crate) struct AcpSummaryService {
     instance: EffectiveGatewayCliAgentRuntimeInstanceConfig,
     environment: SensitiveEnvironment,
     owner: Mutex<Option<(Arc<AcpClient>, tempfile::TempDir)>>,
+    deltas: Option<mpsc::Sender<String>>,
 }
 
 pub(crate) struct AcpServiceCompletion {
@@ -55,7 +56,13 @@ impl AcpSummaryService {
             instance,
             environment,
             owner: Mutex::new(None),
+            deltas: None,
         }
+    }
+
+    pub(crate) fn with_ask_deltas(mut self, deltas: Option<mpsc::Sender<String>>) -> Self {
+        self.deltas = deltas;
+        self
     }
 
     pub(crate) async fn summarize(
@@ -110,6 +117,7 @@ impl AcpSummaryService {
                 instructions,
                 input,
                 timeout,
+                self.deltas.as_ref(),
             )
             .await
             .map_err(classify_service_error)
@@ -158,6 +166,7 @@ async fn run_prompt(
     instructions: &str,
     input: String,
     timeout: Duration,
+    deltas: Option<&mpsc::Sender<String>>,
 ) -> Result<AcpServiceCompletion> {
     let active = OnceLock::<(String, JsonlRpcId)>::new();
     let send = async {
@@ -235,7 +244,16 @@ async fn run_prompt(
                         && let Some(params) = notice.params
                         && params["sessionId"].as_str() == Some(session.as_str())
                     {
+                        let previous = output.len();
                         append_service_update(&mut output, &params["update"])?;
+                        if let Some(sender) = deltas
+                            && output.len() > previous
+                        {
+                            sender
+                                .send(output[previous..].to_owned())
+                                .await
+                                .map_err(|_| anyhow::anyhow!("Ask cancelled"))?;
+                        }
                     }
                 }
                 JsonlRpcIncomingMessage::Response(response)

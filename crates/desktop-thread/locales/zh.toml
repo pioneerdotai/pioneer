@@ -137,6 +137,8 @@
 "chat.composer.model.reasoning_default" = "默认"
 "chat.composer.model.reasoning_label" = "推理强度"
 "chat.composer.model.select_label" = "选择模型"
+"chat.composer.ask_placeholder" = "提出问题"
+"chat.composer.ask_runtime_unavailable" = "此 CLI 无法在 Ask 中禁用所有工具。请选择 API 模型。"
 "chat.composer.placeholder" = "编写消息"
 "chat.composer.reply.cancel" = "取消回复"
 "chat.composer.send_failed" = "发送时发生错误。重试前请检查对话。"

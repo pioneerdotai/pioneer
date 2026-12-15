@@ -530,6 +530,24 @@ pub fn order_transcription_selector_models(models: &mut [ProviderModelInfo]) {
     });
 }
 
+/// Missing binary metadata is resolved by the gateway at admission.
+pub fn runtime_supports_ask(runtime: &RuntimeSummary) -> bool {
+    match runtime.kind {
+        CLIAgentRuntimeKind::OpenCode => false,
+        CLIAgentRuntimeKind::Acp => pioneer_protocol::AcpAgent::for_instance(
+            &runtime.runtime_id,
+            runtime.binary_path.as_deref(),
+        )
+        .is_some_and(|agent| {
+            matches!(
+                agent,
+                pioneer_protocol::AcpAgent::GROK | pioneer_protocol::AcpAgent::ANTIGRAVITY
+            )
+        }),
+        CLIAgentRuntimeKind::Codex | CLIAgentRuntimeKind::Claude => true,
+    }
+}
+
 pub fn cli_runtime_provider_key(runtime_id: &str) -> String {
     format!("{CLI_RUNTIME_PROVIDER_PREFIX}{runtime_id}")
 }

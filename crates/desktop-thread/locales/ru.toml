@@ -137,6 +137,8 @@
 "chat.composer.model.reasoning_default" = "По умолчанию"
 "chat.composer.model.reasoning_label" = "Уровень рассуждения"
 "chat.composer.model.select_label" = "Выбрать модель"
+"chat.composer.ask_placeholder" = "Задайте вопрос"
+"chat.composer.ask_runtime_unavailable" = "Этот CLI не может отключить все инструменты для Ask. Выберите модель через API."
 "chat.composer.placeholder" = "Напишите сообщение"
 "chat.composer.reply.cancel" = "Отменить ответ"
 "chat.composer.send_failed" = "Ошибка при отправке. Проверьте переписку перед повторной попыткой."

@@ -137,6 +137,8 @@
 "chat.composer.model.reasoning_default" = "デフォルト"
 "chat.composer.model.reasoning_label" = "推論エフォート"
 "chat.composer.model.select_label" = "モデルを選択"
+"chat.composer.ask_placeholder" = "質問してください"
+"chat.composer.ask_runtime_unavailable" = "この CLI では Ask のすべてのツールを無効にできません。API モデルを選択してください。"
 "chat.composer.placeholder" = "メッセージを書く"
 "chat.composer.reply.cancel" = "返信をキャンセル"
 "chat.composer.send_failed" = "送信中にエラーが発生しました。再試行する前に会話を確認してください。"

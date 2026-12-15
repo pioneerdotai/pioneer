@@ -265,7 +265,11 @@ where
             workspace_id: request.workspace_id.clone(),
             thread_id: request.thread_id.clone(),
             turn_id: request.turn_id.clone(),
-            endpoint_kind: request.endpoint_kind,
+            endpoint_kind: if request.selected_mode == Some(ThreadMode::Chat) {
+                None
+            } else {
+                request.endpoint_kind
+            },
             text: String::new(),
             attachments: request.attachments,
             capabilities: request.capabilities,
@@ -343,7 +347,7 @@ pub fn build_prepared_voice_composer_snapshot(
         .collect::<Vec<_>>();
     let selected_mode = context.selected_mode.unwrap_or(ThreadMode::Agent);
     let message_mode = selected_mode == ThreadMode::Message;
-    let capabilities = if message_mode {
+    let capabilities = if selected_mode != ThreadMode::Agent {
         Vec::new()
     } else {
         prepared.capabilities
@@ -368,7 +372,7 @@ pub fn build_prepared_voice_composer_snapshot(
     } else {
         context.selected_reasoning_effort
     };
-    let cli_runtime_options = if message_mode {
+    let cli_runtime_options = if selected_mode != ThreadMode::Agent {
         None
     } else if matches!(
         &execution_backend,
@@ -424,7 +428,7 @@ pub fn build_prepared_voice_composer_snapshot(
             mode: Some(selected_mode),
             execution_backend,
             reasoning: turn_start::turn_reasoning_selection_from_effort(selected_reasoning_effort),
-            permission_profile: (!message_mode).then(|| {
+            permission_profile: (selected_mode == ThreadMode::Agent).then(|| {
                 composer_permissions::turn_permission_profile_selection_from_composer_mode(
                     context.permission_mode,
                 )
@@ -867,7 +871,7 @@ pub fn can_submit_composer_message(input: ComposerSubmitAvailabilityInput<'_>) -
         && composer_has_sendable_content(
             input.text,
             input.has_attachments,
-            !is_message && input.has_capabilities,
+            input.selected_mode == ThreadMode::Agent && input.has_capabilities,
         )
 }
 

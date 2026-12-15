@@ -113,6 +113,7 @@ impl ComposerView {
         let attachments = self.composer_domain().attachments.clone();
         let capabilities = self.effective_composer_capabilities();
         let skill_chips = self.composer_skill_chips();
+        let ask_unavailable = self.ask_runtime_unavailable();
         let composer_error = self
             .composer_edit_target()
             .and_then(|target| {
@@ -123,6 +124,9 @@ impl ComposerView {
                         t!("timeline.message.edit_failed").to_string()
                     }
                 })
+            })
+            .or_else(|| {
+                ask_unavailable.then(|| t!("chat.composer.ask_runtime_unavailable").to_string())
             })
             .or_else(|| self.composer_upload_error.clone());
         let microphone_error = self.desktop_microphone_error_message(cx);
@@ -150,7 +154,8 @@ impl ComposerView {
         } else {
             self.can_submit_message(cx)
         };
-        let has_cli_runtime_steer_target = has_in_flight_turn
+        let has_cli_runtime_steer_target = self.composer_domain().selected_mode != ThreadMode::Chat
+            && has_in_flight_turn
             && self
                 .client
                 .thread_snapshot(&self.thread_id)
@@ -180,12 +185,15 @@ impl ComposerView {
         let desktop_voice_context_locked = self.desktop_voice_context_locked();
         let desktop_voice_hold_ui_active = self.voice.read(cx).desktop_voice_hold_ui_active();
         let desktop_voice_send_processing = self.voice.read(cx).desktop_voice_send_processing();
-        let voice_entry_availability =
-            if show_app_context || editing_message || (has_in_flight_turn && !message_mode) {
-                DesktopVoiceEntryAvailability::Hidden
-            } else {
-                self.voice.read(cx).desktop_voice_entry_availability()
-            };
+        let voice_entry_availability = if ask_unavailable
+            || show_app_context
+            || editing_message
+            || (has_in_flight_turn && !message_mode)
+        {
+            DesktopVoiceEntryAvailability::Hidden
+        } else {
+            self.voice.read(cx).desktop_voice_entry_availability()
+        };
         let composer_busy = self.composer_upload_in_progress() || self.message_mutation_pending();
         let composer_primary_action =
             resolve_desktop_composer_primary_action(DesktopComposerPrimaryActionInput {
@@ -353,11 +361,11 @@ impl ComposerView {
                                             .when_some(mention_picker, |this, picker| {
                                                 this.child(picker)
                                             })
+                                            .when(self.composer_domain().selected_mode == ThreadMode::Agent, |this| {
+                                                this.child(self.render_composer_permission_selector(cx))
+                                            })
                                             .when(!message_mode, |this| {
-                                                this.child(
-                                                    self.render_composer_permission_selector(cx),
-                                                )
-                                                .child(self.render_composer_model_selector(cx))
+                                                this.child(self.render_composer_model_selector(cx))
                                             }),
                                     )
                                     .child(
@@ -566,7 +574,8 @@ impl ComposerView {
         };
         let desktop_entity = cx.entity().clone();
         let capabilities = self.principal_presentation_capabilities();
-        let can_start_agent = self.can_start_active_thread_agent_presentation();
+        let can_start_agent = self.composer_domain().selected_mode == ThreadMode::Agent
+            && self.can_start_active_thread_agent_presentation();
         let can_use_skills = capabilities.can_use_skills && can_start_agent;
         let can_use_mcp = capabilities.can_use_mcp && can_start_agent;
         let can_attach = self.active_artifact_presentation_policy().can_attach;

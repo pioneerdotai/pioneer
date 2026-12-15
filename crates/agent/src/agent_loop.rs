@@ -285,6 +285,39 @@ impl Drop for TurnTaskObservation {
     }
 }
 
+fn resolve_turn_provider(
+    registry: &ProviderRegistry,
+    dependencies: &NativeRuntimeDependencies,
+    workspace: &str,
+    request: &ActiveTurnRequest,
+) -> anyhow::Result<Arc<dyn Provider>> {
+    if request.mode == ThreadMode::Chat {
+        let security = request
+            .execution_security_snapshot
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Ask requires a security snapshot"))?;
+        if security.backend.execution_backend
+            != pioneer_protocol::TurnSecurityExecutionBackendKind::Native
+        {
+            anyhow::ensure!(
+                security.permission_profile.denies_all_actions()
+                    && request.permission_profile.denies_all_actions(),
+                "Ask requires a no-action policy"
+            );
+            let factory = dependencies
+                .ask_cli
+                .get()
+                .ok_or_else(|| anyhow::anyhow!("Isolated Ask CLI service is unavailable"))?;
+            return factory(workspace, &request.provider_name, &security.backend);
+        }
+        anyhow::ensure!(
+            !request.provider_name.starts_with("cli_runtime:"),
+            "Ask requires an explicit CLI runtime"
+        );
+    }
+    Ok(registry.get_or_create_for_workspace(workspace, &request.provider_name)?)
+}
+
 pub(super) async fn run_agent_loop(
     thread_id: String,
     workspace_id: String,
@@ -577,9 +610,12 @@ pub(super) async fn run_agent_loop(
                     execution_security_snapshot,
                 };
 
-                let provider = match provider_registry
-                    .get_or_create_for_workspace(workspace_id.as_str(), &provider_name)
-                {
+                let provider = match resolve_turn_provider(
+                    &provider_registry,
+                    &runtime_dependencies,
+                    &workspace_id,
+                    &turn_request,
+                ) {
                     Ok(p) => p,
                     Err(e) => {
                         let _ = ack.send(Err(AgentStartError::Internal(format!(
@@ -884,9 +920,11 @@ pub(super) async fn run_agent_loop(
                                 usage: next_turn_request.execution_usage.snapshot(),
                             });
 
-                        let provider = match provider_registry.get_or_create_for_workspace(
-                            workspace_id.as_str(),
-                            next_turn_request.provider_name.as_str(),
+                        let provider = match resolve_turn_provider(
+                            &provider_registry,
+                            &runtime_dependencies,
+                            &workspace_id,
+                            &next_turn_request,
                         ) {
                             Ok(provider) => provider,
                             Err(error) => {
@@ -1346,9 +1384,11 @@ pub(super) async fn run_agent_loop(
                         );
                     }
 
-                    let provider = match provider_registry.get_or_create_for_workspace(
-                        workspace_id.as_str(),
-                        turn_request.provider_name.as_str(),
+                    let provider = match resolve_turn_provider(
+                        &provider_registry,
+                        &runtime_dependencies,
+                        &workspace_id,
+                        &turn_request,
                     ) {
                         Ok(provider) => provider,
                         Err(error) => {
@@ -1471,9 +1511,11 @@ pub(super) async fn run_agent_loop(
                     );
                 }
 
-                let provider = match provider_registry.get_or_create_for_workspace(
-                    workspace_id.as_str(),
-                    turn_request.provider_name.as_str(),
+                let provider = match resolve_turn_provider(
+                    &provider_registry,
+                    &runtime_dependencies,
+                    &workspace_id,
+                    &turn_request,
                 ) {
                     Ok(provider) => provider,
                     Err(error) => {
@@ -1647,9 +1689,11 @@ pub(super) async fn run_agent_loop(
                     );
                 }
 
-                let provider = match provider_registry.get_or_create_for_workspace(
-                    workspace_id.as_str(),
-                    active_request.provider_name.as_str(),
+                let provider = match resolve_turn_provider(
+                    &provider_registry,
+                    &runtime_dependencies,
+                    &workspace_id,
+                    &active_request,
                 ) {
                     Ok(provider) => provider,
                     Err(error) => {

@@ -162,6 +162,27 @@ impl ComposerView {
         )
         .capabilities
     }
+    pub(super) fn ask_runtime_unavailable(&self) -> bool {
+        let domain = self.composer_domain();
+        if domain.selected_mode != pioneer_client::timeline::types::ThreadMode::Chat {
+            return false;
+        }
+        let Some(id) = domain
+            .selected_provider
+            .as_deref()
+            .and_then(pioneer_client::providers::list::runtime_id_from_cli_runtime_provider_key)
+        else {
+            return false;
+        };
+        self.active_workspace_id()
+            .and_then(|workspace| self.client.provider_runtime_snapshot(&workspace))
+            .is_some_and(|p| {
+                p.runtimes().iter().any(|row| {
+                    row.runtime().runtime_id == id
+                        && !pioneer_client::providers::list::runtime_supports_ask(row.runtime())
+                })
+            })
+    }
     pub(super) fn has_complete_composer_model_selection(&self) -> bool {
         self.composer_input
             .as_ref()
