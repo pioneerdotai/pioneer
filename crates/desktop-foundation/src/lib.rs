@@ -20,7 +20,7 @@ mod binding;
 mod catalog_binding;
 mod identity;
 
-pub use avatar::AvatarSurface;
+pub use avatar::{AvatarSurface, pioneer_avatar_slot};
 pub use binding::{ClientBindingRegistrar, ClientBindingRegistration, ClientPublicationSink};
 pub use catalog_binding::CatalogBinding;
 pub use identity::ClientIdentityRef;

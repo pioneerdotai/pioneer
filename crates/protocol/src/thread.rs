@@ -221,6 +221,17 @@ pub struct ThreadParticipantsChangedNotification {
 pub struct PioneerAvatar {
     pub static_revision: String,
     pub animated_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_frame: Option<PioneerAvatarFrame>,
+}
+
+// Both WebPs share this placement. The full image size and its top-left
+// offset are expressed in thousandths of the resting avatar's square.
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PioneerAvatarFrame {
+    pub scale_milli: u16,
+    pub offset_x_milli: i16,
+    pub offset_y_milli: i16,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]

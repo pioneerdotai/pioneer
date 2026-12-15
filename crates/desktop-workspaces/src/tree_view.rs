@@ -1406,13 +1406,14 @@ impl ThreadSidebarView {
                 _ => false,
             };
 
-        let pioneer = self
+        let workspace_tree = self
             .input
             .as_ref()
             .filter(|input| {
                 Some(input.snapshot().workspace_id.as_str()) == self.active_workspace_id()
             })
-            .and_then(|input| input.snapshot().pioneer_thread());
+            .map(|input| input.snapshot());
+        let pioneer = workspace_tree.and_then(|tree| tree.pioneer_thread());
         // Keep the ghost hover, but use the selected fill from mouse-down onward.
         let theme = cx.theme();
         let inactive_foreground = theme
@@ -1450,10 +1451,15 @@ impl ThreadSidebarView {
                 let icon = if let (Some(_), Some((still, animated))) = (thread, &self.pioneer_icons)
                 {
                     let image = if selected { animated } else { still };
-                    self.pioneer_images
-                        .element(Some(image))
-                        .size_6()
-                        .into_any_element()
+                    let frame = workspace_tree
+                        .and_then(|tree| tree.pioneer_avatar.as_ref())
+                        .and_then(|avatar| avatar.rest_frame);
+                    pioneer_desktop_foundation::pioneer_avatar_slot(
+                        self.pioneer_images.element(Some(image)),
+                        frame,
+                    )
+                    .size_6()
+                    .into_any_element()
                 } else if thread.is_some() {
                     img("app-icon-1024.png")
                         .size_6()
@@ -1477,13 +1483,16 @@ impl ThreadSidebarView {
                 Button::new(id)
                     .custom(shortcut_style)
                     .justify_start()
-                    .px_2()
+                    // Button clips its content. Keep the padding inside that
+                    // clip so the character can widen on landing.
+                    .px_0()
                     .group(id)
                     .selected(selected)
                     .when(!selected, |button| button.text_color(inactive_foreground))
                     .child(
                         h_flex()
                             .w_full()
+                            .px_2()
                             .items_center()
                             .justify_start()
                             .gap_2()

@@ -200,6 +200,9 @@ impl DesktopMemberAvatarState {
                 )
             });
     }
+    pub(crate) fn pioneer_frame(&self) -> Option<pioneer_client::avatars::PioneerAvatarFrame> {
+        self.binding.pioneer_avatar.borrow().as_ref()?.rest_frame
+    }
     pub(crate) fn pioneer_revision(&self, reduced_motion: bool) -> Option<String> {
         let avatar = self.binding.pioneer_avatar.borrow();
         let avatar = avatar.as_ref()?;

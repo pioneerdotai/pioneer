@@ -3,8 +3,10 @@
 mod gaze;
 
 use super::MessageProcessor;
-use anyhow::Result;
-use pioneer_protocol::{PioneerAvatar, PrincipalId, SYSTEM_AGENT_AVATAR_MAX_BYTES};
+use anyhow::{Result, ensure};
+use pioneer_protocol::{
+    PioneerAvatar, PioneerAvatarFrame, PrincipalId, SYSTEM_AGENT_AVATAR_MAX_BYTES,
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -113,9 +115,40 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// The still is frame zero. Measure its silhouette just once, ignoring faint
+// antialiasing at the edges. The center can be below the canvas center when
+// most of the extra space is above the character for its jump.
+fn rest_frame(still: &[u8]) -> Result<PioneerAvatarFrame> {
+    let image = image::load_from_memory_with_format(still, image::ImageFormat::WebP)?.into_rgba8();
+    let (width, height) = image.dimensions();
+    let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+    for (x, y, pixel) in image.enumerate_pixels() {
+        if pixel[3] >= 128 {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+    }
+    ensure!(
+        width == height && right > left && bottom > top,
+        "invalid Pioneer avatar silhouette"
+    );
+    let edge = (right - left).max(bottom - top);
+    let unit = 1000. / edge as f32;
+    let offset = |start: u32, end: u32| (500. - (start + end) as f32 * 0.5 * unit).round() as i16;
+    Ok(PioneerAvatarFrame {
+        scale_milli: (width as f32 * unit).round() as u16,
+        offset_x_milli: offset(left, right),
+        offset_y_milli: offset(top, bottom),
+    })
+}
+
 fn ensure_pair(dir: &Path, seed: &str) -> Result<PioneerAvatar> {
     let manifest = dir.join(format!("{seed}.json"));
-    if let Some(pair) = published_pair(dir, &manifest) {
+    if let Some(pair) = published_pair(dir, &manifest)
+        && pair.rest_frame.is_some()
+    {
         return Ok(pair);
     }
     fs::create_dir_all(dir)?;
@@ -127,8 +160,20 @@ fn ensure_pair(dir: &Path, seed: &str) -> Result<PioneerAvatar> {
         .write(true)
         .open(manifest.with_extension("lock"))?;
     fs4::FileExt::lock(&lock)?;
-    if let Some(pair) = published_pair(dir, &manifest) {
-        return Ok(pair);
+    if let Some(mut pair) = published_pair(dir, &manifest) {
+        if pair.rest_frame.is_some() {
+            return Ok(pair);
+        }
+        // Older manifests already have both WebPs. Keep their immutable
+        // revisions and update only the manifest under the same lock.
+        if let Ok(still) = fs::read(dir.join(format!("{}.webp", pair.static_revision)))
+            && digest(&still) == pair.static_revision
+            && let Ok(frame) = rest_frame(&still)
+        {
+            pair.rest_frame = Some(frame);
+            publish(&manifest, &serde_json::to_vec(&pair)?)?;
+            return Ok(pair);
+        }
     }
     let (still, animated) = gaze::render(seed)?;
     let save = |bytes: &[u8]| -> Result<String> {
@@ -143,6 +188,7 @@ fn ensure_pair(dir: &Path, seed: &str) -> Result<PioneerAvatar> {
     let pair = PioneerAvatar {
         static_revision: save(&still)?,
         animated_revision: save(&animated)?,
+        rest_frame: Some(rest_frame(&still)?),
     };
     // Publish both revisions together only after the two immutable files exist.
     publish(&manifest, &serde_json::to_vec(&pair)?)?;
@@ -154,6 +200,25 @@ mod tests {
     use super::*;
     use image::{AnimationDecoder, codecs::webp::WebPDecoder};
     use std::io::Cursor;
+
+    #[test]
+    fn resting_pose_fills_the_slot_and_leaves_the_jump_above_it() {
+        // An 8x6 body in a 10x10 canvas. Its center is one pixel below center.
+        let image = image::RgbaImage::from_fn(10, 10, |x, y| {
+            let inside = (1..9).contains(&x) && (3..9).contains(&y);
+            image::Rgba([0, 0, 0, if inside { 255 } else { 1 }])
+        });
+        let mut webp = Cursor::new(Vec::new());
+        image.write_to(&mut webp, image::ImageFormat::WebP).unwrap();
+        assert_eq!(
+            rest_frame(webp.get_ref()).unwrap(),
+            PioneerAvatarFrame {
+                scale_milli: 1250,
+                offset_x_milli: -125,
+                offset_y_milli: -250,
+            }
+        );
+    }
 
     #[test]
     fn paired_avatar_is_reused_and_recovers_a_missing_file() {
@@ -201,6 +266,13 @@ mod tests {
         assert!(left.abs_diff(width - right) <= 1 && top.abs_diff(height - bottom) <= 1);
 
         let modified = still.metadata().unwrap().modified().unwrap();
+        assert!(pair.rest_frame.unwrap().scale_milli > 1000);
+        let manifest = dir.join(format!("{seed}.json"));
+        let mut legacy = pair.clone();
+        legacy.rest_frame = None;
+        fs::write(&manifest, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(ensure_pair(dir, &seed).unwrap(), pair);
+        assert_eq!(published_pair(dir, &manifest).unwrap(), pair);
         assert_eq!(ensure_pair(dir, &seed).unwrap(), pair);
         assert_eq!(still.metadata().unwrap().modified().unwrap(), modified);
         fs::remove_file(&animated).unwrap();

@@ -1,11 +1,34 @@
 use gpui_kit::{
-    App, Asset, ImageCacheError, ImageSource, ImgResourceLoader, IntoElement, Pixels, RenderImage,
-    RenderOnce, Resource, SharedString, Styled, Window,
+    App, Asset, Div, ImageCacheError, ImageSource, ImgResourceLoader, IntoElement, ParentElement,
+    Pixels, RenderImage, RenderOnce, Resource, SharedString, Styled, Window,
     component::{Sizable, avatar::Avatar},
+    div,
     prelude::FluentBuilder,
+    relative,
 };
 use image::{Frame, RgbaImage, imageops};
+use pioneer_client::avatars::PioneerAvatarFrame;
 use std::{path::Path, sync::Arc};
+
+/// The parent keeps the normal avatar size. Only the WebP extends outside it,
+/// with the same origin for the still and every frame of the animation.
+pub fn pioneer_avatar_slot(
+    image: impl IntoElement + Styled,
+    frame: Option<PioneerAvatarFrame>,
+) -> Div {
+    let image = match frame {
+        Some(frame) => image
+            .size(relative(f32::from(frame.scale_milli) / 1000.))
+            .ml(relative(f32::from(frame.offset_x_milli) / 1000.))
+            .mt(relative(f32::from(frame.offset_y_milli) / 1000.)),
+        None => image.size_full(),
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_start()
+        .child(image.flex_none())
+}
 
 /// GPUI's linear texture sampler misses fine features when drawing a 1024px
 /// mark at a few dozen pixels. Filter once per immutable path and device size
