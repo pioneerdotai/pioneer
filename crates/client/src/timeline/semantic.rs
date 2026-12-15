@@ -3484,6 +3484,12 @@ fn upsert_assistant_message_block(
             .or(Some(now_unix_ms)),
         updated_at_unix_ms: Some(now_unix_ms),
         kind: TimelineBlockKind::AssistantMessage {
+            outputs: existing
+                .and_then(|block| match &block.kind {
+                    TimelineBlockKind::AssistantMessage { outputs, .. } => Some(outputs.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
             html_publications: existing
                 .and_then(|block| match &block.kind {
                     TimelineBlockKind::AssistantMessage {
@@ -7990,6 +7996,7 @@ mod tests {
             started_at_unix_ms: Some(3),
             updated_at_unix_ms: Some(3),
             kind: TimelineBlockKind::AssistantMessage {
+                outputs: Vec::new(),
                 html_publications: Vec::new(),
                 item_id: format!("item_{block_id}"),
                 text: "final **markdown**".to_owned(),

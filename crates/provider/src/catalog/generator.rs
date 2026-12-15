@@ -14,12 +14,32 @@ mod rules;
 #[path = "sources.rs"]
 mod sources;
 
+// Supplementary operation metadata is optional for historical snapshots.
+// It must never supply account availability, prices, or conversation defaults.
+pub(super) const ROUTER_IMAGES: &str = "https://openrouter.ai/api/v1/images/models";
+pub(super) const OPERATION_METADATA: &str =
+    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
+pub(super) const OPENAI_SPEC: &str =
+    "https://raw.githubusercontent.com/openai/openai-openapi/main/openapi.json";
+pub(super) const IMAGE_SOURCES: [&str; 3] = [ROUTER_IMAGES, OPENAI_SPEC, OPERATION_METADATA];
+
 pub const SOURCE_URLS: [&str; 4] = [
     "https://models.dev/api.json",
     "https://openrouter.ai/api/v1/models",
     "https://ai-gateway.vercel.sh/v1/models",
     "https://integrate.api.nvidia.com/v1/models",
 ];
+
+/// Match model-list sources by the same endpoint identity used by the factory.
+pub(super) fn model_list_sources() -> impl Iterator<Item = (&'static str, &'static str)> {
+    SOURCE_URLS.into_iter().filter_map(|url| {
+        let base = url.strip_suffix("/models")?;
+        let mut matching = crate::definition::provider_definitions()
+            .filter(|definition| definition.default_base_url == Some(base));
+        let provider = matching.next()?;
+        matching.next().is_none().then_some((url, provider.name))
+    })
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,7 +64,24 @@ impl SourceSnapshot {
         if source.status != 200 || source.error.is_some() || !source.body.is_object() {
             return None;
         }
-        let valid = if url == SOURCE_URLS[0] {
+        let valid = if url == OPENAI_SPEC {
+            sources::openai_generation_ids(&source.body)
+                .next()
+                .is_some()
+        } else if url == ROUTER_IMAGES {
+            source.body["data"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| sources::router_image(row).is_some()))
+        } else if url == OPERATION_METADATA {
+            source.body.as_object().is_some_and(|rows| {
+                rows.values().any(|row| {
+                    matches!(
+                        row["mode"].as_str(),
+                        Some("image_generation" | "image_edit")
+                    ) && row["litellm_provider"].is_string()
+                })
+            })
+        } else if url == SOURCE_URLS[0] {
             source.body.as_object().is_some_and(|providers| {
                 providers
                     .values()
@@ -105,6 +142,8 @@ impl SourceSnapshot {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GeneratedCatalog {
     pub models: BTreeMap<String, BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) image_models: super::ImageModels,
     /// Financial contracts for existing non-chat operations; never picker entries.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub billing_models: BTreeMap<String, BTreeMap<String, Value>>,
@@ -366,9 +405,15 @@ pub fn generate(snapshot: &SourceSnapshot, strict: bool) -> Result<GeneratedCata
         models: BTreeMap::new(),
         billing_models: sources::billing_models(snapshot),
         provenance: BTreeMap::new(),
+        image_models: sources::image_models(snapshot),
         tool_capabilities: Some(sources::tool_capabilities(snapshot)),
         diagnostics: SOURCE_URLS
             .iter()
+            .chain(
+                IMAGE_SOURCES
+                    .iter()
+                    .filter(|url| snapshot.sources.contains_key(**url)),
+            )
             .filter(|url| snapshot.source_body(url).is_none())
             .map(|url| CatalogDiagnostic {
                 source: (*url).into(),
@@ -417,6 +462,7 @@ pub fn generate(snapshot: &SourceSnapshot, strict: bool) -> Result<GeneratedCata
                 provider.clone(),
                 BTreeMap::from([(id.clone(), origins.clone())]),
             )]),
+            image_models: Default::default(),
             tool_capabilities: None,
             diagnostics: vec![],
         };

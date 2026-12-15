@@ -16,6 +16,7 @@ pub fn thread_mode_from_db(value: &str) -> Option<ThreadMode> {
     match value {
         "message" => Some(ThreadMode::Message),
         "chat" => Some(ThreadMode::Chat),
+        "image" => Some(ThreadMode::Image),
         "agent" => Some(ThreadMode::Agent),
         _ => None,
     }
@@ -25,6 +26,7 @@ pub fn thread_mode_to_db(mode: ThreadMode) -> &'static str {
     match mode {
         ThreadMode::Message => "message",
         ThreadMode::Chat => "chat",
+        ThreadMode::Image => "image",
         ThreadMode::Agent => "agent",
     }
 }
@@ -119,6 +121,10 @@ mod tests {
     fn thread_db_values_are_snake_case() {
         assert_eq!(thread_mode_to_db(ThreadMode::Message), "message");
         assert_eq!(thread_mode_to_db(ThreadMode::Chat), "chat");
+        assert_eq!(
+            thread_mode_from_db(thread_mode_to_db(ThreadMode::Image)),
+            Some(ThreadMode::Image)
+        );
         assert_eq!(thread_mode_to_db(ThreadMode::Agent), "agent");
         assert_eq!(thread_status_to_db(ThreadStatus::Active), "active");
         assert_eq!(thread_status_to_db(ThreadStatus::Idle), "idle");

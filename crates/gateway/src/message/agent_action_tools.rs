@@ -756,7 +756,11 @@ async fn identity_models_catalog(
                 // Execution-bound defaulting and saved profiles keep raw discovery.
                 let models = if selectable_only {
                     processor
-                        .provider_chat_models_for_selection(workspace_id, definition.name)
+                        .provider_models_for_selection(
+                            workspace_id,
+                            definition.name,
+                            pioneer_protocol::ModelPurpose::Chat,
+                        )
                         .await
                 } else {
                     processor

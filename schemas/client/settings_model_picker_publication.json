@@ -240,6 +240,22 @@
             "null"
           ]
         },
+        "max_input_images": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "min_input_images": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "output_modalities": {
           "type": [
             "array",
@@ -754,6 +770,7 @@
       "type": "string",
       "enum": [
         "Chat",
+        "Image",
         "Compaction",
         "AuxiliaryChat",
         "SelfImprovement",
@@ -868,6 +885,10 @@
       "type": "object",
       "properties": {
         "embeddings": {
+          "type": "boolean",
+          "default": false
+        },
+        "image_generation": {
           "type": "boolean",
           "default": false
         },

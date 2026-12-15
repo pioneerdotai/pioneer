@@ -121,13 +121,24 @@ where
                 .await?;
             }
         } else {
-            let existing_thread = thread::find_thread_by_id(db, payload.thread.id.as_str())
-                .await?
-                .is_some();
-            let creator = (!existing_thread).then_some(actor).flatten();
+            let existing_thread = thread::find_thread_by_id(db, payload.thread.id.as_str()).await?;
+            let creator = existing_thread.is_none().then_some(actor).flatten();
+            // The event retains the execution provider. The thread retains the
+            // previous text selection for the next Agent or Ask submission.
+            let mut conversation_thread;
+            let projected = if !payload.turn.mode.updates_conversation_model()
+                && let Some(existing) = existing_thread
+            {
+                conversation_thread = payload.thread.clone();
+                conversation_thread.model = existing.model;
+                conversation_thread.model_provider = existing.model_provider;
+                &conversation_thread
+            } else {
+                &payload.thread
+            };
             if thread_mutations::upsert_projected_thread(
                 db,
-                &payload.thread,
+                projected,
                 creator,
                 thread_preview_author_json,
                 thread_created_at,

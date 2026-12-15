@@ -223,6 +223,47 @@ pub trait Provider: Send + Sync {
         )
     }
 
+    /// Adapter transport capability. A specific model still needs positive
+    /// generation evidence from scoped discovery or the catalog.
+    fn supports_image_generation(&self) -> bool {
+        false
+    }
+
+    async fn list_image_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        if !self.supports_image_generation() {
+            return Ok(Vec::new());
+        }
+        self.list_models().await
+    }
+
+    fn image_usage_profile(&self, _image_count: usize) -> crate::ProviderUsageProfile {
+        crate::ProviderUsageProfile {
+            api: "image_generation".into(),
+            api_version: None,
+            route: None,
+        }
+    }
+
+    async fn generate_image(
+        &self,
+        _request: crate::ImageGenerationRequest,
+    ) -> Result<crate::GenerationResult<crate::ImageGenerationResponse>> {
+        anyhow::bail!("This provider does not offer image generation")
+    }
+
+    /// Only adapters that can return Pending need to implement this.
+    async fn poll_image_generation(
+        &self,
+        _operation: &crate::ProviderOperationHandle,
+    ) -> Result<crate::GenerationResult<crate::ImageGenerationResponse>> {
+        anyhow::bail!("This provider does not support polling image generation")
+    }
+
+    /// False means the adapter does not support remote cancellation.
+    async fn cancel_generation(&self, _operation: &crate::ProviderOperationHandle) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Purpose-filtered picker list. Raw discovery methods retain their existing
     /// execution/catalog semantics. Registry wrappers add only scoped fallback.
     async fn list_models_for_selection(
@@ -232,6 +273,8 @@ pub trait Provider: Send + Sync {
         use crate::selection::ModelPurpose;
         let models = match purpose {
             ModelPurpose::Chat => self.list_models().await?,
+            ModelPurpose::Image if !self.supports_image_generation() => return Ok(Vec::new()),
+            ModelPurpose::Image => self.list_image_models().await?,
             ModelPurpose::Embeddings => self.list_embedding_models().await?,
             ModelPurpose::Transcription => self.list_transcription_models().await?,
         };

@@ -28,6 +28,8 @@ pub struct ComposerModelPickerProvider {
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ComposerModelPickerPublication {
+    #[serde(default)]
+    pub purpose: pioneer_protocol::ModelPurpose,
     pub provider_rows: Vec<ComposerModelPickerProvider>,
     pub reasoning_rows: Vec<presentation::ReasoningEffortRow>,
     pub selected_provider_ready: bool,
@@ -65,6 +67,9 @@ impl ComposerModelPickerPublication {
         }
     }
     pub fn reasoning_rows(&self) -> Vec<presentation::ReasoningEffortRow> {
+        if self.purpose == pioneer_protocol::ModelPurpose::Image {
+            return vec![];
+        }
         self.selector
             .models()
             .iter()
@@ -139,6 +144,7 @@ enum RequestKind {
 }
 #[derive(Clone)]
 struct ModelPickerWork {
+    purpose: pioneer_protocol::ModelPurpose,
     identity: ComposerOperationIdentity,
     generation: u64,
     workspace: String,
@@ -227,7 +233,9 @@ impl ClientCore {
         else {
             return;
         };
-        if current.selector.cli_runtimes() == runtimes.as_slice() {
+        if !current.selector.mode().has_cli_runtimes()
+            || current.selector.cli_runtimes() == runtimes.as_slice()
+        {
             return;
         }
         let mut next = (*current).clone();
@@ -290,6 +298,16 @@ impl ClientCore {
         {
             next.reasoning_rows
                 .retain(|row| !matches!(row.effort.as_str(), "none" | "off"));
+        }
+        if next.purpose == pioneer_protocol::ModelPurpose::Image {
+            next.default_reasoning_only = false;
+            next.reasoning_rows.clear();
+            next.context_rows.clear();
+            next.service_rows.clear();
+            next.selected_reasoning_effort = None;
+            next.selected_context_window = None;
+            next.selected_context_authority = None;
+            next.selected_service_mode = None;
         }
         next.selected_provider_ready = list::provider_ready_for_model_selector(
             next.selector.selected_provider(),
@@ -372,7 +390,15 @@ impl ClientCore {
                 draft_id,
                 generation: store.next_operation,
             };
+            let purpose = draft.domain().selected_mode.model_purpose();
+            // Loading and rendering must use the same sources as discovery.
+            let mode = if purpose == pioneer_protocol::ModelPurpose::Image {
+                list::ProviderModelSelectorMode::Image
+            } else {
+                list::ProviderModelSelectorMode::Chat
+            };
             let next = ComposerModelPickerPublication {
+                purpose,
                 context_rows: vec![],
                 service_rows: vec![],
                 default_reasoning_only: false,
@@ -381,9 +407,10 @@ impl ClientCore {
                 selected_provider_ready: false,
                 identity: identity.clone(),
                 revision: 0,
-                selector: ProviderModelSelectorState::new(
+                selector: ProviderModelSelectorState::new_with_mode(
                     draft.domain().selected_provider.clone(),
                     draft.domain().selected_model.clone(),
+                    mode,
                 ),
                 selected_reasoning_effort: draft.domain().selected_reasoning_effort.clone(),
                 selected_context_window: draft.domain().selected_context_window,
@@ -396,7 +423,9 @@ impl ClientCore {
             };
             let transition = self.publish_composer_model_picker(&mut store, next);
             drop(store);
-            self.observe_composer_runtime(&identity.thread_id, Some(identity.draft_id), true);
+            if mode.has_cli_runtimes() {
+                self.observe_composer_runtime(&identity.thread_id, Some(identity.draft_id), true);
+            }
             self.request_composer_model_picker(identity, RequestKind::Providers, false);
             return transition;
         }
@@ -413,7 +442,12 @@ impl ClientCore {
             _ => unreachable!(),
         };
         if matches!(intent, ComposerModelPickerIntent::RetryProviders { .. }) {
-            self.observe_composer_runtime(&identity.thread_id, Some(identity.draft_id), true);
+            if self
+                .composer_model_picker_snapshot(&identity.thread_id)
+                .is_some_and(|picker| picker.purpose == pioneer_protocol::ModelPurpose::Chat)
+            {
+                self.observe_composer_runtime(&identity.thread_id, Some(identity.draft_id), true);
+            }
             return self.request_composer_model_picker(identity, RequestKind::Providers, true);
         }
         if matches!(intent, ComposerModelPickerIntent::RetryModels { .. }) {
@@ -570,15 +604,10 @@ impl ClientCore {
             }
             _ => unreachable!(),
         }
-        let selection = next.selection();
-        let target = composer_capability_target_for_provider(
-            selection.provider.as_deref(),
-            next.selector.cli_runtimes(),
-        );
-        let transition = self.publish_composer_model_picker(&mut store, next);
         if apply {
-            self.apply_composer_model_picker_selection(&mut store, &identity, selection, target);
+            self.apply_composer_model_picker_selection(&mut store, &next, &workspace);
         }
+        let transition = self.publish_composer_model_picker(&mut store, next);
         drop(store);
         if let Some(request) = request {
             self.request_composer_model_picker(identity.clone(), request, false);
@@ -654,10 +683,12 @@ impl ClientCore {
                 next.selector.preload_selected_provider_models();
             }
         }
+        let purpose = next.purpose;
         let selected_acp_model = next.selector.selected_acp_model().map(str::to_owned);
         let transition = self.publish_composer_model_picker(&mut store, next);
         drop(store);
         let work = ModelPickerWork {
+            purpose,
             selected_acp_model,
             identity,
             generation,
@@ -725,29 +756,56 @@ impl ClientCore {
             ModelPickerResult::Providers(api) => {
                 let mut error = None;
                 match api {
-                    Ok(response) => next.selector.apply_provider_list_success(response),
+                    Ok(mut response) => {
+                        if next.purpose == pioneer_protocol::ModelPurpose::Image {
+                            response.providers.retain(|provider| {
+                                provider.capabilities.image_generation
+                                    && list::is_api_provider_key(&provider.name)
+                            });
+                        }
+                        next.selector.apply_provider_list_success(response)
+                    }
                     Err(message) => {
                         next.selector.apply_provider_list_error(message.clone());
                         error = Some(message);
                     }
                 }
-                next.selector
-                    .sync_cli_runtime_snapshot(Self::composer_runtime_rows(
-                        &store,
-                        &work.identity.thread_id,
-                    ));
+                if next.selector.mode().has_cli_runtimes() {
+                    next.selector
+                        .sync_cli_runtime_snapshot(Self::composer_runtime_rows(
+                            &store,
+                            &work.identity.thread_id,
+                        ));
+                }
                 next.providers_request.state = if let Some(message) = error {
                     ComposerCatalogRequestState::Failed { message }
                 } else {
                     ComposerCatalogRequestState::Ready
                 };
-                if let Some(provider) = next.selector.preload_selected_provider_models() {
+                if (next.purpose == pioneer_protocol::ModelPurpose::Chat
+                    || next
+                        .selector
+                        .selected_provider()
+                        .is_some_and(list::is_api_provider_key))
+                    && let Some(provider) = next.selector.preload_selected_provider_models()
+                {
                     next.models_request = Default::default();
                     model_request = Some(RequestKind::Models(provider));
                 }
             }
             ModelPickerResult::Models(result) => match result {
-                Ok(response) => {
+                Ok(mut response) => {
+                    if next.purpose == pioneer_protocol::ModelPurpose::Image {
+                        response.models.retain(|m| {
+                            m.active != Some(false)
+                                && m.capabilities
+                                    .output_modalities
+                                    .as_ref()
+                                    .is_some_and(|output| {
+                                        output.iter().any(|v| v.eq_ignore_ascii_case("image"))
+                                    })
+                        });
+                    }
                     next.selector.apply_provider_models_success(response);
                     next.models_request.state = ComposerCatalogRequestState::Ready;
                     next.validate_effort();
@@ -773,16 +831,7 @@ impl ClientCore {
                             != next.selected_reasoning_effort
                 });
         if apply_effort {
-            let target = composer_capability_target_for_provider(
-                next.selector.selected_provider(),
-                next.selector.cli_runtimes(),
-            );
-            self.apply_composer_model_picker_selection(
-                &mut store,
-                &work.identity,
-                next.selection(),
-                target,
-            );
+            self.apply_composer_model_picker_selection(&mut store, &next, &work.workspace);
         }
         self.publish_composer_model_picker(&mut store, next);
         drop(store);
@@ -799,7 +848,8 @@ impl ClientCore {
         if let Some(current) = store.model_pickers.get(thread).cloned() {
             let mut next = (*current).clone();
             next.closed = true;
-            next.selector = ProviderModelSelectorState::new(None, None);
+            next.selector =
+                ProviderModelSelectorState::new_with_mode(None, None, next.selector.mode());
             next.selected_reasoning_effort = None;
             next.selected_context_window = None;
             next.selected_service_mode = None;
@@ -871,7 +921,7 @@ impl ClientCore {
                     if !core.model_picker_work_current(&work) {
                         continue;
                     }
-                    use crate::providers::store::{ProviderCollectionKey, ProviderModelKind};
+                    use crate::providers::store::ProviderCollectionKey;
                     let key = match &work.kind {
                         RequestKind::Providers => {
                             ProviderCollectionKey::catalog(work.workspace.clone())
@@ -879,7 +929,7 @@ impl ClientCore {
                         RequestKind::Models(provider) => ProviderCollectionKey::models(
                             work.workspace.clone(),
                             provider.clone(),
-                            ProviderModelKind::Chat,
+                            work.purpose,
                         ),
                     };
                     let read = core.read_provider_collection(key, work.refresh);
@@ -935,7 +985,14 @@ fn model_picker_matches(store: &ComposerStore, identity: &ComposerOperationIdent
         && store
             .model_pickers
             .get(&identity.thread_id)
-            .is_some_and(|p| p.identity == *identity && !p.closed)
+            .is_some_and(|p| {
+                p.identity == *identity
+                    && !p.closed
+                    && store
+                        .drafts
+                        .get(&identity.thread_id)
+                        .is_some_and(|d| p.purpose == d.domain().selected_mode.model_purpose())
+            })
 }
 fn model_picker_work_matches(store: &ComposerStore, work: &ModelPickerWork) -> bool {
     if !model_picker_matches(store, &work.identity) {
@@ -1103,7 +1160,7 @@ mod tests {
             providers: vec!["provider", "other"]
                 .into_iter()
                 .map(|name| {
-                    serde_json::from_value(serde_json::json!({"name":name,"available":true}))
+                    serde_json::from_value(serde_json::json!({"name":name,"available":true,"capabilities":{"image_generation":true}}))
                         .unwrap()
                 })
                 .collect(),
@@ -1262,6 +1319,150 @@ mod tests {
     }
 
     #[test]
+    fn image_picker_accepts_new_api_providers_and_requires_verified_output() {
+        let (core, rx) = fixture();
+        let draft = core.composer_snapshot("a").unwrap();
+        core.composer_intent(ComposerIntent::Domain {
+            thread_id: "a".into(),
+            draft_id: draft.draft_id(),
+            action: ComposerDomainAction::SetModeFromUser {
+                mode: ThreadMode::Image,
+            },
+        });
+        let identity = open(&core, true);
+        let request = rx.try_recv().unwrap();
+        assert_eq!(request.purpose, pioneer_protocol::ModelPurpose::Image);
+        assert!(
+            core.composer_model_picker_snapshot("a")
+                .unwrap()
+                .selector
+                .loading_providers()
+        );
+        let ModelPickerResult::Providers(Ok(mut catalog)) = providers() else {
+            unreachable!()
+        };
+        catalog.providers[0].capabilities.image_generation = false;
+        core.complete_composer_model_picker(request, ModelPickerResult::Providers(Ok(catalog)));
+        let picker = core.composer_model_picker_snapshot("a").unwrap();
+        assert!(picker.provider_rows.iter().all(|row| row.id != "provider"));
+        assert_eq!(
+            picker.selector.mode(),
+            list::ProviderModelSelectorMode::Image
+        );
+        assert!(!picker.selector.loading_providers());
+        assert!(
+            picker
+                .selector
+                .provider_rows()
+                .iter()
+                .any(|row| row.id == "other")
+        );
+        assert!(picker.provider_rows.iter().any(|row| row.id == "other"));
+        assert!(picker.provider_rows.iter().all(|row| !row.cli_runtime));
+        core.composer_model_picker_intent(ComposerModelPickerIntent::SelectProvider {
+            identity: identity.clone(),
+            provider: "other".into(),
+        });
+        let request = rx.try_recv().unwrap();
+        assert_eq!(request.purpose, pioneer_protocol::ModelPurpose::Image);
+        let mut response = model_response("other");
+        let mut generator = response.models[0].clone();
+        generator.id = "plain-id".into();
+        generator.name = None;
+        generator.capabilities.output_modalities = Some(vec!["IMAGE".into()]);
+        response.models[0].capabilities.input_modalities = Some(vec!["image".into()]);
+        response.models.push(generator);
+        core.complete_composer_model_picker(request, ModelPickerResult::Models(Ok(response)));
+        let picker = core.composer_model_picker_snapshot("a").unwrap();
+        assert_eq!(picker.selector.models().len(), 1);
+        assert_eq!(picker.selector.models()[0].id, "plain-id");
+        core.composer_model_picker_intent(ComposerModelPickerIntent::SelectModel {
+            identity: identity.clone(),
+            model: "plain-id".into(),
+        });
+        core.composer_model_picker_intent(ComposerModelPickerIntent::Commit { identity });
+        let saved = core.composer_snapshot("a").unwrap();
+        assert!(saved.has_complete_model_selection());
+        assert_eq!(
+            saved.model_display().unwrap().label.as_deref(),
+            Some("plain-id")
+        );
+    }
+
+    #[test]
+    fn api_selection_publishes_name_with_draft_without_a_second_catalog_read() {
+        for mode in [ThreadMode::Agent, ThreadMode::Chat] {
+            for deferred in [true, false] {
+                let (core, rx, display) = selection_fixture(None);
+                let draft_id = core.composer_snapshot("a").unwrap().draft_id();
+                core.composer_intent(ComposerIntent::Domain {
+                    thread_id: "a".into(),
+                    draft_id,
+                    action: ComposerDomainAction::SetModeFromUser { mode },
+                });
+                let identity = open(&core, deferred);
+                ready(&core, &rx);
+                choose(&core, &rx, &identity, "other");
+                if deferred {
+                    assert!(
+                        core.composer_snapshot("a")
+                            .unwrap()
+                            .domain()
+                            .selected_model
+                            .is_none()
+                    );
+                    core.composer_model_picker_intent(ComposerModelPickerIntent::Commit {
+                        identity: identity.clone(),
+                    });
+                }
+                core.composer_model_picker_intent(ComposerModelPickerIntent::Close { identity });
+                let saved = published_selection(&core, "other", true);
+                assert_eq!(saved.domain().selected_mode, mode);
+                assert!(saved.domain().model_manually_selected);
+                let name = saved.model_display().unwrap();
+                assert_eq!(name.key.provider, "other");
+                assert_eq!(name.key.model, "one");
+                assert_eq!(name.label.as_deref(), Some("One"));
+                assert_eq!(name.request, ComposerModelDisplayRequestState::Ready);
+                assert!(display.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn switching_to_image_retires_chat_picker_and_provider_retry_does_not_wait_for_cli() {
+        let (core, rx) = fixture();
+        let old = open(&core, true);
+        let late = rx.try_recv().unwrap();
+        core.composer_intent(ComposerIntent::Domain {
+            thread_id: "a".into(),
+            draft_id: old.draft_id,
+            action: ComposerDomainAction::SetModeFromUser {
+                mode: ThreadMode::Image,
+            },
+        });
+        let identity = open(&core, true);
+        core.complete_composer_model_picker(late, providers());
+        core.composer_model_picker_intent(ComposerModelPickerIntent::Commit { identity: old });
+        let current = core.composer_model_picker_snapshot("a").unwrap();
+        assert_eq!(current.identity, identity);
+        assert!(current.selector.loading_providers());
+        core.complete_composer_model_picker(
+            rx.try_recv().unwrap(),
+            ModelPickerResult::Providers(Err("catalog unavailable".into())),
+        );
+        let failed = core.composer_model_picker_snapshot("a").unwrap();
+        assert!(!failed.selector.loading_providers());
+        assert_eq!(failed.selector.error(), Some("catalog unavailable"));
+        core.composer_model_picker_intent(ComposerModelPickerIntent::RetryProviders { identity });
+        core.complete_composer_model_picker(rx.try_recv().unwrap(), providers());
+        let loaded = core.composer_model_picker_snapshot("a").unwrap();
+        assert!(!loaded.selector.loading_providers());
+        assert_eq!(loaded.selector.error(), None);
+        assert_eq!(loaded.selector.provider_rows().len(), 2);
+    }
+
+    #[test]
     fn first_cli_commit_publishes_ready_selection_and_resolves_name_without_reopening() {
         for id in ["codex", "claude", "opencode"] {
             let (core, rx, display) = selection_fixture(None);
@@ -1364,7 +1565,11 @@ mod tests {
                 let applied = published_selection(&core, target, true);
                 old_name.complete(&core, model_response(source));
                 assert!(Arc::ptr_eq(&applied, &core.composer_snapshot("a").unwrap()));
-                display.take().complete(&core, model_response(target));
+                if list::is_api_provider_key(target) {
+                    assert!(display.is_empty(), "API label was available in the picker");
+                } else {
+                    display.take().complete(&core, model_response(target));
+                }
                 let resolved = published_selection(&core, target, true);
                 assert_eq!(resolved.model_display().unwrap().key.provider, target);
                 assert_eq!(

@@ -1,6 +1,6 @@
 use crate::buttons::{default_outline_button, default_primary_button};
 use gpui_kit::{
-    component::{StyledExt, WindowExt, dialog::DialogFooter},
+    component::{Root, StyledExt, WindowExt, dialog::DialogFooter},
     prelude::*,
     *,
 };
@@ -8,7 +8,6 @@ use pioneer_client::{
     composer::model_picker::{ComposerModelPickerIntent, ComposerModelPickerPublication},
     composer::store::ComposerOperationIdentity,
     core::{ClientCore, ClientPublicationReference, ClientScope},
-    providers::list::ProviderModelSelectorMode,
 };
 use pioneer_desktop_foundation::{
     ApiProviderTitle, ClientBindingRegistrar, ClientBindingRegistration, ClientPublicationSink,
@@ -63,6 +62,10 @@ pub(crate) struct ComposerModelPickerView {
     picker: ModelPicker,
 }
 
+pub(crate) struct ModelPickerCommitted(pub(crate) ComposerOperationIdentity);
+
+impl EventEmitter<ModelPickerCommitted> for ComposerModelPickerView {}
+
 impl ComposerModelPickerView {
     pub(crate) fn new(
         client: Arc<ClientCore>,
@@ -93,7 +96,9 @@ impl ComposerModelPickerView {
                         let input = view.binding.input.borrow().clone();
                         match input {
                             Some(input) if input.identity == view.identity && !input.closed => {
-                                view.input = input
+                                view.input = input;
+                                // The dialog is rendered by the window root, not the picker entity.
+                                Root::update(window, cx, |_, _, cx| cx.notify());
                             }
                             _ => view.close(window, cx),
                         }
@@ -107,10 +112,14 @@ impl ComposerModelPickerView {
         });
         let release = cx.on_release_in(window, |view, window, cx| view.close(window, cx));
         let picker = ModelPicker::new(
-            ProviderModelSelectorMode::Chat,
+            input.selector.mode(),
             false,
             api_provider_title,
-            picker_text,
+            if input.purpose == pioneer_client::providers::store::ProviderModelKind::Image {
+                image_picker_text
+            } else {
+                picker_text
+            },
             window,
             cx,
         );
@@ -178,12 +187,14 @@ impl ComposerModelPickerView {
     }
 
     fn commit(&mut self, cx: &mut Context<Self>) {
-        self.send(
-            ComposerModelPickerIntent::Commit {
+        let result = self
+            .client
+            .composer_model_picker_intent(ComposerModelPickerIntent::Commit {
                 identity: self.identity.clone(),
-            },
-            cx,
-        );
+            });
+        if result.outcome() == pioneer_client::core::ClientTransitionOutcome::Changed {
+            cx.emit(ModelPickerCommitted(self.identity.clone()));
+        }
     }
 
     pub(crate) fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -264,6 +275,14 @@ impl ComposerModelPickerView {
     }
 }
 
+fn image_picker_text(key: &str) -> String {
+    picker_text(if key == "no_models" {
+        "no_image_models"
+    } else {
+        key
+    })
+}
+
 fn picker_text(key: &str) -> String {
     t!(format!("chat.composer.model.{key}")).to_string()
 }
@@ -337,6 +356,7 @@ mod lifecycle_tests {
                 .clone();
             trigger.focus(window, cx);
             let input = Arc::new(ComposerModelPickerPublication {
+                purpose: Default::default(),
                 context_rows: vec![],
                 service_rows: vec![],
                 default_reasoning_only: false,

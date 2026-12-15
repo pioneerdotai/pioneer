@@ -4,6 +4,7 @@ mod agent_route_handlers;
 mod agent_runtime;
 mod apps;
 mod ask;
+mod turn_outputs;
 pub(crate) use apps::idle::{AppActivityHold, AppIdleSettings};
 mod artifact_finalization_diagnostics;
 mod artifact_registration;
@@ -2106,6 +2107,10 @@ impl MessageProcessor {
     }
 
     pub async fn bind_agent_tool_bridges(self: &Arc<Self>) {
+        self.agent_manager
+            .bind_turn_output_store(Arc::new(turn_outputs::GatewayTurnOutputStore(
+                Arc::downgrade(self),
+            )));
         let processor = Arc::downgrade(self);
         self.agent_manager
             .bind_ask_cli(Arc::new(move |workspace, provider, backend| {

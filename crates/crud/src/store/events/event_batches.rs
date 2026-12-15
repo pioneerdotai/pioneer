@@ -396,7 +396,7 @@ impl CrudStore {
                             && (started.turn.mode == pioneer_protocol::ThreadMode::Agent
                                 // Composer Ask children have a responding identity for delivery,
                                 // with no grant to use tools. Never accept a message or projection.
-                                || (started.turn.mode == pioneer_protocol::ThreadMode::Chat
+                                || (started.turn.mode.is_tool_free()
                                     && started.thread.origin_kind == pioneer_protocol::ThreadOriginKind::TaskRun
                                     && started.work_owner == pioneer_protocol::TurnWorkOwner::Turn
                                     && started.turn.work_owner == pioneer_protocol::TurnWorkOwner::Turn

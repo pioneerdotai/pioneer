@@ -33,7 +33,7 @@ pub async fn find_latest_turns_for_threads<C: ConnectionTrait>(
     // SeaORM generated relations do not expose a correlated LIMIT on the
     // related models. LATERAL uses the history index for each requested ID.
     let kind_filter = if conversation_only {
-        "AND candidate.turn_kind = 'conversation'"
+        "AND candidate.turn_kind = 'conversation' AND candidate.send_mode IS DISTINCT FROM 'image'"
     } else {
         ""
     };

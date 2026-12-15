@@ -54,13 +54,13 @@ pub(crate) struct ComposerView {
         Option<Arc<pioneer_client::threads::capabilities::ThreadCapabilityPublication>>,
     pub(super) connection_state: GatewayConnectionState,
     pub(super) composer_state: Entity<TextareaState>,
-    ask_placeholder: bool,
+    placeholder_mode: Option<pioneer_client::timeline::types::ThreadMode>,
     pub(super) composer_editor_draft: Option<DraftId>,
     pub(super) composer_mention_select: MemberPickerState,
     pub(super) composer_mention_items: Vec<ComposerMentionCandidate>,
     pub(super) composer_hovered_mode: Option<pioneer_client::timeline::types::ThreadMode>,
     pub(super) capability_picker: Option<Entity<CapabilityPickerState>>,
-    pub(super) composer_model_picker: Option<Entity<ComposerModelPickerView>>,
+    pub(super) composer_model_picker: Option<(Entity<ComposerModelPickerView>, Subscription)>,
     pub(crate) api_provider_title: Option<fn(&str) -> Option<String>>,
     pub(super) composer_upload_error: Option<String>,
     pub(super) composer_policy_notice: Option<(DraftId, String)>,
@@ -225,7 +225,7 @@ impl ComposerView {
                 if let Some(picker) = view.capability_picker.take() {
                     picker.update(cx, |picker, cx| picker.close(window, cx));
                 }
-                if let Some(picker) = view.composer_model_picker.take() {
+                if let Some((picker, _)) = view.composer_model_picker.take() {
                     picker.update(cx, |picker, cx| picker.close(window, cx));
                 }
                 if view
@@ -259,7 +259,7 @@ impl ComposerView {
                 thread_capability_input: None,
                 connection_state: GatewayConnectionState::Disconnected,
                 composer_state,
-                ask_placeholder: false,
+                placeholder_mode: None,
                 composer_editor_draft: None,
                 composer_mention_select,
                 composer_mention_items: Vec::new(),
@@ -431,22 +431,24 @@ impl ComposerView {
             });
             self.composer_input = self.client.composer_snapshot(&self.composer_key);
         }
-        let ask = self.composer_input.as_ref().is_some_and(|p| {
-            p.domain().selected_mode == pioneer_client::timeline::types::ThreadMode::Chat
-        });
-        if ask != self.ask_placeholder {
-            self.ask_placeholder = ask;
-            let placeholder = if ask {
-                t!("chat.composer.ask_placeholder")
-            } else {
-                t!("chat.composer.placeholder")
+        use pioneer_client::timeline::types::ThreadMode;
+        let mode = self
+            .composer_input
+            .as_ref()
+            .map(|p| p.domain().selected_mode);
+        if mode != self.placeholder_mode {
+            self.placeholder_mode = mode;
+            let placeholder = match mode {
+                Some(ThreadMode::Image) => t!("chat.composer.image_placeholder"),
+                Some(ThreadMode::Chat) => t!("chat.composer.ask_placeholder"),
+                _ => t!("chat.composer.placeholder"),
             };
             self.composer_state.update(cx, |state, cx| {
                 state.set_placeholder(placeholder.to_string(), window, cx)
             });
         }
         if let Some(input) = &self.composer_input
-            && !ask
+            && input.domain().mode_policy().allows_tools
         {
             self.client.composer_catalog_intent(
                 pioneer_client::composer::catalog::ComposerCatalogIntent::Observe {
@@ -476,7 +478,7 @@ impl ComposerView {
             if let Some(picker) = self.capability_picker.take() {
                 picker.update(cx, |picker, cx| picker.close(window, cx));
             }
-            if let Some(picker) = self.composer_model_picker.take() {
+            if let Some((picker, _)) = self.composer_model_picker.take() {
                 picker.update(cx, |picker, cx| picker.close(window, cx));
             }
             self.files.retire_mount(&self.thread_id, self.mount);
@@ -581,7 +583,7 @@ impl ComposerView {
             if let Some(picker) = self.capability_picker.take() {
                 picker.update(cx, |picker, cx| picker.close(window, cx));
             }
-            if let Some(picker) = self.composer_model_picker.take() {
+            if let Some((picker, _)) = self.composer_model_picker.take() {
                 picker.update(cx, |picker, cx| picker.close(window, cx));
             }
         }

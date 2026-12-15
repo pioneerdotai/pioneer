@@ -448,6 +448,22 @@
             "null"
           ]
         },
+        "max_input_images": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "min_input_images": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "output_modalities": {
           "type": [
             "array",

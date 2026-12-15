@@ -30,6 +30,20 @@
         }
       ]
     },
+    "mode_policy": {
+      "$ref": "#/$defs/ComposerModePolicy",
+      "default": {
+        "mode": "Message",
+        "purpose": "chat",
+        "uses_model": false,
+        "shows_permissions": false,
+        "allows_tools": false,
+        "allows_attachments": true,
+        "allows_runtimes": false,
+        "allows_reasoning": false,
+        "allows_steering": true
+      }
+    },
     "model_display": {
       "anyOf": [
         {
@@ -952,6 +966,25 @@
           "type": "boolean",
           "default": false
         },
+        "model_selections": {
+          "description": "Inactive selections are scoped to the draft and operation purpose.",
+          "type": "object",
+          "properties": {
+            "chat": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            },
+            "embeddings": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            },
+            "image": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            },
+            "transcription": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            }
+          },
+          "additionalProperties": false
+        },
         "reply_target": {
           "anyOf": [
             {
@@ -1008,13 +1041,6 @@
             "null"
           ]
         },
-        "skill_selections": {
-          "type": "array",
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/ComposerSkillSelection"
-          }
-        },
         "selected_service_mode": {
           "anyOf": [
             {
@@ -1037,6 +1063,13 @@
               "type": "null"
             }
           ]
+        },
+        "skill_selections": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ComposerSkillSelection"
+          }
         }
       },
       "additionalProperties": false,
@@ -1096,6 +1129,49 @@
         "artifacts",
         "failed",
         "conflicted"
+      ]
+    },
+    "ComposerModePolicy": {
+      "type": "object",
+      "properties": {
+        "allows_attachments": {
+          "type": "boolean"
+        },
+        "allows_reasoning": {
+          "type": "boolean"
+        },
+        "allows_runtimes": {
+          "type": "boolean"
+        },
+        "allows_steering": {
+          "type": "boolean"
+        },
+        "allows_tools": {
+          "type": "boolean"
+        },
+        "mode": {
+          "$ref": "#/$defs/ThreadMode"
+        },
+        "purpose": {
+          "$ref": "#/$defs/ModelPurpose"
+        },
+        "shows_permissions": {
+          "type": "boolean"
+        },
+        "uses_model": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mode",
+        "purpose",
+        "uses_model",
+        "shows_permissions",
+        "allows_tools",
+        "allows_attachments",
+        "allows_runtimes",
+        "allows_reasoning",
+        "allows_steering"
       ]
     },
     "ComposerModelDisplayPublication": {
@@ -1189,6 +1265,72 @@
             "kind"
           ]
         }
+      ]
+    },
+    "ComposerModelSelectionState": {
+      "type": "object",
+      "properties": {
+        "manually_selected": {
+          "type": "boolean"
+        },
+        "selected_context_authority": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selected_context_window": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "selected_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selected_provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selected_reasoning_effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selected_service_mode": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "authority": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "authority"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "manually_selected"
       ]
     },
     "ComposerOperationIdentity": {
@@ -1812,11 +1954,36 @@
       },
       "additionalProperties": false
     },
+    "ImageReference": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "revision"
+      ],
+      "description": "Immutable image reference. Gateway inventory exposes a native storage link, never image bytes."
+    },
     "McpScopeKind": {
       "type": "string",
       "enum": [
         "workspace",
         "user"
+      ]
+    },
+    "ModelPurpose": {
+      "type": "string",
+      "enum": [
+        "chat",
+        "image",
+        "embeddings",
+        "transcription"
       ]
     },
     "PersistedActorRef": {
@@ -2040,7 +2207,8 @@
           "type": "string",
           "enum": [
             "Message",
-            "Agent"
+            "Agent",
+            "Image"
           ]
         },
         {
@@ -3410,22 +3578,6 @@
         "thread_id",
         "turn_id"
       ]
-    },
-    "ImageReference": {
-      "type": "object",
-      "properties": {
-        "path": {
-          "type": "string"
-        },
-        "revision": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "path",
-        "revision"
-      ],
-      "description": "Immutable image reference. Gateway inventory exposes a native storage link, never image bytes."
     }
   }
 }

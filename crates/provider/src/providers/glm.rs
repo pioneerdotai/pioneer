@@ -937,6 +937,46 @@ impl crate::traits::Provider for GlmProvider {
         Ok(Self::decode_stream(byte_stream))
     }
 
+    async fn list_image_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        let request = self
+            .client
+            .get(self.models_url())
+            .bearer_auth(&self.api_key);
+        let mut models =
+            crate::image_generation::list(request, self.timeout_policy, self.name(), false).await?;
+        crate::image_generation::limit_references(&mut models, 0);
+        Ok(models)
+    }
+
+    fn image_usage_profile(&self, _image_count: usize) -> crate::ProviderUsageProfile {
+        crate::ProviderUsageProfile {
+            api: "image_generation".into(),
+            api_version: None,
+            route: crate::usage::route(&self.base_url, "/images/generations"),
+        }
+    }
+
+    fn supports_image_generation(&self) -> bool {
+        true
+    }
+
+    async fn generate_image(
+        &self,
+        request: crate::ImageGenerationRequest,
+    ) -> Result<crate::GenerationResult<crate::ImageGenerationResponse>> {
+        anyhow::ensure!(
+            request.images.is_empty(),
+            "GLM Images accepts text prompts only"
+        );
+        let body = serde_json::json!({"model":request.model.id,"prompt":request.prompt,"n":1});
+        let request = self
+            .client
+            .post(format!("{}/images/generations", self.base_url))
+            .bearer_auth(&self.api_key)
+            .json(&body);
+        crate::image_generation::send(request, self.timeout_policy, self.name()).await
+    }
+
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {
         let request_builder = self
             .client

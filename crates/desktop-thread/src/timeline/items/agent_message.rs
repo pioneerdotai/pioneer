@@ -32,6 +32,39 @@ impl RowPresentation {
         expanded: bool,
         cx: &mut App,
     ) -> AnyElement {
+        let image_count = content
+            .attachments
+            .iter()
+            .filter(|part| {
+                matches!(
+                    part.kind,
+                    pioneer_client::timeline::item_presentation::TimelineAttachmentKind::Image
+                )
+            })
+            .count();
+        let images = v_flex()
+            .w_full()
+            .gap_2()
+            .children(self.generated_images.iter().cloned())
+            .when(image_count > self.generated_images.len(), |this| {
+                this.child(if self.image_access_pending {
+                    t!("artifacts.loading").to_string()
+                } else {
+                    t!("artifacts.action.error.revoked").to_string()
+                })
+            });
+        if image_count == 1
+            && content.attachments.len() == 1
+            && content.text == content.attachments[0].title
+            && content.html_publications.is_empty()
+        {
+            return self.render_item_row(
+                top_spacing,
+                is_last_row,
+                content_width,
+                images.into_any_element(),
+            );
+        }
         let text = Self::timeline_entry_text(item_view);
         let markdown = content.markdown_presentation.as_ref();
 
@@ -190,6 +223,7 @@ impl RowPresentation {
                         .w_full()
                         .overflow_hidden()
                         .children(self.html_body())
+                        .when(image_count > 0, |this| this.child(images))
                         .child(if let Some(document) = markdown {
                             self.render_markdown_document(
                                 item_view.id.as_str(),

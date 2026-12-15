@@ -563,6 +563,11 @@ pub async fn find_latest_conversation_turn_for_thread<C: ConnectionTrait>(
     turn::Entity::find()
         .filter(turn::Column::ThreadId.eq(thread_id.to_owned()))
         .filter(turn::Column::TurnKind.eq(turn_kind_to_db(TurnKind::Conversation)))
+        .filter(
+            Condition::any()
+                .add(turn::Column::SendMode.is_null())
+                .add(turn::Column::SendMode.ne("image")),
+        )
         .order_by_desc(turn::Column::CreatedAt)
         .order_by_desc(turn::Column::Id)
         .one(db)

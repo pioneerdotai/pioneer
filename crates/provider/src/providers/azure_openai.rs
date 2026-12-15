@@ -1256,6 +1256,53 @@ impl crate::traits::Provider for AzureOpenAiProvider {
         ))
     }
 
+    async fn list_image_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        self.validate_connection(false)?;
+        let request = self
+            .client
+            .get(self.models_url())
+            .header("api-key", &self.api_key);
+        crate::image_generation::list(request, self.timeout_policy, self.name(), false).await
+    }
+
+    fn supports_image_generation(&self) -> bool {
+        true
+    }
+
+    async fn generate_image(
+        &self,
+        request: crate::ImageGenerationRequest,
+    ) -> Result<crate::GenerationResult<crate::ImageGenerationResponse>> {
+        self.validate_connection(false)?;
+        // Azure routes requests by deployment, which may be an alias.
+        // The base model from discovery supplies capability evidence only.
+        let deployment = if self.deployment_name.trim().is_empty() {
+            request.model.id.as_str()
+        } else {
+            self.deployment_name.as_str()
+        };
+        let (operation, body) = request.openai_payload(deployment);
+        let url = if self.api_version == "v1" {
+            format!(
+                "{}/openai/v1/images/{operation}?api-version=preview",
+                self.endpoint_root()
+            )
+        } else {
+            format!(
+                "{}/openai/deployments/{}/images/{operation}?api-version={}",
+                self.endpoint_root(),
+                crate::definition::encode_path_segment(deployment),
+                self.api_version
+            )
+        };
+        let request = self
+            .client
+            .post(url)
+            .header("api-key", &self.api_key)
+            .json(&body);
+        crate::image_generation::send(request, self.timeout_policy, self.name()).await
+    }
+
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {
         self.validate_connection(false)?;
         let request_builder = self

@@ -176,8 +176,55 @@ pub(super) const fn effective_turn_mode(
 
 /// Normalize legacy presets before admission and before persisting composer work.
 /// Attachments must be supplied by the user, never opened from a gateway path.
-pub(super) fn normalize_ask_turn_params(params: &mut TurnStartParams) -> Result<(), &'static str> {
-    if params.mode != Some(pioneer_protocol::ThreadMode::Chat) {
+pub(super) fn normalize_tool_free_turn_params(
+    params: &mut TurnStartParams,
+) -> Result<(), &'static str> {
+    if params.mode == Some(pioneer_protocol::ThreadMode::Image) {
+        // API clients normally send just model_provider. Pin that provider for
+        // the whole turn, even if the thread was last used with a CLI runtime.
+        let provider = match (&params.execution_backend, params.model_provider.as_deref()) {
+            (None, Some(provider)) => provider,
+            (
+                Some(pioneer_protocol::AgentExecutionBackend::ApiProvider { provider }),
+                requested,
+            ) if requested.is_none_or(|id| id == provider) => provider.as_str(),
+            _ => return Err("Image requires a matching API provider."),
+        };
+        if provider.trim().is_empty()
+            || provider.trim().starts_with("cli_runtime:")
+            || params
+                .model
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err("Image requires an API provider and an image generation model.");
+        }
+        let provider = provider.to_owned();
+        params.model_provider = Some(provider.clone());
+        params.execution_backend =
+            Some(pioneer_protocol::AgentExecutionBackend::ApiProvider { provider });
+        let mut has_content = false;
+        for part in &params.input {
+            match part {
+                UserInput::Text { text, .. } => has_content |= !text.trim().is_empty(),
+                UserInput::Artifact {
+                    artifact_id,
+                    version_id: Some(version),
+                } if !artifact_id.trim().is_empty() && !version.trim().is_empty() => {
+                    has_content = true
+                }
+                _ => return Err("Image accepts text and uploaded source images only."),
+            }
+        }
+        if !has_content {
+            return Err("Enter a prompt or attach a source image.");
+        }
+        params.reasoning = None;
+        params.context_window = None;
+        params.context_authority = None;
+        params.service_mode = None;
+    }
+    if !params.mode.is_some_and(|mode| mode.is_tool_free()) {
         return Ok(());
     }
     params.permission_profile = None;
@@ -188,9 +235,7 @@ pub(super) fn normalize_ask_turn_params(params: &mut TurnStartParams) -> Result<
         || !params.agent_delegation_routes.is_empty()
         || !params.mentioned_principal_ids.is_empty()
     {
-        return Err(
-            "Ask only accepts questions and attachments. Remove tools, agents and mentions.",
-        );
+        return Err("Remove tools, agents and mentions before sending this request.");
     }
     for input in &params.input {
         match input {
@@ -648,23 +693,70 @@ mod tests {
     }
 
     #[test]
+    fn image_pins_the_api_provider_and_accepts_only_uploaded_versions() {
+        use pioneer_protocol::AgentExecutionBackend;
+        let mut params = message_params();
+        params.mode = Some(ThreadMode::Image);
+        params.model_provider = Some("openai".into());
+        params.model = Some("generator".into());
+        params.permission_profile =
+            Some(pioneer_protocol::TurnPermissionProfileSelection::full_access());
+        super::normalize_tool_free_turn_params(&mut params).unwrap();
+        assert!(
+            matches!(&params.execution_backend, Some(AgentExecutionBackend::ApiProvider { provider }) if provider == "openai")
+        );
+        assert!(params.permission_profile.is_none());
+        params.input.push(UserInput::Artifact {
+            artifact_id: "file".into(),
+            version_id: None,
+        });
+        assert!(super::normalize_tool_free_turn_params(&mut params).is_err());
+        params.input.pop();
+        params.input.push(UserInput::Artifact {
+            artifact_id: "source".into(),
+            version_id: Some("v1".into()),
+        });
+        super::normalize_tool_free_turn_params(&mut params).unwrap();
+        params
+            .input
+            .retain(|part| matches!(part, UserInput::Artifact { .. }));
+        super::normalize_tool_free_turn_params(&mut params).unwrap();
+        params.input.push(UserInput::LocalImage {
+            path: "/tmp/unsafe.png".into(),
+        });
+        assert!(super::normalize_tool_free_turn_params(&mut params).is_err());
+        params.input.pop();
+        params.execution_backend = Some(AgentExecutionBackend::ApiProvider {
+            provider: "gemini".into(),
+        });
+        assert!(super::normalize_tool_free_turn_params(&mut params).is_err());
+        params.execution_backend = Some(AgentExecutionBackend::ACPAgentRuntime {
+            runtime_id: "acp".into(),
+        });
+        assert!(super::normalize_tool_free_turn_params(&mut params).is_err());
+        params.execution_backend = None;
+        params.model_provider = Some("cli_runtime:codex".into());
+        assert!(super::normalize_tool_free_turn_params(&mut params).is_err());
+    }
+
+    #[test]
     fn ask_discards_legacy_grants_and_requires_uploaded_files() {
         let mut params = message_params();
         params.mode = Some(ThreadMode::Chat);
         params.permission_profile =
             Some(pioneer_protocol::TurnPermissionProfileSelection::full_access());
-        super::normalize_ask_turn_params(&mut params).unwrap();
+        super::normalize_tool_free_turn_params(&mut params).unwrap();
         assert!(params.permission_profile.is_none());
         params.input.push(UserInput::LocalFile {
             path: "/tmp/document".into(),
         });
-        assert!(super::normalize_ask_turn_params(&mut params).is_err());
+        assert!(super::normalize_tool_free_turn_params(&mut params).is_err());
         params.input.pop();
         params.input.push(UserInput::Artifact {
             artifact_id: "uploaded".into(),
             version_id: Some("v1".into()),
         });
-        super::normalize_ask_turn_params(&mut params).unwrap();
+        super::normalize_tool_free_turn_params(&mut params).unwrap();
     }
 
     #[test]

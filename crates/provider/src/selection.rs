@@ -7,12 +7,7 @@ use crate::{
 use pioneer_protocol::{ProviderModelCapabilities, ProviderModelInfo};
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModelPurpose {
-    Chat,
-    Embeddings,
-    Transcription,
-}
+pub use pioneer_protocol::ModelPurpose;
 
 /// `None` is unknown, including absent/null/malformed source values. An
 /// explicit negative is final; the catalog fills only missing evidence.
@@ -127,10 +122,104 @@ fn catalog_support(
             // A vector output identifies this operation, unlike text output.
             embedding_output_support(&output)
         }
+        ModelPurpose::Image => None,
         // Current catalog sources have no operation-specific transcription
         // evidence. Audio input + text output can also describe chat.
         ModelPurpose::Transcription => None,
     }
+}
+
+fn image_supported(
+    model: &mut ProviderModelInfo,
+    catalog: Option<&ModelCatalog>,
+    provider: &str,
+) -> bool {
+    if model.active == Some(false) || model.id.trim().is_empty() {
+        return false;
+    }
+    let indexed = catalog.and_then(|c| c.image_facts(provider, &model.id));
+    // A chat contract describes the chat endpoint only. Consult legacy
+    // modalities solely when the catalog has no operation-specific evidence.
+    let entry = catalog
+        .filter(|_| indexed.is_none())
+        .and_then(|c| c.model(provider, &model.id));
+    let source = entry
+        .and_then(|e| e.metadata.get("sourceMetadata"))
+        .map(crate::image_generation::ImageFacts::from_metadata);
+    let legacy = entry
+        .and_then(|e| strings(e.metadata.get("output")?))
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            source
+                .as_ref()
+                .map(|info| info.output.clone())
+                .filter(|v| !v.is_empty())
+        });
+    let output = indexed.map(|f| &f.output).or(legacy.as_ref());
+    let native = model
+        .capabilities
+        .output_modalities
+        .as_ref()
+        .filter(|a| !a.is_empty());
+    if !output.or(native).is_some_and(|m| contains(m, "image"))
+        || native.is_some_and(|m| !contains(m, "image"))
+        || legacy.as_ref().is_some_and(|m| !contains(m, "image"))
+        // Earlier catalogs marked mandatory references as unavailable.
+        // A fresh operation listing has already excluded inactive models and
+        // unsupported output formats before this filter runs.
+        || indexed.is_some_and(|f| f.unavailable && !(f.min_input_images.is_none()
+            && model.capabilities.min_input_images.is_some_and(|min| min > 0)
+            && native.is_some_and(|out| contains(out, "image"))
+            && model.capabilities.accepts_image_references()))
+        || source.as_ref().is_some_and(|s| {
+            s.unavailable || (!s.output.is_empty() && !s.image_output())
+        })
+    {
+        return false;
+    }
+    let facts = indexed.or(source.as_ref());
+    let caps = &mut model.capabilities;
+    if caps.input_modalities.as_ref().is_none_or(Vec::is_empty) {
+        caps.input_modalities = facts
+            .map(|f| &f.input)
+            .filter(|v| !v.is_empty())
+            .or_else(|| entry.map(|e| &e.input).filter(|v| !v.is_empty()))
+            .cloned();
+    }
+    // Native input modalities narrow the catalog. Never use a chat vision
+    // flag, an unrelated provider's model ID or a model name as evidence.
+    if caps
+        .input_modalities
+        .as_ref()
+        .is_some_and(|v| contains(v, "image"))
+    {
+        caps.min_input_images = caps.min_input_images.or_else(|| facts?.min_input_images);
+        caps.max_input_images = match (
+            caps.max_input_images,
+            facts.and_then(|f| f.max_input_images),
+        ) {
+            (Some(native), Some(indexed)) => Some(native.min(indexed)),
+            (native, indexed) => native.or(indexed),
+        };
+    }
+    if ((!caps.accepts_image_prompt() || caps.min_input_images.unwrap_or(0) > 0)
+        && !caps.accepts_image_references())
+        || caps
+            .min_input_images
+            .zip(caps.max_input_images)
+            .is_some_and(|(min, max)| min > max)
+    {
+        return false;
+    }
+    if indexed.is_some_and(|f| f.deprecated) && model.lifecycle_status.is_none() {
+        model.lifecycle_status = Some("deprecated".into());
+    }
+    // Publish the resolved proof too, so an older Gateway returning a chat
+    // list cannot fill a newer Image picker with unverified text models.
+    if let Some(output) = output {
+        model.capabilities.output_modalities = Some(output.clone());
+    }
+    true
 }
 
 pub(crate) fn filter_models(
@@ -143,11 +232,15 @@ pub(crate) fn filter_models(
 ) -> Vec<ProviderModelInfo> {
     let adapter_supports = match purpose {
         ModelPurpose::Chat => true,
+        ModelPurpose::Image => {
+            !provider.trim().is_empty() && !provider.trim().starts_with("cli_runtime:")
+        }
         ModelPurpose::Embeddings => capabilities.embeddings,
         ModelPurpose::Transcription => capabilities.transcription,
     };
-    models.retain(|model| {
+    models.retain_mut(|model| {
         let native = match purpose {
+            ModelPurpose::Image => Some(image_supported(model, catalog, provider)),
             ModelPurpose::Chat => {
                 model
                     .capabilities
@@ -200,12 +293,16 @@ mod tests {
     }
 
     fn test_catalog(source: Value) -> ModelCatalog {
+        test_catalog_with_output(source, json!(["text"]))
+    }
+
+    fn test_catalog_with_output(source: Value, output: Value) -> ModelCatalog {
         ModelCatalog::parse(
             &json!({"openai":{"listed":{
                 "id":"listed", "name":"Listed", "provider":"openai",
                 "api":"openai-responses", "baseUrl":"https://api.openai.com/v1",
                 "contextWindow":4096, "maxTokens":1024, "reasoning":false,
-                "input":["text"], "output":["text"], "cost":{},
+                "input":["text"], "output":output, "cost":{},
                 "sourceMetadata":source
             }}})
             .to_string(),
@@ -216,6 +313,58 @@ mod tests {
             .to_string(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn image_requires_output_evidence_for_an_available_api_model() {
+        let catalog = test_catalog_with_output(json!({}), json!(["image"]));
+        let catalog_only = model("listed", None, None, None);
+        let mut vision = model("vision-image-generator", Some(true), None, None);
+        vision.capabilities.input_modalities = Some(vec!["text".into(), "image".into()]);
+        let mut native = model("native", None, None, None);
+        native.capabilities.output_modalities = Some(vec!["image".into()]);
+        let mut disabled = native.clone();
+        disabled.active = Some(false);
+        let mut conflict = catalog_only.clone();
+        conflict.capabilities.output_modalities = Some(vec!["text".into()]);
+        assert_eq!(
+            select(
+                ModelPurpose::Image,
+                vec![catalog_only, native.clone(), vision, disabled, conflict],
+                Some(&catalog)
+            ),
+            vec!["listed", "native"]
+        );
+        let mut future = native.clone();
+        future.provider = "future-api".into();
+        let mut edit_only = future.clone();
+        edit_only.capabilities.input_modalities = Some(vec!["image".into()]);
+        let mut unknown = future.clone();
+        unknown.capabilities.output_modalities = None;
+        let accepted = filter_models(
+            "future-api",
+            "future-protocol",
+            &Default::default(),
+            ModelPurpose::Image,
+            vec![future, edit_only, unknown],
+            Some(&catalog),
+        );
+        assert_eq!(accepted.len(), 2);
+        assert!(!accepted[1].capabilities.accepts_image_prompt());
+        assert_eq!(accepted[0].provider, "future-api");
+        for runtime in ["cli_runtime:codex", "cli_runtime:acp"] {
+            assert!(
+                filter_models(
+                    runtime,
+                    "responses",
+                    &Default::default(),
+                    ModelPurpose::Image,
+                    vec![native.clone()],
+                    None
+                )
+                .is_empty()
+            );
+        }
     }
 
     fn chat_source() -> Value {

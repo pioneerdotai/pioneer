@@ -265,7 +265,10 @@ where
             workspace_id: request.workspace_id.clone(),
             thread_id: request.thread_id.clone(),
             turn_id: request.turn_id.clone(),
-            endpoint_kind: if request.selected_mode == Some(ThreadMode::Chat) {
+            endpoint_kind: if request
+                .selected_mode
+                .is_some_and(|mode| mode.is_tool_free())
+            {
                 None
             } else {
                 request.endpoint_kind
@@ -860,6 +863,7 @@ pub fn composer_submission_prerequisites_met(input: ComposerSubmissionPrerequisi
 }
 
 pub fn can_submit_composer_message(input: ComposerSubmitAvailabilityInput<'_>) -> bool {
+    let policy = super::state_machine::ComposerModePolicy::for_mode(input.selected_mode);
     let is_message = input.selected_mode == ThreadMode::Message;
     composer_submission_prerequisites_met(ComposerSubmissionPrerequisites {
         gateway_connected: input.gateway_connected,
@@ -871,7 +875,7 @@ pub fn can_submit_composer_message(input: ComposerSubmitAvailabilityInput<'_>) -
         && composer_has_sendable_content(
             input.text,
             input.has_attachments,
-            input.selected_mode == ThreadMode::Agent && input.has_capabilities,
+            policy.allows_tools && input.has_capabilities,
         )
 }
 
@@ -1420,6 +1424,24 @@ mod tests {
         };
 
         assert!(can_submit_composer_message(ready));
+        let image = ComposerSubmitAvailabilityInput {
+            selected_mode: ThreadMode::Image,
+            ..ready
+        };
+        assert!(can_submit_composer_message(image));
+        assert!(can_submit_composer_message(
+            ComposerSubmitAvailabilityInput {
+                has_attachments: true,
+                text: "",
+                ..image
+            }
+        ));
+        assert!(!can_submit_composer_message(
+            ComposerSubmitAvailabilityInput {
+                text: "  ",
+                ..image
+            }
+        ));
         assert!(!can_submit_composer_message(
             ComposerSubmitAvailabilityInput {
                 gateway_connected: false,

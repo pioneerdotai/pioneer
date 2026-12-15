@@ -66,12 +66,14 @@ impl SavedCatalog {
         ensure!(self.version == 1, "unsupported model catalog cache version");
         chrono::DateTime::parse_from_rfc3339(&self.updated_at)?;
         self.catalog.validate()?;
-        ModelCatalog::parse_with_capabilities(
+        let mut catalog = ModelCatalog::parse_with_capabilities(
             &serde_json::to_string(&self.catalog.models)?,
             &serde_json::to_string(&self.catalog.provenance)?,
             self.catalog.tool_capabilities.clone(),
         )?
-        .with_billing_models(self.catalog.billing_models.clone())
+        .with_billing_models(self.catalog.billing_models.clone())?;
+        catalog.image_models = self.catalog.image_models.clone();
+        Ok(catalog)
     }
 }
 
@@ -150,6 +152,7 @@ fn prepare_update(directory: &Path, snapshot: generator::SourceSnapshot) -> Resu
     let mut generated = generator::generate(&snapshot, false)?;
     if generator::SOURCE_URLS
         .iter()
+        .chain(generator::IMAGE_SOURCES.iter())
         .any(|url| snapshot.source_body(url).is_none())
     {
         match load_saved_cache(directory) {
@@ -243,6 +246,31 @@ fn retain_unavailable_sources(
                     .or_default()
                     .entry(id)
                     .or_insert(model);
+            }
+        }
+    }
+    let refreshed = SOURCE_URLS
+        .into_iter()
+        .chain(generator::IMAGE_SOURCES)
+        .filter(|url| snapshot.source_body(url).is_some())
+        .collect::<std::collections::BTreeSet<_>>();
+    for (provider, models) in previous.image_models {
+        let source = generator::model_list_sources()
+            .find_map(|(url, key)| (key == provider.as_str()).then_some(url))
+            .unwrap_or(SOURCE_URLS[0]);
+        for (id, facts) in models {
+            let origin = facts.source.as_deref().unwrap_or(source);
+            // A complete operation list supersedes every former source.
+            if provider == "openrouter" && refreshed.contains(generator::ROUTER_IMAGES) {
+                continue;
+            }
+            if !refreshed.contains(origin) {
+                current
+                    .image_models
+                    .entry(provider.clone())
+                    .or_default()
+                    .entry(id)
+                    .or_insert(facts);
             }
         }
     }
@@ -496,6 +524,90 @@ mod tests {
     }
 
     #[test]
+    fn image_sources_survive_cache_restore_and_partial_refresh_without_polluting_chat() {
+        use super::super::generator::{OPENAI_SPEC, ROUTER_IMAGES, SourceResponse};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = snapshot("image catalog");
+        for (url, body) in [
+            (
+                ROUTER_IMAGES,
+                json!({"data":[{"id":"image-only"},{"id":"edit",
+                "input_modalities":[{"type":"image","supported_inputs":{"references":{"min":1,"max":3}}}],
+                "supported_parameters":{"input_references":{"min":1}}}]}),
+            ),
+            (
+                OPENAI_SPEC,
+                json!({"paths":{"/images/generations":{"post":{
+                    "requestBody":{"content":{"application/json":{"schema":{"properties":{
+                        "model":{"enum":["gpt-5-nano","image-only","absent-from-account"]}
+                    }}}}}
+                }}}}),
+            ),
+        ] {
+            source.sources.insert(
+                url.to_owned(),
+                SourceResponse {
+                    status: 200,
+                    body,
+                    error: None,
+                },
+            );
+        }
+        prepare_update(dir.path(), source.clone()).unwrap();
+        let restored = load_cache(dir.path()).unwrap().unwrap();
+        assert!(restored.model("openai", "image-only").is_none());
+        let edit = restored.image_facts("openrouter", "edit").unwrap();
+        assert!(!edit.unavailable);
+        assert_eq!(edit.min_input_images, Some(1));
+        assert_eq!(edit.max_input_images, Some(3));
+        let selected_edits = crate::selection::filter_models(
+            "openrouter",
+            "chat_completions",
+            &Default::default(),
+            pioneer_protocol::ModelPurpose::Image,
+            vec![crate::image_generation::model_info(
+                &json!({}),
+                "edit",
+                "openrouter",
+            )],
+            Some(&restored),
+        );
+        let caps = &selected_edits[0].capabilities;
+        assert!(caps.validate_image_inputs(false, 2).is_ok());
+        assert!(caps.validate_image_inputs(true, 2).is_err());
+        assert!(caps.validate_image_inputs(false, 4).is_err());
+        assert!(
+            restored
+                .image_facts("openrouter", "image-only")
+                .unwrap()
+                .image_output()
+        );
+        let models = ["image-only", "gpt-5-nano", "unknown"]
+            .into_iter()
+            .map(|id| crate::image_generation::model_info(&json!({"id":id}), id, "openai"))
+            .collect();
+        let selected = crate::selection::filter_models(
+            "openai",
+            "responses",
+            &Default::default(),
+            pioneer_protocol::ModelPurpose::Image,
+            models,
+            Some(&restored),
+        );
+        assert_eq!(
+            selected.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["image-only", "gpt-5-nano"]
+        );
+        source.sources.get_mut(OPENAI_SPEC).unwrap().body = json!({"paths":{}});
+        source.sources.get_mut(ROUTER_IMAGES).unwrap().body = json!({"data":[{}]});
+        let refreshed = prepare_update(dir.path(), source).unwrap();
+        for provider in ["openai", "openrouter"] {
+            assert!(refreshed.image_facts(provider, "image-only").is_some());
+        }
+    }
+
+    #[test]
     fn partial_refresh_preserves_failed_source_evidence_and_updates_healthy_sources() {
         for failed_url in generator::SOURCE_URLS {
             let dir = tempfile::tempdir().unwrap();
@@ -578,6 +690,48 @@ mod tests {
         let catalog = prepare_update(dir.path(), source).unwrap();
         assert_eq!(catalog.tool_support("openrouter", "g03-negative"), None);
     }
+    #[test]
+    fn image_index_round_trips_and_never_invents_or_crosses_provider_models() {
+        use crate::selection::{ModelPurpose, filter_models};
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = snapshot("Image");
+        source
+            .sources
+            .get_mut(generator::SOURCE_URLS[0])
+            .unwrap()
+            .body["future-api"] = serde_json::json!({
+            "models": {
+                "available": {"tool_call":false, "modalities":{"input":["text"], "output":["image"]}},
+                "unlisted": {"tool_call":false, "modalities":{"input":["text"], "output":["image"]}}
+            }
+        });
+        prepare_update(dir.path(), source).unwrap();
+        let restored = load_cache(dir.path()).unwrap().unwrap();
+        assert!(restored.model("future-api", "available").is_none());
+        let select = |provider: &str, catalog: &ModelCatalog| {
+            let row =
+                crate::image_generation::model_info(&serde_json::json!({}), "available", provider);
+            filter_models(
+                provider,
+                "arbitrary-api",
+                &Default::default(),
+                ModelPurpose::Image,
+                vec![row],
+                Some(catalog),
+            )
+        };
+        let models = select("future-api", &restored);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "available");
+        assert_eq!(
+            models[0].capabilities.output_modalities.as_ref().unwrap()[0],
+            "image"
+        );
+        assert!(select("other-api", &restored).is_empty());
+        let refreshed = prepare_update(dir.path(), snapshot("Removed")).unwrap();
+        assert!(select("future-api", &refreshed).is_empty());
+    }
+
     #[test]
     fn capability_supplement_round_trips_and_refresh_replaces_snapshot_atomically() {
         let dir = tempfile::tempdir().unwrap();

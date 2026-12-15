@@ -353,6 +353,33 @@ impl ArtifactService {
         .await
     }
 
+    /// A native output uses the same atomic ownership, quota and retry checks
+    /// as other idempotent publications, without tool policy or HTML semantics.
+    pub async fn ingest_turn_output(
+        &self,
+        request: IngestArtifactBytesRequest,
+        identity: String,
+        policy_generation: u64,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> ArtifactResult<ArtifactSummary> {
+        validate_ingest_request(&request)?;
+        let request = normalize_ingest_mime(request);
+        self.quota_policy
+            .check_file_size(request.bytes.len() as u64)?;
+        let preview = (supports_thumbnail_projection(request.kind, request.mime_type.as_deref())
+            && request.bytes.len() as u64 <= MAX_THUMBNAIL_SOURCE_BYTES)
+            .then(|| request.bytes.clone());
+        let body = ArtifactBlobInput::Bytes(request.bytes.clone());
+        self.ingest_blob_input_with_identity(
+            request,
+            body,
+            preview,
+            Some(identity),
+            Some((policy_generation, cancel)),
+        )
+        .await
+    }
+
     /// A Gateway-owned identity, never a model-controlled identifier. Retries share
     /// one exact version and binding; different canonical calls remain independent.
     pub async fn ingest_tool_bytes(
@@ -531,29 +558,30 @@ impl ArtifactService {
         // First-party HTML always supplies bytes. Register the content-addressed
         // orphan before filesystem publication: cancellation can then leave only
         // durable, idempotent existing GC work, including a late rename.
-        let staged_html = if identity.is_some() && self.blob_store.local_artifact_root().is_some() {
-            use sha2::{Digest, Sha256};
-            if let ArtifactBlobInput::Bytes(bytes) = &input {
-                let sha = hex::encode(Sha256::digest(bytes));
-                self.store
-                    .find_or_create_artifact_blob(NewArtifactBlobRecord {
-                        workspace_id: request.workspace_id.clone(),
-                        sha256: sha.clone(),
-                        size_bytes: bytes.len() as u64,
-                        mime_type: request.mime_type.clone(),
-                        storage_backend: "local".into(),
-                        storage_key: crate::ids::sha256_storage_key(&sha),
-                        metadata: html_temporary_metadata.clone(),
-                    })
-                    .await?;
-                true
+        let staged_publication =
+            if identity.is_some() && self.blob_store.local_artifact_root().is_some() {
+                use sha2::{Digest, Sha256};
+                if let ArtifactBlobInput::Bytes(bytes) = &input {
+                    let sha = hex::encode(Sha256::digest(bytes));
+                    self.store
+                        .find_or_create_artifact_blob(NewArtifactBlobRecord {
+                            workspace_id: request.workspace_id.clone(),
+                            sha256: sha.clone(),
+                            size_bytes: bytes.len() as u64,
+                            mime_type: request.mime_type.clone(),
+                            storage_backend: "local".into(),
+                            storage_key: crate::ids::sha256_storage_key(&sha),
+                            metadata: html_temporary_metadata.clone(),
+                        })
+                        .await?;
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
-            }
-        } else {
-            false
-        };
-        let stored_blob = if staged_html {
+            };
+        let stored_blob = if staged_publication {
             self.blob_store
                 .put_bytes_guarded(&request.workspace_id, input, mutation_guard.clone())
                 .await?

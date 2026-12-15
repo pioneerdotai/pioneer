@@ -15,7 +15,7 @@ mod registry;
 pub(crate) mod regression;
 mod resolve;
 pub(crate) mod runtime;
-mod security;
+pub(crate) mod security;
 mod types;
 mod webm;
 
@@ -668,6 +668,67 @@ fn resolve_attachment(
         .into());
     }
 
+    materialize_attachment(
+        provider_name,
+        message_index,
+        part_index,
+        kind,
+        attachment,
+        config,
+        materialized_total_bytes,
+    )
+}
+
+/// The Images operation has its own model contract. Share the same file
+/// policy, bounded reads, MIME checks and hash verification as chat uploads.
+pub(crate) async fn image_references(
+    provider: String,
+    images: Vec<MessageAttachment>,
+) -> Result<Vec<crate::image_generation::ImageReference>> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let config = default_attachment_pipeline_config();
+    if images.len() > config.max_attachments_per_request {
+        return Err(AttachmentPipelineError::attachment_count_exceeded(
+            images.len(),
+            config.max_attachments_per_request,
+        )
+        .into());
+    }
+    let permit = tokio::time::timeout(
+        ATTACHMENT_BLOCKING_QUEUE_TIMEOUT,
+        attachment_blocking_governor().acquire_owned(),
+    )
+    .await
+    .context("Image attachment queue timed out")??;
+    pioneer_observability::work::spawn_blocking(move || {
+        let _permit = permit;
+        let mut total = 0usize;
+        let mut result = Vec::with_capacity(images.len());
+        for (index, attachment) in images.iter().enumerate() {
+            anyhow::ensure!(matches!(&attachment.source, crate::types::AttachmentDataSource::Path { .. }
+                | crate::types::AttachmentDataSource::Bytes { .. }), "Upload source images before sending");
+            let prepared = materialize_attachment(&provider, 0, index, InputContentType::Image, attachment, &config, total)
+                .map_err(|_| anyhow::anyhow!("Could not read or verify source image {}. Check the upload, file format and size.", index+1))?;
+            total += prepared.size_bytes;
+            result.push(crate::image_generation::ImageReference::from_bytes(
+                &prepared.mime_type, attachment_bytes(&prepared)?,
+            )?);
+        }
+        Ok(result)
+    }).await.context("Image attachment worker failed")?
+}
+
+fn materialize_attachment(
+    provider_name: &str,
+    message_index: usize,
+    part_index: usize,
+    kind: InputContentType,
+    attachment: &MessageAttachment,
+    config: &AttachmentPipelineConfig,
+    materialized_total_bytes: usize,
+) -> Result<PreparedAttachment> {
     let remaining_total_bytes = config
         .max_total_bytes_per_request
         .saturating_sub(materialized_total_bytes);

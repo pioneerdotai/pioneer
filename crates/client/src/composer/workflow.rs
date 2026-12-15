@@ -135,6 +135,15 @@ pub fn resolve_voice_turn_selection(
 
     let requested_provider = non_empty_string(requested_provider);
     let requested_model = non_empty_string(requested_model);
+    if selected_mode == ThreadMode::Image {
+        anyhow::ensure!(
+            requested_provider
+                .as_deref()
+                .is_some_and(crate::providers::list::is_api_provider_key)
+                && requested_model.is_some(),
+            "Select an image generation model"
+        );
+    }
     let requested_selection = match (requested_provider, requested_model) {
         (Some(provider), Some(model)) => Some(composer_model_selection::ComposerModelSelection {
             provider,
@@ -291,6 +300,15 @@ pub fn resolve_turn_selection(
 
     let requested_provider = non_empty_string(requested_provider);
     let requested_model = non_empty_string(requested_model);
+    if selected_mode == ThreadMode::Image {
+        anyhow::ensure!(
+            requested_provider
+                .as_deref()
+                .is_some_and(crate::providers::list::is_api_provider_key)
+                && requested_model.is_some(),
+            "Select an image generation model"
+        );
+    }
     let requested_selection = match (requested_provider, requested_model) {
         (Some(provider), Some(model)) => Some(composer_model_selection::ComposerModelSelection {
             provider,
@@ -581,6 +599,23 @@ impl ClientCore {
         let thread_id = Some(operation.target_thread_id().to_owned());
         let text = plan.draft.text;
         let domain = plan.draft.domain;
+        if domain.selected_mode == ThreadMode::Image {
+            anyhow::ensure!(
+                !domain.has_unsupported_attachments() && app_context.is_none(),
+                "Image accepts only source images and text."
+            );
+            if let Some(snapshot) = self.composer_snapshot(&operation.thread_id)
+                && snapshot.draft_id() == operation.draft_id
+                && let Some(display) = snapshot.model_display()
+                && Some(&display.key.provider) == domain.selected_provider.as_ref()
+                && Some(&display.key.model) == domain.selected_model.as_ref()
+                && let Some(inputs) = &display.image_inputs
+            {
+                inputs
+                    .validate_image_inputs(!text.trim().is_empty(), domain.attachments.len())
+                    .map_err(anyhow::Error::msg)?;
+            }
+        }
         let selected_model = domain.selected_model;
         let selected_provider = domain.selected_provider;
         let selected_service_mode = domain.selected_service_mode;
@@ -1157,7 +1192,7 @@ impl ClientCore {
                 workspace_id: context.workspace_id,
                 thread_id: identity.target_thread_id().to_owned(),
                 turn_id: context.turn_id,
-                endpoint_kind: if domain.selected_mode == ThreadMode::Chat {
+                endpoint_kind: if domain.selected_mode.is_tool_free() {
                     None
                 } else {
                     context.endpoint_kind

@@ -7,6 +7,7 @@ use super::{
 };
 use crate::chat;
 use crate::compaction::controller::{NativeContext, NativeContextSession};
+use crate::execution::{OperationContext, TurnExecutor};
 use crate::hooks::{
     AgentToolBundleArtifactStore, AgentTurnHookContext, AgentTurnPostTurnHookDispatch,
     AgentTurnPostTurnSummary, EffectiveTurnPolicySet, EffectiveTurnPromptContextSet,
@@ -21,7 +22,7 @@ use pioneer_protocol::{
     TurnExecutionWindowBlockedNotification, TurnExecutionWindowContinuedNotification,
     TurnPermissionProfileSnapshot, UserInput,
 };
-use pioneer_provider::{ChatMessage, Provider, ProviderRegistry};
+use pioneer_provider::{ChatMessage, ProviderRegistry};
 use pioneer_tools::{ExecutionWindowAdmissionDecision, decide_execution_window_admission};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -285,12 +286,43 @@ impl Drop for TurnTaskObservation {
     }
 }
 
-fn resolve_turn_provider(
+fn resolve_turn_executor(
     registry: &ProviderRegistry,
     dependencies: &NativeRuntimeDependencies,
     workspace: &str,
     request: &ActiveTurnRequest,
-) -> anyhow::Result<Arc<dyn Provider>> {
+) -> anyhow::Result<TurnExecutor> {
+    if request.mode == ThreadMode::Image {
+        anyhow::ensure!(
+            request
+                .execution_security_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.backend.execution_backend
+                    == pioneer_protocol::TurnSecurityExecutionBackendKind::Native
+                    && snapshot.backend.provider.as_deref()
+                        == Some(request.provider_name.as_str())
+                    && snapshot.permission_profile.denies_all_actions())
+                && request.permission_profile.denies_all_actions()
+                && !request.provider_name.starts_with("cli_runtime:")
+                && request.input.iter().all(|input| matches!(
+                    input,
+                    pioneer_protocol::UserInput::Text { .. }
+                        | pioneer_protocol::UserInput::Artifact {
+                            version_id: Some(_),
+                            ..
+                        }
+                ))
+                && request.capabilities.is_empty(),
+            "Image requires a tool-free API turn"
+        );
+        let provider = registry.get_or_create_for_workspace(workspace, &request.provider_name)?;
+        let outputs = dependencies
+            .output_store
+            .get()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Turn output storage is unavailable"))?;
+        return Ok(TurnExecutor::Image { provider, outputs });
+    }
     if request.mode == ThreadMode::Chat {
         let security = request
             .execution_security_snapshot
@@ -308,14 +340,17 @@ fn resolve_turn_provider(
                 .ask_cli
                 .get()
                 .ok_or_else(|| anyhow::anyhow!("Isolated Ask CLI service is unavailable"))?;
-            return factory(workspace, &request.provider_name, &security.backend);
+            return factory(workspace, &request.provider_name, &security.backend)
+                .map(TurnExecutor::Text);
         }
         anyhow::ensure!(
             !request.provider_name.starts_with("cli_runtime:"),
             "Ask requires an explicit CLI runtime"
         );
     }
-    Ok(registry.get_or_create_for_workspace(workspace, &request.provider_name)?)
+    registry
+        .get_or_create_for_workspace(workspace, &request.provider_name)
+        .map(TurnExecutor::Text)
 }
 
 pub(super) async fn run_agent_loop(
@@ -610,7 +645,7 @@ pub(super) async fn run_agent_loop(
                     execution_security_snapshot,
                 };
 
-                let provider = match resolve_turn_provider(
+                let executor = match resolve_turn_executor(
                     &provider_registry,
                     &runtime_dependencies,
                     &workspace_id,
@@ -681,7 +716,7 @@ pub(super) async fn run_agent_loop(
                     thread_id.clone(),
                     workspace_id.clone(),
                     runtime_snapshot,
-                    provider,
+                    executor,
                     turn_request,
                     turn_control,
                     task_recovery,
@@ -920,13 +955,13 @@ pub(super) async fn run_agent_loop(
                                 usage: next_turn_request.execution_usage.snapshot(),
                             });
 
-                        let provider = match resolve_turn_provider(
+                        let executor = match resolve_turn_executor(
                             &provider_registry,
                             &runtime_dependencies,
                             &workspace_id,
                             &next_turn_request,
                         ) {
-                            Ok(provider) => provider,
+                            Ok(executor) => executor,
                             Err(error) => {
                                 let failure_message = format!(
                                     "failed to recreate provider `{}` for execution window continuation: {error}",
@@ -1033,7 +1068,7 @@ pub(super) async fn run_agent_loop(
                             thread_id.clone(),
                             workspace_id.clone(),
                             runtime_snapshot,
-                            provider,
+                            executor,
                             next_turn_request,
                             turn_control,
                             None,
@@ -1384,13 +1419,13 @@ pub(super) async fn run_agent_loop(
                         );
                     }
 
-                    let provider = match resolve_turn_provider(
+                    let executor = match resolve_turn_executor(
                         &provider_registry,
                         &runtime_dependencies,
                         &workspace_id,
                         &turn_request,
                     ) {
-                        Ok(provider) => provider,
+                        Ok(executor) => executor,
                         Err(error) => {
                             let _ = ack.send(Err(super::AgentControlError::Internal(format!(
                                 "failed to recreate provider `{}` for recovery: {error}",
@@ -1443,7 +1478,7 @@ pub(super) async fn run_agent_loop(
                         thread_id.clone(),
                         workspace_id.clone(),
                         runtime_snapshot,
-                        provider,
+                        executor,
                         turn_request,
                         turn_control,
                         Some(recovery),
@@ -1511,13 +1546,13 @@ pub(super) async fn run_agent_loop(
                     );
                 }
 
-                let provider = match resolve_turn_provider(
+                let executor = match resolve_turn_executor(
                     &provider_registry,
                     &runtime_dependencies,
                     &workspace_id,
                     &turn_request,
                 ) {
-                    Ok(provider) => provider,
+                    Ok(executor) => executor,
                     Err(error) => {
                         let _ = ack.send(Err(super::AgentControlError::Internal(format!(
                             "failed to recreate provider `{}` for recovery: {error}",
@@ -1621,7 +1656,7 @@ pub(super) async fn run_agent_loop(
                     thread_id.clone(),
                     workspace_id.clone(),
                     runtime_snapshot,
-                    provider,
+                    executor,
                     turn_request,
                     turn_control,
                     Some(recovery),
@@ -1689,13 +1724,13 @@ pub(super) async fn run_agent_loop(
                     );
                 }
 
-                let provider = match resolve_turn_provider(
+                let executor = match resolve_turn_executor(
                     &provider_registry,
                     &runtime_dependencies,
                     &workspace_id,
                     &active_request,
                 ) {
-                    Ok(provider) => provider,
+                    Ok(executor) => executor,
                     Err(error) => {
                         let _ = ack.send(Err(super::AgentControlError::Internal(format!(
                             "failed to recreate provider `{}` for restored recovery: {error}",
@@ -1756,7 +1791,7 @@ pub(super) async fn run_agent_loop(
                     thread_id.clone(),
                     workspace_id.clone(),
                     runtime_snapshot,
-                    provider,
+                    executor,
                     active_request,
                     turn_control,
                     Some(recovery),
@@ -1799,7 +1834,7 @@ fn spawn_turn_task(
     thread_id: String,
     workspace_id: String,
     runtime_snapshot: NativeTurnRuntimeSnapshot,
-    provider: Arc<dyn Provider>,
+    executor: TurnExecutor,
     turn_request: ActiveTurnRequest,
     turn_control: TurnExecutionControl,
     recovery: Option<RecoveryAttemptContext>,
@@ -1898,39 +1933,46 @@ fn spawn_turn_task(
                 interrupted_hook_snapshot: _,
                 permission_approval_broker,
             } = runtime_snapshot;
-            let missing_context_recovery = turn_request.execution_options.context_overflow_recovery
+            let uses_text_model = turn_request.mode.uses_text_model();
+            let missing_context_recovery = uses_text_model
+                && turn_request.execution_options.context_overflow_recovery
                 && context_controller.is_none();
-            let context_session = context_controller.map(|controller| {
-                Arc::new(NativeContextSession::with_turn_measurement(
-                    NativeContext {
-                        context_budget: turn_request
-                            .execution_security_snapshot
-                            .as_ref()
-                            .and_then(|snapshot| snapshot.native_context.clone()),
-                        summary_context: turn_request
-                            .execution_security_snapshot
-                            .as_ref()
-                            .and_then(|snapshot| snapshot.native_summary.clone()),
-                        overflow_recovery: turn_request.execution_options.context_overflow_recovery,
-                        recovery_deadline_ms: turn_request
-                            .execution_options
-                            .context_recovery_deadline_ms,
-                        workspace_id: workspace_id.clone(),
-                        thread_id: thread_id.clone(),
-                        turn_id: turn_request.turn_id.clone(),
-                        conversation_thread_id: turn_request
-                            .hook_runtime_context
-                            .conversation_thread_id
-                            .clone(),
-                        provider_instance: turn_request.provider_name.clone(),
-                        provider: provider.clone(),
-                        events: event_hub.clone(),
-                        cancellation: turn_control.cancellation_token(),
-                    },
-                    controller,
-                    context_measurement,
-                ))
-            });
+            let context_session =
+                context_controller
+                    .filter(|_| uses_text_model)
+                    .map(|controller| {
+                        Arc::new(NativeContextSession::with_turn_measurement(
+                            NativeContext {
+                                context_budget: turn_request
+                                    .execution_security_snapshot
+                                    .as_ref()
+                                    .and_then(|snapshot| snapshot.native_context.clone()),
+                                summary_context: turn_request
+                                    .execution_security_snapshot
+                                    .as_ref()
+                                    .and_then(|snapshot| snapshot.native_summary.clone()),
+                                overflow_recovery: turn_request
+                                    .execution_options
+                                    .context_overflow_recovery,
+                                recovery_deadline_ms: turn_request
+                                    .execution_options
+                                    .context_recovery_deadline_ms,
+                                workspace_id: workspace_id.clone(),
+                                thread_id: thread_id.clone(),
+                                turn_id: turn_request.turn_id.clone(),
+                                conversation_thread_id: turn_request
+                                    .hook_runtime_context
+                                    .conversation_thread_id
+                                    .clone(),
+                                provider_instance: turn_request.provider_name.clone(),
+                                provider: executor.provider().clone(),
+                                events: event_hub.clone(),
+                                cancellation: turn_control.cancellation_token(),
+                            },
+                            controller,
+                            context_measurement,
+                        ))
+                    });
             let attempted = AssertUnwindSafe(turn_flow_future(execute_turn_flow(
                 missing_context_recovery,
                 context_session.clone(),
@@ -1938,7 +1980,7 @@ fn spawn_turn_task(
                 turn_request.turn_id.clone(),
                 workspace_id,
                 turn_request.mode,
-                provider,
+                executor,
                 turn_request.model,
                 turn_request.hook_runtime_context,
                 turn_request.reasoning,
@@ -2118,7 +2160,7 @@ async fn execute_turn_flow(
     turn_id: String,
     workspace_id: String,
     mode: ThreadMode,
-    provider: Arc<dyn Provider>,
+    executor: TurnExecutor,
     model: String,
     hook_runtime_context: super::AgentTurnHookRuntimeContext,
     reasoning: Option<pioneer_provider::ReasoningConfig>,
@@ -2166,15 +2208,27 @@ async fn execute_turn_flow(
         .effective_conversation_thread_id(&thread_id)
         .to_owned();
     let cache_task_group = hook_runtime_context.cache_task_group_id.clone();
-    match mode {
-        ThreadMode::Message => TurnTaskCompletion {
+    match (mode, executor) {
+        (ThreadMode::Message, _) => TurnTaskCompletion {
             result: Err(TurnTaskFailure::Terminal(
                 "message turns must complete in gateway admission without entering agent execution"
                     .to_owned(),
             )),
             post_turn_dispatch: None,
         },
-        ThreadMode::Chat | ThreadMode::Agent => turn_flow_future(
+        (ThreadMode::Image, TurnExecutor::Image { provider, outputs }) => {
+            let context = OperationContext::new(
+                workspace_id,
+                thread_id,
+                turn_id,
+                model,
+                turn_control.cancellation_token(),
+                event_hub,
+                outputs,
+            );
+            crate::execution::image::execute(context, provider, input, resolved_artifacts).await
+        }
+        (ThreadMode::Chat | ThreadMode::Agent, TurnExecutor::Text(provider)) => turn_flow_future(
             pioneer_observability::turn_startup::scope(
                 Some(turn_id.clone()),
                 pioneer_provider::prompt_cache::conversation_task_scope(
@@ -2255,6 +2309,12 @@ async fn execute_turn_flow(
                 post_turn_dispatch,
             }
         }),
+        _ => TurnTaskCompletion {
+            result: Err(TurnTaskFailure::Terminal(
+                "Turn executor does not match its admitted mode".into(),
+            )),
+            post_turn_dispatch: None,
+        },
     }
 }
 

@@ -1584,6 +1584,14 @@ impl OpenRouterProvider {
 
 #[async_trait]
 impl crate::traits::Provider for OpenRouterProvider {
+    fn image_usage_profile(&self, _image_count: usize) -> crate::ProviderUsageProfile {
+        crate::ProviderUsageProfile {
+            api: "image_generation".into(),
+            api_version: None,
+            route: crate::usage::route(&self.base_url, "/images"),
+        }
+    }
+
     fn embedding_usage_profile(&self) -> crate::ProviderUsageProfile {
         crate::ProviderUsageProfile {
             api: "embeddings".into(),
@@ -1893,6 +1901,44 @@ impl crate::traits::Provider for OpenRouterProvider {
             diagnostics,
             header_usage,
         ))
+    }
+
+    async fn list_image_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        // Discover against the same Images API that will receive the prompt.
+        // The general list also contains routers and batch-only variants.
+        let request = Self::with_app_attribution(
+            self.client
+                .get(format!(
+                    "{}/images/models",
+                    self.base_url.trim_end_matches('/')
+                ))
+                .bearer_auth(&self.api_key),
+        );
+        crate::image_generation::list(request, self.timeout_policy, self.name(), true).await
+    }
+
+    fn supports_image_generation(&self) -> bool {
+        true
+    }
+
+    async fn generate_image(
+        &self,
+        request: crate::ImageGenerationRequest,
+    ) -> Result<crate::GenerationResult<crate::ImageGenerationResponse>> {
+        let mut body = serde_json::json!({"model":request.model.id, "response_format":"b64_json"});
+        if !request.prompt.is_empty() {
+            body["prompt"] = serde_json::Value::String(request.prompt.clone());
+        }
+        if !request.images.is_empty() {
+            body["input_references"] = serde_json::Value::Array(request.reference_parts());
+        }
+        let request = Self::with_app_attribution(
+            self.client
+                .post(format!("{}/images", self.base_url.trim_end_matches('/')))
+                .bearer_auth(&self.api_key),
+        )
+        .json(&body);
+        crate::image_generation::send(request, self.timeout_policy, self.name()).await
     }
 
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {

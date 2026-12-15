@@ -8504,6 +8504,7 @@ async fn provider_api_key_handlers_use_keystore_without_settings_write() {
             &request_context,
             embedding_models_request_id.clone(),
             ProviderListModelsParams {
+                purpose: Default::default(),
                 workspace_id: workspace_id.clone(),
                 provider: "openai".to_owned(),
             },
@@ -9135,6 +9136,7 @@ async fn provider_list_transcription_models_covers_success_and_validation_errors
             &request_context,
             success_id.clone(),
             ProviderListModelsParams {
+                purpose: Default::default(),
                 workspace_id: workspace_id.clone(),
                 provider: "local".to_owned(),
             },
@@ -9172,6 +9174,7 @@ async fn provider_list_transcription_models_covers_success_and_validation_errors
             &request_context,
             unknown_id.clone(),
             ProviderListModelsParams {
+                purpose: Default::default(),
                 workspace_id: workspace_id.clone(),
                 provider: "not-a-provider".to_owned(),
             },
@@ -9193,6 +9196,7 @@ async fn provider_list_transcription_models_covers_success_and_validation_errors
             &request_context,
             unsupported_id.clone(),
             ProviderListModelsParams {
+                purpose: Default::default(),
                 workspace_id: workspace_id.clone(),
                 provider: "echo".to_owned(),
             },
@@ -9231,6 +9235,7 @@ async fn provider_list_transcription_models_covers_success_and_validation_errors
             &request_context,
             unauthorized_id.clone(),
             ProviderListModelsParams {
+                purpose: Default::default(),
                 workspace_id: "unknown-workspace".to_owned(),
                 provider: "local".to_owned(),
             },

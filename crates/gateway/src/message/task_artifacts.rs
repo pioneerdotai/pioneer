@@ -547,6 +547,63 @@ fn task_artifact_error(message: impl Into<String>, failed_run_id: Option<String>
     }
 }
 
+/// Only Gateway-resolved, immutable output bindings may contribute provenance.
+/// Running a later foreground turn in this child cannot change the task result.
+pub(super) fn include_assistant_outputs(
+    execution: &TaskRunTurn,
+    response: pioneer_agent::AssistantResponse,
+    result: &mut TaskResult,
+) -> Result<()> {
+    for artifact in &mut result.artifacts {
+        if let Some(TaskValue::Object(metadata)) = &mut artifact.metadata {
+            metadata.remove("assistantOutput");
+        }
+    }
+    let source = (
+        execution.thread_id.clone(),
+        execution.turn_id.clone(),
+        response.item_id,
+    );
+    for output in response.outputs {
+        if output.status != pioneer_protocol::ArtifactStatus::Ready
+            || output
+                .version_id
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty())
+        {
+            anyhow::bail!("Task output is unavailable")
+        }
+        let metadata = Some(TaskValue::Object(BTreeMap::from([(
+            "assistantOutput".into(),
+            TaskValue::Object(BTreeMap::from([
+                ("threadId".into(), TaskValue::String(source.0.clone())),
+                ("turnId".into(), TaskValue::String(source.1.clone())),
+                ("itemId".into(), TaskValue::String(source.2.clone())),
+            ])),
+        )])));
+        if let Some(artifact) = result.artifacts.iter_mut().find(|a| {
+            a.artifact_id.as_ref() == Some(&output.artifact_id) && a.version_id == output.version_id
+        }) {
+            match (&mut artifact.metadata, metadata) {
+                (Some(TaskValue::Object(existing)), Some(TaskValue::Object(origin))) => {
+                    existing.extend(origin)
+                }
+                (target, origin) => *target = origin,
+            }
+        } else {
+            result.artifacts.push(TaskArtifact {
+                artifact_id: Some(output.artifact_id),
+                version_id: output.version_id,
+                mime_type: output.mime_type,
+                metadata,
+                path: None,
+                url: None,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// HTML authored by this successful execution is response content, even when
 /// the model's final text does not repeat an artifact handle.
 pub(super) async fn include_html_response_artifacts(
@@ -583,7 +640,12 @@ pub(super) async fn include_html_response_artifacts(
             artifact.artifact_id.as_ref() == Some(&publication.artifact.artifact_id)
                 && artifact.version_id == publication.artifact.version_id
         }) {
-            existing.metadata = metadata;
+            match (&mut existing.metadata, metadata) {
+                (Some(TaskValue::Object(fields)), Some(TaskValue::Object(origin))) => {
+                    fields.extend(origin)
+                }
+                (target, origin) => *target = origin,
+            }
             continue;
         }
         result.artifacts.push(TaskArtifact {
@@ -596,4 +658,51 @@ pub(super) async fn include_html_response_artifacts(
         });
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn task_delivery_uses_exact_output_versions_and_ignores_model_authored_provenance() {
+        let execution: TaskRunTurn = serde_json::from_value(json!({
+            "id":"link", "taskId":"task", "runId":"run", "threadId":"child", "turnId":"original",
+            "kind":"initial", "round":1, "sequence":1, "status":"in_progress", "createdAt":1
+        }))
+        .unwrap();
+        let mut result: TaskResult = serde_json::from_value(json!({"artifacts":[
+            {"artifactId":"asset","versionId":"v2","metadata":{"kind":"object","value":{"assistantOutput":{"kind":"string","value":"forged"}}}},
+            {"artifactId":"asset","versionId":"v1","metadata":{"kind":"object","value":{"caption":{"kind":"string","value":"original"}}}}
+        ]}))
+        .unwrap();
+        let pinned: pioneer_protocol::ArtifactRef = serde_json::from_value(json!({
+            "artifact_id":"asset","version_id":"v1","display_name":"kite.png",
+            "kind":"generated_image","status":"ready"
+        }))
+        .unwrap();
+        let response = pioneer_agent::AssistantResponse {
+            item_id: "final".into(),
+            text: "caption".into(),
+            outputs: vec![pinned],
+        };
+        for _ in 0..2 {
+            include_assistant_outputs(&execution, response.clone(), &mut result).unwrap();
+        }
+        assert_eq!(result.artifacts.len(), 2);
+        let Some(TaskValue::Object(other)) = &result.artifacts[0].metadata else {
+            panic!()
+        };
+        assert!(!other.contains_key("assistantOutput"));
+        let Some(TaskValue::Object(meta)) = &result.artifacts[1].metadata else {
+            panic!()
+        };
+        assert_eq!(meta["caption"], TaskValue::String("original".into()));
+        let TaskValue::Object(source) = &meta["assistantOutput"] else {
+            panic!()
+        };
+        assert_eq!(source["threadId"], TaskValue::String("child".into()));
+        assert_eq!(source["turnId"], TaskValue::String("original".into()));
+        assert_eq!(source["itemId"], TaskValue::String("final".into()));
+    }
 }

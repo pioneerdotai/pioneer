@@ -1025,6 +1025,221 @@ pub(super) fn vercel(data: &Value) -> Vec<Candidate> {
         .collect()
 }
 
+/// The public OpenAPI contract is operation-scoped. Resolve a local schema
+/// reference only, without ever fetching a URL supplied in a schema.
+pub(super) fn openai_generation_ids(spec: &Value) -> impl Iterator<Item = (&str, bool)> {
+    operation_ids(openai_image_schema(spec, "/images/generations"))
+}
+
+fn openai_image_schema<'a>(spec: &'a Value, route: &str) -> &'a Value {
+    let schema =
+        &spec["paths"][route]["post"]["requestBody"]["content"]["application/json"]["schema"];
+    schema["$ref"]
+        .as_str()
+        .and_then(|reference| reference.strip_prefix('#'))
+        .and_then(|pointer| spec.pointer(pointer))
+        .unwrap_or(schema)
+}
+
+fn operation_ids(schema: &Value) -> impl Iterator<Item = (&str, bool)> {
+    let model = &schema["properties"]["model"];
+    std::iter::once(model)
+        .chain(model["anyOf"].as_array().into_iter().flatten())
+        .chain(model["oneOf"].as_array().into_iter().flatten())
+        .flat_map(|variant| {
+            variant["enum"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .map(move |id| (id, variant["x-openai-enum-deprecations"].get(id).is_some()))
+        })
+}
+
+pub(super) fn router_image(row: &Value) -> Option<(String, crate::image_generation::ImageFacts)> {
+    let id = row["id"].as_str()?.trim();
+    let mut facts = crate::image_generation::ImageFacts::from_listing(row, true);
+    facts.source = Some(ROUTER_IMAGES.into());
+    (!id.is_empty() && facts.image_output()).then(|| (id.to_owned(), facts))
+}
+
+// Some price keys encode quality and resolution before a model ID. They
+// describe a tariff, not another model. Preserve real namespaced model IDs.
+fn image_price_key(id: &str) -> bool {
+    id.split('/').any(|part| {
+        part.split_once("-x-")
+            .is_some_and(|(w, h)| w.parse::<u32>().is_ok() && h.parse::<u32>().is_ok())
+    })
+}
+
+/// Keep operation facts even for models omitted by the chat/tool transforms.
+/// No provider, URL, price or chat model is added by this index. Discovery
+/// still has to return the same model ID from the selected endpoint.
+pub(super) fn image_models(snapshot: &SourceSnapshot) -> super::super::ImageModels {
+    use crate::image_generation::ImageFacts;
+    let mut result = super::super::ImageModels::new();
+    for (source, data) in snapshot
+        .source_body(SOURCE_URLS[0])
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        // Use the registry's existing aliases. When a source has a different
+        // spelling, only an unambiguous exact endpoint can establish identity.
+        let endpoint_name = data["api"].as_str().and_then(|url| {
+            let mut matches = crate::definition::provider_definitions()
+                .filter(|definition| definition.default_base_url == Some(url));
+            let first = matches.next()?;
+            matches.next().is_none().then_some(first.name)
+        });
+        let key = crate::provider_definition(source)
+            .map(|d| d.name)
+            .or(endpoint_name);
+        let provider = super::super::catalog_provider(key.unwrap_or(source.as_str()));
+        for (id, raw) in data["models"].as_object().into_iter().flatten() {
+            if id.trim().is_empty() {
+                continue;
+            }
+            let facts = ImageFacts::from_metadata(raw);
+            if !facts.image_output() {
+                continue;
+            }
+            let mut facts = facts;
+            facts.source = Some(SOURCE_URLS[0].into());
+            result
+                .entry(provider.clone())
+                .or_default()
+                .insert(id.clone(), facts);
+        }
+    }
+    // Supplemental operation contracts fill gaps in the catalog (for example
+    // when /models reports only IDs). Resolve aliases through the factory.
+    // No name/prefix guessing, cross-provider borrowing, or importing prices.
+    for (key, row) in snapshot
+        .source_body(OPERATION_METADATA)
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        if !matches!(
+            row["mode"].as_str(),
+            Some("image_generation" | "image_edit")
+        ) || row["supported_endpoints"].as_array().is_some_and(|routes| {
+            !routes.is_empty()
+                && !routes.iter().any(|path| {
+                    path.as_str().is_some_and(|p| {
+                        p.ends_with("/images/generations") || p.ends_with("/images/edits")
+                    })
+                })
+        }) {
+            continue;
+        }
+        let Some(source) = row["litellm_provider"].as_str() else {
+            continue;
+        };
+        let Some(definition) = crate::provider_definition(&source.replace('_', "-")) else {
+            continue;
+        };
+        let id = key
+            .strip_prefix(source)
+            .and_then(|s| s.strip_prefix('/'))
+            .unwrap_or(key);
+        if id.trim().is_empty() || id.contains('*') || id.contains(' ') || image_price_key(id) {
+            continue;
+        }
+        let mut facts = ImageFacts::from_metadata(row);
+        facts.source = Some(OPERATION_METADATA.into());
+        if facts.output.is_empty() {
+            facts.output.push("image".into());
+        }
+        if facts.image_output() {
+            result
+                .entry(super::super::catalog_provider(definition.name))
+                .or_default()
+                .entry(id.to_owned())
+                .or_insert(facts);
+        }
+    }
+    // Each OpenAI operation publishes its own model enum. Only the overlap
+    // accepts both prompts alone and prompts with references.
+    if let Some(spec) = snapshot.source_body(OPENAI_SPEC) {
+        let edits = openai_image_schema(spec, "/images/edits");
+        let images = &edits["properties"]["images"];
+        let models = result.entry("openai".into()).or_default();
+        let generation_ids: std::collections::BTreeMap<_, _> =
+            openai_generation_ids(spec).collect();
+        let edit_ids: std::collections::BTreeMap<_, _> = operation_ids(edits).collect();
+        for &id in generation_ids.keys().chain(
+            edit_ids
+                .keys()
+                .filter(|key| !generation_ids.contains_key(**key)),
+        ) {
+            let can_generate = generation_ids.contains_key(id);
+            let can_edit = edit_ids.contains_key(id);
+            let facts = models
+                .entry(id.into())
+                .or_insert_with(|| ImageFacts::from_listing(&Value::Null, true));
+            facts.input = vec!["text".into()];
+            if can_edit {
+                facts.input.push("image".into());
+            }
+            facts.min_input_images = if can_generate {
+                Some(0)
+            } else {
+                Some(images["minItems"].as_u64().unwrap_or(1).max(1))
+            };
+            facts.max_input_images = if can_edit {
+                images["maxItems"].as_u64()
+            } else {
+                Some(0)
+            };
+            facts.deprecated |= generation_ids
+                .get(id)
+                .or_else(|| edit_ids.get(id))
+                .copied()
+                .unwrap_or(false);
+            facts.source = Some(OPENAI_SPEC.into());
+        }
+    }
+    // Operation-specific native sources use their own public IDs.
+    for (source, provider) in model_list_sources() {
+        for raw in snapshot
+            .source_body(source)
+            .and_then(|data| data["data"].as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(id) = raw["id"].as_str().filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let facts = ImageFacts::from_metadata(raw);
+            if facts.image_output() {
+                let mut facts = facts;
+                facts.source = Some(source.into());
+                result
+                    .entry(provider.into())
+                    .or_default()
+                    .insert(id.into(), facts);
+            } else if !facts.output.is_empty() || facts.unavailable {
+                if let Some(models) = result.get_mut(provider) {
+                    models.remove(id);
+                }
+            }
+        }
+    }
+    // The default OpenRouter /models list excludes image-only models and
+    // includes batch variants. A successful Images list replaces it entirely.
+    if let Some(rows) = snapshot
+        .source_body(ROUTER_IMAGES)
+        .and_then(|body| body["data"].as_array())
+    {
+        let images = rows.iter().filter_map(router_image).collect();
+        result.insert("openrouter".into(), images);
+    }
+    result
+}
+
 /// Capability-only supplement collected before tool-capable list filtering.
 /// No limits/pricing/routes are generated for negative or unknown entries.
 /// Dedicated endpoint listings override models.dev only with explicit evidence.
@@ -1128,4 +1343,95 @@ pub(super) fn billing_models(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn dedicated_catalog_overrides_general_list_and_keeps_edit_requirements() {
+        let snapshot = SourceSnapshot {
+            captured_at: String::new(),
+            sources: [
+                (SOURCE_URLS[1], json!({"data":[{"id":"old","type":"image"}]})),
+                (ROUTER_IMAGES, json!({"data":[{"id":"new","output_modalities":[{"type":"image"}]}]})),
+                (OPERATION_METADATA, json!({
+                    "openai/future": {"mode":"image_generation","litellm_provider":"openai","supported_endpoints":["/v1/images/generations"]},
+                    "editor": {"mode":"image_generation","litellm_provider":"openai","supported_endpoints":["/v1/images/edits"]},
+                    "vision": {"mode":"chat","litellm_provider":"openai","supports_vision":true}
+                })),
+            ].into_iter().map(|(url,body)| (url.to_owned(),SourceResponse {status:200,error:None,body})).collect(),
+        };
+        let models = image_models(&snapshot);
+        assert_eq!(models["openrouter"].len(), 1);
+        assert!(models["openrouter"]["new"].image_output());
+        assert_eq!(models["openai"].len(), 2);
+        assert_eq!(models["openai"]["editor"].min_input_images, Some(1));
+        assert!(models["openai"]["future"].image_output());
+    }
+
+    #[test]
+    fn openapi_merges_generation_and_edit_contracts_by_exact_model() {
+        let spec = json!({
+            "paths":{"/images/generations":{"post":{"requestBody":{"content":{"application/json":{
+                "schema":{"$ref":"#/components/schemas/Generation"}
+            }}}}}, "/images/edits":{"post":{"requestBody":{"content":{"application/json":{
+                "schema":{"$ref":"#/components/schemas/Edit"}
+            }}}}}},
+            "components":{"schemas":{
+                "Generation":{"properties":{"model":{"anyOf":[{"type":"string"},{
+                    "enum":["new","older"],"x-openai-enum-deprecations":{"older":{}}
+                }]}}},
+                "Edit":{"properties":{"model":{"enum":["edit-only","new"]},"images":{"minItems":1,"maxItems":8}}}
+            }}
+        });
+        let snapshot = SourceSnapshot {
+            captured_at: String::new(),
+            sources: [
+                (OPENAI_SPEC, spec),
+                (OPERATION_METADATA, json!({
+                    "high/1024-x-1024/new":{"mode":"image_generation","litellm_provider":"openai"},
+                    "together_ai/team/new":{"mode":"image_generation","litellm_provider":"together_ai"}
+                })),
+            ].into_iter().map(|(url,body)| (url.to_owned(),SourceResponse {status:200,error:None,body})).collect(),
+        };
+        let models = image_models(&snapshot);
+        assert_eq!(models["openai"].len(), 3);
+        assert_eq!(models["openai"]["new"].min_input_images, Some(0));
+        assert_eq!(models["openai"]["new"].max_input_images, Some(8));
+        assert_eq!(models["openai"]["edit-only"].min_input_images, Some(1));
+        assert_eq!(models["openai"]["older"].max_input_images, Some(0));
+        assert_eq!(models["openai"]["new"].source.as_deref(), Some(OPENAI_SPEC));
+        assert!(models["openai"]["older"].deprecated);
+        assert!(!models["openai"]["older"].unavailable);
+        assert!(models["together"]["team/new"].image_output());
+    }
+
+    #[test]
+    fn image_index_precedes_chat_filters_and_uses_provider_identity() {
+        let snapshot = SourceSnapshot {
+            captured_at: String::new(),
+            sources: [(SOURCE_URLS[0].to_owned(), SourceResponse {
+                status: 200,
+                error: None,
+                body: json!({
+                    "future-api": {"models": {
+                       "plain-id": {"tool_call": false, "modalities": {"input":["text"], "output":["image"]}},
+                       "vision-generator": {"modalities": {"input":["text","image"], "output":["text"]}}
+                    }},
+                    "different-spelling": {"api":"https://api.together.ai/v1","models":{
+                        "another": {"type":"image"}
+                    }},
+                    "google": {"models":{"camera":{"modalities":{"output":["image","text"]}}}}
+                }),
+            })].into_iter().collect(),
+        };
+        let indexed = image_models(&snapshot);
+        assert_eq!(indexed["future-api"].len(), 1);
+        assert!(indexed["future-api"]["plain-id"].image_output());
+        assert!(indexed["together"]["another"].image_output());
+        assert!(indexed[&crate::catalog::catalog_provider("gemini")]["camera"].image_output());
+        assert!(!indexed["future-api"].contains_key("camera"));
+    }
 }

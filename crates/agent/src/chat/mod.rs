@@ -1,4 +1,5 @@
 mod provider;
+pub(crate) use provider::observe_operation;
 mod skill_tools;
 mod skills;
 mod tool_recovery_policy;
@@ -106,14 +107,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 
 const TURN_ITEM_ID_LEN: usize = 21;
-pub(super) const TURN_FINALIZATION_GENERATION: i64 = 1;
+pub(super) use crate::execution::TURN_FINALIZATION_GENERATION;
 
-fn deterministic_final_message_item_id(turn_id: &str) -> String {
-    let digest = Sha256::digest(
-        format!("native-turn-finalization:{turn_id}:{TURN_FINALIZATION_GENERATION}").as_bytes(),
-    );
-    hex::encode(digest)[..TURN_ITEM_ID_LEN].to_owned()
-}
+use crate::execution::deterministic_final_message_item_id;
 
 fn deterministic_tool_item_id(
     turn_id: &str,
@@ -4122,6 +4118,7 @@ pub(super) async fn execute_chat_turn_flow(
             )
             .await
         }
+        ThreadMode::Image => unreachable!("media operations have their own executor"),
         ThreadMode::Chat => {
             let context = format!("Local date and time: {}", now.to_rfc3339());
             user_message.application_context = Some(

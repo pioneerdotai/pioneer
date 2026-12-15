@@ -122,7 +122,22 @@ impl ComposerView {
                 cx,
             )
         });
+        // Read the accepted draft on Save just as for a local mode change.
+        // The regular binding continues to deliver later catalog updates.
+        let committed = cx.subscribe(
+            &view,
+            |composer, _, event: &crate::model_picker::ModelPickerCommitted, cx| {
+                let identity = &event.0;
+                if composer.composer_key == identity.thread_id
+                    && let Some(input) = composer.client.composer_snapshot(&composer.composer_key)
+                    && input.draft_id() == identity.draft_id
+                {
+                    composer.composer_input = Some(input);
+                    cx.notify();
+                }
+            },
+        );
         view.update(cx, |view, cx| view.open(window, cx));
-        self.composer_model_picker = Some(view);
+        self.composer_model_picker = Some((view, committed));
     }
 }

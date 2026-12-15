@@ -1256,8 +1256,8 @@ impl ThreadManager {
                     params.turn_id, params.thread_id
                 )
             })?;
-        let ask_child = turn.mode == ThreadMode::Chat
-            && params.mode == Some(ThreadMode::Chat)
+        let ask_child = turn.mode.is_tool_free()
+            && params.mode == Some(turn.mode)
             && entry.thread.origin_kind == ThreadOriginKind::TaskRun
             && turn.permission_profile.denies_all_actions();
         if turn.status != TurnStatus::InProgress
@@ -1465,7 +1465,7 @@ impl ThreadManager {
             .map(str::to_owned);
 
         let effective_mode = requested_mode.unwrap_or(entry.thread.mode);
-        let permission_profile = if effective_mode == ThreadMode::Chat {
+        let permission_profile = if effective_mode.is_tool_free() {
             let denied = pioneer_protocol::ask_turn_permission_profile();
             pioneer_protocol::intersect_turn_permission_profiles(
                 &denied,
@@ -1479,16 +1479,6 @@ impl ThreadManager {
         } else {
             permission_profile
         };
-        if let Some(model) = requested_model {
-            entry.thread.model = model;
-        }
-        if let Some(model_provider) = requested_model_provider {
-            entry.thread.model_provider = model_provider;
-        }
-        entry.thread.reasoning_effort = requested_reasoning_effort;
-        entry.thread.context_window = params.context_window;
-        entry.thread.context_authority =
-            params.context_window.and(params.context_authority.clone());
         let turn = pioneer_protocol::Turn {
             work_owner,
             id: turn_id,
@@ -1532,8 +1522,37 @@ impl ThreadManager {
 
         let started_notification_connection_ids = entry.subscribers.keys().copied().collect();
 
+        // The turn always owns its execution settings. Only conversational
+        // operations also update the defaults for subsequent text turns.
+        let mut execution_thread = entry.thread.clone();
+        if let Some(model) = requested_model {
+            execution_thread.model = model;
+        }
+        if let Some(model_provider) = requested_model_provider {
+            execution_thread.model_provider = model_provider;
+        }
+        execution_thread.reasoning_effort = requested_reasoning_effort;
+        execution_thread.context_window = params.context_window;
+        execution_thread.context_authority =
+            params.context_window.and(params.context_authority.clone());
+        if effective_mode.updates_conversation_model() {
+            entry.thread.model.clone_from(&execution_thread.model);
+            entry
+                .thread
+                .model_provider
+                .clone_from(&execution_thread.model_provider);
+            entry
+                .thread
+                .reasoning_effort
+                .clone_from(&execution_thread.reasoning_effort);
+            entry.thread.context_window = execution_thread.context_window;
+            entry
+                .thread
+                .context_authority
+                .clone_from(&execution_thread.context_authority);
+        }
         let materialization = TurnStartMaterialization {
-            thread: entry.thread.clone(),
+            thread: execution_thread,
             turn: started_notification.turn.clone(),
             input: params.input.clone(),
             capabilities: params.capabilities.clone(),
@@ -3676,6 +3695,74 @@ mod tests {
         assert_eq!(
             &turn_outcome.materialization.turn.permission_profile,
             permission_profile
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_image_in_task_thread_keeps_the_conversation_selection() {
+        let manager = ThreadManager::new("o4-mini", "openai");
+        let thread_outcome = manager
+            .thread_start(
+                10,
+                "ws_000000000000000001".to_owned(),
+                start_params("thr_000000000000000009"),
+            )
+            .await
+            .expect("thread start should succeed");
+
+        let id = &thread_outcome.response.thread.id;
+        manager
+            .state
+            .write()
+            .await
+            .threads
+            .get_mut(id)
+            .unwrap()
+            .thread
+            .origin_kind = ThreadOriginKind::TaskRun;
+        let turn_outcome = manager
+            .turn_start(
+                10,
+                TurnStartParams {
+                    service_mode: None,
+                    context_authority: None,
+                    context_window: None,
+                    agent_delegation_routes: Vec::new(),
+                    thread_id: thread_outcome.response.thread.id.clone(),
+                    turn_id: "turn_000000000000000001".to_owned(),
+                    input: vec![UserInput::Text {
+                        text: "hello world".to_owned(),
+                        text_elements: Vec::new(),
+                    }],
+                    capabilities: Vec::new(),
+                    model: Some("picture".into()),
+                    model_provider: Some("images".into()),
+                    sandbox_policy: None,
+                    mode: Some(ThreadMode::Image),
+                    agent_launch: None,
+                    reply_to_turn_id: None,
+                    mentioned_principal_ids: Vec::new(),
+                    execution_backend: None,
+                    reasoning: None,
+                    permission_profile: None,
+                    cli_runtime_options: None,
+                },
+            )
+            .await
+            .expect("turn start should succeed");
+
+        let stored = manager.thread_get(id).await.unwrap();
+        assert_eq!(stored.model, "o4-mini");
+        assert_eq!(stored.model_provider, "openai");
+        assert_eq!(turn_outcome.materialization.thread.model, "picture");
+        assert_eq!(turn_outcome.materialization.thread.model_provider, "images");
+        assert_eq!(turn_outcome.response.turn.mode, ThreadMode::Image);
+        assert!(
+            turn_outcome
+                .response
+                .turn
+                .permission_profile
+                .denies_all_actions()
         );
     }
 

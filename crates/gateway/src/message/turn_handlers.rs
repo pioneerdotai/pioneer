@@ -801,7 +801,7 @@ pub(super) fn new_turn_execution(
     let created_at = chrono::Utc::now().fixed_offset();
     let (executor_kind, executor_key) = match backend {
         Some(AgentExecutionBackend::CLIAgentRuntime { .. })
-            if materialization.turn.mode == pioneer_protocol::ThreadMode::Chat =>
+            if materialization.turn.mode.is_tool_free() =>
         {
             (
                 pioneer_crud::TurnExecutorKind::NativeAgent,
@@ -1431,9 +1431,11 @@ impl MessageProcessor {
         workspace_id: &str,
         capabilities: &[pioneer_protocol::TurnCapability],
     ) -> Result<pioneer_skills::SkillCatalogSnapshot, TurnStartFailure> {
-        if mode == pioneer_protocol::ThreadMode::Chat {
+        if mode.is_tool_free() {
             if !capabilities.is_empty() {
-                return Err(TurnStartFailure::invalid_input("Ask cannot activate tools"));
+                return Err(TurnStartFailure::invalid_input(
+                    "This mode cannot activate tools",
+                ));
             }
             return Ok(pioneer_skills::SkillCatalogSnapshot {
                 version: 0,
@@ -2301,7 +2303,7 @@ impl MessageProcessor {
             if let Some(backend) = params.execution_backend.clone() {
                 match backend {
                     AgentExecutionBackend::CLIAgentRuntime { .. }
-                        if params.mode == Some(pioneer_protocol::ThreadMode::Chat) => {}
+                        if params.mode.is_some_and(|mode| mode.is_tool_free()) => {}
                     AgentExecutionBackend::CLIAgentRuntime {
                         runtime_id,
                         runtime_kind,
@@ -2555,12 +2557,14 @@ impl MessageProcessor {
                         "invalid Composer Task request: {error:#}"
                     ))
                 })?;
-            let inherited_context = if launch.mode == Some(pioneer_protocol::ThreadMode::Chat) {
+            let inherited_context = if launch.mode.is_some_and(|mode| mode.is_tool_free()) {
                 security_snapshot.native_context.as_ref()
             } else {
                 agent.and(security_snapshot.native_context.as_ref())
             };
-            let native_context = if let Some(budget) = inherited_context {
+            let native_context = if !outcome.materialization.turn.mode.uses_text_model() {
+                None
+            } else if let Some(budget) = inherited_context {
                 Some(budget.clone())
             } else if security_snapshot.backend.execution_backend
                 == pioneer_protocol::TurnSecurityExecutionBackendKind::Native
@@ -2619,13 +2623,13 @@ impl MessageProcessor {
     /// A lost response must not cause another hidden Task or another copy of
     /// the user's message. Check the immutable actor/request digest and Task
     /// acceptance after a collision, never just the client-generated ID.
-    async fn replay_detached_ask(
+    async fn replay_detached_tool_free_turn(
         &self,
         actor: &pioneer_protocol::PersistedActorRef,
         mut params: TurnStartParams,
         workspace: &str,
     ) -> Option<pioneer_protocol::TurnStartResponse> {
-        super::message_turn::normalize_ask_turn_params(&mut params).ok()?;
+        super::message_turn::normalize_tool_free_turn_params(&mut params).ok()?;
         super::message_turn::normalize_turn_collaboration_params(&mut params).ok()?;
         let admission = self
             .crud_store
@@ -2644,7 +2648,8 @@ impl MessageProcessor {
             .await
             .ok()??;
         if ws != workspace
-            || turn.mode != pioneer_protocol::ThreadMode::Chat
+            || !turn.mode.is_tool_free()
+            || params.mode != Some(turn.mode)
             || turn.work_owner != pioneer_protocol::TurnWorkOwner::DetachedTask
             || !turn.permission_profile.denies_all_actions()
             || self
@@ -2674,7 +2679,7 @@ impl MessageProcessor {
         message_future(async move {
             let thread_id = params.thread_id.clone();
             let turn_id = params.turn_id.clone();
-            let retry = (params.mode == Some(pioneer_protocol::ThreadMode::Chat)
+            let retry = (params.mode.is_some_and(|mode| mode.is_tool_free())
                 && thread.origin_kind.composer_execution_mode()
                     == pioneer_protocol::ThreadComposerExecutionMode::DetachedTask)
                 .then(|| {
@@ -2734,8 +2739,9 @@ impl MessageProcessor {
                 Ok(None) => return false,
                 Err(error) => {
                     if let Some((actor, original, workspace)) = retry
-                        && let Some(saved) =
-                            self.replay_detached_ask(&actor, original, &workspace).await
+                        && let Some(saved) = self
+                            .replay_detached_tool_free_turn(&actor, original, &workspace)
+                            .await
                     {
                         match &success_response {
                             TurnStartSuccessResponse::TurnStart => {
@@ -2855,7 +2861,7 @@ impl MessageProcessor {
             params.mode,
             thread.mode,
         ));
-        super::message_turn::normalize_ask_turn_params(&mut params)
+        super::message_turn::normalize_tool_free_turn_params(&mut params)
             .map_err(TurnStartFailure::invalid_input)?;
         let turn_id = params.turn_id.clone();
         pioneer_observability::turn_startup::delegated(&turn_id);
@@ -2864,7 +2870,7 @@ impl MessageProcessor {
             .await
             .map_err(TurnStartFailure::from)?;
         if let TurnExecutionAuthority::Fresh(admission) = &authority {
-            if params.mode != Some(pioneer_protocol::ThreadMode::Chat)
+            if !params.mode.is_some_and(|mode| mode.is_tool_free())
                 && admission.uses_scoped_collaboration_policy()
             {
                 self.enforce_scoped_skill_capability_projection(
@@ -2933,7 +2939,7 @@ impl MessageProcessor {
             .as_ref()
             .map(|agent| agent.security_snapshot.permission_profile.clone())
             .or_else(|| {
-                (params.mode == Some(pioneer_protocol::ThreadMode::Chat))
+                (params.mode.is_some_and(|mode| mode.is_tool_free()))
                     .then(pioneer_protocol::ask_turn_permission_profile)
             })
             .unwrap_or_else(|| {
@@ -3000,7 +3006,7 @@ impl MessageProcessor {
         let mut parent_committed = replay;
         let materialized = message_future(async {
             if let TurnExecutionAuthority::Fresh(admission) = &mut authority {
-                let overlay = if launch.mode != Some(pioneer_protocol::ThreadMode::Chat)
+                let overlay = if !launch.mode.is_some_and(|mode| mode.is_tool_free())
                     && !matches!(
                         launch.execution_backend.as_ref(),
                         Some(AgentExecutionBackend::CLIAgentRuntime { .. })
@@ -3445,12 +3451,12 @@ impl MessageProcessor {
             params.mode,
             thread.mode,
         ));
-        super::message_turn::normalize_ask_turn_params(&mut params)
+        super::message_turn::normalize_tool_free_turn_params(&mut params)
             .map_err(TurnStartFailure::invalid_input)?;
-        if params.mode == Some(pioneer_protocol::ThreadMode::Chat) {
+        if params.mode.is_some_and(|mode| mode.is_tool_free()) {
             canonicalize_cli_runtime_model_provider(&mut params);
         }
-        let allow_agent_skill_overlay = params.mode != Some(pioneer_protocol::ThreadMode::Chat)
+        let allow_agent_skill_overlay = !params.mode.is_some_and(|mode| mode.is_tool_free())
             && execution_backend_allows_agent_skill_overlay(params.execution_backend.as_ref());
         pioneer_protocol::validate_turn_execution_envelope(&params)
             .map_err(TurnStartFailure::invalid_input)?;
@@ -3483,7 +3489,7 @@ impl MessageProcessor {
                 ));
             }
         }
-        if params.mode != Some(pioneer_protocol::ThreadMode::Chat)
+        if !params.mode.is_some_and(|mode| mode.is_tool_free())
             && execution_admission.uses_scoped_collaboration_policy()
         {
             self.enforce_scoped_skill_capability_projection(
@@ -3568,8 +3574,7 @@ impl MessageProcessor {
         .map_err(|error| {
             TurnStartFailure::unavailable(format!("failed to validate artifact input: {error}"))
         })?;
-        let resolved_permission_profile = if params.mode == Some(pioneer_protocol::ThreadMode::Chat)
-        {
+        let resolved_permission_profile = if params.mode.is_some_and(|mode| mode.is_tool_free()) {
             Some(pioneer_protocol::ask_turn_permission_profile())
         } else {
             execution_admission
@@ -3581,7 +3586,7 @@ impl MessageProcessor {
                     execution_admission.cap_permission_profile(&requested)
                 })
         };
-        if params.mode != Some(pioneer_protocol::ThreadMode::Chat)
+        if !params.mode.is_some_and(|mode| mode.is_tool_free())
             && let Some(profile) = resolved_permission_profile.as_ref()
         {
             params.permission_profile =
@@ -4015,7 +4020,7 @@ impl MessageProcessor {
             .await
         };
         let (prepared_history, skill_policies) = tokio::join!(prepare_history(), async {
-            if outcome.materialization.turn.mode == pioneer_protocol::ThreadMode::Chat {
+            if outcome.materialization.turn.mode.is_tool_free() {
                 Ok(Vec::new())
             } else {
                 self.crud_store
@@ -4104,38 +4109,37 @@ impl MessageProcessor {
                 }
             }
         };
-        let runtime_environment =
-            if outcome.materialization.turn.mode == pioneer_protocol::ThreadMode::Chat {
-                HashMap::new()
-            } else {
-                let _startup_part = pioneer_observability::turn_startup::stage(
-                    &outcome.started_notification.turn.id,
-                    pioneer_observability::turn_startup::Stage::Environment,
-                );
-                match self
-                    .create_artifact_output_environment(
-                        outcome.started_notification.workspace_id.as_str(),
-                        outcome.started_notification.thread_id.as_str(),
-                        outcome.started_notification.turn.id.as_str(),
-                    )
-                    .await
-                {
-                    Ok(runtime_environment) => {
-                        runtime_environment.into_iter().collect::<HashMap<_, _>>()
-                    }
-                    Err(error) => {
-                        self.block_api_provider_preparation_failure(
-                            outcome.started_notification.thread_id.clone(),
-                            outcome.started_notification.turn.id.clone(),
-                            format!("failed to prepare artifact output directory: {error:#}"),
-                        )
-                        .await;
-                        return Err(TurnStartFailure::unavailable(format!(
-                            "failed to prepare artifact output directory: {error:#}"
-                        )));
-                    }
+        let runtime_environment = if outcome.materialization.turn.mode.is_tool_free() {
+            HashMap::new()
+        } else {
+            let _startup_part = pioneer_observability::turn_startup::stage(
+                &outcome.started_notification.turn.id,
+                pioneer_observability::turn_startup::Stage::Environment,
+            );
+            match self
+                .create_artifact_output_environment(
+                    outcome.started_notification.workspace_id.as_str(),
+                    outcome.started_notification.thread_id.as_str(),
+                    outcome.started_notification.turn.id.as_str(),
+                )
+                .await
+            {
+                Ok(runtime_environment) => {
+                    runtime_environment.into_iter().collect::<HashMap<_, _>>()
                 }
-            };
+                Err(error) => {
+                    self.block_api_provider_preparation_failure(
+                        outcome.started_notification.thread_id.clone(),
+                        outcome.started_notification.turn.id.clone(),
+                        format!("failed to prepare artifact output directory: {error:#}"),
+                    )
+                    .await;
+                    return Err(TurnStartFailure::unavailable(format!(
+                        "failed to prepare artifact output directory: {error:#}"
+                    )));
+                }
+            }
+        };
         let hook_runtime_context = scoped_principal_id.map_or_else(
             pioneer_agent::AgentTurnHookRuntimeContext::default,
             |principal_id| pioneer_agent::AgentTurnHookRuntimeContext {
@@ -6035,10 +6039,10 @@ impl MessageProcessor {
                 }};
             }
 
-            if params.mode == Some(pioneer_protocol::ThreadMode::Chat) {
+            if params.mode.is_some_and(|mode| mode.is_tool_free()) {
                 send_turn_start_failure!(
                     ask_requires_isolation,
-                    TurnStartFailure::policy_denied("Ask cannot use an agent CLI session")
+                    TurnStartFailure::policy_denied("This mode cannot use an agent CLI session")
                 );
                 return;
             }
@@ -12213,17 +12217,16 @@ impl MessageProcessor {
                     },
                 )?
             };
-            let ask = outcome.materialization.turn.mode == pioneer_protocol::ThreadMode::Chat;
+            let mode = outcome.materialization.turn.mode;
+            let tool_free = mode.is_tool_free();
             let native = snapshot.backend.execution_backend
                 == pioneer_protocol::TurnSecurityExecutionBackendKind::Native;
-            if ask && !snapshot.permission_profile.denies_all_actions() {
+            if tool_free && !snapshot.permission_profile.denies_all_actions() {
                 return Err(TurnStartFailure::policy_denied(
-                    "Ask requires a no-action policy",
+                    "This mode requires a no-action policy",
                 ));
             }
-            if outcome.materialization.turn.mode != pioneer_protocol::ThreadMode::Message
-                && (native || ask)
-                && snapshot.native_context.is_none()
+            if mode.uses_text_model() && (native || tool_free) && snapshot.native_context.is_none()
             {
                 let thread = &outcome.materialization.thread;
                 let provider = if native {
@@ -15481,6 +15484,8 @@ pub(super) fn provider_model_from_runtime_model_for_reasoning_lookup(
             fine_tuning: None,
             input_modalities: (!model.input_modalities.is_empty())
                 .then_some(model.input_modalities),
+            min_input_images: None,
+            max_input_images: None,
             output_modalities: (!model.output_modalities.is_empty())
                 .then_some(model.output_modalities),
         },
@@ -16487,6 +16492,8 @@ mod tests {
                 reasoning,
                 fine_tuning: None,
                 input_modalities: None,
+                min_input_images: None,
+                max_input_images: None,
                 output_modalities: None,
                 transcription: None,
             },

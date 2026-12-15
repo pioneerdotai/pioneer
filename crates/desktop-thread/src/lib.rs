@@ -14,6 +14,7 @@ mod composer;
 mod file_opener;
 mod footer;
 mod header;
+mod image_file;
 mod member_picker;
 mod members;
 mod message_deletion;

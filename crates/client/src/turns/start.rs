@@ -90,9 +90,13 @@ pub fn text_user_input(text: &str) -> Option<UserInput> {
 
 pub fn turn_start_params_from_plan(plan: TurnStartParamsPlan) -> TurnStartParams {
     let is_message = plan.mode == Some(ThreadMode::Message);
-    let agent = !matches!(plan.mode, Some(ThreadMode::Message | ThreadMode::Chat));
+    let omit_text_options = is_message || plan.mode == Some(ThreadMode::Image);
+    let agent = !matches!(
+        plan.mode,
+        Some(ThreadMode::Message | ThreadMode::Chat | ThreadMode::Image)
+    );
     TurnStartParams {
-        service_mode: if is_message
+        service_mode: if omit_text_options
             || matches!(
                 &plan.execution_backend,
                 Some(AgentExecutionBackend::CLIAgentRuntime { .. })
@@ -101,7 +105,7 @@ pub fn turn_start_params_from_plan(plan: TurnStartParamsPlan) -> TurnStartParams
         } else {
             plan.service_mode
         },
-        context_authority: if is_message
+        context_authority: if omit_text_options
             || matches!(
                 &plan.execution_backend,
                 Some(AgentExecutionBackend::CLIAgentRuntime { .. })
@@ -110,7 +114,7 @@ pub fn turn_start_params_from_plan(plan: TurnStartParamsPlan) -> TurnStartParams
         } else {
             plan.context_authority
         },
-        context_window: if is_message
+        context_window: if omit_text_options
             || matches!(
                 &plan.execution_backend,
                 Some(AgentExecutionBackend::CLIAgentRuntime { .. })
@@ -138,7 +142,7 @@ pub fn turn_start_params_from_plan(plan: TurnStartParamsPlan) -> TurnStartParams
         mode: plan.mode,
         agent_launch: if agent { plan.agent_launch } else { None },
         reply_to_turn_id: plan.reply_to_turn_id,
-        mentioned_principal_ids: if plan.mode == Some(ThreadMode::Chat) {
+        mentioned_principal_ids: if plan.mode.is_some_and(|mode| mode.is_tool_free()) {
             Vec::new()
         } else {
             plan.mentioned_principal_ids
@@ -148,7 +152,11 @@ pub fn turn_start_params_from_plan(plan: TurnStartParamsPlan) -> TurnStartParams
         } else {
             plan.execution_backend
         },
-        reasoning: if is_message { None } else { plan.reasoning },
+        reasoning: if omit_text_options {
+            None
+        } else {
+            plan.reasoning
+        },
         permission_profile: agent.then_some(plan.permission_profile),
         cli_runtime_options: if !agent {
             None
@@ -234,7 +242,7 @@ pub fn apply_prepared_turn_to_thread_snapshot(
     user_text: &str,
     updated_at_unix: i64,
 ) {
-    if mode != ThreadMode::Message {
+    if mode.updates_conversation_model() {
         if let (Some(model), Some(provider)) = (selected_model, selected_provider) {
             thread.model = model.to_owned();
             thread.model_provider = provider.to_owned();
@@ -551,6 +559,20 @@ mod tests {
         assert_eq!(thread.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(thread.preview, "ordinary message");
         assert_eq!(thread.updated_at, 42);
+
+        apply_prepared_turn_to_thread_snapshot(
+            &mut thread,
+            ThreadMode::Image,
+            Some("image-generator"),
+            Some("openai"),
+            None,
+            "A landscape",
+            43,
+        );
+        assert_eq!(thread.model, "old-model");
+        assert_eq!(thread.model_provider, "old-provider");
+        assert_eq!(thread.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(thread.updated_at, 43);
     }
 
     #[test]

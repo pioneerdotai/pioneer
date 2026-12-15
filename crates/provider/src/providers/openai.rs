@@ -1437,6 +1437,21 @@ impl OpenAiProvider {
 
 #[async_trait]
 impl crate::traits::Provider for OpenAiProvider {
+    fn image_usage_profile(&self, image_count: usize) -> crate::ProviderUsageProfile {
+        crate::ProviderUsageProfile {
+            api: "image_generation".into(),
+            api_version: None,
+            route: crate::usage::route(
+                &self.base_url,
+                if image_count > 0 {
+                    "/images/edits"
+                } else {
+                    "/images/generations"
+                },
+            ),
+        }
+    }
+
     fn embedding_usage_profile(&self) -> crate::ProviderUsageProfile {
         crate::ProviderUsageProfile {
             api: "embeddings".into(),
@@ -1568,6 +1583,35 @@ impl crate::traits::Provider for OpenAiProvider {
             .materialize_upload_references(&prepared.request.model, prepared.messages)
             .await?;
         adapter.execute_stream(prepared).await
+    }
+
+    async fn list_image_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        crate::image_generation::list(
+            self.client
+                .get(self.models_url())
+                .bearer_auth(&self.api_key),
+            self.timeout_policy,
+            self.name(),
+            false,
+        )
+        .await
+    }
+
+    fn supports_image_generation(&self) -> bool {
+        true
+    }
+
+    async fn generate_image(
+        &self,
+        request: crate::ImageGenerationRequest,
+    ) -> Result<crate::GenerationResult<crate::ImageGenerationResponse>> {
+        let (operation, body) = request.openai_payload(&request.model.id);
+        let request = self
+            .client
+            .post(format!("{}/images/{operation}", self.base_url))
+            .bearer_auth(&self.api_key)
+            .json(&body);
+        crate::image_generation::send(request, self.timeout_policy, self.name()).await
     }
 
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {

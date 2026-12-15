@@ -71,6 +71,10 @@ pub struct ComposerMentionSelection {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ComposerDomainState {
+    /// Inactive selections are scoped to the draft and operation purpose.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_selections:
+        std::collections::BTreeMap<pioneer_protocol::ModelPurpose, ComposerModelSelectionState>,
     #[serde(default)]
     pub attachments: Vec<ComposerAttachment>,
     #[serde(default)]
@@ -107,6 +111,7 @@ pub struct ComposerDomainState {
 impl Default for ComposerDomainState {
     fn default() -> Self {
         Self {
+            model_selections: Default::default(),
             attachments: Vec::new(),
             capabilities: Vec::new(),
             skill_selections: Vec::new(),
@@ -127,7 +132,58 @@ impl Default for ComposerDomainState {
     }
 }
 
+// Shared across clients. Model and permission availability narrow these controls.
+// The gateway independently validates every submitted turn.
+#[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ComposerModePolicy {
+    pub mode: ThreadMode,
+    pub purpose: pioneer_protocol::ModelPurpose,
+    pub uses_model: bool,
+    pub shows_permissions: bool,
+    pub allows_tools: bool,
+    pub allows_attachments: bool,
+    pub allows_runtimes: bool,
+    pub allows_reasoning: bool,
+    pub allows_steering: bool,
+}
+
+impl ComposerModePolicy {
+    pub const fn for_mode(mode: ThreadMode) -> Self {
+        let conversational = mode.uses_text_model();
+        let agent = matches!(mode, ThreadMode::Agent);
+        Self {
+            mode,
+            purpose: mode.model_purpose(),
+            uses_model: !matches!(mode, ThreadMode::Message),
+            shows_permissions: agent,
+            allows_tools: agent,
+            allows_attachments: true,
+            allows_runtimes: conversational,
+            allows_reasoning: conversational,
+            allows_steering: !mode.is_tool_free(),
+        }
+    }
+}
+
+impl Default for ComposerModePolicy {
+    fn default() -> Self {
+        Self::for_mode(default_composer_turn_mode())
+    }
+}
+
 impl ComposerDomainState {
+    pub fn has_unsupported_attachments(&self) -> bool {
+        self.selected_mode == ThreadMode::Image
+            && self.attachments.iter().any(|attachment| {
+                attachment.kind != super::attachments::ComposerAttachmentKind::Image
+            })
+    }
+
+    pub fn mode_policy(&self) -> ComposerModePolicy {
+        ComposerModePolicy::for_mode(self.selected_mode)
+    }
+
     pub fn model_selection_state(&self) -> ComposerModelSelectionState {
         let mut selection = ComposerModelSelectionState::new_with_reasoning_effort(
             self.selected_provider.clone(),
@@ -283,6 +339,7 @@ pub fn reduce_composer_domain_state(
 ) -> ComposerDomainTransition {
     let mut next = state.clone();
 
+    let resetting = matches!(&action, ComposerDomainAction::Reset { .. });
     match action {
         ComposerDomainAction::SetAttachments { attachments } => {
             next.attachments = attachments;
@@ -375,7 +432,7 @@ pub fn reduce_composer_domain_state(
             .selections;
         }
         ComposerDomainAction::SetModeFromUser { mode } => {
-            if mode == ThreadMode::Chat {
+            if mode.is_tool_free() {
                 next.selected_mentions.clear();
             }
             next.selected_mode = mode;
@@ -416,7 +473,7 @@ pub fn reduce_composer_domain_state(
                 .retain(|selection| text.contains(selection.text_token.as_str()));
         }
         ComposerDomainAction::SetPermissionMode { mode } => {
-            if next.selected_mode == ThreadMode::Agent {
+            if next.mode_policy().shows_permissions {
                 next.selected_permission_mode = mode;
             }
         }
@@ -435,6 +492,9 @@ pub fn reduce_composer_domain_state(
             next.selected_reasoning_effort = normalize_optional_text(effort);
             next.model_manually_selected = true;
         }
+        // Workspace/thread defaults only describe conversational models.
+        ComposerDomainAction::SyncResolvedModelSelection { .. }
+            if next.selected_mode.model_purpose() != pioneer_protocol::ModelPurpose::Chat => {}
         ComposerDomainAction::SyncResolvedModelSelection {
             selection,
             capability_target,
@@ -458,6 +518,12 @@ pub fn reduce_composer_domain_state(
                 model_state.sync_resolved_selection(selection);
                 next.apply_model_selection_state(model_state);
             }
+        }
+        ComposerDomainAction::ResetModelSelection { .. }
+            if next.selected_mode.model_purpose() != pioneer_protocol::ModelPurpose::Chat =>
+        {
+            next.apply_model_selection_state(Default::default());
+            next.capability_target = ComposerCapabilityTarget::native();
         }
         ComposerDomainAction::ResetModelSelection {
             selection,
@@ -504,9 +570,37 @@ pub fn reduce_composer_domain_state(
         }
     }
 
+    // Message has no active picker. Going through Message (including a
+    // successful send) leaves all operation selections parked in the draft.
+    let old = state.mode_policy();
+    let new = next.mode_policy();
+    let previous = old.uses_model.then_some(old.purpose);
+    let purpose = new.uses_model.then_some(new.purpose);
+    if previous != purpose && !resetting {
+        if let Some(previous) = previous {
+            next.model_selections
+                .insert(previous, state.model_selection_state());
+        }
+        if let Some(purpose) = purpose {
+            if let Some(selection) = next.model_selections.remove(&purpose) {
+                next.apply_model_selection_state(selection);
+            } else if previous.is_some() || purpose != pioneer_protocol::ModelPurpose::Chat {
+                next.apply_model_selection_state(Default::default());
+            }
+            next.capability_target =
+                capability_target_for_selection(state, next.selected_provider.as_deref(), None);
+        }
+    }
+    if next.selected_mode == ThreadMode::Image {
+        next.selected_mentions.clear();
+        next.selected_context_authority = None;
+        next.selected_reasoning_effort = None;
+        next.selected_service_mode = None;
+        next.selected_context_window = None;
+    }
     match next.selected_mode {
         ThreadMode::Message => clear_execution_only_state(&mut next),
-        ThreadMode::Chat => {
+        ThreadMode::Chat | ThreadMode::Image => {
             // Keep the model, attachments and the Agent preference for the next switch.
             next.capabilities.clear();
             next.skill_selections.clear();
@@ -964,6 +1058,99 @@ mod tests {
             cleared.state.selected_permission_mode,
             default_composer_permission_mode()
         );
+    }
+
+    #[test]
+    fn image_keeps_a_separate_model_and_restores_the_previous_selection() {
+        let agent = ComposerDomainState {
+            selected_mode: ThreadMode::Agent,
+            selected_provider: Some("cli_runtime:codex".into()),
+            selected_model: Some("text-model".into()),
+            selected_reasoning_effort: Some("high".into()),
+            capabilities: vec![mcp_capability()],
+            ..Default::default()
+        };
+        let switch = |state: &ComposerDomainState, mode| {
+            reduce_composer_domain_state(state, ComposerDomainAction::SetModeFromUser { mode })
+                .state
+        };
+        let mut image = switch(&agent, ThreadMode::Image);
+        assert!(image.selected_model.is_none() && image.selected_provider.is_none());
+        assert!(image.capabilities.is_empty() && image.selected_reasoning_effort.is_none());
+        image.selected_provider = Some("openai".into());
+        image.selected_model = Some("image-model".into());
+        let restored = switch(&image, ThreadMode::Agent);
+        assert_eq!(
+            restored.model_selection_state(),
+            agent.model_selection_state()
+        );
+        let again = switch(&restored, ThreadMode::Image);
+        assert_eq!(again.selected_model, image.selected_model);
+        assert_eq!(again.selected_provider, image.selected_provider);
+        let sent = reduce_composer_domain_state(&again, ComposerDomainAction::SendSucceeded).state;
+        assert_eq!(sent.selected_mode, ThreadMode::Message);
+        assert_eq!(
+            switch(&sent, ThreadMode::Chat).model_selection_state(),
+            agent.model_selection_state()
+        );
+        assert_eq!(
+            switch(&sent, ThreadMode::Image).model_selection_state(),
+            image.model_selection_state()
+        );
+    }
+
+    #[test]
+    fn image_preserves_the_order_of_sources_and_blocks_other_files_until_removed() {
+        let attachment = |path: &str| {
+            super::super::attachments::composer_attachment_from_path(std::path::Path::new(path))
+                .unwrap()
+        };
+        let agent = ComposerDomainState {
+            selected_mode: ThreadMode::Agent,
+            attachments: vec![attachment("one.png"), attachment("two.jpg")],
+            ..Default::default()
+        };
+        let mut image = reduce_composer_domain_state(
+            &agent,
+            ComposerDomainAction::SetModeFromUser {
+                mode: ThreadMode::Image,
+            },
+        )
+        .state;
+        assert_eq!(image.attachments, agent.attachments);
+        assert!(!image.has_unsupported_attachments());
+        image.attachments.push(attachment("text.txt"));
+        assert!(image.has_unsupported_attachments());
+        image.attachments.pop();
+        assert!(!image.has_unsupported_attachments());
+    }
+
+    #[test]
+    fn image_rejects_text_defaults_even_after_selection_is_reset() {
+        let mut image = ComposerDomainState {
+            selected_mode: ThreadMode::Image,
+            ..Default::default()
+        };
+        let defaults = super::super::model_selection::composer_model_selection_from_parts(
+            Some("cli_runtime:test"),
+            Some("text-model"),
+        );
+        for action in [
+            ComposerDomainAction::ResetModelSelection {
+                selection: defaults.clone(),
+                capability_target: None,
+            },
+            ComposerDomainAction::SyncResolvedModelSelection {
+                selection: defaults,
+                capability_target: None,
+            },
+        ] {
+            image = reduce_composer_domain_state(&image, action).state;
+            assert!(image.selected_provider.is_none() && image.selected_model.is_none());
+        }
+        let policy = image.mode_policy();
+        assert!(policy.uses_model && !policy.shows_permissions && !policy.allows_tools);
+        assert!(!policy.allows_runtimes && !policy.allows_reasoning && policy.allows_attachments);
     }
 
     #[test]

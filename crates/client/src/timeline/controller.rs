@@ -1355,6 +1355,7 @@ mod tests {
         let mut answer = block.clone();
         answer.turn_id = Some("exact-result-turn".into());
         answer.kind = pioneer_protocol::TimelineBlockKind::AssistantMessage {
+            outputs: Vec::new(),
             html_publications: vec![],
             item_id: "answer".into(),
             text: "Result".into(),

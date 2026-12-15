@@ -1245,6 +1245,112 @@ impl crate::traits::Provider for GeminiProvider {
         Ok(Self::decode_stream(byte_stream))
     }
 
+    async fn list_image_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        let mut models = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..32 {
+            let mut request = self
+                .client
+                .get(format!("{}/models", self.base_url))
+                .header("x-goog-api-key", &self.api_key)
+                .query(&[("pageSize", "1000")]);
+            if let Some(page) = &token {
+                request = request.query(&[("pageToken", page)]);
+            }
+            let response = crate::http::non_stream_request(request, self.timeout_policy)
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                return Err(Self::api_error(response).await);
+            }
+            let page: serde_json::Value = crate::http::read_response_json_bounded(
+                response,
+                Default::default(),
+                "image_models",
+            )
+            .await?;
+            for raw in page["models"].as_array().into_iter().flatten() {
+                let Some(name) = raw["name"].as_str() else {
+                    continue;
+                };
+                let id = name.strip_prefix("models/").unwrap_or(name);
+                let mut model = crate::image_generation::model_info(raw, id, self.name());
+                if let Some(methods) = raw["supportedGenerationMethods"].as_array() {
+                    let content = methods.iter().any(|v| v == "generateContent");
+                    if !content && !methods.iter().any(|v| v == "predict") {
+                        continue;
+                    }
+                    // This selects a request shape only. Neither method is proof
+                    // that the returned model can generate images.
+                    model.capabilities.chat_operation = Some(content);
+                    if !content {
+                        model.capabilities.max_input_images = Some(0);
+                    }
+                }
+                models.push(model);
+            }
+            token = page["nextPageToken"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            if token.is_none() {
+                break;
+            }
+        }
+        Ok(models)
+    }
+
+    fn supports_image_generation(&self) -> bool {
+        true
+    }
+
+    async fn generate_image(
+        &self,
+        request: crate::ImageGenerationRequest,
+    ) -> Result<crate::GenerationResult<crate::ImageGenerationResponse>> {
+        let model = &request.model;
+        let prompt = request.prompt.as_str();
+        use serde_json::json;
+        anyhow::ensure!(
+            model
+                .id
+                .bytes()
+                .all(|v| v.is_ascii_alphanumeric() || b"-_.".contains(&v)),
+            "Invalid Gemini model"
+        );
+        let (url, body) = if model.capabilities.chat_operation == Some(false) {
+            anyhow::ensure!(
+                request.images.is_empty(),
+                "This predict endpoint accepts only text"
+            );
+            (
+                format!("{}/models/{}:predict", self.base_url, model.id),
+                json!({"instances":[{"prompt":prompt}],"parameters":{"sampleCount":1}}),
+            )
+        } else {
+            let mut parts = Vec::with_capacity(request.images.len() + 1);
+            if !prompt.is_empty() {
+                parts.push(json!({"text":prompt}));
+            }
+            parts.extend(
+                request
+                    .images
+                    .iter()
+                    .map(|image| json!({"inlineData":{"mimeType":image.mime, "data":image.data}})),
+            );
+            (
+                format!("{}/models/{}:generateContent", self.base_url, model.id),
+                json!({"contents":[{"role":"user","parts":parts}],"generationConfig":{"responseModalities":["IMAGE"]}}),
+            )
+        };
+        let request = self
+            .client
+            .post(url)
+            .header("x-goog-api-key", &self.api_key)
+            .json(&body);
+        crate::image_generation::send(request, self.timeout_policy, self.name()).await
+    }
+
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {
         let request_builder = self.client.get(self.list_models_url());
         let response = crate::http::non_stream_request(request_builder, self.timeout_policy)

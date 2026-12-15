@@ -332,7 +332,7 @@ pub use patch_history::{
     TurnPatchStepsPageResponse,
 };
 pub use provider::{
-    NativeContextBudget, NativeSummaryContext, ObservedProviderUsageTotals,
+    ModelPurpose, NativeContextBudget, NativeSummaryContext, ObservedProviderUsageTotals,
     ProviderConfigureParams, ProviderConfigureResponse, ProviderContextTiers, ProviderDefinition,
     ProviderDeleteApiKeyParams, ProviderDeleteApiKeyResponse, ProviderListModelsParams,
     ProviderListModelsResponse, ProviderListParams, ProviderListResponse,

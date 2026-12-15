@@ -77,6 +77,7 @@ pub fn provider_model_display_models_params(
     key: &ProviderModelDisplayKey,
 ) -> ProviderListModelsParams {
     ProviderListModelsParams {
+        purpose: Default::default(),
         workspace_id: key.workspace_id.clone(),
         provider: key.provider.clone(),
     }

@@ -122,6 +122,10 @@ impl ModelPicker {
                 }
             }
             let loading = selector.loading_providers();
+            let provider_error = selector
+                .error()
+                .filter(|_| rows.is_empty())
+                .map(str::to_owned);
             let search = self.provider_search.clone();
             let list = self.provider.clone();
             let change = on_change.clone();
@@ -144,6 +148,8 @@ impl ModelPicker {
                     search_panel(&search)
                         .child(if loading {
                             message(text("loading_providers"), cx)
+                        } else if let Some(error) = &provider_error {
+                            message(text("load_error").replace("%{error}", error), cx)
                         } else {
                             list.rows(choices, Some(text("no_providers")), &change, cx)
                         })
@@ -296,6 +302,7 @@ impl ModelPicker {
         let colors = RowColors::new(cx);
         let text = self.text;
         let transcription = self.mode == ProviderModelSelectorMode::Transcription;
+        let image = self.mode == ProviderModelSelectorMode::Image;
         let row = move |index, model: &ProviderModelInfo| {
             let from_model = transcription
                 .then(|| present::transcription_model_selector_presentation(model))
@@ -338,6 +345,25 @@ impl ModelPicker {
                                 },
                             ),
                     )
+                    .when(image, |parent| {
+                        let caps = &model.capabilities;
+                        let mut inputs = Vec::new();
+                        if caps.accepts_image_prompt() {
+                            inputs.push(text("input_text"));
+                        }
+                        if caps.accepts_image_references() {
+                            let min = caps
+                                .min_input_images
+                                .unwrap_or(u64::from(!caps.accepts_image_prompt()));
+                            let count = match caps.max_input_images {
+                                Some(max) if min == max => format!("{min}"),
+                                Some(max) => format!("{min}–{max}"),
+                                None => format!("{min}+"),
+                            };
+                            inputs.push(format!("{} × {count}", text("input_images")));
+                        }
+                        parent.child(div().text_xs().opacity(0.8).child(inputs.join(" + ")))
+                    })
                     .when_some(
                         present::model_selector_model_secondary_text(model),
                         |parent, details| {

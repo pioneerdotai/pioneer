@@ -8,6 +8,8 @@ mod native_completion;
 pub use native_completion::StopError;
 use native_completion::{NativeRunCompletion, NativeTask};
 mod agent_loop;
+mod execution;
+pub use execution::{AssistantResponse, TurnOutputBytes, TurnOutputKey, TurnOutputStore};
 mod chat;
 pub mod compaction;
 mod hooks;
@@ -2769,6 +2771,7 @@ pub type AskCliProviderFactory = dyn Fn(
     + Sync;
 
 pub(crate) struct NativeRuntimeDependencies {
+    output_store: std::sync::OnceLock<Arc<dyn TurnOutputStore>>,
     ask_cli: std::sync::OnceLock<Arc<AskCliProviderFactory>>,
     state: RwLock<NativeRuntimeDependencyState>,
     tool_bundle_artifacts: Arc<AgentToolBundleArtifactStore>,
@@ -2782,6 +2785,7 @@ impl NativeRuntimeDependencies {
     ) -> Self {
         Self {
             ask_cli: std::sync::OnceLock::new(),
+            output_store: std::sync::OnceLock::new(),
             state: RwLock::new(NativeRuntimeDependencyState {
                 context_controller: None,
                 generation: initial_native_runtime_generation(),
@@ -3192,6 +3196,10 @@ impl AgentManager {
             .await
             .context_controller
             .is_some()
+    }
+
+    pub fn bind_turn_output_store(&self, store: Arc<dyn TurnOutputStore>) {
+        let _ = self.runtime_dependencies.output_store.set(store);
     }
 
     pub fn bind_ask_cli(&self, factory: Arc<AskCliProviderFactory>) {

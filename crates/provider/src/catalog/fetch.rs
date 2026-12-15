@@ -1,5 +1,5 @@
 //! Public unauthenticated catalog inputs; no model inference or provider secrets.
-use super::generator::{SOURCE_URLS, SourceResponse, SourceSnapshot};
+use super::generator::{IMAGE_SOURCES, SOURCE_URLS, SourceResponse, SourceSnapshot};
 use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
@@ -47,38 +47,45 @@ fn build_client(proxy_url: Option<&str>) -> Result<reqwest::Client> {
 
 pub(super) async fn fetch_snapshot(proxy_url: Option<&str>) -> Result<SourceSnapshot> {
     let client = build_client(proxy_url)?;
-    fetch_snapshot_from_urls(&client, SOURCE_URLS).await
+    fetch_snapshot_from_urls(&client, SOURCE_URLS.into_iter().chain(IMAGE_SOURCES)).await
 }
 
-async fn fetch_snapshot_from_urls(
+async fn fetch_snapshot_from_urls<'a>(
     client: &reqwest::Client,
-    urls: [&str; 4],
+    urls: impl IntoIterator<Item = &'a str>,
 ) -> Result<SourceSnapshot> {
-    let mut sources = BTreeMap::new();
-    for (source_url, request_url) in SOURCE_URLS.into_iter().zip(urls) {
-        let response = match fetch_source(client, request_url).await {
-            Ok(response) => response,
-            Err(error) => {
-                let status = error
-                    .downcast_ref::<reqwest::Error>()
-                    .and_then(|error| error.status())
-                    .map_or(0, |status| status.as_u16());
-                // Never log reqwest's URL/error chain: a configured proxy can
-                // carry credentials. The public source and HTTP status suffice.
-                tracing::warn!(
-                    source = source_url,
-                    status,
-                    "model catalog source fetch failed"
-                );
-                SourceResponse {
-                    status,
-                    body: Value::Null,
-                    error: Some("source_fetch_failed".into()),
+    // The set of public inputs is fixed and small. A slow optional source
+    // must not delay the start of requests to the other catalogs.
+    let requests = SOURCE_URLS.into_iter().chain(IMAGE_SOURCES).zip(urls).map(
+        |(source_url, request_url)| async move {
+            let response = match fetch_source(client, request_url).await {
+                Ok(response) => response,
+                Err(error) => {
+                    let status = error
+                        .downcast_ref::<reqwest::Error>()
+                        .and_then(|error| error.status())
+                        .map_or(0, |status| status.as_u16());
+                    // Never log reqwest's URL/error chain: a configured proxy can
+                    // carry credentials. The public source and HTTP status suffice.
+                    tracing::warn!(
+                        source = source_url,
+                        status,
+                        "model catalog source fetch failed"
+                    );
+                    SourceResponse {
+                        status,
+                        body: Value::Null,
+                        error: Some("source_fetch_failed".into()),
+                    }
                 }
-            }
-        };
-        sources.insert(source_url.to_owned(), response);
-    }
+            };
+            (source_url.to_owned(), response)
+        },
+    );
+    let sources = futures_util::future::join_all(requests)
+        .await
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
     let snapshot = SourceSnapshot {
         captured_at: chrono::Utc::now().to_rfc3339(),
         sources,
@@ -98,7 +105,7 @@ mod tests {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = server.local_addr().unwrap();
         let task = tokio::spawn(async move {
-            for index in 0..4 {
+            for _ in 0..4 {
                 let (mut socket, _) = server.accept().await.unwrap();
                 let mut request = [0; 4096];
                 let count = socket.read(&mut request).await.unwrap();
@@ -107,7 +114,7 @@ mod tests {
                         .to_lowercase()
                         .contains("authorization:")
                 );
-                let (status, body) = if index == 0 {
+                let (status, body) = if request[..count].starts_with(b"GET /failure ") {
                     ("503 Unavailable", "{}")
                 } else {
                     ("200 OK", r#"{"data":[{"id":"fixture"}]}"#)
@@ -117,7 +124,10 @@ mod tests {
         });
         let url = format!("http://{address}/models");
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let snapshot = fetch_snapshot_from_urls(&client, [&url; 4]).await.unwrap();
+        let failure = format!("http://{address}/failure");
+        let snapshot = fetch_snapshot_from_urls(&client, [failure.as_str(), &url, &url, &url])
+            .await
+            .unwrap();
         assert_eq!(snapshot.sources[SOURCE_URLS[0]].status, 503);
         assert_eq!(
             snapshot.sources[SOURCE_URLS[0]].error.as_deref(),

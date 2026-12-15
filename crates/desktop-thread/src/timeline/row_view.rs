@@ -59,6 +59,8 @@ pub(crate) struct RowPresentation {
     content: super::TimelineItemPresentations,
     terminal: Option<super::terminal_registry::TerminalPresentation>,
     pub(super) html: Vec<Entity<super::html::HtmlView>>,
+    pub(super) image_access_pending: bool,
+    pub(super) generated_images: Vec<Entity<crate::image_file::ArtifactImage>>,
     html_client: Arc<pioneer_client::core::ClientCore>,
     html_runtime: PathBuf,
     html_permitted: bool,
@@ -93,6 +95,43 @@ impl RowPresentation {
             _ => None,
         };
         let artifact_policy = screen.active_artifact_presentation_policy();
+        let image_access_pending =
+            generated_image_refs(slot.snapshot()).next().is_some() && image_access_pending(screen);
+        let generated_images = generated_image_refs(slot.snapshot())
+            .filter(|artifact| {
+                !image_access_pending
+                    && artifact_policy.can_open
+                    && screen.image_available(&artifact.artifact_id)
+            })
+            .map(|artifact| {
+                if let Some(view) = slot.view.as_ref().and_then(|row| {
+                    row.read(cx)
+                        .presentation
+                        .generated_images
+                        .iter()
+                        .find(|view| {
+                            view.read(cx).matches(
+                                &screen.thread_id,
+                                artifact,
+                                screen.client.authorization_connection_generation(),
+                            )
+                        })
+                        .cloned()
+                }) {
+                    return view;
+                }
+                let owner = cx.weak_entity();
+                cx.new(|_| {
+                    crate::image_file::ArtifactImage::new(
+                        screen.client.clone(),
+                        screen.thread_id.clone(),
+                        screen.files.runtime_root().as_path().into(),
+                        artifact.clone(),
+                        crate::image_file::ImagePlacement::Timeline(owner),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
         let artifact_paths = slot
             .snapshot()
             .item()
@@ -213,6 +252,8 @@ impl RowPresentation {
             content: slot.content.clone(),
             terminal: None,
             html: slot.view.as_ref().map(|row| row.read(cx).presentation.html.clone()).unwrap_or_default(),
+            generated_images,
+            image_access_pending,
             html_client: screen.client.clone(),
             html_runtime: screen.files.runtime_root().as_path().into(),
             html_permitted: screen.thread_presentation_capabilities(&screen.thread_id).is_some_and(|capability| capability.can_read_artifacts),
@@ -272,6 +313,7 @@ impl RowPresentation {
             && self.highlights == other.highlights
             && self.artifact_policy == other.artifact_policy
             && self.html_permitted == other.html_permitted
+            && self.generated_images == other.generated_images
             && self.html_artifacts == other.html_artifacts
             && self.html_auth_generation == other.html_auth_generation
     }
@@ -948,6 +990,9 @@ impl TimelineRowView {
     }
     pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.visible = visible;
+        for image in &self.presentation.generated_images {
+            image.update(cx, |image, cx| image.set_visible(visible, cx));
+        }
         if let Some(view) = &self.presentation.dino {
             view.update(cx, |view, cx| view.set_visible(visible, cx));
         }
@@ -1080,6 +1125,42 @@ impl TimelineRowView {
         &self.presentation.key == key
     }
 }
+fn generated_image_refs(
+    row: &pioneer_client::timeline::presentation::TimelineRowSnapshot,
+) -> impl Iterator<Item = &pioneer_client::artifacts::ArtifactRef> {
+    use pioneer_client::timeline::item_presentation::{TimelineAttachmentKind, TimelineItemKind};
+    row.content()
+        .filter(|row| matches!(row.kind, TimelineItemKind::AgentMessage))
+        .into_iter()
+        .flat_map(|row| &row.attachments)
+        .filter(|part| matches!(part.kind, TimelineAttachmentKind::Image))
+        .filter_map(|part| part.artifact.as_ref())
+}
+
+fn image_access_pending(screen: &TimelineView) -> bool {
+    use pioneer_client::threads::capabilities::ThreadCapabilityRequestState as State;
+    // The first timeline page and the capability response can arrive before
+    // the thread record required by begin_artifact_action.
+    screen
+        .client
+        .thread_coordinator_snapshot(&screen.thread_id)
+        .is_none_or(|coordinator| coordinator.thread().is_none())
+        || screen.thread_capability_input.as_ref().is_none_or(|input| {
+            matches!(
+                input.request,
+                State::Idle | State::Loading | State::Cancelled
+            )
+        })
+        || matches!(
+        screen
+            .active_artifact_presentation_policy()
+            .read_block_reason,
+        Some(
+            pioneer_client::artifacts::presentation::ArtifactPresentationBlockReason::Disconnected
+        )
+    )
+}
+
 pub(super) fn row_dependency_revision(
     screen: &TimelineView,
     row: &pioneer_client::timeline::presentation::TimelineRowSnapshot,
@@ -1115,6 +1196,22 @@ pub(super) fn row_dependency_revision(
             ptr(&screen.catalog_input).hash(&mut hash);
         }
         _ => {}
+    }
+    // Download progress publishes new snapshots too. Only changes that
+    // affect access or the pinned file should invalidate an image layout.
+    for artifact in generated_image_refs(row) {
+        screen
+            .active_artifact_presentation_policy()
+            .can_open
+            .hash(&mut hash);
+        image_access_pending(screen).hash(&mut hash);
+        screen
+            .image_available(&artifact.artifact_id)
+            .hash(&mut hash);
+        screen
+            .client
+            .authorization_connection_generation()
+            .hash(&mut hash);
     }
     if row
         .content()
@@ -1234,6 +1331,15 @@ mod tests {
                     call_id: "html-call".into(), title: "Document".into(), artifact,
                 }]}}),
         );
+        blocks.push(serde_json::json!({
+            "workspaceId":"workspace","threadId":"a","blockId":"generated",
+            "turnId":"generated","sortKey":"4","kind":{"kind":"assistant_message",
+            "itemId":"generated","text":"kite.jpg","outputs":[{
+                "artifact_id":"kite","version_id":"pin","display_name":"kite.jpg",
+                "kind":"generated_image","mime_type":"image/jpeg","size_bytes":10,
+                "sha256":"a".repeat(64),"status":"ready"
+            }]}
+        }));
         client.apply_thread_timeline_page(
             serde_json::from_value(serde_json::json!({
                 "workspaceId":"workspace","threadId":"a","projectionVersion":1,"blocks":blocks,
@@ -1273,7 +1379,7 @@ mod tests {
         let timeline = thread.read_with(cx, |view, _| view.timeline_for_test());
         timeline.update(cx, |view, cx| {
             let prepared = view.thread_timeline_view_state.prepared.clone().unwrap();
-            assert_eq!(prepared.slots.len(), 4);
+            assert_eq!(prepared.slots.len(), 5);
             assert!(view.artifact_input.is_none());
             for (slot, (key, _)) in prepared.slots.iter().zip(&prepared.row_inputs) {
                 assert_eq!(
@@ -1337,7 +1443,7 @@ mod tests {
                 }
             }
             // Change the real authorization generation while holding all screen
-            // publications fixed, isolating the independent HTML fence.
+            // publications fixed, isolating the independent artifact fence.
             let generation = client.authorization_connection_generation();
             client.begin_authorization_epoch(Some(("replacement".into(), 1)));
             assert_ne!(generation, client.authorization_connection_generation());
@@ -1346,12 +1452,12 @@ mod tests {
                     dependencies_revision: row_dependency_revision(view, slot.snapshot(), cx),
                     ..key.clone()
                 };
-                let is_html = key.id.as_str() == "html";
-                assert_eq!(next != *key, is_html);
-                assert_eq!(view.layout_store.height(&next).is_none(), is_html);
+                let consumes_output = matches!(key.id.as_str(), "html" | "generated");
+                assert_eq!(next != *key, consumes_output);
+                assert_eq!(view.layout_store.height(&next).is_none(), consumes_output);
                 assert_eq!(
                     !slot.view.as_ref().unwrap().read(cx).matches_input(&next),
-                    is_html
+                    consumes_output
                 );
             }
         });

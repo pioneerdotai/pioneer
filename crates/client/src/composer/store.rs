@@ -240,6 +240,8 @@ impl ComposerPreparingSend {
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct ComposerPublication {
+    #[serde(default)]
+    pub mode_policy: super::state_machine::ComposerModePolicy,
     preparing_send: Option<ComposerPreparingSend>,
     pub(super) voice_readiness: Option<super::voice_readiness::ComposerVoiceReadinessPublication>,
     selected_provider_ready: bool,
@@ -303,6 +305,9 @@ impl ComposerPublication {
     }
     /// The selection gate used by Send, without model display/catalog metadata.
     pub fn has_complete_model_selection(&self) -> bool {
+        if self.domain().has_unsupported_attachments() {
+            return false;
+        }
         super::model_selection::has_complete_composer_model_selection(
             self.domain().selected_provider.as_deref(),
             self.domain().selected_model.as_deref(),
@@ -327,6 +332,11 @@ impl ComposerPublication {
         self.selected_provider_ready
     }
     pub(super) fn refresh_runtime_readiness(&mut self) {
+        let policy = self.domain().mode_policy();
+        if self.mode_policy.purpose != policy.purpose {
+            self.model_display = None;
+        }
+        self.mode_policy = policy;
         self.selected_provider_ready = self.compute_provider_ready();
         self.selected_permission_mode_allowed = self
             .permission_options
@@ -334,6 +344,13 @@ impl ComposerPublication {
             .any(|option| option.mode == self.domain().selected_permission_mode);
     }
     fn compute_provider_ready(&self) -> bool {
+        if self.domain().mode_policy().uses_model && !self.domain().mode_policy().allows_runtimes {
+            return self
+                .domain()
+                .selected_provider
+                .as_deref()
+                .is_some_and(crate::providers::list::is_api_provider_key);
+        }
         if self
             .domain()
             .selected_provider
@@ -697,10 +714,10 @@ impl ClientCore {
     pub(super) fn apply_composer_model_picker_selection(
         &self,
         store: &mut ComposerStore,
-        identity: &ComposerOperationIdentity,
-        selection: super::model_selection::ModelSelectorSelection,
-        target: super::capabilities::ComposerCapabilityTarget,
+        picker: &super::model_picker::ComposerModelPickerPublication,
+        workspace: &str,
     ) {
+        let identity = &picker.identity;
         let Some(current) = store
             .drafts
             .get(&identity.thread_id)
@@ -709,6 +726,11 @@ impl ClientCore {
         else {
             return;
         };
+        let selection = picker.selection();
+        let target = super::capabilities::composer_capability_target_for_provider(
+            selection.provider.as_deref(),
+            picker.selector.cli_runtimes(),
+        );
         let mut next = (*current).clone();
         let reduction = reduce_composer_domain_state(
             &next.draft.domain,
@@ -736,34 +758,15 @@ impl ClientCore {
                 policy,
             ));
         }
-        if next.draft.domain == current.draft.domain {
+        // Publish the validated selection and its label together, before the
+        // picker is retired. Policy reconciliation may have removed the choice.
+        self.apply_picker_model_display(&mut next, picker, workspace);
+        if next.draft.domain != current.draft.domain {
+            cancel_operation(&mut next);
+        } else if next.model_display == current.model_display {
             return;
         }
-        cancel_operation(&mut next);
-        next.revision = next
-            .revision
-            .checked_add(1)
-            .expect("composer revision exhausted");
-        let revision = next.revision;
-        next.refresh_runtime_readiness();
-        let next = Arc::new(next);
-        store
-            .drafts
-            .insert(identity.thread_id.clone(), next.clone());
-        self.publish(
-            &ClientMutationAuthority { _private: () },
-            ClientScope::Composer {
-                thread_id: identity.thread_id.clone(),
-            },
-            ClientRevisions::new(
-                DomainRevision::new(revision),
-                PresentationRevision::new(revision),
-                ContentRevision::ZERO,
-                ScopedRevision::new(revision),
-            ),
-            next,
-            vec![],
-        );
+        self.publish_composer_model_display(store, next);
     }
 
     pub(crate) fn composer_subscription_changed(&self, scope: &ClientScope, added: bool) {
@@ -1339,8 +1342,11 @@ impl ClientCore {
             if self
                 .composer_model_picker_snapshot(&thread_id)
                 .is_some_and(|picker| {
-                    self.composer_snapshot(&thread_id)
-                        .is_none_or(|draft| draft.draft_id() != picker.identity.draft_id)
+                    self.composer_snapshot(&thread_id).is_none_or(|draft| {
+                        draft.draft_id() != picker.identity.draft_id
+                            || draft.mode_policy.purpose != picker.purpose
+                            || !draft.mode_policy.uses_model
+                    })
                 })
             {
                 self.cancel_composer_model_picker(&thread_id);
@@ -1476,6 +1482,7 @@ impl ClientCore {
                     defaults
                 };
                 let next = ComposerPublication {
+                    mode_policy: defaults.mode_policy(),
                     preparing_send: None,
                     thread_id: thread_id.clone(),
                     draft_id: store.identity(),
@@ -1716,8 +1723,7 @@ impl ClientCore {
                             return self.reject_intent();
                         }
                         if operation == ComposerOperationKind::Steer
-                            && (next.draft.domain.selected_mode
-                                == pioneer_protocol::ThreadMode::Chat
+                            && (!next.draft.domain.mode_policy().allows_steering
                                 || steer_target.is_none()
                                 || next.draft.text.trim().is_empty())
                         {

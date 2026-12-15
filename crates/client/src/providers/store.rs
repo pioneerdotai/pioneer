@@ -10,16 +10,7 @@ use std::{
     sync::{Arc, Weak, mpsc},
 };
 
-#[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderModelKind {
-    Chat,
-    Embeddings,
-    Transcription,
-}
+pub use pioneer_protocol::ModelPurpose as ProviderModelKind;
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(
     Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
@@ -975,7 +966,15 @@ impl ClientCore {
                             .provider_list(list::provider_list_params(&key.workspace_id))
                             .map(Response::Catalog),
                         ProviderCollection::Models { provider, purpose } => {
-                            if let Some(runtime) =
+                            if *purpose == ProviderModelKind::Image
+                                && !list::is_api_provider_key(provider)
+                            {
+                                // A stale saved runtime must never trigger CLI/ACP discovery for Image.
+                                Ok(Response::Models(ProviderListModelsResponse {
+                                    provider: provider.clone(),
+                                    models: Vec::new(),
+                                }))
+                            } else if let Some(runtime) =
                                 list::runtime_id_from_cli_runtime_provider_key(provider)
                             {
                                 sender
@@ -985,15 +984,18 @@ impl ClientCore {
                                     ))
                                     .map(Response::RuntimeModels)
                             } else {
-                                let params =
+                                let mut params =
                                     list::provider_list_models_params(&key.workspace_id, provider);
+                                params.purpose = *purpose;
                                 match purpose {
-                                    ProviderModelKind::Chat => sender.provider_list_models(params),
                                     ProviderModelKind::Embeddings => {
                                         sender.provider_list_embedding_models(params)
                                     }
                                     ProviderModelKind::Transcription => {
                                         sender.provider_list_transcription_models(params)
+                                    }
+                                    ProviderModelKind::Chat | ProviderModelKind::Image => {
+                                        sender.provider_list_models(params)
                                     }
                                 }
                                 .map(Response::Models)

@@ -13,6 +13,10 @@
       },
       "default": []
     },
+    "default_reasoning_only": {
+      "type": "boolean",
+      "default": false
+    },
     "deferred": {
       "type": "boolean"
     },
@@ -30,6 +34,10 @@
     },
     "providers_request": {
       "$ref": "#/$defs/ComposerCatalogRequest"
+    },
+    "purpose": {
+      "$ref": "#/$defs/ModelPurpose",
+      "default": "chat"
     },
     "reasoning_rows": {
       "type": "array",
@@ -65,9 +73,6 @@
         "null"
       ]
     },
-    "selector": {
-      "$ref": "#/$defs/ProviderModelSelectorState"
-    },
     "selected_service_mode": {
       "anyOf": [
         {
@@ -90,6 +95,9 @@
           "type": "null"
         }
       ]
+    },
+    "selector": {
+      "$ref": "#/$defs/ProviderModelSelectorState"
     },
     "service_rows": {
       "type": "array",
@@ -117,10 +125,6 @@
         ]
       },
       "default": []
-    },
-    "default_reasoning_only": {
-      "type": "boolean",
-      "default": false
     }
   },
   "required": [
@@ -351,6 +355,15 @@
         "selected"
       ]
     },
+    "ModelPurpose": {
+      "type": "string",
+      "enum": [
+        "chat",
+        "image",
+        "embeddings",
+        "transcription"
+      ]
+    },
     "ProviderContextTiers": {
       "description": "Authority-scoped, normalized context choices. Absence on a discovery DTO means unavailable metadata, distinct from a confirmed model without tiers.",
       "oneOf": [
@@ -446,6 +459,22 @@
             "boolean",
             "null"
           ]
+        },
+        "max_input_images": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "min_input_images": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         },
         "output_modalities": {
           "type": [
@@ -961,6 +990,7 @@
       "type": "string",
       "enum": [
         "Chat",
+        "Image",
         "Compaction",
         "AuxiliaryChat",
         "SelfImprovement",
@@ -1075,6 +1105,10 @@
       "type": "object",
       "properties": {
         "embeddings": {
+          "type": "boolean",
+          "default": false
+        },
+        "image_generation": {
           "type": "boolean",
           "default": false
         },

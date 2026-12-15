@@ -48,6 +48,15 @@
     "models"
   ],
   "$defs": {
+    "ModelPurpose": {
+      "type": "string",
+      "enum": [
+        "chat",
+        "image",
+        "embeddings",
+        "transcription"
+      ]
+    },
     "ProviderCatalogRow": {
       "type": "object",
       "properties": {
@@ -94,7 +103,7 @@
               "type": "string"
             },
             "purpose": {
-              "$ref": "#/$defs/ProviderModelKind"
+              "$ref": "#/$defs/ModelPurpose"
             }
           },
           "required": [
@@ -254,6 +263,22 @@
             "boolean",
             "null"
           ]
+        },
+        "max_input_images": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "min_input_images": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         },
         "output_modalities": {
           "type": [
@@ -658,14 +683,6 @@
         "capabilities"
       ]
     },
-    "ProviderModelKind": {
-      "type": "string",
-      "enum": [
-        "chat",
-        "embeddings",
-        "transcription"
-      ]
-    },
     "ProviderModelLimits": {
       "type": "object",
       "properties": {
@@ -839,6 +856,10 @@
       "type": "object",
       "properties": {
         "embeddings": {
+          "type": "boolean",
+          "default": false
+        },
+        "image_generation": {
           "type": "boolean",
           "default": false
         },

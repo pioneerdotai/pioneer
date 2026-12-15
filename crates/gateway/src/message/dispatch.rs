@@ -3339,7 +3339,9 @@ impl MessageProcessor {
                 let effective_mode =
                     super::message_turn::effective_turn_mode(params.mode, thread.mode);
                 params.mode = Some(effective_mode);
-                if let Err(error) = super::message_turn::normalize_ask_turn_params(&mut params) {
+                if let Err(error) =
+                    super::message_turn::normalize_tool_free_turn_params(&mut params)
+                {
                     self.send_error(
                         connection_id,
                         JsonRpcErrorResponse::new(Some(request.id), INVALID_PARAMS_CODE, error),

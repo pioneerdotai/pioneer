@@ -176,6 +176,13 @@
             }
           ]
         },
+        "outputs": {
+          "description": "Ordered, version-pinned outputs of this exact final answer.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ArtifactRef"
+          }
+        },
         "route": {
           "anyOf": [
             {
@@ -1471,7 +1478,8 @@
           "type": "string",
           "enum": [
             "Message",
-            "Agent"
+            "Agent",
+            "Image"
           ]
         },
         {

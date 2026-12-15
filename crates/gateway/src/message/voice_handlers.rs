@@ -748,7 +748,7 @@ impl MessageProcessor {
                         thread.mode,
                     ));
                     if let Err(error) =
-                        super::message_turn::normalize_ask_turn_params(&mut turn_params)
+                        super::message_turn::normalize_tool_free_turn_params(&mut turn_params)
                     {
                         self.send_voice_session_result_notification(
                             connection_id,

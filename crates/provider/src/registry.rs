@@ -410,8 +410,10 @@ impl AuthorityBoundProvider {
         if purpose == ModelPurpose::Chat {
             self.remember_discovery(&models);
         }
-        let fallback =
-            catalog.filter(|_| self.use_public_catalog && self.inner.name() != "vercel-ai-gateway");
+        let fallback = catalog.filter(|_| {
+            self.use_public_catalog
+                && (purpose == ModelPurpose::Image || self.inner.name() != "vercel-ai-gateway")
+        });
         let mut models = crate::selection::filter_models(
             self.inner.name(),
             self.inner.usage_api(),
@@ -566,6 +568,10 @@ impl AuthorityBoundProvider {
 impl Provider for AuthorityBoundProvider {
     fn supports_non_stream_recovery(&self) -> bool {
         self.inner.supports_non_stream_recovery()
+    }
+
+    fn image_usage_profile(&self, image_count: usize) -> crate::ProviderUsageProfile {
+        self.inner.image_usage_profile(image_count)
     }
 
     fn embedding_usage_profile(&self) -> crate::ProviderUsageProfile {
@@ -915,6 +921,45 @@ impl Provider for AuthorityBoundProvider {
         Ok(models)
     }
 
+    fn supports_image_generation(&self) -> bool {
+        self.inner.supports_image_generation()
+    }
+
+    async fn list_image_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        self.ensure_not_revoked()?;
+        if !self.supports_image_generation() {
+            return Ok(Vec::new());
+        }
+        let models = self.public_result(self.inner.list_image_models().await)?;
+        self.ensure_not_revoked()?;
+        Ok(models)
+    }
+
+    async fn poll_image_generation(
+        &self,
+        operation: &crate::ProviderOperationHandle,
+    ) -> Result<crate::GenerationResult<crate::ImageGenerationResponse>> {
+        self.ensure_not_revoked()?;
+        let result = self.public_result(self.inner.poll_image_generation(operation).await)?;
+        self.ensure_not_revoked()?;
+        Ok(result)
+    }
+
+    async fn cancel_generation(&self, operation: &crate::ProviderOperationHandle) -> Result<bool> {
+        self.ensure_not_revoked()?;
+        self.public_result(self.inner.cancel_generation(operation).await)
+    }
+
+    async fn generate_image(
+        &self,
+        request: crate::ImageGenerationRequest,
+    ) -> Result<crate::GenerationResult<crate::ImageGenerationResponse>> {
+        self.ensure_not_revoked()?;
+        let image = self.public_result(self.inner.generate_image(request).await)?;
+        self.ensure_not_revoked()?;
+        Ok(image)
+    }
+
     async fn list_embedding_models(&self) -> Result<Vec<ProviderModelInfo>> {
         self.ensure_not_revoked()?;
         self.public_result(self.inner.list_embedding_models().await)
@@ -933,6 +978,7 @@ impl Provider for AuthorityBoundProvider {
         self.ensure_not_revoked()?;
         let models = self.public_result(match purpose {
             ModelPurpose::Chat => self.inner.list_models().await,
+            ModelPurpose::Image => self.list_image_models().await,
             ModelPurpose::Embeddings => self.inner.list_embedding_models().await,
             ModelPurpose::Transcription => self.inner.list_transcription_models().await,
         })?;

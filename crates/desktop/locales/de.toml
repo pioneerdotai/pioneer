@@ -164,6 +164,9 @@ ready_title = "Zum Aktualisieren neu starten"
 downloading = "Update wird geladen..."
 apply_failed = "Aktualisierung konnte nicht gestartet werden: %{error}"
 
+[file_viewer]
+close = "Schließen"
+
 [artifacts]
 created = "Erstellt"
 empty = "Keine Artefakte in diesem Thread"

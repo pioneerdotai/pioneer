@@ -260,6 +260,9 @@ impl ClientCore {
         if self.is_stopped() {
             return self.reject_intent();
         }
+        if owner.suspended.contains(&thread_id) {
+            return self.transition(&ClientMutationAuthority { _private: () }, vec![], vec![]);
+        }
         let current = owner.publications.get(&thread_id).cloned();
         if current.as_ref().is_some_and(|p| {
             p.workspace_id == workspace_id && p.request == ArtifactReadState::Loading
@@ -399,6 +402,32 @@ impl ClientCore {
         }
     }
 
+    // Notifications are only delivered to active subscriptions. Keep the last
+    // items for display, but never treat a pre-suspension list as up to date.
+    fn retire_artifact_list(&self, owner: &mut ArtifactStore, thread_id: &str) {
+        owner.refresh_after_current.remove(thread_id);
+        if let Some(request) = owner.requests.remove(thread_id) {
+            request.cancellation.cancel();
+        }
+        let Some(current) = owner.publications.get(thread_id).cloned() else {
+            return;
+        };
+        if matches!(
+            current.request,
+            ArtifactReadState::Idle | ArtifactReadState::Cancelled
+        ) {
+            return;
+        }
+        let mut next = (*current).clone();
+        next.generation = owner.next_generation();
+        next.request = if next.request == ArtifactReadState::Loading {
+            ArtifactReadState::Cancelled
+        } else {
+            ArtifactReadState::Idle
+        };
+        self.publish_artifact(owner, next);
+    }
+
     pub(crate) fn artifact_subscription_changed(&self, scope: &ClientScope, added: bool) {
         let ClientScope::Artifact { thread_id } = scope else {
             return;
@@ -414,16 +443,7 @@ impl ClientCore {
         if retire {
             owner.subscriptions.remove(thread_id);
             owner.suspended.remove(thread_id);
-            owner.refresh_after_current.remove(thread_id);
-            if let Some(request) = owner.requests.remove(thread_id) {
-                request.cancellation.cancel();
-                if let Some(current) = owner.publications.get(thread_id).cloned() {
-                    let mut next = (*current).clone();
-                    next.generation = owner.next_generation();
-                    next.request = ArtifactReadState::Cancelled;
-                    self.publish_artifact(&mut owner, next);
-                }
-            }
+            self.retire_artifact_list(&mut owner, thread_id);
         }
         drop(owner);
         if retire {
@@ -440,16 +460,7 @@ impl ClientCore {
         let mut owner = self.artifact_store.lock().expect("artifact owner poisoned");
         if demand == ClientDemand::Suspended {
             owner.suspended.insert(thread_id.clone());
-            owner.refresh_after_current.remove(thread_id);
-            if let Some(request) = owner.requests.remove(thread_id) {
-                request.cancellation.cancel();
-                if let Some(current) = owner.publications.get(thread_id).cloned() {
-                    let mut next = (*current).clone();
-                    next.generation = owner.next_generation();
-                    next.request = ArtifactReadState::Cancelled;
-                    self.publish_artifact(&mut owner, next);
-                }
-            }
+            self.retire_artifact_list(&mut owner, thread_id);
             drop(owner);
             self.cancel_artifact_previews(Some(thread_id), false);
             self.cancel_artifact_actions(thread_id);
@@ -465,6 +476,13 @@ impl ClientCore {
 
     pub(crate) fn observe_artifact_notification(&self, notification: &GatewayNotification) {
         let (workspace, thread) = match notification {
+            // The task result may have been bound after the first child
+            // notification. Reconcile the delivering thread at completion too.
+            GatewayNotification::TurnCompleted(n)
+                if n.turn.mode == pioneer_protocol::ThreadMode::Image =>
+            {
+                (n.workspace_id.as_str(), Some(n.thread_id.as_str()))
+            }
             GatewayNotification::ThreadArtifactsChanged(n) => {
                 (n.workspace_id.as_str(), Some(n.thread_id.as_str()))
             }
@@ -682,6 +700,35 @@ mod tests {
         assert!(Arc::ptr_eq(&ready, &core.artifact_snapshot("b").unwrap()));
         core.invalidate_artifacts(None);
         assert!(core.artifact_snapshot("b").unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn empty_parent_list_is_revalidated_after_a_subscription_gap() {
+        let core = Arc::new(ClientCore::new());
+        let (sender, receiver) = mpsc::sync_channel(2);
+        core.artifact_store.lock().unwrap().sender = Some(sender);
+        let scope = ClientScope::Artifact {
+            thread_id: "parent".into(),
+        };
+        let subscription = core.subscribe(scope.clone(), std::num::NonZeroUsize::new(8).unwrap());
+        enqueue(&core, "parent", false);
+        let initial = receiver.try_recv().unwrap();
+        core.complete_artifact_read(&initial, Ok(vec![]));
+        enqueue(&core, "parent", false);
+        assert!(receiver.try_recv().is_err());
+        drop(subscription);
+        let _again = core.subscribe(scope.clone(), std::num::NonZeroUsize::new(8).unwrap());
+        enqueue(&core, "parent", false);
+        let refresh = receiver.try_recv().unwrap();
+        assert_ne!(refresh.generation, initial.generation);
+        core.complete_artifact_read(&refresh, Ok(vec![]));
+        core.artifact_demand_changed(&scope, ClientDemand::Suspended);
+        enqueue(&core, "parent", false);
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(
+            core.artifact_snapshot("parent").unwrap().request,
+            ArtifactReadState::Idle
+        );
     }
 
     #[test]
