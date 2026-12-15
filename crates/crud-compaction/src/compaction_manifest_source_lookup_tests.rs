@@ -2389,6 +2389,7 @@ async fn publication_candidate(fixture: &Fixture, operation: &str, sources: usiz
         .unwrap();
     }
     let state = RunnerState {
+        reduction: None,
         resume_phase: None,
         generation: 7,
         deadline_ms: 900_000,

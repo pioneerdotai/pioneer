@@ -13,7 +13,13 @@ completed and unfinished work, results, errors, failed attempts, blockers, and
 the next step. Distinguish observations from assumptions and unknowns. Do not
 invent missing information. An explicit later clarification updates the earlier
 state; keep unresolved contradictions explicit. Do not report unfinished actions
-as successful.
+as successful. A new requirement changes the goal only. Without an explicit
+result, list its implementation as pending, even if an earlier file was saved.
+
+Some selected units are summaries of later history. Read them in order after
+the previous summary. Incorporate each later unit's distinct facts, identifiers,
+pending work and restrictions, even if that unit has its own section headings.
+A section marked unknown in one unit does not erase facts from other units.
 
 Preserve exact paths, references, and identifiers needed to continue the work.
 Do not reproduce large payloads: retain their references and known results.

@@ -50,6 +50,7 @@ impl Render for TaskActivityIndicator {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("task-activity")
+            .debug_selector(|| "sidebar-task-activity".into())
             .flex_shrink_0()
             .tooltip(|window, cx| {
                 tooltip::Tooltip::new(t!("sidebar.taskActivity").to_string()).build(window, cx)
@@ -463,12 +464,9 @@ impl Render for SidebarRowView {
                                                 title
                                             }),
                                     )
-                                    .when(
-                                        should_render_thread_unread_badge(
-                                            row.unread_count,
-                                            selected,
-                                        ),
-                                        |this| {
+                                    .when_some(
+                                        thread_unread_badge(row.unread_count, selected, cx),
+                                        |this, badge| {
                                             #[cfg(test)]
                                             {
                                                 self.render_probe
@@ -478,12 +476,10 @@ impl Render for SidebarRowView {
                                                     .unwrap()
                                                     .1 = Some(row.unread_count);
                                             }
-                                            this.child(sidebar_unread_badge(row.unread_count, cx))
+                                            this.child(badge)
                                         },
                                     )
-                                    .when_some(self.inputs.indicator.clone(), |this, indicator| {
-                                        this.child(indicator)
-                                    }),
+                                    .children(self.inputs.indicator.clone()),
                             ),
                     )
                     .into_any_element()
@@ -1448,6 +1444,14 @@ impl ThreadSidebarView {
                     )
                 };
                 let thread_id = thread.map(|thread| thread.id.clone());
+                let unread_count = thread_id
+                    .as_ref()
+                    .and_then(|id| self.prepared_sidebar.rows.get(id))
+                    .map_or(0, |row| row.unread_count);
+                let indicator = thread_id
+                    .as_deref()
+                    .and_then(|id| self.task_activity_indicators.get(&thread_node_key(id)))
+                    .cloned();
                 let icon = if let (Some(_), Some((still, animated))) = (thread, &self.pioneer_icons)
                 {
                     let image = if selected { animated } else { still };
@@ -1498,12 +1502,20 @@ impl ThreadSidebarView {
                             .gap_2()
                             .child(icon)
                             .child(
-                                div()
+                                h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .line_height(relative(1.))
-                                    .child(label),
+                                    .gap(px(TREE_ROW_GAP_PX))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .line_height(relative(1.))
+                                            .child(label),
+                                    )
+                                    .children(thread_unread_badge(unread_count, selected, cx))
+                                    .children(indicator),
                             ),
                     )
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -1862,8 +1874,13 @@ fn sidebar_tree_source_changed(
                     .any(|key| !after.agents_doc_summaries_by_folder_key.contains_key(key))))
 }
 
-fn should_render_thread_unread_badge(unread_count: u64, selected: bool) -> bool {
-    unread_count > 0 && !selected
+fn thread_unread_badge(unread_count: u64, selected: bool, cx: &App) -> Option<Div> {
+    (unread_count > 0 && !selected).then(|| {
+        sidebar_unread_badge(unread_count, cx)
+            .debug_selector(move || format!("thread-unread-{unread_count}"))
+            .font_normal()
+            .text_color(cx.theme().foreground)
+    })
 }
 
 fn gpui_tree_item_from_sidebar_item(item: &client_thread_tree::SidebarTreeItem) -> TreeItem {
@@ -2170,6 +2187,79 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[gpui_kit::test]
+    fn pioneer_shortcut_tracks_unread_and_activity_outside_the_tree(cx: &mut TestAppContext) {
+        use gpui_kit::component::Root;
+        use pioneer_client::workspaces::projection::thread_tree_snapshot_from_parts;
+
+        cx.update(gpui_kit::init);
+        let core = Arc::new(pioneer_client::core::ClientCore::new());
+        core.open_workspace_thread("w".into(), None, None);
+        let config = crate::context_tests::config(core.clone(), Default::default());
+        let sidebar = cx.new(|cx| ThreadSidebarView::new(config, cx));
+        let (_, cx) = cx.add_window_view(|window, cx| Root::new(sidebar.clone(), window, cx));
+        let mut snapshot = thread_tree_snapshot_from_parts(
+            "w".into(),
+            vec![
+                serde_json::from_value(serde_json::json!({
+                    "id":"p","workspace_id":"w","origin_kind":"pioneer","name":"Renamed",
+                    "preview":"","mode":"Agent","model":"m","model_provider":"p",
+                    "created_at":1,"updated_at":1,"status":"Idle","turns":[]
+                }))
+                .unwrap(),
+            ],
+            vec![],
+            vec![
+                serde_json::from_value(serde_json::json!({"thread_id":"p","unread_count":4}))
+                    .unwrap(),
+            ],
+            vec![],
+            vec![],
+            vec![],
+        );
+        for (revision, selected, unread, running) in [
+            (1, false, true, false),
+            (2, false, true, true),
+            (3, true, true, true),
+            (4, false, false, true),
+            (5, false, false, false),
+        ] {
+            core.open_workspace_thread("w".into(), selected.then(|| "p".into()), None);
+            if running {
+                snapshot.running_task_thread_ids.insert("p".into());
+            } else {
+                snapshot.running_task_thread_ids.clear();
+            }
+            if !unread {
+                snapshot.unread.clear();
+            }
+            sidebar.update(cx, |sidebar, cx| {
+                sidebar.sync(cx);
+                sidebar.input = Some(Arc::new(
+                    serde_json::from_value(serde_json::json!({
+                        "revision":revision,"snapshot":snapshot,
+                        "changes":{"changed":[],"removed":[],"reordered_folders":[]},
+                        "loading":false,"error":null
+                    }))
+                    .unwrap(),
+                ));
+                sidebar.refresh_sidebar_tree_state(false, false, cx);
+                assert!(
+                    !sidebar
+                        .retained_sidebar_rows
+                        .contains_key(&thread_node_key("p"))
+                );
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(
+                cx.debug_bounds("thread-unread-4").is_some(),
+                !selected && unread
+            );
+            assert_eq!(cx.debug_bounds("sidebar-task-activity").is_some(), running);
+        }
     }
 
     #[gpui_kit::test]
