@@ -567,3 +567,28 @@ async fn delivery_order_index_upgrades_and_rolls_back_independently() -> Result<
     })
     .await
 }
+
+#[tokio::test]
+async fn shared_summary_hints_are_disposable_and_bounded() -> Result<()> {
+    with_empty_database(async |database| {
+        let db = database.connection();
+        let before = Migrator::migrations().iter()
+            .position(|m|m.name()=="m20261214_000020_shared_summary")
+            .context("shared summary migration")?;
+        Migrator::up(db, Some(before as u32)).await?;
+        let installed = "SELECT EXISTS (SELECT 1 FROM pg_class WHERE oid=to_regclass('public.compaction_shared_summary') AND relpersistence='u') AS value";
+        assert!(!scalar::<bool>(db,installed,[]).await?);
+        Migrator::up(db,Some(1)).await?;
+        assert!(scalar::<bool>(db,installed,[]).await?);
+        for (slot,legal) in [(-1,false),(0,true),(16383,true),(16384,false)] {
+            let result=db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+                "INSERT INTO compaction_shared_summary(slot,request_hash,ticket,until_ms) VALUES ($1,'digest','ticket',1)",[Value::BigInt(Some(slot))])).await;
+            assert_eq!(result.is_ok(),legal,"slot {slot}");
+        }
+        Migrator::down(db,Some(1)).await?;
+        assert!(!scalar::<bool>(db,installed,[]).await?);
+        Migrator::up(db,None).await?;
+        assert!(scalar::<bool>(db,installed,[]).await?);
+        Ok(())
+    }).await
+}

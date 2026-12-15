@@ -20,6 +20,7 @@ mod m20261203_000016_app_marketplace_origin;
 mod m20261204_000017_marketplace_component_capacity;
 mod m20261212_000018_history_delivery_order;
 mod m20261212_000019_pioneer_thread;
+mod m20261214_000020_shared_summary;
 
 pub struct Migrator;
 
@@ -47,6 +48,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261204_000017_marketplace_component_capacity::Migration),
             Box::new(m20261212_000018_history_delivery_order::Migration),
             Box::new(m20261212_000019_pioneer_thread::Migration),
+            Box::new(m20261214_000020_shared_summary::Migration),
         ]
     }
 }

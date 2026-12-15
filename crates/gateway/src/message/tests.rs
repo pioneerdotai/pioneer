@@ -87725,7 +87725,7 @@ async fn check_foreground_native_preparation(expire: bool) {
 
     #[derive(Default)]
     struct ProviderFixture {
-        portions: std::sync::Mutex<Vec<Vec<(String, u64, u64)>>>,
+        portions: std::sync::Mutex<Vec<Vec<(String, String, u64)>>>,
         third_parent: std::sync::Mutex<Option<String>>,
         third_portion: Notify,
         release_summary: Notify,
@@ -87762,11 +87762,24 @@ async fn check_foreground_native_preparation(expire: bool) {
                     serde_json::from_str(&request.messages.last().unwrap().content)?;
                 let call = {
                     let mut portions = self.portions.lock().unwrap();
+                    // References are private to the final call. A merge consumes
+                    // the saved summary and must not replay any raw fragments.
+                    if input.compact_units.is_empty() {
+                        assert!(input.previous_summary.contains("Retained fixture fact."));
+                        assert!(!input.reference_only.is_empty());
+                    } else {
+                        assert!(input.reference_only.is_empty());
+                    }
                     portions.push(
                         input
                             .compact_units
                             .iter()
-                            .map(|part| (part.sources[0].id.clone(), part.unit, part.part))
+                            .map(|part| {
+                                let [source] = part.sources.as_slice() else {
+                                    panic!("expected one raw source per fragment")
+                                };
+                                (source.scope.clone(), source.id.clone(), part.part)
+                            })
                             .collect(),
                     );
                     portions.len()
@@ -88036,11 +88049,12 @@ async fn check_foreground_native_preparation(expire: bool) {
             0
         );
         let portions = provider.portions.lock().unwrap();
-        assert!(portions.len() >= 3);
+        let (merge, raw) = portions.split_last().unwrap();
+        assert!(merge.is_empty(), "expected a final reference merge");
+        assert!(raw.len() >= 3);
         let mut sent = std::collections::HashSet::new();
         assert!(
-            portions
-                .iter()
+            raw.iter()
                 .all(|portion| !portion.is_empty() && portion.iter().all(|part| sent.insert(part)))
         );
         drop(portions);
@@ -89945,10 +89959,46 @@ async fn background_history_preflight_budgets_task_input_copy_once_near_threshol
     assert_eq!(outcome, HistoryCheckOutcome::Compacted);
     assert_eq!(overflowing.estimated_input_tokens, Some(estimate + fixed));
     let requests = provider.snapshot_requests();
-    assert_eq!(requests.len(), 1);
-    let input: pioneer_compaction::summary::SummaryInput =
-        serde_json::from_str(&requests[0].messages[1].content).unwrap();
-    let wire = serde_json::to_string(&input).unwrap();
+    let inputs: Vec<pioneer_compaction::summary::SummaryInput> = requests
+        .iter()
+        .map(|request| serde_json::from_str(&request.messages[1].content).unwrap())
+        .collect();
+    let [shared, merged] = inputs.as_slice() else {
+        panic!("expected one shared portion and one private merge")
+    };
+    assert!(!shared.compact_units.is_empty());
+    assert!(shared.reference_only.is_empty());
+    assert!(merged.previous_summary.contains("retained background fact"));
+    assert!(merged.compact_units.is_empty());
+    assert!(!merged.reference_only.is_empty());
+    // The original and its proven launch copy represent one logical input.
+    // Identical text typed independently must survive as a separate input.
+    let mut marker_scopes = shared
+        .compact_units
+        .iter()
+        .filter(|part| part.text.contains(marker))
+        .flat_map(|part| &part.sources)
+        .chain(
+            merged
+                .reference_only
+                .iter()
+                .filter(|reference| reference.text.contains(marker))
+                .map(|reference| &reference.source),
+        )
+        .map(|source| match source.scope.as_str() {
+            "input:background-copy-turn" => "input:background-parent-turn",
+            scope => scope,
+        })
+        .collect::<Vec<_>>();
+    marker_scopes.sort_unstable();
+    assert_eq!(
+        marker_scopes,
+        [
+            "input:background-independent-turn",
+            "input:background-parent-turn"
+        ]
+    );
+    let wire = serde_json::to_string(&inputs).unwrap();
     assert_eq!(wire.matches(marker).count(), 2);
 }
 

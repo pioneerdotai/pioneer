@@ -82,3 +82,4 @@ mod payload_reference_regressions;
 
 #[cfg(test)]
 mod cli_binding_retention_tests;
+pub mod shared_summary;
