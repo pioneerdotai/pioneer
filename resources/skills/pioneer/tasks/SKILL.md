@@ -3,7 +3,7 @@ name: tasks
 slug: tasks
 owner: pioneer
 description: "Use this skill when Pioneer should create, inspect, update, reschedule, pause, resume, finish, cancel, troubleshoot, or configure delivery for durable tasks, scheduled tasks, recurring tasks, interval tasks, cron jobs, worker-event subscriptions, background work, or existing task state."
-version: "0.2.0"
+version: "0.2.1"
 user-invocable: true
 disable-model-invocation: false
 implicit-invocation: required
@@ -14,9 +14,9 @@ catalog-hide: true
 
 Durable tasks are product objects that can outlive the current turn. They have task state, run history, result snapshots, attempts, diagnostics, schedules, and delivery behavior.
 
-When observing a task with `task_get`, distinguish task, run, and execution status. A `running` run is unfinished; no result or unchanged `updatedAt` does not prove a stall. The execution heartbeat is periodic liveness, while `lastActivityAt` is confirmed activity only when recorded. Missing activity is unknown. Do not cancel or repeat work solely because it is taking time or repeated observations are unchanged. A `task_wait` timeout ends only that wait window and permits another wait for active attached work.
+Choose a Task for a standalone job with its own trigger, schedule, background lifetime or delivery, such as a daily issue digest. Several instructions or tool calls can belong to that one job. For a focused check needed in this answer, use `system:pioneer/subagents`. For a saved process with explicit handoffs, such as passing only the triaged issues to a reviewer on each run, use `system:pioneer/workflows`. Manage that process through `workflow_*`. Its agent steps already create their own Tasks.
 
-Use this skill for future, recurring, background, or already-existing task work. For attached child agents created to help with the current turn, read `system:pioneer/subagents` instead.
+When observing a task with `task_get`, distinguish task, run, and execution status. A `running` run is unfinished; no result or unchanged `updatedAt` does not prove a stall. The execution heartbeat is periodic liveness, while `lastActivityAt` is confirmed activity only when recorded. Missing activity is unknown. Do not cancel or repeat work solely because it is taking time or repeated observations are unchanged. A `task_wait` timeout ends only that wait window and permits another wait for active attached work.
 
 If a review revision loses its MCP session before execution starts, inspect
 `task_get.revisionExecutions` for the affected run and round. Wait while
@@ -75,7 +75,7 @@ For current-turn attached child agents, read `system:pioneer/subagents`.
 
 When Pioneer provides these operations through its CLI MCP facade, use the callable names in the current CLI tool catalog. The turn instructions bind the canonical task names to those callables. The catalog is fixed for that turn; use only the operations it contains. No `request_tools` call is needed in this environment.
 
-In CLI runtimes, `system:pioneer/tasks` means the exported `pioneer-system-tasks` skill and `system:pioneer/subagents` means the exported `pioneer-system-subagents` skill. Load them using the runtime's skill mechanism or read their exported `SKILL.md` files. Resolve `references/` relative to the loaded skill directory. Other system skill references do not imply that a CLI export or tool is available. Use artifact tools only when the current catalog provides them.
+In CLI and ACP runtimes, `system:pioneer/tasks`, `system:pioneer/subagents` and `system:pioneer/workflows` refer to `pioneer-system-tasks`, `pioneer-system-subagents` and `pioneer-system-workflows` respectively. Load the guide for the chosen operation through the runtime's skill mechanism or read its exported `SKILL.md`. Resolve `references/` relative to the loaded skill directory. Other system skill references do not imply that a CLI export or tool is available. Use artifact tools only when the current catalog provides them.
 
 ## Tool Visibility
 

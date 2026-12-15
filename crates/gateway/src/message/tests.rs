@@ -2907,7 +2907,7 @@ async fn setup_cli_runtime_skill_preflight_harness_with_workspace(
     {
         if matches!(
             entry.slug.as_str(),
-            "tasks" | "subagents" | "html" | "threads"
+            "tasks" | "subagents" | "html" | "threads" | "workflows"
         ) {
             let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../resources/skills/pioneer")
@@ -3274,6 +3274,9 @@ async fn capability_persistence_order_impl() {
                 } + crate::turn_mcp::native_tools::NativeToolFamily::Tasks
                     .definitions()
                     .len()
+                    + crate::turn_mcp::native_tools::NativeToolFamily::Workflows
+                        .definitions()
+                        .len()
                     + crate::turn_mcp::native_tools::NativeToolFamily::Threads
                         .definitions()
                         .len();
@@ -3289,6 +3292,7 @@ async fn capability_persistence_order_impl() {
                     && accepted.is_empty()
                     && rejected.is_empty()
                     && mcp_bindings.len() == expected_mcp_bindings
+                    && mcp_bindings.iter().any(|binding| binding.raw_tool_name == "workflow_run_wait")
                     && mcp_bindings.iter().all(|binding| crate::turn_mcp::native_tools::NativeToolFamily::from_server_id(&binding.server_installation_id).is_some())
                     && mcp_bindings.iter().any(|binding| binding.raw_tool_name == "task_wait")
                     && thread_actions.iter().all(|name| mcp_bindings.iter().any(|binding| binding.raw_tool_name == *name))
@@ -3303,10 +3307,11 @@ async fn capability_persistence_order_impl() {
                     turn_id: committed_turn_id,
                     bindings,
                     ..
-                } if committed_turn_id == turn_id && bindings.len() == 6
-                    && bindings.iter().filter(|binding| binding.source_kind == "system").count() == 4
+                } if committed_turn_id == turn_id && bindings.len() == 7
+                    && bindings.iter().filter(|binding| binding.source_kind == "system").count() == 5
                     && bindings.iter().any(|binding| binding.source_kind == "system" && binding.skill_slug == "html")
                     && bindings.iter().any(|binding| binding.source_kind == "system" && binding.skill_slug == "threads")
+                    && bindings.iter().any(|binding| binding.source_kind == "system" && binding.skill_slug == "workflows" && binding.resolved_reason == "implicit")
             ));
             if matches!(
                 runtime_kind,
@@ -3334,6 +3339,7 @@ async fn capability_persistence_order_impl() {
                     "pioneer-system-subagents",
                     "pioneer-system-html",
                     "pioneer-system-threads",
+                    "pioneer-system-workflows",
                 ] {
                     assert!(required.contains(name));
                 }
@@ -3382,6 +3388,7 @@ async fn capability_persistence_order_impl() {
                                         | "pioneer-system-subagents"
                                         | "pioneer-system-html"
                                         | "pioneer-system-threads"
+                                        | "pioneer-system-workflows"
                                 )
                             )
                     })
@@ -3558,7 +3565,7 @@ async fn gateway_cli_skill_full_turn_first_noop_update_and_zero_skill_matrix_imp
             let first_receipt_bytes = first_receipt_snapshot.unwrap();
             let first_receipt =
                 pioneer_skills::read_external_runtime_receipt(&receipt_path).unwrap();
-            assert_eq!(first_receipt.entries.len(), 5);
+            assert_eq!(first_receipt.entries.len(), 6);
             assert_eq!(first_receipt.entries[0].skill_id, lifecycle_id);
             assert_eq!(first_receipt.entries[0].owner.as_deref(), Some("tests"));
             assert_eq!(first_receipt.entries[0].slug, "lifecycle");
@@ -3656,8 +3663,8 @@ async fn gateway_cli_skill_full_turn_first_noop_update_and_zero_skill_matrix_imp
                 .find_turn_skill_bindings(&zero_turn)
                 .await
                 .expect("must read zero-skill CLI runtime turn bindings");
-            assert_eq!(zero_bindings.len(), 4);
-            for slug in ["tasks", "subagents", "html", "threads"] {
+            assert_eq!(zero_bindings.len(), 5);
+            for slug in ["tasks", "subagents", "html", "threads", "workflows"] {
                 assert!(
                     zero_bindings
                         .iter()
@@ -3679,8 +3686,8 @@ async fn gateway_cli_skill_full_turn_first_noop_update_and_zero_skill_matrix_imp
 }
 
 #[test]
-fn cli_html_skill_resolves_without_task_tools_or_explicit_attachments() {
-    run_standard_stack_message_test("HTML-only CLI skill resolution", async {
+fn cli_domain_guides_resolve_without_task_tools_or_explicit_attachments() {
+    run_standard_stack_message_test("isolated CLI skill resolution", async {
         pioneer_postgres_test::with_database(async |fixture| {
             let harness = setup_postgres_cli_runtime_skill_preflight_harness(
                 fixture,
@@ -3688,26 +3695,26 @@ fn cli_html_skill_resolves_without_task_tools_or_explicit_attachments() {
                 false,
             )
             .await;
-            let resolved = harness
-                .processor
-                .resolve_cli_runtime_skill_attachments(
-                    &harness.workspace_id,
-                    &[],
-                    &pioneer_agent::AgentMcpAvailability::default(),
-                    false,
-                    false,
-                    true,
-                )
-                .await
-                .expect("HTML tools alone must require the bundled HTML skill");
-            assert_eq!(resolved.len(), 1);
-            let identity = &resolved[0].definition.identity;
-            assert_eq!(
-                identity.source_kind,
-                pioneer_skills::SkillSourceKind::System
-            );
-            assert_eq!(identity.owner.as_deref(), Some("pioneer"));
-            assert_eq!(identity.slug, "html");
+            for slug in ["html", "workflows"] {
+                let resolved = harness
+                    .processor
+                    .resolve_cli_runtime_skill_attachments(
+                        &harness.workspace_id,
+                        &[],
+                        &pioneer_agent::AgentMcpAvailability::default(),
+                        &[slug],
+                    )
+                    .await
+                    .expect("the matching guide must resolve independently");
+                assert_eq!(resolved.len(), 1);
+                let identity = &resolved[0].definition.identity;
+                assert_eq!(
+                    identity.source_kind,
+                    pioneer_skills::SkillSourceKind::System
+                );
+                assert_eq!(identity.owner.as_deref(), Some("pioneer"));
+                assert_eq!(identity.slug, slug);
+            }
             Ok(())
         })
         .await
@@ -31430,8 +31437,8 @@ fn composer_cli_skill_pack_matches_individual_members_and_preserves_presentation
                         .list_turn_skill_bindings(&lineage.child_turn_id)
                         .await
                         .unwrap();
-                    assert_eq!(bindings.len(), skill_ids.len() + 4);
-                    for slug in ["tasks", "subagents", "html", "threads"] {
+                    assert_eq!(bindings.len(), skill_ids.len() + 5);
+                    for slug in ["tasks", "subagents", "html", "threads", "workflows"] {
                         assert!(bindings.iter().any(|binding| {
                             binding.source_kind == "system"
                                 && binding.skill_owner.as_deref() == Some("pioneer")
@@ -39333,7 +39340,8 @@ async fn cli_task_bootstrap_honors_empty_parent_context_policy_impl() {
             "pioneer-system-tasks",
             "pioneer-system-subagents",
             "pioneer-system-html",
-            "pioneer-system-threads"
+            "pioneer-system-threads",
+            "pioneer-system-workflows"
         ]
     );
     let adapter_messages = adapter_input

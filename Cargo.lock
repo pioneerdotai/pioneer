@@ -12415,6 +12415,7 @@ dependencies = [
  "pioneer-crud-self-improvement",
  "pioneer-crud-tasks",
  "pioneer-crud-timeline",
+ "pioneer-crud-workflows",
  "pioneer-entity",
  "pioneer-hooks",
  "pioneer-migration",
@@ -12704,6 +12705,18 @@ dependencies = [
  "pioneer-protocol",
  "sea-orm",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "pioneer-crud-workflows"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "pioneer-entity",
+ "pioneer-postgres-pools",
+ "pioneer-postgres-test",
+ "sea-orm",
  "tokio",
 ]
 
@@ -13048,6 +13061,7 @@ dependencies = [
  "pioneer-tasks",
  "pioneer-tools",
  "pioneer-tunnel",
+ "pioneer-workflows",
  "portable-pty",
  "process-wrap 10.0.2",
  "rand 0.10.5",
@@ -13516,6 +13530,28 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "pioneer-workflows"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "hex",
+ "pioneer-crud",
+ "pioneer-postgres-pools",
+ "pioneer-postgres-test",
+ "pioneer-protocol",
+ "pioneer-tasks",
+ "pioneer-tools",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

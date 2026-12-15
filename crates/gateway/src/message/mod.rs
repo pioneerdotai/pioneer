@@ -77,6 +77,7 @@ mod tasks;
 #[cfg(test)]
 mod tests;
 mod webhook_endpoint;
+mod workflows;
 #[cfg(test)]
 pub(crate) use tests::{test_summary_config, test_tool_loop_config};
 mod call_handlers;
@@ -2560,7 +2561,7 @@ impl MessageProcessor {
         ))
     }
 
-    fn scoped_with_crud_store(&self, crud_store: Arc<CrudStore>) -> Self {
+    pub(crate) fn scoped_with_crud_store(&self, crud_store: Arc<CrudStore>) -> Self {
         let mut scoped = self.clone();
         scoped.crud_store = crud_store.clone();
         scoped.workspace_manager = Arc::new(
@@ -3288,8 +3289,15 @@ impl MessageProcessor {
             let mut control_changes = database.work_signal("gateway.control").subscribe();
             let mut cli_changes = database.work_signal("gateway.cli").subscribe();
             let mut native_retry_changes = database.work_signal("control.native_retry").subscribe();
+            let workflows = pioneer_workflows::Worker::new(
+                &owner.crud_store,
+                Arc::new(crate::task_tools::workflows::Adapter::background(
+                    processor.clone(),
+                )),
+            );
             drop(owner);
             let _isolated_workers = IsolatedWorkerGuard(vec![
+                tokio::spawn(workflows.run()),
                 tokio::spawn(Self::run_turn_execution_owner_heartbeat_worker(
                     processor.clone(),
                 )),

@@ -245,12 +245,64 @@ impl ConnectionTrait for ClaimConnection {
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn live_delivery_checks_projection_in_discovery_and_claim_without_extra_queries() {
+    let (db, turn_id) = delivery_fixture("ws_live", "thr_live", "turn_live", 1).await;
+    // Sequence 2 is ready at discovery. Move the watermark back before claim.
+    let connection = ClaimConnection::new(
+        db,
+        Some(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE turn_event_projection_stream_state SET projected_through_sequence = 1 WHERE turn_id = $1",
+            [turn_id.into()],
+        )),
+    );
+    let claims = claim_due(
+        &connection,
+        LIVE,
+        unix_to_datetime(NOW),
+        unix_to_datetime(NOW + 120),
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(claims.is_empty());
+    {
+        let statements = connection.statements.lock().unwrap();
+        assert_eq!(statements.len(), 2);
+        assert!(statements[0].sql.starts_with("SELECT "));
+        assert!(statements[1].sql.starts_with("UPDATE "));
+    }
+    // A waiting item must not arm a timer or enter another claim attempt.
+    assert!(
+        deliveries::next_deadline(&connection, LIVE)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let statements = connection.statements.lock().unwrap();
+    assert_eq!(statements.len(), 3);
+    assert!(statements[2].sql.starts_with("SELECT "));
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn episodic_guarded_claim_rechecks_watermark_scope_and_unknown_predecessor() {
-    for mutation in [
-        "UPDATE turn_event_projection_stream_state SET projected_through_sequence = 2 WHERE turn_id = $1",
-        "UPDATE turn_event_projection_stream_state SET thread_id = 'other_thread' WHERE turn_id = $1",
-        "DELETE FROM turn_event_projection_stream_state WHERE turn_id = $1",
-        "UPDATE turn_event_delivery SET status = 'future_nonterminal' WHERE turn_id = $1 AND consumer = 'thread_episodic' AND sequence = 2",
+    for (mutation, live_prefix_ready) in [
+        (
+            "UPDATE turn_event_projection_stream_state SET projected_through_sequence = 2 WHERE turn_id = $1",
+            true,
+        ),
+        (
+            "UPDATE turn_event_projection_stream_state SET thread_id = 'other_thread' WHERE turn_id = $1",
+            false,
+        ),
+        (
+            "DELETE FROM turn_event_projection_stream_state WHERE turn_id = $1",
+            false,
+        ),
+        (
+            "UPDATE turn_event_delivery SET status = 'future_nonterminal' WHERE turn_id = $1 AND consumer = 'thread_episodic' AND sequence = 2",
+            true,
+        ),
     ] {
         let (db, turn_id) = delivery_fixture("ws_guard", "thr_guard", "turn_guard", 2).await;
         let first = claim_deliveries(&db, EPISODIC, NOW, 1).await.unwrap();
@@ -304,7 +356,8 @@ async fn episodic_guarded_claim_rechecks_watermark_scope_and_unknown_predecessor
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(claim_deliveries(&db, LIVE, NOW, 1).await.unwrap().len(), 1);
+        let live = claim_deliveries(&db, LIVE, NOW, 1).await.unwrap();
+        assert_eq!(live.len(), usize::from(live_prefix_ready));
     }
 }
 

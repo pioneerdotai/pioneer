@@ -45,6 +45,8 @@ members = [
   "crates/crud-signals",
   "crates/crud-tasks",
   "crates/crud-timeline",
+  "crates/crud-workflows",
+  "crates/workflows",
   "crates/entity",
   "crates/migration",
   "crates/postgres",
@@ -120,6 +122,8 @@ pioneer-crud-self-improvement = { path = "crates/crud-self-improvement" }
 pioneer-crud-signals = { path = "crates/crud-signals" }
 pioneer-crud-tasks = { path = "crates/crud-tasks" }
 pioneer-crud-timeline = { path = "crates/crud-timeline" }
+pioneer-crud-workflows = { path = "crates/crud-workflows" }
+pioneer-workflows = { path = "crates/workflows" }
 pioneer-entity = { path = "crates/entity" }
 pioneer-migration = { path = "crates/migration" }
 pioneer-postgres = { path = "crates/postgres" }

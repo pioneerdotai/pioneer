@@ -222,5 +222,6 @@ pub mod turn_work_item_projection;
 pub mod turn_work_projection;
 pub mod unread_message_position;
 pub mod user_notification_outbox;
+pub mod workflow_record;
 pub mod workspace;
 pub mod workspace_membership;

@@ -19,6 +19,7 @@ pub(crate) enum NativeToolFamily {
     Html,
     ComputerUse,
     Tasks,
+    Workflows,
     Threads,
 }
 
@@ -29,6 +30,7 @@ impl NativeToolFamily {
             #[cfg(feature = "computer-use")]
             "pioneer-cua-688c5fd62a9f-v1" => Some(Self::ComputerUse),
             "pioneer-task-tools-v1" => Some(Self::Tasks),
+            "pioneer-workflow-tools-v1" => Some(Self::Workflows),
             "pioneer-thread-tools-v1" => Some(Self::Threads),
             _ => None,
         }
@@ -39,6 +41,7 @@ impl NativeToolFamily {
             Self::Html => pioneer_tools::html::HTML_SERVER_ID,
             Self::ComputerUse => "pioneer-cua-688c5fd62a9f-v1",
             Self::Tasks => "pioneer-task-tools-v1",
+            Self::Workflows => "pioneer-workflow-tools-v1",
             Self::Threads => "pioneer-thread-tools-v1",
         }
     }
@@ -48,6 +51,7 @@ impl NativeToolFamily {
             Self::Html => pioneer_tools::html::HTML_SERVER_NAME,
             Self::ComputerUse => "pioneer_cua",
             Self::Tasks => "pioneer_tasks",
+            Self::Workflows => "pioneer_workflows",
             Self::Threads => "pioneer_threads",
         }
     }
@@ -61,6 +65,7 @@ impl NativeToolFamily {
         #[cfg(feature = "computer-use")]
         static CUA: std::sync::OnceLock<Vec<ConfiguredToolSpec>> = std::sync::OnceLock::new();
         static THREADS: std::sync::OnceLock<Vec<ConfiguredToolSpec>> = std::sync::OnceLock::new();
+        static WORKFLOWS: std::sync::OnceLock<Vec<ConfiguredToolSpec>> = std::sync::OnceLock::new();
         static TASKS: std::sync::OnceLock<Vec<ConfiguredToolSpec>> = std::sync::OnceLock::new();
         match self {
             Self::Html => HTML.get_or_init(pioneer_tools::html::html_tool_specs),
@@ -96,6 +101,7 @@ impl NativeToolFamily {
                 }));
                 specs
             }),
+            Self::Workflows => WORKFLOWS.get_or_init(pioneer_workflows::specs),
             Self::Tasks => TASKS.get_or_init(|| {
                 let mut specs = crate::task_tools::task_tool_specs();
                 specs.extend(
@@ -156,6 +162,7 @@ impl NativeToolFamily {
                 )),
             },
             Self::Tasks => crate::task_tools::task_tool_resource_action(name),
+            Self::Workflows => Ok(crate::task_tools::workflows::action(name)),
         }
     }
 
@@ -336,6 +343,10 @@ pub(crate) fn requires_extended_provider_deadline(tool: &ResolvedMcpTurnTool) ->
 pub(crate) fn is_task_operation(tool: &ResolvedMcpTurnTool) -> bool {
     exact_definition(tool) == Some(NativeToolFamily::Tasks)
         && !NativeToolFamily::Tasks.is_launch_catalog(&tool.raw_tool_name)
+}
+
+pub(crate) fn is_workflow_operation(tool: &ResolvedMcpTurnTool) -> bool {
+    exact_definition(tool) == Some(NativeToolFamily::Workflows)
 }
 
 /// The options tool alone is not evidence of available Threads operations.
@@ -715,6 +726,7 @@ mod tests {
                 NativeToolFamily::ComputerUse,
                 NativeToolFamily::Tasks,
                 NativeToolFamily::Threads,
+                NativeToolFamily::Workflows,
             ]
             .into_iter()
             .flat_map(|family| {
@@ -781,6 +793,7 @@ mod tests {
                 NativeToolFamily::ComputerUse,
                 NativeToolFamily::Tasks,
                 NativeToolFamily::Threads,
+                NativeToolFamily::Workflows,
             ] {
                 for definition in family.definitions() {
                     let actual = projection

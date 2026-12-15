@@ -1,6 +1,149 @@
 use super::*;
 
 #[tokio::test]
+async fn workflow_card_retries_atomically_and_keeps_later_work_visible() {
+    pioneer_postgres_test::with_database(async |fixture| {
+        let workspace = "ws_workflow_timeline";
+        let thread = "thread_workflow_timeline";
+        let turn = "turn_workflow_timeline";
+        let (store, _, _) =
+            postgres_store_with_started_turn(fixture, workspace, thread, turn).await;
+        let worker = store.with_maintenance_access();
+        let id = "workflow:run";
+        let key = work_item_projection_id(turn, id);
+        let card = |sequence: i64, status: &str| {
+            let item = TurnItem::SystemEvent {
+                id: id.into(),
+                level: SystemEventLevel::Info,
+                message: status.into(),
+                code: Some("workflow_run".into()),
+                details: Some(serde_json::json!({"sequence": sequence, "status": status})),
+            };
+            if sequence == 1 {
+                CanonicalTurnEventPayload::ItemCompleted(ItemCompletedNotification {
+                    workspace_id: workspace.into(),
+                    thread_id: thread.into(),
+                    turn_id: turn.into(),
+                    item,
+                })
+            } else {
+                CanonicalTurnEventPayload::ItemUpdated(ItemUpdatedNotification {
+                    workspace_id: workspace.into(),
+                    thread_id: thread.into(),
+                    turn_id: turn.into(),
+                    item,
+                })
+            }
+        };
+        let start = |name| ItemStartedNotification {
+            workspace_id: workspace.into(),
+            thread_id: thread.into(),
+            turn_id: turn.into(),
+            item: safe_web_fetch_item(name),
+        };
+        let now = 1_700_000_010;
+        store
+            .accept_turn_event_before_projection_for_test(
+                CanonicalTurnEventPayload::ItemStarted(start("before")),
+                now,
+            )
+            .await?;
+        let queued = card(1, "queued");
+        assert!(
+            worker
+                .materialize_workflow_card(queued.clone(), now)
+                .await
+                .is_err()
+        );
+        assert!(store.get_turn_work_item_projection(&key).await?.is_none());
+        assert!(
+            !store
+                .independent_item_uses_live_delivery(thread, turn, id)
+                .await?
+        );
+        let live = crate::NATIVE_TURN_EVENT_LIVE_CONSUMER;
+        let pending = worker
+            .claim_due_turn_event_deliveries_with_deadline(live, now, 8)
+            .await?;
+        assert!(pending.deliveries.is_empty());
+        assert_eq!(pending.next_eligible_at_unix, None);
+        assert_eq!(
+            store
+                .replay_due_turn_event_projections(now + 61, 8)
+                .await?
+                .projected,
+            1
+        );
+        let ready = worker
+            .claim_due_turn_event_deliveries(live, now + 61, 8)
+            .await?;
+        assert_eq!(ready.len(), 1);
+        let before = store
+            .get_turn_work_item_projection(&work_item_projection_id(turn, "before"))
+            .await?
+            .unwrap();
+        assert_eq!(ready[0].event.sequence, before.source_sequence);
+        assert!(
+            worker
+                .complete_turn_event_delivery(&ready[0].id, &ready[0].claim_token, now + 61)
+                .await?
+        );
+
+        worker
+            .materialize_workflow_card(queued.clone(), now + 62)
+            .await?;
+        let first = store.get_turn_work_item_projection(&key).await?.unwrap();
+        assert_eq!(first.status, WORK_ITEM_STATUS_RUNNING);
+        assert!(
+            store
+                .independent_item_uses_live_delivery(thread, turn, id)
+                .await?
+        );
+        worker.materialize_workflow_card(queued, now + 63).await?;
+        assert_eq!(
+            store
+                .get_turn_work_item_projection(&key)
+                .await?
+                .unwrap()
+                .source_sequence,
+            first.source_sequence
+        );
+        store
+            .materialize_item_started(start("after"), now + 64)
+            .await?;
+        for (sequence, status) in [(2, "running"), (3, "running"), (4, "succeeded")] {
+            worker
+                .materialize_workflow_card(card(sequence, status), now + 64 + sequence)
+                .await?;
+            let current = store.get_turn_work_item_projection(&key).await?.unwrap();
+            assert_eq!(current.order_key, first.order_key);
+            assert!(current.source_sequence > first.source_sequence);
+            let later = store
+                .list_turn_work_item_projection_page(
+                    turn,
+                    Some(WORK_VISIBILITY_VISIBLE),
+                    ProjectionPageAnchor::After(&first.order_key),
+                    10,
+                )
+                .await?;
+            assert_eq!(later.len(), 1);
+            assert_eq!(later[0].item_id, "after");
+        }
+        assert_eq!(
+            store
+                .get_turn_work_item_projection(&key)
+                .await?
+                .unwrap()
+                .status,
+            WORK_ITEM_STATUS_COMPLETED
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn cli_runtime_timeline_state_tracks_native_start_not_work_item_gaps() {
     pioneer_postgres_test::with_database(async |fixture| {
         let workspace_id = "ws_cli_timeline_state";

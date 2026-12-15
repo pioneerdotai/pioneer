@@ -2943,7 +2943,9 @@ fn system_event_visible_in_work(
     details: Option<&serde_json::Value>,
 ) -> bool {
     match code {
-        Some("agent_context_compaction") | Some("agent_review") => true,
+        Some("agent_context_compaction" | "agent_review" | "workflow_created" | "workflow_run") => {
+            true
+        }
         Some(code) if is_recovery_system_code(code) || is_execution_window_system_code(code) => {
             true
         }
@@ -4049,7 +4051,7 @@ fn turn_status_to_work_state(status: TurnStatus) -> Option<TurnWorkState> {
 }
 
 fn completed_work_status_for_item(item: &TurnItem) -> TurnWorkItemStatus {
-    if let Some(status) = item.context_compaction_status() {
+    if let Some(status) = item.system_event_lifecycle_status() {
         return status;
     }
     match item {
@@ -4582,6 +4584,42 @@ mod tests {
             presentation.message,
             crate::timeline::labels::SystemEventMessage::CodexRequestRetried
         );
+    }
+
+    #[test]
+    fn live_workflow_progress_updates_a_single_card_after_creation() {
+        let mut state = SemanticTimelineState::default();
+        for (status, expected) in [
+            ("queued", TurnWorkItemStatus::Running),
+            ("paused", TurnWorkItemStatus::Blocked),
+            ("running", TurnWorkItemStatus::Running),
+            ("succeeded", TurnWorkItemStatus::Completed),
+        ] {
+            let item = TurnItem::SystemEvent {
+                id: "workflow:run_1".into(),
+                level: SystemEventLevel::Info,
+                message: "Review".into(),
+                code: Some("workflow_run".into()),
+                details: Some(serde_json::json!({"status":status})),
+            };
+            let event = if status == "queued" {
+                ConversationEvent::ItemCompleted {
+                    thread_id: "thread".into(),
+                    turn_id: "turn".into(),
+                    item,
+                }
+            } else {
+                ConversationEvent::ItemUpdated {
+                    thread_id: "thread".into(),
+                    turn_id: "turn".into(),
+                    item,
+                }
+            };
+            apply_conversation_event_to_semantic_timeline(&mut state, "ws", &event, 1000);
+            let range = state.thread("thread").unwrap().work_range("turn").unwrap();
+            assert_eq!(range.items_by_id.len(), 1);
+            assert_eq!(range.ordered_items().next().unwrap().status, expected);
+        }
     }
 
     #[test]

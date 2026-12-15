@@ -28,8 +28,8 @@ use tokio::sync::Mutex;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CurrentAgentIdentitySourceFence {
-    revision: i64,
-    fingerprint: String,
+    pub(crate) revision: i64,
+    pub(crate) fingerprint: String,
 }
 
 pub(super) fn cli_identity_catalog(

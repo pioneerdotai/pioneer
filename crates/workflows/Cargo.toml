@@ -1,0 +1,26 @@
+[package]
+name = "pioneer-workflows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+hex.workspace = true
+pioneer-crud.workspace = true
+pioneer-protocol.workspace = true
+pioneer-tools.workspace = true
+pioneer-tasks.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+sea-orm = { workspace = true, features = ["sqlx-postgres"] }
+pioneer-postgres-pools.workspace = true
+pioneer-postgres-test.workspace = true

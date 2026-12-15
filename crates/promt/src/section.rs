@@ -179,6 +179,7 @@ pub enum PromptSectionId {
     HtmlPolicy,
     SubagentsPolicy,
     TasksPolicy,
+    WorkflowsPolicy,
     ThreadsPolicy,
     PioneerCliRuntimeInstructions,
     PioneerCliRuntimeContext,
@@ -214,11 +215,12 @@ impl PromptSectionId {
             // known Pioneer policies; do not merge them into Pioneer Safety.
             Self::ExtraSystem => 90,
             Self::ToolUsagePolicy => 30,
-            Self::MemoryRecall => 44,
+            Self::MemoryRecall => 45,
             Self::TaskOrchestrationPolicy => 40,
             Self::TasksPolicy => 41,
             Self::SubagentsPolicy => 42,
-            Self::ThreadsPolicy => 43,
+            Self::WorkflowsPolicy => 43,
+            Self::ThreadsPolicy => 44,
             Self::PioneerCliRuntimeInstructions => 32,
             Self::ArtifactOutputContract => 61,
             Self::HtmlPolicy => 63,
@@ -255,6 +257,7 @@ impl PromptSectionId {
             Self::TaskOrchestrationPolicy => "task_orchestration_policy",
             Self::SubagentsPolicy => "subagents_policy",
             Self::TasksPolicy => "tasks_policy",
+            Self::WorkflowsPolicy => "workflows_policy",
             Self::ThreadsPolicy => "threads_policy",
             Self::PioneerCliRuntimeInstructions => "pioneer_cli_runtime_instructions",
             Self::PioneerCliRuntimeContext => "pioneer_cli_runtime_context",
@@ -290,6 +293,7 @@ impl PromptSectionId {
                 | "task_orchestration_policy"
                 | "subagents_policy"
                 | "tasks_policy"
+                | "workflows_policy"
                 | "threads_policy"
                 | "pioneer_cli_runtime_instructions"
                 | "pioneer_cli_runtime_context"

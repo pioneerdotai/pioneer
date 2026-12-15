@@ -26,6 +26,7 @@ pioneer-crud-payloads.workspace = true
 pioneer-crud-self-improvement.workspace = true
 pioneer-crud-tasks.workspace = true
 pioneer-crud-timeline.workspace = true
+pioneer-crud-workflows.workspace = true
 anyhow.workspace = true
 futures-util.workspace = true
 pioneer-entity.workspace = true

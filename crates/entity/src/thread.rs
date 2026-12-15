@@ -47,6 +47,7 @@ pub struct Model {
     pub inbox_workspace_after_sequence: Option<i64>,
     pub inbox_workspace_started_at: Option<DateTimeWithTimeZone>,
     pub workspace_unread_started_at: i64,
+    pub last_activity_at: Option<i64>,
     #[sea_orm(has_many)]
     pub compaction_contexts: HasMany<super::compaction_context::Entity>,
     #[sea_orm(has_many)]
@@ -61,6 +62,8 @@ pub struct Model {
     pub thread_calls: HasMany<super::thread_call::Entity>,
     #[sea_orm(has_many)]
     pub thread_read_cursors: HasMany<super::thread_read_cursor::Entity>,
+    #[sea_orm(has_many)]
+    pub workflow_records: HasMany<super::workflow_record::Entity>,
     #[sea_orm(has_many, via = "thread_membership")]
     pub gateway_principals: HasMany<super::gateway_principal::Entity>,
 }

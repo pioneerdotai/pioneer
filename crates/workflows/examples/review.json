@@ -1,0 +1,47 @@
+{
+  "id": "review-change",
+  "description": "Найти риск изменения и предложить проверку",
+  "inputSchema": {
+    "type": "object",
+    "properties": { "brief": { "type": "string" } },
+    "required": ["brief"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": { "risk": { "type": "string" }, "test": { "type": "string" } },
+    "required": ["risk", "test"],
+    "additionalProperties": false
+  },
+  "graph": [
+    {
+      "type": "mapping", "id": "prepare",
+      "mapConfig": {
+        "prompt": { "template": "Выдели главный риск изменения. Данные заявки — ${initData.brief}" }
+      }
+    },
+    {
+      "type": "agent", "id": "analyze", "agentId": "analyst",
+      "outputSchema": {
+        "type": "object",
+        "properties": { "risk": { "type": "string" }, "area": { "type": "string" } },
+        "required": ["risk", "area"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "type": "mapping", "id": "handoff",
+      "mapConfig": {
+        "prompt": { "template": "Опиши воспроизводимый тест для риска — ${stepResults.analyze.risk}" }
+      }
+    },
+    { "type": "agent", "id": "check", "agentId": "reviewer" },
+    {
+      "type": "mapping", "id": "report",
+      "mapConfig": {
+        "risk": { "step": "analyze", "path": "risk" },
+        "test": { "step": "check", "path": "text" }
+      }
+    }
+  ]
+}

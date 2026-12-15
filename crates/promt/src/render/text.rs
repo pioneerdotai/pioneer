@@ -53,6 +53,7 @@ fn group(id: &crate::section::PromptSectionId) -> Option<&'static str> {
         | TaskOrchestrationPolicy
         | TasksPolicy
         | SubagentsPolicy
+        | WorkflowsPolicy
         | ThreadsPolicy
         | PioneerCliRuntimeInstructions => Some("Tools and capabilities"),
         Dynamic(id) if id.as_str() == crate::section::FILESYSTEM_CAPABILITY_RUNTIME_SECTION_ID => {

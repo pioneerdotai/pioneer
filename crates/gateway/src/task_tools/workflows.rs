@@ -1,0 +1,509 @@
+//! Adapter for existing Gateway Task admission, capabilities and timeline.
+//! Graph parsing, commands, recovery and dispatch live in pioneer-workflows.
+use super::*;
+use crate::authorization::{ExecutionAuthorizationContext, ResourceAction};
+use crate::message::agent_action_tools as agent;
+use anyhow::{Context, ensure};
+use pioneer_crud::WorkflowScope;
+use pioneer_workflows::{Binding, Host, Origin, task::Ticket};
+
+pub(crate) fn action(name: &str) -> ResourceAction {
+    match name {
+        "workflow_create" | "workflow_run" | "workflow_update" => ResourceAction::TaskCreate,
+        "workflow_run_cancel" => ResourceAction::TaskCancel,
+        "workflow_run_pause" | "workflow_run_resume" => ResourceAction::TaskScheduleManage,
+        _ => ResourceAction::TaskRead,
+    }
+}
+pub(crate) fn visible(name: &str, caps: &BTreeSet<AgentToolCapability>) -> bool {
+    use AgentToolCapability::*;
+    match action(name) {
+        ResourceAction::TaskCreate => caps.contains(&TaskCreate) && caps.contains(&TaskSchedule),
+        ResourceAction::TaskRead => caps.contains(&ResultRead),
+        _ => caps.contains(&TaskControl),
+    }
+}
+
+pub(super) fn bundle(
+    processor: &Arc<MessageProcessor>,
+    ctx: &TaskTurnContext,
+    auth: &TaskToolAuthorizationScope,
+    caps: Option<&BTreeSet<AgentToolCapability>>,
+    can_create: bool,
+) -> ToolExtensionBundle {
+    let mut bundle = ToolExtensionBundle::default();
+    let Some(caps) = caps else { return bundle };
+    bundle.specs = pioneer_workflows::specs()
+        .into_iter()
+        .filter(|spec| {
+            let name = &spec.spec.name;
+            let permission = action(name);
+            auth.granted_actions.contains(&permission)
+                && visible(name, caps)
+                && (permission != ResourceAction::TaskCreate
+                    || (can_create
+                        && auth
+                            .granted_actions
+                            .contains(&ResourceAction::TaskScheduleManage)))
+        })
+        .collect();
+    let service = pioneer_workflows::WorkflowService {
+        allowed: bundle.specs.iter().map(|s| s.spec.name.clone()).collect(),
+        store: processor.crud_store.clone(),
+        origin: Origin {
+            thread: ctx.thread_id.clone(),
+            turn: Some(ctx.turn_id.clone()),
+        },
+        host: Arc::new(Adapter {
+            processor: Arc::downgrade(processor),
+            foreground: Some(processor.clone()),
+            workspace: ctx.workspace_id.clone(),
+        }),
+    };
+    let handler = Arc::new(pioneer_workflows::Handler(service));
+    for spec in &bundle.specs {
+        bundle
+            .handlers
+            .push((spec.spec.name.clone(), handler.clone()));
+    }
+    bundle
+}
+
+pub(crate) struct Adapter {
+    processor: std::sync::Weak<MessageProcessor>,
+    foreground: Option<Arc<MessageProcessor>>,
+    workspace: String,
+}
+impl Adapter {
+    pub(crate) fn background(processor: std::sync::Weak<MessageProcessor>) -> Self {
+        Self {
+            processor,
+            foreground: None,
+            workspace: String::new(),
+        }
+    }
+    fn foreground(&self) -> anyhow::Result<&Arc<MessageProcessor>> {
+        self.foreground.as_ref().context("missing workflow turn")
+    }
+    fn background_processor(&self) -> anyhow::Result<Arc<MessageProcessor>> {
+        let p = self.processor.upgrade().context("gateway stopped")?;
+        Ok(Arc::new(p.scoped_with_crud_store(Arc::new(
+            p.crud_store.with_maintenance_access(),
+        ))))
+    }
+    fn context(&self, origin: &Origin) -> anyhow::Result<TaskTurnContext> {
+        Ok(TaskTurnContext {
+            workspace_id: self.workspace.clone(),
+            thread_id: origin.thread.clone(),
+            turn_id: origin.turn.clone().context("missing workflow turn")?,
+        })
+    }
+    async fn admit(
+        &self,
+        scope: &WorkflowScope,
+        ticket: &Ticket,
+    ) -> anyhow::Result<pioneer_tasks::TaskExecutionAdmissionSeed> {
+        let context = ExecutionAuthorizationContext::from_persisted_json(&ticket.admission)?;
+        ensure!(
+            context.root_thread_id() == scope.root
+                && context.workspace_id() == scope.workspace
+                && context.initiating_principal_id().as_str() == scope.owner,
+            "binding_changed"
+        );
+        let (execution_resources, task_resources) = context.admitted_resource_budgets()?;
+        let seed = pioneer_tasks::TaskExecutionAdmissionSeed {
+            workspace_id: scope.workspace.clone(),
+            root_thread_id: scope.root.clone(),
+            initiating_principal_id: scope.owner.clone(),
+            authorization_context_json: ticket.admission.clone(),
+            role_key: context.role_key().into(),
+            policy_fingerprint: context.policy_fingerprint().into(),
+            execution_resources,
+            task_resources,
+        };
+        let p = self.background_processor()?;
+        p.validate_task_execution_admission_seed(&seed).await?;
+        p.validate_workflow_schedule(&context).await?;
+        let current = agent::current_agent_identity_source_fence(
+            &p,
+            ticket.creator.agent_execution_id.as_str(),
+        )
+        .await?;
+        ensure!(
+            current.revision == ticket.source_revision
+                && current.fingerprint == ticket.source_fingerprint,
+            "binding_changed"
+        );
+        Ok(seed)
+    }
+}
+
+#[async_trait]
+impl Host for Adapter {
+    async fn authorize(&self, origin: &Origin, operation: &str) -> anyhow::Result<WorkflowScope> {
+        let p = self.foreground()?;
+        let ctx = self.context(origin)?;
+        let authority = resolve_task_tool_action_scope(p, &ctx, action(operation)).await?;
+        let binding = p
+            .agent_action_binding(&ctx.turn_id)
+            .await
+            .context("access_denied")?;
+        ensure!(visible(operation, &binding.capabilities), "access_denied");
+        authority
+            .authorize_root_action(&p.crud_store, action(operation))
+            .await?;
+        Ok(WorkflowScope {
+            workspace: authority.workspace_id,
+            root: authority.root_thread_id,
+            owner: authority.principal.principal_id.to_string(),
+        })
+    }
+
+    async fn authorize_binding(
+        &self,
+        origin: &Origin,
+        binding: &Binding,
+        operation: &str,
+    ) -> anyhow::Result<()> {
+        let p = self.foreground()?;
+        let action = action(operation);
+        resolve_task_tool_action_scope(p, &self.context(origin)?, action)
+            .await?
+            .authorize_task(&p.crud_store, &binding.task, action)
+            .await?;
+        Ok(())
+    }
+
+    async fn artifact(&self, origin: &Origin, id: &str, version: &str) -> anyhow::Result<Vec<u8>> {
+        let action = ResourceAction::ArtifactRead;
+        let p = self.foreground()?;
+        let current = p
+            .revalidate_tool_execution_authorization(
+                &self.workspace,
+                &origin.thread,
+                origin.turn.as_deref().context("missing workflow turn")?,
+                None,
+                action,
+            )
+            .await?;
+        let gate = crate::authorization::AuthorizationService::new().authorize_action(
+            current.principal().kind,
+            current.principal().role_key.as_ref(),
+            action,
+        );
+        let proof = crate::authorization::AuthorizationResolver::new(p.crud_store.as_ref().clone())
+            .authorize_artifact(
+                current.principal(),
+                &gate,
+                action,
+                id,
+                Some(&self.workspace),
+                Some(current.authorization().thread_id()),
+            )
+            .await?;
+        ensure!(
+            matches!(proof, crate::authorization::ProofResolution::Authorized(_)),
+            "access_denied"
+        );
+        let result = p
+            .artifact_service
+            .read_bounded_artifact(
+                pioneer_artifacts::ArtifactBoundedReadRequest {
+                    workspace_id: self.workspace.clone(),
+                    artifact_id: id.into(),
+                    version_id: Some(version.into()),
+                    projection_kind: None,
+                    offset: None,
+                    max_bytes: None,
+                },
+                pioneer_workflows::MAX_DEFINITION as u64,
+            )
+            .await?;
+        ensure!(
+            !result.truncated && result.total_size_bytes == result.bytes.len() as u64,
+            "definition_too_large"
+        );
+        Ok(result.bytes)
+    }
+
+    async fn prepare(
+        &self,
+        origin: &Origin,
+        role: &str,
+        step: &str,
+        schema: JsonValue,
+        nonce: &str,
+    ) -> anyhow::Result<(JsonValue, Option<pioneer_crud::AgentCommitInput>)> {
+        let p = self.foreground()?;
+        let ctx = self.context(origin)?;
+        let auth = resolve_task_tool_action_scope(p, &ctx, ResourceAction::TaskCreate).await?;
+        auth.authorize_root_action(&p.crud_store, ResourceAction::TaskCreate)
+            .await?;
+        let turn = pioneer_agent::TurnToolContext {
+            workspace_id: ctx.workspace_id.clone(),
+            thread_id: ctx.thread_id.clone(),
+            turn_id: ctx.turn_id.clone(),
+        };
+        let handler = TaskToolHandler {
+            processor: p.clone(),
+            context: ctx,
+            mutation_cache: Default::default(),
+            cli_replay: false,
+        };
+        let input =
+            pioneer_workflows::task::template(role, step, &schema, nonce, now_timestamp_secs())?;
+        let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&input)?));
+        let mut params = handler
+            .create_params(serde_json::from_value(input)?, &auth)
+            .await?;
+
+        let (selection, selected) =
+            agent::resolve_tool_launch(p, &turn, Default::default(), nonce).await?;
+        let mut launch = selection.clone().into_server_selection();
+        let binding = p
+            .agent_action_binding(&turn.turn_id)
+            .await
+            .context("access_denied")?;
+        ensure!(
+            visible("workflow_run", &binding.capabilities),
+            "access_denied"
+        );
+        let execution = binding.adapter.lock().await.execution_id().to_string();
+        let fence = agent::current_agent_identity_source_fence(p, &execution).await?;
+        let (identity, profile, grant, creator, creator_root, commit) = {
+            let mut adapter = binding.adapter.lock().await;
+            let options = adapter.install_selected_launch_profiles(vec![selected]);
+            if params.parent_task_id.is_some() {
+                adapter
+                    .require_source_actions([ResourceAction::ChildTaskCreate])
+                    .map_err(agent::adapter_tool_error)?
+            }
+            let (identity, profile) = if matches!(
+                launch.agent,
+                pioneer_protocol::AgentIdentitySelection::ServerDerivedEphemeral { .. }
+            ) {
+                adapter.resolve_ephemeral_task_launch(&launch, nonce)
+            } else {
+                adapter.resolve_task_launch(&launch)
+            }
+            .map_err(agent::adapter_tool_error)?;
+            let args = serde_json::to_value(AgentScheduleTaskToolInput {
+                target_option_id: adapter.current_target_option_id(),
+                task_template_id: fingerprint,
+                schedule_option_id: "server-trigger:ScheduledAt".into(),
+                launch: selection,
+            })?;
+            let intent = adapter
+                .intent_from_model_call(
+                    nonce,
+                    AgentModelToolName::ScheduleTask,
+                    args,
+                    Some(&options),
+                )
+                .map_err(agent::adapter_tool_error)?
+                .context("access_denied")?;
+            let prepared = adapter
+                .prepare(&intent)
+                .map_err(agent::adapter_tool_error)?;
+            let grant = adapter
+                .task_authorization_grant_seed(&prepared, &identity, &profile)
+                .map_err(agent::adapter_tool_error)?;
+            let mut plan = adapter
+                .prepare_commit(
+                    &prepared,
+                    None,
+                    adapter.policy_fingerprint(),
+                    adapter.current_policy_generation(),
+                )
+                .map_err(agent::adapter_tool_error)?;
+            agent::apply_current_identity_source_fence(&mut plan, &fence);
+            (
+                identity,
+                profile,
+                grant,
+                adapter.presentation_snapshot(),
+                adapter.work_graph_root_execution_id().to_string(),
+                plan.input,
+            )
+        };
+        agent::validate_new_launch_model(
+            p,
+            &turn,
+            &profile,
+            launch.execution.reasoning.as_ref(),
+            &p.load_turn_execution_authorization_context(&turn.turn_id)
+                .await?,
+            true,
+        )
+        .await?;
+        let mut context = pioneer_tasks::TaskCreateContext {
+            resolved_launch_profile: Some(profile.clone()),
+            ..Default::default()
+        };
+        crate::compaction::native_budget::freeze_task_context(
+            p,
+            &self.workspace,
+            Some(turn.turn_id.as_str()),
+            true,
+            &mut context,
+        )
+        .await?;
+        let codex_model_options = agent::inherited_codex_model_options(p, &turn, &profile).await?;
+        let capabilities = handler.merged_immediate_task_capabilities(&launch).await?;
+        agent::pin_immediate_task_capabilities(&mut launch, &capabilities.0)?;
+        if capabilities.1.iter().any(|cap| {
+            matches!(
+                cap.kind,
+                pioneer_protocol::TurnCapabilityKind::Plugin { .. }
+                    | pioneer_protocol::TurnCapabilityKind::App { .. }
+            )
+        }) {
+            launch.execution.selected_capabilities = capabilities.1;
+        }
+        params.launch = Some(launch);
+        let spec = params.agent_spec.as_mut().context("missing agent spec")?;
+        spec.model = Some(profile.model_id.clone());
+        spec.model_provider = Some(profile.provider_id.clone());
+        let seed = auth
+            .authorize_execution_intent(p, &params, Some(&profile))
+            .await?
+            .context("access_denied")?;
+        p.validate_task_execution_admission_seed(&seed).await?;
+        p.validate_workflow_schedule(&ExecutionAuthorizationContext::from_persisted_json(
+            &seed.authorization_context_json,
+        )?)
+        .await?;
+        let grant = pioneer_protocol::TaskDerivedChildLaunchGrant::ResolvedTaskLaunch {
+            native_context: context.native_context,
+            native_summary: context.native_summary,
+            codex_model_options,
+            identity,
+            profile,
+            role_key: grant.role_key,
+            agent_policy_generation: grant.policy_generation,
+            allowed_actions: grant.allowed_actions,
+            agent_authorization_fingerprint: grant.fingerprint,
+            child_launch_grant: grant.child_launch_grant,
+        };
+        Ok((
+            serde_json::to_value(Ticket {
+                params,
+                creator,
+                creator_root,
+                grant,
+                admission: seed.authorization_context_json,
+                source_revision: fence.revision,
+                source_fingerprint: fence.fingerprint,
+            })?,
+            Some(commit),
+        ))
+    }
+
+    async fn launch(
+        &self,
+        scope: &WorkflowScope,
+        value: &JsonValue,
+        prompt: &str,
+    ) -> anyhow::Result<Binding> {
+        let ticket: Ticket =
+            serde_json::from_value(value.clone()).map_err(|_| pioneer_workflows::LaunchDenied)?;
+        let seed = self
+            .admit(scope, &ticket)
+            .await
+            .map_err(|_| pioneer_workflows::LaunchDenied)?;
+        ticket
+            .start(
+                &self
+                    .background_processor()?
+                    .task_runtime
+                    .maintenance_service(),
+                scope,
+                seed,
+                prompt,
+                now_timestamp_secs(),
+            )
+            .await
+    }
+
+    async fn cancel(&self, scope: &WorkflowScope, binding: &Binding) -> anyhow::Result<()> {
+        let ctx = pioneer_tasks::TaskMutationContext::user(scope.owner.clone());
+        self.background_processor()?
+            .task_runtime
+            .maintenance_service()
+            .cancel_task(
+                ctx,
+                TaskCancelParams {
+                    task_id: binding.task.clone(),
+                    reason: Some("workflow_cancelled".into()),
+                    scope: TaskCancelScope::AttachedSubtree,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn publish(
+        &self,
+        origin: &Origin,
+        workspace: &str,
+        id: &str,
+        card: JsonValue,
+        _initial: bool,
+    ) -> anyhow::Result<()> {
+        // A direct client has no agent turn to anchor a card to.
+        let Some(turn) = origin.turn.as_deref() else {
+            return Ok(());
+        };
+        self.background_processor()?
+            .publish_workflow_card(&origin.thread, turn, workspace, id, card)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_schedule_requires_both_creation_and_scheduling() {
+        use AgentToolCapability::*;
+        let mut caps = BTreeSet::from([ResultRead, TaskCreate]);
+        assert!(visible("workflow_run_result", &caps));
+        assert!(!visible("workflow_run", &caps));
+        assert!(!visible("workflow_run_cancel", &caps));
+        caps.insert(TaskSchedule);
+        assert!(visible("workflow_run", &caps));
+        caps.insert(TaskControl);
+        assert!(visible("workflow_run_pause", &caps));
+        assert!(visible("workflow_run_cancel", &caps));
+    }
+
+    #[test]
+    fn workflow_step_is_a_normal_one_shot_task_with_inherited_policies() {
+        let input = pioneer_workflows::task::template(
+            "reviewer",
+            "risk",
+            &serde_json::json!({"type":"object"}),
+            "abc",
+            123,
+        )
+        .unwrap();
+        let input: TaskCreateToolInput = serde_json::from_value(input).unwrap();
+        assert!(matches!(
+            input.trigger,
+            Some(TaskTriggerToolInput::ScheduledAt {
+                scheduled_at: 123,
+                ..
+            })
+        ));
+        assert!(!input.background);
+        assert!(
+            input.launch.is_none() && input.context_policy.is_none() && input.tool_policy.is_none()
+        );
+        assert!(input.result_contract.unwrap().required);
+        assert!(matches!(
+            input.delivery_policy.unwrap().mode,
+            pioneer_protocol::TaskDeliveryMode::None
+        ));
+    }
+}

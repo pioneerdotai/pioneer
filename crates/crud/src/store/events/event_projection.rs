@@ -233,9 +233,21 @@ impl CrudStore {
             .await?
             {
                 if allow_deferred_cli_mcp_projection {
-                    // The canonical fact and its existing projection claim are
-                    // durable. The ordinary replay lane will apply it after its
-                    // predecessor; never discard a confirmed MCP result here.
+                    // No projector owns this result after we commit. Release our
+                    // exact claim now so replay can take it as soon as its
+                    // predecessor advances the watermark, without waiting for
+                    // crash recovery. Keep acceptance and handoff atomic.
+                    anyhow::ensure!(
+                        event_projection::release_claim_as_pending(
+                            transaction,
+                            &appended_event.id,
+                            &claim_token,
+                            created_at,
+                            created_at,
+                        )
+                        .await?,
+                        "deferred CLI MCP projection lost its claim"
+                    );
                     return Ok(true);
                 }
                 anyhow::bail!(

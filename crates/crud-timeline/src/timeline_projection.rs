@@ -56,6 +56,7 @@ pub enum WorkItemClassification {
     AgentCommentary,
     Reasoning,
     Task,
+    Workflow,
     CommandExecution,
     FileChange,
     WebSearch,
@@ -86,6 +87,7 @@ impl WorkItemClassification {
             Self::AgentCommentary => "agent_commentary",
             Self::Reasoning => "reasoning",
             Self::Task => "task",
+            Self::Workflow => "workflow",
             Self::CommandExecution => "command_execution",
             Self::FileChange => "file_change",
             Self::WebSearch => "web_search",
@@ -496,7 +498,7 @@ fn classify_system_event(
     details: Option<&JsonValue>,
     status: &'static str,
 ) -> TurnItemProjectionClassification {
-    let status = match pioneer_protocol::context_compaction_status(code, details) {
+    let status = match pioneer_protocol::system_event_lifecycle_status(code, details) {
         Some(pioneer_protocol::TurnWorkItemStatus::Running) => WORK_ITEM_STATUS_RUNNING,
         Some(pioneer_protocol::TurnWorkItemStatus::Completed) => WORK_ITEM_STATUS_COMPLETED,
         Some(pioneer_protocol::TurnWorkItemStatus::Failed) => WORK_ITEM_STATUS_FAILED,
@@ -523,6 +525,9 @@ fn classify_system_event(
     }
 
     match code {
+        Some("workflow_created" | "workflow_run") => {
+            visible_work(item_id, item_type, WorkItemClassification::Workflow, status)
+        }
         Some("agent_thread_status_changed") => hidden_work(
             item_id,
             item_type,
@@ -911,6 +916,19 @@ mod tests {
             classified.classification,
             WorkItemClassification::InternalTokenUsage
         );
+    }
+
+    #[test]
+    fn workflow_run_cards_use_the_current_status() {
+        let row = turn_item_row(
+            "system_event",
+            Some("completed"),
+            r#"{"type":"systemEvent","id":"wf","level":"info","message":"Review","code":"workflow_run","details":{"status":"running"}}"#,
+        );
+        let classified = classify_turn_item_row(&row);
+        assert_eq!(classified.visibility, ProjectionVisibility::Visible);
+        assert_eq!(classified.classification, WorkItemClassification::Workflow);
+        assert_eq!(classified.status, WORK_ITEM_STATUS_RUNNING);
     }
 
     #[test]

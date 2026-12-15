@@ -5612,7 +5612,35 @@ pub fn context_compaction_status(
     })
 }
 
+/// A workflow can outlive its creating turn. Use the card payload for both
+/// live notifications and persisted timeline projections.
+pub fn system_event_lifecycle_status(
+    code: Option<&str>,
+    details: Option<&serde_json::Value>,
+) -> Option<crate::TurnWorkItemStatus> {
+    use crate::TurnWorkItemStatus::*;
+    match code {
+        Some("workflow_created") => Some(Completed),
+        Some("workflow_run") => Some(match details?.get("status")?.as_str()? {
+            "queued" | "running" | "pausing" | "cancelling" => Running,
+            "paused" | "blocked" => Blocked,
+            "succeeded" => Completed,
+            "failed" | "timed_out" => Failed,
+            "cancelled" => Cancelled,
+            _ => return None,
+        }),
+        _ => context_compaction_status(code, details),
+    }
+}
+
 impl TurnItem {
+    pub fn system_event_lifecycle_status(&self) -> Option<crate::TurnWorkItemStatus> {
+        let Self::SystemEvent { code, details, .. } = self else {
+            return None;
+        };
+        system_event_lifecycle_status(code.as_deref(), details.as_ref())
+    }
+
     /// Compaction lifecycle is independent of severity and the parent Turn status.
     pub fn context_compaction_status(&self) -> Option<crate::TurnWorkItemStatus> {
         let Self::SystemEvent { code, details, .. } = self else {

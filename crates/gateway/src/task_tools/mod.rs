@@ -42,6 +42,8 @@ use std::sync::{Arc, Weak};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
+pub(crate) mod workflows;
+
 const TASK_CREATE_TOOL: &str = "task_create";
 const TASK_WAIT_TOOL: &str = "task_wait";
 const TASK_ACCEPT_TOOL: &str = "task_accept";
@@ -215,8 +217,19 @@ impl GatewayTaskToolProvider {
             bundle.specs.push(configured);
             bundle.handlers.push((name, handler.clone()));
         }
+        let workflows = workflows::bundle(
+            &handler.processor,
+            &handler.context,
+            &authorization,
+            agent_capabilities.as_ref(),
+            can_create,
+        );
+        let mut bundles = vec![bundle];
+        if !workflows.specs.is_empty() {
+            bundles.push(workflows);
+        }
         Ok(TaskToolMaterialization {
-            bundles: vec![bundle],
+            bundles,
             diagnostics: Vec::new(),
         })
     }

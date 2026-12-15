@@ -53,6 +53,21 @@ pub const TASK_DOMAIN_TOOL_NAMES: &[&str] = &[
     "task_pause",
     "task_resume",
 ];
+pub const WORKFLOW_DOMAIN_TOOL_NAMES: &[&str] = &[
+    "workflow_catalog",
+    "workflow_validate",
+    "workflow_create",
+    "workflow_list",
+    "workflow_get",
+    "workflow_update",
+    "workflow_run",
+    "workflow_run_get",
+    "workflow_run_wait",
+    "workflow_run_result",
+    "workflow_run_pause",
+    "workflow_run_resume",
+    "workflow_run_cancel",
+];
 pub const ARTIFACT_DOMAIN_TOOL_NAMES: &[&str] =
     &["artifact_prepare", "artifact_register", "artifact_read"];
 pub const THREADS_DOMAIN_TOOL_NAMES: &[&str] = &[
@@ -74,15 +89,17 @@ pub const REQUEST_TOOLS_DOMAIN_VALUES: &[&str] = &[
     BuiltinToolDomain::Threads.as_str(),
     BuiltinToolDomain::Memory.as_str(),
     BuiltinToolDomain::Task.as_str(),
+    BuiltinToolDomain::Workflow.as_str(),
     BuiltinToolDomain::Artifact.as_str(),
     BuiltinToolDomain::ComputerUse.as_str(),
 ];
 
 // Domain membership can overlap; tool registration still uses each name once.
-pub const BUILTIN_TOOL_DOMAIN_MAP: [(BuiltinToolDomain, &'static [&'static str]); 5] = [
+pub const BUILTIN_TOOL_DOMAIN_MAP: [(BuiltinToolDomain, &'static [&'static str]); 6] = [
     (BuiltinToolDomain::Threads, THREADS_DOMAIN_TOOL_NAMES),
     (BuiltinToolDomain::Memory, MEMORY_DOMAIN_TOOL_NAMES),
     (BuiltinToolDomain::Task, TASK_DOMAIN_TOOL_NAMES),
+    (BuiltinToolDomain::Workflow, WORKFLOW_DOMAIN_TOOL_NAMES),
     (BuiltinToolDomain::Artifact, ARTIFACT_DOMAIN_TOOL_NAMES),
     (
         BuiltinToolDomain::ComputerUse,
@@ -96,15 +113,17 @@ pub enum BuiltinToolDomain {
     Threads,
     Memory,
     Task,
+    Workflow,
     Artifact,
     ComputerUse,
 }
 
 impl BuiltinToolDomain {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Threads,
         Self::Memory,
         Self::Task,
+        Self::Workflow,
         Self::Artifact,
         Self::ComputerUse,
     ];
@@ -114,6 +133,7 @@ impl BuiltinToolDomain {
             Self::Threads => "threads",
             Self::Memory => "memory",
             Self::Task => "task",
+            Self::Workflow => "workflow",
             Self::Artifact => "artifact",
             Self::ComputerUse => "computer_use",
         }
@@ -124,6 +144,7 @@ impl BuiltinToolDomain {
             Self::Threads => THREADS_DOMAIN_TOOL_NAMES,
             Self::Memory => MEMORY_DOMAIN_TOOL_NAMES,
             Self::Task => TASK_DOMAIN_TOOL_NAMES,
+            Self::Workflow => WORKFLOW_DOMAIN_TOOL_NAMES,
             Self::Artifact => ARTIFACT_DOMAIN_TOOL_NAMES,
             Self::ComputerUse => COMPUTER_USE_DOMAIN_TOOL_NAMES,
         }
@@ -134,6 +155,7 @@ impl BuiltinToolDomain {
             "threads" => Some(Self::Threads),
             "memory" => Some(Self::Memory),
             "task" => Some(Self::Task),
+            "workflow" => Some(Self::Workflow),
             "artifact" => Some(Self::Artifact),
             "computer_use" => Some(Self::ComputerUse),
             _ => None,

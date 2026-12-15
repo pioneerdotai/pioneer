@@ -71,7 +71,7 @@ mod tests {
         for computer_use_available in [false, true] {
             let catalog = render_request_tools_hidden_domain_catalog_prompt(computer_use_available);
             assert!(catalog.contains("Call request_tools to open a domain."));
-            for domain in ["threads", "memory", "task", "artifact"] {
+            for domain in ["threads", "memory", "task", "workflow", "artifact"] {
                 assert!(catalog.contains(&format!("- {domain}: ")));
             }
             let cua_available =

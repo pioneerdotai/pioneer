@@ -47,3 +47,9 @@ skill_id = "OrCh6mTk4Xq8Vp2Nz7LsQ"
 owner = "pioneer"
 slug = "orchestrator"
 resource_path = "pioneer/orchestrator"
+
+[[skills]]
+skill_id = "kcprPhkEf6KnCKygNQGBS"
+owner = "pioneer"
+slug = "workflows"
+resource_path = "pioneer/workflows"

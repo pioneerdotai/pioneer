@@ -1,0 +1,152 @@
+//! Shared request contract for every authenticated client.
+use serde_json::{Value, json};
+
+pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str) {
+    match name {
+        "workflow_catalog" => (
+            "Discover workflow roles and mappings. Use kind=schema for the JSON schema or kind=example for a runnable graph.",
+            "",
+            "kind query ids cursor",
+        ),
+        "workflow_validate" => (
+            "Validate without saving. Returns the draft hash, structured issues and resolved field connections. Provide definition or immutable definitionRef.",
+            "formatVersion",
+            "definition definitionRef inputData",
+        ),
+        "workflow_create" => (
+            "Save a reusable graph. Supply definition or definitionRef and optionally start.inputData to start atomically.",
+            "formatVersion requestId",
+            "definition definitionRef start",
+        ),
+        "workflow_get" => (
+            "Read a saved graph, field connections, resource issues, summary or revision history.",
+            "workflowId",
+            "revision view cursor",
+        ),
+        "workflow_list" => (
+            "List accessible workflows, or runs for one workflow.",
+            "",
+            "workflowId status cursor",
+        ),
+        "workflow_update" => (
+            "Publish a complete new definition with its formatVersion, or set archived. Current runs keep their revisions.",
+            "workflowId expectedRevision requestId",
+            "formatVersion definition definitionRef archived",
+        ),
+        "workflow_run" => (
+            "Start a fresh run of a pinned workflow revision.",
+            "workflowId revision inputData requestId",
+            "",
+        ),
+        "workflow_run_get" => (
+            "Read status, progress and available actions. Use view=steps for execution outcomes and checkpoints or view=events for recent changes.",
+            "runId",
+            "view afterSequence cursor",
+        ),
+        "workflow_run_wait" => (
+            "Wait for progress after a sequence, up to 30 seconds. A timeout leaves the run active.",
+            "runId afterSequence",
+            "timeoutMs",
+        ),
+        "workflow_run_result" => (
+            "Read the run result or one completed step. Concatenate paged jsonChunk values before decoding.",
+            "runId",
+            "stepPath cursor",
+        ),
+        "workflow_run_pause" => (
+            "Stop before dispatching the next step. Already accepted work can finish.",
+            "runId requestId",
+            "",
+        ),
+        "workflow_run_resume" => ("Continue a paused workflow run.", "runId requestId", ""),
+        "workflow_run_cancel" => (
+            "Cancel one run and ask Tasks to cancel its active step. External effects are not rolled back.",
+            "runId requestId",
+            "reason",
+        ),
+        _ => unreachable!("unregistered workflow tool"),
+    }
+}
+pub(crate) fn schema(name: &str) -> Value {
+    let (_, required, optional) = operation(name);
+    let mut fields = json!({});
+    for key in required
+        .split_whitespace()
+        .chain(optional.split_whitespace())
+    {
+        fields[key] = match key {
+            "archived" => json!({"type":"boolean"}),
+            "formatVersion" => json!({"type":"integer","enum":[1]}),
+            "expectedRevision" | "revision" => json!({"type":"integer","minimum":1}),
+            "afterSequence" | "timeoutMs" => json!({"type":"integer","minimum":0}),
+            "definition" => {
+                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of agent/mapping steps. See workflow_catalog."})
+            }
+            "definitionRef" => {
+                json!({"type":"object","properties":{"artifactId":{"type":"string"},"versionId":{"type":"string"}},"required":["artifactId","versionId"],"additionalProperties":false})
+            }
+            "inputData" => json!({"type":"object"}),
+            "start" => {
+                json!({"type":"object","properties":{"inputData":{"type":"object"}},"required":["inputData"],"additionalProperties":false})
+            }
+            "ids" => json!({"type":"array","items":{"type":"string"}}),
+            "requestId" => {
+                json!({"type":"string","description":"Unique per logical command. Reuse only for an identical retry."})
+            }
+            _ => json!({"type":"string"}),
+        };
+    }
+    json!({"type":"object","properties":fields,"required":required.split_whitespace().collect::<Vec<_>>(),"additionalProperties":false})
+}
+
+#[derive(Debug)]
+pub(crate) struct InvalidArguments(pub String);
+impl std::fmt::Display for InvalidArguments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for InvalidArguments {}
+
+pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
+    let invalid = |message: &str| InvalidArguments(message.into());
+    let shape = schema(name);
+    let args = args.as_object().ok_or_else(|| invalid("expected object"))?;
+
+    for (k, v) in args {
+        let accepted = match shape["properties"][k]["type"].as_str() {
+            Some("object") => v.is_object(),
+            Some("integer") => v
+                .as_i64()
+                .is_some_and(|n| n >= shape["properties"][k]["minimum"].as_i64().unwrap_or(0)),
+            Some("array") => v
+                .as_array()
+                .is_some_and(|a| a.len() <= 32 && a.iter().all(Value::is_string)),
+            Some("boolean") => v.is_boolean(),
+            Some("string") => v.is_string(),
+            _ => false,
+        };
+        if !accepted {
+            return Err(InvalidArguments(format!("invalid parameter {k}")));
+        }
+    }
+    for key in operation(name).1.split_whitespace() {
+        if args.get(key).is_none() {
+            return Err(InvalidArguments(format!("missing {key}")));
+        }
+    }
+    if let Some(start) = args.get("start")
+        && (start.as_object().map(|o| o.len()) != Some(1) || !start["inputData"].is_object())
+    {
+        return Err(invalid("start requires inputData"));
+    }
+    if let Some(reference) = args.get("definitionRef")
+        && (reference.as_object().map(|o| o.len()) != Some(2)
+            || !reference["artifactId"].is_string()
+            || !reference["versionId"].is_string())
+    {
+        return Err(invalid("definitionRef requires artifactId and versionId"));
+    }
+
+    Ok(())
+}

@@ -113,6 +113,21 @@ fn build_tasks_policy_section(cli: bool) -> PromptSection {
     }
 }
 
+fn build_workflows_policy_section(cli: bool) -> PromptSection {
+    PromptSection {
+        id: PromptSectionId::WorkflowsPolicy,
+        stability: PromptStability::Dynamic,
+        title: content::SECTION_TITLE_WORKFLOWS_POLICY.to_owned(),
+        content: if cli {
+            content::CLI_WORKFLOWS_POLICY_PROMPT
+        } else {
+            content::WORKFLOWS_POLICY_PROMPT
+        }
+        .to_owned(),
+        sources: Vec::new(),
+    }
+}
+
 fn build_threads_policy_section(cli: bool) -> PromptSection {
     PromptSection {
         id: PromptSectionId::ThreadsPolicy,
@@ -695,6 +710,9 @@ pub fn compile_prompt(input: PromptCompileInput) -> anyhow::Result<CompiledPromp
         sections.push(build_tasks_policy_section(
             profile == PromptProfile::CliRuntime,
         ));
+        sections.push(build_workflows_policy_section(
+            profile == PromptProfile::CliRuntime,
+        ));
     }
 
     if input.include_threads_policy {
@@ -949,6 +967,7 @@ mod tests {
                 FILESYSTEM_CAPABILITY_RUNTIME_SECTION_ID,
                 "tasks_policy",
                 "subagents_policy",
+                "workflows_policy",
                 "threads_policy",
                 "memory_recall",
                 "artifact_output_contract",
@@ -1024,6 +1043,7 @@ mod tests {
         for absent in [
             PromptSectionId::TasksPolicy,
             PromptSectionId::SubagentsPolicy,
+            PromptSectionId::WorkflowsPolicy,
             PromptSectionId::ThreadsPolicy,
             PromptSectionId::HtmlPolicy,
         ] {
@@ -1148,6 +1168,16 @@ mod tests {
         );
         assert!(compiled.dynamic_system_text.contains("### Subagents"));
         assert!(compiled.dynamic_system_text.contains("### Tasks"));
+        assert!(
+            compiled
+                .dynamic_system_text
+                .contains("`pioneer/workflows` guide in Internal Skill References")
+        );
+        assert!(
+            !compiled
+                .dynamic_system_text
+                .contains("pioneer-system-workflows")
+        );
         assert!(
             compiled
                 .dynamic_system_text

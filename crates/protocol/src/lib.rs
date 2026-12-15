@@ -584,7 +584,7 @@ pub use turn::{
     mcp_server_capability_key, mcp_tool_capability_key, normalize_metadata_reasoning_effort,
     package_capability, plugin_capability_key, reasoning_effort_comparison_key,
     resolve_turn_permission_profile, skill_capability_key, skill_pack_capability_key,
-    validate_turn_execution_envelope, validate_turn_message_content,
+    system_event_lifecycle_status, validate_turn_execution_envelope, validate_turn_message_content,
 };
 pub use turn_permissions::{
     compile_turn_permission_profile, composer_turn_permission_profile_snapshot,

@@ -48,6 +48,7 @@ pioneer-plugins.workspace = true
 pioneer-postgres-pools.workspace = true
 pioneer-postgres.workspace = true
 pioneer-tasks.workspace = true
+pioneer-workflows.workspace = true
 pioneer-tools.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

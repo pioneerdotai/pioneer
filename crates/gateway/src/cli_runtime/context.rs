@@ -592,7 +592,9 @@ pub(crate) fn cli_runtime_mcp_capabilities_input(
     }
     explicit_tools.sort();
     explicit_tools.dedup();
-    use crate::turn_mcp::native_tools::{NativeToolFamily, exact_definition, is_threads_operation};
+    use crate::turn_mcp::native_tools::{
+        NativeToolFamily, exact_definition, is_threads_operation, is_workflow_operation,
+    };
     Some(CliRuntimeSelectedCapabilitiesInput {
         native_threads_tools: projection
             .tools
@@ -608,6 +610,12 @@ pub(crate) fn cli_runtime_mcp_capabilities_input(
             .tools
             .iter()
             .filter(|tool| tool.server_installation_id == pioneer_tools::html::HTML_SERVER_ID)
+            .map(|tool| tool.canonical_callable_name.clone())
+            .collect(),
+        native_workflow_tools: projection
+            .tools
+            .iter()
+            .filter(|tool| is_workflow_operation(tool))
             .map(|tool| tool.canonical_callable_name.clone())
             .collect(),
         native_task_tools: projection

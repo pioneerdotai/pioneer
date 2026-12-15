@@ -219,6 +219,78 @@ impl RowPresentation {
                 None,
             ),
         };
+        if matches!(code.as_deref(), Some("workflow_run" | "workflow_created"))
+            && let Some(details) = details_value.as_ref()
+        {
+            let status = details["status"].as_str();
+            let label = match status {
+                Some("queued") => t!("timeline.task.status.queued"),
+                Some("running") => t!("timeline.task.status.running"),
+                Some("succeeded") => t!("timeline.task.status.completed"),
+                Some("failed") => t!("timeline.task.status.failed"),
+                Some("blocked") => t!("timeline.task.status.blocked"),
+                Some("cancelled") => t!("timeline.task.status.cancelled"),
+                Some("pausing") => t!("timeline.workflow.pausing"),
+                Some("paused") => t!("timeline.workflow.paused"),
+                Some("cancelling") => t!("timeline.workflow.cancelling"),
+                Some("timed_out") => t!("timeline.workflow.timed_out"),
+                _ if details["archived"] == true => t!("timeline.workflow.archived"),
+                _ => t!("timeline.workflow.created"),
+            };
+            let mut meta = format!("Workflow · v{}", details["revision"]);
+            if status.is_some() {
+                meta.push_str(&format!(" · {}/{}", details["completed"], details["total"]));
+                if let Some(step) = details["stepId"].as_str() {
+                    meta.push_str(&format!(" · {step}"));
+                }
+                if let Some(reason) = details["error"].as_str() {
+                    meta.push_str(&format!(" · {reason}"));
+                }
+            }
+            let tone = match status {
+                Some("failed" | "timed_out") => cx.theme().danger,
+                Some("blocked" | "paused") => cx.theme().warning,
+                _ => cx.theme().foreground,
+            };
+            let content =
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_center()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .px_3()
+                    .py_2()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div().text_sm().overflow_hidden().text_ellipsis().child(
+                                    details["title"].as_str().unwrap_or_default().to_owned(),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(meta),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_sm()
+                            .text_color(tone)
+                            .child(label.to_string()),
+                    )
+                    .into_any_element();
+            return self.render_item_row(top_spacing, is_last_row, content_width, content);
+        }
         let presentation = system_event_presentation(
             &level,
             message.as_str(),

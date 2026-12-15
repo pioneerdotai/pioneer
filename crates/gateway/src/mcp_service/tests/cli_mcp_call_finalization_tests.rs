@@ -902,6 +902,75 @@ mod cli_mcp_finalization {
     }
 
     #[tokio::test]
+    async fn confirmed_mcp_result_replays_as_soon_as_the_workflow_card_is_projected() {
+        pioneer_postgres_test::with_database(async |db| {
+            let h = Harness::new(db, Outcome::Success).await;
+            h.start("item", true).await;
+            let call = h.call(h.request("item"));
+            h.execution.entered.notified().await;
+            let store = &h.fixture.crud_store;
+            // Model a predecessor already accepted by a concurrent publisher.
+            // Its test claim lasts 60 seconds. No timer or real CLI is needed.
+            let now = chrono::Utc::now().timestamp();
+            store
+                .accept_turn_event_before_projection_for_test(
+                    pioneer_crud::CanonicalTurnEventPayload::ItemCompleted(
+                        pioneer_protocol::ItemCompletedNotification {
+                            workspace_id: h.fixture.workspace_id.clone(),
+                            thread_id: h.fixture.thread_id.clone(),
+                            turn_id: h.fixture.turn_id.clone(),
+                            item: TurnItem::SystemEvent {
+                                id: "workflow:run".into(),
+                                level: pioneer_protocol::SystemEventLevel::Info,
+                                message: "Queued".into(),
+                                code: Some("workflow_run".into()),
+                                details: Some(json!({"status": "queued", "sequence": 1})),
+                            },
+                        },
+                    ),
+                    now,
+                )
+                .await?;
+            h.execution.release.add_permits(1);
+            assert!(call.await.unwrap().get("result").is_some());
+            assert!(matches!(
+                h.item("item").await,
+                TurnItem::DynamicToolCall {
+                    status: ToolCallStatus::InProgress,
+                    ..
+                }
+            ));
+
+            let restored = CrudStore::new(store.database_connection());
+            let replay = restored
+                .replay_due_turn_event_projections(now + 61, 2)
+                .await?;
+            assert_eq!(
+                replay.projected, 2,
+                "the result must not keep a second lease"
+            );
+            assert!(matches!(
+                h.item("workflow:run").await,
+                TurnItem::SystemEvent { .. }
+            ));
+            assert!(matches!(
+                h.item("item").await,
+                TurnItem::DynamicToolCall {
+                    status: ToolCallStatus::Completed,
+                    success: Some(true),
+                    ..
+                }
+            ));
+            h.terminal().await;
+            assert_eq!(h.execution.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(h.completions().await, 2);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn deferred_result_fences_late_observations_but_replays_an_earlier_accepted_start() {
         for start_accepted_before_result in [false, true] {
             pioneer_postgres_test::with_database(async |db| {

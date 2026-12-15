@@ -1,0 +1,816 @@
+use super::*;
+use anyhow::{Context, bail, ensure};
+use pioneer_crud::{CrudStore, WORKFLOW_PAGE, WORKFLOW_SIGNAL};
+use std::sync::Arc;
+use std::time::Duration;
+
+fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    v[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 256)
+        .with_context(|| format!("invalid {key}"))
+}
+fn limit(v: &Value, key: &str, default: u64, max: u64) -> u64 {
+    v[key].as_u64().unwrap_or(default).min(max)
+}
+
+pub(crate) async fn load(store: &CrudStore, scope: &Scope, id: &str, kind: &str) -> Result<Record> {
+    Ok(store
+        .workflow_record(scope, id)
+        .await?
+        .filter(|r| r.kind == kind)
+        .context("not_found")?)
+}
+
+// Pin execution semantics independently of the document format.
+const COMPILER_VERSION: &str = "1";
+
+/// Keep the authoring document separate from the mutable head.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Revision {
+    format_version: u32,
+    compiler: String,
+    created_at: u64,
+    author: String,
+    digest: String,
+    document: String,
+}
+impl Revision {
+    fn encode(scope: &Scope, document: String) -> Result<String> {
+        Ok(serde_json::to_string(&Self {
+            format_version: 1,
+            compiler: COMPILER_VERSION.into(),
+            author: scope.owner.clone(),
+            created_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs(),
+            digest: hash(&[&document]),
+            document,
+        })?)
+    }
+    fn decode(row: &Record) -> Result<Self> {
+        let mut rev: Self = serde_json::from_str(&row.body)?;
+        ensure!(rev.digest == hash(&[&rev.document]), "revision_corrupt");
+        // Older snapshots prefixed the compiler version. Normalize the known
+        // version on read and preserve unknown identifiers for inspection.
+        if rev.compiler.strip_prefix('r') == Some(COMPILER_VERSION) {
+            rev.compiler = COMPILER_VERSION.into();
+        }
+        Ok(rev)
+    }
+
+    fn compile(&self) -> Result<Plan> {
+        ensure!(
+            self.format_version == 1 && self.compiler == COMPILER_VERSION,
+            Issue::new(
+                "unsupported_feature",
+                "formatVersion",
+                "This revision requires another compiler."
+            )
+        );
+        Plan::parse(serde_json::from_str(&self.document)?)
+    }
+
+    // Return the saved bytes as JSON even when the currently installed compiler
+    // cannot describe them. Never serialize an incomplete subset over a revision.
+    fn describe(&self, view: &mut Value, host: &dyn Host) -> Result<()> {
+        let raw: Value = serde_json::from_str(&self.document)?;
+        view["hash"] = json!(self.digest);
+        view["createdAt"] = json!(self.created_at);
+        view["author"] = json!(self.author);
+        view["compiler"] = json!(self.compiler);
+        view["formatVersion"] = json!(self.format_version);
+        view["title"] = json!(raw["description"].as_str().or_else(|| raw["id"].as_str()));
+        view["agentCount"] = Value::Null;
+        let mut issues = Vec::new();
+        match self.compile() {
+            Ok(plan) => {
+                issues = plan.resource_issues(host);
+                let mut summary = plan.summary();
+                view["dependencies"] = summary["dependencies"].take();
+                view["connections"] = summary["connections"].take();
+                view["agentCount"] = summary["agents"].take();
+                view["readOnly"] = json!(false);
+            }
+            Err(err) => {
+                issues.push(Issue::from_error(&err));
+                view["readOnly"] = json!(true);
+                view["availableActions"] = json!(["get"]);
+            }
+        }
+        if !issues.is_empty()
+            && let Some(actions) = view["availableActions"].as_array_mut()
+        {
+            actions.retain(|a| a != "run");
+        }
+        view["issues"] = json!(issues);
+        view["definition"] = raw;
+        Ok(())
+    }
+}
+
+pub(crate) async fn definition(
+    store: &CrudStore,
+    scope: &Scope,
+    id: &str,
+    rev: i64,
+) -> Result<Plan> {
+    let row = load(store, scope, &revision_key(id, rev), "revision").await?;
+    Revision::decode(&row)?.compile()
+}
+
+/// Created by a trusted adapter, never deserialized from request arguments.
+/// The host resolves the authenticated scope on every call, including replay.
+pub struct WorkflowService {
+    pub host: Arc<dyn Host>,
+    pub store: Arc<CrudStore>,
+    pub origin: Origin,
+    pub allowed: Vec<String>,
+}
+
+impl WorkflowService {
+    // The advertised command set follows this client. Never filter user-defined
+    // JSON in a result or a saved definition.
+    fn project(&self, value: &mut Value) {
+        if value.get("availableActions").is_some() {
+            let prefix = if value.get("runId").is_some() {
+                "workflow_run_"
+            } else {
+                "workflow_"
+            };
+            if let Some(items) = value["availableActions"].as_array_mut() {
+                items.retain(|item| {
+                    item.as_str()
+                        .is_some_and(|name| self.allowed.contains(&format!("{prefix}{name}")))
+                });
+            }
+            if value.get("readOnly").is_some() {
+                let editable = value["availableActions"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item == "update"));
+                value["readOnly"] = json!(!editable);
+            }
+        }
+        if let Some(last) = value.get_mut("lastRun") {
+            self.project(last)
+        }
+        if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
+            for item in items {
+                self.project(item)
+            }
+        }
+        if let Some(commands) = value.get_mut("commands") {
+            *commands = json!(self.allowed);
+        }
+    }
+
+    pub async fn command(&self, name: &str, args: &Value) -> Result<Value> {
+        ensure!(
+            pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES.contains(&name)
+                && self.allowed.iter().any(|op| op == name),
+            "access_denied"
+        );
+        contract::validate(name, args)?;
+        let mut response = self.authorized_command(name, args).await?;
+        self.project(&mut response);
+        Ok(response)
+    }
+
+    async fn parse(&self, args: &Value) -> Result<Plan> {
+        ensure!(
+            args["formatVersion"].as_i64() == Some(1),
+            Issue::new(
+                "unsupported_feature",
+                "formatVersion",
+                "This compiler supports formatVersion 1."
+            )
+        );
+        let raw = match (args.get("definition"), args.get("definitionRef")) {
+            (Some(raw), None) => raw.clone(),
+            (None, Some(r)) => {
+                let b = self
+                    .host
+                    .artifact(
+                        &self.origin,
+                        string(r, "artifactId")?,
+                        string(r, "versionId")?,
+                    )
+                    .await
+                    .map_err(|_| {
+                        Issue::new(
+                            "artifact_unavailable",
+                            "definitionRef",
+                            "The requested artifact version is unavailable.",
+                        )
+                    })?;
+                ensure!(
+                    b.len() <= MAX_DEFINITION,
+                    Issue::new(
+                        "definition_too_large",
+                        "definitionRef",
+                        "Artifact exceeds 256 KiB."
+                    )
+                );
+                graph::parse_json(&b).map_err(|_| {
+                    Issue::new(
+                        "invalid_definition",
+                        "definitionRef",
+                        "Expected JSON with unique object keys.",
+                    )
+                })?
+            }
+            _ => {
+                return Err(Issue::new(
+                    "invalid_definition",
+                    "definition",
+                    "Provide exactly one definition or definitionRef.",
+                )
+                .into());
+            }
+        };
+        let plan = Plan::parse(raw)?;
+        plan.require_resources(&*self.host)?;
+        Ok(plan)
+    }
+
+    async fn receipt(&self, scope: &Scope, key: &str, signature: &str) -> Result<Option<Value>> {
+        let Some(row) = self.store.workflow_record(scope, key).await? else {
+            return Ok(None);
+        };
+        let data: Value = serde_json::from_str(&row.body)?;
+        ensure!(
+            row.kind == "receipt" && data["signature"] == signature,
+            "request_conflict"
+        );
+        Ok(Some(data["result"].clone()))
+    }
+
+    async fn authorized_command(&self, name: &str, args: &Value) -> Result<Value> {
+        let scope = self.host.authorize(&self.origin, name).await?;
+        // A command can race the worker between observing a step and saving its
+        // pause/cancel request. Re-read the durable receipt before retrying.
+        if matches!(
+            name,
+            "workflow_run_pause" | "workflow_run_cancel" | "workflow_run_resume"
+        ) {
+            for _ in 0..4 {
+                match self.execute(name, args, scope.clone()).await {
+                    Err(err) if err.to_string() == "revision_conflict" => {
+                        tokio::task::yield_now().await
+                    }
+                    result => return result,
+                }
+            }
+        }
+        self.execute(name, args, scope).await
+    }
+
+    async fn execute(&self, name: &str, args: &Value, scope: Scope) -> Result<Value> {
+        match name {
+            "workflow_catalog" => return catalog(args, &*self.host),
+            "workflow_validate" => {
+                // Bind even failed validation to the submitted draft. Immutable
+                // artifact versions and optional input participate in this hash.
+                let mut draft = args.clone();
+                draft.sort_all_objects();
+                let draft_hash = hash(&[&serde_json::to_string(&draft)?]);
+                let validation = self.parse(args).await.and_then(|p| {
+                    if let Some(input) = args.get("inputData") {
+                        p.doc.input_schema.check(input)?;
+                    }
+                    Ok(p.summary())
+                });
+                let mut result = json!({"draftHash":draft_hash,"valid":validation.is_ok(),
+                    "issues":[],"warnings":[],"limits":limits()});
+                match validation {
+                    Ok(plan) => result["plan"] = plan,
+                    Err(e) => result["issues"] = json!([Issue::from_error(&e)]),
+                }
+                return Ok(result);
+            }
+            "workflow_list" => {
+                let wf = args.get("workflowId").and_then(Value::as_str);
+                let rows = self
+                    .store
+                    .workflow_history(
+                        &scope,
+                        if wf.is_some() { "run" } else { "workflow" },
+                        wf,
+                        args["cursor"].as_str().unwrap_or(""),
+                    )
+                    .await?;
+                let mut items = Vec::new();
+                let mut latest = std::collections::BTreeMap::new();
+                if wf.is_none() {
+                    let ids = rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+                    for row in self.store.workflow_latest_runs(&scope, &ids).await? {
+                        latest.insert(
+                            row.workflow_id.clone(),
+                            serde_json::from_str::<Run>(&row.body)?.view(&row),
+                        );
+                    }
+                }
+                for row in &rows {
+                    let item = if wf.is_some() {
+                        serde_json::from_str::<Run>(&row.body)?.view(row)
+                    } else {
+                        let mut head = serde_json::from_str::<Head>(&row.body)?.view(row);
+                        head["lastRun"] = latest.remove(&row.id).unwrap_or(Value::Null);
+                        head["status"] = if head["archived"] == true {
+                            "archived"
+                        } else {
+                            "active"
+                        }
+                        .into();
+                        head
+                    };
+                    if args
+                        .get("status")
+                        .is_none_or(|status| item["status"] == *status)
+                    {
+                        items.push(item)
+                    }
+                }
+                let cursor = if rows.len() == WORKFLOW_PAGE as usize {
+                    rows.last().map(|r| r.id.as_str())
+                } else {
+                    None
+                };
+                return Ok(json!({"items":items,"nextCursor":cursor}));
+            }
+            "workflow_get" => {
+                let id = string(args, "workflowId")?;
+                let row = load(&self.store, &scope, id, "workflow").await?;
+                let head: Head = serde_json::from_str(&row.body)?;
+                let mut v = head.view(&row);
+                match args["view"].as_str().unwrap_or("definition") {
+                    "definition" => {
+                        let rev = args["revision"].as_i64().unwrap_or(row.version);
+                        let doc =
+                            load(&self.store, &scope, &revision_key(id, rev), "revision").await?;
+                        v["headRevision"] = row.version.into();
+                        v["revision"] = rev.into();
+                        let saved = Revision::decode(&doc)?;
+                        saved.describe(&mut v, &*self.host)?;
+                    }
+                    "history" => {
+                        let before = args["cursor"]
+                            .as_str()
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(row.version)
+                            .min(row.version);
+                        let first = before.saturating_sub(19).max(1);
+                        v["revisions"] = json!((first..=before).rev().collect::<Vec<_>>());
+                        v["nextCursor"] = json!((first > 1).then(|| (first - 1).to_string()));
+                    }
+                    "summary" => {}
+                    _ => bail!("unsupported_view"),
+                }
+                return Ok(v);
+            }
+            "workflow_run_get" | "workflow_run_result" | "workflow_run_wait" => {
+                return self.read_run(name, args, &scope).await;
+            }
+            _ => {}
+        }
+        let request = string(args, "requestId")?;
+        let key = format!(
+            "req_{}",
+            hash(&[&scope.workspace, &scope.root, &scope.owner, request])
+        );
+        let mut canonical = args.clone();
+        canonical.sort_all_objects();
+        let signature = hash(&[name, &serde_json::to_string(&canonical)?]);
+        if let Some(result) = self.receipt(&scope, &key, &signature).await? {
+            return Ok(result);
+        }
+        let mut writes = vec![];
+        let mut guard = None;
+        let mut actions = vec![];
+        let result = match name {
+            "workflow_create" => {
+                let plan = self.parse(args).await?;
+                let id = format!(
+                    "wf_{}",
+                    hash(&[&scope.workspace, &scope.root, &scope.owner, &plan.doc.id])
+                );
+                let body = serde_json::to_string(&plan.doc)?;
+                let head = Head {
+                    origin: self.origin.clone(),
+                    key: plan.doc.id.clone(),
+                    title: plan
+                        .doc
+                        .description
+                        .clone()
+                        .unwrap_or_else(|| plan.doc.id.clone()),
+                    archived: false,
+                    agents: plan.agent_count(),
+                    digest: hash(&[&body]),
+                };
+                writes.push((
+                    record(
+                        &scope,
+                        "workflow",
+                        &id,
+                        &id,
+                        1,
+                        serde_json::to_string(&head)?,
+                        false,
+                    ),
+                    None,
+                ));
+                writes.push((
+                    record(
+                        &scope,
+                        "revision",
+                        &revision_key(&id, 1),
+                        &id,
+                        1,
+                        Revision::encode(&scope, body)?,
+                        false,
+                    ),
+                    None,
+                ));
+                if let Some(start) = args.get("start") {
+                    let run = plan
+                        .prepare(
+                            &*self.host,
+                            &self.origin,
+                            1,
+                            head.title,
+                            start["inputData"].clone(),
+                            &mut actions,
+                        )
+                        .await?;
+                    add_run(&scope, &id, run, &mut writes)?
+                } else {
+                    head.view(&writes[0].0)
+                }
+            }
+            "workflow_update" => {
+                let id = string(args, "workflowId")?;
+                let row = load(&self.store, &scope, id, "workflow").await?;
+                ensure!(
+                    Some(row.version) == args["expectedRevision"].as_i64(),
+                    "revision_conflict"
+                );
+                let mut head: Head = serde_json::from_str(&row.body)?;
+                let was_archived = head.archived;
+                let next = row.version + 1;
+                let base = Revision::decode(
+                    &load(
+                        &self.store,
+                        &scope,
+                        &revision_key(id, row.version),
+                        "revision",
+                    )
+                    .await?,
+                )?;
+                // Check the head as well as the proposed replacement. An older
+                // client cannot discard an unfamiliar node by omitting it.
+                let base_plan = base.compile()?;
+                let body = if let Some(flag) = args.get("archived") {
+                    ensure!(
+                        args.get("definition").is_none() && args.get("definitionRef").is_none(),
+                        "ambiguous_update"
+                    );
+                    head.archived = flag.as_bool().context("invalid archived")?;
+                    if was_archived && !head.archived {
+                        base_plan.require_resources(&*self.host)?;
+                    }
+                    base.document
+                } else {
+                    let plan = self.parse(args).await?;
+                    ensure!(head.key == plan.doc.id, "immutable_key");
+                    head.title = plan
+                        .doc
+                        .description
+                        .clone()
+                        .unwrap_or_else(|| head.key.clone());
+                    head.agents = plan.agent_count();
+                    serde_json::to_string(&plan.doc)?
+                };
+                let digest = hash(&[&body]);
+                if head.archived == was_archived && head.digest == digest {
+                    guard = Some((id, row.version));
+                    head.view(&row)
+                } else {
+                    head.digest = digest;
+                    let updated = record(
+                        &scope,
+                        "workflow",
+                        id,
+                        id,
+                        next,
+                        serde_json::to_string(&head)?,
+                        false,
+                    );
+                    let view = head.view(&updated);
+                    writes.push((updated, Some(row.version)));
+                    writes.push((
+                        record(
+                            &scope,
+                            "revision",
+                            &revision_key(id, next),
+                            id,
+                            next,
+                            Revision::encode(&scope, body)?,
+                            false,
+                        ),
+                        None,
+                    ));
+                    view
+                }
+            }
+            "workflow_run" => {
+                let id = string(args, "workflowId")?;
+                let row = load(&self.store, &scope, id, "workflow").await?;
+                let head: Head = serde_json::from_str(&row.body)?;
+                ensure!(!head.archived, "archived");
+                let rev = args["revision"].as_i64().context("revision required")?;
+                let plan = definition(&self.store, &scope, id, rev).await?;
+                plan.require_resources(&*self.host)?;
+                let title = plan.doc.description.clone().unwrap_or(plan.doc.id.clone());
+                let run = plan
+                    .prepare(
+                        &*self.host,
+                        &self.origin,
+                        rev,
+                        title,
+                        args["inputData"].clone(),
+                        &mut actions,
+                    )
+                    .await?;
+                guard = Some((id, row.version));
+                add_run(&scope, id, run, &mut writes)?
+            }
+            "workflow_run_pause" | "workflow_run_resume" | "workflow_run_cancel" => {
+                let row = load(&self.store, &scope, string(args, "runId")?, "run").await?;
+                let mut run: Run = serde_json::from_str(&row.body)?;
+                let already_requested = matches!(
+                    (name, run.status),
+                    ("workflow_run_pause", Status::Paused | Status::Pausing)
+                        | ("workflow_run_cancel", Status::Cancelling)
+                        | ("workflow_run_resume", Status::Running)
+                );
+                if run.status.terminal() || already_requested {
+                    guard = Some((string(args, "runId")?, row.version));
+                    run.view(&row)
+                } else {
+                    if name == "workflow_run_cancel"
+                        && let Some(binding) = run.binding()
+                    {
+                        self.host
+                            .authorize_binding(&self.origin, binding, name)
+                            .await?;
+                    }
+                    run.control(
+                        name,
+                        args["reason"]
+                            .as_str()
+                            .map(|s| s.chars().take(512).collect()),
+                    )?;
+                    let updated =
+                        run.snapshot(&scope, &row.id, &row.workflow_id, row.version + 1)?;
+                    let view = run.view(&updated);
+                    writes.push((updated, Some(row.version)));
+                    view
+                }
+            }
+            _ => bail!("unknown_operation"),
+        };
+        let wf = string(&result, "workflowId")?;
+        writes.push((
+            record(
+                &scope,
+                "receipt",
+                &key,
+                wf,
+                1,
+                json!({"signature":signature,"result":result}).to_string(),
+                false,
+            ),
+            None,
+        ));
+        if !self
+            .store
+            .publish_workflow(&scope, guard, writes, &actions)
+            .await?
+        {
+            return self
+                .receipt(&scope, &key, &signature)
+                .await?
+                .context("revision_conflict");
+        }
+        Ok(result)
+    }
+
+    async fn authorize_result(&self, run: &Run) -> Result<()> {
+        for binding in run.bindings.values() {
+            self.host
+                .authorize_binding(&self.origin, binding, "workflow_run_result")
+                .await?;
+        }
+        Ok(())
+    }
+
+    // An action on a linked Task can be unavailable even when the workflow
+    // itself is readable. Compute these hints for the current reader only.
+    async fn filter_task_actions(&self, run: &Run, view: &mut Value) {
+        let Some(actions) = view["availableActions"].as_array_mut() else {
+            return;
+        };
+        if self
+            .allowed
+            .iter()
+            .any(|name| name == "workflow_run_result")
+            && self.authorize_result(run).await.is_err()
+        {
+            actions.retain(|a| a != "result");
+        }
+        if let Some(binding) = run.binding()
+            && actions.iter().any(|a| a == "cancel")
+            && self
+                .allowed
+                .iter()
+                .any(|name| name == "workflow_run_cancel")
+            && self
+                .host
+                .authorize_binding(&self.origin, binding, "workflow_run_cancel")
+                .await
+                .is_err()
+        {
+            actions.retain(|a| a != "cancel");
+        }
+    }
+
+    async fn read_run(&self, name: &str, args: &Value, scope: &Scope) -> Result<Value> {
+        let id = string(args, "runId")?;
+        let db = self.store.database_connection();
+        let mut wakes = db.work_signal(WORKFLOW_SIGNAL).subscribe();
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(limit(args, "timeoutMs", 10_000, 30_000));
+        let mut timed_out = false;
+        loop {
+            wakes.begin_pass(&db).await?;
+            let row = load(&self.store, scope, id, "run").await?;
+            let run: Run = serde_json::from_str(&row.body)?;
+            let mut v = run.view(&row);
+            let after = args["afterSequence"].as_i64().unwrap_or(0);
+            if name == "workflow_run_wait"
+                && row.version <= after
+                && run.status.active()
+                && !timed_out
+            {
+                if tokio::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    continue;
+                }
+                timed_out = tokio::time::timeout_at(deadline, wakes.changed())
+                    .await
+                    .is_err();
+                continue;
+            }
+            if name == "workflow_run_wait" {
+                v["waitTimedOut"] = json!(timed_out && row.version <= after && run.status.active());
+                ensure!(
+                    self.host.authorize(&self.origin, name).await? == *scope,
+                    "access_denied"
+                );
+            }
+            if name == "workflow_run_result" {
+                self.authorize_result(&run).await?;
+                if let Some(path) = args["stepPath"].as_str() {
+                    let idx = run
+                        .ids
+                        .iter()
+                        .position(|s| s == path)
+                        .context("unknown_step")?;
+                    if let Some(value) = run.outputs.get(idx) {
+                        result_page(&mut v, value, args)?;
+                    }
+                } else if run.status == Status::Succeeded {
+                    result_page(&mut v, run.outputs.last().context("missing output")?, args)?;
+                }
+            }
+            if name == "workflow_run_get" || name == "workflow_run_wait" {
+                self.filter_task_actions(&run, &mut v).await;
+            }
+            if name == "workflow_run_get" && args["view"] == "events" {
+                let cursor = args["cursor"]
+                    .as_str()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(after);
+                let events = run
+                    .events
+                    .iter()
+                    .filter(|e| e["sequence"].as_i64().unwrap_or(0) > cursor)
+                    .take(32)
+                    .collect::<Vec<_>>();
+                let end = events
+                    .last()
+                    .and_then(|e| e["sequence"].as_i64())
+                    .unwrap_or(row.version);
+                v["nextCursor"] = json!((end < row.version).then(|| end.to_string()));
+                let oldest = run.events.first().and_then(|e| e["sequence"].as_i64());
+                v["oldestSequence"] = json!(oldest);
+                v["historyTruncated"] = json!(oldest.is_some_and(|n| cursor < n - 1));
+                v["events"] = json!(events);
+            }
+            if name == "workflow_run_get" && args["view"] == "steps" {
+                v["steps"] = Value::Array(run.step_views(&*self.host, &self.origin).await);
+                v["cancelReason"] = json!(run.reason);
+            }
+            return Ok(v);
+        }
+    }
+}
+fn add_run(
+    scope: &Scope,
+    id: &str,
+    mut run: Run,
+    writes: &mut Vec<(Record, Option<i64>)>,
+) -> Result<Value> {
+    let micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_micros();
+    let rid = format!("run_{micros:020}_{}", uuid::Uuid::new_v4().simple());
+    let row = run.snapshot(scope, &rid, id, 1)?;
+    let result = run.view(&row);
+    writes.push((row, None));
+    Ok(result)
+}
+
+fn result_page(view: &mut Value, result: &Value, args: &Value) -> Result<()> {
+    const CHUNK: usize = 8192;
+    let bytes = serde_json::to_string(result)?;
+    if bytes.len() <= CHUNK {
+        view["result"] = result.clone();
+        return Ok(());
+    }
+    let start = args["cursor"]
+        .as_str()
+        .unwrap_or("0")
+        .parse::<usize>()
+        .context("invalid_cursor")?;
+    ensure!(
+        start < bytes.len() && bytes.is_char_boundary(start),
+        "invalid_cursor"
+    );
+    let mut end = (start + CHUNK).min(bytes.len());
+    while !bytes.is_char_boundary(end) {
+        end -= 1
+    }
+    view["jsonChunk"] = json!(&bytes[start..end]);
+    view["nextCursor"] = json!((end < bytes.len()).then(|| end.to_string()));
+    Ok(())
+}
+
+fn limits() -> Value {
+    json!({"nodes":16,"agents":4,"minAgents":1,"maxBytes":MAX_DEFINITION,"valueBytes":graph::MAX_VALUE,"fields":32,
+        "reservedAgentOutputFields":["schemaValid","fallbackUsed","artifacts"]})
+}
+
+fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
+    let kind = args["kind"].as_str().unwrap_or("summary");
+    let query = args["query"].as_str().unwrap_or("").to_ascii_lowercase();
+    let ids = args["ids"].as_array();
+    let agents = graph::AGENTS
+        .iter()
+        .copied()
+        .filter(|id| {
+            host.role_available(id)
+                && id.contains(&query)
+                && ids.is_none_or(|items| items.iter().any(|i| i.as_str() == Some(*id)))
+        })
+        .map(|id| {
+            let description = match id {
+                "analyst" => "Analyze the supplied material",
+                "reviewer" => "Review and verify",
+                "developer" => "Implement the requested change",
+                _ => "Follow the step prompt",
+            };
+            json!({"id":id,"version":1,"effect":"task","description":description,
+                "input":{"prompt":"string"},"defaultOutput":{"text":"string"}})
+        })
+        .collect::<Vec<_>>();
+    let mut out = json!({"formatVersion":1,"steps":["agent","mapping"],"agents":agents,
+        "launch":"Uses the authorized Task profile and its tools. Launch needs permission to create and schedule Tasks. Each agent consumes exactly {prompt:string}. Use a mapping between agents.",
+        "limits":limits(),
+        "schema":"Closed flat objects. All scalar properties are required. Use kind=schema for the full document and kind=example for a graph.",
+        "mapping":["value","initData + path","step + path","template: ${initData.field}, ${inputData.field}, ${stepResults.id.field}"],
+        "commands":pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES,"nextCursor":null});
+    match kind {
+        "example" => {
+            out["example"] = json!({"formatVersion":1,"definition":parse_json(include_bytes!("../examples/review.json"))?,
+            "requestId":"replace-with-unique-command-id","start":{"inputData":{"brief":"Change the cache policy"}}})
+        }
+        "schema" => {
+            out["definitionSchema"] = parse_json(include_bytes!("../definition.schema.json"))?
+        }
+        "agent" | "agents" | "summary" | "steps" => {}
+        _ => bail!("unsupported_catalog"),
+    }
+    Ok(out)
+}

@@ -604,6 +604,16 @@ fn extract_internal_permission_intent(invocation: &ToolInvocation) -> Option<Per
 
 fn extract_task_permission_intent(invocation: &ToolInvocation) -> Option<PermissionIntent> {
     let tool_name = invocation.tool_name.as_str();
+    if crate::WORKFLOW_DOMAIN_TOOL_NAMES.contains(&tool_name) {
+        let mut scope = base_scope(invocation);
+        scope.entries.insert("domain".into(), "workflow".into());
+        scope.entries.insert("operation".into(), tool_name.into());
+        return Some(PermissionIntent {
+            action: PermissionActionKind::Internal,
+            scope,
+            summary: Some(tool_name.to_owned()),
+        });
+    }
     if !TASK_DOMAIN_TOOL_NAMES.contains(&tool_name) {
         return None;
     }

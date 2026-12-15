@@ -10409,13 +10409,23 @@ async fn ensure_task_run_occurrence_context(
             occurrence_authorization,
         )
         .await?;
-        ensure_task_run_occurrence_anchor(
-            processor,
-            task_response,
-            presentation_thread_id.as_str(),
-            run.id.as_str(),
+        // Workflow steps already have a durable run card. Keep the occurrence
+        // turn and all ordinary execution, review and delivery paths intact.
+        if !pioneer_workflows::task::has_workflow_card(
+            &processor.crud_store,
+            occurrence_authorization.root_thread_id(),
+            &task_response.task,
         )
-        .await?;
+        .await?
+        {
+            ensure_task_run_occurrence_anchor(
+                processor,
+                task_response,
+                presentation_thread_id.as_str(),
+                run.id.as_str(),
+            )
+            .await?;
+        }
         parent.parent_turn_id = Some(run.id.clone());
         parent.presentation_thread_id = presentation_thread_id;
         Ok(parent)
