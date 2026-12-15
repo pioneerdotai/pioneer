@@ -1870,6 +1870,8 @@ async fn turn_started_and_edited_payload_projection_matches_history_without_even
         .collect::<std::collections::BTreeMap<_, _>>();
     let mut plan = f.runner.snapshot.plan.clone();
     plan.fingerprint = "input-model-projection-plan".into();
+    plan.coverage = vec![references["started-source"].clone()];
+    plan.retain = vec![1];
     let epoch = f
         .store
         .compaction_projection_version("ws", "thread")
@@ -1933,16 +1935,41 @@ async fn turn_started_and_edited_payload_projection_matches_history_without_even
         f.observer.clone(),
         f.clock.clone(),
     );
-    let portion = runner
-        .portion(&state, AttemptPurpose::Portion)
-        .await
-        .unwrap();
-    let summary_input = serde_json::to_string(&portion.request.input).unwrap();
-    assert!(summary_input.contains("started user text"));
-    assert!(summary_input.contains("started.txt"));
-    assert!(summary_input.contains("artifact-started"));
-    assert!(summary_input.contains("edited user text"));
-    assert!(summary_input.contains("edited.txt"));
+    // The shared request must not see the actor's private reference. Exercise
+    // the actual runner so the final merge also has to include that reference.
+    assert!(matches!(
+        runner.run(CancellationToken::new()).await.unwrap(),
+        CompactionExit::Applied(_)
+    ));
+    let calls = f.provider.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    let request = |index: usize| {
+        let mut request = runner.request(&state, String::new());
+        request.input = serde_json::from_str(&calls[index].messages[1].content).unwrap();
+        request
+    };
+    let shared = request(0);
+    let merged = request(1);
+    assert_eq!(shared.input.compact_units.len(), 1);
+    assert!(shared.input.reference_only.is_empty());
+    assert!(merged.input.compact_units.is_empty());
+    assert!(!merged.input.previous_summary.is_empty());
+    assert_eq!(merged.input.reference_only.len(), 1);
+
+    let compact_payload = &shared.input.compact_units[0].text;
+    assert!(compact_payload.contains("started user text"));
+    assert!(compact_payload.contains("started.txt"));
+    assert!(compact_payload.contains("artifact-started"));
+    assert!(compact_payload.contains("content_parts"));
+    assert!(compact_payload.contains("/synthetic/started.txt"));
+    let reference_payload = &merged.input.reference_only[0].text;
+    assert!(reference_payload.contains("edited user text"));
+    assert!(reference_payload.contains("edited.txt"));
+    assert!(reference_payload.contains("content_parts"));
+    assert!(reference_payload.contains("https://example.invalid/edited.txt"));
+    let shared_input = &calls[0].messages[1].content;
+    assert!(!shared_input.contains("edited user text"));
+    assert!(!shared_input.contains("edited.txt"));
     for internal in [
         "permission_profile",
         "permissionProfile",
@@ -1952,21 +1979,22 @@ async fn turn_started_and_edited_payload_projection_matches_history_without_even
         "changed_by",
         "changedBy",
     ] {
-        assert!(!summary_input.contains(internal));
+        assert!(
+            calls
+                .iter()
+                .all(|call| !call.messages[1].content.contains(internal))
+        );
     }
-    assert_eq!(portion.request.input.compact_units.len(), 1);
-    assert_eq!(portion.request.input.reference_only.len(), 1);
-    let compact_payload = &portion.request.input.compact_units[0].text;
-    let reference_payload = &portion.request.input.reference_only[0].text;
-    assert!(compact_payload.contains("content_parts"));
-    assert!(reference_payload.contains("content_parts"));
-    assert!(compact_payload.contains("/synthetic/started.txt"));
-    assert!(reference_payload.contains("https://example.invalid/edited.txt"));
-    let actual_budget = f.runner.summarizer.input_tokens(&portion.request).unwrap();
-    let mut text_only = portion.request.clone();
-    text_only.input.compact_units[0].text = "started user text".into();
-    text_only.input.reference_only[0].text = "edited user text".into();
-    assert!(actual_budget > f.runner.summarizer.input_tokens(&text_only).unwrap());
+    let mut compact_text = shared.clone();
+    compact_text.input.compact_units[0].text = "started user text".into();
+    let mut reference_text = merged.clone();
+    reference_text.input.reference_only[0].text = "edited user text".into();
+    for (full, text) in [(&shared, &compact_text), (&merged, &reference_text)] {
+        assert!(
+            f.runner.summarizer.input_tokens(full).unwrap()
+                > f.runner.summarizer.input_tokens(text).unwrap()
+        );
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -5235,7 +5263,10 @@ async fn compaction_runner_sends_projected_command_event_and_preserves_canonical
 
 #[pioneer_postgres_test::postgres_test]
 async fn compaction_runner_durably_finishes_legacy_cursor_before_projecting_next_source() {
-    let first_unique = "legacy-cursor-output ".repeat(100);
+    // The first source has four copies of the command output. Keep its entire
+    // legacy suffix within one 4K request, including instructions and framing.
+    // The next source must still span several requests after projection.
+    let first_unique = "legacy-cursor-output ".repeat(32);
     let second_unique = "projected-next-source-output ".repeat(4_000);
     let canonical = |item| {
         serde_json::to_string(&pioneer_crud::CanonicalTurnEventPayload::ItemCompleted(
@@ -5430,6 +5461,8 @@ async fn compaction_runner_durably_finishes_legacy_cursor_before_projecting_next
         .chars()
         .skip(usize::try_from(legacy_offset).unwrap())
         .collect::<String>();
+    assert_eq!(inputs[1].compact_units.len(), 1);
+    assert_eq!(inputs[1].compact_units[0].text, expected_first);
     assert_eq!(accepted_text, format!("{expected_first}{second_projected}"));
     assert_eq!(accepted_text.matches(&second_unique).count(), 1);
     drop(calls);
@@ -14394,10 +14427,30 @@ async fn frozen_fork_uses_compatible_ancestor_without_importing_future_work() {
         refreshed_snapshot.expected_checkpoint.as_deref(),
         Some(head.as_str())
     );
-    assert!(
-        refreshed_checkpoint.previous.is_none(),
-        "the excluded H1 checkpoint must remain CAS state, not become the summary basis"
-    );
+    // A reference merge can point at this refresh's own neutral portion.
+    // Follow the entire chain to ensure no link inherits the excluded H1.
+    let mut link = refreshed_checkpoint;
+    let mut visited = std::collections::BTreeSet::new();
+    loop {
+        assert!(visited.insert(link.id.clone()), "cycle in refresh ancestry");
+        assert_eq!(link.operation_id, refreshed_snapshot.id);
+        assert_eq!(link.owner, refreshed_snapshot.owner);
+        assert_ne!(link.id, head);
+        assert!(link.coverage.iter().all(|source| source.id != head));
+        let Some(previous) = link.previous else { break };
+        assert_ne!(previous, head, "excluded H1 became the summary basis");
+        link = f
+            .store
+            .compaction_checkpoint(&previous)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    for request in f.provider.calls.lock().unwrap().iter() {
+        let payload = &request.messages[1].content;
+        assert!(!payload.contains("State through 100"));
+        assert!(!payload.contains("work 100"));
+    }
     let checkpoint_reference = SourceRef {
         scope: selected[0].provenance.as_ref().unwrap().sources[0]
             .scope
