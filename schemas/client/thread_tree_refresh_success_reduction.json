@@ -239,6 +239,16 @@
         "animated_revision": {
           "type": "string"
         },
+        "rest_frame": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PioneerAvatarFrame"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "static_revision": {
           "type": "string"
         }
@@ -246,6 +256,34 @@
       "required": [
         "static_revision",
         "animated_revision"
+      ]
+    },
+    "PioneerAvatarFrame": {
+      "type": "object",
+      "properties": {
+        "offset_x_milli": {
+          "type": "integer",
+          "format": "int16",
+          "maximum": 32767,
+          "minimum": -32768
+        },
+        "offset_y_milli": {
+          "type": "integer",
+          "format": "int16",
+          "maximum": 32767,
+          "minimum": -32768
+        },
+        "scale_milli": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "scale_milli",
+        "offset_x_milli",
+        "offset_y_milli"
       ]
     },
     "PrincipalId": {

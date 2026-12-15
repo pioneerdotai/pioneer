@@ -11,7 +11,7 @@ use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use pioneer_client::timeline::types::PIONEER_AGENT_AVATAR_REVISION;
-use pioneer_desktop_foundation::AvatarSurface;
+use pioneer_desktop_foundation::{AvatarSurface, pioneer_avatar_slot};
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -171,6 +171,7 @@ impl TimelineView {
         let pioneer = self
             .member_avatar_state
             .pioneer_revision(cx.reduce_motion());
+        let pioneer_frame = self.member_avatar_state.pioneer_frame();
         let visuals = Rc::new(
             layout
                 .grouping()
@@ -245,7 +246,8 @@ impl TimelineView {
                         continue;
                     }
 
-                    let mut avatar = render_timeline_avatar(visual, &group.activity_id);
+                    let mut avatar =
+                        render_timeline_avatar(visual, &group.activity_id, pioneer_frame);
                     avatar.prepaint_as_root(
                         bounds.origin + point(content_left, avatar_top),
                         size(
@@ -350,13 +352,19 @@ fn timeline_agent_default_avatar_revision(
     }
 }
 
-fn render_timeline_avatar(visual: &TimelineAvatarVisual, activity_id: &str) -> AnyElement {
+fn render_timeline_avatar(
+    visual: &TimelineAvatarVisual,
+    activity_id: &str,
+    pioneer_frame: Option<pioneer_client::avatars::PioneerAvatarFrame>,
+) -> AnyElement {
     match visual {
         // GPUI keeps animated WebP playback state under the stable group id.
-        TimelineAvatarVisual::Pioneer(path) => img(path.clone())
-            .id(SharedString::from(activity_id.to_owned()))
-            .size(TIMELINE_AVATAR_SIZE)
-            .into_any_element(),
+        TimelineAvatarVisual::Pioneer(path) => pioneer_avatar_slot(
+            img(path.clone()).id(SharedString::from(activity_id.to_owned())),
+            pioneer_frame,
+        )
+        .size(TIMELINE_AVATAR_SIZE)
+        .into_any_element(),
         TimelineAvatarVisual::Absent => div()
             .w(TIMELINE_AVATAR_SIZE)
             .h(TIMELINE_AVATAR_SIZE)

@@ -1427,6 +1427,11 @@ mod tests {
         let pair = pioneer_protocol::PioneerAvatar {
             static_revision: "a".repeat(64),
             animated_revision: "b".repeat(64),
+            rest_frame: Some(pioneer_protocol::PioneerAvatarFrame {
+                scale_milli: 1200,
+                offset_x_milli: -100,
+                offset_y_milli: -150,
+            }),
         };
         reply.pioneer_avatar = Some(pair.clone());
         let generation = directory.begin("a");

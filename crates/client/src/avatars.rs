@@ -9,7 +9,9 @@ use crate::{
     core::ClientCore,
     images::{ImageCacheRequest, ImageReference},
 };
-pub use pioneer_protocol::{MemberSummary, PioneerAvatar, PrincipalId, ProfileAvatarMediaType};
+pub use pioneer_protocol::{
+    MemberSummary, PioneerAvatar, PioneerAvatarFrame, PrincipalId, ProfileAvatarMediaType,
+};
 use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
 
