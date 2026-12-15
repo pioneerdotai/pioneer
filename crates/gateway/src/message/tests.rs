@@ -89971,21 +89971,33 @@ async fn background_history_preflight_budgets_task_input_copy_once_near_threshol
     assert!(merged.previous_summary.contains("retained background fact"));
     assert!(merged.compact_units.is_empty());
     assert!(!merged.reference_only.is_empty());
-    let sources = shared
+    // The original and its proven launch copy represent one logical input.
+    // Identical text typed independently must survive as a separate input.
+    let mut marker_scopes = shared
         .compact_units
         .iter()
+        .filter(|part| part.text.contains(marker))
         .flat_map(|part| &part.sources)
         .chain(
             merged
                 .reference_only
                 .iter()
+                .filter(|reference| reference.text.contains(marker))
                 .map(|reference| &reference.source),
-        );
-    for source in sources {
-        assert_ne!(source.scope, "input:background-copy-turn");
-    }
-    // The parent input and the independently typed child input are distinct.
-    // The launch copy must contribute no third occurrence in either request.
+        )
+        .map(|source| match source.scope.as_str() {
+            "input:background-copy-turn" => "input:background-parent-turn",
+            scope => scope,
+        })
+        .collect::<Vec<_>>();
+    marker_scopes.sort_unstable();
+    assert_eq!(
+        marker_scopes,
+        [
+            "input:background-independent-turn",
+            "input:background-parent-turn"
+        ]
+    );
     let wire = serde_json::to_string(&inputs).unwrap();
     assert_eq!(wire.matches(marker).count(), 2);
 }
