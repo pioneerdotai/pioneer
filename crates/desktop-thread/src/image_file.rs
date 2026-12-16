@@ -370,6 +370,7 @@ impl Render for ArtifactImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::prelude::v1::test;
     use gpui_kit::component::Root;
 
     struct PreviewLayout {
