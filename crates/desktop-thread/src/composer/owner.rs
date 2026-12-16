@@ -30,7 +30,7 @@ struct ComposerThreadInputs {
     message_mutation_pending: bool,
     draft_id: DraftId,
     composer_revision: u64,
-    catalog_revision: u64,
+    catalog_revision: Option<u64>,
 }
 
 use pioneer_client::composer::app_context::{AppContextState, PendingAppContext};
@@ -337,19 +337,24 @@ impl ComposerView {
         let thread = self.client.thread_snapshot(&self.thread_id)?;
         let coordinator = thread.coordinator();
         let input = self.composer_input.as_ref()?;
-        let catalog = self.client.composer_catalog_snapshot(&self.composer_key)?;
-        // Pending creation, missing authorization and stale draft/catalog owners
-        // do not provide a safe baseline for suppressing a notification.
+        // Pending creation, missing authorization and stale draft owners do
+        // not provide a safe baseline for suppressing a notification.
         coordinator.thread()?;
         self.identity_input.as_ref()?.current_auth.as_ref()?;
         input.authorization_fingerprint()?;
-        if coordinator.workspace_id.is_empty()
-            || input.thread_id() != self.composer_key
-            || catalog.thread_id != self.composer_key
-            || catalog.draft_id != input.draft_id()
-        {
+        if coordinator.workspace_id.is_empty() || input.thread_id() != self.composer_key {
             return None;
         }
+        // Only modes that observe the tools catalog need its revision fence.
+        let catalog_revision = if input.domain().mode_policy().allows_tools {
+            let catalog = self.client.composer_catalog_snapshot(&self.composer_key)?;
+            if catalog.thread_id != self.composer_key || catalog.draft_id != input.draft_id() {
+                return None;
+            }
+            Some(catalog.revision)
+        } else {
+            None
+        };
         let is_draft = self
             .client
             .is_thread_draft(&coordinator.workspace_id, &self.thread_id);
@@ -370,7 +375,7 @@ impl ComposerView {
             message_mutation_pending: self.message_mutation_pending(),
             draft_id: input.draft_id(),
             composer_revision: input.revision(),
-            catalog_revision: catalog.revision,
+            catalog_revision,
         })
     }
     pub(super) fn synchronize_inputs(
@@ -1533,6 +1538,38 @@ mod tests {
             fixture.update_thread_metadata();
             fixture.deliver_composer_scopes(&[thread]);
             assert_eq!(notifications.get(), 0);
+        }
+
+        #[gpui_kit::test]
+        fn thread_metadata_stays_quiet_across_composer_mode_changes(cx: &mut TestAppContext) {
+            use pioneer_client::composer::state_machine::ComposerDomainAction;
+            let mut fixture = Fixture::new(cx);
+            let (notifications, _observer) = fixture.observe_composer();
+            let thread = ClientScope::Thread {
+                thread_id: "a".into(),
+            };
+            for mode in [
+                ThreadMode::Chat,
+                ThreadMode::Image,
+                ThreadMode::Agent,
+                ThreadMode::Chat,
+            ] {
+                let draft = fixture.client.composer_snapshot("a").unwrap();
+                fixture.client.composer_intent(ComposerIntent::Domain {
+                    thread_id: "a".into(),
+                    draft_id: draft.draft_id(),
+                    action: ComposerDomainAction::SetModeFromUser { mode },
+                });
+                fixture.synchronize();
+                fixture.composer.read_with(fixture.cx, |view, _| {
+                    let inputs = view.thread_inputs().expect("synchronized composer");
+                    assert_eq!(inputs.catalog_revision.is_some(), mode == ThreadMode::Agent);
+                });
+                notifications.set(0);
+                fixture.update_thread_metadata();
+                fixture.deliver_composer_scopes(std::slice::from_ref(&thread));
+                assert_eq!(notifications.get(), 0, "metadata update in {mode:?}");
+            }
         }
 
         #[gpui_kit::test]
