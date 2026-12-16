@@ -2,7 +2,7 @@
 use crate::{ProviderResponseLimits, ProviderTimeoutPolicy, TokenUsage};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use pioneer_protocol::{ProviderModelCapabilities, ProviderModelInfo};
+use pioneer_protocol::ProviderModelInfo;
 use serde_json::Value;
 
 /// Only structured operation/output evidence. Accepting an image input or
@@ -35,45 +35,7 @@ impl ImageFacts {
     }
 
     pub(crate) fn from_metadata(raw: &Value) -> Self {
-        let modalities = |field: &str| -> Vec<String> {
-            let snake = format!("{field}_modalities");
-            let camel = format!("{field}Modalities");
-            let caps = &raw["capabilities"];
-            [
-                &raw["modalities"][field],
-                &raw[snake.as_str()],
-                &raw[camel.as_str()],
-                &raw["architecture"][snake.as_str()],
-                &caps["modalities"][field],
-                &caps[snake.as_str()],
-                &caps[camel.as_str()],
-            ]
-            .into_iter()
-            .find_map(|value| {
-                let list = value.as_array()?;
-                if list.is_empty() {
-                    return None;
-                }
-                list.iter()
-                    .map(|s| {
-                        s.as_str()
-                            .or_else(|| s["type"].as_str())
-                            .map(str::to_ascii_lowercase)
-                    })
-                    .collect::<Option<Vec<_>>>()
-            })
-            .or_else(|| {
-                let (input, output) = raw["architecture"]["modality"].as_str()?.split_once("->")?;
-                let side = if field == "input" { input } else { output };
-                Some(
-                    side.split('+')
-                        .map(|item| item.trim().to_ascii_lowercase())
-                        .collect(),
-                )
-            })
-            .unwrap_or_default()
-        };
-        let mut output = modalities("output");
+        let mut output = crate::media::modalities(raw, "output");
         let generation = [
             &raw["image_generation"],
             &raw["imageGeneration"],
@@ -131,47 +93,9 @@ impl ImageFacts {
         {
             output.push("image".into());
         }
-        // OpenRouter publishes both an operation range and a nested input
-        // contract. Intersect them so a required reference is never optional.
-        let references = raw["input_modalities"]
-            .as_array()
-            .and_then(|items| items.iter().find(|item| item["type"] == "image"))
-            .and_then(|item| item.pointer("/supported_inputs/references"));
-        let ranges = [
-            raw.pointer("/supported_parameters/input_references"),
-            references,
-        ];
-        let mut min_input_images = ranges
-            .iter()
-            .flatten()
-            .filter_map(|v| v["min"].as_u64())
-            .max();
-        let parameters = &raw["supported_parameters"];
-        let supports = |key: &str| {
-            parameters
-                .get(key)
-                .is_some_and(|v| v.as_bool() != Some(false) && !v.is_null())
-                || parameters
-                    .as_array()
-                    .is_some_and(|keys| keys.iter().any(|v| v == key))
-        };
-        let multiple = supports("reference_images") || supports("input_references");
-        let single = supports("image_url") && !multiple;
-        let max_input_images = ranges
-            .iter()
-            .flatten()
-            .filter_map(|v| v["max"].as_u64())
-            .min()
-            .or_else(|| {
-                raw.pointer("/model_spec/constraints/maxInputImages")
-                    .and_then(Value::as_u64)
-            })
-            .or_else(|| {
-                (raw.pointer("/model_spec/constraints/combineImages") == Some(&Value::Bool(false)))
-                    .then_some(1)
-            })
-            .or_else(|| single.then_some(1));
-        let mut input = modalities("input");
+        let (mut min_input_images, max_input_images, multiple) =
+            crate::media::reference_limits(raw);
+        let mut input = crate::media::modalities(raw, "input");
         if edit_only {
             min_input_images = Some(min_input_images.unwrap_or(0).max(1));
         }
@@ -266,14 +190,6 @@ impl ImageFacts {
     }
 }
 
-/// Apply a transport ceiling without claiming the model takes references.
-pub(crate) fn limit_references(models: &mut [ProviderModelInfo], ceiling: u64) {
-    for model in models {
-        let max = &mut model.capabilities.max_input_images;
-        *max = Some(max.unwrap_or(ceiling).min(ceiling));
-    }
-}
-
 /// Read the authenticated model list without applying the chat adapter's
 /// text-only filtering. No catalog entry can add an absent model to this list.
 pub(crate) async fn list(
@@ -328,27 +244,7 @@ pub(crate) fn model_info(raw: &Value, id: &str, provider: &str) -> ProviderModel
 }
 
 fn listed_model_info(raw: &Value, id: &str, provider: &str, dedicated: bool) -> ProviderModelInfo {
-    let mut info = ProviderModelInfo {
-        id: id.to_owned(),
-        provider: provider.into(),
-        name: raw["displayName"]
-            .as_str()
-            .or_else(|| raw["name"].as_str())
-            .map(str::to_owned),
-        description: raw["description"].as_str().map(str::to_owned),
-        owned_by: raw["owned_by"].as_str().map(str::to_owned),
-        created: raw["created"].as_i64(),
-        active: raw["active"].as_bool(),
-        lifecycle_status: raw["status"].as_str().map(str::to_owned),
-        service_modes: None,
-        context_authority: None,
-        context_tiers: None,
-        family: None,
-        limits: Default::default(),
-        capabilities: ProviderModelCapabilities::default(),
-        transcription: None,
-        pricing: None,
-    };
+    let mut info = crate::media::model_info(raw, id, provider);
     ImageFacts::from_listing(raw, dedicated).apply(&mut info);
     info
 }
@@ -499,60 +395,16 @@ async fn read_immediate(
     if inline_data(&data).is_none()
         && let Some(url) = result_url(&data)
     {
-        let bytes = download(provider, url).await.map_err(|_| {
-            anyhow::anyhow!(
-                "The generated image URL could not be fetched under the attachment policy"
-            )
-        })?;
+        let bytes = crate::media::download_media(provider, url, crate::media::MediaKind::Image)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "The generated image URL could not be fetched under the attachment policy"
+                )
+            })?;
         return from_bytes(provider, &data, bytes);
     }
     decode(provider, &data)
-}
-
-// A signed result URL is untrusted. Use the workspace's existing attachment
-// policy, public pinned addresses and an isolated client without credentials.
-// Do not copy signed query parameters into diagnostics, history or artifacts.
-async fn download(provider: &str, raw: &str) -> Result<Vec<u8>> {
-    use crate::attachments::{default_attachment_pipeline_config, security};
-    let mut policy = default_attachment_pipeline_config().security;
-    policy.dry_run = false;
-    policy.allow_private_network = false;
-    policy.allow_http = false;
-    let url = security::parse_and_validate_url(provider, raw, &policy)?;
-    let host = url.host_str().context("No image host")?.to_owned();
-    let (name, domain, port, rule) = (
-        provider.to_owned(),
-        host.clone(),
-        url.port_or_known_default(),
-        policy.clone(),
-    );
-    let addresses = tokio::task::spawn_blocking(move || {
-        security::resolve_and_validate_host_addresses(&name, &domain, port, &rule)
-    })
-    .await??;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_millis(
-            policy.url_fetch_timeout_ms.max(1),
-        ))
-        .resolve_to_addrs(&host, &addresses)
-        .build()?;
-    let response = client.get(url).send().await?;
-    security::validate_connected_peer(
-        provider,
-        response.remote_addr().context("Missing image peer")?,
-        &addresses,
-        &policy,
-    )?;
-    ensure!(response.status().is_success(), "Image fetch failed");
-    crate::http::read_response_bytes_bounded(
-        response,
-        policy.url_fetch_max_bytes.min(24 * 1024 * 1024),
-        "generated_image",
-    )
-    .await
 }
 
 fn result_url(data: &Value) -> Option<&str> {
@@ -660,22 +512,7 @@ fn from_bytes(provider: &str, data: &Value, bytes: Vec<u8>) -> Result<ImageGener
         w > 0 && h > 0 && w <= 16384 && h <= 16384 && u64::from(w) * u64::from(h) <= 40_000_000,
         "Invalid generated image dimensions"
     );
-    let u = data.get("usage").or_else(|| data.get("usageMetadata"));
-    let usage = u.map(|usage| TokenUsage {
-        raw_usage: Some(crate::usage::bounded_usage(usage)),
-        input_tokens: ["input_tokens", "prompt_tokens", "promptTokenCount"]
-            .iter()
-            .find_map(|key| usage[*key].as_u64()),
-        output_tokens: ["output_tokens", "completion_tokens", "candidatesTokenCount"]
-            .iter()
-            .find_map(|key| usage[*key].as_u64()),
-        reported_total_tokens: usage["total_tokens"]
-            .as_u64()
-            .or_else(|| usage["totalTokenCount"].as_u64()),
-        provider: Some(provider.to_owned()),
-        api: Some("image_generation".into()),
-        ..Default::default()
-    });
+    let usage = crate::media::usage(provider, "image_generation", data);
     Ok(ImageGenerationResponse {
         bytes,
         mime,

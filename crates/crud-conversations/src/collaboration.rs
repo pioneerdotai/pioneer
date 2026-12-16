@@ -58,6 +58,10 @@ pub fn turn_send_mode_from_db(value: Option<&str>) -> Result<PersistedTurnSendMo
             effective_mode: ThreadMode::Image,
             message_mutation_eligible: false,
         }),
+        Some("video") => Ok(PersistedTurnSendMode {
+            effective_mode: ThreadMode::Video,
+            message_mutation_eligible: false,
+        }),
         Some("agent") => Ok(PersistedTurnSendMode {
             effective_mode: ThreadMode::Agent,
             message_mutation_eligible: false,
@@ -246,6 +250,9 @@ mod tests {
         let image = turn_send_mode_from_db(Some(turn_send_mode_to_db(ThreadMode::Image))).unwrap();
         assert_eq!(image.effective_mode, ThreadMode::Image);
         assert!(!image.message_mutation_eligible);
+        let video = turn_send_mode_from_db(Some(turn_send_mode_to_db(ThreadMode::Video))).unwrap();
+        assert_eq!(video.effective_mode, ThreadMode::Video);
+        assert!(!video.message_mutation_eligible);
         assert!(turn_send_mode_from_db(Some("Message")).is_err());
     }
 

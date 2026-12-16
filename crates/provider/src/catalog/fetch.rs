@@ -1,5 +1,5 @@
 //! Public unauthenticated catalog inputs; no model inference or provider secrets.
-use super::generator::{IMAGE_SOURCES, SOURCE_URLS, SourceResponse, SourceSnapshot};
+use super::generator::{OPERATION_SOURCES, SOURCE_URLS, SourceResponse, SourceSnapshot};
 use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
@@ -47,7 +47,7 @@ fn build_client(proxy_url: Option<&str>) -> Result<reqwest::Client> {
 
 pub(super) async fn fetch_snapshot(proxy_url: Option<&str>) -> Result<SourceSnapshot> {
     let client = build_client(proxy_url)?;
-    fetch_snapshot_from_urls(&client, SOURCE_URLS.into_iter().chain(IMAGE_SOURCES)).await
+    fetch_snapshot_from_urls(&client, SOURCE_URLS.into_iter().chain(OPERATION_SOURCES)).await
 }
 
 async fn fetch_snapshot_from_urls<'a>(
@@ -56,8 +56,11 @@ async fn fetch_snapshot_from_urls<'a>(
 ) -> Result<SourceSnapshot> {
     // The set of public inputs is fixed and small. A slow optional source
     // must not delay the start of requests to the other catalogs.
-    let requests = SOURCE_URLS.into_iter().chain(IMAGE_SOURCES).zip(urls).map(
-        |(source_url, request_url)| async move {
+    let requests = SOURCE_URLS
+        .into_iter()
+        .chain(OPERATION_SOURCES)
+        .zip(urls)
+        .map(|(source_url, request_url)| async move {
             let response = match fetch_source(client, request_url).await {
                 Ok(response) => response,
                 Err(error) => {
@@ -80,8 +83,7 @@ async fn fetch_snapshot_from_urls<'a>(
                 }
             };
             (source_url.to_owned(), response)
-        },
-    );
+        });
     let sources = futures_util::future::join_all(requests)
         .await
         .into_iter()

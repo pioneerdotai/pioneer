@@ -67,7 +67,7 @@ impl ComposerModelPickerPublication {
         }
     }
     pub fn reasoning_rows(&self) -> Vec<presentation::ReasoningEffortRow> {
-        if self.purpose == pioneer_protocol::ModelPurpose::Image {
+        if self.purpose.is_media() {
             return vec![];
         }
         self.selector
@@ -299,7 +299,7 @@ impl ClientCore {
             next.reasoning_rows
                 .retain(|row| !matches!(row.effort.as_str(), "none" | "off"));
         }
-        if next.purpose == pioneer_protocol::ModelPurpose::Image {
+        if next.purpose.is_media() {
             next.default_reasoning_only = false;
             next.reasoning_rows.clear();
             next.context_rows.clear();
@@ -392,7 +392,9 @@ impl ClientCore {
             };
             let purpose = draft.domain().selected_mode.model_purpose();
             // Loading and rendering must use the same sources as discovery.
-            let mode = if purpose == pioneer_protocol::ModelPurpose::Image {
+            let mode = if purpose == pioneer_protocol::ModelPurpose::Video {
+                list::ProviderModelSelectorMode::Video
+            } else if purpose == pioneer_protocol::ModelPurpose::Image {
                 list::ProviderModelSelectorMode::Image
             } else {
                 list::ProviderModelSelectorMode::Chat
@@ -757,10 +759,13 @@ impl ClientCore {
                 let mut error = None;
                 match api {
                     Ok(mut response) => {
-                        if next.purpose == pioneer_protocol::ModelPurpose::Image {
+                        if next.purpose.is_media() {
                             response.providers.retain(|provider| {
-                                provider.capabilities.image_generation
-                                    && list::is_api_provider_key(&provider.name)
+                                (if next.purpose == pioneer_protocol::ModelPurpose::Video {
+                                    provider.capabilities.video_generation
+                                } else {
+                                    provider.capabilities.image_generation
+                                }) && list::is_api_provider_key(&provider.name)
                             });
                         }
                         next.selector.apply_provider_list_success(response)
@@ -795,15 +800,16 @@ impl ClientCore {
             }
             ModelPickerResult::Models(result) => match result {
                 Ok(mut response) => {
-                    if next.purpose == pioneer_protocol::ModelPurpose::Image {
-                        response.models.retain(|m| {
-                            m.active != Some(false)
-                                && m.capabilities
-                                    .output_modalities
-                                    .as_ref()
-                                    .is_some_and(|output| {
-                                        output.iter().any(|v| v.eq_ignore_ascii_case("image"))
-                                    })
+                    if let Some(modality) = next.purpose.media_output() {
+                        response.models.retain(|model| {
+                            model.active != Some(false)
+                                && model.capabilities.output_modalities.as_ref().is_some_and(
+                                    |output| {
+                                        output
+                                            .iter()
+                                            .any(|value| value.eq_ignore_ascii_case(modality))
+                                    },
+                                )
                         });
                     }
                     next.selector.apply_provider_models_success(response);

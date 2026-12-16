@@ -191,6 +191,7 @@ impl MessageProcessor {
                         let capabilities = provider.capabilities();
                         ProviderSummaryCapabilities {
                             image_generation: provider.supports_image_generation(),
+                            video_generation: provider.supports_video_generation(),
                             embeddings: capabilities.embeddings,
                             transcription: capabilities.transcription,
                             self_improvement:
@@ -286,7 +287,7 @@ impl MessageProcessor {
                     .provider_list_transcription_models(request_context, request_id, params)
                     .await;
             }
-            ModelPurpose::Chat | ModelPurpose::Image => {}
+            ModelPurpose::Chat | ModelPurpose::Image | ModelPurpose::Video => {}
         }
         let connection_id = request_context.connection_id();
         let Some(workspace_id) = self
@@ -1519,6 +1520,7 @@ fn provider_model_info_to_protocol(m: ProviderModelInfo) -> ProviderModelInfo {
             input_modalities: m.capabilities.input_modalities,
             min_input_images: m.capabilities.min_input_images,
             max_input_images: m.capabilities.max_input_images,
+            video_first_frame: m.capabilities.video_first_frame,
             output_modalities: m.capabilities.output_modalities,
         },
         transcription: m.transcription,

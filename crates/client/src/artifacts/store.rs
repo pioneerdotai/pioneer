@@ -478,9 +478,7 @@ impl ClientCore {
         let (workspace, thread) = match notification {
             // The task result may have been bound after the first child
             // notification. Reconcile the delivering thread at completion too.
-            GatewayNotification::TurnCompleted(n)
-                if n.turn.mode == pioneer_protocol::ThreadMode::Image =>
-            {
+            GatewayNotification::TurnCompleted(n) if n.turn.mode.is_media() => {
                 (n.workspace_id.as_str(), Some(n.thread_id.as_str()))
             }
             GatewayNotification::ThreadArtifactsChanged(n) => {

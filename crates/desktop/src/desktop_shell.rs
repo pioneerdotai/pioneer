@@ -853,10 +853,15 @@ impl DesktopShellView {
                     .global::<crate::client_runtime::DesktopRuntimeCoordinator>()
                     .core();
                 match event {
-                    pioneer_desktop_thread::ThreadNavigationEvent::OpenFileViewer(content) => {
+                    pioneer_desktop_thread::ThreadNavigationEvent::OpenFileViewer(
+                        content,
+                        controls,
+                    ) => {
                         if view.file_viewer.is_none() && thread.read(cx).is_visible() {
                             view.file_viewer = Some(crate::file_viewer::FileViewer::new(
                                 content.clone(),
+                                controls.clone(),
+                                Self::close_file_viewer,
                                 window,
                                 cx,
                             ));
@@ -1297,7 +1302,7 @@ impl Render for DesktopShellView {
             !expanded && route.route() == MainRoute::Threads && self.thread.is_some();
         let screen = ScreenHostView { selected };
         let body = if let Some(viewer) = &self.file_viewer {
-            viewer.render(Self::close_file_viewer, cx)
+            viewer.render(cx)
         } else if route.window_route() == WindowRoute::Main {
             DesktopBody {
                 sidebar: self

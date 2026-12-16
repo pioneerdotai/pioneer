@@ -28,14 +28,20 @@ pub enum ThreadMode {
     Chat,
     Agent,
     Image,
+    Video,
 }
 
 impl ThreadMode {
+    pub const fn is_media(self) -> bool {
+        matches!(self, Self::Image | Self::Video)
+    }
+
     /// Message has no model call and keeps the text picker's selection.
     pub const fn model_purpose(self) -> crate::ModelPurpose {
         match self {
             Self::Message | Self::Agent | Self::Chat => crate::ModelPurpose::Chat,
             Self::Image => crate::ModelPurpose::Image,
+            Self::Video => crate::ModelPurpose::Video,
         }
     }
 
@@ -49,7 +55,7 @@ impl ThreadMode {
     }
 
     pub const fn is_tool_free(self) -> bool {
-        matches!(self, Self::Chat | Self::Image)
+        matches!(self, Self::Chat | Self::Image | Self::Video)
     }
 }
 

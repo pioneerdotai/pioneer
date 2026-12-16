@@ -569,6 +569,66 @@ async fn delivery_order_index_upgrades_and_rolls_back_independently() -> Result<
 }
 
 #[tokio::test]
+async fn composer_modes_upgrade_and_roll_back_together() -> Result<()> {
+    async fn assert_modes(db: &impl ConnectionTrait, upgraded: bool) -> Result<()> {
+        for (table, constraint) in [
+            ("public.turn", "turn_send_mode_check"),
+            (
+                "public.turn_runtime_snapshot",
+                "turn_runtime_snapshot_mode_check",
+            ),
+        ] {
+            let definition = scalar::<String>(
+                db,
+                "SELECT pg_get_constraintdef(oid) AS value FROM pg_constraint
+                 WHERE conrelid = to_regclass($1) AND conname::text = $2
+                   AND contype = 'c' AND convalidated",
+                [table.into(), constraint.into()],
+            )
+            .await?;
+            for mode in ["'message'", "'chat'", "'agent'"] {
+                assert!(definition.contains(mode), "{constraint} lacks {mode}");
+            }
+            for mode in [
+                "'image'",
+                "'video'",
+                "'speech'",
+                "'decision'",
+                "'transcription'",
+                "'audio'",
+            ] {
+                assert_eq!(
+                    definition.contains(mode),
+                    upgraded,
+                    "{constraint} has the wrong rule for {mode}: {definition}"
+                );
+            }
+            for mode in ["'embedding'", "'embeddings'", "'rerank'"] {
+                assert!(!definition.contains(mode), "{constraint} includes {mode}");
+            }
+        }
+        Ok(())
+    }
+
+    with_empty_database(async |database| {
+        let db = database.connection();
+        let preceding = Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == "m20261215_000020_image_turns")
+            .context("composer mode migration")?;
+        Migrator::up(db, Some(u32::try_from(preceding)?)).await?;
+        assert_modes(db, false).await?;
+        Migrator::up(db, Some(1)).await?;
+        assert_modes(db, true).await?;
+        Migrator::down(db, Some(1)).await?;
+        assert_modes(db, false).await?;
+        Migrator::up(db, None).await?;
+        assert_modes(db, true).await
+    })
+    .await
+}
+
+#[tokio::test]
 async fn shared_summary_hints_are_disposable_and_bounded() -> Result<()> {
     with_empty_database(async |database| {
         let db = database.connection();

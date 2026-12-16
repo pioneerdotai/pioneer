@@ -4118,7 +4118,9 @@ pub(super) async fn execute_chat_turn_flow(
             )
             .await
         }
-        ThreadMode::Image => unreachable!("media operations have their own executor"),
+        ThreadMode::Image | ThreadMode::Video => {
+            unreachable!("media operations have their own executor")
+        }
         ThreadMode::Chat => {
             let context = format!("Local date and time: {}", now.to_rfc3339());
             user_message.application_context = Some(

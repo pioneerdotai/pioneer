@@ -944,7 +944,7 @@ impl crate::traits::Provider for GlmProvider {
             .bearer_auth(&self.api_key);
         let mut models =
             crate::image_generation::list(request, self.timeout_policy, self.name(), false).await?;
-        crate::image_generation::limit_references(&mut models, 0);
+        crate::media::limit_references(&mut models, 0);
         Ok(models)
     }
 

@@ -35,7 +35,7 @@ pub(crate) enum ThreadScreenEvent {
         turn_id: String,
     },
     OpenArtifact(String),
-    OpenFileViewer(AnyView),
+    OpenFileViewer(AnyView, Entity<crate::FileViewerControls>),
     CloseFileViewer,
     OpenTaskThread {
         child_thread_id: String,
@@ -271,7 +271,7 @@ impl TimelineView {
             self.connection_state == GatewayConnectionState::Connected,
         )
     }
-    pub(crate) fn image_available(&self, artifact_id: &str) -> bool {
+    pub(crate) fn media_available(&self, artifact_id: &str) -> bool {
         // The list reflects the latest version. Only its availability matters for a pinned answer.
         self.artifact_input
             .as_ref()
@@ -284,7 +284,7 @@ impl TimelineView {
     }
 
     pub(crate) fn can_preview_artifact(&self, artifact_id: &str) -> bool {
-        self.active_artifact_presentation_policy().can_open && self.image_available(artifact_id)
+        self.active_artifact_presentation_policy().can_open && self.media_available(artifact_id)
     }
 
     pub(crate) fn composer_edit_target(&self) -> Option<&ComposerMessageEditTarget> {

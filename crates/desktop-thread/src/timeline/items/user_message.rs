@@ -2,6 +2,7 @@ use super::super::TimelineRowTopSpacing;
 use super::super::layout::TIMELINE_AVATAR_RAIL_WIDTH;
 use super::super::layout::TIMELINE_CONTENT_HORIZONTAL_PADDING;
 use super::super::layout::TIMELINE_MESSAGE_END_BOTTOM_SPACING;
+use super::super::layout::USER_MESSAGE_WIDTH_FRACTION;
 use super::super::markdown::CodeHighlightPolicy;
 use crate::assets::PioneerIconName;
 use crate::timeline::row_view::RowPresentation;
@@ -329,7 +330,12 @@ impl RowPresentation {
                         .overflow_hidden()
                         .when(
                             alignment == UserMessageAlignment::CurrentPrincipal,
-                            |this| this.max_w_3_4().bg(cx.theme().muted).rounded_2xl().p_4(),
+                            |this| {
+                                this.max_w(relative(USER_MESSAGE_WIDTH_FRACTION))
+                                    .bg(cx.theme().muted)
+                                    .rounded_2xl()
+                                    .p_4()
+                            },
                         )
                         .when(alignment == UserMessageAlignment::Other, |this| {
                             this.w_full().pl(TIMELINE_AVATAR_RAIL_WIDTH)

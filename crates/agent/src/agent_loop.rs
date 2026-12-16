@@ -292,7 +292,7 @@ fn resolve_turn_executor(
     workspace: &str,
     request: &ActiveTurnRequest,
 ) -> anyhow::Result<TurnExecutor> {
-    if request.mode == ThreadMode::Image {
+    if request.mode.is_media() {
         anyhow::ensure!(
             request
                 .execution_security_snapshot
@@ -313,7 +313,7 @@ fn resolve_turn_executor(
                         }
                 ))
                 && request.capabilities.is_empty(),
-            "Image requires a tool-free API turn"
+            "Media generation requires a tool-free API turn"
         );
         let provider = registry.get_or_create_for_workspace(workspace, &request.provider_name)?;
         let outputs = dependencies
@@ -321,7 +321,7 @@ fn resolve_turn_executor(
             .get()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Turn output storage is unavailable"))?;
-        return Ok(TurnExecutor::Image { provider, outputs });
+        return Ok(TurnExecutor::Media { provider, outputs });
     }
     if request.mode == ThreadMode::Chat {
         let security = request
@@ -2216,7 +2216,7 @@ async fn execute_turn_flow(
             )),
             post_turn_dispatch: None,
         },
-        (ThreadMode::Image, TurnExecutor::Image { provider, outputs }) => {
+        (ThreadMode::Image | ThreadMode::Video, TurnExecutor::Media { provider, outputs }) => {
             let context = OperationContext::new(
                 workspace_id,
                 thread_id,
@@ -2226,7 +2226,14 @@ async fn execute_turn_flow(
                 event_hub,
                 outputs,
             );
-            crate::execution::image::execute(context, provider, input, resolved_artifacts).await
+            crate::execution::media::execute(
+                context,
+                mode.model_purpose(),
+                provider,
+                input,
+                resolved_artifacts,
+            )
+            .await
         }
         (ThreadMode::Chat | ThreadMode::Agent, TurnExecutor::Text(provider)) => turn_flow_future(
             pioneer_observability::turn_startup::scope(

@@ -174,7 +174,7 @@ impl Default for ComposerModePolicy {
 
 impl ComposerDomainState {
     pub fn has_unsupported_attachments(&self) -> bool {
-        self.selected_mode == ThreadMode::Image
+        self.selected_mode.is_media()
             && self.attachments.iter().any(|attachment| {
                 attachment.kind != super::attachments::ComposerAttachmentKind::Image
             })
@@ -591,7 +591,7 @@ pub fn reduce_composer_domain_state(
                 capability_target_for_selection(state, next.selected_provider.as_deref(), None);
         }
     }
-    if next.selected_mode == ThreadMode::Image {
+    if next.selected_mode.is_media() {
         next.selected_mentions.clear();
         next.selected_context_authority = None;
         next.selected_reasoning_effort = None;
@@ -600,7 +600,7 @@ pub fn reduce_composer_domain_state(
     }
     match next.selected_mode {
         ThreadMode::Message => clear_execution_only_state(&mut next),
-        ThreadMode::Chat | ThreadMode::Image => {
+        ThreadMode::Chat | ThreadMode::Image | ThreadMode::Video => {
             // Keep the model, attachments and the Agent preference for the next switch.
             next.capabilities.clear();
             next.skill_selections.clear();
@@ -1061,7 +1061,7 @@ mod tests {
     }
 
     #[test]
-    fn image_keeps_a_separate_model_and_restores_the_previous_selection() {
+    fn media_modes_keep_independent_models_and_restore_the_previous_selection() {
         let agent = ComposerDomainState {
             selected_mode: ThreadMode::Agent,
             selected_provider: Some("cli_runtime:codex".into()),
@@ -1079,13 +1079,23 @@ mod tests {
         assert!(image.capabilities.is_empty() && image.selected_reasoning_effort.is_none());
         image.selected_provider = Some("openai".into());
         image.selected_model = Some("image-model".into());
-        let restored = switch(&image, ThreadMode::Agent);
+        let mut video = switch(&image, ThreadMode::Video);
+        assert!(video.selected_model.is_none());
+        assert!(!video.mode_policy().allows_tools && !video.mode_policy().shows_permissions);
+        assert!(!video.mode_policy().allows_runtimes && !video.mode_policy().allows_steering);
+        video.selected_provider = Some("openrouter".into());
+        video.selected_model = Some("video-model".into());
+        let restored = switch(&video, ThreadMode::Agent);
         assert_eq!(
             restored.model_selection_state(),
             agent.model_selection_state()
         );
         let again = switch(&restored, ThreadMode::Image);
         assert_eq!(again.selected_model, image.selected_model);
+        assert_eq!(
+            switch(&again, ThreadMode::Video).model_selection_state(),
+            video.model_selection_state()
+        );
         assert_eq!(again.selected_provider, image.selected_provider);
         let sent = reduce_composer_domain_state(&again, ComposerDomainAction::SendSucceeded).state;
         assert_eq!(sent.selected_mode, ThreadMode::Message);

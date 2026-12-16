@@ -179,7 +179,7 @@ pub(super) const fn effective_turn_mode(
 pub(super) fn normalize_tool_free_turn_params(
     params: &mut TurnStartParams,
 ) -> Result<(), &'static str> {
-    if params.mode == Some(pioneer_protocol::ThreadMode::Image) {
+    if params.mode.is_some_and(|mode| mode.is_media()) {
         // API clients normally send just model_provider. Pin that provider for
         // the whole turn, even if the thread was last used with a CLI runtime.
         let provider = match (&params.execution_backend, params.model_provider.as_deref()) {
@@ -188,7 +188,7 @@ pub(super) fn normalize_tool_free_turn_params(
                 Some(pioneer_protocol::AgentExecutionBackend::ApiProvider { provider }),
                 requested,
             ) if requested.is_none_or(|id| id == provider) => provider.as_str(),
-            _ => return Err("Image requires a matching API provider."),
+            _ => return Err("Media generation requires a matching API provider."),
         };
         if provider.trim().is_empty()
             || provider.trim().starts_with("cli_runtime:")
@@ -197,7 +197,7 @@ pub(super) fn normalize_tool_free_turn_params(
                 .as_deref()
                 .is_none_or(|id| id.trim().is_empty())
         {
-            return Err("Image requires an API provider and an image generation model.");
+            return Err("Choose an API provider and a generation model.");
         }
         let provider = provider.to_owned();
         params.model_provider = Some(provider.clone());
@@ -213,8 +213,16 @@ pub(super) fn normalize_tool_free_turn_params(
                 } if !artifact_id.trim().is_empty() && !version.trim().is_empty() => {
                     has_content = true
                 }
-                _ => return Err("Image accepts text and uploaded source images only."),
+                _ => return Err("Media generation accepts text and uploaded source images only."),
             }
+        }
+        if params.mode == Some(pioneer_protocol::ThreadMode::Video)
+            && !params
+                .input
+                .iter()
+                .any(|part| matches!(part, UserInput::Text{text,..} if !text.trim().is_empty()))
+        {
+            return Err("Describe the video to generate.");
         }
         if !has_content {
             return Err("Enter a prompt or attach a source image.");
@@ -690,6 +698,28 @@ mod tests {
             permission_profile: None,
             cli_runtime_options: None,
         }
+    }
+
+    #[test]
+    fn video_requires_a_prompt_and_pins_the_api_even_with_source_frames() {
+        let mut params = message_params();
+        params.mode = Some(ThreadMode::Video);
+        params.model_provider = Some("cli_runtime:codex".into());
+        params.model = Some("film".into());
+        assert!(super::normalize_tool_free_turn_params(&mut params).is_err());
+        params.model_provider = Some("openrouter".into());
+        params.input.push(UserInput::Artifact {
+            artifact_id: "photo".into(),
+            version_id: Some("v1".into()),
+        });
+        super::normalize_tool_free_turn_params(&mut params).unwrap();
+        assert!(
+            matches!(&params.execution_backend,Some(pioneer_protocol::AgentExecutionBackend::ApiProvider{provider}) if provider=="openrouter")
+        );
+        params
+            .input
+            .retain(|p| matches!(p, UserInput::Artifact { .. }));
+        assert!(super::normalize_tool_free_turn_params(&mut params).is_err());
     }
 
     #[test]

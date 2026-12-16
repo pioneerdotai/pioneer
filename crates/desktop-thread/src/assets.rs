@@ -10,6 +10,7 @@ pub(crate) enum PioneerIconName {
     Globe,
     Infinity,
     Image,
+    Video,
     Lightbulb,
     LayoutGridCircles,
     Mcp,
@@ -36,6 +37,7 @@ impl IconNamed for PioneerIconName {
     fn path(self) -> SharedString {
         match self {
             Self::Image => "icons/image.svg",
+            Self::Video => "icons/video.svg",
             Self::AtSign => "icons/at-sign.svg",
             Self::Clock => "icons/clock.svg",
             Self::Copy => "icons/copy.svg",

@@ -16,12 +16,18 @@ mod sources;
 
 // Supplementary operation metadata is optional for historical snapshots.
 // It must never supply account availability, prices, or conversation defaults.
+pub(super) const ROUTER_VIDEOS: &str = "https://openrouter.ai/api/v1/videos/models";
 pub(super) const ROUTER_IMAGES: &str = "https://openrouter.ai/api/v1/images/models";
 pub(super) const OPERATION_METADATA: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 pub(super) const OPENAI_SPEC: &str =
     "https://raw.githubusercontent.com/openai/openai-openapi/main/openapi.json";
-pub(super) const IMAGE_SOURCES: [&str; 3] = [ROUTER_IMAGES, OPENAI_SPEC, OPERATION_METADATA];
+pub(super) const OPERATION_SOURCES: [&str; 4] = [
+    ROUTER_IMAGES,
+    OPENAI_SPEC,
+    OPERATION_METADATA,
+    ROUTER_VIDEOS,
+];
 
 pub const SOURCE_URLS: [&str; 4] = [
     "https://models.dev/api.json",
@@ -66,8 +72,14 @@ impl SourceSnapshot {
         }
         let valid = if url == OPENAI_SPEC {
             sources::openai_generation_ids(&source.body)
+                .chain(sources::operation_ids(&source.body, "/videos"))
                 .next()
                 .is_some()
+        } else if url == ROUTER_VIDEOS {
+            source.body["data"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| crate::video_generation::router_model(row).is_some())
+            })
         } else if url == ROUTER_IMAGES {
             source.body["data"]
                 .as_array()
@@ -77,7 +89,7 @@ impl SourceSnapshot {
                 rows.values().any(|row| {
                     matches!(
                         row["mode"].as_str(),
-                        Some("image_generation" | "image_edit")
+                        Some("image_generation" | "image_edit" | "video_generation")
                     ) && row["litellm_provider"].is_string()
                 })
             })
@@ -144,6 +156,8 @@ pub struct GeneratedCatalog {
     pub models: BTreeMap<String, BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) image_models: super::ImageModels,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) video_models: super::VideoModels,
     /// Financial contracts for existing non-chat operations; never picker entries.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub billing_models: BTreeMap<String, BTreeMap<String, Value>>,
@@ -406,11 +420,12 @@ pub fn generate(snapshot: &SourceSnapshot, strict: bool) -> Result<GeneratedCata
         billing_models: sources::billing_models(snapshot),
         provenance: BTreeMap::new(),
         image_models: sources::image_models(snapshot),
+        video_models: sources::video_models(snapshot),
         tool_capabilities: Some(sources::tool_capabilities(snapshot)),
         diagnostics: SOURCE_URLS
             .iter()
             .chain(
-                IMAGE_SOURCES
+                OPERATION_SOURCES
                     .iter()
                     .filter(|url| snapshot.sources.contains_key(**url)),
             )
@@ -463,6 +478,7 @@ pub fn generate(snapshot: &SourceSnapshot, strict: bool) -> Result<GeneratedCata
                 BTreeMap::from([(id.clone(), origins.clone())]),
             )]),
             image_models: Default::default(),
+            video_models: Default::default(),
             tool_capabilities: None,
             diagnostics: vec![],
         };

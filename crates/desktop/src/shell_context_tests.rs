@@ -327,13 +327,17 @@ fn viewer_replaces_the_body_and_restores_the_same_thread_and_focus(cx: &mut Test
     let thread = shell.read_with(cx, |shell, _| shell.thread.as_ref().unwrap().1.clone());
     let focus = shell.read_with(cx, |shell, _| shell.action_region.clone());
     let open = |cx: &mut gpui_kit::VisualTestContext| {
+        let controls = cx.new(|_| pioneer_desktop_thread::FileViewerControls::default());
         cx.update(|window, cx| {
             focus.focus(window, cx);
             let content = cx.new(|cx| FocusOwner {
                 focus: cx.focus_handle(),
             });
             thread.update(cx, |_, cx| {
-                cx.emit(ThreadNavigationEvent::OpenFileViewer(content.into()))
+                cx.emit(ThreadNavigationEvent::OpenFileViewer(
+                    content.into(),
+                    controls.clone(),
+                ))
             });
         });
         cx.run_until_parked();
@@ -342,10 +346,10 @@ fn viewer_replaces_the_body_and_restores_the_same_thread_and_focus(cx: &mut Test
         let button = cx.debug_bounds("file-viewer-close").unwrap();
         assert!(button.center().x > viewer.center().x && button.center().y < viewer.center().y);
         assert!(cx.debug_bounds("bottom-bar-open-providers").is_none());
-        button.center()
+        (button.center(), controls)
     };
     for escape in [false, true] {
-        let button = open(cx);
+        let (button, _) = open(cx);
         if escape {
             cx.simulate_keystrokes("escape");
         } else {
@@ -356,7 +360,26 @@ fn viewer_replaces_the_body_and_restores_the_same_thread_and_focus(cx: &mut Test
         cx.update(|window, cx| assert_eq!(window.focused(cx), Some(focus.clone())));
         assert!(shell.read_with(cx, |shell, _| shell.thread.as_ref().unwrap().1 == thread));
     }
+    // The shell owns the button until the player is ready and takes it back
+    // if that surface fails. A released viewer cannot close the next one.
+    let (_, controls) = open(cx);
+    for embedded in [true, false, true] {
+        controls.update(cx, |state, cx| {
+            assert!(!state.close_label.is_empty());
+            state.embedded_close = embedded;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("file-viewer-close").is_none(), embedded);
+    }
+    controls.update(cx, |_, cx| cx.emit(pioneer_desktop_thread::CloseFileViewer));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("file-viewer").is_none());
+    cx.update(|window, cx| assert_eq!(window.focused(cx), Some(focus.clone())));
     open(cx);
+    controls.update(cx, |_, cx| cx.emit(pioneer_desktop_thread::CloseFileViewer));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("file-viewer").is_some());
     core.activate_thread(Some("child"), Some("workspace"));
     cx.run_until_parked();
     assert!(cx.debug_bounds("file-viewer").is_none());

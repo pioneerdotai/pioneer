@@ -17,6 +17,7 @@ pub fn thread_mode_from_db(value: &str) -> Option<ThreadMode> {
         "message" => Some(ThreadMode::Message),
         "chat" => Some(ThreadMode::Chat),
         "image" => Some(ThreadMode::Image),
+        "video" => Some(ThreadMode::Video),
         "agent" => Some(ThreadMode::Agent),
         _ => None,
     }
@@ -27,6 +28,7 @@ pub fn thread_mode_to_db(mode: ThreadMode) -> &'static str {
         ThreadMode::Message => "message",
         ThreadMode::Chat => "chat",
         ThreadMode::Image => "image",
+        ThreadMode::Video => "video",
         ThreadMode::Agent => "agent",
     }
 }

@@ -445,6 +445,7 @@ impl ComposerView {
             self.placeholder_mode = mode;
             let placeholder = match mode {
                 Some(ThreadMode::Image) => t!("chat.composer.image_placeholder"),
+                Some(ThreadMode::Video) => t!("chat.composer.video_placeholder"),
                 Some(ThreadMode::Chat) => t!("chat.composer.ask_placeholder"),
                 _ => t!("chat.composer.placeholder"),
             };

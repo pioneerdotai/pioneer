@@ -966,10 +966,8 @@ impl ClientCore {
                             .provider_list(list::provider_list_params(&key.workspace_id))
                             .map(Response::Catalog),
                         ProviderCollection::Models { provider, purpose } => {
-                            if *purpose == ProviderModelKind::Image
-                                && !list::is_api_provider_key(provider)
-                            {
-                                // A stale saved runtime must never trigger CLI/ACP discovery for Image.
+                            if purpose.is_media() && !list::is_api_provider_key(provider) {
+                                // A stale saved runtime must never trigger CLI/ACP discovery for media generation.
                                 Ok(Response::Models(ProviderListModelsResponse {
                                     provider: provider.clone(),
                                     models: Vec::new(),
@@ -994,7 +992,9 @@ impl ClientCore {
                                     ProviderModelKind::Transcription => {
                                         sender.provider_list_transcription_models(params)
                                     }
-                                    ProviderModelKind::Chat | ProviderModelKind::Image => {
+                                    ProviderModelKind::Chat
+                                    | ProviderModelKind::Image
+                                    | ProviderModelKind::Video => {
                                         sender.provider_list_models(params)
                                     }
                                 }

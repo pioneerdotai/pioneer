@@ -17,6 +17,7 @@ impl ComposerView {
         match mode {
             ThreadMode::Agent => t!("chat.composer.mode.agent_label").to_string(),
             ThreadMode::Image => t!("chat.composer.mode.image_label").to_string(),
+            ThreadMode::Video => t!("chat.composer.mode.video_label").to_string(),
             ThreadMode::Chat => t!("chat.composer.mode.chat_label").to_string(),
             ThreadMode::Message => t!("chat.composer.mode.message_label").to_string(),
         }
@@ -26,6 +27,7 @@ impl ComposerView {
         match mode {
             ThreadMode::Agent => t!("chat.composer.mode.agent_description").to_string(),
             ThreadMode::Image => t!("chat.composer.mode.image_description").to_string(),
+            ThreadMode::Video => t!("chat.composer.mode.video_description").to_string(),
             ThreadMode::Chat => t!("chat.composer.mode.chat_description").to_string(),
             ThreadMode::Message => t!("chat.composer.mode.message_description").to_string(),
         }
@@ -37,6 +39,9 @@ impl ComposerView {
                 .size_3p5()
                 .into_any_element(),
             ThreadMode::Image => Icon::new(PioneerIconName::Image)
+                .size_3p5()
+                .into_any_element(),
+            ThreadMode::Video => Icon::new(PioneerIconName::Video)
                 .size_3p5()
                 .into_any_element(),
             ThreadMode::Chat => Icon::new(PioneerIconName::MessageCircle)
@@ -64,6 +69,7 @@ impl ComposerView {
                     let id = match mode {
                         ThreadMode::Agent => "composer-mode-agent",
                         ThreadMode::Image => "composer-mode-image",
+                        ThreadMode::Video => "composer-mode-video",
                         ThreadMode::Chat => "composer-mode-chat",
                         ThreadMode::Message => "composer-mode-message",
                     };

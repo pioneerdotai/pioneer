@@ -1,11 +1,14 @@
 use super::TimelinePresentationContext;
 use super::TimelineRenderRow;
 use gpui_kit::Pixels;
-#[cfg(test)]
 use gpui_kit::Size;
 use gpui_kit::px;
 use pioneer_client::conversation::reducer::ConversationViewState;
+use pioneer_client::timeline::item_presentation::{
+    TimelineAttachmentKind, TimelineItemKind, TimelineItemPresentation,
+};
 use pioneer_client::timeline::labels::is_task_timeline_agent_message;
+use pioneer_client::timeline::presentation::TimelineSnapshot;
 use pioneer_client::timeline::rows::TimelineRow;
 use pioneer_client::timeline::rows::TimelineRowKind;
 use pioneer_client::timeline::types::AgentMessagePhase;
@@ -18,12 +21,30 @@ pub(crate) const TIMELINE_AVATAR_SIZE: Pixels = px(32.);
 pub(crate) const TIMELINE_AVATAR_STICKY_BOTTOM: Pixels = px(8.);
 pub(crate) const TIMELINE_CONTENT_HORIZONTAL_PADDING: Pixels = px(24.);
 pub(crate) const TIMELINE_CONTENT_MAX_WIDTH: Pixels = px(800.);
+pub(crate) const USER_MESSAGE_WIDTH_FRACTION: f32 = 0.75;
 pub(crate) const TIMELINE_EDGE_PADDING: Pixels = px(40.);
 pub(crate) const TIMELINE_GROUP_MESSAGE_GAP: Pixels = px(4.);
 pub(crate) const TIMELINE_MESSAGE_END_BOTTOM_SPACING: Pixels = TIMELINE_EDGE_PADDING;
 pub(crate) const TIMELINE_ITEM_BOTTOM_SPACING: Pixels = px(10.);
 pub(crate) const TIMELINE_END_BOTTOM_SPACING: Pixels = TIMELINE_EDGE_PADDING;
 pub(crate) const TIMELINE_ROW_MEASUREMENT_GUARD: Pixels = px(1.);
+
+pub(super) fn media_placeholder_size(content_width: Pixels, body_width: Pixels) -> Size<Pixels> {
+    // Match the user bubble's maximum width before accounting for the agent avatar.
+    let column = content_width - 2. * TIMELINE_CONTENT_HORIZONTAL_PADDING;
+    let width = (column * USER_MESSAGE_WIDTH_FRACTION)
+        .max(px(1.))
+        .min(body_width);
+    gpui_kit::size(width, width * (3. / 4.))
+}
+
+pub(super) fn is_standalone_media(content: &TimelineItemPresentation) -> bool {
+    matches!(content.kind, TimelineItemKind::AgentMessage)
+        && matches!(content.attachments.as_slice(), [part]
+            if matches!(part.kind, TimelineAttachmentKind::Image | TimelineAttachmentKind::Video)
+                && content.text == part.title)
+        && content.html_publications.is_empty()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TimelineRowTopSpacing {
@@ -113,7 +134,7 @@ impl TimelineGrouping {
             rows,
             &groups,
             projection,
-            current_principal_id,
+            None,
             presentation_context,
             message_text_bottom_inset,
         )
@@ -123,7 +144,7 @@ impl TimelineGrouping {
         rows: &[TimelineRenderRow],
         groups: &[pioneer_client::timeline::presentation::TimelineGroup],
         projection: &ConversationViewState,
-        _current_principal_id: Option<&str>,
+        snapshot: Option<&TimelineSnapshot>,
         presentation_context: TimelinePresentationContext,
         message_text_bottom_inset: Pixels,
     ) -> Rc<Self> {
@@ -167,6 +188,14 @@ impl TimelineGrouping {
                 None => None,
             };
             if let Some(source) = source {
+                let ends_with_media = snapshot.is_some_and(|snapshot| {
+                    snapshot.rows().get(end).is_some_and(|row| {
+                        (row.is_running_media()
+                            && (presentation_context.task_child_thread
+                                || snapshot.is_task_run_thread()))
+                            || row.content().is_some_and(is_standalone_media)
+                    })
+                });
                 avatar_groups.push(TimelineAvatarGroup {
                     activity_id: format!("avatar:{}", rows[index].key()),
                     first_row_index: index,
@@ -176,6 +205,7 @@ impl TimelineGrouping {
                         &rows[end],
                         projection,
                         end + 1 == rows.len(),
+                        ends_with_media,
                         message_text_bottom_inset,
                     ),
                 });
@@ -266,6 +296,7 @@ fn avatar_group_bottom_inset(
     row: &TimelineRenderRow,
     projection: &ConversationViewState,
     is_timeline_end: bool,
+    ends_with_media: bool,
     message_text_bottom_inset: Pixels,
 ) -> Pixels {
     let message_end_spacing = message_text_bottom_inset
@@ -279,6 +310,10 @@ fn avatar_group_bottom_inset(
     } else {
         TIMELINE_ITEM_BOTTOM_SPACING
     };
+    // Both media states use render_item_row. Their visible edge has no text leading.
+    if ends_with_media {
+        return item_end_spacing + TIMELINE_ROW_MEASUREMENT_GUARD;
+    }
     match row {
         TimelineRenderRow::Timeline(TimelineRow {
             kind: TimelineRowKind::UserMessage { .. },
@@ -332,6 +367,18 @@ mod tests {
     use pioneer_client::timeline::types::PersistedActorRef;
     use pioneer_client::timeline::types::PrincipalId;
     use pioneer_client::timeline::types::ThreadMode;
+
+    #[test]
+    fn media_placeholder_matches_user_width_and_shrinks_in_narrow_agent_rows() {
+        assert_eq!(
+            media_placeholder_size(px(800.), px(712.)),
+            gpui_kit::size(px(564.), px(423.))
+        );
+        assert_eq!(
+            media_placeholder_size(px(160.), px(72.)),
+            gpui_kit::size(px(72.), px(54.))
+        );
+    }
 
     fn principal(value: &str) -> PrincipalId {
         PrincipalId::new(value).expect("valid principal id")

@@ -122,7 +122,7 @@ fn catalog_support(
             // A vector output identifies this operation, unlike text output.
             embedding_output_support(&output)
         }
-        ModelPurpose::Image => None,
+        ModelPurpose::Image | ModelPurpose::Video => None,
         // Current catalog sources have no operation-specific transcription
         // evidence. Audio input + text output can also describe chat.
         ModelPurpose::Transcription => None,
@@ -232,7 +232,7 @@ pub(crate) fn filter_models(
 ) -> Vec<ProviderModelInfo> {
     let adapter_supports = match purpose {
         ModelPurpose::Chat => true,
-        ModelPurpose::Image => {
+        ModelPurpose::Image | ModelPurpose::Video => {
             !provider.trim().is_empty() && !provider.trim().starts_with("cli_runtime:")
         }
         ModelPurpose::Embeddings => capabilities.embeddings,
@@ -241,6 +241,9 @@ pub(crate) fn filter_models(
     models.retain_mut(|model| {
         let native = match purpose {
             ModelPurpose::Image => Some(image_supported(model, catalog, provider)),
+            ModelPurpose::Video => {
+                Some(crate::video_generation::supported(model, catalog, provider))
+            }
             ModelPurpose::Chat => {
                 model
                     .capabilities

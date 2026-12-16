@@ -105,7 +105,7 @@ impl ThreadViewConfig {
 
 /// Only semantic navigation crosses the feature boundary.
 pub enum ThreadNavigationEvent {
-    OpenFileViewer(AnyView),
+    OpenFileViewer(AnyView, Entity<crate::FileViewerControls>),
     CloseFileViewer,
     OpenTaskThread {
         parent_thread_id: String,
@@ -364,9 +364,12 @@ impl ThreadView {
                         ThreadScreenEvent::CancelMessageEdit => view
                             .composer
                             .update(cx, |view, cx| view.cancel_composer_message_edit(window, cx)),
-                        ThreadScreenEvent::OpenFileViewer(content) => {
+                        ThreadScreenEvent::OpenFileViewer(content, controls) => {
                             if view.visible {
-                                cx.emit(ThreadNavigationEvent::OpenFileViewer(content.clone()));
+                                cx.emit(ThreadNavigationEvent::OpenFileViewer(
+                                    content.clone(),
+                                    controls.clone(),
+                                ));
                             }
                         }
                         ThreadScreenEvent::CloseFileViewer => {

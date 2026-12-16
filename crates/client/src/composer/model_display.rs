@@ -107,8 +107,7 @@ impl ClientCore {
                 reasoning_effort: domain.selected_reasoning_effort.clone(),
                 request: ComposerModelDisplayRequestState::Ready,
                 label: Some(presentation::model_selector_model_display_name(row)),
-                image_inputs: (picker.purpose == pioneer_protocol::ModelPurpose::Image)
-                    .then(|| row.capabilities.clone()),
+                image_inputs: picker.purpose.is_media().then(|| row.capabilities.clone()),
                 reasoning_effort_label: picker
                     .reasoning_rows()
                     .into_iter()
@@ -370,7 +369,7 @@ impl ClientCore {
                     &response,
                 )
                 .label;
-                if request.purpose == pioneer_protocol::ModelPurpose::Image {
+                if request.purpose.is_media() {
                     display.image_inputs = response
                         .models
                         .iter()

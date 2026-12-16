@@ -55,6 +55,8 @@ pub struct ProviderSummaryCapabilities {
     #[serde(default)]
     pub image_generation: bool,
     #[serde(default)]
+    pub video_generation: bool,
+    #[serde(default)]
     pub embeddings: bool,
     #[serde(default)]
     pub transcription: bool,
@@ -86,11 +88,24 @@ pub enum ModelPurpose {
     #[default]
     Chat,
     Image,
+    Video,
     Embeddings,
     Transcription,
 }
 
 impl ModelPurpose {
+    pub const fn media_output(self) -> Option<&'static str> {
+        match self {
+            Self::Image => Some("image"),
+            Self::Video => Some("video"),
+            Self::Chat | Self::Embeddings | Self::Transcription => None,
+        }
+    }
+
+    pub const fn is_media(self) -> bool {
+        self.media_output().is_some()
+    }
+
     fn is_chat(&self) -> bool {
         *self == Self::Chat
     }
@@ -115,6 +130,8 @@ mod model_purpose_tests {
         assert_eq!(serde_json::to_value(&params).unwrap(), legacy);
         params.purpose = ModelPurpose::Image;
         assert_eq!(serde_json::to_value(&params).unwrap()["purpose"], "image");
+        params.purpose = ModelPurpose::Video;
+        assert_eq!(serde_json::to_value(&params).unwrap()["purpose"], "video");
     }
 }
 
@@ -199,6 +216,9 @@ pub struct ProviderModelCapabilities {
     pub min_input_images: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_input_images: Option<u64>,
+    /// A single source photo can anchor the opening frame of a video.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_first_frame: Option<bool>,
 }
 
 impl ProviderModelCapabilities {

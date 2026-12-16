@@ -5,7 +5,8 @@ pub struct Migration;
 
 // SeaQuery has no ALTER CHECK ... NOT VALID / VALIDATE CONSTRAINT.
 // Validation scans each existing table once. No columns or row data change.
-// Down deliberately fails if Image rows exist, preserving those conversations.
+// Speech synthesis and general audio generation have distinct composer modes.
+// Down fails if any row still uses a mode the previous schema cannot represent.
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {

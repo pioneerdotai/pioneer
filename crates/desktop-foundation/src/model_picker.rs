@@ -302,7 +302,10 @@ impl ModelPicker {
         let colors = RowColors::new(cx);
         let text = self.text;
         let transcription = self.mode == ProviderModelSelectorMode::Transcription;
-        let image = self.mode == ProviderModelSelectorMode::Image;
+        let media = matches!(
+            self.mode,
+            ProviderModelSelectorMode::Image | ProviderModelSelectorMode::Video
+        );
         let row = move |index, model: &ProviderModelInfo| {
             let from_model = transcription
                 .then(|| present::transcription_model_selector_presentation(model))
@@ -345,7 +348,7 @@ impl ModelPicker {
                                 },
                             ),
                     )
-                    .when(image, |parent| {
+                    .when(media, |parent| {
                         let caps = &model.capabilities;
                         let mut inputs = Vec::new();
                         if caps.accepts_image_prompt() {
@@ -360,7 +363,15 @@ impl ModelPicker {
                                 Some(max) => format!("{min}–{max}"),
                                 None => format!("{min}+"),
                             };
-                            inputs.push(format!("{} × {count}", text("input_images")));
+                            let label = match caps.video_first_frame {
+                                Some(true) if caps.max_input_images == Some(1) => {
+                                    "input_first_frame"
+                                }
+                                Some(true) => "input_frame_or_references",
+                                Some(false) => "input_references",
+                                None => "input_images",
+                            };
+                            inputs.push(format!("{} × {count}", text(label)));
                         }
                         parent.child(div().text_xs().opacity(0.8).child(inputs.join(" + ")))
                     })

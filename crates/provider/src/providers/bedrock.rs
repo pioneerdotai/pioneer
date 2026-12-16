@@ -1230,7 +1230,7 @@ impl crate::traits::Provider for BedrockProvider {
                 Some(BedrockImageCodec::TextImage) => 5,
                 _ => 0,
             };
-            crate::image_generation::limit_references(std::slice::from_mut(model), max);
+            crate::media::limit_references(std::slice::from_mut(model), max);
         }
         Ok(models)
     }

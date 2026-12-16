@@ -664,10 +664,12 @@ impl FloatingChat {
             window,
             |view, thread, event, window, cx| {
                 match event {
-                    ThreadNavigationEvent::OpenFileViewer(content) => {
+                    ThreadNavigationEvent::OpenFileViewer(content, controls) => {
                         if view.file_viewer.is_none() && thread.read(cx).is_visible() {
                             view.file_viewer = Some(crate::file_viewer::FileViewer::new(
                                 content.clone(),
+                                controls.clone(),
+                                Self::close_file_viewer,
                                 window,
                                 cx,
                             ));
@@ -867,7 +869,7 @@ impl Render for FloatingChat {
             )
             .child(div().flex_1().min_h_0().w_full().map(|body| {
                 if let Some(viewer) = &self.file_viewer {
-                    body.child(viewer.render(Self::close_file_viewer, cx))
+                    body.child(viewer.render(cx))
                 } else {
                     body.children(self.thread.as_ref().map(|(_, thread)| thread.clone()))
                         .children(self.document.clone())

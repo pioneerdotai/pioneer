@@ -1,7 +1,7 @@
 use super::{OperationContext, TurnTaskCompletion};
 use anyhow::{Context, ensure};
 use pioneer_protocol::{ArtifactKind, ModelPurpose, UserInput};
-use pioneer_provider::{ImageGenerationRequest, Provider};
+use pioneer_provider::{ImageGenerationRequest, Provider, VideoGenerationRequest};
 use std::sync::Arc;
 
 fn request_parts(
@@ -27,7 +27,7 @@ fn request_parts(
                     .context("Source image version is unavailable")?;
                 ensure!(
                     source.content_type == pioneer_provider::InputContentType::Image,
-                    "Only image attachments are supported in Image mode"
+                    "Only image attachments are supported in media generation"
                 );
                 ensure!(
                     source
@@ -50,6 +50,7 @@ fn request_parts(
 
 pub(crate) async fn execute(
     context: OperationContext,
+    purpose: ModelPurpose,
     provider: Arc<dyn Provider>,
     input: Vec<UserInput>,
     resolved: Vec<crate::ResolvedArtifactInput>,
@@ -58,41 +59,78 @@ pub(crate) async fn execute(
         let (prompt, images) = request_parts(&context.key.workspace_id, &input, &resolved)?;
         let image_count = images.len();
         let provider = provider.as_ref();
-        let submit = async {
-            // Recheck current model availability under this connection.
-            let models = provider
-                .list_models_for_selection(ModelPurpose::Image)
-                .await?;
-            let model = models
+        let model = async {
+            provider
+                .list_models_for_selection(purpose)
+                .await?
                 .into_iter()
                 .find(|m| m.id == context.model)
-                .context("Choose an API model that advertises image generation")?;
-            let request =
-                ImageGenerationRequest::prepare(provider.name(), model, prompt, images).await?;
-            provider.generate_image(request).await
+                .context("Choose an available API model for this generation mode")
         };
-        let generation = context.generation(provider, submit, |handle| async move {
-            provider.poll_image_generation(&handle).await
-        });
-        let image = crate::chat::observe_operation(
-            provider,
-            &context.model,
-            provider.image_usage_profile(image_count),
-            &context.key,
-            &context.events,
-            generation,
-            |response| response.usage.as_ref(),
-        )
-        .await?;
+        let (name, kind, bytes, mime, extension) = if purpose == ModelPurpose::Video {
+            let submit = async {
+                let request =
+                    VideoGenerationRequest::prepare(provider.name(), model.await?, prompt, images)
+                        .await?;
+                provider.generate_video(request).await
+            };
+            let generation = context.generation(provider, submit, |handle| async move {
+                provider.poll_video_generation(&handle).await
+            });
+            let video = crate::chat::observe_operation(
+                provider,
+                &context.model,
+                provider.video_usage_profile(image_count),
+                &context.key,
+                &context.events,
+                generation,
+                |response| response.usage.as_ref(),
+            )
+            .await?;
+            (
+                "video",
+                ArtifactKind::Video,
+                video.bytes,
+                video.mime,
+                video.extension,
+            )
+        } else {
+            let submit = async {
+                let request =
+                    ImageGenerationRequest::prepare(provider.name(), model.await?, prompt, images)
+                        .await?;
+                provider.generate_image(request).await
+            };
+            let generation = context.generation(provider, submit, |handle| async move {
+                provider.poll_image_generation(&handle).await
+            });
+            let image = crate::chat::observe_operation(
+                provider,
+                &context.model,
+                provider.image_usage_profile(image_count),
+                &context.key,
+                &context.events,
+                generation,
+                |response| response.usage.as_ref(),
+            )
+            .await?;
+            (
+                "image",
+                ArtifactKind::GeneratedImage,
+                image.bytes,
+                image.mime,
+                image.extension,
+            )
+        };
         let output = context
             .outputs
             .store(
                 &context.key,
                 super::TurnOutputBytes {
-                    display_name: format!("image-{}.{}", context.key.turn_id, image.extension),
-                    kind: ArtifactKind::GeneratedImage,
-                    mime: image.mime.into(),
-                    bytes: image.bytes,
+                    display_name: format!("{name}-{}.{extension}", context.key.turn_id),
+                    kind,
+                    mime: mime.into(),
+                    bytes,
                 },
                 context.cancellation.clone(),
             )

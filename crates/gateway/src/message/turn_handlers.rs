@@ -15486,6 +15486,7 @@ pub(super) fn provider_model_from_runtime_model_for_reasoning_lookup(
                 .then_some(model.input_modalities),
             min_input_images: None,
             max_input_images: None,
+            video_first_frame: None,
             output_modalities: (!model.output_modalities.is_empty())
                 .then_some(model.output_modalities),
         },
@@ -16494,6 +16495,7 @@ mod tests {
                 input_modalities: None,
                 min_input_images: None,
                 max_input_images: None,
+                video_first_frame: None,
                 output_modalities: None,
                 transcription: None,
             },

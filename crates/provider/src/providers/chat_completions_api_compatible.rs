@@ -466,14 +466,14 @@ impl ChatCompletionsApiCompatibleProvider {
         }
     }
 
-    fn stock_image_api(&self) -> bool {
+    fn uses_stock_endpoint(&self) -> bool {
         crate::provider_definition(&self.name)
             .and_then(|d| d.default_base_url)
             .is_some_and(|url| Self::models_url_for_base(url) == self.models_url())
     }
 
     fn image_path(&self, count: usize) -> &'static str {
-        match (self.stock_image_api(), self.name.as_str(), count) {
+        match (self.uses_stock_endpoint(), self.name.as_str(), count) {
             (_, _, 0) | (true, "together", _) => "/images/generations",
             (true, "venice", 1) => "/image/edit",
             (true, "venice", _) => "/image/multi-edit",
@@ -1929,10 +1929,96 @@ impl crate::traits::Provider for ChatCompletionsApiCompatibleProvider {
         ))
     }
 
+    fn video_usage_profile(&self, _image_count: usize) -> crate::ProviderUsageProfile {
+        crate::ProviderUsageProfile {
+            api: "video_generation".into(),
+            api_version: None,
+            route: crate::usage::route(
+                self.models_url().trim_end_matches("/models"),
+                "/videos/generations",
+            ),
+        }
+    }
+
+    fn supports_video_generation(&self) -> bool {
+        self.name == "xai" && self.uses_stock_endpoint()
+    }
+
+    async fn list_video_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        if !self.supports_video_generation() {
+            return Ok(Vec::new());
+        }
+        let request = self.authorized_get(&self.models_url());
+        crate::video_generation::list(request, self.timeout_policy, self.name(), false).await
+    }
+
+    async fn generate_video(
+        &self,
+        request: crate::VideoGenerationRequest,
+    ) -> Result<crate::video_generation::Job> {
+        anyhow::ensure!(self.supports_video_generation(), "Video API unavailable");
+        let mut body = serde_json::json!({"model":request.model.id,"prompt":request.prompt});
+        match request.images.as_slice() {
+            [] => {}
+            [image] => body["image"] = serde_json::json!({"url":image.data_url()}),
+            images => {
+                body["reference_images"] = serde_json::Value::Array(
+                    images
+                        .iter()
+                        .map(|image| serde_json::json!({"url":image.data_url()}))
+                        .collect(),
+                )
+            }
+        }
+        let base = self.models_url();
+        let submit = self
+            .authorized_post(&format!(
+                "{}/videos/generations",
+                base.trim_end_matches("/models")
+            ))
+            .json(&body);
+        let response =
+            crate::video_generation::json_response(submit, self.timeout_policy, self.name())
+                .await?;
+        let id = response["request_id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Missing video request ID"))?;
+        crate::video_generation::pending(
+            crate::video_generation::segment(id)?,
+            &response["progress"],
+        )
+    }
+
+    async fn poll_video_generation(
+        &self,
+        job: &crate::ProviderOperationHandle,
+    ) -> Result<crate::video_generation::Job> {
+        anyhow::ensure!(self.supports_video_generation(), "Video API unavailable");
+        let base = self.models_url();
+        let id = crate::video_generation::segment(job.id())?;
+        let poll =
+            self.authorized_get(&format!("{}/videos/{id}", base.trim_end_matches("/models")));
+        let data =
+            crate::video_generation::json_response(poll, self.timeout_policy, self.name()).await?;
+        match data["status"].as_str() {
+            Some("pending" | "processing" | "queued" | "in_progress") => {
+                crate::video_generation::pending(id, &data["progress"])
+            }
+            Some("done") => {
+                let url = data["video"]["url"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("Missing video download"))?;
+                let result = crate::video_generation::signed_download(self.name(), url).await?;
+                crate::video_generation::with_usage(result, self.name(), &data)
+            }
+            _ => anyhow::bail!("Video generation did not complete (job {id})"),
+        }
+    }
+
     async fn list_image_models(&self) -> Result<Vec<ProviderModelInfo>> {
         // A few public endpoints expose a separate operation-specific list.
         // Never change routes on custom endpoints that share an adapter.
-        let stock = self.stock_image_api();
+        let stock = self.uses_stock_endpoint();
         let url = self.models_url();
         let (request, dedicated) = match (stock, self.name()) {
             (true, "xai") => (
@@ -1977,10 +2063,8 @@ impl crate::traits::Provider for ChatCompletionsApiCompatibleProvider {
                         }
                     }
                 }
-                "xai" => crate::image_generation::limit_references(&mut models, 5),
-                "siliconflow" | "nvidia" => {
-                    crate::image_generation::limit_references(&mut models, 0)
-                }
+                "xai" => crate::media::limit_references(&mut models, 5),
+                "siliconflow" | "nvidia" => crate::media::limit_references(&mut models, 0),
                 _ => {}
             }
         }
@@ -1992,7 +2076,7 @@ impl crate::traits::Provider for ChatCompletionsApiCompatibleProvider {
             .base_url
             .trim_end_matches('/')
             .trim_end_matches("/chat/completions");
-        let route = if self.name() == "nvidia" && self.stock_image_api() {
+        let route = if self.name() == "nvidia" && self.uses_stock_endpoint() {
             crate::usage::route("https://ai.api.nvidia.com/v1", "/genai/{model}")
         } else {
             crate::usage::route(base, self.image_path(image_count))
@@ -2019,7 +2103,7 @@ impl crate::traits::Provider for ChatCompletionsApiCompatibleProvider {
             .base_url
             .trim_end_matches('/')
             .trim_end_matches("/chat/completions");
-        let stock = self.stock_image_api();
+        let stock = self.uses_stock_endpoint();
         let request = if stock && self.name() == "nvidia" {
             anyhow::ensure!(
                 request.images.is_empty(),

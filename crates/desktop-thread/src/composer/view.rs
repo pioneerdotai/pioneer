@@ -4,7 +4,7 @@ use crate::composer::ComposerCapability;
 use crate::composer::ComposerCapabilityKind;
 use crate::composer::ComposerView;
 use crate::composer::voice::DesktopVoiceEntryAvailability;
-use crate::image_file::ImagePreview;
+use crate::media_file::MediaPreview;
 use crate::member_picker::MemberPicker;
 use crate::member_picker::member_picker_items;
 use gpui_kit::component::IconName;
@@ -116,8 +116,7 @@ impl ComposerView {
         let policy = self.composer_domain().mode_policy();
         let app_context = self.app_context_state();
         let unsupported_image_input = self.composer_domain().has_unsupported_attachments()
-            || (policy.mode == pioneer_client::timeline::types::ThreadMode::Image
-                && app_context.attachment().is_some());
+            || (policy.mode.is_media() && app_context.attachment().is_some());
         let ask_unavailable = self.ask_runtime_unavailable();
         let composer_error = self
             .composer_edit_target()
@@ -193,8 +192,7 @@ impl ComposerView {
         let desktop_voice_hold_ui_active = self.voice.read(cx).desktop_voice_hold_ui_active();
         let desktop_voice_send_processing = self.voice.read(cx).desktop_voice_send_processing();
         let voice_entry_availability = if unsupported_image_input
-            || (policy.mode == pioneer_client::timeline::types::ThreadMode::Image
-                && !attachments.is_empty())
+            || (policy.mode.is_media() && !attachments.is_empty())
             || ask_unavailable
             || show_app_context
             || editing_message
@@ -781,12 +779,12 @@ impl ComposerView {
         attachment: crate::composer::ComposerAttachment,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let preview = ImagePreview::for_attachment(&attachment).filter(|image| {
-            matches!(image, ImagePreview::Local(_))
+        let preview = MediaPreview::for_attachment(&attachment).filter(|image| {
+            matches!(image, MediaPreview::Local(_))
                 || self.active_artifact_presentation_policy().can_open
         });
         let thumbnail = match (&preview, &attachment.upload_state) {
-            (Some(ImagePreview::Local(path)), ComposerAttachmentUploadState::Local) => {
+            (Some(MediaPreview::Local(path)), ComposerAttachmentUploadState::Local) => {
                 Some(path.clone())
             }
             _ => None,
@@ -829,7 +827,7 @@ impl ComposerView {
                 let screen = self.screen.clone();
                 chip.cursor_pointer().on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    let _ = screen.update(cx, |view, cx| view.preview_image(image.clone(), cx));
+                    let _ = screen.update(cx, |view, cx| view.preview_media(image.clone(), cx));
                 })
             })
             .child(

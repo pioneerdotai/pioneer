@@ -1,9 +1,18 @@
-//! Image content for the file viewer and the generated-image tile.
+//! Version-pinned media tiles and file viewer content.
 use crate::screen::{ThreadScreenEvent, TimelineView};
-use gpui_kit::{prelude::*, *};
+use crate::video_player::{PlayerEvent, VideoPlayer};
+use gpui_kit::{
+    component::{
+        IconName,
+        button::{Button, ButtonVariants},
+        theme::ActiveTheme,
+    },
+    prelude::*,
+    *,
+};
 use pioneer_client::{
     artifacts::{
-        ArtifactRef,
+        ArtifactKind, ArtifactRef,
         workflow::{ArtifactActionIdentity, ArtifactActionKind},
     },
     composer::attachments::{
@@ -14,7 +23,7 @@ use pioneer_client::{
 use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone)]
-pub(crate) enum ImagePreview {
+pub(crate) enum MediaPreview {
     Local(PathBuf),
     Artifact {
         artifact: ArtifactRef,
@@ -22,7 +31,7 @@ pub(crate) enum ImagePreview {
     },
 }
 
-impl ImagePreview {
+impl MediaPreview {
     pub(crate) fn for_attachment(attachment: &ComposerAttachment) -> Option<Self> {
         if attachment.kind != ComposerAttachmentKind::Image {
             return None;
@@ -41,14 +50,36 @@ impl ImagePreview {
     }
 }
 
+/// A viewer-local channel. Dropping the shell's subscription disconnects a
+/// retiring WebView even if GPUI retains its last frame for another draw.
+#[derive(Default)]
+pub struct FileViewerControls {
+    pub close_label: String,
+    pub embedded_close: bool,
+}
+
+pub struct CloseFileViewer;
+impl EventEmitter<CloseFileViewer> for FileViewerControls {}
+
+pub fn media_icon_button(button: Button, cx: &App) -> Div {
+    div().rounded_full().shadow_md().child(
+        button
+            .primary()
+            .rounded_full()
+            .bg(cx.theme().foreground)
+            .text_color(cx.theme().background),
+    )
+}
+
 impl TimelineView {
-    pub(crate) fn preview_image(&mut self, image: ImagePreview, cx: &mut Context<Self>) {
+    pub(crate) fn preview_media(&mut self, media: MediaPreview, cx: &mut Context<Self>) {
         if !self.thread_timeline_view_state.visible {
             return;
         }
-        let content: AnyView = match image {
-            ImagePreview::Local(path) => cx.new(|_| LocalImage(path)).into(),
-            ImagePreview::Artifact {
+        let controls = cx.new(|_| FileViewerControls::default());
+        let content: AnyView = match media {
+            MediaPreview::Local(path) => cx.new(|_| LocalImage(path)).into(),
+            MediaPreview::Artifact {
                 artifact,
                 verified_path,
             } => {
@@ -60,21 +91,21 @@ impl TimelineView {
                     cx.new(|_| LocalImage(path)).into()
                 } else {
                     cx.new(|cx| {
-                        let mut image = ArtifactImage::new(
+                        let mut media = ArtifactMedia::new(
                             self.client.clone(),
                             self.thread_id.clone(),
                             self.files.runtime_root().into_path_buf(),
                             artifact,
-                            ImagePlacement::Viewer,
+                            MediaPlacement::Viewer(controls.clone()),
                         );
-                        image.set_visible(true, cx);
-                        image
+                        media.set_visible(true, cx);
+                        media
                     })
                     .into()
                 }
             }
         };
-        cx.emit(ThreadScreenEvent::OpenFileViewer(content));
+        cx.emit(ThreadScreenEvent::OpenFileViewer(content, controls));
     }
 }
 
@@ -107,13 +138,13 @@ fn full_image(source: impl Into<ImageSource>) -> AnyElement {
         .into_any_element()
 }
 
-pub(crate) enum ImagePlacement {
+pub(crate) enum MediaPlacement {
     Timeline(WeakEntity<TimelineView>),
-    Viewer,
+    Viewer(Entity<FileViewerControls>),
 }
 
-pub(crate) struct ArtifactImage {
-    placement: ImagePlacement,
+pub(crate) struct ArtifactMedia {
+    placement: MediaPlacement,
     client: Arc<ClientCore>,
     thread: String,
     runtime: PathBuf,
@@ -122,16 +153,19 @@ pub(crate) struct ArtifactImage {
     action: Option<ArtifactActionIdentity>,
     download: Option<Task<()>>,
     path: Option<PathBuf>,
+    video_file: Option<std::fs::File>,
+    player: Option<VideoPlayer>,
+    player_events: Option<Task<()>>,
     error: Option<String>,
 }
 
-impl ArtifactImage {
+impl ArtifactMedia {
     pub(crate) fn new(
         client: Arc<ClientCore>,
         thread: String,
         runtime: PathBuf,
         artifact: ArtifactRef,
-        placement: ImagePlacement,
+        placement: MediaPlacement,
     ) -> Self {
         let generation = client.authorization_connection_generation();
         Self {
@@ -144,6 +178,9 @@ impl ArtifactImage {
             action: None,
             download: None,
             path: None,
+            video_file: None,
+            player: None,
+            player_events: None,
             error: None,
         }
     }
@@ -152,13 +189,23 @@ impl ArtifactImage {
             && self.generation == generation
             && self.artifact.artifact_id == artifact.artifact_id
             && self.artifact.version_id == artifact.version_id
+            && self.artifact.kind == artifact.kind
+            && self.artifact.mime_type == artifact.mime_type
             && self.artifact.sha256 == artifact.sha256
             && self.artifact.size_bytes == artifact.size_bytes
+    }
+
+    pub(crate) fn is_video(&self) -> bool {
+        self.artifact.kind == ArtifactKind::Video
     }
 
     // Measuring a row also renders its image. Only a visible tile or an
     // explicitly opened preview may acquire an action for this exact version.
     pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.is_video() && matches!(&self.placement, MediaPlacement::Timeline(_)) {
+            // Only opening a clip may start a potentially large transfer.
+            return;
+        }
         if !visible {
             self.cancel();
             if self.error.as_deref() == Some("cancelled") {
@@ -173,6 +220,69 @@ impl ArtifactImage {
         self.download = None;
         if let Some(id) = self.action.take() {
             self.client.cancel_artifact_action(&id);
+        }
+    }
+
+    fn open_video(
+        &mut self,
+        file: std::fs::File,
+        controls: Entity<FileViewerControls>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> wry::Result<()> {
+        let mime = if self.artifact.mime_type.as_deref() == Some("video/webm") {
+            "video/webm"
+        } else {
+            "video/mp4"
+        };
+        let label = controls.read(cx).close_label.clone();
+        let (player, events) = VideoPlayer::new(file, mime, &label, window, cx)?;
+        self.player = Some(player);
+        self.listen_to_player(controls, events, cx);
+        Ok(())
+    }
+
+    fn listen_to_player(
+        &mut self,
+        controls: Entity<FileViewerControls>,
+        mut events: tokio::sync::mpsc::Receiver<PlayerEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        self.player_events = Some(cx.spawn(async move |view, cx| {
+            // Only the local player page has a deadline, never the video download.
+            let first = tokio::select! {
+                event = events.recv() => event,
+                _ = cx.background_executor().timer(std::time::Duration::from_secs(10)) => None,
+            };
+            if first == Some(PlayerEvent::Ready) {
+                controls.update(cx, |controls, cx| {
+                    controls.embedded_close = true;
+                    cx.notify();
+                });
+                while let Some(event) = events.recv().await {
+                    if event == PlayerEvent::Close {
+                        controls.update(cx, |_, cx| cx.emit(CloseFileViewer));
+                        return;
+                    }
+                }
+            }
+            let _ = view.update(cx, |view, cx| {
+                view.video_failed(&controls, cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn video_failed(&mut self, controls: &Entity<FileViewerControls>, cx: &mut App) {
+        self.player_events = None;
+        self.player = None;
+        self.path = None;
+        self.error = Some("viewer_failed".into());
+        if controls.read(cx).embedded_close {
+            controls.update(cx, |controls, cx| {
+                controls.embedded_close = false;
+                cx.notify();
+            });
         }
     }
 
@@ -237,12 +347,17 @@ impl ArtifactImage {
         self.download = Some(cx.spawn(async move |view, cx| {
             let worker = client.clone();
             let operation = identity.clone();
+            let video = artifact.kind == ArtifactKind::Video;
             let downloaded = cx
                 .background_spawn(async move {
                     let (_, result) = worker
                         .download_artifact_action(
                             &operation,
-                            format!("image-{}", operation.generation),
+                            format!(
+                                "{}-{}",
+                                if video { "video" } else { "image" },
+                                operation.generation
+                            ),
                             runtime,
                         )
                         .map_err(|error| error.code().to_owned())?;
@@ -250,11 +365,20 @@ impl ArtifactImage {
                         || Some(&result.version_id) != artifact.version_id.as_ref()
                         || Some(&result.sha256) != artifact.sha256.as_ref()
                         || Some(result.size_bytes) != artifact.size_bytes
-                        || result.size_bytes > 24 * 1024 * 1024
+                        || result.size_bytes > (if video { 128 } else { 24 }) * 1024 * 1024
                     {
                         return Err("integrity_failed".to_string());
                     }
-                    Ok(result.local_path.as_path().to_owned())
+                    let path = result.local_path.as_path().to_owned();
+                    let file = if video {
+                        Some(
+                            std::fs::File::open(&path)
+                                .map_err(|_| "local_copy_invalid".to_owned())?,
+                        )
+                    } else {
+                        None
+                    };
+                    Ok((path, file))
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
@@ -262,10 +386,11 @@ impl ArtifactImage {
                     return;
                 }
                 match downloaded {
-                    Ok(path)
+                    Ok((path, file))
                         if client.claim_artifact_presentation(&identity)
                             && client.complete_artifact_presentation(&identity, None) =>
                     {
+                        view.video_file = file;
                         view.path = Some(path);
                     }
                     Ok(_) => view.error = Some("cancelled".into()),
@@ -286,14 +411,14 @@ impl ArtifactImage {
     }
 }
 
-impl Drop for ArtifactImage {
+impl Drop for ArtifactMedia {
     fn drop(&mut self) {
         self.cancel();
     }
 }
 
-impl Render for ArtifactImage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Render for ArtifactMedia {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let container = div()
             .id("artifact-image")
             .w_full()
@@ -301,7 +426,40 @@ impl Render for ArtifactImage {
             .flex()
             .items_center();
         let container = match &self.placement {
-            ImagePlacement::Timeline(owner) => {
+            MediaPlacement::Timeline(owner) => {
+                if self.is_video() {
+                    let owner = owner.clone();
+                    let artifact = self.artifact.clone();
+                    let generation = self.generation;
+                    let play = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        let _ = owner.update(cx, |screen, cx| {
+                            if screen.client.authorization_connection_generation() == generation {
+                                screen.preview_media(
+                                    MediaPreview::Artifact {
+                                        artifact: artifact.clone(),
+                                        verified_path: None,
+                                    },
+                                    cx,
+                                );
+                            }
+                        });
+                    };
+                    return container
+                        .h_full()
+                        .justify_center()
+                        .cursor_pointer()
+                        .child(media_icon_button(
+                            Button::new("timeline-video-play")
+                                .debug_selector(|| "timeline-video-play".into())
+                                .icon(IconName::Play)
+                                .accessibility_label(t!("chat.video.play").to_string())
+                                .on_click(play.clone()),
+                            cx,
+                        ))
+                        .on_click(play)
+                        .into_any_element();
+                }
                 let height = px(360.);
                 let tile = container.max_w(px(560.)).h(height);
                 if let Some(path) = self.path.clone() {
@@ -326,8 +484,8 @@ impl Render for ArtifactImage {
                                         if screen.client.authorization_connection_generation()
                                             == generation
                                         {
-                                            screen.preview_image(
-                                                ImagePreview::Artifact {
+                                            screen.preview_media(
+                                                MediaPreview::Artifact {
                                                     artifact: artifact.clone(),
                                                     verified_path: Some(path.clone()),
                                                 },
@@ -341,8 +499,23 @@ impl Render for ArtifactImage {
                 }
                 tile
             }
-            ImagePlacement::Viewer => {
-                if let Some(path) = self.path.clone() {
+            MediaPlacement::Viewer(controls) => {
+                if self.is_video() {
+                    let controls = controls.clone();
+                    if let Some(file) = self.video_file.take()
+                        && self.open_video(file, controls.clone(), window, cx).is_err()
+                    {
+                        self.video_failed(&controls, cx);
+                    }
+                    if let Some(player) = &mut self.player
+                        && controls.read(cx).embedded_close
+                    {
+                        match player.surface(&controls.read(cx).close_label, cx) {
+                            Ok(surface) => return surface.into_any_element(),
+                            Err(_) => self.video_failed(&controls, cx),
+                        }
+                    }
+                } else if let Some(path) = self.path.clone() {
                     return full_image(path);
                 }
                 container.h_full()
@@ -422,6 +595,44 @@ mod tests {
         .unwrap()
     }
 
+    #[gpui_kit::test]
+    fn disconnecting_before_or_after_player_ready_leaves_a_retryable_viewer(
+        cx: &mut TestAppContext,
+    ) {
+        for ready in [false, true] {
+            let controls = cx.new(|_| FileViewerControls::default());
+            let (sender, events) = tokio::sync::mpsc::channel(2);
+            let media = cx.new(|cx| {
+                let mut artifact = image_artifact();
+                artifact.kind = ArtifactKind::Video;
+                artifact.mime_type = Some("video/mp4".into());
+                artifact.display_name = "kite.mp4".into();
+                let mut media = ArtifactMedia::new(
+                    Arc::new(ClientCore::new()),
+                    "parent".into(),
+                    PathBuf::new(),
+                    artifact,
+                    MediaPlacement::Viewer(controls.clone()),
+                );
+                media.path = Some("kite.mp4".into());
+                media.listen_to_player(controls.clone(), events, cx);
+                media
+            });
+            if ready {
+                sender.try_send(PlayerEvent::Ready).unwrap();
+                cx.run_until_parked();
+                assert!(controls.read_with(cx, |state, _| state.embedded_close));
+            }
+            drop(sender);
+            cx.run_until_parked();
+            assert!(!controls.read_with(cx, |state, _| state.embedded_close));
+            media.read_with(cx, |media, _| {
+                assert_eq!(media.error.as_deref(), Some("viewer_failed"));
+                assert!(media.path.is_none() && media.player_events.is_none());
+            });
+        }
+    }
+
     #[test]
     fn composer_preview_distinguishes_files_from_versioned_images() {
         use pioneer_client::composer::attachments::{
@@ -430,16 +641,16 @@ mod tests {
         let path = PathBuf::from("kite.png");
         let local = composer_attachment_from_path(&path).unwrap();
         assert!(
-            matches!(ImagePreview::for_attachment(&local), Some(ImagePreview::Local(p)) if p == path)
+            matches!(MediaPreview::for_attachment(&local), Some(MediaPreview::Local(p)) if p == path)
         );
         let text = composer_attachment_from_path(std::path::Path::new("notes.txt")).unwrap();
-        assert!(ImagePreview::for_attachment(&text).is_none());
+        assert!(MediaPreview::for_attachment(&text).is_none());
 
         let artifact = image_artifact();
         let remote = composer_attachment_from_artifact(artifact.clone()).unwrap();
         assert!(matches!(
-            ImagePreview::for_attachment(&remote),
-            Some(ImagePreview::Artifact { artifact: pinned, verified_path: None }) if pinned == artifact
+            MediaPreview::for_attachment(&remote),
+            Some(MediaPreview::Artifact { artifact: pinned, verified_path: None }) if pinned == artifact
         ));
     }
 
@@ -463,19 +674,19 @@ mod tests {
                 cx,
             );
             let tile = cx.new(|_| {
-                ArtifactImage::new(
+                ArtifactMedia::new(
                     client.clone(),
                     "parent".into(),
                     PathBuf::new(),
                     artifact.clone(),
-                    ImagePlacement::Timeline(screen.downgrade()),
+                    MediaPlacement::Timeline(screen.downgrade()),
                 )
             });
             Root::new(tile, window, cx)
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
         let tile = root.read_with(cx, |root, _| {
-            root.view().clone().downcast::<ArtifactImage>().unwrap()
+            root.view().clone().downcast::<ArtifactMedia>().unwrap()
         });
         tile.read_with(cx, |tile, _| {
             assert!(tile.error.is_none() && tile.download.is_none() && tile.action.is_none());

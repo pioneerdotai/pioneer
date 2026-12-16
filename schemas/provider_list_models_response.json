@@ -181,6 +181,13 @@
             "null"
           ]
         },
+        "video_first_frame": {
+          "description": "A single source photo can anchor the opening frame of a video.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "vision": {
           "type": [
             "boolean",

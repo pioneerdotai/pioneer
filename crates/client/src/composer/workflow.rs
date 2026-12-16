@@ -135,13 +135,13 @@ pub fn resolve_voice_turn_selection(
 
     let requested_provider = non_empty_string(requested_provider);
     let requested_model = non_empty_string(requested_model);
-    if selected_mode == ThreadMode::Image {
+    if selected_mode.is_media() {
         anyhow::ensure!(
             requested_provider
                 .as_deref()
                 .is_some_and(crate::providers::list::is_api_provider_key)
                 && requested_model.is_some(),
-            "Select an image generation model"
+            "Select a generation model"
         );
     }
     let requested_selection = match (requested_provider, requested_model) {
@@ -300,13 +300,13 @@ pub fn resolve_turn_selection(
 
     let requested_provider = non_empty_string(requested_provider);
     let requested_model = non_empty_string(requested_model);
-    if selected_mode == ThreadMode::Image {
+    if selected_mode.is_media() {
         anyhow::ensure!(
             requested_provider
                 .as_deref()
                 .is_some_and(crate::providers::list::is_api_provider_key)
                 && requested_model.is_some(),
-            "Select an image generation model"
+            "Select a generation model"
         );
     }
     let requested_selection = match (requested_provider, requested_model) {
@@ -599,10 +599,14 @@ impl ClientCore {
         let thread_id = Some(operation.target_thread_id().to_owned());
         let text = plan.draft.text;
         let domain = plan.draft.domain;
-        if domain.selected_mode == ThreadMode::Image {
+        if domain.selected_mode.is_media() {
+            anyhow::ensure!(
+                domain.selected_mode != ThreadMode::Video || !text.trim().is_empty(),
+                "Describe the video to generate."
+            );
             anyhow::ensure!(
                 !domain.has_unsupported_attachments() && app_context.is_none(),
-                "Image accepts only source images and text."
+                "Media generation accepts only source images and text."
             );
             if let Some(snapshot) = self.composer_snapshot(&operation.thread_id)
                 && snapshot.draft_id() == operation.draft_id

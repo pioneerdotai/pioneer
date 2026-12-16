@@ -11,12 +11,12 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-pub(super) mod image;
+pub(super) mod media;
 mod operation;
 
 pub(super) enum TurnExecutor {
     Text(Arc<dyn Provider>),
-    Image {
+    Media {
         provider: Arc<dyn Provider>,
         outputs: Arc<dyn TurnOutputStore>,
     },
@@ -25,7 +25,7 @@ pub(super) enum TurnExecutor {
 impl TurnExecutor {
     pub(super) fn provider(&self) -> &Arc<dyn Provider> {
         match self {
-            Self::Text(provider) | Self::Image { provider, .. } => provider,
+            Self::Text(provider) | Self::Media { provider, .. } => provider,
         }
     }
 }

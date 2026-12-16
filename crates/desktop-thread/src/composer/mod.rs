@@ -41,8 +41,7 @@ impl ComposerView {
         if app_context.blocks_send()
             || self.ask_runtime_unavailable()
             || self.composer_domain().has_unsupported_attachments()
-            || (self.composer_domain().selected_mode
-                == pioneer_client::timeline::types::ThreadMode::Image
+            || (self.composer_domain().selected_mode.is_media()
                 && app_context.attachment().is_some())
         {
             return false;

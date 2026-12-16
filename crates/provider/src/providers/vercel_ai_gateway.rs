@@ -264,18 +264,25 @@ impl VercelAiGatewayProvider {
     ) -> Result<reqwest::Response> {
         let response = crate::http::non_stream_request(builder.bearer_auth(&self.key), self.policy)
             .send()
-            .await
-            .map_err(|error| {
-                let Some(transport) = error.downcast_ref::<reqwest::Error>() else {
-                    return error;
-                };
-                let mut facts = ProviderFailureClassification::new(
-                    pioneer_protocol::ProviderFailureClass::NetworkTransient,
-                );
-                facts.is_network_error = true;
-                facts.http_status = transport.status().map(|s| s.as_u16());
-                anyhow::Error::from(SafeFailure(facts))
-            })?;
+            .await;
+        Self::check_response(response, embedding).await
+    }
+
+    async fn check_response(
+        response: Result<reqwest::Response>,
+        embedding: bool,
+    ) -> Result<reqwest::Response> {
+        let response = response.map_err(|error| {
+            let Some(transport) = error.downcast_ref::<reqwest::Error>() else {
+                return error;
+            };
+            let mut facts = ProviderFailureClassification::new(
+                pioneer_protocol::ProviderFailureClass::NetworkTransient,
+            );
+            facts.is_network_error = true;
+            facts.http_status = transport.status().map(|s| s.as_u16());
+            anyhow::Error::from(SafeFailure(facts))
+        })?;
         if response.status().is_success() {
             return Ok(response);
         }
@@ -818,6 +825,80 @@ impl Provider for VercelAiGatewayProvider {
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {
         self.discover_models(false).await
     }
+    fn video_usage_profile(&self, _image_count: usize) -> crate::ProviderUsageProfile {
+        crate::ProviderUsageProfile {
+            api: "video_generation".into(),
+            api_version: None,
+            route: crate::usage::route(
+                self.root.strip_suffix("/v1").unwrap_or(&self.root),
+                "/v4/ai/video-model",
+            ),
+        }
+    }
+
+    fn supports_video_generation(&self) -> bool {
+        true
+    }
+
+    async fn list_video_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        let data = self.discovery().await?;
+        *self.account.write().await = account_status(&data).map(str::to_owned);
+        if account_status(&data) == Some("unavailable") {
+            return Ok(Vec::new());
+        }
+        let rows = data["data"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("Malformed Vercel video catalog"))?;
+        Ok(rows
+            .iter()
+            .filter(|raw| !http_ineligible(raw))
+            .filter_map(|raw| {
+                let (id, facts) = crate::video_generation::vercel_model(raw)?;
+                let mut model = crate::video_generation::model_info(raw, &id, NAME)?;
+                model.capabilities.input_modalities = Some(facts.input);
+                model.capabilities.output_modalities = Some(vec!["video".into()]);
+                model.capabilities.video_first_frame = Some(facts.first_frame);
+                model.capabilities.max_input_images = facts.max_input_images;
+                model.capabilities.min_input_images = facts.min_input_images;
+                Some(model)
+            })
+            .collect())
+    }
+
+    async fn generate_video(
+        &self,
+        request: crate::VideoGenerationRequest,
+    ) -> Result<crate::video_generation::Job> {
+        self.validate_admission(&request.model.id).await?;
+        let mut body = json!({"prompt":request.prompt,"n":1});
+        let files: Vec<_> = request
+            .images
+            .iter()
+            .map(|image| json!({"type":"file","mediaType":image.mime,"data":image.data}))
+            .collect();
+        if files.len() == 1 && request.model.capabilities.video_first_frame == Some(true) {
+            body["image"] = files.into_iter().next().unwrap();
+        } else if !files.is_empty() {
+            body["inputReferences"] = Value::Array(files);
+        }
+        let base = self.root.strip_suffix("/v1").unwrap_or(&self.root);
+        let submit = self
+            .client
+            .post(format!("{base}/v4/ai/video-model"))
+            .header("ai-model-id", request.model.id.as_str())
+            .header("ai-gateway-protocol-version", "0.0.1")
+            .header("ai-gateway-auth-method", "api-key")
+            .header("ai-video-model-specification-version", "4")
+            .header("accept", "text/event-stream")
+            .json(&body);
+        let response =
+            crate::http::send_stream_request(submit.bearer_auth(&self.key), self.policy).await;
+        let stream = Self::check_response(response, false).await?;
+        crate::video_generation::video_stream(stream, NAME, self.policy)
+            .await
+            .map_err(safe_decode)
+    }
+
     async fn list_image_models(&self) -> Result<Vec<ProviderModelInfo>> {
         let value = self.discovery().await?;
         self.apply_operation_snapshot(&value, false, true).await

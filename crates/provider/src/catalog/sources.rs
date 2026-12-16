@@ -1028,12 +1028,14 @@ pub(super) fn vercel(data: &Value) -> Vec<Candidate> {
 /// The public OpenAPI contract is operation-scoped. Resolve a local schema
 /// reference only, without ever fetching a URL supplied in a schema.
 pub(super) fn openai_generation_ids(spec: &Value) -> impl Iterator<Item = (&str, bool)> {
-    operation_ids(openai_image_schema(spec, "/images/generations"))
+    operation_ids(spec, "/images/generations")
 }
 
-fn openai_image_schema<'a>(spec: &'a Value, route: &str) -> &'a Value {
-    let schema =
-        &spec["paths"][route]["post"]["requestBody"]["content"]["application/json"]["schema"];
+fn openai_operation_schema<'a>(spec: &'a Value, route: &str) -> &'a Value {
+    let content = &spec["paths"][route]["post"]["requestBody"]["content"];
+    let schema = content["application/json"]
+        .get("schema")
+        .unwrap_or(&content["multipart/form-data"]["schema"]);
     schema["$ref"]
         .as_str()
         .and_then(|reference| reference.strip_prefix('#'))
@@ -1041,8 +1043,16 @@ fn openai_image_schema<'a>(spec: &'a Value, route: &str) -> &'a Value {
         .unwrap_or(schema)
 }
 
-fn operation_ids(schema: &Value) -> impl Iterator<Item = (&str, bool)> {
-    let model = &schema["properties"]["model"];
+pub(super) fn operation_ids<'a>(
+    spec: &'a Value,
+    route: &str,
+) -> impl Iterator<Item = (&'a str, bool)> + use<'a> {
+    let model = &openai_operation_schema(spec, route)["properties"]["model"];
+    let model = model["$ref"]
+        .as_str()
+        .and_then(|r| r.strip_prefix('#'))
+        .and_then(|path| spec.pointer(path))
+        .unwrap_or(model);
     std::iter::once(model)
         .chain(model["anyOf"].as_array().into_iter().flatten())
         .chain(model["oneOf"].as_array().into_iter().flatten())
@@ -1055,6 +1065,138 @@ fn operation_ids(schema: &Value) -> impl Iterator<Item = (&str, bool)> {
                 .filter(|id| !id.trim().is_empty())
                 .map(move |id| (id, variant["x-openai-enum-deprecations"].get(id).is_some()))
         })
+}
+
+/// Keep video operations out of chat defaults. These facts only qualify
+/// model IDs returned by the active connection's discovery endpoint.
+pub(super) fn video_models(snapshot: &SourceSnapshot) -> super::super::VideoModels {
+    use crate::video_generation::{VideoFacts, router_model};
+    let mut result = super::super::VideoModels::new();
+    if let Some(rows) = snapshot
+        .source_body(ROUTER_VIDEOS)
+        .and_then(|v| v["data"].as_array())
+    {
+        for (id, mut facts) in rows.iter().filter_map(router_model) {
+            facts.source = ROUTER_VIDEOS.into();
+            result
+                .entry("openrouter".into())
+                .or_default()
+                .insert(id, facts);
+        }
+    }
+    if let Some(rows) = snapshot
+        .source_body(SOURCE_URLS[2])
+        .and_then(|v| v["data"].as_array())
+    {
+        for (id, mut facts) in rows
+            .iter()
+            .filter_map(crate::video_generation::vercel_model)
+        {
+            facts.source = SOURCE_URLS[2].into();
+            result
+                .entry("vercel-ai-gateway".into())
+                .or_default()
+                .insert(id, facts);
+        }
+    }
+    if let Some(spec) = snapshot.source_body(OPENAI_SPEC) {
+        for (id, deprecated) in operation_ids(spec, "/videos") {
+            let mut facts = VideoFacts::new(OPENAI_SPEC, true);
+            facts.max_input_images = Some(1);
+            facts.deprecated = deprecated;
+            result
+                .entry("openai".into())
+                .or_default()
+                .insert(id.into(), facts);
+        }
+    }
+    for (key, row) in snapshot
+        .source_body(OPERATION_METADATA)
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        let outputs = row["supported_output_modalities"].as_array();
+        let video_output = outputs.is_some_and(|out| out.iter().any(|m| m == "video"));
+        let interactions = row["supported_endpoints"]
+            .as_array()
+            .is_some_and(|endpoints| {
+                endpoints
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|s| s.ends_with("/interactions")))
+            });
+        if (row["mode"] != "video_generation" && !(interactions && video_output))
+            || (outputs.is_some() && !video_output)
+        {
+            continue;
+        }
+        let Some(source) = row["litellm_provider"].as_str() else {
+            continue;
+        };
+        let Some(definition) = crate::provider_definition(&source.replace('_', "-")) else {
+            continue;
+        };
+        // The Interactions adapter cannot submit legacy long-running predictions.
+        if definition.name == "gemini" && !interactions {
+            continue;
+        }
+        let id = key
+            .strip_prefix(source)
+            .and_then(|v| v.strip_prefix('/'))
+            .unwrap_or(key);
+        if id.is_empty() || id.contains(['*', ' ']) {
+            continue;
+        }
+        let inputs = row["supported_modalities"].as_array();
+        if inputs.is_some_and(|v| !v.iter().any(|m| m == "text")) {
+            continue;
+        }
+        let images = inputs.is_some_and(|v| v.iter().any(|m| m == "image"));
+        result
+            .entry(super::super::catalog_provider(definition.name))
+            .or_default()
+            .entry(id.to_owned())
+            .or_insert_with(|| {
+                let mut facts = VideoFacts::new(OPERATION_METADATA, images);
+                if interactions {
+                    facts.first_frame = false;
+                }
+                facts
+            });
+    }
+    for (source, data) in snapshot
+        .source_body(SOURCE_URLS[0])
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        let Some(definition) = crate::provider_definition(source) else {
+            continue;
+        };
+        for (id, row) in data["models"].as_object().into_iter().flatten() {
+            let modalities = &row["modalities"];
+            if !modalities["output"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|m| m == "video"))
+            {
+                continue;
+            }
+            let Some(input) = modalities["input"].as_array() else {
+                continue;
+            };
+            if !input.iter().any(|m| m == "text") {
+                continue;
+            }
+            result
+                .entry(super::super::catalog_provider(definition.name))
+                .or_default()
+                .entry(id.clone())
+                .or_insert_with(|| {
+                    VideoFacts::new(SOURCE_URLS[0], input.iter().any(|m| m == "image"))
+                });
+        }
+    }
+    result
 }
 
 pub(super) fn router_image(row: &Value) -> Option<(String, crate::image_generation::ImageFacts)> {
@@ -1164,12 +1306,13 @@ pub(super) fn image_models(snapshot: &SourceSnapshot) -> super::super::ImageMode
     // Each OpenAI operation publishes its own model enum. Only the overlap
     // accepts both prompts alone and prompts with references.
     if let Some(spec) = snapshot.source_body(OPENAI_SPEC) {
-        let edits = openai_image_schema(spec, "/images/edits");
+        let edits = openai_operation_schema(spec, "/images/edits");
         let images = &edits["properties"]["images"];
         let models = result.entry("openai".into()).or_default();
         let generation_ids: std::collections::BTreeMap<_, _> =
             openai_generation_ids(spec).collect();
-        let edit_ids: std::collections::BTreeMap<_, _> = operation_ids(edits).collect();
+        let edit_ids: std::collections::BTreeMap<_, _> =
+            operation_ids(spec, "/images/edits").collect();
         for &id in generation_ids.keys().chain(
             edit_ids
                 .keys()

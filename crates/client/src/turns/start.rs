@@ -90,10 +90,10 @@ pub fn text_user_input(text: &str) -> Option<UserInput> {
 
 pub fn turn_start_params_from_plan(plan: TurnStartParamsPlan) -> TurnStartParams {
     let is_message = plan.mode == Some(ThreadMode::Message);
-    let omit_text_options = is_message || plan.mode == Some(ThreadMode::Image);
+    let omit_text_options = is_message || plan.mode.is_some_and(ThreadMode::is_media);
     let agent = !matches!(
         plan.mode,
-        Some(ThreadMode::Message | ThreadMode::Chat | ThreadMode::Image)
+        Some(ThreadMode::Message | ThreadMode::Chat | ThreadMode::Image | ThreadMode::Video)
     );
     TurnStartParams {
         service_mode: if omit_text_options

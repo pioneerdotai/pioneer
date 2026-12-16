@@ -110,6 +110,10 @@
         "transcription": {
           "type": "boolean",
           "default": false
+        },
+        "video_generation": {
+          "type": "boolean",
+          "default": false
         }
       }
     }

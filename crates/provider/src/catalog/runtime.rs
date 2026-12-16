@@ -73,6 +73,7 @@ impl SavedCatalog {
         )?
         .with_billing_models(self.catalog.billing_models.clone())?;
         catalog.image_models = self.catalog.image_models.clone();
+        catalog.video_models = self.catalog.video_models.clone();
         Ok(catalog)
     }
 }
@@ -152,7 +153,7 @@ fn prepare_update(directory: &Path, snapshot: generator::SourceSnapshot) -> Resu
     let mut generated = generator::generate(&snapshot, false)?;
     if generator::SOURCE_URLS
         .iter()
-        .chain(generator::IMAGE_SOURCES.iter())
+        .chain(generator::OPERATION_SOURCES.iter())
         .any(|url| snapshot.source_body(url).is_none())
     {
         match load_saved_cache(directory) {
@@ -251,9 +252,21 @@ fn retain_unavailable_sources(
     }
     let refreshed = SOURCE_URLS
         .into_iter()
-        .chain(generator::IMAGE_SOURCES)
+        .chain(generator::OPERATION_SOURCES)
         .filter(|url| snapshot.source_body(url).is_some())
         .collect::<std::collections::BTreeSet<_>>();
+    for (provider, models) in previous.video_models {
+        for (id, facts) in models {
+            if !refreshed.contains(facts.source.as_str()) {
+                current
+                    .video_models
+                    .entry(provider.clone())
+                    .or_default()
+                    .entry(id)
+                    .or_insert(facts);
+            }
+        }
+    }
     for (provider, models) in previous.image_models {
         let source = generator::model_list_sources()
             .find_map(|(url, key)| (key == provider.as_str()).then_some(url))
@@ -521,6 +534,53 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn video_catalog_survives_a_failed_refresh_and_respects_native_removal() {
+        use super::super::generator::{ROUTER_VIDEOS, SourceResponse};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = snapshot("video catalog");
+        let listing = |id: &str| {
+            json!({"data":[{"id":id,"input_modalities":["text","image"],
+            "required_input_modalities":["text","image"],"supported_frame_images":["first_frame"],
+            "output_modalities":["video"]}]})
+        };
+        source.sources.insert(
+            ROUTER_VIDEOS.into(),
+            SourceResponse {
+                status: 200,
+                body: listing("new-film"),
+                error: None,
+            },
+        );
+        prepare_update(dir.path(), source.clone()).unwrap();
+        let restored = load_saved_cache(dir.path())
+            .unwrap()
+            .unwrap()
+            .validate()
+            .unwrap();
+        assert_eq!(
+            restored
+                .video_facts("openrouter", "new-film")
+                .unwrap()
+                .min_input_images,
+            Some(1)
+        );
+        assert!(restored.video_facts("openai", "new-film").is_none());
+        assert!(restored.model("openrouter", "new-film").is_none());
+        source.sources.get_mut(ROUTER_VIDEOS).unwrap().body = json!({"data":[{}]});
+        assert!(
+            prepare_update(dir.path(), source.clone())
+                .unwrap()
+                .video_facts("openrouter", "new-film")
+                .is_some()
+        );
+        source.sources.get_mut(ROUTER_VIDEOS).unwrap().body = listing("replacement");
+        let fresh = prepare_update(dir.path(), source).unwrap();
+        assert!(fresh.video_facts("openrouter", "new-film").is_none());
+        assert!(fresh.video_facts("openrouter", "replacement").is_some());
     }
 
     #[test]

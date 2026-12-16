@@ -115,7 +115,9 @@ impl ComposerModelPickerView {
             input.selector.mode(),
             false,
             api_provider_title,
-            if input.purpose == pioneer_client::providers::store::ProviderModelKind::Image {
+            if input.purpose == pioneer_client::providers::store::ProviderModelKind::Video {
+                video_picker_text
+            } else if input.purpose == pioneer_client::providers::store::ProviderModelKind::Image {
                 image_picker_text
             } else {
                 picker_text
@@ -278,6 +280,14 @@ impl ComposerModelPickerView {
 fn image_picker_text(key: &str) -> String {
     picker_text(if key == "no_models" {
         "no_image_models"
+    } else {
+        key
+    })
+}
+
+fn video_picker_text(key: &str) -> String {
+    picker_text(if key == "no_models" {
+        "no_video_models"
     } else {
         key
     })

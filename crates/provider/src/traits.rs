@@ -259,6 +259,40 @@ pub trait Provider: Send + Sync {
         anyhow::bail!("This provider does not support polling image generation")
     }
 
+    fn supports_video_generation(&self) -> bool {
+        false
+    }
+
+    async fn list_video_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        if !self.supports_video_generation() {
+            return Ok(Vec::new());
+        }
+        self.list_models().await
+    }
+
+    fn video_usage_profile(&self, _image_count: usize) -> crate::ProviderUsageProfile {
+        crate::ProviderUsageProfile {
+            api: "video_generation".into(),
+            api_version: None,
+            route: None,
+        }
+    }
+
+    async fn generate_video(
+        &self,
+        _request: crate::VideoGenerationRequest,
+    ) -> Result<crate::GenerationResult<crate::VideoGenerationResponse>> {
+        anyhow::bail!("This provider does not offer video generation")
+    }
+
+    /// Only adapters that can return Pending need to implement this.
+    async fn poll_video_generation(
+        &self,
+        _operation: &crate::ProviderOperationHandle,
+    ) -> Result<crate::GenerationResult<crate::VideoGenerationResponse>> {
+        anyhow::bail!("This provider does not support polling video generation")
+    }
+
     /// False means the adapter does not support remote cancellation.
     async fn cancel_generation(&self, _operation: &crate::ProviderOperationHandle) -> Result<bool> {
         Ok(false)
@@ -275,6 +309,8 @@ pub trait Provider: Send + Sync {
             ModelPurpose::Chat => self.list_models().await?,
             ModelPurpose::Image if !self.supports_image_generation() => return Ok(Vec::new()),
             ModelPurpose::Image => self.list_image_models().await?,
+            ModelPurpose::Video if !self.supports_video_generation() => return Ok(Vec::new()),
+            ModelPurpose::Video => self.list_video_models().await?,
             ModelPurpose::Embeddings => self.list_embedding_models().await?,
             ModelPurpose::Transcription => self.list_transcription_models().await?,
         };

@@ -173,6 +173,7 @@ pub struct ProviderModelSelectorState {
 pub enum ProviderModelSelectorMode {
     Chat,
     Image,
+    Video,
     Compaction,
     /// Chat models used outside the Native turn/compaction execution pipeline.
     AuxiliaryChat,
@@ -344,6 +345,9 @@ impl ProviderModelSelectorState {
                 | ProviderModelSelectorMode::AuxiliaryChat => provider.name != "local",
                 ProviderModelSelectorMode::Image => {
                     provider.capabilities.image_generation && is_api_provider_key(&provider.name)
+                }
+                ProviderModelSelectorMode::Video => {
+                    provider.capabilities.video_generation && is_api_provider_key(&provider.name)
                 }
                 ProviderModelSelectorMode::SelfImprovement => {
                     provider.capabilities.self_improvement
@@ -744,6 +748,7 @@ fn provider_model_from_runtime_model(
                 .then_some(model.input_modalities),
             min_input_images: None,
             max_input_images: None,
+            video_first_frame: None,
             output_modalities: (!model.output_modalities.is_empty())
                 .then_some(model.output_modalities),
         },
@@ -849,6 +854,7 @@ mod tests {
             ProviderModelSelectorMode::Compaction,
             ProviderModelSelectorMode::AuxiliaryChat,
             ProviderModelSelectorMode::Image,
+            ProviderModelSelectorMode::Video,
             ProviderModelSelectorMode::Embeddings,
             ProviderModelSelectorMode::Transcription,
         ] {
@@ -1287,6 +1293,7 @@ mod tests {
                     name: "openai".to_owned(),
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
                         image_generation: false,
+                        video_generation: false,
                         self_improvement: true,
                         ..Default::default()
                     },
@@ -1299,6 +1306,7 @@ mod tests {
                     name: "local".to_owned(),
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
                         image_generation: false,
+                        video_generation: false,
                         self_improvement: false,
                         ..Default::default()
                     },
@@ -1345,6 +1353,7 @@ mod tests {
                     name: "openai".to_owned(),
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
                         image_generation: false,
+                        video_generation: false,
                         embeddings: true,
                         transcription: false,
                         ..Default::default()
@@ -1426,6 +1435,7 @@ mod tests {
                     name: "local".to_owned(),
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
                         image_generation: false,
+                        video_generation: false,
                         embeddings: true,
                         transcription: true,
                         ..Default::default()
@@ -1439,6 +1449,7 @@ mod tests {
                     name: "remote-transcription".to_owned(),
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
                         image_generation: false,
+                        video_generation: false,
                         embeddings: false,
                         transcription: true,
                         ..Default::default()
@@ -1452,6 +1463,7 @@ mod tests {
                     name: "openai".to_owned(),
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
                         image_generation: false,
+                        video_generation: false,
                         embeddings: true,
                         transcription: false,
                         ..Default::default()
@@ -1550,6 +1562,7 @@ mod tests {
                 name: "openai".to_owned(),
                 capabilities: pioneer_protocol::ProviderSummaryCapabilities {
                     image_generation: false,
+                    video_generation: false,
                     embeddings: true,
                     transcription: false,
                     ..Default::default()
@@ -1563,6 +1576,7 @@ mod tests {
                 name: "local".to_owned(),
                 capabilities: pioneer_protocol::ProviderSummaryCapabilities {
                     image_generation: false,
+                    video_generation: false,
                     embeddings: true,
                     transcription: false,
                     ..Default::default()
