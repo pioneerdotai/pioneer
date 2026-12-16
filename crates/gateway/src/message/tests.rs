@@ -17590,7 +17590,7 @@ async fn turn_start_with_capabilities_materializes_user_message_attachments() {
                 .expect("pack fixture should persist");
         }
         let crud_store_for_history = crud_store.clone();
-        let capture_provider = Arc::new(CaptureSummaryProvider::new("capability answer"));
+        let capture_provider = Arc::new(MainCaptureProvider::new("capability answer"));
         let provider_registry = Arc::new(pioneer_provider::ProviderRegistry::with_provider(
             "openai",
             capture_provider,
@@ -17610,6 +17610,7 @@ async fn turn_start_with_capabilities_materializes_user_message_attachments() {
                 &registry_root,
             ),
         );
+        seed_ready_fake_mcp_server(&processor, &crud_store_for_history, &workspace_id).await;
         let thread = start_thread_for_artifact_test(
             &processor,
             connection_id,
@@ -17628,6 +17629,7 @@ async fn turn_start_with_capabilities_materializes_user_message_attachments() {
             "params": {
                 "thread_id": thread.thread.id,
                 "turn_id": turn_id,
+                "mode": ThreadMode::Agent,
                 "input": [
                     { "type": "text", "text": "use selected capabilities" }
                 ],
@@ -17657,11 +17659,11 @@ async fn turn_start_with_capabilities_materializes_user_message_attachments() {
                         "label": "resend"
                     },
                     {
-                        "id": "mcp-tool:workspace:resend:send_email",
+                        "id": "mcp-tool:workspace:resend:send",
                         "kind": {
                             "type": "mcpTool",
                             "serverName": "resend",
-                            "rawToolName": "send_email",
+                            "rawToolName": "send",
                             "scopeKind": "workspace"
                         },
                         "label": "resend / Send Email"
@@ -17736,10 +17738,10 @@ async fn turn_start_with_capabilities_materializes_user_message_attachments() {
         assert!(matches!(
             &attachments[4],
             UserMessageAttachment::McpTool { capability }
-                if capability.id == "mcp-tool:workspace:resend:send_email"
+                if capability.id == "mcp-tool:workspace:resend:send"
                     && capability.label == "resend / Send Email"
                     && capability.server_name == "resend"
-                    && capability.raw_tool_name == "send_email"
+                    && capability.raw_tool_name == "send"
                     && capability.scope_kind == McpScopeKind::Workspace
         ));
 
@@ -17827,7 +17829,7 @@ async fn turn_start_with_capabilities_materializes_user_message_attachments() {
             timeline_attachments.iter().any(|attachment| matches!(
                 attachment,
                 UserMessageAttachment::McpTool { capability }
-                    if capability.id == "mcp-tool:workspace:resend:send_email"
+                    if capability.id == "mcp-tool:workspace:resend:send"
             )),
             "semantic timeline user block must preserve MCP chips"
         );
@@ -19816,7 +19818,7 @@ async fn voice_session_transcript_starts_turn_and_preserves_authorized_context_a
         "weather",
     )
     .await;
-    let capture_provider = Arc::new(CaptureSummaryProvider::new("voice answer"));
+    let capture_provider = Arc::new(MainCaptureProvider::new("voice answer"));
     let provider_registry = Arc::new(pioneer_provider::ProviderRegistry::with_provider(
         "openai",
         capture_provider.clone(),
@@ -19826,12 +19828,13 @@ async fn voice_session_transcript_starts_turn_and_preserves_authorized_context_a
         provider_registry,
         session_manager,
         workspace_manager,
-        crud_store,
+        crud_store.clone(),
         test_gateway_secrets(),
         test_summary_config(),
         test_tool_loop_config_with_roots(&system_root, &user_root, &workspace_root, &registry_root),
     )
     .with_test_voice_transcript("voice transcript with context");
+    seed_ready_fake_mcp_server(&processor, &crud_store, &workspace_id).await;
     let thread = start_thread_for_artifact_test(
         &processor,
         connection_id,
@@ -19853,6 +19856,7 @@ async fn voice_session_transcript_starts_turn_and_preserves_authorized_context_a
         "workspace_id": workspace_id,
         "thread_id": thread.thread.id,
         "turn_id": voice_turn_id,
+        "mode": ThreadMode::Agent,
         "prepared_input": [
             {
                 "type": "artifact",
@@ -19867,11 +19871,11 @@ async fn voice_session_transcript_starts_turn_and_preserves_authorized_context_a
                 "label": "tests/weather"
             },
             {
-                "id": "mcp-tool:workspace:resend:send_email",
+                "id": "mcp-tool:workspace:resend:send",
                 "kind": {
                     "type": "mcpTool",
                     "serverName": "resend",
-                    "rawToolName": "send_email",
+                    "rawToolName": "send",
                     "scopeKind": "workspace"
                 },
                 "label": "resend / Send Email"
@@ -20008,12 +20012,17 @@ async fn voice_session_transcript_starts_turn_and_preserves_authorized_context_a
             events::VOICE_SESSION_RESULT => {
                 let notification: JsonRpcNotification = serde_json::from_value(value)
                     .expect("voice/session/result notification should decode");
-                result_payload = Some(
-                    serde_json::from_value(
-                        notification.params.expect("voice/session/result params"),
-                    )
-                    .expect("voice/session/result decode"),
+                let result: VoiceSessionResultNotification = serde_json::from_value(
+                    notification.params.expect("voice/session/result params"),
+                )
+                .expect("voice/session/result decode");
+                assert_eq!(
+                    result.outcome,
+                    VoiceSessionOutcome::TurnStarted,
+                    "{:?}",
+                    result.error
                 );
+                result_payload = Some(result);
             }
             events::TURN_COMPLETED => turn_completed = true,
             _ => {}
@@ -20054,7 +20063,7 @@ async fn voice_session_transcript_starts_turn_and_preserves_authorized_context_a
         attachments.iter().any(|attachment| matches!(
             attachment,
             UserMessageAttachment::McpTool { capability }
-                if capability.id == "mcp-tool:workspace:resend:send_email"
+                if capability.id == "mcp-tool:workspace:resend:send"
                     && capability.scope_kind == McpScopeKind::Workspace
         )),
         "voice turn must preserve selected MCP tool capability"
@@ -20063,7 +20072,6 @@ async fn voice_session_transcript_starts_turn_and_preserves_authorized_context_a
     let result_payload: VoiceSessionResultNotification =
         result_payload.expect("voice turn must emit voice/session/result");
     assert_eq!(result_payload.session_id, start_payload.session_id);
-    assert_eq!(result_payload.outcome, VoiceSessionOutcome::TurnStarted);
     assert_eq!(
         result_payload.turn_id.as_deref(),
         Some("turn_voice_success_0001")
@@ -20071,7 +20079,7 @@ async fn voice_session_transcript_starts_turn_and_preserves_authorized_context_a
     assert!(result_payload.error.is_none());
 
     assert!(turn_completed, "voice turn must emit turn/completed");
-    assert_eq!(capture_provider.call_count(), 1);
+    assert_eq!(capture_provider.snapshot_requests().len(), 1);
     let _ = std::fs::remove_dir_all(base_dir);
 }
 
@@ -52329,7 +52337,7 @@ async fn turn_start_security_snapshot_native_turn_is_persisted_before_dispatch()
                     model: None,
                     model_provider: None,
                     sandbox_policy: None,
-                    mode: None,
+                    mode: Some(ThreadMode::Agent),
                     agent_launch: None,
                     reply_to_turn_id: None,
                     mentioned_principal_ids: Vec::new(),
@@ -52612,7 +52620,7 @@ async fn turn_start_security_audit_events_include_snapshot_reference() {
                     model: None,
                     model_provider: None,
                     sandbox_policy: None,
-                    mode: None,
+                    mode: Some(ThreadMode::Agent),
                     agent_launch: None,
                     reply_to_turn_id: None,
                     mentioned_principal_ids: Vec::new(),
@@ -80800,12 +80808,18 @@ async fn seed_ready_fake_mcp_server(
                 .await
                 .expect("prompt parity MCP catalog lookup should succeed")
                 .is_some()
+            && processor
+                .mcp_service
+                .runtime_snapshot("workspace", workspace_id)
+                .await
+                .get(server_id)
+                .is_some_and(|snapshot| snapshot.state == pioneer_mcp::McpRuntimeState::Ready)
         {
             return;
         }
         assert!(
             tokio::time::Instant::now() <= deadline,
-            "prompt parity fake MCP server catalog should become ready"
+            "fake MCP server should publish its catalog and become ready"
         );
         sleep(Duration::from_millis(50)).await;
     }

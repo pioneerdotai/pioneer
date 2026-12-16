@@ -8443,8 +8443,18 @@ async fn phase_09_chat_mode_still_does_not_call_turn_hooks() {
     assert!(snapshot_hook_calls(&calls).is_empty());
     let requests = provider.snapshot_requests();
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].compiled_prompt.is_none());
-
+    let prompt = requests[0]
+        .compiled_prompt
+        .as_ref()
+        .expect("Ask instructions");
+    assert!(prompt.full_system_text.contains("Ask mode"));
+    assert!(
+        !prompt
+            .full_system_text
+            .contains("CHAT HOOK CONTEXT MUST NOT RUN")
+    );
+    assert!(prompt.dynamic_system_text.is_empty());
+    assert!(requests[0].tool_declarations.is_none());
     assert!(requests[0].tools.is_none());
 }
 
@@ -9773,7 +9783,7 @@ async fn api_dispatch_requires_durable_input_and_exact_system_snapshot_ack() {
 }
 
 #[tokio::test]
-async fn chat_request_carries_current_context_before_original_user_input() {
+async fn chat_request_includes_only_local_time_before_original_user_input() {
     let provider = Arc::new(CaptureAgentProvider::default());
     let registry = Arc::new(ProviderRegistry::with_provider("capture", provider.clone()));
     let manager = AgentManager::new(registry, test_tool_loop_config());
@@ -9792,43 +9802,20 @@ async fn chat_request_carries_current_context_before_original_user_input() {
     assert_eq!(requests.len(), 1);
     let request = &requests[0];
     assert!(request.tools.is_none());
-    assert!(request.compiled_prompt.is_none());
+    let prompt = request.compiled_prompt.as_ref().expect("Ask instructions");
+    assert!(prompt.full_system_text.contains("Ask mode"));
+    assert_eq!(prompt.full_system_text, prompt.stable_system_text);
+    assert!(prompt.observation_manifest.is_none());
     assert_eq!(request.messages.len(), 1);
     let user = &request.messages[0];
     assert_eq!(user.role, Role::User);
-    assert!(
-        user.content
-            .starts_with("<pioneer_turn_context>\n## Execution\n\nDate: ")
-    );
-    assert!(user.content.contains("Workspace: ws_chat_context"));
-    assert!(user.content.contains("Thread: thr_chat_context"));
-    assert!(user.content.contains("Turn: turn_chat_context"));
-    assert!(user.content.contains("Explicit selection: []"));
-    assert!(
-        user.content
-            .contains("\nRuntime: API\nModel: test-model\nProvider: capture")
-    );
-    assert!(user.content.contains("\n\n## Environment\n\nCwd: "));
-    assert!(
-        user.content
-            .contains("\nPermission mode: FullAccess\nApproval prompts: unavailable")
-    );
-    assert!(
-        user.content
-            .contains("\n\n## Conversation\n\nWorkspace: ws_chat_context")
-    );
-    assert!(
-        user.content
-            .contains("\nActor: unavailable\n\n## Skills\n\nExplicit selection: []")
-    );
-    assert!(!user.content.contains("Provider instance:"));
-    assert!(!user.content.contains("TurnApprovalScopePolicySnapshot"));
-    assert!(!user.content.contains("## Tools"));
-
-    assert!(
-        user.content
-            .ends_with("</pioneer_turn_context>\n\noriginal chat input")
-    );
+    let timestamp = user
+        .content
+        .strip_prefix("<pioneer_turn_context>\nLocal date and time: ")
+        .and_then(|text| text.strip_suffix("\n</pioneer_turn_context>\n\noriginal chat input"))
+        .expect("Ask preserves the user input after the time context");
+    chrono::DateTime::parse_from_rfc3339(timestamp)
+        .expect("Ask context should contain a timestamp without agent metadata");
 }
 
 #[tokio::test]

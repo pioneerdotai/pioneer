@@ -760,6 +760,28 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_require_explicit_agent_mode_on_an_ask_thread() {
+        let mut params = message_params();
+        params.mode = Some(effective_turn_mode(None, ThreadMode::Chat));
+        params.capabilities.push(pioneer_protocol::TurnCapability {
+            id: "mcp-server:workspace:resend".into(),
+            kind: pioneer_protocol::TurnCapabilityKind::McpServer {
+                name: "resend".into(),
+                scope_kind: pioneer_protocol::McpScopeKind::Workspace,
+            },
+            label: None,
+        });
+        assert!(super::normalize_tool_free_turn_params(&mut params).is_err());
+
+        params.mode = Some(effective_turn_mode(
+            Some(ThreadMode::Agent),
+            ThreadMode::Chat,
+        ));
+        super::normalize_tool_free_turn_params(&mut params).unwrap();
+        assert_eq!(params.capabilities.len(), 1);
+    }
+
+    #[test]
     fn explicit_turn_mode_wins_without_changing_thread_default() {
         assert_eq!(
             effective_turn_mode(Some(ThreadMode::Message), ThreadMode::Agent),
