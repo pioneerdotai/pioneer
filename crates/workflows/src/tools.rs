@@ -14,7 +14,7 @@ pub fn specs() -> Vec<ConfiguredToolSpec> {
         .map(|&name| {
             let (description, required, _) = operation(name);
             let mutation = required.contains("requestId");
-            ConfiguredToolSpec::with_output_projection(
+            let spec = ConfiguredToolSpec::with_output_projection(
                 ToolSpec::new(name, description, schema(name), PayloadKind::Function)
                     .with_recovery(ToolRecoveryMetadata {
                         retry_class: ToolRetryClass::Transient,
@@ -30,7 +30,14 @@ pub fn specs() -> Vec<ConfiguredToolSpec> {
                 ExecutionClass::Shared,
                 dynamic_unknown_output_policy(),
                 ToolOutputProjectionKind::DynamicGeneric,
-            )
+            );
+            if name == "workflow_run_wait" {
+                spec.with_turn_item_execution_class(
+                    pioneer_protocol::TurnItemExecutionClass::DurableWait,
+                )
+            } else {
+                spec
+            }
         })
         .collect()
 }
@@ -74,7 +81,7 @@ impl ToolHandler for Handler {
     async fn handle(
         &self,
         invocation: ToolInvocation,
-        _: pioneer_tools::ToolEventTrace,
+        trace: pioneer_tools::ToolEventTrace,
     ) -> Result<Box<dyn ToolOutput>, ToolError> {
         let name = invocation.tool_name;
         if !pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES.contains(&name.as_str())
@@ -88,21 +95,23 @@ impl ToolHandler for Handler {
                 .map_err(|_| ToolError::invalid_arguments("invalid JSON"))?,
             _ => return Err(ToolError::invalid_arguments("expected workflow parameters")),
         };
-        let (result, success) = match Box::pin(self.0.command(&name, &args)).await {
-            Ok(result) => (result, true),
-            Err(e) => {
-                if let Some(invalid) = e.downcast_ref::<InvalidArguments>() {
-                    return Err(ToolError::invalid_arguments(invalid.0.clone()));
+        let activity = || trace.emit_heartbeat(invocation.attempt_id);
+        let (result, success) =
+            match Box::pin(self.0.command_with_activity(&name, &args, Some(&activity))).await {
+                Ok(result) => (result, true),
+                Err(e) => {
+                    if let Some(invalid) = e.downcast_ref::<InvalidArguments>() {
+                        return Err(ToolError::invalid_arguments(invalid.0.clone()));
+                    }
+                    if let Some(issue) = e.downcast_ref::<Issue>() {
+                        // Preserve the typed payload through both CLI and native
+                        // projections. Invalid writes still count as failed calls.
+                        (json!({"error":issue.code,"issues":[issue]}), false)
+                    } else {
+                        return Err(ToolError::execution_failed(public_failure(&e.to_string())));
+                    }
                 }
-                if let Some(issue) = e.downcast_ref::<Issue>() {
-                    // Preserve the typed payload through both CLI and native
-                    // projections. Invalid writes still count as failed calls.
-                    (json!({"error":issue.code,"issues":[issue]}), false)
-                } else {
-                    return Err(ToolError::execution_failed(public_failure(&e.to_string())));
-                }
-            }
-        };
+            };
         Ok(Box::new(FunctionToolOutput::with_payload(
             result.to_string(),
             success,

@@ -124,7 +124,14 @@ impl CrudStore {
         writes: Vec<(WorkflowRecord, Option<i64>)>,
         actions: &[AgentCommitInput],
     ) -> Result<bool> {
-        let change = self.connection.work_signal(WORKFLOW_SIGNAL).changing();
+        // Waiters can skip unrelated commits. The dispatcher still consumes
+        // every change, including full invalidation on an uncertain write.
+        let keys: Vec<_> = writes.iter().map(|(row, _)| row.id.clone()).collect();
+        let change = self
+            .connection
+            .work_signal(WORKFLOW_SIGNAL)
+            .changing()
+            .with_keys(&keys);
         let control = (!actions.is_empty()).then(|| {
             self.control_work_change(
                 "gateway.control",

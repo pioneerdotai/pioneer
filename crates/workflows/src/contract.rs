@@ -44,9 +44,9 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "view afterSequence cursor",
         ),
         "workflow_run_wait" => (
-            "Wait for progress after a sequence, up to 30 seconds. A timeout leaves the run active.",
-            "runId afterSequence",
-            "timeoutMs",
+            "Call once with runId to wait until the run finishes, pauses or becomes blocked. No default timeout. For the next change only, set mode=progress and pass afterSequence. An explicit timeoutMs ends only this wait.",
+            "runId",
+            "mode afterSequence timeoutMs",
         ),
         "workflow_run_result" => (
             "Read the run result or one completed step. Concatenate paged jsonChunk values before decoding.",
@@ -78,7 +78,13 @@ pub(crate) fn schema(name: &str) -> Value {
             "archived" => json!({"type":"boolean"}),
             "formatVersion" => json!({"type":"integer","enum":[1]}),
             "expectedRevision" | "revision" => json!({"type":"integer","minimum":1}),
-            "afterSequence" | "timeoutMs" => json!({"type":"integer","minimum":0}),
+            "mode" => {
+                json!({"type":"string","enum":["completion","progress"],"default":"completion"})
+            }
+            "afterSequence" => json!({"type":"integer","minimum":0}),
+            "timeoutMs" => {
+                json!({"type":"integer","minimum":0,"description":"Optional observation window in milliseconds. Omit to keep waiting. Zero returns immediately."})
+            }
             "definition" => {
                 json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of agent/mapping steps. See workflow_catalog."})
             }
@@ -133,6 +139,14 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
     for key in operation(name).1.split_whitespace() {
         if args.get(key).is_none() {
             return Err(InvalidArguments(format!("missing {key}")));
+        }
+    }
+    if name == "workflow_run_wait" {
+        match args.get("mode").and_then(Value::as_str) {
+            None | Some("completion") => {}
+            Some("progress") if args.contains_key("afterSequence") => {}
+            Some("progress") => return Err(invalid("progress requires afterSequence")),
+            _ => return Err(invalid("mode must be completion or progress")),
         }
     }
     if let Some(start) = args.get("start")

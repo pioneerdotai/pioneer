@@ -41,6 +41,7 @@ pub use pioneer_crud_tasks::event_fanout::{
     TaskSubscriptionFanoutPosition, TaskSubscriptionFanoutProgress,
 };
 pub use pioneer_crud_tasks::event_records::{AppendedTaskEvent, TaskEventAppendStatus};
+pub use pioneer_crud_tasks::execution_store::TASK_RUN_HEARTBEAT_SIGNAL;
 pub use pioneer_crud_tasks::finalization_revision::TaskFinalizationRevision;
 pub use pioneer_crud_tasks::occurrence_reconcile::{
     OCCURRENCE_RECONCILE_BUDGET, OCCURRENCE_RECONCILE_INITIAL_BACKOFF_SECS,

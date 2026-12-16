@@ -4085,16 +4085,18 @@ impl TurnMcpValidatedExecution for McpService {
             }
             let started = std::time::Instant::now();
             let mut tool_events = tools.event_bus.subscribe();
+            let observe_activity = native_tasks || (native_workflow
+                && call.turn_item_execution_class == pioneer_protocol::TurnItemExecutionClass::DurableWait);
             let execution = tools.runtime.execute_tool_call_with_cancellation(call, cancellation);
             tokio::pin!(execution);
             let outcome = loop {
                 tokio::select! {
                     result = &mut execution => break result,
-                    event = tool_events.recv(), if native_tasks => {
+                    event = tool_events.recv(), if observe_activity => {
                         if matches!(event, Ok(pioneer_tools::ToolEvent { payload: pioneer_tools::ToolEventPayload::Heartbeat, .. })) {
                             let processor = self.inner.native_tool_processor.read().expect("native tool processor lock").upgrade();
                             if let Some(processor) = processor {
-                                processor.confirm_cli_task_activity(&validated.invocation.turn_id, &validated.invocation.provider_call_id).await;
+                                processor.confirm_cli_tool_activity(&validated.invocation.turn_id, &validated.invocation.provider_call_id).await;
                             }
                         }
                     }

@@ -1,17 +1,13 @@
 use super::*;
 use anyhow::{Context, bail, ensure};
-use pioneer_crud::{CrudStore, WORKFLOW_PAGE, WORKFLOW_SIGNAL};
+use pioneer_crud::{CrudStore, WORKFLOW_PAGE};
 use std::sync::Arc;
-use std::time::Duration;
 
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key]
         .as_str()
         .filter(|s| !s.trim().is_empty() && s.len() <= 256)
         .with_context(|| format!("invalid {key}"))
-}
-fn limit(v: &Value, key: &str, default: u64, max: u64) -> u64 {
-    v[key].as_u64().unwrap_or(default).min(max)
 }
 
 pub(crate) async fn load(store: &CrudStore, scope: &Scope, id: &str, kind: &str) -> Result<Record> {
@@ -166,6 +162,15 @@ impl WorkflowService {
     }
 
     pub async fn command(&self, name: &str, args: &Value) -> Result<Value> {
+        self.command_with_activity(name, args, None).await
+    }
+
+    pub(crate) async fn command_with_activity(
+        &self,
+        name: &str,
+        args: &Value,
+        activity: Option<&(dyn Fn() + Sync)>,
+    ) -> Result<Value> {
         ensure!(
             pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES.contains(&name)
                 && pioneer_tools::launch_catalog_original(name).is_none()
@@ -173,7 +178,19 @@ impl WorkflowService {
             "access_denied"
         );
         contract::validate(name, args)?;
-        let mut response = self.authorized_command(name, args).await?;
+        let mut response = if name == "workflow_run_wait" {
+            let scope = self.host.authorize(&self.origin, name).await?;
+            let id = string(args, "runId")?;
+            let (run, mut view) = self.wait_for_run(&scope, id, args, activity).await?;
+            ensure!(
+                self.host.authorize(&self.origin, name).await? == scope,
+                "access_denied"
+            );
+            self.filter_task_actions(&run, &mut view).await;
+            view
+        } else {
+            self.authorized_command(name, args).await?
+        };
         self.project(&mut response);
         Ok(response)
     }
@@ -370,7 +387,7 @@ impl WorkflowService {
                 }
                 return Ok(v);
             }
-            "workflow_run_get" | "workflow_run_result" | "workflow_run_wait" => {
+            "workflow_run_get" | "workflow_run_result" => {
                 return self.read_run(name, args, &scope).await;
             }
             _ => {}
@@ -648,83 +665,54 @@ impl WorkflowService {
 
     async fn read_run(&self, name: &str, args: &Value, scope: &Scope) -> Result<Value> {
         let id = string(args, "runId")?;
-        let db = self.store.database_connection();
-        let mut wakes = db.work_signal(WORKFLOW_SIGNAL).subscribe();
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_millis(limit(args, "timeoutMs", 10_000, 30_000));
-        let mut timed_out = false;
-        loop {
-            wakes.begin_pass(&db).await?;
-            let row = load(&self.store, scope, id, "run").await?;
-            let run: Run = serde_json::from_str(&row.body)?;
-            let mut v = run.view(&row);
-            let after = args["afterSequence"].as_i64().unwrap_or(0);
-            if name == "workflow_run_wait"
-                && row.version <= after
-                && run.status.active()
-                && !timed_out
-            {
-                if tokio::time::Instant::now() >= deadline {
-                    timed_out = true;
-                    continue;
-                }
-                timed_out = tokio::time::timeout_at(deadline, wakes.changed())
-                    .await
-                    .is_err();
-                continue;
-            }
-            if name == "workflow_run_wait" {
-                v["waitTimedOut"] = json!(timed_out && row.version <= after && run.status.active());
-                ensure!(
-                    self.host.authorize(&self.origin, name).await? == *scope,
-                    "access_denied"
-                );
-            }
-            if name == "workflow_run_result" {
-                self.authorize_result(&run).await?;
-                if let Some(path) = args["stepPath"].as_str() {
-                    let idx = run
-                        .ids
-                        .iter()
-                        .position(|s| s == path)
-                        .context("unknown_step")?;
-                    if let Some(value) = run.outputs.get(idx) {
-                        result_page(&mut v, value, args)?;
-                    }
-                } else if run.status == Status::Succeeded {
-                    result_page(&mut v, run.outputs.last().context("missing output")?, args)?;
-                }
-            }
-            if name == "workflow_run_get" || name == "workflow_run_wait" {
-                self.filter_task_actions(&run, &mut v).await;
-            }
-            if name == "workflow_run_get" && args["view"] == "events" {
-                let cursor = args["cursor"]
-                    .as_str()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(after);
-                let events = run
-                    .events
+        let row = load(&self.store, scope, id, "run").await?;
+        let run: Run = serde_json::from_str(&row.body)?;
+        let mut v = run.view(&row);
+        let after = args["afterSequence"].as_i64().unwrap_or(0);
+        if name == "workflow_run_result" {
+            self.authorize_result(&run).await?;
+            if let Some(path) = args["stepPath"].as_str() {
+                let idx = run
+                    .ids
                     .iter()
-                    .filter(|e| e["sequence"].as_i64().unwrap_or(0) > cursor)
-                    .take(32)
-                    .collect::<Vec<_>>();
-                let end = events
-                    .last()
-                    .and_then(|e| e["sequence"].as_i64())
-                    .unwrap_or(row.version);
-                v["nextCursor"] = json!((end < row.version).then(|| end.to_string()));
-                let oldest = run.events.first().and_then(|e| e["sequence"].as_i64());
-                v["oldestSequence"] = json!(oldest);
-                v["historyTruncated"] = json!(oldest.is_some_and(|n| cursor < n - 1));
-                v["events"] = json!(events);
+                    .position(|s| s == path)
+                    .context("unknown_step")?;
+                if let Some(value) = run.outputs.get(idx) {
+                    result_page(&mut v, value, args)?;
+                }
+            } else if run.status == Status::Succeeded {
+                result_page(&mut v, run.outputs.last().context("missing output")?, args)?;
             }
-            if name == "workflow_run_get" && args["view"] == "steps" {
-                v["steps"] = Value::Array(run.step_views(&*self.host, &self.origin).await);
-                v["cancelReason"] = json!(run.reason);
-            }
-            return Ok(v);
         }
+        if name == "workflow_run_get" {
+            self.filter_task_actions(&run, &mut v).await;
+        }
+        if name == "workflow_run_get" && args["view"] == "events" {
+            let cursor = args["cursor"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(after);
+            let events = run
+                .events
+                .iter()
+                .filter(|e| e["sequence"].as_i64().unwrap_or(0) > cursor)
+                .take(32)
+                .collect::<Vec<_>>();
+            let end = events
+                .last()
+                .and_then(|e| e["sequence"].as_i64())
+                .unwrap_or(row.version);
+            v["nextCursor"] = json!((end < row.version).then(|| end.to_string()));
+            let oldest = run.events.first().and_then(|e| e["sequence"].as_i64());
+            v["oldestSequence"] = json!(oldest);
+            v["historyTruncated"] = json!(oldest.is_some_and(|n| cursor < n - 1));
+            v["events"] = json!(events);
+        }
+        if name == "workflow_run_get" && args["view"] == "steps" {
+            v["steps"] = Value::Array(run.step_views(&*self.host, &self.origin).await);
+            v["cancelReason"] = json!(run.reason);
+        }
+        Ok(v)
     }
 }
 fn add_run(

@@ -3368,6 +3368,29 @@ mod tests {
     }
 
     #[test]
+    fn workflow_wait_uses_the_native_durable_deadline_only_for_the_managed_tool() {
+        use pioneer_protocol::TurnItemExecutionClass::{DurableWait, Standard};
+        for (server, name, expected) in [
+            (
+                "pioneer-workflow-tools-v1",
+                "workflow_run_wait",
+                DurableWait,
+            ),
+            ("pioneer-workflow-tools-v1", "workflow_run_get", Standard),
+            ("external", "workflow_run_wait", Standard),
+        ] {
+            let item = super::mcp_tool_item(
+                "wait-item",
+                Some(&json!({
+                    "canonicalCallableName":name, "rawToolName":name, "serverInstallationId":server
+                })),
+                pioneer_protocol::ToolCallStatus::InProgress,
+            );
+            assert_eq!(item.execution_class(), expected);
+        }
+    }
+
+    #[test]
     fn task_result_normalization_precedes_raw_metadata_redaction() {
         let payload = json!({"taskId":"accepted_task","runId":"run","candidateId":"candidate","status":"completed","taskTerminal":true,"finalAnswerAllowed":true});
         let blocks = json!([{"type":"text","text":payload.to_string()}]);

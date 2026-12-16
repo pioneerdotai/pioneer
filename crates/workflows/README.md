@@ -7,8 +7,16 @@ An agent can save a review procedure once, run it on several changes and retriev
 1. Call `workflow_catalog` with `{"kind":"example"}`. Its `example` field contains a complete `workflow_create` request built from [review.json](examples/review.json). Replace the sample request ID with a fresh one and supply the change in `start.inputData.brief`.
 2. For preflight, send `formatVersion`, `definition` and optionally `inputData` to `workflow_validate`. A failed validation points to the offending path. `workflow_catalog` with `{"kind":"schema"}` returns the [definition schema](definition.schema.json).
 3. Pass the complete request to `workflow_create`. Save `workflowId`, `revision`, `runId` and `sequence`. Omit `start` to save without running. An immutable `definitionRef` containing `artifactId` and `versionId` can replace `definition`. Each mutation needs its own `requestId`. Retry the same request with that ID if the reply was lost.
-4. Call `workflow_run_wait` with `runId` and `afterSequence`. Each wait lasts at most 30 seconds. A timeout only ends the wait. Inspect `workflow_run_get` with `view` set to `steps` or `events`. Use `workflow_run_result` for the final object or pass `stepPath` for a completed step. Follow `nextCursor` on paged responses.
+4. Call `workflow_run_wait` once with `{"runId":"…"}`. After success use `workflow_run_result` for the final object or pass `stepPath` for a completed step. Follow `nextCursor` on paged responses.
 5. Use `workflow_list` to find the workflow later, or pass `workflowId` for its runs. Read the document via `workflow_get` with `view` set to `definition`. Start another `workflow_run` with `workflowId`, `revision`, `inputData` and `requestId`. Publish a full replacement via `workflow_update` with `expectedRevision` and `formatVersion`, or set `archived`. Active runs retain their original revisions.
+
+## Waiting for a run
+
+- `completion` is the default. One call waits across steps and returns on success, failure, cancellation, run timeout, pause or blockage. The run card continues to update independently.
+- `progress` requires `afterSequence` and returns once the run advances past that sequence or stops being active. Use `workflow_run_get` with `view=steps` or `view=events` for details.
+- Neither mode sets a workflow wait deadline by default. An explicit `timeoutMs` bounds just that observation. Zero reads the current state immediately. A response with `waitTimedOut=true` means the run is still active. Dropping the wait leaves the run intact.
+
+The Gateway uses the existing `DurableWait` policy. Committed changes to this run and confirmed heartbeats from the bound Task execution can renew the tool attempt. Provider transport limits and Task execution policies still apply. After a disconnect, use the original `runId` to resume observation.
 
 ## Execution
 

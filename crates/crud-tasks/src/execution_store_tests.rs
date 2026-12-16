@@ -159,10 +159,40 @@ async fn task_execution_observation_uses_current_attempt_activity_and_heartbeat(
             .exec(&db)
             .await
             .expect("new resource attempt should start");
+        let mut activity = db.work_signal(TASK_RUN_HEARTBEAT_SIGNAL).subscribe();
+        activity.begin_pass(&db).await?;
         store
-            .heartbeat_execution_for_agent_attempt(execution.id.as_str(), 2, timestamp + 5, None)
+            .heartbeat_execution_for_agent_attempt(
+                execution.id.as_str(),
+                3,
+                timestamp + 5,
+                Some(timestamp + 120),
+            )
+            .await
+            .expect("unknown attempt heartbeat should be ignored");
+        assert_eq!(activity.begin_keyed_pass(&db).await?, Some(vec![]));
+        store
+            .heartbeat_execution_for_agent_attempt(
+                execution.id.as_str(),
+                2,
+                timestamp + 5,
+                Some(timestamp + 120),
+            )
             .await
             .expect("new attempt heartbeat should persist");
+        assert_eq!(
+            activity.begin_keyed_pass(&db).await?,
+            Some(vec![run.id.clone()])
+        );
+        store
+            .heartbeat_execution_for_agent_attempt(
+                execution.id.as_str(),
+                2,
+                timestamp + 5,
+                Some(timestamp + 120),
+            )
+            .await?;
+        assert_eq!(activity.begin_keyed_pass(&db).await?, Some(vec![]));
         assert!(
             execution_store
                 .record_agent_execution_progress(

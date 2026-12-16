@@ -513,6 +513,28 @@ fn published_commands_and_examples_describe_the_same_language() {
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(commands.len(), specs.len());
     assert!(commands.contains("workflow_run_cancel"));
+    let wait = &specs
+        .iter()
+        .find(|s| s.spec.name == "workflow_run_wait")
+        .unwrap()
+        .spec;
+    assert_eq!(
+        wait.turn_item_execution_class,
+        pioneer_protocol::TurnItemExecutionClass::DurableWait
+    );
+    assert_eq!(wait.recovery.max_wall_clock_secs, None);
+    assert_eq!(wait.parameters["required"], json!(["runId"]));
+    assert_eq!(
+        wait.parameters["properties"]["mode"]["default"],
+        "completion"
+    );
+    for invalid in [
+        json!({"runId":"r","mode":"progress"}),
+        json!({"runId":"r","mode":"other"}),
+        json!({"runId":"r","timeoutMs":-1}),
+    ] {
+        assert!(contract::validate("workflow_run_wait", &invalid).is_err());
+    }
     let mut open = review();
     open["inputSchema"]["additionalProperties"] = json!(true);
     assert!(Plan::parse(open).is_err());
@@ -524,6 +546,86 @@ fn published_commands_and_examples_describe_the_same_language() {
             .to_string()
             .contains("unsupported_feature")
     );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn workflow_wait_distinguishes_progress_from_completion_and_survives_pause() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let first = h
+        .command(
+            "workflow_create",
+            &json!({
+                "formatVersion":1, "requestId":"create", "definition":review(),
+                "start":{"inputData":{"brief":"original"}}
+            }),
+        )
+        .await
+        .unwrap();
+    let id = first["runId"].as_str().unwrap();
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_run_wait")
+        .await
+        .unwrap();
+    let worker = Worker::new(&store, h.host.clone());
+    let advance = || async {
+        let row = service::load(&store, &scope, id, "run").await.unwrap();
+        worker.process(row).await.unwrap();
+    };
+    let complete = json!({"runId":id});
+    let progress = json!({"runId":id,"mode":"progress","afterSequence":first["sequence"]});
+    let drive = async {
+        advance().await;
+        let next = h.command("workflow_run_wait", &progress).await.unwrap();
+        assert_eq!(next["status"], "running");
+        assert_eq!(next["waitTimedOut"], false);
+        assert_ne!(next["sequence"], first["sequence"]);
+        let poll = h
+            .command(
+                "workflow_run_wait",
+                &json!({
+                    "runId":id,"mode":"completion","timeoutMs":0
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(poll["waitTimedOut"], true);
+        h.command(
+            "workflow_run_pause",
+            &json!({"runId":id,"requestId":"pause"}),
+        )
+        .await
+        .unwrap();
+    };
+    let (waiting, ()) = tokio::join!(h.command("workflow_run_wait", &complete), drive);
+    let paused = waiting.unwrap();
+    assert_eq!(paused["status"], "paused");
+    assert_eq!(paused["waitTimedOut"], false);
+    h.command(
+        "workflow_run_resume",
+        &json!({"runId":id,"requestId":"resume"}),
+    )
+    .await
+    .unwrap();
+    let finish = async {
+        for _ in 0..12 {
+            if !service::load(&store, &scope, id, "run")
+                .await
+                .unwrap()
+                .active
+            {
+                return;
+            }
+            advance().await;
+        }
+        panic!("workflow did not finish");
+    };
+    let (waiting, ()) = tokio::join!(h.command("workflow_run_wait", &complete), finish);
+    let done = waiting.unwrap();
+    assert_eq!(done["status"], "succeeded");
+    assert_eq!(done["waitTimedOut"], false);
+    assert_eq!(done["completed"], 2);
 }
 
 #[pioneer_postgres_test::postgres_test]
@@ -606,12 +708,16 @@ async fn new_revision_and_cancellation_leave_the_paused_run_intact() {
     });
     let second = h.command("workflow_run", &start).await.unwrap();
     assert_ne!(first["runId"], second["runId"]);
-    let wait = json!({"runId":second["runId"],"afterSequence":second["sequence"],"timeoutMs":0});
+    let wait = json!({"runId":second["runId"],"timeoutMs":0});
     let waiting = h.command("workflow_run_wait", &wait).await.unwrap();
     assert_eq!(waiting["waitTimedOut"], true);
+    assert_eq!(waiting["status"], "queued");
     let cancel = json!({"runId":second["runId"],"requestId":"cancel"});
     let cancelled = h.command("workflow_run_cancel", &cancel).await.unwrap();
     assert_eq!(cancelled["status"], "cancelled");
+    let finished = h.command("workflow_run_wait", &wait).await.unwrap();
+    assert_eq!(finished["waitTimedOut"], false);
+    assert_eq!(finished["status"], "cancelled");
     let resume = json!({"runId":first["runId"],"requestId":"continue"});
     let running = h.command("workflow_run_resume", &resume).await.unwrap();
     assert_eq!(running["revision"], 1);

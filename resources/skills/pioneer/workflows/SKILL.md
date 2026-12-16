@@ -40,6 +40,8 @@ Give each mutation a fresh `requestId`. If a response is lost, repeat the identi
 
 ## Follow one run
 
-Read `workflow_run_get` for status and `availableActions`. Open `view=steps` for checkpoints and errors. If the current answer depends on the result, use `workflow_run_wait` with `afterSequence` from the last snapshot while the run is active. A timeout ends only the wait. Read `workflow_run_result` after success and follow any result cursor. For a background launch, return the confirmed run ID and status.
+When the user wants the result, call `workflow_run_wait` once with just `{"runId":"…"}` as soon as you have an active run ID. The default `completion` mode waits through intermediate steps until the run succeeds, fails, times out, is cancelled, pauses or becomes blocked. No preliminary status call or polling loop is needed. On success, read `workflow_run_result` and follow any result cursor. For a background launch, return the confirmed run ID and status without waiting.
+
+Use `workflow_run_get` for an on-demand status check or `view=steps` for checkpoints and errors. Only when you need to act on intermediate changes, call `workflow_run_wait` with `mode=progress` and `afterSequence` from the last snapshot. Omit `timeoutMs` unless a specific observation window is needed. If `waitTimedOut` is true, the run is still active. Continue observing the same `runId` if needed.
 
 Use `workflow_run_pause` to hold the next step. An accepted Task can finish. Use `workflow_run_resume` on a paused run. Use `workflow_run_cancel` for cancellation and verify the resulting status. External effects already performed remain in place. Read [Troubleshooting](references/troubleshooting.md) for conflicts, blocked runs, unavailable results and recovery.

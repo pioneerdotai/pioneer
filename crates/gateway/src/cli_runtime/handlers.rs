@@ -7091,7 +7091,7 @@ impl MessageProcessor {
         true
     }
 
-    pub(crate) async fn confirm_cli_task_activity(&self, turn_id: &str, native_item_id: &str) {
+    pub(crate) async fn confirm_cli_tool_activity(&self, turn_id: &str, native_item_id: &str) {
         if let Err(error) = self
             .timeout_supervisor
             .heartbeat_item_attempt_from_confirmed_external_activity(
@@ -7102,7 +7102,7 @@ impl MessageProcessor {
             )
             .await
         {
-            warn!(turn_id, item_id = native_item_id, error = %error, "failed to record confirmed CLI task activity");
+            warn!(turn_id, item_id = native_item_id, error = %error, "failed to record confirmed CLI tool activity");
         }
     }
 

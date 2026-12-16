@@ -9,6 +9,7 @@ pub use service::WorkflowService;
 mod service;
 pub mod task;
 mod tools;
+mod wait;
 mod worker;
 use anyhow::Result;
 use async_trait::async_trait;
