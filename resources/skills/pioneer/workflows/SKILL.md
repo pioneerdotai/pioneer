@@ -22,6 +22,12 @@ Respect the user's choice and the object they already have. A `workflowId` ident
 - In CLI and ACP, use the matching callable names in the current MCP catalog. The exported guides are `pioneer-system-workflows`, `pioneer-system-tasks` and `pioneer-system-subagents`. Resolve references from the loaded skill folder. No `request_tools` call is needed.
 - Use only available operations and authorized inputs. A skill grants no permissions. If the user asks for an unsupported feature, explain the limitation before offering a different process.
 
+## Choose who runs each step
+
+An agent step's `agentId` is its role. Set `launch` on that step to choose an identity, provider or CLI runtime, model and reasoning effort. Omit `launch` to inherit from the turn starting the run. Inherited steps need no catalog lookup.
+
+For an explicit choice, call `workflow_start_options` for admitted identities and compatible profiles. Call `workflow_identity_models_list` with the chosen `identityId` for provider IDs, models and reasoning options. Both tools are in the workflow domain. Use the exact returned IDs and follow [Tool contracts](references/tool-schemas.md#step-launch) for the JSON. If the requested combination is unavailable, tell the user which step is affected before substituting anything. Preserve existing selections when editing other steps.
+
 ## Save or run
 
 1. For an existing process, use `workflow_get` or find it with `workflow_list`. To locate runs, pass `workflowId` to `workflow_list`. Reuse the requested definition when only the input changes.

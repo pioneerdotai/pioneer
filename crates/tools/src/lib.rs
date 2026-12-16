@@ -47,8 +47,10 @@ pub use domain::{
     ARTIFACT_DOMAIN_TOOL_NAMES, BUILTIN_TOOL_DOMAIN_MAP, BuiltinToolDomain,
     COMPUTER_USE_DOMAIN_TOOL_NAMES, MEMORY_DOMAIN_TOOL_NAMES, REQUEST_TOOLS_DOMAIN_VALUES,
     TASK_DOMAIN_TOOL_NAMES, TASK_IDENTITY_MODELS_LIST_TOOL, TASK_START_OPTIONS_TOOL,
-    THREADS_DOMAIN_TOOL_NAMES, WORKFLOW_DOMAIN_TOOL_NAMES, builtin_tool_domain_map,
-    builtin_tool_domain_names, registered_domain_tool_names, task_launch_catalog_alias,
+    THREADS_DOMAIN_TOOL_NAMES, WORKFLOW_DOMAIN_TOOL_NAMES, WORKFLOW_IDENTITY_MODELS_LIST_TOOL,
+    WORKFLOW_START_OPTIONS_TOOL, builtin_tool_domain_map, builtin_tool_domain_names,
+    launch_catalog_original, registered_domain_tool_names, task_launch_catalog_alias,
+    workflow_launch_catalog_alias,
 };
 pub use error::ToolError;
 pub use events::{

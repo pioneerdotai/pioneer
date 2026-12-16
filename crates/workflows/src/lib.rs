@@ -51,6 +51,7 @@ pub trait Host: Send + Sync {
         agent: &str,
         step: &str,
         schema: Value,
+        launch: Option<&pioneer_protocol::AgentToolLaunchSelection>,
         nonce: &str,
     ) -> Result<(Value, Option<pioneer_crud::AgentCommitInput>)>;
     async fn launch(&self, scope: &Scope, ticket: &Value, prompt: &str) -> Result<Binding>;
@@ -304,8 +305,13 @@ impl Plan {
     ) -> Result<Run> {
         self.doc.input_schema.check(&input)?;
         let mut launches = vec![];
-        for step in &self.steps {
-            if let Op::Agent { agent, schema } = &step.op {
+        for (index, step) in self.steps.iter().enumerate() {
+            if let Op::Agent {
+                agent,
+                schema,
+                launch,
+            } = &step.op
+            {
                 let nonce = uuid::Uuid::new_v4().simple().to_string();
                 let (ticket, action) = host
                     .prepare(
@@ -313,9 +319,20 @@ impl Plan {
                         agent,
                         &step.id,
                         serde_json::to_value(schema)?,
+                        launch.as_deref(),
                         &nonce,
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        if launch.is_some() && error.is::<LaunchDenied>() {
+                            return anyhow::Error::new(Issue::new(
+                                "launch-unavailable",
+                                format!("graph.{index}.launch"),
+                                "Check this step's identity, model and reasoning with workflow_start_options and workflow_identity_models_list.",
+                            ).step(&step.id));
+                        }
+                        error
+                    })?;
                 if let Some(action) = action {
                     actions.push(action)
                 }

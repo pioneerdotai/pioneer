@@ -376,11 +376,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_and_threads_disclose_separate_catalog_names_and_obey_policy() {
+    async fn launch_domains_disclose_separate_catalog_names_and_obey_policy() {
         let catalog = [
             "request_tools",
             "task_start_options",
             "task_identity_models_list",
+            "workflow_start_options",
+            "workflow_identity_models_list",
             "threads_start_options",
             "threads_identity_models_list",
             "threads_turn_start",
@@ -395,6 +397,18 @@ mod tests {
         let handler = RequestToolsHandler::new(
             snapshot.clone(),
             catalog[1..].iter().map(|name| (*name).to_owned()),
+        );
+
+        let workflow = handler
+            .resolve(&serde_json::json!({
+                "domains": ["workflow"], "reason": "Choose a workflow step model."
+            }))
+            .await
+            .expect("workflow domain resolves");
+        assert_eq!(workflow.added.len(), 1);
+        assert_eq!(
+            workflow.added["workflow"],
+            ["workflow_start_options", "workflow_identity_models_list"]
         );
 
         let task_only = handler

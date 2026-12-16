@@ -3257,7 +3257,13 @@ pub(crate) async fn materialize_with_proof(
             processor: Arc::downgrade(&processor),
             context: context.clone(),
         });
-        if let Some(alias) = pioneer_tools::task_launch_catalog_alias(&name) {
+        for alias in [
+            pioneer_tools::task_launch_catalog_alias(&name),
+            pioneer_tools::workflow_launch_catalog_alias(&name),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let mut alias_spec = spec.clone();
             alias_spec.spec.name = alias.to_owned();
             bundle.specs.push(alias_spec);

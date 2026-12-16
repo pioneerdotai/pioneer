@@ -2,6 +2,7 @@
 //! the same compiled mappings. No eval, recursive substitution or ambient data.
 use crate::Issue;
 use anyhow::{Context, Result, bail, ensure};
+use pioneer_protocol::{AgentToolLaunchSelection, AgentToolProfileChoice};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,6 +30,10 @@ pub enum Node {
         id: String,
         #[serde(rename = "agentId")]
         agent_id: String,
+        // Keep the author's omitted defaults intact when a revision is read back.
+        // The compiler decodes this into the same launch selection as task_create.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch: Option<Value>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -242,7 +247,11 @@ pub enum Expr {
 #[derive(Debug)]
 pub enum Op {
     Map(BTreeMap<String, Expr>),
-    Agent { agent: String, schema: Schema },
+    Agent {
+        agent: String,
+        schema: Schema,
+        launch: Option<Box<AgentToolLaunchSelection>>,
+    },
 }
 #[derive(Debug)]
 pub struct Step {
@@ -368,6 +377,35 @@ fn invalid_schema(path: &str) -> Issue {
         path,
         "Expected a closed object of required scalar fields.",
     )
+}
+
+fn compile_launch(raw: &Value, path: &str, id: &str) -> Result<Box<AgentToolLaunchSelection>> {
+    let invalid =
+        |message| Issue::new("invalid-launch", format!("{path}.launch"), message).step(id);
+    let selection: AgentToolLaunchSelection = serde_json::from_value(raw.clone())
+        .map_err(|_| invalid("Use the Task launch fields on this agent step."))?;
+    ensure!(
+        !(selection.use_default_reasoning && selection.reasoning.is_some()),
+        invalid("Choose either reasoning or useDefaultReasoning.")
+    );
+    if let Some(reasoning) = &selection.reasoning {
+        ensure!(
+            pioneer_protocol::normalize_metadata_reasoning_effort(&reasoning.effort).is_some(),
+            invalid("Choose an effort from workflow_identity_models_list.")
+        );
+    }
+    if let AgentToolProfileChoice::Model {
+        provider_id,
+        model_id,
+    } = &selection.profile
+    {
+        ensure!(
+            !model_id.trim().is_empty()
+                && provider_id.as_ref().is_none_or(|id| !id.trim().is_empty()),
+            invalid("Supply nonempty model and provider IDs from workflow_identity_models_list.")
+        );
+    }
+    Ok(Box::new(selection))
 }
 
 impl Plan {
@@ -533,6 +571,7 @@ impl Plan {
             let (op, shape) = match node {
                 Node::Agent {
                     agent_id,
+                    launch,
                     output_schema,
                     ..
                 } => {
@@ -592,6 +631,10 @@ impl Plan {
                         Op::Agent {
                             agent: agent_id.clone(),
                             schema,
+                            launch: launch
+                                .as_ref()
+                                .map(|v| compile_launch(v, &path, id))
+                                .transpose()?,
                         },
                         shape,
                     )

@@ -10,28 +10,39 @@ pub const MEMORY_DOMAIN_TOOL_NAMES: &[&str] = &[
 pub const TASK_START_OPTIONS_TOOL: &str = "task_start_options";
 pub const TASK_IDENTITY_MODELS_LIST_TOOL: &str = "task_identity_models_list";
 
-const TASK_LAUNCH_CATALOG_ALIASES: [(&str, &str); 2] = [
+pub const WORKFLOW_START_OPTIONS_TOOL: &str = "workflow_start_options";
+pub const WORKFLOW_IDENTITY_MODELS_LIST_TOOL: &str = "workflow_identity_models_list";
+
+// Both domains expose the same two Thread catalog operations.
+const LAUNCH_CATALOG_ALIASES: [(&str, &str, &str); 2] = [
     (
         pioneer_protocol::AgentModelToolName::AgentStartOptions.as_str(),
         TASK_START_OPTIONS_TOOL,
+        WORKFLOW_START_OPTIONS_TOOL,
     ),
     (
         pioneer_protocol::AgentModelToolName::IdentityModelsList.as_str(),
         TASK_IDENTITY_MODELS_LIST_TOOL,
+        WORKFLOW_IDENTITY_MODELS_LIST_TOOL,
     ),
 ];
 
-/// The task names share the original Thread catalog operations.
 pub fn task_launch_catalog_alias(original: &str) -> Option<&'static str> {
-    TASK_LAUNCH_CATALOG_ALIASES
+    LAUNCH_CATALOG_ALIASES
         .iter()
-        .find_map(|&(name, alias)| (name == original).then_some(alias))
+        .find_map(|&(name, task, _)| (name == original).then_some(task))
 }
 
-pub(crate) fn task_launch_catalog_original(alias: &str) -> Option<&'static str> {
-    TASK_LAUNCH_CATALOG_ALIASES
+pub fn workflow_launch_catalog_alias(original: &str) -> Option<&'static str> {
+    LAUNCH_CATALOG_ALIASES
         .iter()
-        .find_map(|&(name, tools_alias)| (tools_alias == alias).then_some(name))
+        .find_map(|&(name, _, workflow)| (name == original).then_some(workflow))
+}
+
+pub fn launch_catalog_original(alias: &str) -> Option<&'static str> {
+    LAUNCH_CATALOG_ALIASES
+        .iter()
+        .find_map(|&(name, task, workflow)| (alias == task || alias == workflow).then_some(name))
 }
 
 pub const TASK_DOMAIN_TOOL_NAMES: &[&str] = &[
@@ -54,6 +65,8 @@ pub const TASK_DOMAIN_TOOL_NAMES: &[&str] = &[
     "task_resume",
 ];
 pub const WORKFLOW_DOMAIN_TOOL_NAMES: &[&str] = &[
+    WORKFLOW_START_OPTIONS_TOOL,
+    WORKFLOW_IDENTITY_MODELS_LIST_TOOL,
     "workflow_catalog",
     "workflow_validate",
     "workflow_create",

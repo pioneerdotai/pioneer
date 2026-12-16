@@ -62,6 +62,7 @@ fn reject_future_steps_recursive_interpolation_and_duplicate_keys() {
 #[derive(Default)]
 struct Fake {
     prompts: Mutex<Vec<String>>,
+    selections: Mutex<Vec<(String, Option<pioneer_protocol::AgentToolLaunchSelection>)>>,
     lose_reply: bool,
     fallback: bool,
     deny_second: bool,
@@ -94,8 +95,13 @@ impl Host for Fake {
         _: &str,
         step: &str,
         _: Value,
+        launch: Option<&pioneer_protocol::AgentToolLaunchSelection>,
         _: &str,
     ) -> Result<(Value, Option<pioneer_crud::AgentCommitInput>)> {
+        self.selections
+            .lock()
+            .unwrap()
+            .push((step.to_owned(), launch.cloned()));
         Ok((json!(step), None))
     }
     async fn launch(&self, _: &Scope, ticket: &Value, prompt: &str) -> Result<Binding> {
@@ -136,16 +142,88 @@ impl Host for Fake {
     }
 }
 fn commands() -> Vec<String> {
-    pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES
-        .iter()
-        .map(|n| n.to_string())
-        .collect()
+    specs().into_iter().map(|s| s.spec.name).collect()
 }
 fn origin() -> Origin {
     Origin {
         thread: "thread".into(),
         turn: Some("turn".into()),
     }
+}
+
+#[tokio::test]
+async fn launch_choices_survive_round_trip_and_stay_local_to_each_step() {
+    let mut doc = review();
+    doc["graph"][1]["launch"] = json!({
+        "profile":{"kind":"model","providerId":"cli_runtime:codex","modelId":"model-a"},
+        "reasoning":{"effort":"high"}
+    });
+    let host = Fake::default();
+    let plan = Plan::parse(doc.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&plan.doc).unwrap(), doc);
+    plan.prepare(
+        &host,
+        &origin(),
+        1,
+        "review".into(),
+        json!({"brief":"change"}),
+        &mut vec![],
+    )
+    .await
+    .unwrap();
+    doc["graph"][3]["launch"] = json!({
+        "identity":{"kind":"exact","id":"abcdefghijklmnopqrstu"},
+        "profile":{"kind":"model","providerId":"api","modelId":"model-b"},
+        "useDefaultReasoning":true
+    });
+    let updated = Plan::parse(doc.clone()).unwrap();
+    updated
+        .prepare(
+            &host,
+            &origin(),
+            2,
+            "review".into(),
+            json!({"brief":"another"}),
+            &mut vec![],
+        )
+        .await
+        .unwrap();
+    let choices = host.selections.lock().unwrap();
+    let analyst: pioneer_protocol::AgentToolLaunchSelection =
+        serde_json::from_value(doc["graph"][1]["launch"].clone()).unwrap();
+    let reviewer: pioneer_protocol::AgentToolLaunchSelection =
+        serde_json::from_value(doc["graph"][3]["launch"].clone()).unwrap();
+    assert_eq!(
+        choices.as_slice(),
+        &[
+            ("analyze".to_owned(), Some(analyst.clone())),
+            ("check".to_owned(), None),
+            ("analyze".to_owned(), Some(analyst)),
+            ("check".to_owned(), Some(reviewer)),
+        ]
+    );
+}
+
+#[test]
+fn rejects_incompatible_or_malformed_launch_fields_before_dispatch() {
+    for launch in [
+        json!({"reasoning":{"effort":"high"},"useDefaultReasoning":true}),
+        json!({"profile":{"kind":"model","modelId":" "}}),
+        json!({"profile":{"kind":"model","modelId":"x","providerId":""}}),
+        json!({"identity":{"kind":"exact","id":"invalid"}}),
+        json!({"reasoning":{"effort":""}}),
+        json!({"model":"unknown"}),
+    ] {
+        let mut doc = review();
+        doc["graph"][3]["launch"] = launch;
+        let error = Plan::parse(doc).unwrap_err();
+        let issue = error.downcast_ref::<Issue>().unwrap();
+        assert_eq!(issue.path, "graph.3.launch");
+        assert_eq!(issue.step_id.as_deref(), Some("check"));
+    }
+    let mut doc = review();
+    doc["graph"][0]["launch"] = json!({});
+    assert!(Plan::parse(doc).is_err());
 }
 
 #[tokio::test]
@@ -200,10 +278,7 @@ async fn pinned_review_survives_worker_restart_and_command_replay() {
 
     let host = Arc::new(Fake::default());
     let h = WorkflowService {
-        allowed: pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES
-            .iter()
-            .map(|n| n.to_string())
-            .collect(),
+        allowed: commands(),
         store: store.clone(),
         host: host.clone(),
         origin: origin(),

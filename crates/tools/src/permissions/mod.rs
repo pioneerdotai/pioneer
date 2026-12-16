@@ -436,7 +436,7 @@ fn extract_computer_use_permission_intent(invocation: &ToolInvocation) -> Option
 
 fn extract_agent_action_permission_intent(invocation: &ToolInvocation) -> Option<PermissionIntent> {
     let name = invocation.tool_name.as_str();
-    let original = crate::domain::task_launch_catalog_original(name).unwrap_or(name);
+    let original = crate::domain::launch_catalog_original(name).unwrap_or(name);
     let (operation, mutation) = match original {
         "threads_start_options" => ("read agent start options", false),
         "threads_identity_models_list" => ("read identity model options", false),
@@ -604,7 +604,9 @@ fn extract_internal_permission_intent(invocation: &ToolInvocation) -> Option<Per
 
 fn extract_task_permission_intent(invocation: &ToolInvocation) -> Option<PermissionIntent> {
     let tool_name = invocation.tool_name.as_str();
-    if crate::WORKFLOW_DOMAIN_TOOL_NAMES.contains(&tool_name) {
+    if crate::WORKFLOW_DOMAIN_TOOL_NAMES.contains(&tool_name)
+        && crate::launch_catalog_original(tool_name).is_none()
+    {
         let mut scope = base_scope(invocation);
         scope.entries.insert("domain".into(), "workflow".into());
         scope.entries.insert("operation".into(), tool_name.into());
@@ -2030,8 +2032,8 @@ pub fn policy_denies_tool_name(
 ) -> Option<String> {
     let name = tool_name.trim();
     let normalized = name.to_ascii_lowercase();
-    // Existing policies on the original catalog also apply to its task alias.
-    let original = crate::domain::task_launch_catalog_original(&normalized);
+    // Existing policies on each original catalog apply to both aliases.
+    let original = crate::domain::launch_catalog_original(&normalized);
     let matches = |value: &String| {
         let value = value.trim();
         value.eq_ignore_ascii_case(name)
@@ -2275,6 +2277,11 @@ mod tests {
             ("threads_start_options", PermissionActionKind::Internal),
             ("task_start_options", PermissionActionKind::Internal),
             ("task_identity_models_list", PermissionActionKind::Internal),
+            ("workflow_start_options", PermissionActionKind::Internal),
+            (
+                "workflow_identity_models_list",
+                PermissionActionKind::Internal,
+            ),
             (
                 "threads_identity_models_list",
                 PermissionActionKind::Internal,
@@ -3476,12 +3483,17 @@ mod tests {
     }
 
     #[test]
-    fn task_catalog_names_respect_existing_thread_catalog_policy() {
+    fn launch_catalog_aliases_respect_existing_thread_catalog_policy() {
         let context = test_context(pioneer_protocol::TurnPermissionMode::Supervised);
         let mut policy = context.permission_profile.effective_policy;
         for (original, alias) in [
             ("threads_start_options", "task_start_options"),
             ("threads_identity_models_list", "task_identity_models_list"),
+            ("threads_start_options", "workflow_start_options"),
+            (
+                "threads_identity_models_list",
+                "workflow_identity_models_list",
+            ),
         ] {
             policy.allowed_tools = vec![original.to_owned()];
             policy.denied_tools.clear();

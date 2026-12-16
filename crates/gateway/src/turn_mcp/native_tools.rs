@@ -11,7 +11,8 @@ use pioneer_crud::TurnMcpBindingRecord;
 use pioneer_protocol::{AgentModelToolCatalogEntry, AgentModelToolName};
 use pioneer_tools::{
     ConfiguredToolSpec, ExecutionClass, PayloadKind, TASK_IDENTITY_MODELS_LIST_TOOL,
-    TASK_START_OPTIONS_TOOL, ToolSpec, dynamic_unknown_output_policy, task_launch_catalog_alias,
+    TASK_START_OPTIONS_TOOL, ToolSpec, WORKFLOW_IDENTITY_MODELS_LIST_TOOL,
+    WORKFLOW_START_OPTIONS_TOOL, dynamic_unknown_output_policy, task_launch_catalog_alias,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +22,19 @@ pub(crate) enum NativeToolFamily {
     Tasks,
     Workflows,
     Threads,
+}
+
+fn launch_catalog_specs(options: &str, models: &str) -> [ConfiguredToolSpec; 2] {
+    [
+        agent_action_spec(
+            options,
+            pioneer_protocol::agent_start_options_catalog_entry(),
+        ),
+        agent_action_spec(
+            models,
+            pioneer_protocol::agent_identity_models_catalog_entry(),
+        ),
+    ]
 }
 
 impl NativeToolFamily {
@@ -101,23 +115,20 @@ impl NativeToolFamily {
                 }));
                 specs
             }),
-            Self::Workflows => WORKFLOWS.get_or_init(pioneer_workflows::specs),
+            Self::Workflows => WORKFLOWS.get_or_init(|| {
+                let mut specs = pioneer_workflows::specs();
+                specs.extend(launch_catalog_specs(
+                    WORKFLOW_START_OPTIONS_TOOL,
+                    WORKFLOW_IDENTITY_MODELS_LIST_TOOL,
+                ));
+                specs
+            }),
             Self::Tasks => TASKS.get_or_init(|| {
                 let mut specs = crate::task_tools::task_tool_specs();
-                specs.extend(
-                    [
-                        (
-                            TASK_START_OPTIONS_TOOL,
-                            pioneer_protocol::agent_start_options_catalog_entry(),
-                        ),
-                        (
-                            TASK_IDENTITY_MODELS_LIST_TOOL,
-                            pioneer_protocol::agent_identity_models_catalog_entry(),
-                        ),
-                    ]
-                    .into_iter()
-                    .map(|(alias, entry)| agent_action_spec(alias, entry)),
-                );
+                specs.extend(launch_catalog_specs(
+                    TASK_START_OPTIONS_TOOL,
+                    TASK_IDENTITY_MODELS_LIST_TOOL,
+                ));
                 specs
             }),
         }
@@ -176,6 +187,10 @@ impl NativeToolFamily {
     pub(crate) fn is_launch_catalog(self, name: &str) -> bool {
         match self {
             Self::Threads => task_launch_catalog_alias(name).is_some(),
+            Self::Workflows => matches!(
+                name,
+                WORKFLOW_START_OPTIONS_TOOL | WORKFLOW_IDENTITY_MODELS_LIST_TOOL
+            ),
             Self::Tasks => {
                 matches!(
                     name,
@@ -347,6 +362,7 @@ pub(crate) fn is_task_operation(tool: &ResolvedMcpTurnTool) -> bool {
 
 pub(crate) fn is_workflow_operation(tool: &ResolvedMcpTurnTool) -> bool {
     exact_definition(tool) == Some(NativeToolFamily::Workflows)
+        && !NativeToolFamily::Workflows.is_launch_catalog(&tool.raw_tool_name)
 }
 
 /// The options tool alone is not evidence of available Threads operations.
@@ -486,10 +502,7 @@ async fn materialize_task_tools_internal(
     for bundle in &mut actions.bundles {
         bundle.specs.retain(|spec| {
             pioneer_tools::THREADS_DOMAIN_TOOL_NAMES.contains(&spec.spec.name.as_str())
-                || matches!(
-                    spec.spec.name.as_str(),
-                    TASK_START_OPTIONS_TOOL | TASK_IDENTITY_MODELS_LIST_TOOL
-                )
+                || pioneer_tools::launch_catalog_original(&spec.spec.name).is_some()
         });
         bundle
             .handlers

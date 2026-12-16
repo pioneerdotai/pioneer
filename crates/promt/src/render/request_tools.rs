@@ -109,7 +109,8 @@ mod tests {
     #[test]
     fn request_tools_hidden_domain_catalog_token_guard_stays_compact() {
         let catalog = render_request_tools_hidden_domain_catalog_prompt(true);
-        const HIDDEN_DOMAIN_CATALOG_CHAR_LIMIT: usize = 1_200;
+        // The workflow domain adds 300 characters, including its two launch aliases.
+        const HIDDEN_DOMAIN_CATALOG_CHAR_LIMIT: usize = 1_500;
 
         assert!(
             catalog.chars().count() <= HIDDEN_DOMAIN_CATALOG_CHAR_LIMIT,
@@ -118,6 +119,8 @@ mod tests {
         assert!(catalog.contains("request_tools"));
         assert!(catalog.contains("memory_search"));
         assert!(catalog.contains("task_create"));
+        assert!(catalog.contains("workflow_start_options"));
+        assert!(catalog.contains("workflow_identity_models_list"));
         assert!(catalog.contains("artifact_prepare"));
     }
 

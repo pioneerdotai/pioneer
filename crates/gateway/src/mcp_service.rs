@@ -4115,7 +4115,8 @@ impl TurnMcpValidatedExecution for McpService {
                         meta: Some(json!({"pioneer":{"reasonCode":reason}})),
                     });
                 }
-                Err(pioneer_tools::ToolError::ExecutionFailed(message)) if native_workflow => {
+                Err(pioneer_tools::ToolError::ExecutionFailed(message)) if native_workflow
+                    && !crate::turn_mcp::native_tools::NativeToolFamily::Workflows.is_launch_catalog(&validated.binding.raw_tool_name) => {
                     let message = pioneer_workflows::public_failure(&message);
                     let payload = json!({"error":message});
                     return Ok(CanonicalMcpToolResult {

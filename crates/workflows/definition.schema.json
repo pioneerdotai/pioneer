@@ -49,6 +49,14 @@
         "type": { "const": "agent" },
         "id": { "$ref": "#/$defs/id" },
         "agentId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "launch": {
+          "$ref": "../../schemas/agent_tool_launch_selection.json",
+          "description": "Optional Task launch selection. Omit to inherit from the turn starting the run.",
+          "not": {
+            "required": ["useDefaultReasoning", "reasoning"],
+            "properties": { "useDefaultReasoning": { "const": true }, "reasoning": { "type": "object" } }
+          }
+        },
         "description": { "type": "string", "maxLength": 512 },
         "outputSchema": { "$ref": "#/$defs/object" }
       }

@@ -69,6 +69,15 @@ pub(super) fn bundle(
     bundle
 }
 
+// Only expose selection errors as a diagnostic on the offending workflow step.
+// Authorization, storage and provider failures keep their own error handling.
+fn selection_error(error: ToolError) -> anyhow::Error {
+    match error {
+        ToolError::InvalidArguments(_) => pioneer_workflows::LaunchDenied.into(),
+        other => other.into(),
+    }
+}
+
 pub(crate) struct Adapter {
     processor: std::sync::Weak<MessageProcessor>,
     foreground: Option<Arc<MessageProcessor>>,
@@ -232,6 +241,7 @@ impl Host for Adapter {
         role: &str,
         step: &str,
         schema: JsonValue,
+        requested: Option<&AgentToolLaunchSelection>,
         nonce: &str,
     ) -> anyhow::Result<(JsonValue, Option<pioneer_crud::AgentCommitInput>)> {
         let p = self.foreground()?;
@@ -257,8 +267,15 @@ impl Host for Adapter {
             .create_params(serde_json::from_value(input)?, &auth)
             .await?;
 
-        let (selection, selected) =
-            agent::resolve_tool_launch(p, &turn, Default::default(), nonce).await?;
+        // Match task_create: an omitted launch inherits the parent settings.
+        // Resolve the saved request anew for each run, before any step starts.
+        let inherits_launch = requested.is_none();
+        let requested = requested.cloned().unwrap_or_default();
+        let inherit_current_model =
+            matches!(requested.profile, AgentToolProfileChoice::InheritParent);
+        let (selection, selected) = agent::resolve_tool_launch(p, &turn, requested, nonce)
+            .await
+            .map_err(selection_error)?;
         let mut launch = selection.clone().into_server_selection();
         let binding = p
             .agent_action_binding(&turn.turn_id)
@@ -333,9 +350,10 @@ impl Host for Adapter {
             launch.execution.reasoning.as_ref(),
             &p.load_turn_execution_authorization_context(&turn.turn_id)
                 .await?,
-            true,
+            inherit_current_model,
         )
-        .await?;
+        .await
+        .map_err(selection_error)?;
         let mut context = pioneer_tasks::TaskCreateContext {
             resolved_launch_profile: Some(profile.clone()),
             ..Default::default()
@@ -344,11 +362,15 @@ impl Host for Adapter {
             p,
             &self.workspace,
             Some(turn.turn_id.as_str()),
-            true,
+            inherits_launch,
             &mut context,
         )
         .await?;
-        let codex_model_options = agent::inherited_codex_model_options(p, &turn, &profile).await?;
+        let codex_model_options = if inherits_launch {
+            agent::inherited_codex_model_options(p, &turn, &profile).await?
+        } else {
+            None
+        };
         let capabilities = handler.merged_immediate_task_capabilities(&launch).await?;
         agent::pin_immediate_task_capabilities(&mut launch, &capabilities.0)?;
         if capabilities.1.iter().any(|cap| {

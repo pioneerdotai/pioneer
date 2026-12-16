@@ -3292,7 +3292,8 @@ async fn capability_persistence_order_impl() {
                     && accepted.is_empty()
                     && rejected.is_empty()
                     && mcp_bindings.len() == expected_mcp_bindings
-                    && mcp_bindings.iter().any(|binding| binding.raw_tool_name == "workflow_run_wait")
+                    && ["workflow_run_wait", "workflow_start_options", "workflow_identity_models_list"]
+                        .iter().all(|name| mcp_bindings.iter().any(|binding| binding.raw_tool_name == *name))
                     && mcp_bindings.iter().all(|binding| crate::turn_mcp::native_tools::NativeToolFamily::from_server_id(&binding.server_installation_id).is_some())
                     && mcp_bindings.iter().any(|binding| binding.raw_tool_name == "task_wait")
                     && thread_actions.iter().all(|name| mcp_bindings.iter().any(|binding| binding.raw_tool_name == *name))

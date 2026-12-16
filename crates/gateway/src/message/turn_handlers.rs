@@ -5134,9 +5134,7 @@ impl MessageProcessor {
                 continue;
             }
             if let Some(binding) = binding.as_ref() {
-                let visible = if family == NativeToolFamily::Workflows {
-                    crate::task_tools::workflows::visible(&spec.spec.name, &binding.capabilities)
-                } else if thread_reader {
+                let visible = if thread_reader {
                     true
                 } else if family.is_launch_catalog(&spec.spec.name)
                     || spec.spec.name == "threads_turn_start"
@@ -5144,6 +5142,8 @@ impl MessageProcessor {
                     binding
                         .capabilities
                         .contains(&pioneer_protocol::AgentToolCapability::ChildStart)
+                } else if family == NativeToolFamily::Workflows {
+                    crate::task_tools::workflows::visible(&spec.spec.name, &binding.capabilities)
                 } else if spec.spec.name == "thread_create" {
                     binding
                         .capabilities
@@ -15631,7 +15631,14 @@ mod tests {
                 launch.tool_prefix,
                 crate::cli_runtime::acp_provider::GROK_MCP_PREFIX
             );
-            for name in ["html_render", "task_get", "threads_list", "workflow_validate"] {
+            for name in [
+                "html_render",
+                "task_get",
+                "threads_list",
+                "workflow_validate",
+                "workflow_start_options",
+                "workflow_identity_models_list",
+            ] {
                 assert!(
                     launch
                         .canonical

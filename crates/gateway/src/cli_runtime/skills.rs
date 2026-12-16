@@ -1731,6 +1731,10 @@ mod tests {
             ),
             (vec!["threads_list", "threads_start_options"], false),
             (vec!["task_get"], false),
+            (
+                vec!["workflow_start_options", "workflow_identity_models_list"],
+                false,
+            ),
             (vec!["workflow_run_get"], false),
             (vec!["task_get", "workflow_validate", "threads_list"], false),
             (vec![], true),

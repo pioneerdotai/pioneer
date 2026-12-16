@@ -114,6 +114,157 @@ fn start_task_cli_fixture_with_models<'a>(
 }
 
 #[test]
+fn workflow_catalog_aliases_resolve_and_pin_a_step_model_before_dispatch() {
+    run_standard_stack_message_test("CLI workflow model selection", async {
+        let (harness, processor, parent) = start_task_cli_fixture(CLIAgentRuntimeKind::Codex).await;
+        processor
+            .mark_cli_reasoning_model_ready_for_tests(
+                &harness.workspace_id,
+                &harness.runtime_id,
+                "catalog-cli-choice",
+            )
+            .await
+            .unwrap();
+        let options = invoke_task(
+            &processor,
+            &parent,
+            "workflow-options",
+            "workflow_start_options",
+            json!({}),
+        )
+        .await
+        .unwrap();
+        assert!(!options.is_error, "{options:?}");
+        let identities: Vec<pioneer_protocol::AgentToolIdentityOption> =
+            serde_json::from_value(options.structured_content.unwrap()["identities"].clone())
+                .unwrap();
+        let identity = identities
+            .iter()
+            .find(|item| {
+                item.source_kind == pioneer_protocol::AgentIdentitySourceKind::CliRuntimeInstance
+            })
+            .unwrap();
+        let models = invoke_task(
+            &processor,
+            &parent,
+            "workflow-models",
+            "workflow_identity_models_list",
+            json!({"identityId":identity.id}),
+        )
+        .await
+        .unwrap();
+        assert!(!models.is_error, "{models:?}");
+        let executors: Vec<pioneer_protocol::AgentToolExecutorModels> =
+            serde_json::from_value(models.structured_content.unwrap()["executors"].clone())
+                .unwrap();
+        let executor = executors
+            .iter()
+            .find(|e| e.provider_id == format!("cli_runtime:{}", harness.runtime_id))
+            .unwrap();
+        let model = executor
+            .models
+            .iter()
+            .find(|m| m.id == "catalog-cli-choice")
+            .unwrap();
+
+        let example = invoke_task(
+            &processor,
+            &parent,
+            "workflow-example",
+            "workflow_catalog",
+            json!({"kind":"example"}),
+        )
+        .await
+        .unwrap();
+        assert!(!example.is_error, "{example:?}");
+        let mut args = example.structured_content.unwrap()["example"].clone();
+        args["requestId"] = json!("start-with-step-model");
+        args["definition"]["graph"][3]["launch"] = json!({
+            "identity":{"kind":"exact","id":identity.id},
+            "profile":{"kind":"model","providerId":executor.provider_id,"modelId":model.id},
+            "reasoning":{"effort":"high"}
+        });
+        // An unavailable choice on the last step must fail before the workflow
+        // or an earlier Task is committed. The same definition key can be retried.
+        let mut unavailable = args.clone();
+        unavailable["requestId"] = json!("unavailable-step-model");
+        unavailable["definition"]["graph"][3]["launch"]["profile"]["providerId"] =
+            json!("cli_runtime:other-instance");
+        let rejected = invoke_task(
+            &processor,
+            &parent,
+            "workflow-unavailable",
+            "workflow_create",
+            unavailable,
+        )
+        .await
+        .unwrap();
+        assert!(rejected.is_error, "{rejected:?}");
+        let failure = rejected.structured_content.unwrap();
+        assert_eq!(failure["error"], "launch-unavailable");
+        assert_eq!(failure["issues"][0]["path"], "graph.3.launch");
+        assert_eq!(failure["issues"][0]["stepId"], "check");
+
+        let created = invoke_task(
+            &processor,
+            &parent,
+            "workflow-create",
+            "workflow_create",
+            args,
+        )
+        .await
+        .unwrap();
+        assert!(!created.is_error, "{created:?}");
+        let result = created.structured_content.unwrap();
+        let authority = processor
+            .load_turn_execution_authorization_context(&parent)
+            .await
+            .unwrap();
+        let scope = pioneer_crud::WorkflowScope {
+            workspace: harness.workspace_id.clone(),
+            root: authority.root_thread_id().to_owned(),
+            owner: authority.initiating_principal_id().to_string(),
+        };
+        let row = processor
+            .crud_store
+            .workflow_record(&scope, result["runId"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let run: JsonValue = serde_json::from_str(&row.body).unwrap();
+        let launches = run["launches"].as_array().unwrap();
+        let selected = launches.iter().find(|l| l["step"] == "check").unwrap();
+        let ticket: pioneer_workflows::task::Ticket =
+            serde_json::from_value(selected["ticket"].clone()).unwrap();
+        let spec = ticket.params.agent_spec.unwrap();
+        assert_eq!(spec.model.as_deref(), Some(model.id.as_str()));
+        assert_eq!(
+            spec.model_provider.as_deref(),
+            Some(executor.provider_id.as_str())
+        );
+        assert_eq!(
+            ticket
+                .params
+                .launch
+                .unwrap()
+                .execution
+                .reasoning
+                .unwrap()
+                .effort,
+            "high"
+        );
+        let pioneer_protocol::TaskDerivedChildLaunchGrant::ResolvedTaskLaunch {
+            identity: pinned,
+            profile,
+            ..
+        } = ticket.grant;
+        assert_eq!(pinned.id, identity.id);
+        assert_eq!(profile.model_id, model.id);
+        assert_eq!(profile.provider_id, executor.provider_id);
+    });
+}
+
+#[test]
 fn cli_explicit_model_and_reasoning_reach_native_launch_and_survive_mcp_replay() {
     run_standard_stack_message_test("CLI explicit launch selection", async {
         let (harness, processor, parent) = start_task_cli_fixture_with_models(
@@ -6214,6 +6365,12 @@ fn cli_threads_permission_matrix_preserves_restricted_names_denies_and_missing_g
                 bindings
                     .iter()
                     .any(|binding| binding.raw_tool_name == "task_identity_models_list"),
+                expect_models
+            );
+            assert_eq!(
+                bindings
+                    .iter()
+                    .any(|binding| binding.raw_tool_name == "workflow_identity_models_list"),
                 expect_models
             );
             assert!(

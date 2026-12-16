@@ -168,6 +168,7 @@ impl WorkflowService {
     pub async fn command(&self, name: &str, args: &Value) -> Result<Value> {
         ensure!(
             pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES.contains(&name)
+                && pioneer_tools::launch_catalog_original(name).is_none()
                 && self.allowed.iter().any(|op| op == name),
             "access_denied"
         );
@@ -772,6 +773,53 @@ fn limits() -> Value {
         "reservedAgentOutputFields":["schemaValid","fallbackUsed","artifacts"]})
 }
 
+// Agents receive a standalone schema. Bundle the shared Task launch contract
+// so its local references resolve without filesystem or network access.
+fn definition_schema() -> Result<Value> {
+    let mut schema = parse_json(include_bytes!("../definition.schema.json"))?;
+    let mut launch = parse_json(include_bytes!(
+        "../../../schemas/agent_tool_launch_selection.json"
+    ))?;
+    let defs = schema["$defs"]
+        .as_object_mut()
+        .context("missing workflow schema definitions")?;
+    let nested = launch["$defs"].take();
+    for (name, def) in nested
+        .as_object()
+        .context("missing launch schema definitions")?
+    {
+        ensure!(
+            defs.insert(name.clone(), def.clone()).is_none(),
+            "duplicate schema definition"
+        );
+    }
+    let root = launch.as_object_mut().context("invalid launch schema")?;
+    root.remove("$defs");
+    root.remove("$schema");
+    defs.insert("AgentToolLaunchSelection".into(), launch);
+    schema["$defs"]["agent"]["properties"]["launch"]["$ref"] =
+        json!("#/$defs/AgentToolLaunchSelection");
+    Ok(schema)
+}
+
+#[test]
+fn catalog_schema_resolves_launch_references_locally() {
+    let schema = definition_schema().unwrap();
+    let launch = &schema["$defs"]["agent"]["properties"]["launch"];
+    let target = schema
+        .pointer(launch["$ref"].as_str().unwrap().strip_prefix('#').unwrap())
+        .unwrap();
+    for field in ["identity", "profile"] {
+        let reference = target["properties"][field]["$ref"].as_str().unwrap();
+        assert!(
+            schema
+                .pointer(reference.strip_prefix('#').unwrap())
+                .is_some()
+        );
+    }
+    assert!(target["properties"]["reasoning"].is_object());
+}
+
 fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
     let kind = args["kind"].as_str().unwrap_or("summary");
     let query = args["query"].as_str().unwrap_or("").to_ascii_lowercase();
@@ -796,7 +844,7 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
         })
         .collect::<Vec<_>>();
     let mut out = json!({"formatVersion":1,"steps":["agent","mapping"],"agents":agents,
-        "launch":"Uses the authorized Task profile and its tools. Launch needs permission to create and schedule Tasks. Each agent consumes exactly {prompt:string}. Use a mapping between agents.",
+        "launch":"Each agent step accepts an optional Task launch. Omit to inherit at run start. Use workflow_start_options and workflow_identity_models_list for identity, provider, model and reasoning choices. Running requires permission to create and schedule Tasks. Each agent consumes exactly {prompt:string}. Use a mapping between agents.",
         "limits":limits(),
         "schema":"Closed flat objects. All scalar properties are required. Use kind=schema for the full document and kind=example for a graph.",
         "mapping":["value","initData + path","step + path","template: ${initData.field}, ${inputData.field}, ${stepResults.id.field}"],
@@ -806,9 +854,7 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
             out["example"] = json!({"formatVersion":1,"definition":parse_json(include_bytes!("../examples/review.json"))?,
             "requestId":"replace-with-unique-command-id","start":{"inputData":{"brief":"Change the cache policy"}}})
         }
-        "schema" => {
-            out["definitionSchema"] = parse_json(include_bytes!("../definition.schema.json"))?
-        }
+        "schema" => out["definitionSchema"] = definition_schema()?,
         "agent" | "agents" | "summary" | "steps" => {}
         _ => bail!("unsupported_catalog"),
     }

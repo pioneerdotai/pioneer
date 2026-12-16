@@ -14,7 +14,13 @@ An agent can save a review procedure once, run it on several changes and retriev
 
 The compiler implements the sequential `agent` and `mapping` subset of Mastra dynamic JSON. A workflow contains up to 16 nodes, including one to four agents. A mapping selects fields and builds the next prompt. The review example passes only the risk to the second agent. Templates do a single substitution pass. Every boundary has a closed flat object schema. Steps default to `{"text":"…"}` when no agent output schema is specified. Workflow definitions are limited to 256 KiB and values to 64 KiB.
 
-The Gateway adapter resolves the current identity, model, capabilities and permissions during admission. Each step uses the ordinary Task service with a one-shot `scheduled_at` trigger due immediately. This gives the occurrence an independent execution lifetime. Launch requires Task creation and scheduling privileges. Roles use the authorized model. Normal Task security, approvals, tools and review behavior apply. A successful Task with an invalid structured result still fails the workflow.
+The Gateway adapter resolves the current identity, model, capabilities and permissions during admission. Each step uses the ordinary Task service with a one-shot `scheduled_at` trigger due immediately. This gives the occurrence an independent execution lifetime. Launch requires Task creation and scheduling privileges. Each step can select its own model. Normal Task security, approvals, tools and review behavior apply. A successful Task with an invalid structured result still fails the workflow.
+
+### Choose a step model
+
+`agentId` selects the role. An optional `launch` on each agent node uses the [Task launch contract](../../schemas/agent_tool_launch_selection.json). Get an identity from `workflow_start_options`, then use `workflow_identity_models_list` with that identity to find a provider and model. Both aliases share the existing Threads and Tasks catalogs. See the [step example](../../resources/skills/pioneer/workflows/references/tool-schemas.md#step-launch).
+
+Omitting `launch` inherits the settings of the turn that starts the run. A saved revision preserves each choice. Validation checks its structure. Every new run resolves the choices against current access and model availability before any Task starts. An unavailable choice fails admission and identifies the affected step. An accepted run keeps its resolved profiles across pauses and restarts.
 
 `workflow_run_pause` holds the next dispatch. An accepted Task can finish. `workflow_run_resume` continues from the checkpoint. `workflow_run_cancel` requests cancellation of the current Task and stops future steps. External changes already made by a Task remain in place.
 

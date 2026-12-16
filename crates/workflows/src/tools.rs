@@ -9,6 +9,8 @@ use pioneer_tools::{
 pub fn specs() -> Vec<ConfiguredToolSpec> {
     pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES
         .iter()
+        // Launch catalogs belong to the Gateway's shared agent-action handler.
+        .filter(|name| pioneer_tools::launch_catalog_original(name).is_none())
         .map(|&name| {
             let (description, required, _) = operation(name);
             let mutation = required.contains("requestId");
