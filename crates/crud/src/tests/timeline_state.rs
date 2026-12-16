@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn workflow_card_retries_atomically_and_keeps_later_work_visible() {
+async fn workflow_card_waits_for_its_predecessor_and_keeps_later_work_visible() {
     pioneer_postgres_test::with_database(async |fixture| {
         let workspace = "ws_workflow_timeline";
         let thread = "thread_workflow_timeline";
@@ -49,15 +49,20 @@ async fn workflow_card_retries_atomically_and_keeps_later_work_visible() {
             )
             .await?;
         let queued = card(1, "queued");
-        assert!(
-            worker
-                .materialize_workflow_card(queued.clone(), now)
-                .await
-                .is_err()
-        );
+        // An accepted tool start still owns the first projection. A duplicate
+        // card and a newer version can both arrive before that start is visible.
+        worker
+            .materialize_workflow_card(queued.clone(), now)
+            .await?;
+        worker
+            .materialize_workflow_card(queued.clone(), now)
+            .await?;
+        worker
+            .materialize_workflow_card(card(2, "running"), now)
+            .await?;
         assert!(store.get_turn_work_item_projection(&key).await?.is_none());
         assert!(
-            !store
+            store
                 .independent_item_uses_live_delivery(thread, turn, id)
                 .await?
         );
@@ -69,7 +74,7 @@ async fn workflow_card_retries_atomically_and_keeps_later_work_visible() {
         assert_eq!(pending.next_eligible_at_unix, None);
         assert_eq!(
             store
-                .replay_due_turn_event_projections(now + 61, 8)
+                .replay_due_turn_event_projections(now + 61, 1)
                 .await?
                 .projected,
             1
@@ -89,10 +94,18 @@ async fn workflow_card_retries_atomically_and_keeps_later_work_visible() {
                 .await?
         );
 
-        worker
-            .materialize_workflow_card(queued.clone(), now + 62)
-            .await?;
+        // The original claim expired. Neither card needs another Workflow
+        // pass or a second lease timeout, even after restarting the projector.
+        let restored = CrudStore::new(store.database_connection());
+        assert_eq!(
+            restored
+                .replay_due_turn_event_projections(now + 61, 8)
+                .await?
+                .projected,
+            2
+        );
         let first = store.get_turn_work_item_projection(&key).await?.unwrap();
+        assert_eq!(first.source_sequence, before.source_sequence + 2);
         assert_eq!(first.status, WORK_ITEM_STATUS_RUNNING);
         assert!(
             store
@@ -111,7 +124,7 @@ async fn workflow_card_retries_atomically_and_keeps_later_work_visible() {
         store
             .materialize_item_started(start("after"), now + 64)
             .await?;
-        for (sequence, status) in [(2, "running"), (3, "running"), (4, "succeeded")] {
+        for (sequence, status) in [(3, "running"), (4, "succeeded")] {
             worker
                 .materialize_workflow_card(card(sequence, status), now + 64 + sequence)
                 .await?;

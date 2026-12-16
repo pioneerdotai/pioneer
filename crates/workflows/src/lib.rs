@@ -13,7 +13,10 @@ mod wait;
 mod worker;
 use anyhow::Result;
 use async_trait::async_trait;
-pub use graph::{MAX_DEFINITION, parse_json};
+pub use graph::parse_json;
+use std::collections::{BTreeMap, BTreeSet};
+mod schema;
+mod syntax;
 use graph::{Op, Plan};
 use pioneer_crud::{WorkflowRecord as Record, WorkflowScope as Scope};
 use serde::{Deserialize, Serialize};
@@ -144,7 +147,29 @@ struct Launch {
     ticket: Value,
 }
 #[derive(Serialize, Deserialize)]
+struct Branch {
+    id: String,
+    mapping: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
 struct Run {
+    #[serde(default)]
+    blocks: BTreeMap<String, Vec<Branch>>,
+    // Only unjoined results and local mappings need separate storage.
+    #[serde(default)]
+    partial: BTreeMap<String, Value>,
+    #[serde(default)]
+    sending: Option<String>,
+    #[serde(default)]
+    cancellations: BTreeSet<String>,
+    #[serde(default)]
+    wrapped: bool,
+    #[serde(default)]
+    blocked_bindings: BTreeSet<String>,
+    #[serde(default)]
+    cancel_requested: bool,
+    #[serde(default)]
+    blocked_from: Option<Status>,
     revision: i64,
     origin: Origin,
     title: String,
@@ -169,16 +194,66 @@ struct Run {
     executions: std::collections::BTreeMap<String, execution::Execution>,
     #[serde(skip)]
     changed_step: Option<String>,
+    #[serde(skip)]
+    published: Option<Value>,
 }
 impl Run {
     fn current(&self) -> Option<&str> {
         self.ids.get(self.outputs.len()).map(String::as_str)
     }
-    fn binding(&self) -> Option<&Binding> {
-        self.current().and_then(|id| self.bindings.get(id))
+
+    fn dispatch_id(&self) -> Option<&str> {
+        if self.dispatching {
+            self.sending.as_deref().or_else(|| self.current())
+        } else {
+            None
+        }
+    }
+    fn branches(&self) -> Option<&[Branch]> {
+        self.blocks.get(self.current()?).map(Vec::as_slice)
+    }
+    fn open_bindings(&self) -> impl Iterator<Item = (&str, &Binding)> {
+        let children = self.branches().into_iter().flatten().map(|b| b.id.as_str());
+        self.current().into_iter().chain(children).filter_map(|id| {
+            let binding = self.bindings.get(id)?;
+            (!self.finished(id)).then_some((id, binding))
+        })
+    }
+    fn active_ids(&self) -> Vec<&str> {
+        self.open_bindings()
+            .map(|(id, _)| id)
+            .chain(self.dispatch_id())
+            .collect()
     }
     fn accepted(&self) -> bool {
-        self.dispatching || self.binding().is_some()
+        self.dispatching || self.open_bindings().next().is_some()
+    }
+    fn result(&self, id: &str) -> Result<Option<&Value>> {
+        if let Some(v) = self.partial.get(id) {
+            return Ok(Some(v));
+        }
+        for (i, key) in self.ids.iter().enumerate() {
+            if key == id {
+                return Ok(self.outputs.get(i));
+            }
+            if let Some(children) = self.blocks.get(key) {
+                for branch in children {
+                    if branch.id == id {
+                        return Ok(self.outputs.get(i).and_then(|out| out.get(id)));
+                    }
+                    if branch.mapping.as_deref() == Some(id) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        anyhow::bail!("unknown_step")
+    }
+    fn block_view(&self) -> Option<Value> {
+        let branches = self.branches()?;
+        Some(
+            json!({"id":self.current(),"total":branches.len(),"completed":branches.iter().filter(|b|self.success(&b.id)).count()}),
+        )
     }
     fn view(&self, row: &Record) -> Value {
         let mut actions = vec!["get", "result"];
@@ -188,29 +263,42 @@ impl Run {
             Pausing => actions.extend(["wait", "cancel"]),
             Paused => actions.extend(["resume", "cancel"]),
             Cancelling => actions.push("wait"),
-            Blocked if self.reconcile_to != Some(Cancelling) => actions.push("cancel"),
+            Blocked if !self.cancel_requested && self.reconcile_to != Some(Cancelling) => {
+                actions.push("cancel")
+            }
             _ => {}
         }
         let completed = self
             .launches
             .iter()
-            .filter(|t| self.ids[..self.outputs.len()].contains(&t.step))
+            .filter(|t| {
+                self.success(&t.step)
+                    || (self.executions.get(&t.step).is_none()
+                        && self.ids[..self.outputs.len()].contains(&t.step))
+            })
             .count();
         json!({"kind":"run","runId":row.id,"workflowId":row.workflow_id,"revision":self.revision,
                "title":self.title,"status":self.status,"sequence":row.version,
                "stepId":if self.status.terminal(){None}else{self.current()},
                "errorStepPath":self.failure_path(),
                "stopReason":self.error.as_deref().or((self.status==Cancelled).then_some("cancelled_by_request")),
-               "pauseRequested":self.status==Pausing || self.reconcile_to==Some(Pausing),
-               "completed":completed,"total":self.launches.len(),
-               "error":self.error,"cancelRequested":self.status==Cancelling || self.reconcile_to==Some(Cancelling),
+               "pauseRequested":!self.cancel_requested && (self.status==Pausing || self.reconcile_to==Some(Pausing)||self.blocked_from==Some(Pausing)),
+               "completed":if self.launches.is_empty(){self.outputs.len()}else{completed},
+               "total":if self.launches.is_empty(){self.ids.len()}else{self.launches.len()},
+               "parallel":self.block_view(),"activeStepIds":self.active_ids(),
+               "error":self.error,"cancelRequested":self.cancel_requested || self.status==Cancelling || self.reconcile_to==Some(Cancelling),
                "availableActions":actions})
     }
     fn control(&mut self, name: &str, reason: Option<String>) -> Result<()> {
         use Status::*;
         self.status = match (name, self.status) {
             ("workflow_run_pause", Queued | Running) => {
-                if self.accepted() {
+                if self.accepted()
+                    || self.error.is_some()
+                    || self
+                        .branches()
+                        .is_some_and(|bs| bs.iter().all(|b| self.success(&b.id)))
+                {
                     Pausing
                 } else {
                     Paused
@@ -219,13 +307,20 @@ impl Run {
             ("workflow_run_resume", Paused) => Running,
             ("workflow_run_cancel", s) if !s.terminal() && s != Cancelling => {
                 self.reason = reason;
+                self.cancel_requested = true;
                 if self.reconcile_to.is_some() {
                     self.reconcile_to = Some(Cancelling);
+                    Blocked
+                } else if !self.blocked_bindings.is_empty() {
                     Blocked
                 } else if self.accepted() {
                     self.cancel_sent = false;
                     Cancelling
                 } else {
+                    if self.branches().is_some() {
+                        self.transition(Cancelled, Some("cancelled_by_request"));
+                    }
+                    self.error = None;
                     Cancelled
                 }
             }
@@ -233,26 +328,54 @@ impl Run {
         };
         Ok(())
     }
-    fn snapshot(&mut self, scope: &Scope, id: &str, wf: &str, sequence: i64) -> Result<Record> {
-        self.push_event(sequence);
-        Ok(record(
+    fn snapshot(
+        &mut self,
+        scope: &Scope,
+        id: &str,
+        wf: &str,
+        sequence: i64,
+    ) -> Result<(Record, Record)> {
+        let event = record(
             scope,
-            "run",
+            "event",
+            &format!("event_{id}_{sequence:020}"),
             id,
-            wf,
             sequence,
-            serde_json::to_string(self)?,
-            self.status.active() || self.reconcile_to.is_some(),
+            self.event(sequence).to_string(),
+            false,
+        );
+        Ok((
+            record(
+                scope,
+                "run",
+                id,
+                wf,
+                sequence,
+                serde_json::to_string(self)?,
+                self.status.active()
+                    || self.reconcile_to.is_some()
+                    || (!self.blocked_bindings.is_empty() && self.accepted()),
+            ),
+            event,
         ))
     }
     fn bind(&mut self, id: &str, binding: Binding) {
         self.dispatching = false;
+        self.sending = None;
         if let Some(status) = self.reconcile_to.take() {
-            self.status = status;
+            if self.blocked_bindings.is_empty() {
+                self.status = status;
+            } else {
+                self.blocked_from = Some(status);
+                self.status = Status::Blocked;
+            }
             self.error = None;
         }
-        self.transition(Status::Running, None);
+        self.transition_at(id, Status::Running, None);
         self.bindings.insert(id.to_owned(), binding);
+        if let Some((_, code)) = self.first_failure() {
+            self.error = Some(code.to_owned());
+        }
     }
     fn checkpoint(&mut self, v: Value) {
         self.transition(Status::Succeeded, None);
@@ -304,13 +427,14 @@ impl Plan {
         input: Value,
         actions: &mut Vec<pioneer_crud::AgentCommitInput>,
     ) -> Result<Run> {
-        self.doc.input_schema.check(&input)?;
+        self.check_input(&input)?;
         let mut launches = vec![];
-        for (index, step) in self.steps.iter().enumerate() {
+        for step in self.agents() {
             if let Op::Agent {
                 agent,
                 schema,
                 launch,
+                ..
             } = &step.op
             {
                 let nonce = uuid::Uuid::new_v4().simple().to_string();
@@ -328,7 +452,7 @@ impl Plan {
                         if launch.is_some() && error.is::<LaunchDenied>() {
                             return anyhow::Error::new(Issue::new(
                                 "launch-unavailable",
-                                format!("graph.{index}.launch"),
+                                format!("{}.launch", step.path),
                                 "Check this step's identity, model and reasoning with workflow_start_options and workflow_identity_models_list.",
                             ).step(&step.id));
                         }
@@ -344,7 +468,32 @@ impl Plan {
                 });
             }
         }
+        let blocks = self
+            .steps
+            .iter()
+            .filter_map(|s| match &s.op {
+                Op::Parallel(steps) => Some((
+                    s.id.clone(),
+                    steps
+                        .iter()
+                        .map(|child| Branch {
+                            id: child.id.clone(),
+                            mapping: child.local.as_ref().map(|m| m.id.clone()),
+                        })
+                        .collect(),
+                )),
+                _ => None,
+            })
+            .collect();
         Ok(Run {
+            blocks,
+            partial: BTreeMap::new(),
+            sending: None,
+            cancellations: BTreeSet::new(),
+            wrapped: true,
+            blocked_bindings: BTreeSet::new(),
+            cancel_requested: false,
+            blocked_from: None,
             origin: origin.clone(),
             revision,
             title,
@@ -362,6 +511,7 @@ impl Plan {
             events: vec![],
             executions: Default::default(),
             changed_step: None,
+            published: None,
         })
     }
 }

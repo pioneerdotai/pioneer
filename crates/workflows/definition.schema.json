@@ -1,97 +1,92 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Pioneer Workflows — определение процесса после разбора mapConfig",
-  "type": "object",
-  "additionalProperties": false,
+  "title": "Pioneer Workflows",
+  "type": "object", "additionalProperties": false,
   "required": ["id", "inputSchema", "outputSchema", "graph"],
   "properties": {
     "id": { "$ref": "#/$defs/id" },
-    "description": { "type": "string", "maxLength": 512 },
-    "inputSchema": { "$ref": "#/$defs/object" },
-    "outputSchema": { "$ref": "#/$defs/object" },
+    "description": { "type": "string" },
+    "inputSchema": { "$ref": "#/$defs/schema" },
+    "outputSchema": { "$ref": "#/$defs/schema" },
     "graph": {
-      "type": "array", "minItems": 1, "maxItems": 16,
-      "items": { "oneOf": [{ "$ref": "#/$defs/agent" }, { "$ref": "#/$defs/mapping" }] },
-      "contains": { "$ref": "#/$defs/agent" }, "minContains": 1, "maxContains": 4
+      "type": "array", "minItems": 1,
+      "items": {
+        "oneOf": [
+          { "allOf": [{ "$ref": "#/$defs/agent" }, { "not": { "required": ["inputMapping"] } }] },
+          { "$ref": "#/$defs/mapping" },
+          { "$ref": "#/$defs/parallel" }
+        ]
+      }
     }
   },
   "$defs": {
-    "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,62}$" },
-    "field": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,62}$" },
-    "object": {
-      "type": "object", "additionalProperties": false,
-      "required": ["type", "properties", "required", "additionalProperties"],
-      "properties": {
-        "type": { "const": "object" },
-        "additionalProperties": { "const": false },
-        "properties": {
-          "type": "object", "minProperties": 1, "maxProperties": 32,
-          "propertyNames": { "$ref": "#/$defs/field" },
-          "additionalProperties": { "$ref": "#/$defs/scalar" }
-        },
-        "required": {
-          "type": "array", "uniqueItems": true, "minItems": 1, "maxItems": 32,
-          "items": { "$ref": "#/$defs/field" }
-        }
-      }
-    },
-    "scalar": {
-      "type": "object", "additionalProperties": false, "required": ["type"],
-      "properties": {
-        "type": { "enum": ["string", "integer", "number", "boolean"] },
-        "description": { "type": "string", "maxLength": 512 }
-      }
-    },
+    "id": { "type": "string", "pattern": "\\S" },
+    "schema": { "type": ["object", "boolean"], "description": "JSON Schema for the complete value, including scalar and null roots." },
     "agent": {
-      "type": "object", "additionalProperties": false,
-      "required": ["type", "id", "agentId"],
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "agentId"],
       "properties": {
         "type": { "const": "agent" },
         "id": { "$ref": "#/$defs/id" },
-        "agentId": { "type": "string", "minLength": 1, "maxLength": 256 },
-        "launch": {
-          "$ref": "../../schemas/agent_tool_launch_selection.json",
-          "description": "Optional Task launch selection. Omit to inherit from the turn starting the run.",
-          "not": {
-            "required": ["useDefaultReasoning", "reasoning"],
-            "properties": { "useDefaultReasoning": { "const": true }, "reasoning": { "type": "object" } }
-          }
-        },
-        "description": { "type": "string", "maxLength": 512 },
-        "outputSchema": { "$ref": "#/$defs/object" }
+        "description": { "type": "string" },
+        "agentId": { "$ref": "#/$defs/id", "description": "Free-form specialization, independent of launch permissions." },
+        "launch": { "$ref": "../../schemas/agent_tool_launch_selection.json" },
+        "inputSchema": { "$ref": "#/$defs/schema" },
+        "outputSchema": { "$ref": "#/$defs/schema" },
+        "inputMapping": { "$ref": "#/$defs/mapping" }
+      }
+    },
+    "parallel": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "steps"],
+      "properties": {
+        "type": { "const": "parallel" },
+        "id": { "$ref": "#/$defs/id" },
+        "description": { "type": "string" },
+        "steps": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/agent" } }
       }
     },
     "mapping": {
-      "type": "object", "additionalProperties": false,
-      "required": ["type", "id", "mapConfig"],
+      "type": "object", "additionalProperties": false, "required": ["type", "id"],
+      "oneOf": [{ "required": ["mapConfig"] }, { "required": ["source"] }],
       "properties": {
         "type": { "const": "mapping" },
         "id": { "$ref": "#/$defs/id" },
-        "description": { "type": "string", "maxLength": 512 },
+        "description": { "type": "string" },
+        "source": { "$ref": "#/$defs/source" },
         "mapConfig": {
-          "type": "object", "minProperties": 1, "maxProperties": 32,
-          "propertyNames": { "$ref": "#/$defs/field" },
-          "additionalProperties": { "$ref": "#/$defs/source" }
+          "oneOf": [
+            { "type": "object", "additionalProperties": { "$ref": "#/$defs/source" } },
+            { "type": "string", "contentMediaType": "application/json" }
+          ]
         }
       }
+    },
+    "path": {
+      "oneOf": [
+        { "type": "string", "description": "Dotted path, JSON Pointer, or empty string for the whole value." },
+        { "type": "array", "items": { "type": ["string", "integer"], "minimum": 0 } }
+      ]
     },
     "source": {
       "oneOf": [
         {
           "type": "object", "additionalProperties": false, "required": ["value"],
-          "properties": { "value": { "anyOf": [{ "type": "string" }, { "type": "number" }, { "type": "boolean" }] } }
+          "properties": { "value": {} }
         },
         {
           "type": "object", "additionalProperties": false, "required": ["template"],
-          "properties": { "template": { "type": "string", "minLength": 1, "maxLength": 8192 } }
+          "properties": { "template": { "type": "string" } }
         },
         {
           "type": "object", "additionalProperties": false, "required": ["initData", "path"],
-          "properties": { "initData": { "const": true }, "path": { "$ref": "#/$defs/field" } }
+          "properties": { "initData": { "const": true }, "path": { "$ref": "#/$defs/path" } }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["inputData", "path"],
+          "properties": { "inputData": { "const": true }, "path": { "$ref": "#/$defs/path" } }
         },
         {
           "type": "object", "additionalProperties": false, "required": ["step", "path"],
-          "properties": { "step": { "$ref": "#/$defs/id" }, "path": { "$ref": "#/$defs/field" } }
+          "properties": { "step": { "$ref": "#/$defs/id" }, "path": { "$ref": "#/$defs/path" } }
         }
       ]
     }

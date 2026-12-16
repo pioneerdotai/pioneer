@@ -20,6 +20,8 @@ pub(super) struct Execution {
     error: Option<String>,
     task_status: Option<TaskRunStatus>,
     invalid_fields: Vec<String>,
+    #[serde(default)]
+    checkpoint: Option<i64>,
 }
 
 impl Execution {
@@ -32,6 +34,7 @@ impl Execution {
             error: None,
             task_status: None,
             invalid_fields: Vec::new(),
+            checkpoint: None,
         }
     }
 
@@ -50,7 +53,7 @@ impl Execution {
 
 impl Run {
     pub(super) fn start_step(&mut self, id: &str) {
-        let already_started = self.accepted();
+        let already_started = self.bindings.contains_key(id) || self.dispatch_id() == Some(id);
         self.executions
             .entry(id.to_owned())
             .or_insert_with(|| Execution::new((!already_started).then(now_ms)));
@@ -70,47 +73,88 @@ impl Run {
 
     pub(super) fn transition(&mut self, status: Status, error: Option<&str>) {
         if let Some(id) = self.current().map(str::to_owned) {
-            // A pre-upgrade in-flight execution might have no recorded start.
-            self.executions
-                .entry(id.clone())
-                .or_insert_with(|| Execution::new(None))
-                .transition(status, error);
-            self.changed_step = Some(id);
+            self.transition_at(&id, status, error);
         }
     }
-
+    pub(super) fn transition_at(&mut self, id: &str, status: Status, error: Option<&str>) {
+        self.executions
+            .entry(id.to_owned())
+            .or_insert_with(|| Execution::new(None))
+            .transition(status, error);
+        self.changed_step = Some(id.to_owned());
+    }
+    pub(super) fn success(&self, id: &str) -> bool {
+        self.executions
+            .get(id)
+            .is_some_and(|e| e.status == Status::Succeeded)
+    }
+    pub(super) fn finished(&self, id: &str) -> bool {
+        self.executions
+            .get(id)
+            .is_some_and(|e| e.finished_at.is_some())
+    }
+    pub(super) fn first_failure(&self) -> Option<(&str, &str)> {
+        self.branches()?.iter().find_map(|b| {
+            b.mapping
+                .iter()
+                .chain(std::iter::once(&b.id))
+                .find_map(|id| {
+                    let exec = self.executions.get(id)?;
+                    Some((id.as_str(), exec.error.as_deref()?))
+                })
+        })
+    }
     pub(super) fn failure_path(&self) -> Option<&str> {
         self.error.as_ref()?;
-        self.ids
-            .iter()
-            .rev()
-            .find(|id| self.executions.get(*id).is_some_and(|e| e.error.is_some()))
-            .map(String::as_str)
+        if self.reconcile_to.is_some() {
+            return self.dispatch_id();
+        }
+        self.first_failure()
+            .map(|(id, _)| id)
             .or_else(|| self.current())
     }
-
-    pub(super) fn push_event(&mut self, sequence: i64) {
+    pub(super) fn event(&mut self, sequence: i64) -> Value {
         let changed = self.changed_step.take();
+        if let Some(id) = &changed
+            && let Some(exec) = self.executions.get_mut(id)
+            && exec.status == Status::Succeeded
+        {
+            exec.checkpoint.get_or_insert(sequence);
+        }
         let path = changed.as_deref().or_else(|| {
             self.current()
                 .filter(|id| self.executions.contains_key(*id))
         });
         let exec = path.and_then(|id| self.executions.get(id));
-        let event = json!({"sequence":sequence,"status":self.status,"stepId":if self.status.terminal(){None}else{self.current()},
+        let block = path
+            .filter(|id| self.blocks.contains_key(*id))
+            .or_else(|| self.branches().and_then(|_| self.current()));
+        json!({"sequence":sequence,"status":self.status,"stepId":if self.status.terminal(){None}else{self.current()},
             "stepPath":path,"attemptNo":exec.map(|e|e.attempt_no),"stepStatus":exec.map(|e|e.status),
-            "timestamp":now_ms(),"completedSteps":self.outputs.len(),"error":self.error,
-            "taskAccepted":path.is_some_and(|id|self.bindings.contains_key(id))});
-        self.events.push(event);
-        if self.events.len() > 128 {
-            self.events.remove(0);
-        }
+            "timestamp":now_ms(),"blockId":block,"stepError":exec.and_then(|e|e.error.as_deref()),"completedSteps":self.outputs.len(),"error":self.error,
+            "taskAccepted":path.is_some_and(|id|self.bindings.contains_key(id))})
     }
 
     pub(super) async fn step_views(&self, host: &dyn Host, reader: &Origin) -> Vec<Value> {
         let mut steps = Vec::with_capacity(self.ids.len());
+        let mut order = Vec::new();
         for (i, id) in self.ids.iter().enumerate() {
-            let done = i < self.outputs.len();
-            let current = i == self.outputs.len();
+            order.push((i, id, None, None));
+            if let Some(branches) = self.blocks.get(id) {
+                for b in branches {
+                    for child in b.mapping.iter().chain(std::iter::once(&b.id)) {
+                        order.push((i, child, Some(id), Some(&b.id)));
+                    }
+                }
+            }
+        }
+        for (i, id, parent, branch) in order {
+            let done = if parent.is_some() {
+                self.success(id)
+            } else {
+                i < self.outputs.len()
+            };
+            let current = parent.is_none() && i == self.outputs.len();
             let binding = self.bindings.get(id);
             let exec = self.executions.get(id);
             // Old snapshots prove completed outputs and the active binding.
@@ -132,11 +176,11 @@ impl Run {
                 .or_else(|| if current { self.error.as_deref() } else { None });
             let mut item = json!({
                 "id":id,"stepId":id,"stepPath":id,
-                "type":if self.launches.iter().any(|l|l.step==*id){"agent"}else{"mapping"},
+                "blockId":parent,"branchId":branch,"type":if self.blocks.contains_key(id){"parallel"}else if self.launches.iter().any(|l|l.step==*id){"agent"}else{"mapping"},
                 "attemptNo":exec.map(|e|e.attempt_no).or_else(||legacy.map(|_|1)),
                 "status":status.map(|s|json!(s)).unwrap_or_else(||json!("not_started")),
                 "startedAt":exec.and_then(|e|e.started_at),"finishedAt":exec.and_then(|e|e.finished_at),
-                "completed":done,"checkpoint":done.then_some(i+1),
+                "completed":done,"checkpoint":if parent.is_some(){exec.and_then(|e|e.checkpoint)}else{done.then_some((i+1) as i64)},
                 "error":error.map(|code|json!({"code":code,"stepPath":id})),
             });
             if let Some(b) = binding {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key]
         .as_str()
-        .filter(|s| !s.trim().is_empty() && s.len() <= 256)
+        .filter(|s| !s.trim().is_empty())
         .with_context(|| format!("invalid {key}"))
 }
 
@@ -86,6 +86,9 @@ impl Revision {
                 let mut summary = plan.summary();
                 view["dependencies"] = summary["dependencies"].take();
                 view["connections"] = summary["connections"].take();
+                for key in ["parallel", "branches", "nodes"] {
+                    view[key] = summary[key].take();
+                }
                 view["agentCount"] = summary["agents"].take();
                 view["readOnly"] = json!(false);
             }
@@ -222,14 +225,6 @@ impl WorkflowService {
                             "The requested artifact version is unavailable.",
                         )
                     })?;
-                ensure!(
-                    b.len() <= MAX_DEFINITION,
-                    Issue::new(
-                        "definition_too_large",
-                        "definitionRef",
-                        "Artifact exceeds 256 KiB."
-                    )
-                );
                 graph::parse_json(&b).map_err(|_| {
                     Issue::new(
                         "invalid_definition",
@@ -272,7 +267,7 @@ impl WorkflowService {
             name,
             "workflow_run_pause" | "workflow_run_cancel" | "workflow_run_resume"
         ) {
-            for _ in 0..4 {
+            loop {
                 match self.execute(name, args, scope.clone()).await {
                     Err(err) if err.to_string() == "revision_conflict" => {
                         tokio::task::yield_now().await
@@ -295,7 +290,7 @@ impl WorkflowService {
                 let draft_hash = hash(&[&serde_json::to_string(&draft)?]);
                 let validation = self.parse(args).await.and_then(|p| {
                     if let Some(input) = args.get("inputData") {
-                        p.doc.input_schema.check(input)?;
+                        p.check_input(input)?;
                     }
                     Ok(p.summary())
                 });
@@ -309,53 +304,55 @@ impl WorkflowService {
             }
             "workflow_list" => {
                 let wf = args.get("workflowId").and_then(Value::as_str);
-                let rows = self
-                    .store
-                    .workflow_history(
-                        &scope,
-                        if wf.is_some() { "run" } else { "workflow" },
-                        wf,
-                        args["cursor"].as_str().unwrap_or(""),
-                    )
-                    .await?;
+                let mut cursor = args["cursor"].as_str().unwrap_or("").to_owned();
                 let mut items = Vec::new();
-                let mut latest = std::collections::BTreeMap::new();
-                if wf.is_none() {
-                    let ids = rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
-                    for row in self.store.workflow_latest_runs(&scope, &ids).await? {
-                        latest.insert(
-                            row.workflow_id.clone(),
-                            serde_json::from_str::<Run>(&row.body)?.view(&row),
-                        );
-                    }
-                }
-                for row in &rows {
-                    let item = if wf.is_some() {
-                        serde_json::from_str::<Run>(&row.body)?.view(row)
-                    } else {
-                        let mut head = serde_json::from_str::<Head>(&row.body)?.view(row);
-                        head["lastRun"] = latest.remove(&row.id).unwrap_or(Value::Null);
-                        head["status"] = if head["archived"] == true {
-                            "archived"
-                        } else {
-                            "active"
+                loop {
+                    let rows = self
+                        .store
+                        .workflow_history(
+                            &scope,
+                            if wf.is_some() { "run" } else { "workflow" },
+                            wf,
+                            &cursor,
+                        )
+                        .await?;
+                    let mut latest = std::collections::BTreeMap::new();
+                    if wf.is_none() {
+                        let ids = rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+                        for row in self.store.workflow_latest_runs(&scope, &ids).await? {
+                            latest.insert(
+                                row.workflow_id.clone(),
+                                serde_json::from_str::<Run>(&row.body)?.view(&row),
+                            );
                         }
-                        .into();
-                        head
-                    };
-                    if args
-                        .get("status")
-                        .is_none_or(|status| item["status"] == *status)
-                    {
-                        items.push(item)
                     }
+                    for row in &rows {
+                        let item = if wf.is_some() {
+                            serde_json::from_str::<Run>(&row.body)?.view(row)
+                        } else {
+                            let mut head = serde_json::from_str::<Head>(&row.body)?.view(row);
+                            head["lastRun"] = latest.remove(&row.id).unwrap_or(Value::Null);
+                            head["status"] = if head["archived"] == true {
+                                "archived"
+                            } else {
+                                "active"
+                            }
+                            .into();
+                            head
+                        };
+                        if args
+                            .get("status")
+                            .is_none_or(|status| item["status"] == *status)
+                        {
+                            items.push(item)
+                        }
+                    }
+                    if rows.len() < WORKFLOW_PAGE as usize {
+                        break;
+                    }
+                    cursor = rows.last().context("empty batch")?.id.clone();
                 }
-                let cursor = if rows.len() == WORKFLOW_PAGE as usize {
-                    rows.last().map(|r| r.id.as_str())
-                } else {
-                    None
-                };
-                return Ok(json!({"items":items,"nextCursor":cursor}));
+                return Ok(json!({"items":items,"nextCursor":null}));
             }
             "workflow_get" => {
                 let id = string(args, "workflowId")?;
@@ -378,9 +375,9 @@ impl WorkflowService {
                             .and_then(|s| s.parse::<i64>().ok())
                             .unwrap_or(row.version)
                             .min(row.version);
-                        let first = before.saturating_sub(19).max(1);
+                        let first = 1;
                         v["revisions"] = json!((first..=before).rev().collect::<Vec<_>>());
-                        v["nextCursor"] = json!((first > 1).then(|| (first - 1).to_string()));
+                        v["nextCursor"] = Value::Null;
                     }
                     "summary" => {}
                     _ => bail!("unsupported_view"),
@@ -507,7 +504,13 @@ impl WorkflowService {
                         .clone()
                         .unwrap_or_else(|| head.key.clone());
                     head.agents = plan.agent_count();
-                    serde_json::to_string(&plan.doc)?
+                    // Older serializers ordered step fields differently. A
+                    // no-op edit must preserve the original revision and hash.
+                    if serde_json::to_value(&base_plan.doc)? == serde_json::to_value(&plan.doc)? {
+                        base.document
+                    } else {
+                        serde_json::to_string(&plan.doc)?
+                    }
                 };
                 let digest = hash(&[&body]);
                 if head.archived == was_archived && head.digest == digest {
@@ -572,27 +575,26 @@ impl WorkflowService {
                         | ("workflow_run_cancel", Status::Cancelling)
                         | ("workflow_run_resume", Status::Running)
                 );
-                if run.status.terminal() || already_requested {
+                if run.status.terminal()
+                    || already_requested
+                    || (name == "workflow_run_cancel" && run.cancel_requested)
+                {
                     guard = Some((string(args, "runId")?, row.version));
                     run.view(&row)
                 } else {
-                    if name == "workflow_run_cancel"
-                        && let Some(binding) = run.binding()
-                    {
-                        self.host
-                            .authorize_binding(&self.origin, binding, name)
-                            .await?;
+                    if name == "workflow_run_cancel" {
+                        for (_, binding) in run.open_bindings() {
+                            self.host
+                                .authorize_binding(&self.origin, binding, name)
+                                .await?;
+                        }
                     }
-                    run.control(
-                        name,
-                        args["reason"]
-                            .as_str()
-                            .map(|s| s.chars().take(512).collect()),
-                    )?;
-                    let updated =
+                    run.control(name, args["reason"].as_str().map(str::to_owned))?;
+                    let (updated, event) =
                         run.snapshot(&scope, &row.id, &row.workflow_id, row.version + 1)?;
                     let view = run.view(&updated);
                     writes.push((updated, Some(row.version)));
+                    writes.push((event, None));
                     view
                 }
             }
@@ -624,11 +626,38 @@ impl WorkflowService {
         Ok(result)
     }
 
-    async fn authorize_result(&self, run: &Run) -> Result<()> {
-        for binding in run.bindings.values() {
-            self.host
-                .authorize_binding(&self.origin, binding, "workflow_run_result")
-                .await?;
+    async fn authorize_result(&self, run: &Run, path: Option<&str>) -> Result<()> {
+        // A branch can depend on all earlier blocks but cannot have read its
+        // siblings or later steps. A joined result requires the whole block.
+        for stage in &run.ids {
+            if let Some(children) = run.blocks.get(stage) {
+                if let Some(target) = children.iter().find(|b| {
+                    Some(b.id.as_str()) == path || (path.is_some() && b.mapping.as_deref() == path)
+                }) {
+                    if Some(target.id.as_str()) == path
+                        && let Some(binding) = run.bindings.get(&target.id)
+                    {
+                        self.host
+                            .authorize_binding(&self.origin, binding, "workflow_run_result")
+                            .await?;
+                    }
+                    break;
+                }
+                for branch in children {
+                    if let Some(binding) = run.bindings.get(&branch.id) {
+                        self.host
+                            .authorize_binding(&self.origin, binding, "workflow_run_result")
+                            .await?;
+                    }
+                }
+            } else if let Some(binding) = run.bindings.get(stage) {
+                self.host
+                    .authorize_binding(&self.origin, binding, "workflow_run_result")
+                    .await?;
+            }
+            if Some(stage.as_str()) == path {
+                break;
+            }
         }
         Ok(())
     }
@@ -643,23 +672,25 @@ impl WorkflowService {
             .allowed
             .iter()
             .any(|name| name == "workflow_run_result")
-            && self.authorize_result(run).await.is_err()
+            && self.authorize_result(run, None).await.is_err()
         {
             actions.retain(|a| a != "result");
         }
-        if let Some(binding) = run.binding()
-            && actions.iter().any(|a| a == "cancel")
-            && self
-                .allowed
-                .iter()
-                .any(|name| name == "workflow_run_cancel")
-            && self
-                .host
-                .authorize_binding(&self.origin, binding, "workflow_run_cancel")
-                .await
-                .is_err()
-        {
-            actions.retain(|a| a != "cancel");
+        for (_, binding) in run.open_bindings() {
+            if actions.iter().any(|a| a == "cancel")
+                && self
+                    .allowed
+                    .iter()
+                    .any(|name| name == "workflow_run_cancel")
+                && self
+                    .host
+                    .authorize_binding(&self.origin, binding, "workflow_run_cancel")
+                    .await
+                    .is_err()
+            {
+                actions.retain(|a| a != "cancel");
+                break;
+            }
         }
     }
 
@@ -670,14 +701,10 @@ impl WorkflowService {
         let mut v = run.view(&row);
         let after = args["afterSequence"].as_i64().unwrap_or(0);
         if name == "workflow_run_result" {
-            self.authorize_result(&run).await?;
+            self.authorize_result(&run, args["stepPath"].as_str())
+                .await?;
             if let Some(path) = args["stepPath"].as_str() {
-                let idx = run
-                    .ids
-                    .iter()
-                    .position(|s| s == path)
-                    .context("unknown_step")?;
-                if let Some(value) = run.outputs.get(idx) {
+                if let Some(value) = run.result(path)? {
                     result_page(&mut v, value, args)?;
                 }
             } else if run.status == Status::Succeeded {
@@ -692,21 +719,50 @@ impl WorkflowService {
                 .as_str()
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(after);
-            let events = run
+            // Legacy rows may contain a shortened prefix. New transitions live
+            // in immutable rows and are read only on explicit history requests.
+            let oldest = run
                 .events
-                .iter()
-                .filter(|e| e["sequence"].as_i64().unwrap_or(0) > cursor)
-                .take(32)
-                .collect::<Vec<_>>();
-            let end = events
-                .last()
+                .first()
                 .and_then(|e| e["sequence"].as_i64())
-                .unwrap_or(row.version);
-            v["nextCursor"] = json!((end < row.version).then(|| end.to_string()));
-            let oldest = run.events.first().and_then(|e| e["sequence"].as_i64());
+                .unwrap_or(1);
+            let mut events = run
+                .events
+                .into_iter()
+                .filter(|e| e["sequence"].as_i64().is_some_and(|n| n > cursor))
+                .collect::<Vec<_>>();
+            let mut recent = Vec::new();
+            let mut before = format!("event_{id}_{:020}", row.version.saturating_add(1));
+            if cursor < row.version {
+                // Freeze the high-water mark at the snapshot we just read.
+                // Never fetch a transition from a newer version of this run.
+                'pages: loop {
+                    let rows = self
+                        .store
+                        .workflow_history(scope, "event", Some(id), &before)
+                        .await?;
+                    let full = rows.len() == WORKFLOW_PAGE as usize;
+                    for event in rows {
+                        if event.version <= cursor {
+                            break 'pages;
+                        }
+                        before = event.id;
+                        recent.push(serde_json::from_str::<Value>(&event.body)?);
+                        if event.version == cursor + 1 {
+                            break 'pages;
+                        }
+                    }
+                    if !full {
+                        break;
+                    }
+                }
+            }
+            events.extend(recent.into_iter().rev());
+            v["nextCursor"] = Value::Null;
             v["oldestSequence"] = json!(oldest);
-            v["historyTruncated"] = json!(oldest.is_some_and(|n| cursor < n - 1));
-            v["events"] = json!(events);
+            v["historyTruncated"] = json!(cursor < oldest - 1);
+            v["events"] = Value::Array(events);
+            return Ok(v);
         }
         if name == "workflow_run_get" && args["view"] == "steps" {
             v["steps"] = Value::Array(run.step_views(&*self.host, &self.origin).await);
@@ -725,19 +781,19 @@ fn add_run(
         .duration_since(std::time::UNIX_EPOCH)?
         .as_micros();
     let rid = format!("run_{micros:020}_{}", uuid::Uuid::new_v4().simple());
-    let row = run.snapshot(scope, &rid, id, 1)?;
+    let (row, event) = run.snapshot(scope, &rid, id, 1)?;
     let result = run.view(&row);
     writes.push((row, None));
+    writes.push((event, None));
     Ok(result)
 }
 
 fn result_page(view: &mut Value, result: &Value, args: &Value) -> Result<()> {
-    const CHUNK: usize = 8192;
-    let bytes = serde_json::to_string(result)?;
-    if bytes.len() <= CHUNK {
+    if args.get("cursor").is_none() {
         view["result"] = result.clone();
         return Ok(());
     }
+    let bytes = serde_json::to_string(result)?;
     let start = args["cursor"]
         .as_str()
         .unwrap_or("0")
@@ -747,18 +803,13 @@ fn result_page(view: &mut Value, result: &Value, args: &Value) -> Result<()> {
         start < bytes.len() && bytes.is_char_boundary(start),
         "invalid_cursor"
     );
-    let mut end = (start + CHUNK).min(bytes.len());
-    while !bytes.is_char_boundary(end) {
-        end -= 1
-    }
-    view["jsonChunk"] = json!(&bytes[start..end]);
-    view["nextCursor"] = json!((end < bytes.len()).then(|| end.to_string()));
+    view["jsonChunk"] = json!(&bytes[start..]);
+    view["nextCursor"] = Value::Null;
     Ok(())
 }
 
 fn limits() -> Value {
-    json!({"nodes":16,"agents":4,"minAgents":1,"maxBytes":MAX_DEFINITION,"valueBytes":graph::MAX_VALUE,"fields":32,
-        "reservedAgentOutputFields":["schemaValid","fallbackUsed","artifacts"]})
+    json!({"minSteps":1})
 }
 
 // Agents receive a standalone schema. Bundle the shared Task launch contract
@@ -828,19 +879,19 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
                 _ => "Follow the step prompt",
             };
             json!({"id":id,"version":1,"effect":"task","description":description,
-                "input":{"prompt":"string"},"defaultOutput":{"text":"string"}})
+                "input":"JSON","defaultOutput":{"text":"string"}})
         })
         .collect::<Vec<_>>();
-    let mut out = json!({"formatVersion":1,"steps":["agent","mapping"],"agents":agents,
-        "launch":"Each agent step accepts an optional Task launch. Omit to inherit at run start. Use workflow_start_options and workflow_identity_models_list for identity, provider, model and reasoning choices. Running requires permission to create and schedule Tasks. Each agent consumes exactly {prompt:string}. Use a mapping between agents.",
+    let mut out = json!({"formatVersion":1,"steps":["agent","mapping","parallel"],"agentIds":"Examples only. Describe any specialization. Permissions are resolved through launch and Tasks.","agents":agents,
+        "launch":"Each agent step accepts an optional Task launch. Omit to inherit the launch settings at run start. Use workflow_start_options and workflow_identity_models_list for identity, provider, model and reasoning choices. Running requires permission to create and schedule Tasks. Steps start without parent chat history. Include instructions and required data in the JSON input or prompt object. Each parallel branch receives the same input and can apply its own inputMapping. Join by branch ID.",
         "limits":limits(),
-        "schema":"Closed flat objects. All scalar properties are required. Use kind=schema for the full document and kind=example for a graph.",
-        "mapping":["value","initData + path","step + path","template: ${initData.field}, ${inputData.field}, ${stepResults.id.field}"],
+        "schema":"Use JSON Schema, including arrays, nested values, optional fields and null. Use kind=schema for the full document and kind=example for a graph.",
+        "mapping":["value","initData + path","inputData + path","step + path","Use source for a whole value. Paths accept JSON Pointer, dot notation or an array of exact keys. Empty path selects the root.","template: ${initData.field}, ${inputData.field}, ${stepResults.id.field}"],
         "commands":pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES,"nextCursor":null});
     match kind {
         "example" => {
-            out["example"] = json!({"formatVersion":1,"definition":parse_json(include_bytes!("../examples/review.json"))?,
-            "requestId":"replace-with-unique-command-id","start":{"inputData":{"brief":"Change the cache policy"}}})
+            out["example"] = json!({"formatVersion":1,"definition":parse_json(include_bytes!("../examples/product.json"))?,
+            "requestId":"replace-with-unique-command-id","start":{"inputData":{"idea":"A shared grocery list for families"}}})
         }
         "schema" => out["definitionSchema"] = definition_schema()?,
         "agent" | "agents" | "summary" | "steps" => {}

@@ -42,11 +42,7 @@ impl Issue {
     }
     pub(crate) fn reference(mut self, name: &str) -> Self {
         // Never echo a prompt or a malformed expression in a diagnostic.
-        if name.len() <= 160
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        {
+        if !name.chars().any(char::is_control) {
             self.reference = Some(name.into());
         }
         self

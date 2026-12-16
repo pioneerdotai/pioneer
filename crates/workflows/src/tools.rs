@@ -67,8 +67,6 @@ pub fn public_failure(label: &str) -> String {
         | "invalid requestId"
         | "invalid workflowId"
         | "invalid runId"
-        | "value_too_large"
-        | "definition_too_large"
         | "expected object"
         | "unexpected fields"
         | "invalid id or description"

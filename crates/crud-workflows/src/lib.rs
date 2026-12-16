@@ -1,4 +1,4 @@
-//! Bounded snapshots for the sequential engine. Use one transaction for a
+//! Mutable snapshots and immutable workflow events. Use one transaction for a
 //! receipt and its write set. All graph parsing and serialization precede it.
 use anyhow::{Result, ensure};
 use pioneer_entity::{
@@ -7,8 +7,8 @@ use pioneer_entity::{
 };
 use pioneer_postgres_pools::PostgresDatabase;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseTransaction, EntityTrait, IntoActiveModel,
-    QueryFilter, QueryOrder, QuerySelect, Set, sea_query::Expr,
+    ColumnTrait, Condition, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter,
+    QueryOrder, QuerySelect, sea_query::Expr,
 };
 
 pub use pioneer_entity::workflow_record::Model as Record;
@@ -64,19 +64,21 @@ impl Repository<'_> {
         Ok(q.order_by_desc(Column::Id).limit(PAGE).all(self.0).await?)
     }
     pub async fn latest(&self, scope: &Scope, ids: &[String]) -> Result<Vec<Record>> {
-        ensure!(ids.len() <= PAGE as usize, "workflow page too large");
-        if ids.is_empty() {
-            return Ok(Vec::new());
+        let mut results = Vec::new();
+        for batch in ids.chunks(PAGE as usize) {
+            results.extend(
+                Entity::find()
+                    .filter(scope.filter())
+                    .filter(Column::Kind.eq("run"))
+                    .filter(Column::WorkflowId.is_in(batch.to_vec()))
+                    .distinct_on([Column::WorkflowId])
+                    .order_by_asc(Column::WorkflowId)
+                    .order_by_desc(Column::Id)
+                    .all(self.0)
+                    .await?,
+            );
         }
-        Ok(Entity::find()
-            .filter(scope.filter())
-            .filter(Column::Kind.eq("run"))
-            .filter(Column::WorkflowId.is_in(ids.to_vec()))
-            .distinct_on([Column::WorkflowId])
-            .order_by_asc(Column::WorkflowId)
-            .order_by_desc(Column::Id)
-            .all(self.0)
-            .await?)
+        Ok(results)
     }
     fn pending() -> Condition {
         Condition::any()
@@ -127,14 +129,16 @@ impl Repository<'_> {
         writes: Vec<(Record, Option<i64>)>,
     ) -> Result<bool> {
         ensure!(
-            (1..=4).contains(&writes.len())
-                && writes.iter().all(|(row, _)| Scope::of(row) == *scope),
+            !writes.is_empty() && writes.iter().all(|(row, _)| Scope::of(row) == *scope),
             "invalid workflow batch"
         );
 
         let root = thread::Entity::find_by_id(&scope.root)
             .filter(thread::Column::WorkspaceId.eq(&scope.workspace))
+            .select_only()
+            .column(thread::Column::Id)
             .lock_exclusive()
+            .into_tuple::<String>()
             .one(tx)
             .await?;
         ensure!(root.is_some(), "missing workspace root");
@@ -142,7 +146,10 @@ impl Repository<'_> {
             let current = Entity::find_by_id(id)
                 .filter(scope.filter())
                 .filter(Column::Version.eq(version))
+                .select_only()
+                .column(Column::Id)
                 .lock_exclusive()
+                .into_tuple::<String>()
                 .one(tx)
                 .await?;
             if current.is_none() {
@@ -150,28 +157,40 @@ impl Repository<'_> {
             }
         }
         for (row, expected) in writes {
-            let old = Entity::find_by_id(&row.id).lock_exclusive().one(tx).await?;
-            if old.as_ref().map(|r| r.version) != expected
-                || old.as_ref().is_some_and(|r| {
-                    Scope::of(r) != *scope || r.kind != row.kind || r.workflow_id != row.workflow_id
-                })
-            {
-                return Ok(false);
-            }
-            if let Some(prev) = old {
+            // Avoid loading large run bodies under the write lock. The scoped
+            // update itself is the version check. Immutable rows are insert-only.
+            let applied = if let Some(version) = expected {
                 ensure!(
                     matches!(row.kind.as_str(), "workflow" | "run"),
                     "immutable workflow record"
                 );
-                ensure!(row.version == prev.version + 1, "version must advance once");
-                let mut model = prev.into_active_model();
-                model.version = Set(row.version);
-                model.active = Set(row.active);
-                model.pending_card = Set(row.pending_card);
-                model.body = Set(row.body);
-                model.update(tx).await?;
+                ensure!(
+                    version.checked_add(1) == Some(row.version),
+                    "version must advance once"
+                );
+                Entity::update_many()
+                    .filter(scope.filter())
+                    .filter(Column::Id.eq(row.id))
+                    .filter(Column::Kind.eq(row.kind))
+                    .filter(Column::WorkflowId.eq(row.workflow_id))
+                    .filter(Column::Version.eq(version))
+                    .col_expr(Column::Version, Expr::value(row.version))
+                    .col_expr(Column::Active, Expr::value(row.active))
+                    .col_expr(Column::PendingCard, Expr::value(row.pending_card))
+                    .col_expr(Column::Body, Expr::value(row.body))
+                    .exec(tx)
+                    .await?
+                    .rows_affected
+                    == 1
             } else {
-                Entity::insert(row.into_active_model()).exec(tx).await?;
+                let inserted = Entity::insert(row.into_active_model())
+                    .on_conflict_do_nothing_on([Column::Id])
+                    .exec_without_returning(tx)
+                    .await?;
+                matches!(inserted, sea_orm::TryInsertResult::Inserted(1))
+            };
+            if !applied {
+                return Ok(false);
             }
         }
         Ok(true)

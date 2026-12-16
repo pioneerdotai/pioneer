@@ -81,7 +81,10 @@ impl WorkflowService {
             let advanced = sequence
                 .replace(row.version)
                 .is_some_and(|old| old < row.version);
-            let task_run = run.binding().and_then(|binding| binding.run.clone());
+            let task_runs = run
+                .open_bindings()
+                .filter_map(|(_, b)| b.run.clone())
+                .collect::<BTreeSet<_>>();
             // Never keep an entire run (including launch tickets) across a long wait.
             drop(run);
             drop(row);
@@ -111,20 +114,26 @@ impl WorkflowService {
                         }
                         confirmed = false;
                     }
-                    _ = heartbeats.changed(), if activity.is_some() && task_run.is_some() => {
-                        let Some(target) = task_run.as_deref() else { continue };
+                    _ = heartbeats.changed(), if activity.is_some() && !task_runs.is_empty() => {
                         confirmed = match heartbeats.begin_keyed_pass(&db).await? {
-                            Some(keys) => keys.iter().any(|key| key == target),
+                            Some(keys) => keys.iter().any(|key| task_runs.contains(key)),
                             // Overflow is not proof. Check the bound execution only
                             // when the signal can no longer identify its targets.
                             None => {
                                 let now = (execution::now_ms() / 1000) as i64;
                                 let frontier = now.saturating_sub(last_activity.elapsed().as_secs() as i64);
-                                self.store.load_execution_for_run(target).await?.is_some_and(|task| {
-                                    !task.status.is_terminal()
-                                        && task.lease_until.is_some_and(|end| end > now)
-                                        && task.heartbeat_at.is_some_and(|at| at > frontier)
-                                })
+                                let mut active = false;
+                                for target in &task_runs {
+                                    if self.store.load_execution_for_run(target).await?.is_some_and(|task| {
+                                        !task.status.is_terminal()
+                                            && task.lease_until.is_some_and(|end| end > now)
+                                            && task.heartbeat_at.is_some_and(|at| at > frontier)
+                                    }) {
+                                        active = true;
+                                        break;
+                                    }
+                                }
+                                active
                             }
                         };
                     }

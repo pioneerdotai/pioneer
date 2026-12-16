@@ -179,16 +179,16 @@ fn workflow_catalog_aliases_resolve_and_pin_a_step_model_before_dispatch() {
         assert!(!example.is_error, "{example:?}");
         let mut args = example.structured_content.unwrap()["example"].clone();
         args["requestId"] = json!("start-with-step-model");
-        args["definition"]["graph"][3]["launch"] = json!({
+        args["definition"]["graph"][3]["steps"][0]["launch"] = json!({
             "identity":{"kind":"exact","id":identity.id},
             "profile":{"kind":"model","providerId":executor.provider_id,"modelId":model.id},
             "reasoning":{"effort":"high"}
         });
-        // An unavailable choice on the last step must fail before the workflow
+        // An unavailable choice on a parallel branch must fail before the workflow
         // or an earlier Task is committed. The same definition key can be retried.
         let mut unavailable = args.clone();
         unavailable["requestId"] = json!("unavailable-step-model");
-        unavailable["definition"]["graph"][3]["launch"]["profile"]["providerId"] =
+        unavailable["definition"]["graph"][3]["steps"][0]["launch"]["profile"]["providerId"] =
             json!("cli_runtime:other-instance");
         let rejected = invoke_task(
             &processor,
@@ -202,8 +202,8 @@ fn workflow_catalog_aliases_resolve_and_pin_a_step_model_before_dispatch() {
         assert!(rejected.is_error, "{rejected:?}");
         let failure = rejected.structured_content.unwrap();
         assert_eq!(failure["error"], "launch-unavailable");
-        assert_eq!(failure["issues"][0]["path"], "graph.3.launch");
-        assert_eq!(failure["issues"][0]["stepId"], "check");
+        assert_eq!(failure["issues"][0]["path"], "graph.3.steps.0.launch");
+        assert_eq!(failure["issues"][0]["stepId"], "business");
 
         let created = invoke_task(
             &processor,
@@ -233,10 +233,35 @@ fn workflow_catalog_aliases_resolve_and_pin_a_step_model_before_dispatch() {
             .unwrap();
         let run: JsonValue = serde_json::from_str(&row.body).unwrap();
         let launches = run["launches"].as_array().unwrap();
-        let selected = launches.iter().find(|l| l["step"] == "check").unwrap();
-        let ticket: pioneer_workflows::task::Ticket =
-            serde_json::from_value(selected["ticket"].clone()).unwrap();
+        let mut business = None;
+        for launch in launches {
+            let ticket: pioneer_workflows::task::Ticket =
+                serde_json::from_value(launch["ticket"].clone()).unwrap();
+            let spec = ticket.params.agent_spec.as_ref().unwrap();
+            assert_eq!(
+                spec.context_policy.as_ref().map(|policy| policy.mode),
+                Some(pioneer_protocol::TaskAgentContextMode::Empty),
+                "step {} must only receive the graph input",
+                launch["step"]
+            );
+            if launch["step"] == "business" {
+                business = Some(ticket);
+            }
+        }
+        let ticket = business.unwrap();
         let spec = ticket.params.agent_spec.unwrap();
+        let history = Box::pin(crate::compaction::test_support::capture_selected_line_json(
+            &processor.crud_store,
+            &scope.workspace,
+            ticket.params.created_by_thread_id.as_deref().unwrap(),
+            None,
+            spec.context_policy.as_ref(),
+        ))
+        .await
+        .unwrap();
+        let snapshot: pioneer_compaction::frozen::FrozenHistoryRef =
+            serde_json::from_str(&history).unwrap();
+        assert_eq!(snapshot.messages, 0);
         assert_eq!(spec.model.as_deref(), Some(model.id.as_str()));
         assert_eq!(
             spec.model_provider.as_deref(),

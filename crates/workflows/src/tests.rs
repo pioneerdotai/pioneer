@@ -8,7 +8,65 @@ fn review() -> Value {
 }
 
 #[test]
-fn review_requires_the_explicit_bridge_and_checks_closed_outputs() {
+fn task_prompt_shows_the_complete_response_for_each_catalog_check() {
+    let product = parse_json(include_bytes!("../examples/product.json")).unwrap();
+    let checks = product["graph"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["id"] == "checks")
+        .unwrap();
+    for (step, field) in [("demand", "value"), ("delivery", "feasibility")] {
+        let branch = checks["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step_def| step_def["id"] == step)
+            .unwrap();
+        let schema = &branch["outputSchema"];
+        let params = task::template("reviewer", step, schema, "nonce", 0).unwrap();
+        let instructions = params["outputInstructions"].as_str().unwrap();
+        assert!(instructions.contains(&schema.to_string()));
+        let response: Value = serde_json::from_str(instructions.lines().last().unwrap()).unwrap();
+        assert_eq!(response, json!({"data":{"value":{(field):"<string>"}}}));
+    }
+}
+
+#[test]
+fn response_examples_preserve_nested_types_and_skip_invalid_samples() {
+    let schema = json!({
+        "type":"object",
+        "properties":{
+            "items":{"type":"array","items":{"type":"object","properties":{
+                "cost":{"type":"number"}, "approved":{"type":"boolean"},
+                "notes":{"type":"null"}, "tier":{"enum":["basic","pro"]}
+            }}},
+            "label":{"type":["null","string"]}
+        }
+    });
+    assert_eq!(
+        schema::output_example(&schema),
+        Some(json!({
+            "items":[{"cost":0,"approved":false,"notes":null,"tier":"basic"}],
+            "label":"<string>"
+        }))
+    );
+    for schema in [
+        json!({"type":"integer","minimum":5}),
+        json!({"type":"array","minItems":2,"items":{"type":"number"}}),
+        json!({"type":"object","properties":{"id":{"type":"string","pattern":"^[0-9]+$"}},"required":["id"]}),
+        json!({"oneOf":[{"type":"string"},{"type":"boolean"}]}),
+    ] {
+        assert!(schema::output_example(&schema).is_none());
+        let params = task::template("analyst", "review", &schema, "nonce", 0).unwrap();
+        let instructions = params["outputInstructions"].as_str().unwrap();
+        assert!(instructions.contains("data.value"));
+        assert!(instructions.ends_with(&schema.to_string()));
+    }
+}
+
+#[test]
+fn explicit_input_schema_requires_a_bridge_and_checks_closed_outputs() {
     let mut doc = review();
     let plan = Plan::parse(doc.clone()).unwrap();
     assert_eq!(plan.summary()["agents"], 2);
@@ -25,6 +83,9 @@ fn review_requires_the_explicit_bridge_and_checks_closed_outputs() {
         assert!(schema.check(&bad).is_err());
     }
     doc["graph"].as_array_mut().unwrap().remove(2);
+    // Without an explicit constraint, the next agent accepts the full object.
+    assert!(Plan::parse(doc.clone()).is_ok());
+    doc["graph"][2]["inputSchema"] = json!({"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"}},"additionalProperties":false});
     let error = Plan::parse(doc).unwrap_err();
     let issue = serde_json::to_value(error.downcast_ref::<Issue>().unwrap()).unwrap();
     assert_eq!(issue["code"], "incompatible-schema");
@@ -62,12 +123,18 @@ fn reject_future_steps_recursive_interpolation_and_duplicate_keys() {
 #[derive(Default)]
 struct Fake {
     prompts: Mutex<Vec<String>>,
+    pending: Mutex<BTreeSet<String>>,
+    replies: Mutex<BTreeMap<String, Value>>,
+    cancelled: Mutex<Vec<String>>,
+    artifact: Option<Vec<u8>>,
     selections: Mutex<Vec<(String, Option<pioneer_protocol::AgentToolLaunchSelection>)>>,
     lose_reply: bool,
     fallback: bool,
+    legacy: bool,
     deny_second: bool,
     hide_analyst: bool,
     hide_tasks: bool,
+    hidden_task: Option<String>,
     cards: Mutex<std::collections::BTreeMap<String, Value>>,
 }
 #[async_trait]
@@ -82,12 +149,18 @@ impl Host for Fake {
     fn role_available(&self, role: &str) -> bool {
         !(self.hide_analyst && role == "analyst")
     }
-    async fn authorize_binding(&self, _: &Origin, _: &Binding, _: &str) -> Result<()> {
-        anyhow::ensure!(!self.hide_tasks, "access_denied");
+    async fn authorize_binding(&self, _: &Origin, binding: &Binding, _: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.hide_tasks && self.hidden_task.as_deref() != Some(binding.task.as_str()),
+            "access_denied"
+        );
         Ok(())
     }
     async fn artifact(&self, _: &Origin, _: &str, _: &str) -> Result<Vec<u8>> {
-        Ok(serde_json::to_vec(&review())?)
+        Ok(self
+            .artifact
+            .clone()
+            .unwrap_or(serde_json::to_vec(&review())?))
     }
     async fn prepare(
         &self,
@@ -124,16 +197,27 @@ impl Host for Fake {
         _: &Origin,
         b: &Binding,
     ) -> Result<Observation> {
-        let data = if self.fallback {
+        if self.pending.lock().unwrap().contains(&b.task) {
+            return Ok(Observation::Pending);
+        }
+        let data = if let Some(value) = self.replies.lock().unwrap().get(&b.task).cloned() {
+            json!({"value":value})
+        } else if self.fallback {
             json!({"risk":"cache","area":"private field","fallbackUsed":true,"schemaValid":false})
         } else if b.task == "analyze" {
-            json!({"risk":"cache","area":"private field"})
+            json!({"value":{"risk":"cache","area":"private field"}})
         } else {
-            json!({"text":"test reload"})
+            json!({"value":{"text":"test reload"}})
+        };
+        let data = if self.legacy {
+            data["value"].clone()
+        } else {
+            data
         };
         Ok(Observation::Finished(TaskRunStatus::Succeeded, Some(data)))
     }
-    async fn cancel(&self, _: &Scope, _: &Binding) -> Result<()> {
+    async fn cancel(&self, _: &Scope, binding: &Binding) -> Result<()> {
+        self.cancelled.lock().unwrap().push(binding.task.clone());
         Ok(())
     }
     async fn publish(&self, _: &Origin, _: &str, id: &str, v: Value, _: bool) -> Result<()> {
@@ -537,7 +621,7 @@ fn published_commands_and_examples_describe_the_same_language() {
     }
     let mut open = review();
     open["inputSchema"]["additionalProperties"] = json!(true);
-    assert!(Plan::parse(open).is_err());
+    assert!(Plan::parse(open).is_ok());
     let mut unsupported = review();
     unsupported["graph"][0]["type"] = json!("tool");
     assert!(
@@ -1050,7 +1134,8 @@ async fn a_truncated_event_window_preserves_step_outcomes_and_marks_the_gap() {
         .unwrap();
     run.start_step("prepare");
     run.checkpoint(json!({"prompt":"private"}));
-    run.push_event(1);
+    let first = run.event(1);
+    run.events.push(first);
     for seq in 2..=130 {
         run.control(
             if seq % 2 == 0 {
@@ -1061,16 +1146,18 @@ async fn a_truncated_event_window_preserves_step_outcomes_and_marks_the_gap() {
             None,
         )
         .unwrap();
-        run.push_event(seq);
+        let event = run.event(seq);
+        run.events.push(event);
     }
     run.control("workflow_run_cancel", Some("private".into()))
         .unwrap();
-    let row = run
+    run.events.drain(..3); // Simulate an older snapshot missing its prefix.
+    let (row, event) = run
         .snapshot(&scope, "run_history", "wf_history", 131)
         .unwrap();
     assert!(
         store
-            .workflow_commit(&scope, None, vec![(row, None)])
+            .workflow_commit(&scope, None, vec![(row, None), (event, None)])
             .await
             .unwrap()
     );
@@ -1080,9 +1167,13 @@ async fn a_truncated_event_window_preserves_step_outcomes_and_marks_the_gap() {
     assert_eq!(page["historyTruncated"], true);
     assert_eq!(page["sequence"], 131);
     assert_eq!(page["events"][0]["sequence"], 4);
-    assert_eq!(page["nextCursor"], "35");
+    assert!(page["nextCursor"].is_null());
+    assert_eq!(
+        page["events"].as_array().unwrap().last().unwrap()["sequence"],
+        131
+    );
     assert!(!page.to_string().contains("private"));
-    get["cursor"] = page["nextCursor"].clone();
+    get["cursor"] = json!("35");
     let next = user.command("workflow_run_get", &get).await.unwrap();
     assert_eq!(next["historyTruncated"], false);
     assert_eq!(next["events"][0]["sequence"], 36);
@@ -1110,4 +1201,550 @@ async fn a_truncated_event_window_preserves_step_outcomes_and_marks_the_gap() {
     assert!(steps[0]["startedAt"].is_null());
     assert!(steps[0]["finishedAt"].is_null());
     assert_eq!(steps[1]["status"], "not_started");
+}
+
+fn branches() -> Value {
+    parse_json(include_bytes!("../examples/branches.json")).unwrap()
+}
+
+#[test]
+fn parallel_symbols_are_published_at_join_and_local_inputs_are_isolated() {
+    for (bytes, count) in [
+        (include_bytes!("../examples/theme.json").as_slice(), 3),
+        (include_bytes!("../examples/product.json").as_slice(), 8),
+        (include_bytes!("../examples/branches.json").as_slice(), 2),
+    ] {
+        let doc = parse_json(bytes).unwrap();
+        let plan = Plan::parse(doc.clone()).unwrap();
+        assert_eq!(plan.agent_count(), count);
+        assert_eq!(serde_json::to_value(&plan.doc).unwrap(), doc);
+    }
+    let mut doc = branches();
+    let block = &mut doc["graph"][0]["steps"];
+    block[1]["inputMapping"] =
+        json!({"type":"mapping","id":"leak","source":{"step":"risk","path":""}});
+    assert!(
+        Plan::parse(doc)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid-map-reference")
+    );
+    let mut doc = branches();
+    doc["graph"][0]["steps"][1]["id"] = json!("first issue");
+    assert!(
+        Plan::parse(doc)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate-step-id")
+    );
+    let mut doc = branches();
+    doc["graph"][0]["steps"][0]["inputSchema"] = json!({"type":"array"});
+    assert!(
+        Plan::parse(doc)
+            .unwrap_err()
+            .to_string()
+            .contains("incompatible-schema")
+    );
+}
+
+#[test]
+fn mapping_preserves_json_types_and_arbitrary_keys() {
+    let data = json!({"x.y":{"": [null,9007199254740993_u64]}, "schemaValid":false,"fallbackUsed":true,"artifacts":[]});
+    let doc = json!({"id":"данные / без модели","inputSchema":true,"outputSchema":true,
+    "graph":[{"id":"выбор","type":"mapping","mapConfig":{
+        "число":{"initData":true,"path":["x.y","",1]},
+        "nullable":{"inputData":true,"path":"/x.y//0"},
+        "всё":{"inputData":true,"path":""},
+        "literal":{"value":null}
+    }}]});
+    let plan = Plan::parse(doc).unwrap();
+    let Op::Map(map) = &plan.steps[0].op else {
+        panic!()
+    };
+    let out = graph::mapping(map, &data, &[]).unwrap();
+    assert_eq!(
+        out,
+        json!({"число":9007199254740993_u64,"nullable":null,"всё":data,"literal":null})
+    );
+    assert!(plan.check_input(&json!({})).is_err());
+    let args = json!({"workflowId":"w","revision":1,"inputData":null,"requestId":"r"});
+    assert!(contract::validate("workflow_run", &args).is_ok());
+    assert!(
+        contract::validate(
+            "workflow_run",
+            &json!({"workflowId":"w","revision":1,"requestId":"r"})
+        )
+        .is_err()
+    );
+}
+
+async fn setup_run(
+    doc: Value,
+    input: Value,
+    pending: &[&str],
+) -> (WorkflowService, Arc<Fake>, String) {
+    let store = fixture_store().await;
+    let host = Arc::new(Fake::default());
+    host.pending
+        .lock()
+        .unwrap()
+        .extend(pending.iter().map(|s| s.to_string()));
+    let h = WorkflowService {
+        store,
+        host: host.clone(),
+        allowed: commands(),
+        origin: origin(),
+    };
+    let result=h.command("workflow_create",&json!({"definition":doc,"formatVersion":1,"requestId":"create","start":{"inputData":input}})).await.unwrap();
+    (h, host, result["runId"].as_str().unwrap().to_owned())
+}
+
+// Recreate the dispatcher on each transition and stop on a real park.
+async fn drive_until_parked(h: &WorkflowService, id: &str) -> Value {
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_run_get")
+        .await
+        .unwrap();
+    loop {
+        let row = service::load(&h.store, &scope, id, "run").await.unwrap();
+        let version = row.version;
+        Worker::new(&h.store, h.host.clone())
+            .process(row)
+            .await
+            .unwrap();
+        let view = h
+            .command("workflow_run_get", &json!({"runId":id,"view":"steps"}))
+            .await
+            .unwrap();
+        if view["sequence"] == version {
+            return view;
+        }
+    }
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn reverse_completion_persists_each_branch_and_joins_once() {
+    let input = json!({"issues":[{"title":"one","label":null},{"title":"two"}]});
+    let (h, host, id) = setup_run(branches(), input.clone(), &["risk", "overview"]).await;
+    let active = drive_until_parked(&h, &id).await;
+    assert_eq!(active["activeStepIds"], json!(["risk", "overview"]));
+    assert_eq!(active["parallel"]["total"], 2);
+    assert_eq!(active["steps"][1]["blockId"], "review");
+    assert_eq!(active["steps"][1]["stepPath"], "first issue");
+    let prompts = host.prompts.lock().unwrap().clone();
+    assert_eq!(
+        serde_json::from_str::<Value>(&prompts[0]).unwrap(),
+        input["issues"][0]
+    );
+    assert_eq!(serde_json::from_str::<Value>(&prompts[1]).unwrap(), input);
+    host.pending.lock().unwrap().remove("overview");
+    let middle = drive_until_parked(&h, &id).await;
+    assert_eq!(middle["parallel"]["completed"], 1);
+    assert_eq!(middle["activeStepIds"], json!(["risk"]));
+    let part = h
+        .command(
+            "workflow_run_result",
+            &json!({"runId":id,"stepPath":"overview"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(part["result"], json!({"text":"test reload"}));
+    host.replies
+        .lock()
+        .unwrap()
+        .insert("risk".into(), Value::Null);
+    host.pending.lock().unwrap().clear();
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_run_get")
+        .await
+        .unwrap();
+    let stale = service::load(&h.store, &scope, &id, "run").await.unwrap();
+    let done = drive_until_parked(&h, &id).await;
+    Worker::new(&h.store, host.clone())
+        .process(stale)
+        .await
+        .unwrap();
+    let report = h
+        .command("workflow_run_result", &json!({"runId":id}))
+        .await
+        .unwrap();
+    assert_eq!(done["sequence"], report["sequence"]);
+    let restricted = client(
+        &h.store,
+        Fake {
+            hidden_task: Some("risk".into()),
+            ..Default::default()
+        },
+    );
+    assert!(
+        restricted
+            .command("workflow_run_result", &json!({"runId":id}))
+            .await
+            .is_err()
+    );
+    assert!(
+        restricted
+            .command(
+                "workflow_run_result",
+                &json!({"runId":id,"stepPath":"risk"})
+            )
+            .await
+            .is_err()
+    );
+    let visible = restricted
+        .command(
+            "workflow_run_result",
+            &json!({"runId":id,"stepPath":"overview"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(visible["result"], part["result"]);
+    assert_eq!(
+        report["result"],
+        json!({"risk":null,"summary":"test reload"})
+    );
+    assert_eq!(host.prompts.lock().unwrap().len(), 2);
+    assert_eq!(host.cards.lock().unwrap().len(), 2);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn failure_drains_accepted_siblings_without_publishing_a_join() {
+    let (h, host, id) = setup_run(
+        branches(),
+        json!({"issues":[{"title":"test"}]}),
+        &["risk", "overview"],
+    )
+    .await;
+    drive_until_parked(&h, &id).await;
+    host.pending.lock().unwrap().remove("risk");
+    let failed = drive_until_parked(&h, &id).await;
+    assert_eq!(failed["errorStepPath"], "risk");
+    assert_eq!(failed["status"], "running");
+    assert_eq!(failed["error"], "output_schema_failed");
+    host.pending.lock().unwrap().clear();
+    let done = drive_until_parked(&h, &id).await;
+    assert_eq!(done["status"], "failed");
+    assert_eq!(done["steps"][0]["status"], "failed");
+    assert_eq!(done["steps"][4]["status"], "not_started");
+    let output = h
+        .command(
+            "workflow_run_result",
+            &json!({"runId":id,"stepPath":"overview"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output["result"]["text"], "test reload");
+    assert!(
+        h.command(
+            "workflow_run_result",
+            &json!({"runId":id,"stepPath":"review"})
+        )
+        .await
+        .unwrap()
+        .get("result")
+        .is_none()
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn pause_then_resume_skips_done_work_and_cancel_covers_all_active_tasks() {
+    let (h, host, id) = setup_run(
+        branches(),
+        json!({"issues":[{"title":"test"}]}),
+        &["risk", "overview"],
+    )
+    .await;
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_run_get")
+        .await
+        .unwrap();
+    let worker = Worker::new(&h.store, host.clone());
+    for _ in 0..2 {
+        worker
+            .process(service::load(&h.store, &scope, &id, "run").await.unwrap())
+            .await
+            .unwrap();
+    }
+    let pause = h
+        .command(
+            "workflow_run_pause",
+            &json!({"runId":id,"requestId":"pause"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pause["status"], "pausing");
+    host.replies
+        .lock()
+        .unwrap()
+        .insert("risk".into(), json!("risk"));
+    host.pending.lock().unwrap().remove("risk");
+    assert_eq!(drive_until_parked(&h, &id).await["status"], "paused");
+    assert_eq!(host.prompts.lock().unwrap().len(), 1);
+    h.command(
+        "workflow_run_resume",
+        &json!({"runId":id,"requestId":"resume"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        drive_until_parked(&h, &id).await["activeStepIds"],
+        json!(["overview"])
+    );
+    assert_eq!(host.prompts.lock().unwrap().len(), 2);
+    let next=h.command("workflow_run",&json!({"workflowId":pause["workflowId"],"revision":1,"inputData":{"issues":[{"title":"next"}]},"requestId":"again"})).await.unwrap();
+    let next_id = next["runId"].as_str().unwrap();
+    host.pending.lock().unwrap().insert("risk".into());
+    drive_until_parked(&h, next_id).await;
+    let reason = "cancel ".repeat(600);
+    h.command(
+        "workflow_run_cancel",
+        &json!({"runId":next_id,"requestId":"cancel","reason":reason}),
+    )
+    .await
+    .unwrap();
+    let pending = drive_until_parked(&h, next_id).await;
+    assert_eq!(pending["cancelReason"], reason);
+    assert_eq!(pending["status"], "cancelling");
+    assert_eq!(*host.cancelled.lock().unwrap(), ["risk", "overview"]);
+    host.pending.lock().unwrap().clear();
+    assert_eq!(drive_until_parked(&h, next_id).await["status"], "cancelled");
+    assert_eq!(drive_until_parked(&h, &id).await["status"], "succeeded");
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn two_blocks_keep_both_checkpoints_and_launch_each_agent_once() {
+    let doc = parse_json(include_bytes!("../examples/product.json")).unwrap();
+    let (h, host, id) = setup_run(
+        doc,
+        json!({"idea":"shared list"}),
+        &["technical", "delivery"],
+    )
+    .await;
+    for (agent, key) in [
+        ("business", "market"),
+        ("technical", "implementation"),
+        ("ux", "experience"),
+        ("demand", "value"),
+        ("delivery", "feasibility"),
+    ] {
+        host.replies
+            .lock()
+            .unwrap()
+            .insert(agent.to_owned(), json!({(key):agent}));
+    }
+    let first = drive_until_parked(&h, &id).await;
+    assert_eq!(first["parallel"]["id"], "options");
+    assert_eq!(first["parallel"]["completed"], 2);
+    assert_eq!(host.prompts.lock().unwrap().len(), 4);
+    host.pending.lock().unwrap().remove("technical");
+    let second = drive_until_parked(&h, &id).await;
+    assert_eq!(second["parallel"]["id"], "checks");
+    assert_eq!(second["completed"], 6);
+    let previous = h
+        .command(
+            "workflow_run_result",
+            &json!({"runId":id,"stepPath":"technical"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(previous["result"]["implementation"], "technical");
+    host.pending.lock().unwrap().clear();
+    let args = json!({"runId":id});
+    let (wait, done) = tokio::join!(
+        h.command("workflow_run_wait", &args),
+        drive_until_parked(&h, &id)
+    );
+    assert_eq!(wait.unwrap()["status"], "succeeded");
+    assert_eq!(done["completed"], 8);
+    assert_eq!(host.prompts.lock().unwrap().len(), 8);
+    assert_eq!(host.cards.lock().unwrap().len(), 2);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn mapping_only_round_trip_and_history_have_no_workflow_page_boundary() {
+    let key = "длинное имя.".repeat(50);
+    let data = json!([null, {}, false, 9007199254740993_u64, "X".repeat(70000)]);
+    let graph=(0..132).map(|i|json!({"type":"mapping","id":format!("{key}{i}"),"source":{"inputData":true,"path":""}})).collect::<Vec<_>>();
+    let doc = json!({"id":key,"description":"a".repeat(270000),"inputSchema":true,"outputSchema":true,"graph":graph});
+    let store = fixture_store().await;
+    let h = client(
+        &store,
+        Fake {
+            artifact: Some(serde_json::to_vec(&doc).unwrap()),
+            ..Default::default()
+        },
+    );
+    let inline = h
+        .command(
+            "workflow_validate",
+            &json!({"formatVersion":1,"definition":doc}),
+        )
+        .await
+        .unwrap();
+    let artifact = h
+        .command(
+            "workflow_validate",
+            &json!({"formatVersion":1,"definitionRef":{"artifactId":"a","versionId":"v"}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inline["valid"], true);
+    assert_eq!(inline["plan"], artifact["plan"]);
+    assert_eq!(inline["plan"]["agents"], 0);
+    // Keep the long history fixture small enough to isolate event persistence.
+    let mut short = doc;
+    short["description"] = json!("identity");
+    let (h, host, id) = setup_run(short, Value::Null, &[]).await;
+    let done = drive_until_parked(&h, &id).await;
+    assert_eq!(done["completed"], 132);
+    assert_eq!(done["total"], 132);
+    assert!(host.prompts.lock().unwrap().is_empty());
+    let history = h
+        .command("workflow_run_get", &json!({"runId":id,"view":"events"}))
+        .await
+        .unwrap();
+    assert_eq!(history["events"].as_array().unwrap().len(), 133);
+    assert_eq!(history["events"][0]["sequence"], 1);
+    assert_eq!(history["events"][132]["sequence"], 133);
+    let after = h
+        .command(
+            "workflow_run_get",
+            &json!({"runId":id,"view":"events","afterSequence":131}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after["events"].as_array().unwrap().len(), 2);
+    let result = h
+        .command("workflow_run_result", &json!({"runId":id}))
+        .await
+        .unwrap();
+    assert_eq!(result.get("result"), Some(&Value::Null));
+    let identity = json!({"id":"identity","inputSchema":true,"outputSchema":true,"graph":[{"id":"copy","type":"mapping","source":{"inputData":true,"path":""}}]});
+    let (h, _, id) = setup_run(identity, data.clone(), &[]).await;
+    drive_until_parked(&h, &id).await;
+    let result = h
+        .command("workflow_run_result", &json!({"runId":id}))
+        .await
+        .unwrap();
+    assert_eq!(result["result"], data);
+    assert!(result.get("jsonChunk").is_none());
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn arbitrary_specializations_and_task_metadata_keys_remain_user_data() {
+    let value = json!({"schemaValid":false,"fallbackUsed":true,"artifacts":[1,null]});
+    let steps=(0..18).map(|i|json!({"id":format!("step {i}"),"type":"agent","agentId":"设计师".repeat(300),"outputSchema":true})).collect::<Vec<_>>();
+    let doc = json!({"id":"many","inputSchema":true,"outputSchema":true,"graph":[{"type":"parallel","id":"batch","steps":steps}]});
+    let (h, host, id) = setup_run(doc, json!({"prompt":"describe"}), &[]).await;
+    host.replies
+        .lock()
+        .unwrap()
+        .insert("step 1".into(), value.clone());
+    let done = drive_until_parked(&h, &id).await;
+    assert_eq!(done["completed"], 18);
+    let result = h
+        .command("workflow_run_result", &json!({"runId":id}))
+        .await
+        .unwrap();
+    assert_eq!(result["result"]["step 1"], value);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn prior_sequential_run_resumes_an_existing_unwrapped_task() {
+    let store = fixture_store().await;
+    let host = Arc::new(Fake {
+        legacy: true,
+        ..Default::default()
+    });
+    let h = WorkflowService {
+        store: store.clone(),
+        host: host.clone(),
+        origin: origin(),
+        allowed: commands(),
+    };
+    let head = h
+        .command(
+            "workflow_create",
+            &json!({"formatVersion":1,"requestId":"save","definition":review()}),
+        )
+        .await
+        .unwrap();
+    let scope = host.authorize(&origin(), "workflow_run_get").await.unwrap();
+    let old = json!({
+        "origin":origin(),"revision":1,"title":"review","status":"running","input":{"brief":"change"},
+        "ids":["prepare","analyze","handoff","check","report"],
+        "launches":[{"step":"analyze","ticket":"analyze","nonce":"a"},{"step":"check","ticket":"check","nonce":"b"}],
+        "outputs":[{"prompt":"original"}],"bindings":{"analyze":{"task":"analyze","run":"first"}},
+        "dispatching":false,"cancel_sent":false,"error":null,"reason":null,"events":[{"sequence":1,"status":"running"}]
+    });
+    let row = record(
+        &scope,
+        "run",
+        "run_old",
+        head["workflowId"].as_str().unwrap(),
+        1,
+        old.to_string(),
+        true,
+    );
+    assert!(
+        store
+            .workflow_commit(&scope, None, vec![(row, None)])
+            .await
+            .unwrap()
+    );
+    let done = drive_until_parked(&h, "run_old").await;
+    assert_eq!(done["status"], "succeeded");
+    assert_eq!(host.prompts.lock().unwrap().len(), 1);
+    let output = h
+        .command("workflow_run_result", &json!({"runId":"run_old"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        output["result"],
+        json!({"risk":"cache","test":"test reload"})
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn list_and_revision_history_cross_internal_batch_boundaries() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let mut doc = json!({"id":"identity","inputSchema":true,"outputSchema":true,"graph":[{"id":"pass","type":"mapping","source":{"inputData":true,"path":""}}]});
+    let mut head = Value::Null;
+    for i in 0..15 {
+        doc["id"] = json!(format!("identity {i}"));
+        head = h
+            .command(
+                "workflow_create",
+                &json!({"formatVersion":1,"definition":doc,"requestId":format!("save{i}")}),
+            )
+            .await
+            .unwrap();
+    }
+    let all = h.command("workflow_list", &json!({})).await.unwrap();
+    assert_eq!(all["items"].as_array().unwrap().len(), 15);
+    let resumed = h
+        .command(
+            "workflow_list",
+            &json!({"cursor":all["items"][11]["workflowId"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed["items"].as_array().unwrap().len(), 3);
+    for i in 1..=22 {
+        doc["description"] = json!(format!("edit {i}"));
+        h.command("workflow_update",&json!({"workflowId":head["workflowId"],"expectedRevision":i,"definition":doc,"formatVersion":1,"requestId":format!("edit{i}")})).await.unwrap();
+    }
+    let history = h
+        .command(
+            "workflow_get",
+            &json!({"workflowId":head["workflowId"],"view":"history"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(history["revisions"].as_array().unwrap().len(), 23);
+    assert_eq!(history["revisions"][22], 1);
 }

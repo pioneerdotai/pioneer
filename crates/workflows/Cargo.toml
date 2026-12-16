@@ -9,6 +9,7 @@ authors.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 hex.workspace = true
+jsonschema = { version = "0.61", default-features = false }
 pioneer-crud.workspace = true
 pioneer-protocol.workspace = true
 pioneer-tools.workspace = true

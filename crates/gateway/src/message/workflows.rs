@@ -30,22 +30,36 @@ impl MessageProcessor {
         workspace: &str,
         id: &str,
         card: Value,
+        initial: bool,
     ) -> anyhow::Result<()> {
         let key = format!("workflow:{id}");
-        let previous = self.crud_store.get_turn_item(turn, &key).await?;
         let (code, sequence) = if card["kind"] == "run" {
             ("workflow_run", "sequence")
         } else {
             ("workflow_created", "revision")
         };
+        let version = card[sequence].as_i64();
+        // Keep upstream error text and the card's user-supplied fields out of logs.
+        let report = |stage: &'static str| {
+            tracing::warn!(
+                stage,
+                kind = code,
+                version,
+                "Workflow card publication failed"
+            );
+        };
+        let previous = self
+            .crud_store
+            .get_turn_item(turn, &key)
+            .await
+            .inspect_err(|_| report("read"))?;
         if let Some(TurnItem::SystemEvent {
             details: Some(last),
             ..
         }) = &previous
+            && last[sequence].as_i64() >= version
         {
-            if last[sequence].as_i64() >= card[sequence].as_i64() {
-                return Ok(());
-            }
+            return Ok(());
         }
         let title = card["title"].as_str().unwrap_or_default();
         let message = if code == "workflow_run" {
@@ -66,15 +80,17 @@ impl MessageProcessor {
             code: Some(code.into()),
             details: Some(card),
         };
-        let event = if previous.is_some() {
-            Event::ItemUpdated(ItemUpdatedNotification {
+        // A preceding card may already be durable while the Turn projector
+        // is still catching up. Keep the event kind stable across replays.
+        let event = if initial {
+            Event::ItemCompleted(ItemCompletedNotification {
                 workspace_id: workspace.into(),
                 thread_id: thread.to_owned(),
                 turn_id: turn.to_owned(),
                 item,
             })
         } else {
-            Event::ItemCompleted(ItemCompletedNotification {
+            Event::ItemUpdated(ItemUpdatedNotification {
                 workspace_id: workspace.into(),
                 thread_id: thread.to_owned(),
                 turn_id: turn.to_owned(),
@@ -83,7 +99,8 @@ impl MessageProcessor {
         };
         self.crud_store
             .materialize_workflow_card(event, now_timestamp_secs())
-            .await?;
+            .await
+            .inspect_err(|_| report("append"))?;
         self.kick_native_turn_event_deliveries();
         Ok(())
     }

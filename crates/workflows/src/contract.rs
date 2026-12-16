@@ -39,7 +39,7 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "",
         ),
         "workflow_run_get" => (
-            "Read status, progress and available actions. Use view=steps for execution outcomes and checkpoints or view=events for recent changes.",
+            "Read status, progress and available actions. Use view=steps for execution outcomes and checkpoints or view=events for the complete history or changes after a sequence.",
             "runId",
             "view afterSequence cursor",
         ),
@@ -49,7 +49,7 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "mode afterSequence timeoutMs",
         ),
         "workflow_run_result" => (
-            "Read the run result or one completed step. Concatenate paged jsonChunk values before decoding.",
+            "Read the run result or one completed step or branch by ID.",
             "runId",
             "stepPath cursor",
         ),
@@ -60,7 +60,7 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
         ),
         "workflow_run_resume" => ("Continue a paused workflow run.", "runId requestId", ""),
         "workflow_run_cancel" => (
-            "Cancel one run and ask Tasks to cancel its active step. External effects are not rolled back.",
+            "Cancel one run and ask Tasks to cancel all its active Tasks. External effects are not rolled back.",
             "runId requestId",
             "reason",
         ),
@@ -86,14 +86,14 @@ pub(crate) fn schema(name: &str) -> Value {
                 json!({"type":"integer","minimum":0,"description":"Optional observation window in milliseconds. Omit to keep waiting. Zero returns immediately."})
             }
             "definition" => {
-                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of agent/mapping steps. See workflow_catalog."})
+                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of agent, mapping and parallel steps. See workflow_catalog."})
             }
             "definitionRef" => {
                 json!({"type":"object","properties":{"artifactId":{"type":"string"},"versionId":{"type":"string"}},"required":["artifactId","versionId"],"additionalProperties":false})
             }
-            "inputData" => json!({"type":"object"}),
+            "inputData" => json!({}),
             "start" => {
-                json!({"type":"object","properties":{"inputData":{"type":"object"}},"required":["inputData"],"additionalProperties":false})
+                json!({"type":"object","properties":{"inputData":{}},"required":["inputData"],"additionalProperties":false})
             }
             "ids" => json!({"type":"array","items":{"type":"string"}}),
             "requestId" => {
@@ -120,18 +120,17 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
     let args = args.as_object().ok_or_else(|| invalid("expected object"))?;
 
     for (k, v) in args {
-        let accepted = match shape["properties"][k]["type"].as_str() {
-            Some("object") => v.is_object(),
-            Some("integer") => v
-                .as_i64()
-                .is_some_and(|n| n >= shape["properties"][k]["minimum"].as_i64().unwrap_or(0)),
-            Some("array") => v
-                .as_array()
-                .is_some_and(|a| a.len() <= 32 && a.iter().all(Value::is_string)),
-            Some("boolean") => v.is_boolean(),
-            Some("string") => v.is_string(),
-            _ => false,
-        };
+        let accepted = (k == "inputData" && shape["properties"].get(k).is_some())
+            || match shape["properties"][k]["type"].as_str() {
+                Some("object") => v.is_object(),
+                Some("integer") => v
+                    .as_i64()
+                    .is_some_and(|n| n >= shape["properties"][k]["minimum"].as_i64().unwrap_or(0)),
+                Some("array") => v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+                Some("boolean") => v.is_boolean(),
+                Some("string") => v.is_string(),
+                _ => false,
+            };
         if !accepted {
             return Err(InvalidArguments(format!("invalid parameter {k}")));
         }
@@ -150,7 +149,7 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
         }
     }
     if let Some(start) = args.get("start")
-        && (start.as_object().map(|o| o.len()) != Some(1) || !start["inputData"].is_object())
+        && (start.as_object().map(|o| o.len()) != Some(1) || start.get("inputData").is_none())
     {
         return Err(invalid("start requires inputData"));
     }

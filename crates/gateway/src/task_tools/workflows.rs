@@ -225,12 +225,12 @@ impl Host for Adapter {
                     offset: None,
                     max_bytes: None,
                 },
-                pioneer_workflows::MAX_DEFINITION as u64,
+                u64::MAX,
             )
             .await?;
         ensure!(
             !result.truncated && result.total_size_bytes == result.bytes.len() as u64,
-            "definition_too_large"
+            "incomplete_artifact_read"
         );
         Ok(result.bytes)
     }
@@ -470,14 +470,14 @@ impl Host for Adapter {
         workspace: &str,
         id: &str,
         card: JsonValue,
-        _initial: bool,
+        initial: bool,
     ) -> anyhow::Result<()> {
         // A direct client has no agent turn to anchor a card to.
         let Some(turn) = origin.turn.as_deref() else {
             return Ok(());
         };
         self.background_processor()?
-            .publish_workflow_card(&origin.thread, turn, workspace, id, card)
+            .publish_workflow_card(&origin.thread, turn, workspace, id, card, initial)
             .await
     }
 }
@@ -501,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn workflow_step_is_a_normal_one_shot_task_with_inherited_policies() {
+    fn workflow_step_is_a_one_shot_task_with_explicit_input_and_default_tools() {
         let input = pioneer_workflows::task::template(
             "reviewer",
             "risk",
@@ -519,9 +519,11 @@ mod tests {
             })
         ));
         assert!(!input.background);
-        assert!(
-            input.launch.is_none() && input.context_policy.is_none() && input.tool_policy.is_none()
-        );
+        assert!(input.launch.is_none() && input.tool_policy.is_none());
+        let policy = input.context_policy.unwrap();
+        assert_eq!(policy.mode, pioneer_protocol::TaskAgentContextMode::Empty);
+        assert!(!policy.include_parent_summary && !policy.include_artifacts);
+        assert!(policy.max_turns.is_none() && policy.custom_context.is_none());
         assert!(input.result_contract.unwrap().required);
         assert!(matches!(
             input.delivery_policy.unwrap().mode,

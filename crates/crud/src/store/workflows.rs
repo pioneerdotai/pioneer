@@ -48,8 +48,9 @@ impl CrudStore {
     }
 
     /// The worker and the originating tool call publish into the same Turn.
-    /// Commit the card, its Work projection and ordered LIVE delivery together.
-    /// A blocked stream rolls back the whole write and leaves pending_card set.
+    /// Commit the card and its delivery obligations together. If a predecessor
+    /// still owns the stream, ordered projection replay takes over in the same
+    /// transaction, just as it does for a concurrent CLI tool completion.
     pub async fn materialize_workflow_card(&self, event: Event, timestamp: i64) -> Result<()> {
         let item = match &event {
             Event::ItemCompleted(n) => &n.item,
@@ -91,7 +92,7 @@ impl CrudStore {
                         expires,
                         true,
                         false,
-                        false,
+                        true,
                     )
                     .await?;
                 tx.commit().await?;
@@ -114,7 +115,7 @@ impl CrudStore {
         self.publish_workflow(scope, guard, writes, &[]).await
     }
 
-    // The startup request owns the grants for all the bounded step launches.
+    // The startup request owns the grants for all step launches.
     // Commit them while the originating execution and its source fences are
     // still live. No binding or permit from that turn is reused by the runner.
     pub async fn publish_workflow(
@@ -126,7 +127,11 @@ impl CrudStore {
     ) -> Result<bool> {
         // Waiters can skip unrelated commits. The dispatcher still consumes
         // every change, including full invalidation on an uncertain write.
-        let keys: Vec<_> = writes.iter().map(|(row, _)| row.id.clone()).collect();
+        let keys: Vec<_> = writes
+            .iter()
+            .filter(|(row, _)| matches!(row.kind.as_str(), "run" | "workflow"))
+            .map(|(row, _)| row.id.clone())
+            .collect();
         let change = self
             .connection
             .work_signal(WORKFLOW_SIGNAL)

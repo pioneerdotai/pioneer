@@ -13539,6 +13539,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "hex",
+ "jsonschema 0.61.2",
  "pioneer-crud",
  "pioneer-postgres-pools",
  "pioneer-postgres-test",

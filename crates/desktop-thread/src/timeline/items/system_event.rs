@@ -240,10 +240,26 @@ impl RowPresentation {
             let mut meta = format!("Workflow · v{}", details["revision"]);
             if status.is_some() {
                 meta.push_str(&format!(" · {}/{}", details["completed"], details["total"]));
-                if let Some(step) = details["stepId"].as_str() {
+                if let Some(block) = details["parallel"]["id"].as_str() {
+                    meta.push_str(&format!(
+                        " · {block} {}/{}",
+                        details["parallel"]["completed"], details["parallel"]["total"]
+                    ));
+                    if let Some(ids) = details["activeStepIds"].as_array() {
+                        let active = ids.iter().filter_map(|id| id.as_str()).collect::<Vec<_>>();
+                        if !active.is_empty() {
+                            meta.push_str(&format!(" · {}", active.join(", ")));
+                        }
+                    }
+                } else if let Some(step) = details["stepId"].as_str() {
                     meta.push_str(&format!(" · {step}"));
                 }
                 if let Some(reason) = details["error"].as_str() {
+                    if let Some(step) = details["errorStepPath"].as_str()
+                        && details["parallel"].is_object()
+                    {
+                        meta.push_str(&format!(" · {step}"));
+                    }
                     meta.push_str(&format!(" · {reason}"));
                 }
             }
