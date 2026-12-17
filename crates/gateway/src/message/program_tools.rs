@@ -748,8 +748,8 @@ impl MessageProcessor {
         };
         let raw = RawToolCall {
             call_id: format!(
-                "workflow/{}/{}/{}/1/{}",
-                call.run_id, call.revision, call.step, call.call_id
+                "workflow/{}/{}/{}/{}/{}",
+                call.run_id, call.revision, call.step, call.attempt_no, call.call_id
             ),
             tool_name: name.clone(),
             arguments: serde_json::to_string(&call.arguments)?,

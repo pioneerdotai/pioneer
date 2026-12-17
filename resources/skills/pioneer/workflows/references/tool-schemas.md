@@ -48,6 +48,31 @@ Each entry in `steps` can be an agent, tool or code step with its own input mapp
 
 After both succeed, the next step receives `{"risk":{"text":"…"},"triage":{"text":"…"}}`. Use `{"step":"risk","path":"text"}` or `${stepResults.triage.text}` in a subsequent mapping. Use `path:""` for a whole value, a JSON Pointer such as `/issues/0` for nested data, or an array such as `["key.with.dots","имя поля"]` for exact keys. A missing key fails the mapping. An explicit null passes through unchanged. Keep IDs unique across the entire graph, including local mappings.
 
+## Loops and retries
+
+Request `workflow_catalog` with `{"kind":"example","query":"recheck"}` for a complete simulated check. This fragment uses the author's condition to finish after a successful check or three completed checks.
+
+```json
+{
+  "type": "loop", "id": "repeat", "loopType": "dountil",
+  "step": {
+    "type": "code", "id": "probe", "language": "node",
+    "inputSchema": {"type": "object"}, "outputSchema": {"type": "object"},
+    "source": "const count = input_data.count + 1; return { ...input_data, count, ready: count >= input_data.passAt };"
+  },
+  "predicate": {"op": "or", "args": [
+    {"op": "truthy", "value": {"path": "inputData.ready"}},
+    {"op": "gte", "left": {"path": "inputData.count"}, "right": {"literal": 3}}
+  ]}
+}
+```
+
+Start with `{"count":0,"passAt":2}`. The same body receives its own last result until the condition ends the loop. Inside the predicate, `inputData` and `stepResults.probe` refer to that result. Subsequent steps use `stepResults.repeat`. With `passAt=4`, report that the check still fails after three iterations even though execution succeeded. A `dowhile` loop exits on a false predicate.
+
+For temporary failures, set workflow `"retryConfig":{"attempts":2,"delay":1000,"backoff":"exponential"}` for up to two additional attempts after one and two seconds. The default delay is zero and backoff is fixed. `retries` on the body overrides the loop setting, which overrides the workflow count. Set `retries: 0` on a step to disable retries. Only retry actions that can safely be repeated. For transient script errors, Python can use `sys.exit(75)` and Node.js can use `process.exit(75)`. The VM exposes one-based `PIONEER_WORKFLOW_ITERATION` and `PIONEER_WORKFLOW_ATTEMPT` environment variables.
+
+Inspect `repetition.address`, `attemptNo`, `predicateResult`, `matchedConditions`, `retryAt` and `exitReason` in step history. A loop contributes one completed step after exit. A manual fork at its outer ID starts the loop again. Reusing a completed loop preserves the original result and its access checks.
+
 ## Step launch
 
 Use `workflow_start_options({})` to read the permitted identities and profiles. For direct model selection, pass an `identities[].id` to `workflow_identity_models_list` as `{"identityId":"IDENTITY_ID"}`. Both catalogs paginate. Follow `nextCursor` as `cursor` with the same limit and identity until `eof`. Replace the placeholders below with IDs from the same executor. For a CLI, `providerId` identifies the configured runtime instance. Use `high` only if the chosen model lists it in `reasoning.effort_options`.
@@ -115,7 +140,7 @@ Use `workflow_run_fork` for a new continuation. Use `workflow_run_resume` to ans
 
 ## Tools, Python, Node.js and routing
 
-Use `workflow_catalog` with `{"kind":"example","query":"manifest"}` for the complete graph below. Other example names are `input`, `product`, `group-issues` and `github`. The GitHub sample requires the intended repository and a confirmed credential name.
+Use `workflow_catalog` with `{"kind":"example","query":"manifest"}` for the complete graph below. Other example names are `recheck`, `input`, `product`, `group-issues` and `github`. The GitHub sample requires the intended repository and a confirmed credential name.
 
 A tool receives the incoming JSON object as its arguments. Read `workflow_catalog` with `kind=tools` for the current contracts. Map data to the required shape first. A script receives `input_data`. The following graph reads an authorized text artifact and creates a new one. Supply the artifact ID and version in the workflow input. For binary content decode base64 inside the VM. If a read is truncated, request the remaining offsets before processing the complete document.
 

@@ -128,6 +128,7 @@ struct Fake {
     prompts: Mutex<Vec<String>>,
     pending: Mutex<BTreeSet<String>>,
     replies: Mutex<BTreeMap<String, Value>>,
+    observations: Mutex<std::collections::VecDeque<Observation>>,
     cancelled: Mutex<Vec<String>>,
     artifact: Option<Vec<u8>>,
     missing_artifact: bool,
@@ -231,7 +232,7 @@ impl Host for Fake {
             .push((step.to_owned(), launch.cloned()));
         Ok((json!(step), None))
     }
-    async fn launch(&self, _: &Scope, ticket: &Value, prompt: &str) -> Result<Binding> {
+    async fn launch(&self, _: &Scope, ticket: &Value, prompt: &str, _: &str) -> Result<Binding> {
         self.prompts.lock().unwrap().push(prompt.to_owned());
         if self.lose_reply {
             anyhow::bail!("ambiguous write")
@@ -251,6 +252,9 @@ impl Host for Fake {
         _: &Origin,
         b: &Binding,
     ) -> Result<Observation> {
+        if let Some(next) = self.observations.lock().unwrap().pop_front() {
+            return Ok(next);
+        }
         if self.pending.lock().unwrap().contains(&b.task) {
             return Ok(Observation::Pending);
         }
@@ -1901,6 +1905,7 @@ fn bundled_scripts_are_valid_graphs_without_inherited_agent_tasks() {
             0,
         ),
         (include_bytes!("../examples/github.json").as_slice(), 2),
+        (include_bytes!("../examples/recheck.json").as_slice(), 0),
     ] {
         let doc = parse_json(bytes).unwrap();
         let plan = Plan::compile(doc, vec![]).unwrap();
@@ -2817,4 +2822,371 @@ async fn fork_preserves_only_compatible_siblings_and_rejects_an_outdated_preview
     let done = drive_until_parked(&h, next["runId"].as_str().unwrap()).await;
     assert_eq!(done["completed"], 4);
     assert_eq!(host.prompts.lock().unwrap().len(), 6);
+}
+
+fn recheck_agent() -> Value {
+    let mut doc = parse_json(include_bytes!("../examples/recheck.json")).unwrap();
+    let body = &mut doc["graph"][0]["step"];
+    body.as_object_mut().unwrap().remove("language");
+    body.as_object_mut().unwrap().remove("source");
+    body["type"] = json!("agent");
+    body["agentId"] = json!("developer");
+    doc
+}
+
+fn check_result(count: u64, pass_at: u64) -> Observation {
+    Observation::Finished(
+        TaskRunStatus::Succeeded,
+        Some(json!({"value":{"count":count,"passAt":pass_at,"ready":count>=pass_at}})),
+    )
+}
+
+#[test]
+fn loop_contract_validates_feedback_scope_and_retry_overrides() {
+    let mut doc = recheck_agent();
+    doc["retryConfig"] = json!({"attempts":4,"delay":25,"backoff":"exponential"});
+    doc["graph"][0]["retries"] = json!(2);
+    let plan = Plan::parse(doc.clone()).unwrap();
+    assert_eq!(plan.steps[0].retry.attempts, Some(2));
+    assert_eq!(serde_json::to_value(plan.doc).unwrap(), doc);
+    doc["graph"][0]["step"]["retries"] = json!(0);
+    let plan = Plan::parse(doc.clone()).unwrap();
+    assert_eq!(plan.steps[0].retry.attempts, Some(0));
+    assert_eq!(plan.summary()["loops"][0]["loop"]["bodyId"], "probe");
+    for (key, value) in [
+        ("loopType", json!("while")),
+        ("retries", json!(-1)),
+        (
+            "predicate",
+            json!({"op":"exists","path":"stepResults.future"}),
+        ),
+    ] {
+        let mut bad = doc.clone();
+        bad["graph"][0][key] = value;
+        assert!(Plan::parse(bad).is_err());
+    }
+    doc["graph"][0]["step"]["outputSchema"] = json!({"type":"string"});
+    assert_eq!(
+        Issue::from_error(&Plan::parse(doc).unwrap_err()).code,
+        "incompatible-schema"
+    );
+    assert!(program::uses_tools(
+        &json!([{"type":"parallel","steps":[{"type":"loop","step":{"type":"tool"}}]}])
+    ));
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn loop_restores_each_decision_and_retries_only_the_failed_invocation() {
+    let mut doc = recheck_agent();
+    doc["retryConfig"] = json!({"attempts":1});
+    let (h, host, id) = setup_run(doc, json!({"count":0,"passAt":4}), &[]).await;
+    host.observations.lock().unwrap().extend([
+        check_result(1, 4),
+        Observation::Finished(TaskRunStatus::TimedOut, None),
+        check_result(2, 4),
+        check_result(3, 4),
+    ]);
+    // A new worker reads the durable run on every transition, including
+    // after the timeout and after completing the second check.
+    let done = drive_until_parked(&h, &id).await;
+    assert_eq!(done["status"], "succeeded");
+    assert_eq!(done["completed"], 1);
+    assert_eq!(done["total"], 1);
+    let progress = &done["steps"][0]["repetition"];
+    assert_eq!(progress["address"], json!(["repeat", 3, "probe"]));
+    assert_eq!(progress["attemptNo"], 1);
+    assert_eq!(progress["exitReason"], "author_condition");
+    assert_eq!(progress["matchedConditions"], json!([1]));
+    assert_eq!(progress["checkPassed"], false);
+    let result = h
+        .command("workflow_run_result", &json!({"runId":id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        result["result"],
+        json!({"count":3,"passAt":4,"ready":false})
+    );
+    let prompts = host.prompts.lock().unwrap().clone();
+    assert_eq!(
+        prompts
+            .iter()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap()["count"]
+                .as_u64()
+                .unwrap())
+            .collect::<Vec<_>>(),
+        [0, 1, 1, 2]
+    );
+    let events = h
+        .command("workflow_run_get", &json!({"runId":id,"view":"events"}))
+        .await
+        .unwrap();
+    let rows = events["events"].as_array().unwrap();
+    let decisions = rows
+        .iter()
+        .filter(|e| e["stepStatus"] == "succeeded")
+        .map(|e| {
+            let r = &e["repetition"];
+            (
+                r["iteration"].as_u64().unwrap(),
+                e["attemptNo"].as_u64().unwrap(),
+                r["predicateResult"].as_bool().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(decisions, [(1, 1, false), (2, 2, false), (3, 1, true)]);
+    assert!(rows.iter().any(|e| e["repetition"]["iteration"] == 2
+        && e["attemptNo"] == 1
+        && e["repetition"]["retryAt"].is_number()
+        && e["stepError"] == "task_timed_out"));
+    assert_eq!(
+        host.cards.lock().unwrap()[&id]["repetitions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn dowhile_checks_after_the_body_and_supports_an_independent_exit_rule() {
+    let mut doc = recheck_agent();
+    doc["graph"][0]["loopType"] = json!("dowhile");
+    doc["graph"][0]["predicate"] = json!({"op":"lt","left":{"path":"stepResults.probe.count"},"right":{"path":"initData.passAt"}});
+    let (h, host, id) = setup_run(doc, json!({"count":0,"passAt":4}), &[]).await;
+    host.observations
+        .lock()
+        .unwrap()
+        .extend((1..=4).map(|n| check_result(n, 4)));
+    let done = drive_until_parked(&h, &id).await;
+    assert_eq!(done["status"], "succeeded");
+    assert_eq!(done["repetitions"][0]["iteration"], 4);
+    assert_eq!(done["repetitions"][0]["predicateResult"], false);
+    assert_eq!(host.prompts.lock().unwrap().len(), 4);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn first_and_second_pass_and_no_implicit_retry() {
+    let (h, host, id) = setup_run(recheck_agent(), json!({"count":0,"passAt":1}), &[]).await;
+    host.observations
+        .lock()
+        .unwrap()
+        .push_back(check_result(1, 1));
+    let first = drive_until_parked(&h, &id).await;
+    assert_eq!(first["repetitions"][0]["iteration"], 1);
+    assert_eq!(first["repetitions"][0]["checkPassed"], true);
+    let second=h.command("workflow_run",&json!({"workflowId":first["workflowId"],"revision":1,"requestId":"second","inputData":{"count":0,"passAt":2}})).await.unwrap();
+    host.observations
+        .lock()
+        .unwrap()
+        .extend([check_result(1, 2), check_result(2, 2)]);
+    let done = drive_until_parked(&h, second["runId"].as_str().unwrap()).await;
+    assert_eq!(done["repetitions"][0]["iteration"], 2);
+    assert_eq!(done["repetitions"][0]["checkPassed"], true);
+    let third=h.command("workflow_run",&json!({"workflowId":first["workflowId"],"revision":1,"requestId":"third","inputData":{"count":0,"passAt":2}})).await.unwrap();
+    host.observations
+        .lock()
+        .unwrap()
+        .push_back(Observation::Finished(TaskRunStatus::TimedOut, None));
+    let failed = drive_until_parked(&h, third["runId"].as_str().unwrap()).await;
+    assert_eq!(failed["status"], "timed_out");
+    assert_eq!(host.prompts.lock().unwrap().len(), 4);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn cancellation_during_retry_delay_never_relaunches_a_task() {
+    let mut doc = recheck_agent();
+    doc["retryConfig"] = json!({"attempts":2,"delay":60000,"backoff":"exponential"});
+    let (h, host, id) = setup_run(doc, json!({"count":0,"passAt":1}), &[]).await;
+    host.observations
+        .lock()
+        .unwrap()
+        .push_back(Observation::Finished(TaskRunStatus::TimedOut, None));
+    let parked = drive_until_parked(&h, &id).await;
+    assert_eq!(parked["status"], "running");
+    assert!(parked["repetitions"][0]["retryAt"].is_number());
+    assert_eq!(parked["completed"], 0);
+    h.command(
+        "workflow_run_cancel",
+        &json!({"requestId":"cancel","runId":id}),
+    )
+    .await
+    .unwrap();
+    let cancelled = drive_until_parked(&h, &id).await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert!(cancelled["repetitions"][0].get("retryAt").is_none());
+    assert_eq!(host.prompts.lock().unwrap().len(), 1);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn loop_questions_get_fresh_suspensions_and_join_once_with_a_sibling() {
+    let doc = json!({"id":"review","inputSchema":true,"outputSchema":true,"graph":[
+        {"type":"parallel","id":"both","steps":[
+            {"type":"loop","id":"edits","loopType":"dountil",
+             "step":{"type":"input","id":"comment","control":"textarea","question":"Any more changes?"},
+             "predicate":{"op":"eq","left":{"path":"inputData"},"right":{"literal":"done"}}},
+            {"type":"agent","id":"independent","agentId":"reviewer","outputSchema":true}
+        ]}
+    ]});
+    let (h, host, id) = setup_run(doc, json!({}), &[]).await;
+    let mut prior = Value::Null;
+    for (i, answer) in ["one more", "done"].iter().enumerate() {
+        let view = drive_until_parked(&h, &id).await;
+        assert_eq!(view["status"], "suspended");
+        assert_eq!(view["completed"], 1);
+        assert_eq!(view["repetitions"][0]["iteration"], i + 1);
+        let suspension = &view["suspensions"][0]["suspensionId"];
+        assert_ne!(suspension, &prior);
+        prior = suspension.clone();
+        h.command("workflow_run_resume",&json!({"runId":id,"requestId":format!("answer-{i}"),"suspensionId":suspension,"resumeData":answer})).await.unwrap();
+    }
+    let done = drive_until_parked(&h, &id).await;
+    assert_eq!(done["completed"], 2);
+    assert_eq!(done["status"], "succeeded");
+    let result = h
+        .command("workflow_run_result", &json!({"runId":id}))
+        .await
+        .unwrap();
+    assert_eq!(result["result"]["edits"], "done");
+    assert_eq!(host.prompts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn only_explicit_transient_failures_use_backoff_and_distinct_invocation_ids() {
+    let mut doc = parse_json(include_bytes!("../examples/recheck.json")).unwrap();
+    doc["retryConfig"] = json!({"attempts":2,"delay":1000,"backoff":"exponential"});
+    let plan = Plan::parse(doc).unwrap();
+    let step = &plan.steps[0];
+    let input = json!({"count":0,"passAt":2});
+    let mut run = plan
+        .prepare(
+            &Fake {
+                code_enabled: true,
+                ..Default::default()
+            },
+            &origin(),
+            1,
+            "checks".into(),
+            input.clone(),
+            &mut vec![],
+        )
+        .await
+        .unwrap();
+    run.status = Status::Running;
+    run.begin_invocation(step);
+    run.start_step(&step.id);
+    let mut calls = BTreeSet::new();
+    for delay in [1000, 2000] {
+        assert!(calls.insert(run.invocation_id("run", &step.id)));
+        let start = execution::now_ms();
+        run.failed_invocation(step, Status::Failed, "temporarily_unavailable");
+        let at = run.retry_deadline().unwrap();
+        assert!(at >= start + delay);
+        assert_eq!(run.admission_order(&step.id, at - 1), None);
+        let snapshot = run.stored_body().unwrap();
+        run = serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(run.retry_deadline(), Some(at));
+        assert!(run.admission_order(&step.id, at).is_some());
+        run.begin_invocation(step);
+        run.start_step(&step.id);
+        assert_eq!(run.step_argument(step), &input);
+    }
+    assert!(calls.insert(run.invocation_id("run", &step.id)));
+    run.failed_invocation(step, Status::Failed, "temporarily_unavailable");
+    assert_eq!(run.retry_deadline(), None);
+    assert_eq!(run.status, Status::Failed);
+    for reason in [
+        "access_denied",
+        "outcome_unknown",
+        "cancelled",
+        "output_schema_failed",
+        "code_execution_failed",
+        "quota_exhausted",
+    ] {
+        let mut run = plan
+            .prepare(
+                &Fake {
+                    code_enabled: true,
+                    ..Default::default()
+                },
+                &origin(),
+                1,
+                "checks".into(),
+                input.clone(),
+                &mut vec![],
+            )
+            .await
+            .unwrap();
+        run.status = Status::Running;
+        run.begin_invocation(step);
+        run.start_step(&step.id);
+        run.failed_invocation(step, Status::Failed, reason);
+        run.stop_repetitions();
+        assert_eq!(run.retry_deadline(), None);
+        assert_eq!(run.error.as_deref(), Some(reason));
+        assert_eq!(
+            run.repetitions[&step.id].view(&step.id)["exitReason"],
+            reason
+        );
+    }
+}
+
+#[tokio::test]
+async fn identical_patch_arguments_cannot_reuse_an_earlier_approval() {
+    let host = Fake {
+        patch: Some(Default::default()),
+        ..Default::default()
+    };
+    let doc = json!({"id":"approval","inputSchema":{"type":"object"},"outputSchema":true,
+        "graph":[{"type":"loop","id":"review","loopType":"dountil","predicate":{"op":"exists","path":"inputData.done"},
+        "step":{"id":"apply","type":"tool","toolId":"apply_patch","retries":1}}]});
+    let plan = Plan::compile(doc, host.catalog(&origin()).await.unwrap()).unwrap();
+    let args = json!({"patch":"change"});
+    let mut run = plan
+        .prepare(
+            &host,
+            &origin(),
+            1,
+            "review".into(),
+            args.clone(),
+            &mut vec![],
+        )
+        .await
+        .unwrap();
+    let step = &plan.steps[0];
+    let Op::Tool(tool) = &step.op else { panic!() };
+    let action = |run: &Run| {
+        program::approval_action(
+            "run",
+            1,
+            &step.id,
+            tool,
+            &args,
+            &run.invocation_id("run", &step.id),
+        )
+    };
+    run.begin_invocation(step);
+    run.start_step(&step.id);
+    let first = action(&run);
+    run.failed_invocation(step, Status::Failed, "temporarily_unavailable");
+    run.begin_invocation(step);
+    run.start_step(&step.id);
+    let retry = action(&run);
+    assert_ne!(first["callId"], retry["callId"]);
+    assert!(run.continue_loop(&plan, step, &args));
+    run.begin_invocation(step);
+    let second = action(&run);
+    assert_ne!(first["callId"], second["callId"]);
+    assert_ne!(retry["callId"], second["callId"]);
+    assert!(
+        program::approval_action(
+            "run",
+            1,
+            &step.id,
+            tool,
+            &args,
+            &program::call_id("run", &step.id)
+        )
+        .get("callId")
+        .is_none()
+    );
 }

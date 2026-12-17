@@ -58,6 +58,8 @@ pub(super) async fn execute(
     sandbox: &Sandbox,
     language: &str,
     payload: Vec<u8>,
+    iteration: u64,
+    attempt_no: u64,
     cancel: &CancellationToken,
 ) -> Result<Value> {
     let (program, args) = match language {
@@ -70,10 +72,17 @@ pub(super) async fn execute(
         _ = cancel.cancelled() => anyhow::bail!("cancelled"),
         result = async {
             let mut handle = sandbox.exec_stream_with(program, |e| {
-                e.args(args).user("65532:65532").cwd("/tmp").stdin_bytes(payload)
+                e.args(args).user("65532:65532").cwd("/tmp")
+                    .env("PIONEER_WORKFLOW_ITERATION", iteration.to_string())
+                    .env("PIONEER_WORKFLOW_ATTEMPT", attempt_no.to_string())
+                    .stdin_bytes(payload)
             }).await?;
             // Drain arbitrary guest output without collecting it in Gateway memory or traces.
-            ensure!(handle.wait().await?.success, "code_execution_failed");
+            let status = handle.wait().await?;
+            // EX_TEMPFAIL is an explicit signal from the script. Ordinary
+            // exceptions and invalid result data remain permanent failures.
+            ensure!(status.code != 75, "temporarily_unavailable");
+            ensure!(status.success, "code_execution_failed");
             let bytes = sandbox.fs().read("/tmp/result.json").await?;
             Ok(serde_json::from_slice(&bytes)?)
         } => result,

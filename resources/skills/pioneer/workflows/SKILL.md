@@ -34,6 +34,14 @@ Use `system:pioneer/secrets` in native API and `pioneer-system-secrets` in CLI o
 
 Choose `conditional` for independently evaluated branches. Every matching branch runs. The join returns values keyed by branch ID, or an empty object when none match. Use a code step to handle missing keys explicitly before a required mapping.
 
+## Repeat a check
+
+Use a `loop` with one `step` and an explicit `predicate`. Both modes run the body first. Choose `dountil` to stop when the predicate is true or `dowhile` to continue while it is true. The body output is the next input. Preserve the instructions and any artifact references needed on the next pass. See [Loops and retries](references/tool-schemas.md#loops-and-retries) and the `recheck` catalog example.
+
+Use the user's stopping rule. A failed check is a result the next iteration can improve. With a repair task, one agent should prepare a candidate and run the same check each time. Carry forward the patch version, count and check result. Report a still-failing check when the requested stopping point is reached. Keep final application behind its own approval.
+
+Technical retries are off by default. Configure them only for intended retries of transient failures. Check `workflow_run_get` with `view=events` to distinguish iterations from attempts. Report `quota_exhausted` separately.
+
 ## Choose who runs each step
 
 Describe the specialization freely in `agentId`, for example `ui-planner` or `test-planner`. This label grants no access. Set `launch` on that step to choose an identity, provider or CLI runtime, model and reasoning effort. Omit `launch` to inherit from the turn starting the run. Inherited steps need no catalog lookup.

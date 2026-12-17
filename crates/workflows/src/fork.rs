@@ -200,7 +200,8 @@ impl Run {
         )
     }
     pub(super) fn step_argument<'a>(&'a self, step: &Step) -> &'a Value {
-        self.override_for(&step.id, "inputData")
+        self.feedback(&step.id)
+            .or_else(|| self.override_for(&step.id, "inputData"))
             .or_else(|| step.local.as_ref().and_then(|m| self.partial.get(&m.id)))
             .or_else(|| self.block_input())
             .or_else(|| self.outputs.last())
@@ -256,6 +257,9 @@ fn normalized(node: &Value) -> Value {
     let mut v = node.clone();
     if let Some(obj) = v.as_object_mut() {
         obj.remove("description");
+        if let Some(body) = obj.get_mut("step") {
+            *body = normalized(body);
+        }
         if let Some(local) = obj.get_mut("inputMapping") {
             *local = normalized(local);
         }
@@ -514,6 +518,9 @@ impl Run {
         for id in fork.values.keys() {
             self.executions
                 .insert(id.clone(), execution::Execution::inherited());
+            if let Some(progress) = source.repetitions.get(id) {
+                self.repetitions.insert(id.clone(), progress.clone());
+            }
             if let Some(binding) = source.bindings.get(id) {
                 // Retain the binding for result ACLs. The inherited execution
                 // is already finished and can never be observed or cancelled.
@@ -546,6 +553,7 @@ impl Run {
         let mut conditional = vec![];
         let mut skipped = vec![];
         let mut effects = vec![];
+        let mut repetitions = vec![];
         let mut unpinned = vec![];
         let mut outputs = self.outputs.clone();
         let mut known = true;
@@ -594,6 +602,13 @@ impl Run {
                     }
                     conditional.push(&step.id);
                 }
+                if step.repeat.is_some()
+                    || step.retry.attempts.unwrap_or(0) > 0 && !matches!(step.op, Op::Input(_))
+                {
+                    repetitions.push(
+                        json!({"stepPath":step.id,"loop":step.repeat,"retryConfig":step.retry}),
+                    );
+                }
                 if step.approval.is_some() {
                     approvals.push(&step.id);
                 }
@@ -632,6 +647,9 @@ impl Run {
         let mut preview = json!({"preview":true,"valid":true,"issues":[],"revision":self.revision,"fork":fork.summary(),
             "reusedSteps":reused,"repeatedSteps":repeat,"conditionalSteps":conditional,
             "skippedSteps":skipped,"approvals":approvals,"effects":effects,"unverifiedRuntimeSteps":unpinned});
+        if !repetitions.is_empty() {
+            preview["repetitions"] = Value::Array(repetitions);
+        }
         let models = self
             .launches
             .iter()
@@ -786,7 +804,7 @@ impl WorkflowService {
                     .step(&leaf.id)
                     .into());
                 }
-                if let Some(binding) = source.bindings.get(&leaf.id) {
+                for binding in source.result_bindings(&leaf.id) {
                     self.host
                         .authorize_binding(&self.origin, binding, "workflow_run_result")
                         .await

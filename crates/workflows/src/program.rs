@@ -7,6 +7,23 @@ use tokio_util::sync::CancellationToken;
 pub(super) fn call_id(run: &str, step: &str) -> String {
     format!("workflow-{}", hash(&[run, step]))
 }
+// Keep legacy single-call approvals valid. Repeating steps bind the
+// decision to one invocation even when all arguments are identical.
+pub(super) fn approval_action(
+    run: &str,
+    revision: i64,
+    step: &str,
+    tool: &ProgramTool,
+    arguments: &Value,
+    invocation: &str,
+) -> Value {
+    let mut action = json!({"runId":run,"revision":revision,"stepPath":step,"toolId":tool.id,"version":tool.version,"arguments":arguments});
+    if invocation != call_id(run, step) {
+        action["callId"] = json!(invocation);
+    }
+    action
+}
+
 pub struct Invocation {
     pub scope: Scope,
     pub origin: Origin,
@@ -15,6 +32,7 @@ pub struct Invocation {
     pub revision: i64,
     pub step: String,
     pub call_id: String,
+    pub attempt_no: u64,
     pub tool: ProgramTool,
     approval: Option<String>,
     pub arguments: Value,
@@ -26,7 +44,14 @@ impl Invocation {
         let Some(proof) = &self.approval else {
             return false;
         };
-        let action = json!({"runId":self.run_id,"revision":self.revision,"stepPath":self.step,"toolId":self.tool.id,"version":self.tool.version,"arguments":self.arguments});
+        let action = approval_action(
+            &self.run_id,
+            self.revision,
+            &self.step,
+            &self.tool,
+            &self.arguments,
+            &self.call_id,
+        );
         *proof == hash(&[&action.to_string()])
     }
 }
@@ -34,12 +59,14 @@ impl Invocation {
 pub(super) fn uses_tools(nodes: &Value) -> bool {
     nodes.as_array().is_some_and(|xs| {
         xs.iter()
-            .any(|s| s["type"] == "tool" || uses_tools(&s["steps"]))
+            .any(|s| s["type"] == "tool" || s["step"]["type"] == "tool" || uses_tools(&s["steps"]))
     })
 }
 pub(super) const UNAVAILABLE: &str = "Workflow code requires a supported MicroSandbox host. On Mac, use Apple silicon and macOS 26 or later. Intel Macs are unsupported.";
 
 pub struct CodeInvocation {
+    pub iteration: u64,
+    pub attempt_no: u64,
     pub scope: Scope,
     pub origin: Origin,
     pub authority: Value,
@@ -121,6 +148,8 @@ pub(super) fn report(out: &mut Value, analysis: Value) {
 
 #[derive(Clone)]
 struct CallContext {
+    invocation_id: String,
+    attempt_no: u64,
     approval: Option<String>,
     host: Arc<dyn Host>,
     scope: Scope,
@@ -146,7 +175,7 @@ impl std::error::Error for CallFailure {}
 
 impl CallContext {
     async fn call(&self, tool: ProgramTool, arguments: Value) -> Result<Value> {
-        let call_id = call_id(&self.run_id, &self.step);
+        let call_id = self.invocation_id.clone();
         let tool_id = tool.id.clone();
         let fail = |reason| CallFailure {
             id: call_id.clone(),
@@ -161,6 +190,7 @@ impl CallContext {
         let result = self
             .host
             .invoke(Invocation {
+                attempt_no: self.attempt_no,
                 approval: self.approval.clone(),
                 scope: self.scope.clone(),
                 authority: self.authority.clone(),
@@ -179,7 +209,21 @@ impl CallContext {
                 let reason = match err.downcast_ref::<ToolError>() {
                     Some(ToolError::Rejected(_) | ToolError::NotVisible(_)) => "access_denied",
                     Some(ToolError::InvalidArguments(_)) => "invalid_tool_arguments",
+                    Some(ToolError::Cancelled(_)) => "cancelled",
+                    Some(ToolError::ExecutionFailed(reason))
+                        if reason == "temporarily_unavailable" =>
+                    {
+                        "temporarily_unavailable"
+                    }
+                    Some(ToolError::ExecutionFailed(reason)) if reason == "quota_exhausted" => {
+                        "quota_exhausted"
+                    }
+                    _ if err.is::<pioneer_crud::ExecutionAdmissionQuotaExhausted>() => {
+                        "quota_exhausted"
+                    }
                     _ => match err.to_string().as_str() {
+                        "temporarily_unavailable" => "temporarily_unavailable",
+                        "quota_exhausted" => "quota_exhausted",
                         "tool_changed" => "tool_changed",
                         "base_changed" => "base_changed",
                         "patch_failed" => "patch_failed",
@@ -236,7 +280,10 @@ impl Jobs {
         approval: Option<String>,
     ) {
         let cancel = CancellationToken::new();
+        let iteration = run.repetitions.get(&step.id).map_or(1, |p| p.iteration);
         let ctx = CallContext {
+            invocation_id: run.invocation_id(&row.id, &step.id),
+            attempt_no: run.repetitions.get(&step.id).map_or(1, |p| p.attempt),
             approval,
             host,
             scope: scope.clone(),
@@ -287,6 +334,8 @@ impl Jobs {
                 let data = ctx
                     .host
                     .execute_code(CodeInvocation {
+                        iteration,
+                        attempt_no: ctx.attempt_no,
                         scope: ctx.scope,
                         origin: ctx.origin,
                         authority: ctx.authority,

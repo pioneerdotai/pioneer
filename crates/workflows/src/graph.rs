@@ -17,7 +17,43 @@ pub struct Definition {
     pub description: Option<String>,
     pub input_schema: Schema,
     pub output_schema: Schema,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_config: Option<RetryConfig>,
     pub graph: Vec<Value>,
+}
+
+// Mastra counts retries *after* the initial call. Missing settings stay
+// absent on serialization so the immutable submitted definition round trips.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff: Option<Backoff>,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backoff {
+    Fixed,
+    Exponential,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LoopMode {
+    DoWhile,
+    DoUntil,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopSpec {
+    pub body_id: String,
+    pub loop_type: LoopMode,
+    pub predicate: Value,
 }
 
 fn compile_launch(raw: &Value, path: &str, id: &str) -> Result<Box<AgentToolLaunchSelection>> {
@@ -171,6 +207,8 @@ pub enum Op {
 }
 #[derive(Debug)]
 pub struct Step {
+    pub repeat: Option<LoopSpec>,
+    pub retry: RetryConfig,
     pub id: String,
     pub path: String,
     pub op: Op,
@@ -195,6 +233,7 @@ struct Location {
 }
 #[derive(Default)]
 struct Compiler {
+    retry: RetryConfig,
     variant: Option<(Schema, String)>,
     tools: Vec<ProgramTool>,
     conditional: BTreeSet<String>,
@@ -346,10 +385,18 @@ impl Compiler {
         ensure!(
             matches!(
                 ty,
-                "input" | "agent" | "mapping" | "parallel" | "conditional" | "tool" | "code"
-            ) && expected
-                .is_none_or(|x| x == ty
-                    || (x == "branch" && matches!(ty, "input" | "tool" | "code" | "agent"))),
+                "input"
+                    | "agent"
+                    | "mapping"
+                    | "parallel"
+                    | "conditional"
+                    | "tool"
+                    | "code"
+                    | "loop"
+            ) && expected.is_none_or(|x| x == ty
+                || (x == "branch" && ty == "loop")
+                || (matches!(x, "branch" | "body")
+                    && matches!(ty, "input" | "tool" | "code" | "agent"))),
             Issue::new(
                 "unsupported_feature",
                 format!("{path}.type"),
@@ -376,6 +423,60 @@ impl Compiler {
             raw.get("inputMapping").is_none() || expected == Some("branch"),
             bad()
         );
+        let mut retry = self.retry;
+        if let Some(count) = raw.get("retries") {
+            ensure!(matches!(ty, "agent" | "code" | "tool" | "loop"), bad());
+            retry.attempts = Some(count.as_u64().ok_or_else(bad)?);
+        }
+        if ty == "loop" {
+            ensure!(
+                raw.as_object().is_some_and(|o| o.keys().all(|k| matches!(
+                    k.as_str(),
+                    "id" | "description" | "type" | "loopType" | "step" | "predicate" | "retries"
+                ))),
+                bad()
+            );
+            let loop_type: LoopMode =
+                serde_json::from_value(raw["loopType"].clone()).map_err(|_| bad())?;
+            let predicate = raw["predicate"].clone();
+            let (mut body, shape) = self.step(
+                &mut raw["step"],
+                format!("{path}.step"),
+                input,
+                Some("body"),
+            )?;
+            ensure!(
+                predicate::valid(&predicate, &|s| s == body.id || self.prior.contains_key(s)),
+                Issue::new(
+                    "invalid-predicate",
+                    format!("{path}.predicate"),
+                    "Use the body result, initial input or earlier steps."
+                )
+                .step(&id)
+            );
+            if let Some(schema) = body.input_schema() {
+                compatible(
+                    &schema.0,
+                    &shape,
+                    &format!("{path}.step.inputSchema"),
+                    Some(&body.id),
+                )?;
+            }
+            if raw["step"].get("retries").is_none() {
+                body.retry = retry;
+            }
+            // The loop owns the graph position and the final result. Keep
+            // the executable's own ID inside each iteration's address.
+            let body_id = std::mem::replace(&mut body.id, id);
+            self.connections.push(json!({"target":{"stepId":body_id,"path":""},"kind":"feedback","loopId":body.id,"sources":[source(Some(&body_id),&json!(""),"inputData")]}));
+            self.connections.push(json!({"target":{"stepId":body.id,"path":""},"kind":"loopExit","sources":[source(Some(&body_id),&json!(""),"step")]}));
+            body.repeat = Some(LoopSpec {
+                body_id,
+                loop_type,
+                predicate,
+            });
+            return Ok((body, shape));
+        }
         if let Some(config) = raw.get_mut("mapConfig")
             && let Some(text) = config.as_str()
         {
@@ -383,6 +484,7 @@ impl Compiler {
         }
         let mut data = raw.clone();
         let obj = data.as_object_mut().ok_or_else(bad)?;
+        obj.remove("retries");
         obj.remove("id");
         obj.remove("description");
         let node: Node = serde_json::from_value(data).map_err(|_| bad())?;
@@ -648,6 +750,8 @@ impl Compiler {
         };
         Ok((
             Step {
+                repeat: None,
+                retry,
                 id,
                 path,
                 op,
@@ -686,6 +790,7 @@ impl Plan {
         doc.input_schema.validate("inputSchema")?;
         doc.output_schema.validate("outputSchema")?;
         let mut compiler = Compiler {
+            retry: doc.retry_config.unwrap_or_default(),
             variant: Some((
                 doc.output_schema.clone(),
                 doc.description.clone().unwrap_or_else(|| doc.id.clone()),
@@ -807,7 +912,9 @@ impl Plan {
         json!({
             "steps":self.steps.iter().map(|s|&s.id).collect::<Vec<_>>(),
             "parallel":blocks, "branches":branches,
-            "nodes":self.steps.len()+branches+self.leaves().filter(|s|s.local.is_some()).count(),
+            "loops": self.leaves().filter_map(|s| s.repeat.as_ref().map(|r|json!({"id":s.id,"bodyType":s.kind(),"loop":r}))).collect::<Vec<_>>(),
+            "retryPolicies": self.leaves().filter(|s|s.retry.attempts.is_some() && !matches!(s.op,Op::Input(_))).map(|s|json!({"stepId":s.id,"retryConfig":s.retry})).collect::<Vec<_>>(),
+            "nodes":self.steps.len()+branches+self.leaves().filter(|s|s.local.is_some() || s.repeat.is_some()).count(),
             "requires":if agents>0{vec!["task_create","task_schedule_manage"]}else{vec![]},
             "agents":agents, "connections":self.connections, "dependencies":dependencies
         })
@@ -873,16 +980,12 @@ impl Plan {
     pub fn skipped(&self, stage: &Step, initial: &Value, outputs: &[Value]) -> BTreeSet<String> {
         self.skipped_with_input(stage, initial, outputs, None)
     }
-    pub fn skipped_with_input(
-        &self,
-        stage: &Step,
-        initial: &Value,
-        outputs: &[Value],
-        current: Option<&Value>,
-    ) -> BTreeSet<String> {
-        let (Op::Parallel(branches), Some(ps)) = (&stage.op, &stage.predicates) else {
-            return Default::default();
-        };
+    pub fn predicate_context<'a>(
+        &'a self,
+        initial: &'a Value,
+        outputs: &'a [Value],
+        current: Option<&'a Value>,
+    ) -> predicate::Context<'a> {
         let mut ctx = predicate::Context {
             initial,
             current: current.or_else(|| outputs.last()).unwrap_or(initial),
@@ -898,6 +1001,20 @@ impl Plan {
                 }
             }
         }
+        ctx
+    }
+
+    pub fn skipped_with_input(
+        &self,
+        stage: &Step,
+        initial: &Value,
+        outputs: &[Value],
+        current: Option<&Value>,
+    ) -> BTreeSet<String> {
+        let (Op::Parallel(branches), Some(ps)) = (&stage.op, &stage.predicates) else {
+            return Default::default();
+        };
+        let ctx = self.predicate_context(initial, outputs, current);
         branches
             .iter()
             .zip(ps)

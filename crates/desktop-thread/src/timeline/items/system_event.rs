@@ -24,6 +24,36 @@ use serde_json::Value as JsonValue;
 use std::hash::Hash;
 use std::hash::Hasher;
 
+fn workflow_progress(item: &JsonValue) -> Option<String> {
+    let mut parts = vec![item["stepId"].as_str()?.to_owned()];
+    if let Some(n) = item["iteration"].as_u64() {
+        parts.push(t!("timeline.workflow.iteration", n = n).to_string());
+    }
+    if let Some(n) = item["attemptNo"].as_u64()
+        && (n > 1 || item["retryAt"].is_number())
+    {
+        parts.push(t!("timeline.workflow.attempt", n = n).to_string());
+    }
+    if item["retryAt"].is_number() {
+        parts.push(t!("timeline.workflow.retry_scheduled").to_string());
+    } else if item["exitReason"] == "author_condition" {
+        if item["checkPassed"] != true {
+            parts.push(t!("timeline.workflow.exit_condition").to_string());
+        }
+        if let Some(passed) = item["checkPassed"].as_bool() {
+            parts.push(
+                if passed {
+                    t!("timeline.workflow.check_passed")
+                } else {
+                    t!("timeline.workflow.check_failed")
+                }
+                .to_string(),
+            );
+        }
+    }
+    (parts.len() > 1).then(|| parts.join(" · "))
+}
+
 fn system_event_icon(level: &SystemEventLevel) -> IconName {
     match level {
         SystemEventLevel::Info => IconName::Info,
@@ -262,7 +292,11 @@ impl RowPresentation {
                     {
                         meta.push_str(&format!(" · {step}"));
                     }
-                    meta.push_str(&format!(" · {reason}"));
+                    if reason == "quota_exhausted" {
+                        meta.push_str(&format!(" · {}", t!("timeline.workflow.quota")));
+                    } else {
+                        meta.push_str(&format!(" · {reason}"));
+                    }
                 }
             }
             let tone = match status {
@@ -302,6 +336,23 @@ impl RowPresentation {
                                 .overflow_hidden()
                                 .text_ellipsis()
                                 .child(meta),
+                        )
+                        .children(
+                            details["repetitions"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|item| {
+                                    let text = workflow_progress(item)?;
+                                    let color = if item["exitReason"] == "author_condition"
+                                        && item["checkPassed"] == false
+                                    {
+                                        cx.theme().warning
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    };
+                                    Some(div().text_xs().text_color(color).child(text))
+                                }),
                         )
                         .when_some(source, |column, (item, step)| {
                             let source_item = item.to_owned();

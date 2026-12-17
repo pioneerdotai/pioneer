@@ -212,11 +212,12 @@ pub async fn has_workflow_card(
     Ok(
         task.created_by_thread_id.as_deref() == Some(run.origin.thread.as_str())
             && task.created_by_turn_id.as_deref() == run.origin.turn.as_deref()
-            && run
-                .launches
-                .iter()
-                .any(|l| l.step == step && l.nonce == nonce)
-            && (run.bindings.get(step).is_some_and(|b| b.task == task.id)
-                || (run.dispatch_id() == Some(step))),
+            && (run.previous_task(step, nonce, &task.id)
+                || (run
+                    .launches
+                    .iter()
+                    .any(|l| l.step == step && l.nonce == nonce)
+                    && (run.bindings.get(step).is_some_and(|b| b.task == task.id)
+                        || (run.dispatch_id() == Some(step))))),
     )
 }

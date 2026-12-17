@@ -6,6 +6,7 @@ mod fork;
 mod graph;
 mod predicate;
 mod program;
+mod repeat;
 use pioneer_tools::ProgramTool;
 pub use program::{CodeInvocation, Invocation};
 mod issue;
@@ -103,7 +104,15 @@ pub trait Host: Send + Sync {
         launch: Option<&pioneer_protocol::AgentToolLaunchSelection>,
         nonce: &str,
     ) -> Result<(Value, Option<pioneer_crud::AgentCommitInput>)>;
-    async fn launch(&self, scope: &Scope, ticket: &Value, prompt: &str) -> Result<Binding>;
+    // The ticket pins the executor. The nonce identifies exactly one
+    // invocation for dispatch recovery, including retries of the same step.
+    async fn launch(
+        &self,
+        scope: &Scope,
+        ticket: &Value,
+        prompt: &str,
+        nonce: &str,
+    ) -> Result<Binding>;
     async fn observe(
         &self,
         store: &pioneer_crud::CrudStore,
@@ -210,6 +219,8 @@ struct Branch {
 }
 #[derive(Serialize, Deserialize)]
 struct Run {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    repetitions: BTreeMap<String, repeat::Progress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fork: Option<fork::Fork>,
     #[serde(default)]
@@ -222,6 +233,8 @@ struct Run {
     programs: BTreeSet<String>,
     #[serde(default)]
     kinds: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    loops: BTreeSet<String>,
     #[serde(default)]
     decisions: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
@@ -390,6 +403,10 @@ impl Run {
                "parallel":self.block_view(),"activeStepIds":self.active_ids(),
                "error":self.error,"cancelRequested":self.cancel_requested || self.status==Cancelling || self.reconcile_to==Some(Cancelling),
                "availableActions":actions});
+        if !self.repetitions.is_empty() {
+            view["repetitions"] =
+                Value::Array(self.repetitions.iter().map(|(id, p)| p.view(id)).collect());
+        }
         if let Some(fork) = &self.fork {
             view["fork"] = fork.summary();
         }
@@ -448,6 +465,7 @@ impl Run {
         wf: &str,
         sequence: i64,
     ) -> Result<(Record, Record)> {
+        self.stop_repetitions();
         self.close_inactive_forms();
         let event = record(
             scope,
@@ -627,6 +645,7 @@ impl Plan {
             Value::Null
         };
         Ok(Run {
+            repetitions: Default::default(),
             fork,
             waits: vec![],
             closed_forms: Default::default(),
@@ -634,6 +653,11 @@ impl Plan {
             programs: Default::default(),
             decisions: Default::default(),
             diagnostics: Default::default(),
+            loops: self
+                .leaves()
+                .filter(|s| s.repeat.is_some())
+                .map(|s| s.id.clone())
+                .collect(),
             kinds: self
                 .steps
                 .iter()

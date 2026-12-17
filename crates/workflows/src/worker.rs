@@ -123,6 +123,11 @@ impl Worker {
             }
             *deadline = Some(deadline.map_or(at, |t| t.min(at)));
         }
+        if let Some(at) = run.retry_deadline()
+            && at > execution::now_ms()
+        {
+            *deadline = Some(deadline.map_or(at, |t| t.min(at)));
+        }
         let mut retry_card = false;
         if row.pending_card {
             // Acknowledge the entire projection only after both publications.
@@ -333,6 +338,10 @@ impl Worker {
             let Some(done) = self.jobs.outcome(row, &id, run.cancelling()) else {
                 continue;
             };
+            let step = steps
+                .iter()
+                .find(|s| s.id == id)
+                .context("missing program step")?;
             run.programs.remove(&id);
             if run.cancelling() {
                 run.transition_at(&id, Status::Cancelled, Some("cancelled_by_request"));
@@ -352,28 +361,28 @@ impl Worker {
                         .any(|s| s.id == id && matches!(&s.op,Op::Tool(t) if t.id=="apply_patch"))
                 {
                     self.host
-                        .applied_patch(&run.origin, &program::call_id(&row.id, &id))
+                        .applied_patch(&run.origin, &run.invocation_id(&row.id, &id))
                         .await?
                         .map(Ok)
                 } else {
                     None
                 };
                 match recovered.as_ref().unwrap_or(result) {
-                    Ok(data) if run.branches().is_some() => {
-                        run.partial.insert(id.clone(), data.clone());
-                        run.transition_at(&id, Status::Succeeded, None)
-                    }
-                    Ok(data) => complete(run, plan, data.clone()),
+                    Ok(data) => finish_invocation(run, plan, step, data.clone()),
                     Err(error) => {
                         let code = if let Some(failure) =
                             error.downcast_ref::<program::CallFailure>()
                         {
                             run.diagnostics.insert(id.clone(),json!({"toolId":failure.tool,"callId":failure.id,"reason":failure.reason}));
                             failure.reason
+                        } else if error.is::<pioneer_crud::ExecutionAdmissionQuotaExhausted>() {
+                            "quota_exhausted"
                         } else if error.is::<Issue>() {
                             "output_schema_failed"
                         } else {
                             match error.to_string().as_str() {
+                                "temporarily_unavailable" => "temporarily_unavailable",
+                                "quota_exhausted" => "quota_exhausted",
                                 "outcome_unknown" => "outcome_unknown",
                                 "access_denied" => "access_denied",
                                 "secret_unavailable" => "secret_unavailable",
@@ -385,7 +394,7 @@ impl Worker {
                                 _ => "program_failed",
                             }
                         };
-                        run.reject(&id, Status::Failed, code);
+                        run.failed_invocation(step, Status::Failed, code);
                     }
                 }
             }
@@ -489,13 +498,20 @@ impl Worker {
                     return Ok(());
                 }
                 run.status = Status::Paused;
-            } else if let Some(next) = steps.iter().find(|s| {
-                !run.skipped(&s.id)
-                    && !run.finished(&s.id)
-                    && !run.waiting(&s.id)
-                    && !run.programs.contains(&s.id)
-                    && !run.bindings.contains_key(&s.id)
-            }) {
+            } else if let Some((_, next)) = steps
+                .iter()
+                .filter(|s| {
+                    !run.skipped(&s.id)
+                        && !run.waiting(&s.id)
+                        && !run.programs.contains(&s.id)
+                        && (!run.bindings.contains_key(&s.id) || run.pending_next(&s.id))
+                })
+                .filter_map(|s| {
+                    run.admission_order(&s.id, execution::now_ms())
+                        .map(|order| (order, s))
+                })
+                .min_by_key(|(order, _)| *order)
+            {
                 if !draining
                     && !steps
                         .iter()
@@ -521,7 +537,10 @@ impl Worker {
                     return Ok(());
                 }
                 return self.admit(scope, row, run, plan, next).await;
-            } else if !draining && run.waits.iter().any(|w| w.pending()) {
+            } else if !draining
+                && run.retry_deadline().is_none()
+                && run.waits.iter().any(|w| w.pending())
+            {
                 run.status = Status::Suspended;
             } else {
                 return Ok(());
@@ -530,7 +549,11 @@ impl Worker {
         } else if run.waiting(&stage.id) {
             run.status = Status::Suspended;
             self.save(scope, row, run).await?;
-        } else if !run.accepted() {
+        } else if !run.accepted()
+            && run
+                .admission_order(&stage.id, execution::now_ms())
+                .is_some()
+        {
             self.admit(scope, row, run, plan, stage).await?;
         }
         Ok(())
@@ -660,12 +683,7 @@ impl Worker {
                     if let Some(data) = data
                         && schema.check(data).is_ok()
                     {
-                        if run.branches().is_some() {
-                            run.partial.insert(id.clone(), data.clone());
-                            run.transition_at(id, Status::Succeeded, None);
-                        } else {
-                            complete(run, plan, data.clone());
-                        }
+                        finish_invocation(run, plan, step, data.clone());
                     } else {
                         if let Some(v) = data {
                             run.invalid_output(id, schema.invalid_fields(v));
@@ -674,7 +692,9 @@ impl Worker {
                     }
                 }
                 TaskRunStatus::Cancelled => run.reject(id, Status::Cancelled, "task_cancelled"),
-                TaskRunStatus::TimedOut => run.reject(id, Status::TimedOut, "task_timed_out"),
+                TaskRunStatus::TimedOut => {
+                    run.failed_invocation(step, Status::TimedOut, "task_timed_out")
+                }
                 TaskRunStatus::Blocked => run.reject(id, Status::Blocked, "task_blocked"),
                 _ => run.reject(id, Status::Failed, "task_failed"),
             },
@@ -702,7 +722,7 @@ impl Worker {
                 json!({"revision":run.revision,"runtime":"microsandbox","language":language,"runtimeImage":self.host.code_image(language),"sourceSha256":hex::encode(Sha256::digest(source.as_bytes()))})
             }
             Op::Tool(spec) => {
-                json!({"revision":run.revision,"toolId":spec.id,"version":spec.version,"effect":spec.effect,"callId":program::call_id(&row.id,id)})
+                json!({"revision":run.revision,"toolId":spec.id,"version":spec.version,"effect":spec.effect,"callId":run.invocation_id(&row.id,id)})
             }
             _ => unreachable!(),
         };
@@ -754,6 +774,7 @@ impl Worker {
             return Ok(());
         }
         let id = &step.id;
+        run.begin_invocation(step);
         run.start_step(id);
         let value = run.step_argument(step);
         if let Some(constraint) = step.input_schema()
@@ -767,6 +788,7 @@ impl Worker {
             use suspension::{Prompt, Reply};
             let mut value = value.clone();
             let reply = if let Op::Input(prompt) = &step.op
+                && run.feedback(id).is_none()
                 && let Some(data) = run.override_for(id, "resumeData").cloned()
             {
                 // The input was schema-checked at admission. It is local to
@@ -816,9 +838,14 @@ impl Worker {
                         }
                     }
                 }
-                Some(
-                    json!({"runId":row.id,"revision":run.revision,"stepPath":id,"toolId":tool.id,"version":tool.version,"arguments":value}),
-                )
+                Some(program::approval_action(
+                    &row.id,
+                    run.revision,
+                    id,
+                    tool,
+                    &value,
+                    &run.invocation_id(&row.id, id),
+                ))
             } else {
                 None
             };
@@ -834,12 +861,7 @@ impl Worker {
                 }
 
                 Some(Reply::Data(data)) if action.is_none() => {
-                    if run.branches().is_some() {
-                        run.partial.insert(id.clone(), data);
-                        run.transition_at(id, Status::Succeeded, None);
-                    } else {
-                        complete(run, plan, data)
-                    }
+                    finish_invocation(run, plan, step, data)
                 }
                 Some(Reply::Approve(digest))
                     if action
@@ -886,6 +908,7 @@ impl Worker {
             .find(|l| l.step == *id)
             .context("missing ticket")?;
         let ticket = launch.ticket.clone();
+        let nonce = launch.nonce.clone();
         let marker = record(
             scope,
             "dispatch",
@@ -911,16 +934,27 @@ impl Worker {
         {
             return Ok(());
         }
-        let result = self.host.launch(scope, &ticket, &prompt).await;
+        let result = self.host.launch(scope, &ticket, &prompt, &nonce).await;
         // Merge a concurrent command without ever resending the external call.
         loop {
             let latest = service::load(&self.store, scope, &row.id, "run").await?;
             let mut current: Run = serde_json::from_str(&latest.body)?;
-            if current.dispatch_id() != Some(id.as_str()) {
+            if current.dispatch_id() != Some(id.as_str())
+                || !current
+                    .launches
+                    .iter()
+                    .any(|l| l.step == *id && l.nonce == nonce)
+            {
                 return Ok(());
             }
             match &result {
                 Ok(binding) => current.bind(id, binding.clone()),
+                Err(err) if err.is::<pioneer_crud::ExecutionAdmissionQuotaExhausted>() => {
+                    current.dispatching = false;
+                    current.sending = None;
+                    current.reconcile_to = None;
+                    current.reject(id, Status::Failed, "quota_exhausted");
+                }
                 Err(err) if err.is::<LaunchDenied>() => {
                     current.dispatching = false;
                     current.sending = None;
@@ -967,6 +1001,17 @@ impl Run {
         }
         self.blocked_bindings.insert(id.to_owned());
         self.status = Status::Blocked;
+    }
+}
+fn finish_invocation(run: &mut Run, plan: &Plan, step: &Step, value: Value) {
+    if run.continue_loop(plan, step, &value) {
+        return;
+    }
+    if run.branches().is_some() {
+        run.partial.insert(step.id.clone(), value);
+        run.transition_at(&step.id, Status::Succeeded, None);
+    } else {
+        complete(run, plan, value);
     }
 }
 fn complete(run: &mut Run, plan: &Plan, value: Value) {

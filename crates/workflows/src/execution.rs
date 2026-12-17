@@ -1,5 +1,5 @@
-//! Each step path has one attempt. Execution facts belong to the run, so a
-//! truncated event window or a later edit cannot erase an earlier outcome.
+//! The run retains each step's latest execution. Each committed transition
+//! records its iteration and technical attempt in the event journal.
 use super::*;
 use pioneer_protocol::TaskRunStatus;
 
@@ -19,7 +19,7 @@ pub(super) struct Execution {
     pub(super) resolution: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) program: Option<Value>,
-    attempt_no: u32,
+    attempt_no: u64,
     status: Status,
     started_at: Option<u64>,
     finished_at: Option<u64>,
@@ -31,6 +31,16 @@ pub(super) struct Execution {
 }
 
 impl Execution {
+    pub(super) fn stop_reason(&self) -> Option<&str> {
+        self.finished_at?;
+        Some(self.error.as_deref().unwrap_or(match self.status {
+            Status::Succeeded => "succeeded",
+            Status::Declined => "declined",
+            Status::Cancelled => "cancelled_by_request",
+            _ => "failed",
+        }))
+    }
+
     pub(super) fn inherited() -> Self {
         let mut exec = Self::new(None);
         exec.attempt_no = 0;
@@ -70,9 +80,12 @@ impl Execution {
 impl Run {
     pub(super) fn start_step(&mut self, id: &str) {
         let already_started = self.bindings.contains_key(id) || self.dispatch_id() == Some(id);
-        self.executions
-            .entry(id.to_owned())
-            .or_insert_with(|| Execution::new((!already_started).then(now_ms)));
+        let attempt = self.repetitions.get(id).map_or(1, |p| p.attempt);
+        self.executions.entry(id.to_owned()).or_insert_with(|| {
+            let mut exec = Execution::new((!already_started).then(now_ms));
+            exec.attempt_no = attempt;
+            exec
+        });
     }
 
     pub(super) fn observe_task(&mut self, id: &str, status: TaskRunStatus) {
@@ -100,9 +113,11 @@ impl Run {
         self.changed_step = Some(id.to_owned());
     }
     pub(super) fn success(&self, id: &str) -> bool {
-        self.executions
-            .get(id)
-            .is_some_and(|e| e.status == Status::Succeeded)
+        !self.pending_next(id)
+            && self
+                .executions
+                .get(id)
+                .is_some_and(|e| e.status == Status::Succeeded)
     }
     pub(super) fn finished(&self, id: &str) -> bool {
         self.executions
@@ -124,6 +139,9 @@ impl Run {
                 .iter()
                 .chain(std::iter::once(&b.id))
                 .find_map(|id| {
+                    if self.pending_next(id) {
+                        return None;
+                    }
                     let exec = self.executions.get(id)?;
                     Some((id.as_str(), exec.error.as_deref()?))
                 })
@@ -141,6 +159,7 @@ impl Run {
     pub(super) fn event(&mut self, sequence: i64) -> Value {
         let changed = self.changed_step.take();
         if let Some(id) = &changed
+            && !self.pending_next(id)
             && let Some(exec) = self.executions.get_mut(id)
             && exec.status == Status::Succeeded
         {
@@ -158,6 +177,9 @@ impl Run {
             "stepPath":path,"skippedStepIds":path.and_then(|id|self.decisions.get(id)),"attemptNo":exec.map(|e|e.attempt_no),"stepStatus":exec.map(|e|e.status),
             "timestamp":now_ms(),"blockId":block,"stepError":exec.and_then(|e|e.error.as_deref()),"completedSteps":self.outputs.len(),"error":self.error,
             "taskAccepted":path.is_some_and(|id|self.bindings.contains_key(id))});
+        if let Some(id) = &changed {
+            self.record_repetition(id, sequence, &mut event);
+        }
         if sequence == 1
             && let Some(fork) = &self.fork
         {
@@ -231,6 +253,18 @@ impl Run {
             }
             if let Some(kind) = self.kinds.get(id) {
                 item["type"] = json!(kind);
+            }
+            if self.loops.contains(id) {
+                item["bodyType"] = item["type"].clone();
+                item["type"] = json!("loop");
+            }
+            if let Some(p) = self.repetitions.get(id) {
+                item["repetition"] = p.view(id);
+                if self.pending_next(id) {
+                    item["status"] = json!("queued");
+                    item["finishedAt"] = Value::Null;
+                    item["error"] = Value::Null;
+                }
             }
             if let Some(skipped) = self.decisions.get(id) {
                 item["skippedStepIds"] = json!(skipped);

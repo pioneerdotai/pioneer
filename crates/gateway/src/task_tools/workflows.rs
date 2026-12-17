@@ -557,13 +557,31 @@ impl Host for Adapter {
         scope: &WorkflowScope,
         value: &JsonValue,
         prompt: &str,
+        nonce: &str,
     ) -> anyhow::Result<Binding> {
-        let ticket: Ticket =
+        let mut ticket: Ticket =
             serde_json::from_value(value.clone()).map_err(|_| pioneer_workflows::LaunchDenied)?;
-        let seed = self
-            .admit(scope, &ticket)
-            .await
-            .map_err(|_| pioneer_workflows::LaunchDenied)?;
+        let labels = &mut ticket
+            .params
+            .metadata
+            .get_or_insert_with(Default::default)
+            .labels;
+        let marker = format!("pioneer.workflow.{nonce}");
+        if let Some(label) = labels
+            .first_mut()
+            .filter(|label| label.starts_with("pioneer.workflow."))
+        {
+            *label = marker;
+        } else {
+            labels.insert(0, marker);
+        }
+        let seed = self.admit(scope, &ticket).await.map_err(|error| {
+            if error.is::<pioneer_crud::ExecutionAdmissionQuotaExhausted>() {
+                error
+            } else {
+                pioneer_workflows::LaunchDenied.into()
+            }
+        })?;
         ticket
             .start(
                 &self

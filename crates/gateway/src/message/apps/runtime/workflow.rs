@@ -104,9 +104,19 @@ impl MessageProcessor {
             Err(_) => Err(anyhow::anyhow!("sandbox_start_failed")),
             Ok(ref sandbox) => {
                 let execute = async {
-                    guest::execute(sandbox, &call.language, payload, cancel)
-                        .await
-                        .map_err(|_| anyhow::anyhow!("code_execution_failed"))
+                    guest::execute(
+                        sandbox,
+                        &call.language,
+                        payload,
+                        call.iteration,
+                        call.attempt_no,
+                        cancel,
+                    )
+                    .await
+                    .map_err(|error| match error.to_string().as_str() {
+                        "temporarily_unavailable" => anyhow::anyhow!("temporarily_unavailable"),
+                        _ => anyhow::anyhow!("code_execution_failed"),
+                    })
                 };
                 match &credentials {
                     Some(server) => tokio::select! {
@@ -233,6 +243,14 @@ mod tests {
                 Environment::Node,
                 "return await Promise.resolve(input_data + 1);",
             ),
+            (
+                Environment::Python,
+                "import os, sys\nsys.exit(75) if os.environ['PIONEER_WORKFLOW_ATTEMPT'] == '2' else 0",
+            ),
+            (
+                Environment::Node,
+                "if (process.env.PIONEER_WORKFLOW_ITERATION === '3') process.exit(75);",
+            ),
             (Environment::Python, "raise RuntimeError()"),
             (Environment::Node, "while (true) {}"),
         ] {
@@ -254,7 +272,7 @@ mod tests {
                 });
             }
             let payload = serde_json::to_vec(&json!({"input":41,"source":source,"urls":{}}))?;
-            let result = guest::execute(&vm, environment.name(), payload, &token).await;
+            let result = guest::execute(&vm, environment.name(), payload, 3, 2, &token).await;
             vm.destroy_with(microsandbox::sandbox::DestroyOptions {
                 force: true,
                 timeout: provision::CLEANUP_BUDGET,
@@ -263,6 +281,8 @@ mod tests {
             assert!(backend.sandboxes().list().await?.sandboxes.is_empty());
             if infinite {
                 assert_eq!(result.unwrap_err().to_string(), "cancelled");
+            } else if source.contains("exit(75)") {
+                assert_eq!(result.unwrap_err().to_string(), "temporarily_unavailable");
             } else if source.starts_with("raise") {
                 assert_eq!(result.unwrap_err().to_string(), "code_execution_failed");
             } else {
