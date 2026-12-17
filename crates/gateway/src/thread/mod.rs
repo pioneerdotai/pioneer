@@ -104,6 +104,12 @@ pub struct ThreadUnsubscribeOutcome {
     pub(crate) closed_notification_subscribers: Vec<ThreadSubscriber>,
 }
 
+pub(crate) struct LoadedTurnStartScope {
+    pub(crate) workspace_id: String,
+    pub(crate) mode: ThreadMode,
+    pub(crate) was_runtime_draft: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnloadedThreadRuntime {
     pub(crate) thread_id: String,
@@ -810,6 +816,24 @@ impl ThreadManager {
             .get(thread_id)
             .filter(|entry| entry.thread.workspace_id == workspace_id)
             .map(|entry| entry.thread.sidebar_visibility)
+    }
+
+    /// Snapshot mode and lifecycle under one read lock. The lifecycle is a
+    /// hint for detecting a concurrent first commit, never an access proof.
+    pub(crate) async fn loaded_turn_start_scope(
+        &self,
+        thread_id: &str,
+    ) -> Option<LoadedTurnStartScope> {
+        let state = self.state.read().await;
+        let entry = state.threads.get(thread_id)?;
+        Some(LoadedTurnStartScope {
+            workspace_id: entry.thread.workspace_id.clone(),
+            mode: entry.thread.mode,
+            was_runtime_draft: matches!(
+                &entry.lifecycle,
+                ThreadEntryLifecycle::RuntimeDraft { .. }
+            ),
+        })
     }
 
     pub async fn thread_get(&self, thread_id: &str) -> Option<Thread> {

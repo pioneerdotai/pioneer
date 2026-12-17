@@ -52001,6 +52001,14 @@ async fn concurrent_message_turn_starts_commit_once_and_keep_stable_timeline_ord
         let _ = recv_response_by_id(&mut rx, "e6concurrentthread001").await;
         let _ = recv_notification_by_method(&mut rx, events::THREAD_STARTED).await;
 
+        let initial = processor
+            .thread_manager
+            .loaded_turn_start_scope(THREAD_ID)
+            .await
+            .expect("thread/start should load the draft");
+        assert!(initial.was_runtime_draft);
+        assert_eq!(initial.workspace_id, workspace_id);
+
         let requests: [String; 4] = std::array::from_fn(|index| {
             json!({
                 "jsonrpc": "2.0",
@@ -52072,6 +52080,14 @@ async fn concurrent_message_turn_starts_commit_once_and_keep_stable_timeline_ord
             tree_count > TURN_IDS.len(),
             "expected tree hints for the Messages and draft materialization"
         );
+
+        let committed = processor
+            .thread_manager
+            .loaded_turn_start_scope(THREAD_ID)
+            .await
+            .expect("the first Message should promote the draft in place");
+        assert!(!committed.was_runtime_draft);
+        assert_eq!(committed.workspace_id, initial.workspace_id);
 
         let page = request_thread_timeline_page_for_test(
             &processor,
