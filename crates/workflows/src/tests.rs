@@ -124,6 +124,7 @@ fn reject_future_steps_recursive_interpolation_and_duplicate_keys() {
 struct Fake {
     code_enabled: bool,
     sandbox: Option<Arc<TestSandbox>>,
+    patch: Option<Arc<TestPatch>>,
     prompts: Mutex<Vec<String>>,
     pending: Mutex<BTreeSet<String>>,
     replies: Mutex<BTreeMap<String, Value>>,
@@ -141,6 +142,41 @@ struct Fake {
 }
 #[async_trait]
 impl Host for Fake {
+    async fn catalog(&self, _: &Origin) -> Result<Vec<ProgramTool>> {
+        if self.patch.is_none() {
+            return Ok(vec![]);
+        }
+        Ok(vec![ProgramTool {
+            id: "apply_patch".into(),
+            version: "1".into(),
+            input_schema: json!({"type":"object"}),
+            output_schema: json!(true),
+            effect: "filesystem_write".into(),
+        }])
+    }
+    async fn pin_patch(&self, _: &Scope, _: &Origin, _: &Value, text: &str) -> Result<String> {
+        let patch = self.patch.as_ref().unwrap();
+        Ok(format!("{}@{}", text, patch.base.lock().unwrap()))
+    }
+    async fn invoke(&self, call: Invocation) -> Result<Value> {
+        assert!(call.approved());
+        let patch = self.patch.as_ref().unwrap();
+        patch.writes.lock().unwrap().push(call.call_id);
+        patch.committed.notify_one();
+        anyhow::bail!("outcome_unknown")
+    }
+    async fn applied_patch(&self, _: &Origin, call_id: &str) -> Result<Option<Value>> {
+        Ok(self
+            .patch
+            .as_ref()
+            .unwrap()
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == call_id)
+            .then(|| json!({"applied":true,"callId":call_id})))
+    }
     async fn execute_code(&self, call: CodeInvocation) -> Result<Value> {
         let sandbox = self.sandbox.as_ref().unwrap();
         assert_eq!(call.language, "node");
@@ -2026,4 +2062,426 @@ async fn cancellation_waits_for_sandbox_teardown() {
     sandbox.release.notify_one();
     tokio::task::yield_now().await;
     assert_eq!(advance().await["status"], "cancelled");
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn one_card_survives_reopen_reverse_answers_and_retries() {
+    let doc = parse_json(include_bytes!("../examples/input.json")).unwrap();
+    let (h, _, id) = setup_run(doc, json!({}), &[]).await;
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_run_get")
+        .await
+        .unwrap();
+    let load_run = || async {
+        let row = service::load(&h.store, &scope, &id, "run").await.unwrap();
+        serde_json::from_str::<Run>(&row.body).unwrap()
+    };
+    let first = service::load(&h.store, &scope, &id, "run").await.unwrap();
+    Worker::new(&h.store, h.host.clone())
+        .process(first)
+        .await
+        .unwrap();
+    let first_form = load_run().await.forms(2).pop().unwrap();
+    assert_eq!(first_form.questions.len(), 1);
+    let waiting = drive_until_parked(&h, &id).await;
+    assert_eq!(waiting["status"], "suspended");
+    assert_eq!(waiting["suspensions"].as_array().unwrap().len(), 3);
+    let restored = load_run().await;
+    let forms = restored.forms(5);
+    assert_eq!(forms.len(), 1);
+    let form = &forms[0];
+    assert_eq!(form.request_id, first_form.request_id);
+    assert_eq!(form.questions[0], first_form.questions[0]);
+    assert_eq!(form.questions[1]["control"], "textarea");
+    let theme = &form.questions[0]["id"];
+    let notes = &form.questions[1]["id"];
+    let title = &form.questions[2]["id"];
+    let answer = json!({"suspensionId":notes,"decision":"answer","text":"One\nTwo"});
+    for (thread, turn, request) in [
+        ("another", "turn", form.request_id.as_str()),
+        ("thread", "other", form.request_id.as_str()),
+        ("thread", "turn", "another"),
+    ] {
+        assert!(
+            respond_to_questionnaire(&h.store, &scope, &id, thread, turn, request, &answer)
+                .await
+                .is_err()
+        );
+    }
+    let resume = |key: &str, suspension: &Value, data: Value| json!({"runId":id,"requestId":key,"suspensionId":suspension,"resumeData":data});
+    assert!(
+        h.command("workflow_run_resume", &resume("bad", theme, json!("light")))
+            .await
+            .is_err()
+    );
+    respond_to_questionnaire(
+        &h.store,
+        &scope,
+        &id,
+        "thread",
+        "turn",
+        &form.request_id,
+        &answer,
+    )
+    .await
+    .unwrap();
+    assert!(
+        respond_to_questionnaire(
+            &h.store,
+            &scope,
+            &id,
+            "thread",
+            "turn",
+            &form.request_id,
+            &answer
+        )
+        .await
+        .is_err()
+    );
+    let middle = drive_until_parked(&h, &id).await;
+    assert_eq!(middle["status"], "suspended");
+    assert_eq!(middle["suspensions"].as_array().unwrap().len(), 2);
+    let remaining = load_run().await.forms(8).pop().unwrap();
+    assert_eq!(remaining.request_id, first_form.request_id);
+    assert_eq!(remaining.questions[0]["id"], *theme);
+    assert_eq!(remaining.questions[1]["id"], *title);
+    let cmd = resume("title", title, json!("Demo"));
+    let receipt = h.command("workflow_run_resume", &cmd).await.unwrap();
+    assert_eq!(
+        h.command("workflow_run_resume", &cmd).await.unwrap(),
+        receipt
+    );
+    assert!(
+        h.command(
+            "workflow_run_resume",
+            &resume("duplicate", title, json!("Other"))
+        )
+        .await
+        .is_err()
+    );
+    respond_to_questionnaire(
+        &h.store,
+        &scope,
+        &id,
+        "thread",
+        "turn",
+        &form.request_id,
+        &json!({"suspensionId":theme,"decision":"choose","optionIndex":1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(drive_until_parked(&h, &id).await["status"], "succeeded");
+    let result = h
+        .command("workflow_run_result", &json!({"runId":id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        result["result"],
+        json!({"notes":"One\nTwo","theme":"system","title":"Demo"})
+    );
+}
+
+async fn decline_first_question(h: &WorkflowService, scope: &Scope, id: &str) -> Questionnaire {
+    let row = service::load(&h.store, scope, id, "run").await.unwrap();
+    let saved: Run = serde_json::from_str(&row.body).unwrap();
+    let form = saved.forms(row.version).pop().unwrap();
+    respond_to_questionnaire(
+        &h.store,
+        scope,
+        id,
+        "thread",
+        "turn",
+        &form.request_id,
+        &json!({"suspensionId":form.questions[0]["id"],"decision":"decline"}),
+    )
+    .await
+    .unwrap();
+    form
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn declining_one_question_keeps_the_other_answerable_and_preserves_its_result() {
+    let doc = json!({
+        "id":"review", "inputSchema":{"type":"object"}, "outputSchema":true,
+        "graph":[{"type":"parallel", "id":"brief", "steps":[
+            {"type":"input","id":"left","question":"First?"},
+            {"type":"input","id":"right","question":"Second?"}
+        ]}]
+    });
+    let (h, host, id) = setup_run(doc, json!({}), &[]).await;
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_run_get")
+        .await
+        .unwrap();
+    let waiting = drive_until_parked(&h, &id).await;
+    assert_eq!(waiting["status"], "suspended");
+    let form = decline_first_question(&h, &scope, &id).await;
+
+    let middle = drive_until_parked(&h, &id).await;
+    assert_eq!(middle["status"], "suspended");
+    assert!(middle["error"].is_null());
+    assert_eq!(middle["suspensions"].as_array().unwrap().len(), 1);
+    assert_eq!(middle["suspensions"][0]["stepPath"], "right");
+    assert_eq!(middle["steps"][1]["status"], "declined");
+    respond_to_questionnaire(
+        &h.store,
+        &scope,
+        &id,
+        "thread",
+        "turn",
+        &form.request_id,
+        &json!({"suspensionId":form.questions[1]["id"],"decision":"answer","text":"ok"}),
+    )
+    .await
+    .unwrap();
+
+    let done = drive_until_parked(&h, &id).await;
+    assert_eq!(done["status"], "declined");
+    assert_eq!(done["stopReason"], "declined");
+    assert_eq!(host.cards.lock().unwrap()[&id]["status"], "declined");
+    assert_eq!(done["suspensions"], json!([]));
+    assert!(done["error"].is_null());
+    assert!(done["errorStepPath"].is_null());
+    assert_eq!(done["steps"][0]["status"], "declined");
+    assert_eq!(done["steps"][1]["resolution"], "declined");
+    assert_eq!(done["steps"][2]["status"], "succeeded");
+    let right = h
+        .command(
+            "workflow_run_result",
+            &json!({"runId":id,"stepPath":"right"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(right["result"], "ok");
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn a_decline_does_not_hide_a_failure_in_an_already_running_branch() {
+    let doc = json!({
+        "id":"review", "inputSchema":true, "outputSchema":true,
+        "graph":[{"type":"parallel", "id":"brief", "steps":[
+            {"type":"input","id":"notes","question":"Any notes?"},
+            {"type":"agent","id":"risk","agentId":"Assess risk","outputSchema":{"type":"string"}}
+        ]}]
+    });
+    let (h, host, id) = setup_run(doc, json!({}), &["risk"]).await;
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_run_get")
+        .await
+        .unwrap();
+    let waiting = drive_until_parked(&h, &id).await;
+    assert_eq!(waiting["activeStepIds"], json!(["risk"]));
+    decline_first_question(&h, &scope, &id).await;
+    let draining = drive_until_parked(&h, &id).await;
+    assert_eq!(draining["status"], "running");
+    assert_eq!(draining["steps"][1]["status"], "declined");
+    assert!(draining["error"].is_null());
+
+    // The pending agent returns an object where the branch requires a string.
+    host.pending.lock().unwrap().clear();
+    let done = drive_until_parked(&h, &id).await;
+    assert_eq!(done["status"], "failed");
+    assert_eq!(done["errorStepPath"], "risk");
+    assert_eq!(done["error"], "output_schema_failed");
+    assert_eq!(done["steps"][1]["status"], "declined");
+    assert!(done["steps"][1]["error"].is_null());
+    assert_eq!(done["steps"][2]["status"], "failed");
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn operator_resume_does_not_answer_or_replace_a_question() {
+    let doc = json!({"id":"variant","inputSchema":true,"outputSchema":{"type":"object","properties":{"theme":{"type":"string","enum":["dark","system"]}},"required":["theme"]},"graph":[{"id":"pick","type":"tool","toolId":"choose-variant"}]});
+    let (h, _, id) = setup_run(doc, json!({}), &[]).await;
+    let waiting = drive_until_parked(&h, &id).await;
+    let question = &waiting["suspensions"][0];
+    h.command(
+        "workflow_run_pause",
+        &json!({"runId":id,"requestId":"hold"}),
+    )
+    .await
+    .unwrap();
+    h.command("workflow_run_resume", &json!({"runId":id,"requestId":"go"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        drive_until_parked(&h, &id).await["suspensions"],
+        waiting["suspensions"]
+    );
+    h.command(
+        "workflow_run_pause",
+        &json!({"runId":id,"requestId":"hold2"}),
+    )
+    .await
+    .unwrap();
+    let answered=h.command("workflow_run_resume",&json!({"runId":id,"requestId":"answer","suspensionId":question["suspensionId"],"resumeData":{"theme":"dark"}})).await.unwrap();
+    assert_eq!(answered["status"], "paused");
+    h.command(
+        "workflow_run_resume",
+        &json!({"runId":id,"requestId":"go2"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(drive_until_parked(&h, &id).await["status"], "succeeded");
+}
+
+#[tokio::test]
+async fn approval_requires_a_matching_human_response_and_expires_independently() {
+    use suspension::{Approval, Prompt, Reply};
+    let plan = Plan::parse(parse_json(include_bytes!("../examples/input.json")).unwrap()).unwrap();
+    let mut run = plan
+        .prepare(
+            &Fake::default(),
+            &origin(),
+            1,
+            "Approval".into(),
+            json!({}),
+            &mut vec![],
+        )
+        .await
+        .unwrap();
+    for (step, expires_at) in [("theme", None), ("notes", Some(1)), ("title", None)] {
+        run.suspend(
+            step,
+            Prompt::for_action(&Approval {
+                question: "Apply?".into(),
+                description: None,
+                expires_at,
+            }),
+            Some(json!({"stepPath":step,"arguments":{"patch":"x"}})),
+        );
+    }
+    let form = run.forms(1).pop().unwrap();
+    let id = form.questions[0]["id"].as_str().unwrap();
+    let hash = form.questions[0]["actionHash"].as_str().unwrap();
+    assert!(run.answer(id, Reply::Data(json!(true)), None).is_err());
+    assert!(run.answer(id, Reply::Approve(hash.into()), None).is_err());
+    assert!(
+        run.answer(id, Reply::Approve("stale".into()), Some(&form.request_id))
+            .is_err()
+    );
+    assert!(
+        run.answer(
+            form.questions[1]["id"].as_str().unwrap(),
+            Reply::Decline,
+            Some(&form.request_id)
+        )
+        .is_err()
+    );
+    assert!(run.expire(2));
+    run.answer(id, Reply::Approve(hash.into()), Some(&form.request_id))
+        .unwrap();
+    assert!(matches!(run.take_reply("theme"), Some(Reply::Approve(_))));
+    assert!(run.take_reply("theme").is_none());
+    assert!(run.waiting("title"));
+    run.answer(
+        form.questions[2]["id"].as_str().unwrap(),
+        Reply::Decline,
+        Some(&form.request_id),
+    )
+    .unwrap();
+    assert!(matches!(run.take_reply("title"), Some(Reply::Decline)));
+}
+
+#[derive(Default)]
+struct TestPatch {
+    base: Mutex<u32>,
+    writes: Mutex<Vec<String>>,
+    committed: tokio::sync::Notify,
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn patch_rechecks_the_base_and_recovers_a_lost_result_without_reapplying() {
+    let store = fixture_store().await;
+    let patch = Arc::new(TestPatch::default());
+    let mut h = client(
+        &store,
+        Fake {
+            patch: Some(patch.clone()),
+            ..Default::default()
+        },
+    );
+    h.origin = origin();
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_run_get")
+        .await
+        .unwrap();
+    let doc = json!({"id":"change","inputSchema":{"type":"object"},"outputSchema":true,
+        "graph":[{"type":"tool","toolId":"apply_patch","id":"apply"}]});
+    for decision in ["decline", "stale", "approve"] {
+        let created=h.command("workflow_create",&json!({"requestId":decision,"definition":doc,"formatVersion":1,"start":{"inputData":{"patch":"change"}}})).await.unwrap();
+        let run = created["runId"].as_str().unwrap();
+        assert_eq!(drive_until_parked(&h, run).await["status"], "suspended");
+        let row = service::load(&h.store, &scope, run, "run").await.unwrap();
+        let saved: Run = serde_json::from_str(&row.body).unwrap();
+        let form = saved.forms(row.version).pop().unwrap();
+        let q = &form.questions[0];
+        assert_eq!(q["kind"], "approval");
+        assert!(h.command("workflow_run_resume",&json!({"requestId":format!("fake-{decision}"),"runId":run,"suspensionId":q["id"],"resumeData":true})).await.is_err());
+        if decision == "stale" {
+            *patch.base.lock().unwrap() += 1;
+        }
+        let answer = json!({"decision":if decision=="decline"{"decline"}else{"approve"},"suspensionId":q["id"],"actionHash":q["actionHash"]});
+        respond_to_questionnaire(
+            &h.store,
+            &scope,
+            run,
+            "thread",
+            "turn",
+            &form.request_id,
+            &answer,
+        )
+        .await
+        .unwrap();
+        assert!(
+            respond_to_questionnaire(
+                &h.store,
+                &scope,
+                run,
+                "thread",
+                "turn",
+                &form.request_id,
+                &answer
+            )
+            .await
+            .is_err()
+        );
+        if decision == "approve" {
+            let worker = Worker::new(&store, h.host.clone());
+            worker
+                .process(service::load(&h.store, &scope, run, "run").await.unwrap())
+                .await
+                .unwrap();
+            patch.committed.notified().await;
+            drop(worker);
+            assert_eq!(drive_until_parked(&h, run).await["status"], "succeeded");
+            assert_eq!(patch.writes.lock().unwrap().len(), 1);
+        } else {
+            let view = drive_until_parked(&h, run).await;
+            if decision == "stale" {
+                assert_eq!(view["status"], "failed");
+                assert_eq!(view["error"], "base_changed");
+            } else {
+                assert_eq!(view["status"], "declined");
+                assert_eq!(view["stopReason"], "declined");
+                assert!(view["error"].is_null());
+                assert!(view["errorStepPath"].is_null());
+                let step = &view["steps"][0];
+                assert_eq!(step["status"], "declined");
+                assert_eq!(step["resolution"], "declined");
+                assert!(step["finishedAt"].is_number());
+                assert!(step["error"].is_null());
+                let wait = h
+                    .command("workflow_run_wait", &json!({"runId":run,"timeoutMs":0}))
+                    .await
+                    .unwrap();
+                assert_eq!(wait["status"], "declined");
+                assert_eq!(wait["waitTimedOut"], false);
+            }
+            assert!(patch.writes.lock().unwrap().is_empty());
+        }
+    }
 }

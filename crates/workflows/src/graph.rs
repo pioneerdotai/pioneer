@@ -76,7 +76,17 @@ enum Node {
         #[serde(rename = "predicates")]
         _predicates: Vec<Value>,
     },
+    Input {
+        question: String,
+        #[serde(default)]
+        control: Option<String>,
+        #[serde(rename = "resumeSchema")]
+        schema: Option<Schema>,
+        #[serde(rename = "expiresAt")]
+        expires: Option<u64>,
+    },
     Tool {
+        approval: Option<crate::suspension::Approval>,
         #[serde(rename = "toolId")]
         tool: String,
         #[serde(rename = "inputMapping")]
@@ -148,6 +158,7 @@ pub enum Op {
         launch: Option<Box<AgentToolLaunchSelection>>,
     },
     Parallel(Vec<Step>),
+    Input(crate::suspension::Prompt),
     Tool(ProgramTool),
     Code {
         language: String,
@@ -162,6 +173,7 @@ pub struct Step {
     pub id: String,
     pub path: String,
     pub op: Op,
+    pub approval: Option<crate::suspension::Approval>,
     pub predicates: Option<Vec<Value>>,
     pub local: Option<Box<Step>>,
 }
@@ -182,6 +194,7 @@ struct Location {
 }
 #[derive(Default)]
 struct Compiler {
+    variant: Option<(Schema, String)>,
     tools: Vec<ProgramTool>,
     conditional: BTreeSet<String>,
     optional: BTreeSet<String>,
@@ -331,10 +344,10 @@ impl Compiler {
         ensure!(
             matches!(
                 ty,
-                "agent" | "mapping" | "parallel" | "conditional" | "tool" | "code"
-            ) && expected.is_none_or(
-                |x| x == ty || (x == "branch" && matches!(ty, "tool" | "code" | "agent"))
-            ),
+                "input" | "agent" | "mapping" | "parallel" | "conditional" | "tool" | "code"
+            ) && expected
+                .is_none_or(|x| x == ty
+                    || (x == "branch" && matches!(ty, "input" | "tool" | "code" | "agent"))),
             Issue::new(
                 "unsupported_feature",
                 format!("{path}.type"),
@@ -395,6 +408,7 @@ impl Compiler {
             constraint.validate(&format!("{path}.inputSchema"))?;
             compatible(&constraint.0, &incoming, &path, Some(&id))
         };
+        let mut approval = None;
         let (op, shape) = match node {
             Node::Mapping {
                 fields,
@@ -477,7 +491,60 @@ impl Compiler {
                     shape,
                 )
             }
-            Node::Tool { tool, .. } => {
+            Node::Input {
+                question,
+                control,
+                schema,
+                expires,
+            } => {
+                let prompt = crate::suspension::Prompt::new(
+                    question,
+                    raw["description"].as_str(),
+                    control,
+                    schema,
+                    expires,
+                    &path,
+                    &id,
+                )?;
+                let shape = prompt.schema.0.clone();
+                (Op::Input(prompt), shape)
+            }
+            Node::Tool {
+                ref tool,
+                approval: None,
+                ..
+            } if tool == "choose-variant" => {
+                let (schema, title) = self.variant.clone().ok_or_else(bad)?;
+                let prompt = crate::suspension::Prompt::new(
+                    raw["description"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or(title),
+                    None,
+                    Some("select".into()),
+                    Some(schema),
+                    None,
+                    &path,
+                    &id,
+                )?;
+                let shape = prompt.schema.0.clone();
+                (Op::Input(prompt), shape)
+            }
+            Node::Tool {
+                tool,
+                approval: gate,
+                ..
+            } => {
+                if let Some(gate) = gate {
+                    ensure!(!gate.question.trim().is_empty(), bad());
+                    approval = Some(gate);
+                } else if tool == "apply_patch" {
+                    approval = Some(crate::suspension::Approval {
+                        question: "Apply this patch?".into(),
+                        description: raw["description"].as_str().map(str::to_owned),
+                        expires_at: None,
+                    });
+                }
                 let spec = self.tools.iter().find(|t| t.id == tool).ok_or_else(|| {
                     Issue::new(
                         "missing-tool",
@@ -582,6 +649,7 @@ impl Compiler {
                 id,
                 path,
                 op,
+                approval,
                 predicates,
                 local,
             },
@@ -616,6 +684,10 @@ impl Plan {
         doc.input_schema.validate("inputSchema")?;
         doc.output_schema.validate("outputSchema")?;
         let mut compiler = Compiler {
+            variant: Some((
+                doc.output_schema.clone(),
+                doc.description.clone().unwrap_or_else(|| doc.id.clone()),
+            )),
             tools,
             ..Default::default()
         };
@@ -666,7 +738,9 @@ impl Plan {
     pub fn leaves(&self) -> impl Iterator<Item = &Step> {
         self.steps.iter().flat_map(|step| match &step.op {
             Op::Parallel(children) => children.as_slice(),
-            Op::Agent { .. } | Op::Code { .. } | Op::Tool(_) => std::slice::from_ref(step),
+            Op::Input(_) | Op::Agent { .. } | Op::Code { .. } | Op::Tool(_) => {
+                std::slice::from_ref(step)
+            }
             Op::Map(_) => &[],
         })
     }
@@ -719,7 +793,8 @@ impl Plan {
         let dependencies = self
             .leaves()
             .filter_map(|s| match &s.op {
-                Op::Tool(spec)=>Some(json!({"stepId":s.id,"toolId":spec.id,"version":spec.version,"effect":spec.effect})),
+                Op::Input(p)=>Some(json!({"stepId":s.id,"effect":"input","resumeSchema":p.schema})),
+                Op::Tool(spec)=>Some(json!({"stepId":s.id,"requiresApproval":s.approval.is_some(),"toolId":spec.id,"version":spec.version,"effect":spec.effect})),
                 Op::Code{language,..}=>Some(json!({"stepId":s.id,"runtime":"microsandbox","language":language})),
                 Op::Agent { agent, .. } => {
                     Some(json!({"stepId":s.id,"agentId":agent,"effect":"task","version":1}))
@@ -815,7 +890,7 @@ impl Plan {
         for step in &self.steps {
             match &step.op {
                 Op::Map(map) => outputs.push(evaluate(step, map, input, &outputs)?),
-                Op::Code { .. } | Op::Tool(_) | Op::Agent { .. } => {
+                Op::Input(_) | Op::Code { .. } | Op::Tool(_) | Op::Agent { .. } => {
                     return check_inputs(std::slice::from_ref(step), input, &outputs);
                 }
                 Op::Parallel(branches) => {
@@ -876,6 +951,7 @@ impl Step {
     }
     pub fn kind(&self) -> &'static str {
         match &self.op {
+            Op::Input(_) => "input",
             Op::Map(_) => "mapping",
             Op::Agent { .. } => "agent",
             Op::Tool(_) => "tool",

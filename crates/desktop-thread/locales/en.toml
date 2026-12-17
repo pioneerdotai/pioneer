@@ -290,6 +290,8 @@
 "timeline.workflow.created" = "Created"
 "timeline.workflow.archived" = "Archived"
 "timeline.workflow.pausing" = "Pausing"
+"timeline.workflow.suspended" = "Waiting for a reply"
+"timeline.workflow.declined" = "Declined"
 "timeline.workflow.paused" = "Paused"
 "timeline.workflow.cancelling" = "Cancelling"
 "timeline.workflow.timed_out" = "Timed out"

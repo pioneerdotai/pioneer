@@ -69,6 +69,22 @@ A compatible returned profile can also be selected with `launch.profile={"kind":
 
 The definition stores the request. Pioneer resolves all steps against current permissions at the start of each run. If a selection fails, check the reported step, refresh both catalogs and correct the definition before starting a new run.
 
+## Questions and approvals
+
+Request `workflow_catalog` with `{"kind":"example","query":"input"}` for the complete graph. The output of each question is its typed answer. A parallel block returns the answers by step ID.
+
+```json
+{"type":"input","id":"notes","question":"What should I check?","description":"Include any special cases.","control":"textarea","resumeSchema":{"type":"string","minLength":1}}
+```
+
+Use `resumeSchema.enum` for a list of choices. Omit the schema for a string. For an explicit deadline, supply `expiresAt` in Unix milliseconds. A data reply uses `{"runId":"…","requestId":"…","suspensionId":"…","resumeData":"…"}`. A plain operator resume takes only `runId` and `requestId`. Replies received during an operator pause are recorded until the pause ends.
+
+Pass `{"patch":"…"}` as the input to a tool step such as the one below. Check the current tool contract first. Pioneer always requires a human decision for `apply_patch`. Other tools can request approval by including the same `approval` object. Only the displayed version is approved. A declined or expired decision ends that branch. A changed patch or base requires fresh review. If the outcome is unknown, inspect patch history before deciding what to do next.
+
+```json
+{"type":"tool","id":"apply","toolId":"apply_patch","approval":{"question":"Apply the reviewed theme change?","description":"Check the exact edits below."}}
+```
+
 ## Revisions and results
 
 - Use `workflow_get` with `view=definition` and optionally `revision`. Inspect `headRevision`, `readOnly`, `issues` and `connections`. After moving steps, validate relative and named references again. Use `view=history` to list revisions.
@@ -78,7 +94,7 @@ The definition stores the request. Pioneer resolves all steps against current pe
 
 ## Tools, Python, Node.js and routing
 
-Use `workflow_catalog` with `{"kind":"example","query":"manifest"}` for the complete graph below. Other example names are `product`, `group-issues` and `github`. The GitHub sample requires the intended repository and a confirmed credential name.
+Use `workflow_catalog` with `{"kind":"example","query":"manifest"}` for the complete graph below. Other example names are `input`, `product`, `group-issues` and `github`. The GitHub sample requires the intended repository and a confirmed credential name.
 
 A tool receives the incoming JSON object as its arguments. Read `workflow_catalog` with `kind=tools` for the current contracts. Map data to the required shape first. A script receives `input_data`. The following graph reads an authorized text artifact and creates a new one. Supply the artifact ID and version in the workflow input. For binary content decode base64 inside the VM. If a read is truncated, request the remaining offsets before processing the complete document.
 

@@ -73,6 +73,7 @@ pub(crate) struct PendingRequestView {
     _release: Subscription,
     focus: FocusHandle,
     questionnaire: Option<questionnaire::ApprovalForm>,
+    workflow: questionnaire::WorkflowDrafts,
     dialog_open: Rc<Cell<bool>>,
     dialog_generation: Cell<Option<u64>>,
 }
@@ -129,6 +130,7 @@ impl PendingRequestView {
                 _release: release,
                 focus: cx.focus_handle(),
                 questionnaire: None,
+                workflow: Default::default(),
                 dialog_open: Rc::new(Cell::new(false)),
                 dialog_generation: Cell::new(None),
             }
@@ -136,6 +138,7 @@ impl PendingRequestView {
     }
     fn reconcile_publication(&mut self, window: &mut Window, cx: &mut App) {
         let input = self.binding.input.borrow().clone();
+        self.workflow.reconcile(input.as_deref());
         if self
             .questionnaire
             .as_ref()

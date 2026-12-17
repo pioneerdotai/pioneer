@@ -14,6 +14,10 @@ pub(super) fn now_ms() -> u64 {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Execution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) suspension_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) program: Option<Value>,
     attempt_no: u32,
     status: Status,
@@ -29,6 +33,8 @@ pub(super) struct Execution {
 impl Execution {
     fn new(started_at: Option<u64>) -> Self {
         Self {
+            suspension_id: None,
+            resolution: None,
             program: None,
             attempt_no: 1,
             status: Status::Running,
@@ -41,7 +47,7 @@ impl Execution {
         }
     }
 
-    fn transition(&mut self, status: Status, error: Option<&str>) {
+    pub(super) fn transition(&mut self, status: Status, error: Option<&str>) {
         self.status = status;
         self.error = error.map(str::to_owned);
         if status.terminal()
@@ -96,6 +102,15 @@ impl Run {
             .get(id)
             .is_some_and(|e| e.finished_at.is_some())
     }
+    pub(super) fn has_declined_branch(&self) -> bool {
+        self.branches().is_some_and(|branches| {
+            branches.iter().any(|branch| {
+                self.executions
+                    .get(&branch.id)
+                    .is_some_and(|exec| exec.status == Status::Declined)
+            })
+        })
+    }
     pub(super) fn first_failure(&self) -> Option<(&str, &str)> {
         self.branches()?.iter().find_map(|b| {
             b.mapping
@@ -132,7 +147,7 @@ impl Run {
         let block = path
             .filter(|id| self.blocks.contains_key(*id))
             .or_else(|| self.branches().and_then(|_| self.current()));
-        json!({"sequence":sequence,"status":self.status,"stepId":if self.status.terminal(){None}else{self.current()},
+        json!({"sequence":sequence,"suspensionId":exec.and_then(|e|e.suspension_id.as_deref()),"resolution":exec.and_then(|e|e.resolution.as_deref()),"status":self.status,"stepId":if self.status.terminal(){None}else{self.current()},
             "stepPath":path,"skippedStepIds":path.and_then(|id|self.decisions.get(id)),"attemptNo":exec.map(|e|e.attempt_no),"stepStatus":exec.map(|e|e.status),
             "timestamp":now_ms(),"blockId":block,"stepError":exec.and_then(|e|e.error.as_deref()),"completedSteps":self.outputs.len(),"error":self.error,
             "taskAccepted":path.is_some_and(|id|self.bindings.contains_key(id))})
@@ -186,6 +201,10 @@ impl Run {
                 "completed":done,"checkpoint":if parent.is_some(){exec.and_then(|e|e.checkpoint)}else{done.then_some((i+1) as i64)},
                 "error":error.map(|code|json!({"code":code,"stepPath":id})),
             });
+            if let Some(wait) = exec.filter(|e| e.suspension_id.is_some()) {
+                item["suspensionId"] = json!(wait.suspension_id);
+                item["resolution"] = json!(wait.resolution);
+            }
             if let Some(program) = exec.and_then(|e| e.program.as_ref()) {
                 item["program"] = program.clone();
             }

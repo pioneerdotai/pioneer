@@ -609,15 +609,17 @@ impl WorkflowService {
             "workflow_run_pause" | "workflow_run_resume" | "workflow_run_cancel" => {
                 let row = load(&self.store, &scope, string(args, "runId")?, "run").await?;
                 let mut run: Run = serde_json::from_str(&row.body)?;
+                let addressed = name == "workflow_run_resume" && args.get("suspensionId").is_some();
                 let already_requested = matches!(
                     (name, run.status),
                     ("workflow_run_pause", Status::Paused | Status::Pausing)
                         | ("workflow_run_cancel", Status::Cancelling)
                         | ("workflow_run_resume", Status::Running)
                 );
-                if run.status.terminal()
-                    || already_requested
-                    || (name == "workflow_run_cancel" && run.cancel_requested)
+                if !addressed
+                    && (run.status.terminal()
+                        || already_requested
+                        || (name == "workflow_run_cancel" && run.cancel_requested))
                 {
                     guard = Some((string(args, "runId")?, row.version));
                     run.view(&row)
@@ -629,7 +631,15 @@ impl WorkflowService {
                                 .await?;
                         }
                     }
-                    run.control(name, args["reason"].as_str().map(str::to_owned))?;
+                    if addressed {
+                        run.answer(
+                            string(args, "suspensionId")?,
+                            suspension::Reply::Data(args["resumeData"].clone()),
+                            None,
+                        )?;
+                    } else {
+                        run.control(name, args["reason"].as_str().map(str::to_owned))?;
+                    }
                     let (updated, event) =
                         run.snapshot(&scope, &row.id, &row.workflow_id, row.version + 1)?;
                     let view = run.view(&updated);
@@ -927,12 +937,13 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
                 "input":"JSON","defaultOutput":{"text":"string"}})
         })
         .collect::<Vec<_>>();
-    let mut out = json!({"formatVersion":1,"steps":["agent","mapping","parallel","tool","code","conditional"],"predicates":predicate::OPS,"agentIds":"Examples only. Describe any specialization. Permissions are resolved through launch and Tasks.","agents":agents,
+    let mut out = json!({"formatVersion":1,"steps":["agent","mapping","parallel","tool","code","conditional","input"],
+        "input":"Use type=input with question, optional description, control (input, textarea or select), resumeSchema (default string, enum for choices) and optional expiresAt in Unix milliseconds. Each answer becomes that step output. Use approval on a tool for a human decision on the exact arguments. See example input. apply_patch always requires confirmation.","predicates":predicate::OPS,"agentIds":"Examples only. Describe any specialization. Permissions are resolved through launch and Tasks.","agents":agents,
         "launch":"Each agent step accepts an optional Task launch. Omit to inherit the launch settings at run start. Use workflow_start_options and workflow_identity_models_list for identity, provider, model and reasoning choices. Running requires permission to create and schedule Tasks. Steps start without parent chat history. Include instructions and required data in the JSON input or prompt object. Each parallel branch receives the same input and can apply its own inputMapping. Join by branch ID.",
         "limits":limits(),
         "schema":"Use JSON Schema, including arrays, nested values, optional fields and null. Use kind=schema for the full document and kind=example for a graph.",
         "mapping":["value","initData + path","inputData + path","step + path","Use source for a whole value. Paths accept JSON Pointer, dot notation or an array of exact keys. Empty path selects the root.","template: ${initData.field}, ${inputData.field}, ${stepResults.id.field}"],
-        "examples":["product","group-issues","manifest","github"],"commands":pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES,"nextCursor":null});
+        "examples":["product","group-issues","manifest","github","input"],"commands":pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES,"nextCursor":null});
     let available = host.code_available();
     out["code"] = json!({"available":available,"runtime":"microsandbox","languages":["python","node"],"cpus":1,"memoryMiB":512,"input":"input_data","output":"Python last expression or Node.js async function body with return","secrets":"Use secret_urls[NAME] as the base URL. Declare computed names in secrets."});
     if !available {
@@ -942,6 +953,7 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
     match kind {
         "example" => {
             let (source, input): (&[u8], Value) = match query.as_str() {
+                "input" => (include_bytes!("../examples/input.json"), json!({})),
                 "manifest" => (
                     include_bytes!("../examples/manifest.json"),
                     json!({"schema":{"type":"object","required":["name"]},"document":{}}),
@@ -960,7 +972,8 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
             "requestId":"replace-with-unique-command-id","start":{"inputData":input}})
         }
         "schema" => out["definitionSchema"] = definition_schema()?,
-        "agent" | "agents" | "summary" | "steps" | "tool" | "tools" | "code" | "conditional" => {}
+        "agent" | "agents" | "summary" | "steps" | "tool" | "tools" | "code" | "conditional"
+        | "input" => {}
         _ => bail!("unsupported_catalog"),
     }
     Ok(out)

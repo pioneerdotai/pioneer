@@ -9,6 +9,7 @@ use pioneer_workflows::{Binding, Host, Origin, task::Ticket};
 
 pub(crate) fn action(name: &str) -> ResourceAction {
     match name {
+        "apply_patch" => ResourceAction::TaskScheduleManage,
         "artifact_read" => ResourceAction::ArtifactRead,
         "artifact_create" => ResourceAction::ArtifactCreateThread,
         "secrets_list" | "secrets_request" => ResourceAction::AgentRequestObserve,
@@ -215,6 +216,26 @@ impl Host for Adapter {
     ) -> anyhow::Result<serde_json::Value> {
         self.background_processor()?
             .execute_workflow_code(call)
+            .await
+    }
+    async fn applied_patch(
+        &self,
+        origin: &Origin,
+        call_id: &str,
+    ) -> anyhow::Result<Option<JsonValue>> {
+        self.background_processor()?
+            .applied_workflow_patch(origin, call_id)
+            .await
+    }
+    async fn pin_patch(
+        &self,
+        scope: &WorkflowScope,
+        origin: &Origin,
+        authority: &JsonValue,
+        patch: &str,
+    ) -> anyhow::Result<String> {
+        self.background_processor()?
+            .pin_workflow_patch(scope, origin, authority, patch)
             .await
     }
     async fn invoke(
@@ -537,6 +558,19 @@ impl Host for Adapter {
             )
             .await?;
         Ok(())
+    }
+
+    async fn publish_questions(
+        &self,
+        origin: &Origin,
+        scope: &WorkflowScope,
+        run_id: &str,
+        authority: &JsonValue,
+        form: pioneer_workflows::Questionnaire,
+    ) -> anyhow::Result<()> {
+        self.background_processor()?
+            .publish_workflow_questions(origin, scope, run_id, authority, form)
+            .await
     }
 
     async fn publish(

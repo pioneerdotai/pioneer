@@ -14,9 +14,23 @@ An agent can save a review procedure once, run it on several changes and retriev
 
 Each `workflow_create` with a fresh `requestId` assigns a new `workflowId` and starts at revision 1. Copies can share the entire definition, including `definition.id` and the title. Each has its own revisions and run history. Repeating the identical request with the original `requestId` returns the saved receipt. Use `workflow_run` to add another run to a specific copy.
 
+## Asking the user
+
+The [input example](examples/input.json) collects three answers in parallel. Each `input` step returns the answer as its JSON output. Use `control: "input"` for one line, `"textarea"` for multiple lines and `"select"` for choices from `resumeSchema.enum`. The schema defaults to a string. The optional `expiresAt` is an absolute Unix timestamp in milliseconds. The `choose-variant` example tool derives its choices from the workflow output enum or its single enumerated property.
+
+Each outstanding question has its own `suspensionId`, `stepPath`, kind, answer schema, optional deadline and available actions in `suspensions`. A run can have pending questions while other branches still execute. Once only questions remain, the run is `suspended`. The run snapshot is the durable source. The Gateway projects one pending questionnaire per open group in a run, including in eligible ancestor threads. New siblings append to that card. The clients keep local drafts by suspension ID while the form is open. Reopening a chat restores unanswered questions. Unsent text stays local.
+
+A client can submit one data answer with `workflow_run_resume`, `runId`, `requestId`, `suspensionId` and `resumeData`. A human can answer or decline in the questionnaire. Each accepted reply is committed against the current run version. Only its addressed branch continues. A declined or expired branch cannot perform its action. Other open decisions remain independent.
+
+When the user declines a question or an approval, the step records `declined` as its status and resolution. The run ends with `status` and `stopReason` set to `declined`. Both `error` and `errorStepPath` stay null. A parallel block waits for outstanding decisions and work already in flight. If another branch fails, the run reports that failure and keeps the declined step's own status. Completed branch results remain available by `stepPath`.
+
+A paused run records replies and waits for an operator resume before dispatch. Resuming without a reply never answers a question.
+
+A `tool` step may include `approval` with a required `question` and optional `description` and `expiresAt`. Pioneer shows the exact action, then binds the human decision to the run, revision, step, tool version and arguments. `apply_patch` always requires this decision. The Gateway supplies missing file version guards before showing the patch, checks the action again and uses the native permission checks, file locks and patch history. A changed base stops the write. Recovery checks the original call ID in the patch history. An unconfirmed outcome is reported as `outcome_unknown` without retrying the write.
+
 ## Waiting for a run
 
-- `completion` is the default. One call waits across steps and returns on success, failure, cancellation, run timeout, pause or blockage. The run card continues to update independently.
+- `completion` is the default. One call waits across steps and returns on success, refusal, failure, cancellation, run timeout, suspension, pause or blockage. The run card continues to update independently.
 - `progress` requires `afterSequence` and returns once the run advances past that sequence or stops being active. Use `workflow_run_get` with `view=steps` or `view=events` for details.
 - Neither mode sets a workflow wait deadline by default. An explicit `timeoutMs` bounds just that observation. Zero reads the current state immediately. A response with `waitTimedOut=true` means the run is still active. Dropping the wait leaves the run intact.
 
@@ -24,7 +38,7 @@ The Gateway uses the existing `DurableWait` policy. Committed changes to this ru
 
 ## Execution
 
-The graph accepts ordered `agent`, `mapping`, `tool` and `code` steps, with `parallel` and `conditional` blocks. A graph can consist entirely of mappings. The [two-block example](examples/product.json) compares three options, chooses one and runs two independent checks. The [backlog example](examples/branches.json) gives one branch the first issue and its sibling the original input. The [design example](examples/theme.json) reads both results by branch ID.
+The graph accepts ordered `input`, `agent`, `mapping`, `tool` and `code` steps, with `parallel` and `conditional` blocks. A graph can consist entirely of mappings. The [two-block example](examples/product.json) compares three options, chooses one and runs two independent checks. The [backlog example](examples/branches.json) gives one branch the first issue and its sibling the original input. The [design example](examples/theme.json) reads both results by branch ID.
 
 Use JSON Schema for the workflow input and output. Agents can declare `inputSchema` and `outputSchema`. The default agent output is `{"text":"…"}`. The Task adapter accepts a plain prompt object or serializes the complete input. New Tasks wrap the result in `data.value` to keep Task metadata separate. The adapter includes a complete example response in the Task instructions when it can generate a sample that passes the step's schema. Otherwise it supplies the wrapper instructions and schema alone. The worker unwraps and validates the actual value. Existing launch tickets keep their original result contract.
 

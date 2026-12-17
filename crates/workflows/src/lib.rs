@@ -21,12 +21,14 @@ use async_trait::async_trait;
 pub use graph::parse_json;
 use std::collections::{BTreeMap, BTreeSet};
 mod schema;
+mod suspension;
 mod syntax;
 use graph::{Op, Plan};
 use pioneer_crud::{WorkflowRecord as Record, WorkflowScope as Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+pub use suspension::{Questionnaire, respond_to_questionnaire};
 pub use tools::{Handler, public_failure, specs};
 pub use worker::{LaunchDenied, Observation, Worker};
 
@@ -63,6 +65,18 @@ pub trait Host: Send + Sync {
     async fn execute_code(&self, _call: CodeInvocation) -> Result<Value> {
         anyhow::bail!("code_unavailable")
     }
+    async fn applied_patch(&self, _origin: &Origin, _call_id: &str) -> Result<Option<Value>> {
+        Ok(None)
+    }
+    async fn pin_patch(
+        &self,
+        _scope: &Scope,
+        _origin: &Origin,
+        _authority: &Value,
+        _patch: &str,
+    ) -> Result<String> {
+        anyhow::bail!("access_denied")
+    }
     async fn invoke(&self, _call: Invocation) -> Result<Value> {
         anyhow::bail!("access_denied")
     }
@@ -98,6 +112,16 @@ pub trait Host: Send + Sync {
         binding: &Binding,
         operation: &str,
     ) -> Result<()>;
+    async fn publish_questions(
+        &self,
+        _origin: &Origin,
+        _scope: &Scope,
+        _run_id: &str,
+        _authority: &Value,
+        _form: Questionnaire,
+    ) -> Result<()> {
+        Ok(())
+    }
     async fn publish(
         &self,
         origin: &Origin,
@@ -140,10 +164,12 @@ impl Head {
 enum Status {
     Queued,
     Running,
+    Suspended,
     Pausing,
     Paused,
     Cancelling,
     Cancelled,
+    Declined,
     Failed,
     Succeeded,
     Blocked,
@@ -159,7 +185,7 @@ impl Status {
     fn terminal(self) -> bool {
         matches!(
             self,
-            Self::Cancelled | Self::Failed | Self::Succeeded | Self::TimedOut
+            Self::Cancelled | Self::Declined | Self::Failed | Self::Succeeded | Self::TimedOut
         )
     }
 }
@@ -176,6 +202,10 @@ struct Branch {
 }
 #[derive(Serialize, Deserialize)]
 struct Run {
+    #[serde(default)]
+    waits: Vec<suspension::Suspension>,
+    #[serde(default)]
+    closed_forms: BTreeSet<String>,
     #[serde(default)]
     authority: Value,
     #[serde(default)]
@@ -296,6 +326,7 @@ impl Run {
         let mut actions = vec!["get", "result"];
         use Status::*;
         match self.status {
+            Suspended => actions.extend(["pause", "cancel"]),
             Queued | Running => actions.extend(["wait", "pause", "cancel"]),
             Pausing => actions.extend(["wait", "cancel"]),
             Paused => actions.extend(["resume", "cancel"]),
@@ -305,6 +336,12 @@ impl Run {
             }
             _ => {}
         }
+        if !actions.contains(&"resume")
+            && self.can_answer()
+            && self.waits.iter().any(|w| w.pending() && !w.approval())
+        {
+            actions.push("resume");
+        }
         let mut work = self
             .launches
             .iter()
@@ -313,7 +350,7 @@ impl Run {
         work.extend(
             self.kinds
                 .iter()
-                .filter(|(_, kind)| matches!(kind.as_str(), "code" | "tool"))
+                .filter(|(_, kind)| matches!(kind.as_str(), "input" | "code" | "tool"))
                 .map(|(id, _)| id.as_str()),
         );
         let completed = work
@@ -326,14 +363,20 @@ impl Run {
                         && self.ids.iter().take(self.outputs.len()).any(|s| s == id))
             })
             .count();
+        let stop_reason = self.error.as_deref().or(match self.status {
+            Declined => Some("declined"),
+            Cancelled => Some("cancelled_by_request"),
+            _ => None,
+        });
         json!({"kind":"run","runId":row.id,"workflowId":row.workflow_id,"revision":self.revision,
                "title":self.title,"status":self.status,"sequence":row.version,
                "stepId":if self.status.terminal(){None}else{self.current()},
                "errorStepPath":self.failure_path(),
-               "stopReason":self.error.as_deref().or((self.status==Cancelled).then_some("cancelled_by_request")),
+               "stopReason":stop_reason,
                "pauseRequested":!self.cancel_requested && (self.status==Pausing || self.reconcile_to==Some(Pausing)||self.blocked_from==Some(Pausing)),
                "completed":if work.is_empty(){self.outputs.len()}else{completed},
                "total":if work.is_empty(){self.ids.len()}else{work.len()},
+               "suspensions":self.wait_views(),
                "parallel":self.block_view(),"activeStepIds":self.active_ids(),
                "error":self.error,"cancelRequested":self.cancel_requested || self.status==Cancelling || self.reconcile_to==Some(Cancelling),
                "availableActions":actions})
@@ -341,7 +384,7 @@ impl Run {
     fn control(&mut self, name: &str, reason: Option<String>) -> Result<()> {
         use Status::*;
         self.status = match (name, self.status) {
-            ("workflow_run_pause", Queued | Running) => {
+            ("workflow_run_pause", Queued | Running | Suspended) => {
                 if self.accepted()
                     || self.error.is_some()
                     || self.branches().is_some_and(|bs| {
@@ -353,6 +396,12 @@ impl Run {
                 } else {
                     Paused
                 }
+            }
+            ("workflow_run_resume", Paused)
+                if self.branches().is_none()
+                    && self.current().is_some_and(|id| self.waiting(id)) =>
+            {
+                Suspended
             }
             ("workflow_run_resume", Paused) => Running,
             ("workflow_run_cancel", s) if !s.terminal() && s != Cancelling => {
@@ -385,6 +434,7 @@ impl Run {
         wf: &str,
         sequence: i64,
     ) -> Result<(Record, Record)> {
+        self.close_inactive_forms();
         let event = record(
             scope,
             "event",
@@ -403,6 +453,7 @@ impl Run {
                 sequence,
                 serde_json::to_string(self)?,
                 self.status.active()
+                    || self.next_expiry().is_some()
                     || self.reconcile_to.is_some()
                     || (!self.blocked_bindings.is_empty() && self.accepted()),
             ),
@@ -537,13 +588,15 @@ impl Plan {
             .collect();
         let authority = if self
             .leaves()
-            .any(|s| matches!(s.op, Op::Tool(_) | Op::Code { .. }))
+            .any(|s| matches!(s.op, Op::Input(_) | Op::Tool(_) | Op::Code { .. }))
         {
             host.program_authority(origin).await?
         } else {
             Value::Null
         };
         Ok(Run {
+            waits: vec![],
+            closed_forms: Default::default(),
             authority,
             programs: Default::default(),
             decisions: Default::default(),

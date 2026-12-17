@@ -1,4 +1,5 @@
 //! Bind registered tools to a live turn or to an admitted workflow run.
+mod workflow_patch;
 use super::MessageProcessor;
 use crate::authorization::{
     ExecutionAuthorizationContext, ResourceAction, RevalidatedExecutionAuthorization,
@@ -62,8 +63,18 @@ fn granted(auth: &ExecutionAuthorizationContext, name: &str) -> bool {
     auth.grants_action(action(name))
         && (name != ARTIFACT_CREATE_TOOL || auth.grants_action(ResourceAction::ArtifactBindThread))
 }
+fn workflow_specs() -> Vec<ConfiguredToolSpec> {
+    let mut tools = specs();
+    if let Some(patch) = pioneer_tools::builtin_tool_specs()
+        .into_iter()
+        .find(|s| s.spec.name == "apply_patch")
+    {
+        tools.push(patch.with_program("filesystem_write",json!({"type":"object","required":["applied","callId"],"properties":{"applied":{"type":"boolean"},"callId":{"type":"string"}}})));
+    }
+    tools
+}
 pub(crate) fn catalog(auth: &ExecutionAuthorizationContext) -> Vec<ProgramTool> {
-    specs()
+    workflow_specs()
         .into_iter()
         .filter(|s| granted(auth, &s.spec.name))
         .filter_map(|s| s.program)
@@ -659,10 +670,13 @@ impl MessageProcessor {
         } = self
             .revalidate_workflow_step(&call.scope, &call.origin, &call.authority, Some(name))
             .await?;
-        let spec = specs()
+        let spec = workflow_specs()
             .into_iter()
             .find(|s| s.program.as_ref() == Some(&call.tool))
             .context("tool_changed")?;
+        if name == "apply_patch" {
+            return self.apply_workflow_patch(&call, turn, &snapshot).await;
+        }
         let handler: Arc<dyn ToolHandler> = match name.as_str() {
             ARTIFACT_READ_TOOL | ARTIFACT_CREATE_TOOL => {
                 if name == ARTIFACT_READ_TOOL {
@@ -764,12 +778,12 @@ mod tests {
 
     #[test]
     fn only_compatible_tools_reach_the_program_catalog() {
-        let tools = specs()
+        let tools = workflow_specs()
             .into_iter()
             .filter_map(|s| s.program)
             .map(|s| s.id)
             .collect::<BTreeSet<_>>();
-        for name in ["artifact_read", "artifact_create"] {
+        for name in ["artifact_read", "artifact_create", "apply_patch"] {
             assert!(tools.contains(name))
         }
         for name in [

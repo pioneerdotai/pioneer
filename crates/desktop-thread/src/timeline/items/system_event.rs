@@ -231,6 +231,8 @@ impl RowPresentation {
                 Some("blocked") => t!("timeline.task.status.blocked"),
                 Some("cancelled") => t!("timeline.task.status.cancelled"),
                 Some("pausing") => t!("timeline.workflow.pausing"),
+                Some("suspended") => t!("timeline.workflow.suspended"),
+                Some("declined") => t!("timeline.workflow.declined"),
                 Some("paused") => t!("timeline.workflow.paused"),
                 Some("cancelling") => t!("timeline.workflow.cancelling"),
                 Some("timed_out") => t!("timeline.workflow.timed_out"),

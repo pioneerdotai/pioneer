@@ -165,8 +165,10 @@ mod tests {
         }
         for status in [
             Status::Paused,
+            Status::Suspended,
             Status::Blocked,
             Status::Cancelled,
+            Status::Declined,
             Status::Failed,
             Status::TimedOut,
             Status::Succeeded,

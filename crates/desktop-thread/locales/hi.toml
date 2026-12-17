@@ -292,6 +292,8 @@
 "timeline.workflow.created" = "बनाया गया"
 "timeline.workflow.archived" = "संग्रहीत"
 "timeline.workflow.pausing" = "रोक रहे हैं"
+"timeline.workflow.suspended" = "जवाब की प्रतीक्षा है"
+"timeline.workflow.declined" = "अस्वीकृत"
 "timeline.workflow.paused" = "रुका हुआ"
 "timeline.workflow.cancelling" = "रद्द कर रहे हैं"
 "timeline.workflow.timed_out" = "समय समाप्त"

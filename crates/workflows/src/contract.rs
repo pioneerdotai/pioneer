@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str) {
     match name {
         "workflow_catalog" => (
-            "Discover roles, tools, mappings and predicates. Use kind=code for Python and Node.js availability, inputs and outputs. Use kind=tools for authorized tool schemas. Use kind=schema for the JSON schema or kind=example with query product, manifest, group-issues or github for a sample graph.",
+            "Discover roles, tools, questions, mappings and predicates. Use kind=code for Python and Node.js availability, inputs and outputs. Use kind=tools for authorized tool schemas. Use kind=schema for the JSON schema or kind=example with query input, product, manifest, group-issues or github for a sample graph.",
             "",
             "kind query ids cursor",
         ),
@@ -44,7 +44,7 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "view afterSequence cursor",
         ),
         "workflow_run_wait" => (
-            "Call once with runId to wait until the run finishes, pauses or becomes blocked. No default timeout. For the next change only, set mode=progress and pass afterSequence. An explicit timeoutMs ends only this wait.",
+            "Call once with runId to wait until the run finishes, suspends for input, pauses or becomes blocked. No default timeout. For the next change only, set mode=progress and pass afterSequence. An explicit timeoutMs ends only this wait.",
             "runId",
             "mode afterSequence timeoutMs",
         ),
@@ -58,7 +58,11 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "runId requestId",
             "",
         ),
-        "workflow_run_resume" => ("Continue a paused workflow run.", "runId requestId", ""),
+        "workflow_run_resume" => (
+            "Resume an operator pause with runId and requestId only. To answer one data question add suspensionId and resumeData matching its schema. Only the user can approve a protected action.",
+            "runId requestId",
+            "suspensionId resumeData",
+        ),
         "workflow_run_cancel" => (
             "Cancel one run and ask Tasks to cancel all its active Tasks. External effects are not rolled back.",
             "runId requestId",
@@ -86,12 +90,12 @@ pub(crate) fn schema(name: &str) -> Value {
                 json!({"type":"integer","minimum":0,"description":"Optional observation window in milliseconds. Omit to keep waiting. Zero returns immediately."})
             }
             "definition" => {
-                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of agent, mapping, tool, Python or Node.js code, parallel and conditional steps. See workflow_catalog."})
+                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of input, agent, mapping, tool, Python or Node.js code, parallel and conditional steps. See workflow_catalog."})
             }
             "definitionRef" => {
                 json!({"type":"object","properties":{"artifactId":{"type":"string"},"versionId":{"type":"string"}},"required":["artifactId","versionId"],"additionalProperties":false})
             }
-            "inputData" => json!({}),
+            "inputData" | "resumeData" => json!({}),
             "start" => {
                 json!({"type":"object","properties":{"inputData":{}},"required":["inputData"],"additionalProperties":false})
             }
@@ -102,7 +106,12 @@ pub(crate) fn schema(name: &str) -> Value {
             _ => json!({"type":"string"}),
         };
     }
-    json!({"type":"object","properties":fields,"required":required.split_whitespace().collect::<Vec<_>>(),"additionalProperties":false})
+    let mut shape = json!({"type":"object","properties":fields,"required":required.split_whitespace().collect::<Vec<_>>(),"additionalProperties":false});
+    if name == "workflow_run_resume" {
+        shape["dependentRequired"] =
+            json!({"suspensionId":["resumeData"],"resumeData":["suspensionId"]});
+    }
+    shape
 }
 
 #[derive(Debug)]
@@ -120,7 +129,8 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
     let args = args.as_object().ok_or_else(|| invalid("expected object"))?;
 
     for (k, v) in args {
-        let accepted = (k == "inputData" && shape["properties"].get(k).is_some())
+        let accepted = (matches!(k.as_str(), "inputData" | "resumeData")
+            && shape["properties"].get(k).is_some())
             || match shape["properties"][k]["type"].as_str() {
                 Some("object") => v.is_object(),
                 Some("integer") => v
@@ -139,6 +149,11 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
         if args.get(key).is_none() {
             return Err(InvalidArguments(format!("missing {key}")));
         }
+    }
+    if name == "workflow_run_resume"
+        && args.contains_key("suspensionId") != args.contains_key("resumeData")
+    {
+        return Err(invalid("provide both suspensionId and resumeData"));
     }
     if name == "workflow_run_wait" {
         match args.get("mode").and_then(Value::as_str) {

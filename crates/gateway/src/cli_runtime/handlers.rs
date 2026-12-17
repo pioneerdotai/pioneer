@@ -2426,6 +2426,53 @@ impl MessageProcessor {
             return;
         }
 
+        if pending.runtime_id == pioneer_protocol::constants::runtime_ids::WORKFLOW {
+            let result = match &*resolution {
+                CLIRuntimeRequestResolution::Answered {
+                    response: Some(data),
+                } => {
+                    self.answer_workflow_question(
+                        &pending,
+                        request_context.principal().principal_id.as_str(),
+                        data,
+                    )
+                    .await
+                }
+                _ => Err(anyhow::anyhow!("invalid_resume_data")),
+            };
+            if let Err(error) = result {
+                self.send_error(
+                    connection_id,
+                    cli_runtime_public_error(
+                        Some(request_id),
+                        INVALID_PARAMS_CODE,
+                        pioneer_workflows::public_failure(&error.to_string()),
+                    ),
+                )
+                .await;
+                return;
+            }
+            // The worker alone publishes the next set or a terminal notification.
+            // This acknowledgement must not echo the answer or remove siblings.
+            self.send_cli_runtime_response(
+                connection_id,
+                request_id,
+                methods::CLI_RUNTIME_REQUEST_RESPOND,
+                &CLIRuntimeRequestRespondResponse {
+                    workspace_id: pending.workspace_id,
+                    runtime_id: pending.runtime_id,
+                    request_id: pending.request_id,
+                    thread_id: Some(pending.thread_id),
+                    turn_id: pending.turn_id,
+                    item_id: pending.native_item_id,
+                    status: protocol_status_from_stored_status(pending.status),
+                    resolution: CLIRuntimeRequestResolution::Answered { response: None },
+                },
+            )
+            .await;
+            return;
+        }
+
         let (interaction_budget, current_permission_profile) =
             if let Some(turn_id) = pending.turn_id.as_deref() {
                 let Some(binding) = pending.authorization_binding.as_ref() else {
@@ -11401,6 +11448,9 @@ impl MessageProcessor {
                 .last()
                 .map(|request| (request.created_at, request.request_id.clone()));
             for request in pending_requests {
+                if request.runtime_id == pioneer_protocol::constants::runtime_ids::WORKFLOW {
+                    continue;
+                }
                 if let Err(error) = self
                     .expire_cli_runtime_pending_request_for_terminal_cleanup(&request)
                     .await
@@ -11457,6 +11507,10 @@ impl MessageProcessor {
                 .last()
                 .map(|request| (request.created_at, request.request_id.clone()));
             for request in pending_requests {
+                // Workflow authority is revalidated against the run after its turn ends.
+                if request.runtime_id == pioneer_protocol::constants::runtime_ids::WORKFLOW {
+                    continue;
+                }
                 let (Some(turn_id), Some(binding)) = (
                     request.turn_id.as_deref(),
                     request.authorization_binding.as_ref(),
@@ -12330,12 +12384,18 @@ impl MessageProcessor {
                     crate::thread::replay::fail_current();
                     return;
                 };
-                let producer = producer.expires_at(
-                    request
-                        .created_at
-                        .timestamp_millis()
-                        .saturating_add(CLI_RUNTIME_HUMAN_RESPONSE_TIMEOUT_MS),
-                );
+                let workflow =
+                    request.runtime_id == pioneer_protocol::constants::runtime_ids::WORKFLOW;
+                let producer = if workflow {
+                    producer
+                } else {
+                    producer.expires_at(
+                        request
+                            .created_at
+                            .timestamp_millis()
+                            .saturating_add(CLI_RUNTIME_HUMAN_RESPONSE_TIMEOUT_MS),
+                    )
+                };
                 let visible_thread_ids = self.pending_request_ancestor_thread_ids(&request).await;
                 if request.thread_id != thread_id
                     && !visible_thread_ids
@@ -12344,8 +12404,9 @@ impl MessageProcessor {
                 {
                     continue;
                 }
-                if now_unix_ms.saturating_sub(request.created_at.timestamp_millis())
-                    >= CLI_RUNTIME_HUMAN_RESPONSE_TIMEOUT_MS
+                if !workflow
+                    && now_unix_ms.saturating_sub(request.created_at.timestamp_millis())
+                        >= CLI_RUNTIME_HUMAN_RESPONSE_TIMEOUT_MS
                 {
                     // The existing runtime timeout/recovery sweep owns expiry.
                     continue;

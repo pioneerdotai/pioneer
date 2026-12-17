@@ -16,6 +16,7 @@ Read `workflow_run_get` with `view=steps`. Use the run's pinned revision to insp
 - For `code_execution_failed`, check the selected image, imports and JSON return value. For `sandbox_start_failed` or `sandbox_cleanup_failed`, check Gateway runtime setup and VM state before attempting another run.
 - For `missing-secret` or `dynamic-secret`, review the referenced names with the Secrets guide. A skipped branch needs no credential. If a call fails with `secret_unavailable`, check the exact destination, method, path and header as well as the name.
 - A `skipped` branch has no output. Inspect `skippedStepIds` on the conditional block. An empty join is a successful result.
+- A step with `resolution` set to `declined` records a user decision. Other open questions can still be answered. If a different branch fails, check `errorStepPath` for that failure. Otherwise the run ends as `declined` with no error.
 - A failed branch stops new dispatches. Accepted Tasks can still finish. Read individual results by `stepPath`. The next step requires every branch to succeed. Never relaunch a branch to fill in a missing result.
 - For a pending pause or cancellation, observe the same run until its status changes. A paused run can resume from its checkpoint. A cancelled or failed run requires a separate launch to run again.
 - For `outcome_unknown` or `cancellation_unconfirmed`, an underlying Task may still be executing. Recheck that run before considering any further action. Never repeat a side effect to discover whether it happened.

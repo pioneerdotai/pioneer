@@ -290,6 +290,8 @@
 "timeline.workflow.created" = "Создан"
 "timeline.workflow.archived" = "В архиве"
 "timeline.workflow.pausing" = "Приостанавливается"
+"timeline.workflow.suspended" = "Ожидает ответа"
+"timeline.workflow.declined" = "Отклонено"
 "timeline.workflow.paused" = "На паузе"
 "timeline.workflow.cancelling" = "Отменяется"
 "timeline.workflow.timed_out" = "Время истекло"

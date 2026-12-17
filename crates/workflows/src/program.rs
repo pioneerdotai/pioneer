@@ -4,6 +4,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+pub(super) fn call_id(run: &str, step: &str) -> String {
+    format!("workflow-{}", hash(&[run, step]))
+}
 pub struct Invocation {
     pub scope: Scope,
     pub origin: Origin,
@@ -13,8 +16,19 @@ pub struct Invocation {
     pub step: String,
     pub call_id: String,
     pub tool: ProgramTool,
+    approval: Option<String>,
     pub arguments: Value,
     pub cancellation: CancellationToken,
+}
+
+impl Invocation {
+    pub fn approved(&self) -> bool {
+        let Some(proof) = &self.approval else {
+            return false;
+        };
+        let action = json!({"runId":self.run_id,"revision":self.revision,"stepPath":self.step,"toolId":self.tool.id,"version":self.tool.version,"arguments":self.arguments});
+        *proof == hash(&[&action.to_string()])
+    }
 }
 
 pub(super) fn uses_tools(nodes: &Value) -> bool {
@@ -107,6 +121,7 @@ pub(super) fn report(out: &mut Value, analysis: Value) {
 
 #[derive(Clone)]
 struct CallContext {
+    approval: Option<String>,
     host: Arc<dyn Host>,
     scope: Scope,
     origin: Origin,
@@ -131,7 +146,7 @@ impl std::error::Error for CallFailure {}
 
 impl CallContext {
     async fn call(&self, tool: ProgramTool, arguments: Value) -> Result<Value> {
-        let call_id = uuid::Uuid::new_v4().to_string();
+        let call_id = call_id(&self.run_id, &self.step);
         let tool_id = tool.id.clone();
         let fail = |reason| CallFailure {
             id: call_id.clone(),
@@ -146,6 +161,7 @@ impl CallContext {
         let result = self
             .host
             .invoke(Invocation {
+                approval: self.approval.clone(),
                 scope: self.scope.clone(),
                 authority: self.authority.clone(),
                 origin: self.origin.clone(),
@@ -165,6 +181,9 @@ impl CallContext {
                     Some(ToolError::InvalidArguments(_)) => "invalid_tool_arguments",
                     _ => match err.to_string().as_str() {
                         "tool_changed" => "tool_changed",
+                        "base_changed" => "base_changed",
+                        "patch_failed" => "patch_failed",
+                        "outcome_unknown" => "outcome_unknown",
                         "access_denied" | "binding_changed" => "access_denied",
                         _ => "tool_failed",
                     },
@@ -182,13 +201,13 @@ type JobKey = (String, String);
 pub(super) struct Job {
     cancel: CancellationToken,
     handle: tokio::task::JoinHandle<()>,
-    sandbox: bool,
+    drain_on_cancel: bool,
     result: Arc<OnceLock<Result<Value>>>,
 }
 impl Drop for Job {
     fn drop(&mut self) {
         self.cancel.cancel();
-        if !self.sandbox {
+        if !self.drain_on_cancel {
             self.handle.abort();
         }
     }
@@ -214,9 +233,11 @@ impl Jobs {
         run: &Run,
         step: &graph::Step,
         input: Value,
+        approval: Option<String>,
     ) {
         let cancel = CancellationToken::new();
         let ctx = CallContext {
+            approval,
             host,
             scope: scope.clone(),
             origin: run.origin.clone(),
@@ -247,7 +268,8 @@ impl Jobs {
         };
         let result = Arc::new(OnceLock::new());
         let done = Finished(self.ready.clone(), result.clone());
-        let sandbox = code.is_some();
+        let drain_on_cancel =
+            code.is_some() || direct.as_ref().is_some_and(|t| t.id == "apply_patch");
         let handle = tokio::spawn(async move {
             let outcome = async {
                 if let Some(t) = direct {
@@ -286,7 +308,7 @@ impl Jobs {
             (row.id.clone(), step.id.clone()),
             Job {
                 handle,
-                sandbox,
+                drain_on_cancel,
                 cancel,
                 result,
             },
@@ -307,7 +329,7 @@ impl Jobs {
         };
         if cancel {
             job.cancel.cancel();
-            if !job.sandbox {
+            if !job.drain_on_cancel {
                 job.handle.abort();
             }
         }

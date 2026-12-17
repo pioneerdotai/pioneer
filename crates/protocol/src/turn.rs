@@ -5663,10 +5663,10 @@ pub fn system_event_lifecycle_status(
         Some("workflow_created") => Some(Completed),
         Some("workflow_run") => Some(match details?.get("status")?.as_str()? {
             "queued" | "running" | "pausing" | "cancelling" => Running,
-            "paused" | "blocked" => Blocked,
+            "paused" | "suspended" | "blocked" => Blocked,
             "succeeded" => Completed,
             "failed" | "timed_out" => Failed,
-            "cancelled" => Cancelled,
+            "cancelled" | "declined" => Cancelled,
             _ => return None,
         }),
         _ => context_compaction_status(code, details),
@@ -6691,6 +6691,22 @@ mod tests {
             "max_wall_clock_ms_per_window"
         );
         assert_eq!(blocked_json["checkpoint_id"], "chk_3");
+    }
+
+    #[test]
+    fn workflow_decisions_have_a_distinct_lifecycle_from_failures() {
+        use crate::TurnWorkItemStatus::{Blocked, Cancelled, Failed};
+        for (status, expected) in [
+            ("suspended", Blocked),
+            ("declined", Cancelled),
+            ("failed", Failed),
+        ] {
+            let details = serde_json::json!({"status":status});
+            assert_eq!(
+                super::system_event_lifecycle_status(Some("workflow_run"), Some(&details)),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

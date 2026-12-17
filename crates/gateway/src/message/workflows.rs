@@ -1,9 +1,196 @@
 use super::{MessageProcessor, now_timestamp_secs};
+use anyhow::{Context, ensure};
 use pioneer_crud::CanonicalTurnEventPayload as Event;
+use pioneer_crud::{CliRuntimePendingRequestStatus, WorkflowScope};
+use pioneer_protocol::{
+    CLIRuntimePendingRequest, CLIRuntimeRequestKind, CLIRuntimeRequestResolution,
+    constants::runtime_ids::WORKFLOW,
+};
 use pioneer_protocol::{
     ItemCompletedNotification, ItemUpdatedNotification, SystemEventLevel, TurnItem,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
+
+impl MessageProcessor {
+    // The run snapshot is authoritative. The pending row is a replayable
+    // projection shared by the timeline, ancestor threads and both clients.
+    pub(crate) async fn publish_workflow_questions(
+        &self,
+        origin: &pioneer_workflows::Origin,
+        scope: &WorkflowScope,
+        run_id: &str,
+        authority: &Value,
+        form: pioneer_workflows::Questionnaire,
+    ) -> anyhow::Result<()> {
+        let Some(turn) = origin.turn.as_deref() else {
+            return Ok(());
+        };
+        let now = chrono::Utc::now().fixed_offset();
+        let previous = self
+            .crud_store
+            .get_cli_runtime_pending_request(&form.request_id)
+            .await?;
+        if let Some(old) = &previous {
+            ensure!(
+                old.runtime_id == WORKFLOW
+                    && old.workspace_id == scope.workspace
+                    && old.thread_id == origin.thread
+                    && old.turn_id.as_deref() == Some(turn)
+                    && old.native_turn_id.as_deref() == Some(run_id),
+                "binding_changed"
+            );
+        }
+        if form.questions.is_empty() {
+            let Some(mut record) = previous else {
+                return Ok(());
+            };
+            let resolution = CLIRuntimeRequestResolution::Answered { response: None };
+            if record.status == CliRuntimePendingRequestStatus::Pending {
+                record = self
+                    .crud_store
+                    .resolve_cli_runtime_pending_request(
+                        pioneer_crud::ResolveCliRuntimePendingRequest {
+                            request_id: form.request_id,
+                            status: CliRuntimePendingRequestStatus::Resolved,
+                            response_json: Some(serde_json::to_string(&resolution)?),
+                            updated_at: now,
+                            resolved_at: now,
+                        },
+                    )
+                    .await?
+                    .context("missing workflow request")?;
+            }
+            self.emit_cli_runtime_request_resolved(record, resolution)
+                .await;
+            return Ok(());
+        }
+        let context = crate::authorization::ExecutionAuthorizationContext::from_persisted_json(
+            authority.as_str().context("missing authority")?,
+        )?;
+        ensure!(
+            context.root_thread_id() == scope.root
+                && context.workspace_id() == scope.workspace
+                && context.initiating_principal_id().as_str() == scope.owner,
+            "binding_changed"
+        );
+        self.revalidate_post_turn_execution_authorization(
+            &scope.workspace,
+            &origin.thread,
+            turn,
+            Some(&scope.owner),
+            crate::authorization::ResourceAction::AgentRequestObserve,
+        )
+        .await?;
+        // Unrelated progress in another branch must not restart editing,
+        // reset a validation error or clear an in-flight response.
+        if let Some(old) = previous.as_ref()
+            && old.status == CliRuntimePendingRequestStatus::Pending
+            && let Ok(payload) = serde_json::from_str::<CLIRuntimePendingRequest>(&old.payload_json)
+            && payload.payload.as_ref().is_some_and(|data| {
+                data["sequence"]
+                    .as_i64()
+                    .is_some_and(|seq| seq < form.sequence)
+                    && data["questions"].as_array() == Some(&form.questions)
+            })
+        {
+            return Ok(());
+        }
+        let binding = pioneer_crud::CliRuntimeRequestAuthorizationBinding {
+            initiating_principal_id: scope.owner.clone(),
+            initiating_session_id: context.initiating_session_id().to_string(),
+            initiating_session_generation: 0,
+            authorization_context_fingerprint: context.authorization_fingerprint()?,
+        };
+        let payload = CLIRuntimePendingRequest {
+            kind: CLIRuntimeRequestKind::UserInput,
+            title: Some("Workflow".into()),
+            message: None,
+            native_request_id: Some(form.request_id.clone()),
+            payload: Some(
+                json!({"runId":run_id,"sequence":form.sequence,"questions":form.questions}),
+            ),
+        };
+        let producer = self
+            .pending_delivery_order
+            .opened(&form.request_id)
+            .context("workflow delivery unavailable")?;
+        let request = pioneer_crud::NewCliRuntimePendingRequest {
+            request_id: form.request_id,
+            runtime_id: WORKFLOW.into(),
+            runtime_kind: "workflow".into(),
+            workspace_id: scope.workspace.clone(),
+            thread_id: origin.thread.clone(),
+            turn_id: Some(turn.into()),
+            native_thread_id: Some(scope.root.clone()),
+            native_turn_id: Some(run_id.into()),
+            native_item_id: None,
+            request_kind: "workflow_questionnaire".into(),
+            payload_json: serde_json::to_string(&payload)?,
+            created_at: now,
+            updated_at: now,
+        };
+        let record = self
+            .crud_store
+            .open_cli_runtime_pending_request_with_authorization(
+                request,
+                binding,
+                context
+                    .human_interaction_budget()
+                    .max_pending_requests_per_execution,
+            )
+            .await?;
+        producer
+            .run(self.emit_cli_runtime_request_opened(record))
+            .await;
+        Ok(())
+    }
+
+    pub(super) async fn answer_workflow_question(
+        &self,
+        pending: &pioneer_crud::CliRuntimePendingRequestRecord,
+        principal: &str,
+        response: &Value,
+    ) -> anyhow::Result<()> {
+        let binding = pending
+            .authorization_binding
+            .as_ref()
+            .context("access_denied")?;
+        let turn = pending.turn_id.as_deref().context("access_denied")?;
+        ensure!(
+            pending.request_kind == "workflow_questionnaire"
+                && binding.initiating_principal_id == principal,
+            "access_denied"
+        );
+        let context = self.load_turn_execution_authorization_context(turn).await?;
+        ensure!(
+            context.authorization_fingerprint()? == binding.authorization_context_fingerprint,
+            "access_denied"
+        );
+        self.revalidate_post_turn_execution_authorization(
+            &pending.workspace_id,
+            &pending.thread_id,
+            turn,
+            Some(principal),
+            crate::authorization::ResourceAction::AgentRequestRespond,
+        )
+        .await?;
+        let scope = WorkflowScope {
+            workspace: pending.workspace_id.clone(),
+            root: context.root_thread_id().to_owned(),
+            owner: principal.to_owned(),
+        };
+        pioneer_workflows::respond_to_questionnaire(
+            &self.crud_store,
+            &scope,
+            pending.native_turn_id.as_deref().context("access_denied")?,
+            &pending.thread_id,
+            turn,
+            &pending.request_id,
+            response,
+        )
+        .await
+    }
+}
 
 impl MessageProcessor {
     pub(crate) async fn validate_workflow_schedule(

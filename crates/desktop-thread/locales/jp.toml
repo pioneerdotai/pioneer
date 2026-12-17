@@ -292,6 +292,8 @@
 "timeline.workflow.created" = "作成済み"
 "timeline.workflow.archived" = "アーカイブ済み"
 "timeline.workflow.pausing" = "一時停止中"
+"timeline.workflow.suspended" = "回答待ち"
+"timeline.workflow.declined" = "却下済み"
 "timeline.workflow.paused" = "一時停止済み"
 "timeline.workflow.cancelling" = "キャンセル中"
 "timeline.workflow.timed_out" = "タイムアウト"

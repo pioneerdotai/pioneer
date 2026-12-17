@@ -292,6 +292,8 @@
 "timeline.workflow.created" = "Créé"
 "timeline.workflow.archived" = "Archivé"
 "timeline.workflow.pausing" = "Mise en pause"
+"timeline.workflow.suspended" = "En attente d’une réponse"
+"timeline.workflow.declined" = "Refusé"
 "timeline.workflow.paused" = "En pause"
 "timeline.workflow.cancelling" = "Annulation en cours"
 "timeline.workflow.timed_out" = "Délai dépassé"

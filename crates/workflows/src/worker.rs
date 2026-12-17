@@ -30,6 +30,7 @@ impl Worker {
         let mut own = db.work_signal(WORKFLOW_SIGNAL).subscribe();
         let mut tasks = db.work_signal("tasks.lifecycle").subscribe();
         loop {
+            let mut deadline = None;
             let result: Result<()> = async {
                 own.begin_pass(&db).await?;
                 tasks.begin_pass(&db).await?;
@@ -46,7 +47,7 @@ impl Worker {
                     for row in batch {
                         after = row.id.clone();
                         if self
-                            .process_with_plans(row, &plans, &mut active)
+                            .process_with_plans(row, &plans, &mut active, &mut deadline)
                             .await
                             .is_err()
                         {
@@ -70,7 +71,17 @@ impl Worker {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
-            tokio::select! {_=own.changed()=>{},_=tasks.changed()=>{},_=self.jobs.ready.notified()=>{}}
+            let expiry = async {
+                if let Some(at) = deadline {
+                    tokio::time::sleep(Duration::from_millis(
+                        at.saturating_sub(execution::now_ms()),
+                    ))
+                    .await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {_=own.changed()=>{},_=tasks.changed()=>{},_=self.jobs.ready.notified()=>{},_=expiry=>{}}
         }
     }
 
@@ -89,7 +100,7 @@ impl Worker {
     }
     #[cfg(test)]
     pub(crate) async fn process(&self, row: Record) -> Result<()> {
-        self.process_with_plans(row, &Plans::new(), &mut Plans::new())
+        self.process_with_plans(row, &Plans::new(), &mut Plans::new(), &mut None)
             .await
     }
     async fn process_with_plans(
@@ -97,6 +108,7 @@ impl Worker {
         row: Record,
         previous: &Plans,
         active: &mut Plans,
+        deadline: &mut Option<u64>,
     ) -> Result<()> {
         let scope = Scope::of(&row);
         if row.kind == "workflow" {
@@ -104,8 +116,26 @@ impl Worker {
         }
         ensure!(row.kind == "run", "invalid work record");
         let mut run: Run = serde_json::from_str(&row.body)?;
+        if let Some(at) = run.next_expiry() {
+            if run.expire(execution::now_ms()) {
+                self.save(&scope, &row, &mut run).await?;
+                return Ok(());
+            }
+            *deadline = Some(deadline.map_or(at, |t| t.min(at)));
+        }
         let mut retry_card = false;
         if row.pending_card {
+            // Acknowledge the entire projection only after both publications.
+            for form in run.forms(row.version) {
+                if self
+                    .host
+                    .publish_questions(&run.origin, &scope, &row.id, &run.authority, form)
+                    .await
+                    .is_err()
+                {
+                    retry_card = true;
+                }
+            }
             // A combined create+start is one commit. Preserve its presentation
             // order even though run IDs sort before definition IDs.
             if row.version == 1
@@ -127,12 +157,17 @@ impl Worker {
                 .await
                 .is_ok()
             {
-                self.store.workflow_card_published(&row).await?;
+                if !retry_card {
+                    self.store.workflow_card_published(&row).await?;
+                }
             } else {
                 retry_card = true
             }
         }
-        if row.active {
+        if !retry_card {
+            run.closed_forms.clear();
+        }
+        if row.active && !matches!(run.status, Status::Suspended | Status::Paused) {
             let key = (row.workflow_id.clone(), run.revision);
             let plan = match active.get(&key).or_else(|| previous.get(&key)) {
                 Some(plan) => plan.clone(),
@@ -293,7 +328,24 @@ impl Worker {
                     run.error = None;
                 }
             } else {
-                match done.get().expect("completed call") {
+                let result = done.get().expect("completed call");
+                // After a crash the job no longer exists. Reconcile by the same
+                // durable invocation identity, without resending the mutation.
+                let recovered = if result
+                    .as_ref()
+                    .is_err_and(|e| e.to_string() == "outcome_unknown")
+                    && steps
+                        .iter()
+                        .any(|s| s.id == id && matches!(&s.op,Op::Tool(t) if t.id=="apply_patch"))
+                {
+                    self.host
+                        .applied_patch(&run.origin, &program::call_id(&row.id, &id))
+                        .await?
+                        .map(Ok)
+                } else {
+                    None
+                };
+                match recovered.as_ref().unwrap_or(result) {
                     Ok(data) if run.branches().is_some() => {
                         run.partial.insert(id.clone(), data.clone());
                         run.transition_at(&id, Status::Succeeded, None)
@@ -351,6 +403,7 @@ impl Worker {
         }
         if run.branches().is_some() {
             let draining = run.accepted();
+            let failure = run.first_failure().map(|(_, code)| code.to_owned());
             if run.cancelling() {
                 if draining {
                     return Ok(());
@@ -358,12 +411,36 @@ impl Worker {
                 run.transition(Status::Cancelled, Some("cancelled_by_request"));
                 run.status = Status::Cancelled;
                 run.error = None;
-            } else if let Some((_, code)) = run.first_failure() {
+            } else if run.status != Status::Pausing
+                && let Some(next) = steps.iter().find(|s| run.answered(&s.id))
+            {
+                return self.admit(scope, row, run, plan, next).await;
+            } else if failure.is_some() || run.has_declined_branch() {
+                // Finish outstanding decisions independently. A real sibling
+                // failure takes precedence over a user decline at the join.
+                if !draining
+                    && run
+                        .waits
+                        .iter()
+                        .any(|w| w.pending() || run.answered(&w.step))
+                {
+                    run.status = if run.status == Status::Pausing {
+                        Status::Paused
+                    } else {
+                        Status::Suspended
+                    };
+                    self.save(scope, row, run).await?;
+                    return Ok(());
+                }
                 if draining {
                     return Ok(());
                 }
-                let code = code.to_owned();
-                fail(run, Status::Failed, &code);
+                if let Some(code) = failure {
+                    fail(run, Status::Failed, &code);
+                } else {
+                    run.transition(Status::Declined, None);
+                    run.status = Status::Declined;
+                }
             } else if steps
                 .iter()
                 .all(|s| run.success(&s.id) || run.skipped(&s.id))
@@ -399,6 +476,7 @@ impl Worker {
             } else if let Some(next) = steps.iter().find(|s| {
                 !run.skipped(&s.id)
                     && !run.finished(&s.id)
+                    && !run.waiting(&s.id)
                     && !run.programs.contains(&s.id)
                     && !run.bindings.contains_key(&s.id)
             }) {
@@ -431,13 +509,18 @@ impl Worker {
                     self.save(scope, row, run).await?;
                     return Ok(());
                 }
-                return self.admit(scope, row, run, next).await;
+                return self.admit(scope, row, run, plan, next).await;
+            } else if !draining && run.waits.iter().any(|w| w.pending()) {
+                run.status = Status::Suspended;
             } else {
                 return Ok(());
             }
             self.save(scope, row, run).await?;
+        } else if run.waiting(&stage.id) {
+            run.status = Status::Suspended;
+            self.save(scope, row, run).await?;
         } else if !run.accepted() {
-            self.admit(scope, row, run, stage).await?;
+            self.admit(scope, row, run, plan, stage).await?;
         }
         Ok(())
     }
@@ -588,9 +671,57 @@ impl Worker {
         Ok(true)
     }
 
-    async fn admit(&self, scope: &Scope, row: &Record, run: &mut Run, step: &Step) -> Result<()> {
+    async fn start_program(
+        &self,
+        scope: &Scope,
+        row: &Record,
+        run: &mut Run,
+        step: &Step,
+        input: Value,
+        approval: Option<String>,
+    ) -> Result<()> {
+        let id = &step.id;
+        run.status = Status::Running;
+        run.changed_step = Some(id.clone());
+        run.programs.insert(id.clone());
+        let mut metadata = match &step.op {
+            Op::Code {
+                language, source, ..
+            } => {
+                json!({"revision":run.revision,"runtime":"microsandbox","language":language,"sourceSha256":hex::encode(Sha256::digest(source.as_bytes()))})
+            }
+            Op::Tool(spec) => {
+                json!({"revision":run.revision,"toolId":spec.id,"version":spec.version,"effect":spec.effect,"callId":program::call_id(&row.id,id)})
+            }
+            _ => unreachable!(),
+        };
+        if let Some(digest) = &approval {
+            metadata["approvedActionHash"] = json!(digest);
+        }
+        run.executions
+            .get_mut(id)
+            .context("missing execution")?
+            .program = Some(metadata);
+        // The claim precedes any external effect. Losing the process after
+        // this commit is an unknown outcome, never permission to replay.
+        if self.save(scope, row, run).await? {
+            self.jobs
+                .start(self.host.clone(), scope, row, run, step, input, approval);
+        }
+        Ok(())
+    }
+
+    async fn admit(
+        &self,
+        scope: &Scope,
+        row: &Record,
+        run: &mut Run,
+        plan: &Plan,
+        step: &Step,
+    ) -> Result<()> {
         ensure!(
-            matches!(run.status, Status::Running | Status::Queued) && run.error.is_none(),
+            matches!(run.status, Status::Running | Status::Queued)
+                && (run.error.is_none() || run.answered(&step.id)),
             "closed admission"
         );
         if let Some(local) = &step.local
@@ -626,33 +757,97 @@ impl Worker {
             self.save(scope, row, run).await?;
             return Ok(());
         }
+        if matches!(step.op, Op::Input(_)) || step.approval.is_some() {
+            use suspension::{Prompt, Reply};
+            let mut value = value.clone();
+            let reply = run.take_reply(id);
+            if matches!(reply, Some(Reply::Decline)) {
+                run.transition_at(id, Status::Declined, None);
+                if run.branches().is_none() {
+                    run.status = Status::Declined;
+                }
+                self.save(scope, row, run).await?;
+                return Ok(());
+            }
+            let action = if let Op::Tool(tool) = &step.op {
+                if tool.id == "apply_patch" {
+                    let Some(patch) = value["patch"].as_str() else {
+                        run.reject(id, Status::Failed, "invalid_patch");
+                        self.save(scope, row, run).await?;
+                        return Ok(());
+                    };
+                    match self
+                        .host
+                        .pin_patch(scope, &run.origin, &run.authority, patch)
+                        .await
+                    {
+                        Ok(pinned) => value["patch"] = json!(pinned),
+                        Err(e) => {
+                            let code = match e.to_string().as_str() {
+                                "invalid_patch" => "invalid_patch",
+                                "base_changed" => "base_changed",
+                                _ => "access_denied",
+                            };
+                            run.reject(id, Status::Failed, code);
+                            self.save(scope, row, run).await?;
+                            return Ok(());
+                        }
+                    }
+                }
+                Some(
+                    json!({"runId":row.id,"revision":run.revision,"stepPath":id,"toolId":tool.id,"version":tool.version,"arguments":value}),
+                )
+            } else {
+                None
+            };
+            match reply {
+                None => {
+                    let prompt = match &step.op {
+                        Op::Input(p) => p.clone(),
+                        _ => {
+                            Prompt::for_action(step.approval.as_ref().context("missing approval")?)
+                        }
+                    };
+                    run.suspend(id, prompt, action);
+                }
+
+                Some(Reply::Data(data)) if action.is_none() => {
+                    if run.branches().is_some() {
+                        run.partial.insert(id.clone(), data);
+                        run.transition_at(id, Status::Succeeded, None);
+                    } else {
+                        complete(run, plan, data)
+                    }
+                }
+                Some(Reply::Approve(digest))
+                    if action
+                        .as_ref()
+                        .is_some_and(|a| hash(&[&a.to_string()]) == digest) =>
+                {
+                    run.transition_at(id, Status::Running, None);
+                    return self
+                        .start_program(scope, row, run, step, value, Some(digest))
+                        .await;
+                }
+                _ => run.reject(
+                    id,
+                    Status::Failed,
+                    if action
+                        .as_ref()
+                        .is_some_and(|a| a["toolId"] == "apply_patch")
+                    {
+                        "base_changed"
+                    } else {
+                        "action_changed"
+                    },
+                ),
+            }
+            self.save(scope, row, run).await?;
+            return Ok(());
+        }
         if matches!(step.op, Op::Tool(_) | Op::Code { .. }) {
             let input = value.clone();
-            run.status = Status::Running;
-            run.changed_step = Some(id.clone());
-            run.programs.insert(id.clone());
-            let metadata = match &step.op {
-                Op::Code {
-                    language, source, ..
-                } => {
-                    json!({"revision":run.revision,"runtime":"microsandbox","language":language,"sourceSha256":hex::encode(Sha256::digest(source.as_bytes()))})
-                }
-                Op::Tool(spec) => {
-                    json!({"revision":run.revision,"toolId":spec.id,"version":spec.version,"effect":spec.effect})
-                }
-                _ => unreachable!(),
-            };
-            run.executions
-                .get_mut(id)
-                .context("missing execution")?
-                .program = Some(metadata);
-            // The claim precedes any external effect. Losing the process after
-            // this commit is an unknown outcome, never permission to replay.
-            if self.save(scope, row, run).await? {
-                self.jobs
-                    .start(self.host.clone(), scope, row, run, step, input);
-            }
-            return Ok(());
+            return self.start_program(scope, row, run, step, input, None).await;
         }
         let prompt = match value
             .as_object()
@@ -729,7 +924,7 @@ impl Run {
             || self.status == Status::Cancelling
             || self.reconcile_to == Some(Status::Cancelling)
     }
-    fn reject(&mut self, id: &str, status: Status, code: &str) {
+    pub(super) fn reject(&mut self, id: &str, status: Status, code: &str) {
         if self.branches().is_none() {
             fail(self, status, code);
             return;

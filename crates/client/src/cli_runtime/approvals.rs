@@ -85,6 +85,17 @@ pub struct PendingRequest {
 }
 
 impl PendingRequest {
+    pub fn workflow_form(&self) -> Option<&JsonValue> {
+        if let (
+            PendingRequestOrigin::CLIRuntime { runtime_id },
+            PendingRequestPayload::CLIRuntime { request },
+        ) = (&self.origin, &self.payload)
+            && runtime_id == pioneer_protocol::constants::runtime_ids::WORKFLOW
+        {
+            return request.payload.as_ref();
+        }
+        None
+    }
     pub fn from_cli_runtime_opened_notification(
         notification: CLIRuntimeRequestOpenedNotification,
     ) -> Self {
@@ -616,6 +627,12 @@ impl PendingRequestRegistry {
                     if existing.workspace_id != request.workspace_id {
                         return false;
                     }
+                    if let (Some(prev), Some(next)) =
+                        (existing.workflow_form(), request.workflow_form())
+                        && prev["sequence"].as_i64() > next["sequence"].as_i64()
+                    {
+                        return false;
+                    }
                     let changed = existing != &request;
                     if changed {
                         self.generation = self
@@ -659,6 +676,7 @@ impl PendingRequestRegistry {
                 request.workspace_id == workspace_id
                     && request.thread_id.as_deref() == Some(thread_id.as_str())
                     && request.turn_id.as_deref() == Some(turn_id.as_str())
+                    && request.workflow_form().is_none()
             }),
             PendingRequestsReduction::ThreadClosed {
                 workspace_id,
@@ -1620,6 +1638,60 @@ mod tests {
                 .pending_for_scope(Some("ws"), Some("other_thread"))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn workflow_questions_replace_the_same_card_and_survive_origin_turn_cleanup() {
+        let mut state = PendingRequestState::default();
+        let mut opened = user_input_request_opened(
+            "workflow:card",
+            "ws",
+            pioneer_protocol::constants::runtime_ids::WORKFLOW,
+            Some("leaf"),
+            Some("turn"),
+        );
+        opened.visible_thread_ids = vec!["parent".into(), "root".into()];
+        let request = |seq: u64, ids: &[&str]| {
+            let mut event = opened.clone();
+            event.request.payload = Some(
+                serde_json::json!({"sequence":seq,"questions":ids.iter().map(|id|serde_json::json!({"id":id})).collect::<Vec<_>>()}),
+            );
+            PendingRequestsReduction::Opened(PendingRequest::from_cli_runtime_opened_notification(
+                event,
+            ))
+        };
+        assert!(state.apply(request(1, &["first"])));
+        assert!(state.apply(request(2, &["first", "second"])));
+        assert!(!state.apply(request(1, &["first"])));
+        state.apply(reduce_pending_request_terminal_turn_cleanup(
+            "ws".into(),
+            "leaf".into(),
+            "turn".into(),
+        ));
+        for id in ["leaf", "parent", "root"] {
+            let pending = state.pending_for_scope(Some("ws"), Some(id));
+            assert_eq!(pending.len(), 1);
+            assert_eq!(
+                pending[0].workflow_form().unwrap()["questions"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+        assert!(state.apply(request(3, &["second"])));
+        assert_eq!(
+            state
+                .request("workflow:card")
+                .unwrap()
+                .workflow_form()
+                .unwrap()["questions"][0]["id"],
+            "second"
+        );
+        assert!(state.apply(PendingRequestsReduction::Resolved {
+            request_id: "workflow:card".into()
+        }));
+        assert!(state.is_empty());
     }
 
     #[test]

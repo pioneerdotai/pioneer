@@ -60,8 +60,14 @@ Give every step a unique ID. Each branch starts with the same JSON value. Add an
 
 ## Follow one run
 
-When the user wants the result, call `workflow_run_wait` once with just `{"runId":"…"}` as soon as you have an active run ID. The default `completion` mode waits through intermediate steps until the run succeeds, fails, times out, is cancelled, pauses or becomes blocked. No preliminary status call or polling loop is needed. On success, read `workflow_run_result` for the full value. For a background launch, return the confirmed run ID and status without waiting.
+When the user wants the result, call `workflow_run_wait` once with just `{"runId":"…"}` as soon as you have an active run ID. The default `completion` mode waits through intermediate steps until the run succeeds, fails, times out, is declined, is cancelled, pauses, waits for user input or becomes blocked. No preliminary status call or polling loop is needed. On success, read `workflow_run_result` for the full value. For a background launch, return the confirmed run ID and status without waiting.
 
 Use `workflow_run_get` for an on-demand status check or `view=steps` for checkpoints and errors. Only when you need to act on intermediate changes, call `workflow_run_wait` with `mode=progress` and `afterSequence` from the last snapshot. Omit `timeoutMs` unless a specific observation window is needed. If `waitTimedOut` is true, the run is still active. Continue observing the same `runId` if needed.
+
+For a decision during execution, use an `input` step. Write the question and its short description in the user's language. Choose `textarea` for an explanation, `input` for one line or an enum for a choice. Put independent questions in parallel branches. Pioneer groups open questions from the same run. Use `secrets_request` for credentials. See [questions and approvals](references/tool-schemas.md#questions-and-approvals).
+
+When the run is `suspended`, inspect `suspensions`. Let the user answer in the existing card. If the user already gave a data answer, send that answer with `workflow_run_resume`, the exact `suspensionId` and schema-valid `resumeData`. Never infer authorization from a data answer. Only the human can approve an action in the card. Use `apply_patch` to request a reviewed change and wait for its result before reporting success.
+
+A `declined` run ended by user decision. Use `workflow_run_get` with `view=steps` to identify the declined request. Report the decision without retrying the action. Check the other branches before summarizing their outcomes.
 
 Use `workflow_run_pause` to hold the next step. Already accepted Tasks can finish. Use `workflow_run_resume` on a paused run. Use `workflow_run_cancel` to cancel all active branches and verify the resulting status. External effects already performed remain in place. Read [Troubleshooting](references/troubleshooting.md) for conflicts, blocked runs, unavailable results and recovery.

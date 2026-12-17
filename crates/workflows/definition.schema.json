@@ -36,10 +36,28 @@
         "inputMapping": { "$ref": "#/$defs/mapping" }
       }
     },
+    "input": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "question"],
+      "properties": {
+        "type": { "const": "input" }, "id": { "$ref": "#/$defs/id" },
+        "question": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "control": { "enum": ["input", "textarea", "select"] },
+        "resumeSchema": { "$ref": "#/$defs/schema", "description": "Schema of the answer and step output. Defaults to a string. An enum supplies choices." },
+        "expiresAt": { "type": "integer", "minimum": 0, "description": "Unix time in milliseconds." }
+      }
+    },
+    "approval": {
+      "type": "object", "additionalProperties": false, "required": ["question"],
+      "properties": {
+        "question": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "expiresAt": { "type": "integer", "minimum": 0, "description": "Unix time in milliseconds." }
+      }
+    },
     "tool": {
       "type": "object", "additionalProperties": false, "required": ["type", "id", "toolId"],
       "properties": {
         "type": { "const": "tool" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "approval": { "$ref": "#/$defs/approval" },
         "toolId": { "$ref": "#/$defs/id", "description": "Use an authorized ID from workflow_catalog. The step input supplies all tool arguments." },
         "inputMapping": { "$ref": "#/$defs/mapping" }
       }
@@ -53,7 +71,7 @@
         "inputMapping": { "$ref": "#/$defs/mapping" }
       }
     },
-    "branch": { "oneOf": [{ "$ref": "#/$defs/agent" }, { "$ref": "#/$defs/tool" }, { "$ref": "#/$defs/code" }] },
+    "branch": { "oneOf": [{ "$ref": "#/$defs/input" }, { "$ref": "#/$defs/agent" }, { "$ref": "#/$defs/tool" }, { "$ref": "#/$defs/code" }] },
     "scalar": { "type": ["string", "number", "boolean", "null"] },
     "operand": {
       "type": "object", "additionalProperties": false, "minProperties": 1, "maxProperties": 1,

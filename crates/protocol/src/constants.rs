@@ -1,4 +1,6 @@
 pub mod runtime_ids {
+    /// Durable workflow questions use the shared human response transport.
+    pub const WORKFLOW: &str = "__workflow__";
     /// Durable runtime discriminator used for native tool permission requests.
     pub const NATIVE_PERMISSION: &str = "__native_permission__";
 }
