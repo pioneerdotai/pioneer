@@ -2207,7 +2207,7 @@ mod tests {
 
     #[test]
     fn every_registered_native_tool_has_the_expected_three_mode_permission_matrix() {
-        let expected_actions = BTreeMap::from([
+        let expected_actions = [
             ("exec_command", PermissionActionKind::ShellCommand),
             ("write_stdin", PermissionActionKind::ShellCommand),
             ("read_file", PermissionActionKind::FileRead),
@@ -2309,7 +2309,7 @@ mod tests {
             ("thread_message_send", PermissionActionKind::AgentAction),
             ("thread_create", PermissionActionKind::AgentAction),
             ("threads_turn_start", PermissionActionKind::AgentAction),
-        ]);
+        ];
 
         let mut registered = crate::builtin_tool_specs()
             .into_iter()
@@ -2329,13 +2329,17 @@ mod tests {
             .map(str::to_owned),
         );
 
-        assert_eq!(registered.len(), 89, "native tool inventory changed");
+        let expected_names = expected_actions
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .collect::<BTreeSet<_>>();
         assert_eq!(
-            registered,
-            expected_actions
-                .keys()
-                .map(|name| (*name).to_owned())
-                .collect::<BTreeSet<_>>(),
+            expected_names.len(),
+            expected_actions.len(),
+            "duplicate tool in the permission matrix"
+        );
+        assert_eq!(
+            registered, expected_names,
             "the permission matrix must be updated atomically with the native tool registry"
         );
 
