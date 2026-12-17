@@ -599,6 +599,7 @@ fn internal_tool_records() -> impl Iterator<Item = AuthorizationCatalogRecord> {
                     let audit = match name {
                         "workflow_create"
                         | "workflow_update"
+                        | "workflow_schedule_set"
                         | "workflow_run_cancel"
                         | "workflow_run_pause"
                         | "workflow_run_resume" => "mutation",

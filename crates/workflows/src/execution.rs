@@ -178,7 +178,15 @@ impl Run {
             "stepPath":path,"skippedStepIds":path.and_then(|id|self.decisions.get(id)),"attemptNo":exec.map(|e|e.attempt_no),"stepStatus":exec.map(|e|e.status),
             "timestamp":now_ms(),"blockId":block,"stepError":exec.and_then(|e|e.error.as_deref()),"completedSteps":self.outputs.len(),"error":self.error,
             "taskAccepted":path.is_some_and(|id|self.bindings.contains_key(id))});
+        if sequence == 1
+            && let Some(trigger) = &self.trigger
+        {
+            event["trigger"] = trigger.clone();
+        }
         if let Some(id) = &changed {
+            if let Some(at) = self.wake_at.get(id) {
+                event["wakeAtMs"] = json!(at);
+            }
             self.record_repetition(id, sequence, &mut event);
         }
         if sequence == 1
@@ -245,6 +253,9 @@ impl Run {
                 "completed":done,"checkpoint":if parent.is_some(){exec.and_then(|e|e.checkpoint)}else{done.then_some((i+1) as i64)},
                 "error":error.map(|code|json!({"code":code,"stepPath":id})),
             });
+            if let Some(at) = self.wake_at.get(id) {
+                item["wakeAtMs"] = json!(at);
+            }
             item["beforeCheckpointId"] = json!(i);
             if done && parent.is_none() {
                 item["checkpointId"] = json!(i + 1);

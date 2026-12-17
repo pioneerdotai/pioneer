@@ -117,7 +117,15 @@
       }
     },
     "branch": { "oneOf": [{ "$ref": "#/$defs/executable" }, { "$ref": "#/$defs/loop" }, { "$ref": "#/$defs/foreach" }] },
-    "executable": { "oneOf": [{ "$ref": "#/$defs/input" }, { "$ref": "#/$defs/agent" }, { "$ref": "#/$defs/tool" }, { "$ref": "#/$defs/code" }, { "$ref": "#/$defs/workflow" }] },
+    "sleep": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "duration"],
+      "properties": { "type": { "const": "sleep" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "duration": { "type": "integer", "minimum": 0, "description": "Milliseconds" } }
+    },
+    "sleepUntil": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "date"],
+      "properties": { "type": { "const": "sleepUntil" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "date": { "type": "string", "format": "date-time" } }
+    },
+    "executable": { "oneOf": [{ "$ref": "#/$defs/sleep" }, { "$ref": "#/$defs/sleepUntil" }, { "$ref": "#/$defs/input" }, { "$ref": "#/$defs/agent" }, { "$ref": "#/$defs/tool" }, { "$ref": "#/$defs/code" }, { "$ref": "#/$defs/workflow" }] },
     "scalar": { "type": ["string", "number", "boolean", "null"] },
     "operand": {
       "type": "object", "additionalProperties": false, "minProperties": 1, "maxProperties": 1,

@@ -30,6 +30,7 @@ pub(super) async fn enforce_app(request: Request<Body>, next: Next) -> Response 
 async fn enforce_policy(request: Request<Body>, next: Next, allow_body: bool) -> Response {
     let is_view_grant_request = request.uri().path().starts_with(VIEW_GRANT_PATH_PREFIX)
         || request.uri().path().starts_with("/webhooks/tasks/")
+        || request.uri().path().starts_with("/webhooks/workflows/")
         || request.uri().path().starts_with("/storage/app-views/");
     let response = if !headers_within_limit(request.headers()) {
         HttpError::bad_request(new_request_id()).into_response()
@@ -172,11 +173,16 @@ mod tests {
                 "/webhooks/tasks/{trigger}/{secret}",
                 post(|| async { StatusCode::ACCEPTED }),
             )
+            .route(
+                "/webhooks/workflows/{trigger}/{secret}",
+                post(|| async { StatusCode::ACCEPTED }),
+            )
             .layer(middleware::from_fn(enforce_webhook));
         let app = ordinary.merge(webhook);
         for (path, expected) in [
             ("/ordinary", StatusCode::BAD_REQUEST),
             ("/webhooks/tasks/opaque/secret", StatusCode::ACCEPTED),
+            ("/webhooks/workflows/opaque/secret", StatusCode::ACCEPTED),
         ] {
             let response = app
                 .clone()

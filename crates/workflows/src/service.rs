@@ -311,7 +311,12 @@ impl WorkflowService {
         self.compile_bundle(scope, raw, args, prior, writes).await
     }
 
-    async fn receipt(&self, scope: &Scope, key: &str, signature: &str) -> Result<Option<Value>> {
+    pub(super) async fn receipt(
+        &self,
+        scope: &Scope,
+        key: &str,
+        signature: &str,
+    ) -> Result<Option<Value>> {
         let Some(row) = self.store.workflow_record(scope, key).await? else {
             return Ok(None);
         };
@@ -345,6 +350,8 @@ impl WorkflowService {
 
     async fn execute(&self, name: &str, args: &Value, scope: Scope) -> Result<Value> {
         match name {
+            "workflow_schedule_list" => return self.schedules(&scope, args).await,
+            "workflow_schedule_set" => return self.set_schedule(&scope, args).await,
             "workflow_catalog" => {
                 let mut out = catalog(args, &*self.host)?;
                 if matches!(args["kind"].as_str(), Some("workflows" | "workflow")) {
@@ -465,6 +472,10 @@ impl WorkflowService {
                 let row = load(&self.store, &scope, id, "workflow").await?;
                 let head: Head = serde_json::from_str(&row.body)?;
                 let mut v = head.view(&row);
+                let summary = triggers::summary(&self.store, &scope, id).await?;
+                if !summary.is_null() {
+                    v["schedules"] = summary;
+                }
                 match args["view"].as_str().unwrap_or("definition") {
                     "definition" => {
                         let rev = args["revision"].as_i64().unwrap_or(row.version);
@@ -748,8 +759,7 @@ impl WorkflowService {
                     let (updated, event) =
                         run.snapshot(&scope, &row.id, &row.workflow_id, row.version + 1)?;
                     let view = run.view(&updated);
-                    writes.push((updated, Some(row.version)));
-                    writes.push((event, None));
+                    writes.extend(triggers::transition(updated, event)?);
                     view
                 }
             }
@@ -1044,7 +1054,7 @@ impl WorkflowService {
         Ok(v)
     }
 }
-fn add_run(
+pub(super) fn add_run(
     scope: &Scope,
     id: &str,
     mut run: Run,
@@ -1155,7 +1165,9 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
                 "input":"JSON","defaultOutput":{"text":"string"}})
         })
         .collect::<Vec<_>>();
-    let mut out = json!({"formatVersion":1,"steps":["agent","mapping","parallel","tool","code","conditional","input","loop","workflow","foreach"],
+    let mut out = json!({"formatVersion":1,"steps":["agent","mapping","parallel","tool","code","conditional","input","loop","workflow","foreach","sleep","sleepUntil"],
+        "timers":"sleep uses duration in milliseconds. sleepUntil uses date as RFC 3339. Both return the incoming value and persist the absolute wakeAtMs.",
+        "triggers":"Use workflow_schedule_set and workflow_schedule_list. See kind=triggers.",
         "workflow":"Use workflowId and revision from kind=workflows or a local key from bundle.workflows. Supply bundle {root, workflows} instead of definition for atomic publication.",
         "foreach":"Receives an array. Set step to an agent, input, code, tool or workflow. opts.concurrency defaults to 1. Results follow input order. See example batch.",
         "loop":"Run step once, then evaluate predicate against the body result (inputData). dountil exits on true, dowhile on false. A continuation feeds the result back into the same step. Use the outer id downstream. See example recheck.",
@@ -1174,11 +1186,27 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
         out["code"]["reason"] = json!(program::UNAVAILABLE);
     }
     match kind {
+        "triggers" => {
+            out["triggers"] = json!({
+               "examples":[{"kind":"scheduled_at","scheduledAt":1893456000},{"kind":"interval","intervalSeconds":900},{"kind":"cron","cronExpr":"0 9 * * 1-5","timezone":"Europe/Moscow"},
+                  {"kind":"external","source":"webhook"},
+                  {"kind":"dependency","policy":{"mode":"task_events","dependsOnTaskIds":["TASK_ID"],"events":["review_required","run_succeeded","run_failed","run_blocked","run_cancelled"],"schedule":{"kind":"interval","intervalSeconds":900}}},
+                  {"kind":"workflow_events","workflowIds":["WORKFLOW_ID"],"events":["succeeded","failed","cancelled","blocked","declined","timed_out"]}],
+               "input":"Scheduled runs receive inputData. Event runs add event (IDs and status). HTTP POST adds webhook {body, encoding, contentType?, json?}. Non-object defaults are wrapped as inputData. Use the trigger field in run views to identify provenance.",
+               "delivery":"Every accepted POST starts a separate run. Empty bodies are allowed. Protect webhookUrl as a credential. Event subscriptions start from activation, including after a resume.",
+               "time":"Unix seconds for scheduledAt and intervalAnchorAt. Recurring interval (at least 10 seconds, as in Tasks) or five-field cron in an IANA timezone. Optional catchUpPolicy.mode: skip_missed, run_once_for_latest_missed (default), run_all_missed. Optional schedule on either event subscription.",
+               "actions":["create","update","pause","resume","finish","delete"]
+            });
+        }
         "example" if query == "batch" => {
             out["example"] = json!({"formatVersion":1,"bundle":parse_json(include_bytes!("../examples/batch.json"))?,"requestId":"replace-with-unique-command-id","start":{"inputData":[1,2,3,4]}})
         }
         "example" => {
             let (source, input): (&[u8], Value) = match query.as_str() {
+                "timers" => (
+                    include_bytes!("../examples/timers.json"),
+                    json!({"message":"ready"}),
+                ),
                 "input" => (include_bytes!("../examples/input.json"), json!({})),
                 "recheck" => (
                     include_bytes!("../examples/recheck.json"),

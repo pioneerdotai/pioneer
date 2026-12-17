@@ -1,5 +1,7 @@
 //! Headless Workflows. The Gateway supplies authenticated ports; this crate
 //! owns the graph, command protocol, run lifecycle and recovery.
+mod triggers;
+pub use triggers::{accept_webhook, webhook_binding};
 mod batch;
 mod bundle;
 mod contract;
@@ -54,6 +56,23 @@ pub struct Binding {
 /// or credentials. It is private to the run and never serialized to a tool.
 #[async_trait]
 pub trait Host: Send + Sync {
+    async fn check_trigger(
+        &self,
+        _scope: &Scope,
+        _authority: &Value,
+        _read: bool,
+        _sources: Option<&pioneer_protocol::TaskDependencyTriggerPolicy>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    async fn webhook_endpoint(
+        &self,
+        _id: &str,
+        _key: &str,
+        _create: bool,
+    ) -> Result<(String, String)> {
+        anyhow::bail!("webhook_unavailable")
+    }
     async fn catalog(&self, _origin: &Origin) -> Result<Vec<ProgramTool>> {
         Ok(vec![])
     }
@@ -221,6 +240,14 @@ struct Branch {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Run {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    wake_at: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trigger_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    emitted: Option<Status>,
     #[serde(default, skip_serializing_if = "batch::State::empty")]
     batch: batch::State,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -313,6 +340,7 @@ impl Run {
         self.open_bindings()
             .map(|(id, _)| id)
             .chain(self.programs.iter().map(String::as_str))
+            .chain(self.wake_at.keys().map(String::as_str))
             .chain(self.dispatch_id())
             .chain(
                 self.batch
@@ -393,7 +421,14 @@ impl Run {
                 .filter(|(_, kind)| {
                     matches!(
                         kind.as_str(),
-                        "agent" | "input" | "code" | "tool" | "workflow" | "foreach"
+                        "agent"
+                            | "input"
+                            | "code"
+                            | "tool"
+                            | "workflow"
+                            | "foreach"
+                            | "sleep"
+                            | "sleepUntil"
                     )
                 })
                 .map(|(id, _)| id.as_str()),
@@ -426,6 +461,19 @@ impl Run {
                "error":self.error,"cancelRequested":self.cancel_requested || self.status==Cancelling || self.reconcile_to==Some(Cancelling),
                "availableActions":actions});
         self.batch.project(&mut view, &self.batch);
+        if let Some(trigger) = &self.trigger {
+            view["trigger"] = trigger.clone();
+        }
+        if !self.status.terminal() {
+            if let Some(at) = self
+                .all_runs()
+                .filter(|r| !r.status.terminal())
+                .flat_map(|r| r.wake_at.values())
+                .min()
+            {
+                view["wakeAtMs"] = json!(at);
+            }
+        }
         if !self.repetitions.is_empty() {
             view["repetitions"] =
                 Value::Array(self.repetitions.iter().map(|(id, p)| p.view(id)).collect());
@@ -490,13 +538,30 @@ impl Run {
     ) -> Result<(Record, Record)> {
         self.settle_forms(sequence);
         self.stop_repetitions();
+        if self.status.terminal() {
+            for (step, _) in std::mem::take(&mut self.wake_at) {
+                if let Some(exec) = self.executions.get_mut(&step) {
+                    exec.transition(Status::Cancelled, None);
+                }
+            }
+        }
+        let mut journal = self.event(sequence);
+        if self.emitted != Some(self.status)
+            && (self.status.terminal() || self.status == Status::Blocked)
+        {
+            if !self.trigger_path.is_empty() {
+                journal["via"] = json!(self.trigger_path);
+            }
+            journal["outcome"] = json!({"workflowId":wf,"revision":self.revision,"runId":id,"status":self.status,"sequence":sequence});
+        }
+        self.emitted = Some(self.status);
         let event = record(
             scope,
             "event",
             &format!("event_{id}_{sequence:020}"),
             id,
             sequence,
-            self.event(sequence).to_string(),
+            journal.to_string(),
             false,
         );
         Ok((
@@ -744,6 +809,10 @@ impl Plan {
             })
             .collect();
         Run {
+            wake_at: Default::default(),
+            trigger: None,
+            trigger_path: vec![],
+            emitted: None,
             batch: Default::default(),
             repetitions: Default::default(),
             fork,

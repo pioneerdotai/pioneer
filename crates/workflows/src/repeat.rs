@@ -131,6 +131,9 @@ impl Run {
 
     // Prefer unstarted siblings and then the oldest pending decision.
     pub(super) fn admission_order(&self, id: &str, now: u64) -> Option<i64> {
+        if self.wake_at.get(id).is_some_and(|at| *at > now) {
+            return None;
+        }
         let Some(p) = self.repetitions.get(id) else {
             return (!self.finished(id)).then_some(0);
         };

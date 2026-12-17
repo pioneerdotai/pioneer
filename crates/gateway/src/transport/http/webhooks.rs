@@ -1,4 +1,4 @@
-//! Capability-authenticated task ingress. Neither request paths nor payloads
+//! Shared capability-authenticated trigger ingress. Neither request paths nor payloads
 //! are traced: the path contains a credential and the body is private input.
 
 use std::time::Duration;
@@ -10,7 +10,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use futures_util::StreamExt as _;
-use pioneer_protocol::{TaskRunInputEncoding, TaskRunTriggerInput};
+use pioneer_protocol::{WebhookEncoding, WebhookInput, WebhookTarget as Target};
 use subtle::ConstantTimeEq as _;
 
 use super::GatewayHttpState;
@@ -23,6 +23,24 @@ const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) async fn task_webhook_route(
     State(state): State<GatewayHttpState>,
     Path((trigger_id, secret)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    receive(state, Target::Task, trigger_id, secret, headers, body).await
+}
+pub(super) async fn workflow_webhook_route(
+    State(state): State<GatewayHttpState>,
+    Path((trigger_id, secret)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    receive(state, Target::Workflow, trigger_id, secret, headers, body).await
+}
+async fn receive(
+    state: GatewayHttpState,
+    target: Target,
+    trigger_id: String,
+    secret: String,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -39,19 +57,26 @@ pub(super) async fn task_webhook_route(
     if !state.is_ready() {
         return HttpError::service_unavailable(request_id).into_response();
     }
-    let service = state.message_processor.task_runtime.service();
-    let trigger = match service.webhook_trigger(&trigger_id).await {
-        Ok(Some(trigger)) => trigger,
+    let p = &state.message_processor;
+    let lookup = match target {
+        Target::Task => p
+            .task_runtime
+            .service()
+            .webhook_trigger(&trigger_id)
+            .await
+            .map(|t| t.and_then(|t| t.webhook_secret_ref)),
+        Target::Workflow => pioneer_workflows::webhook_binding(&p.crud_store, &trigger_id).await,
+    };
+    let key = match lookup {
+        Ok(Some(key)) => key,
         Ok(None) => return HttpError::not_found(request_id).into_response(),
         Err(_) => return HttpError::service_unavailable(request_id).into_response(),
     };
-    let Some(secret_ref) = trigger.webhook_secret_ref.as_deref() else {
-        return HttpError::not_found(request_id).into_response();
-    };
+    let secret_ref = key.as_str();
     let expected = match state
         .message_processor
         .gateway_secrets()
-        .get_task_webhook_secret(secret_ref)
+        .get_webhook_secret(secret_ref)
     {
         Ok(Some(secret)) => zeroize::Zeroizing::new(secret),
         Ok(None) => return HttpError::not_found(request_id).into_response(),
@@ -72,11 +97,31 @@ pub(super) async fn task_webhook_route(
         Err(_) => return HttpError::new(HttpErrorKind::RequestTimeout, request_id).into_response(),
     };
     let input = trigger_input(content_type, &bytes);
-    match service.accept_webhook(&trigger_id, secret_ref, input).await {
-        Ok(run) => {
+    let result = match target {
+        Target::Task => p
+            .task_runtime
+            .service()
+            .accept_webhook(&trigger_id, secret_ref, input.into())
+            .await
+            .map(|r| r.id),
+        Target::Workflow => {
+            let adapter =
+                crate::task_tools::workflows::Adapter::background(std::sync::Arc::downgrade(p));
+            pioneer_workflows::accept_webhook(
+                &p.crud_store,
+                &adapter,
+                &trigger_id,
+                secret_ref,
+                &input,
+            )
+            .await
+        }
+    };
+    match result {
+        Ok(run_id) => {
             let mut response = (
                 StatusCode::ACCEPTED,
-                Json(serde_json::json!({ "runId": run.id })),
+                Json(serde_json::json!({ "runId": run_id })),
             )
                 .into_response();
             response.headers_mut().insert(
@@ -89,6 +134,17 @@ pub(super) async fn task_webhook_route(
             let kind = match error.downcast_ref::<pioneer_tasks::TaskOperationError>() {
                 Some(pioneer_tasks::TaskOperationError::StateConflict) => HttpErrorKind::Conflict,
                 Some(pioneer_tasks::TaskOperationError::AccessDenied) => HttpErrorKind::NotFound,
+                None if matches!(
+                    error.to_string().as_str(),
+                    "invalid_transition" | "archived"
+                ) =>
+                {
+                    HttpErrorKind::Conflict
+                }
+                None if matches!(error.to_string().as_str(), "access_denied" | "not_found") => {
+                    HttpErrorKind::NotFound
+                }
+                None if error.to_string() == "input_schema_failed" => HttpErrorKind::BadRequest,
                 None => HttpErrorKind::ServiceUnavailable {
                     retry_after_seconds: None,
                 },
@@ -124,20 +180,16 @@ fn content_type(headers: &HeaderMap) -> Result<Option<String>, ()> {
     Ok(value)
 }
 
-fn trigger_input(content_type: Option<String>, body: &[u8]) -> TaskRunTriggerInput {
+fn trigger_input(content_type: Option<String>, body: &[u8]) -> WebhookInput {
     match std::str::from_utf8(body) {
-        Ok(text) => TaskRunTriggerInput {
-            task_event: None,
-            scheduled_at: None,
+        Ok(text) => WebhookInput {
             content_type,
-            encoding: TaskRunInputEncoding::Utf8,
+            encoding: WebhookEncoding::Utf8,
             body: text.to_owned(),
         },
-        Err(_) => TaskRunTriggerInput {
-            task_event: None,
-            scheduled_at: None,
+        Err(_) => WebhookInput {
             content_type,
-            encoding: TaskRunInputEncoding::Base64,
+            encoding: WebhookEncoding::Base64,
             body: base64::engine::general_purpose::STANDARD.encode(body),
         },
     }
@@ -164,8 +216,8 @@ mod tests {
             let bytes = read_body(Body::from(payload.to_vec())).await.unwrap();
             let input = trigger_input(content_type.map(str::to_owned), &bytes);
             let decoded = match input.encoding {
-                TaskRunInputEncoding::Utf8 => input.body.into_bytes(),
-                TaskRunInputEncoding::Base64 => base64::engine::general_purpose::STANDARD
+                WebhookEncoding::Utf8 => input.body.into_bytes(),
+                WebhookEncoding::Base64 => base64::engine::general_purpose::STANDARD
                     .decode(input.body)
                     .unwrap(),
             };

@@ -58,6 +58,10 @@ pub(crate) fn gateway_router(state: GatewayHttpState) -> Router {
                     "/webhooks/tasks/{trigger_id}/{secret}",
                     post(super::webhooks::task_webhook_route),
                 )
+                .route(
+                    "/webhooks/workflows/{trigger_id}/{secret}",
+                    post(super::webhooks::workflow_webhook_route),
+                )
                 .layer(middleware::from_fn(super::header_policy::enforce_webhook)),
         )
         .with_state(state.clone());

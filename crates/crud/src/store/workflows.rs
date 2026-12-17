@@ -37,6 +37,19 @@ impl CrudStore {
     ) -> Result<Vec<WorkflowRecord>> {
         Repository(&self.connection).latest(scope, ids).await
     }
+    pub async fn workflow_webhook_binding(&self, id: &str) -> Result<Option<WorkflowRecord>> {
+        Repository(&self.connection).webhook(id).await
+    }
+    pub async fn workflow_next_outcome(
+        &self,
+        scope: &WorkflowScope,
+        source: &str,
+        after: i64,
+    ) -> Result<Option<WorkflowRecord>> {
+        Repository(&self.connection)
+            .next_outcome(scope, source, after)
+            .await
+    }
     pub async fn workflow_frontier(&self) -> Result<Option<String>> {
         Repository(&self.connection).frontier().await
     }
@@ -129,7 +142,12 @@ impl CrudStore {
         // every change, including full invalidation on an uncertain write.
         let keys: Vec<_> = writes
             .iter()
-            .filter(|(row, _)| matches!(row.kind.as_str(), "run" | "workflow"))
+            .filter(|(row, _)| {
+                matches!(
+                    row.kind.as_str(),
+                    "run" | "workflow" | "trigger" | "outcome"
+                )
+            })
             .map(|(row, _)| row.id.clone())
             .collect();
         let change = self

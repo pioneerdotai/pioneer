@@ -190,6 +190,21 @@ impl GatewayBaseUrl {
         trigger_id: &str,
         secret: &str,
     ) -> Result<Url, GatewayBaseUrlError> {
+        self.webhook_url("tasks", trigger_id, secret)
+    }
+    pub fn workflow_webhook_url(
+        &self,
+        trigger_id: &str,
+        secret: &str,
+    ) -> Result<Url, GatewayBaseUrlError> {
+        self.webhook_url("workflows", trigger_id, secret)
+    }
+    fn webhook_url(
+        &self,
+        target: &str,
+        trigger_id: &str,
+        secret: &str,
+    ) -> Result<Url, GatewayBaseUrlError> {
         if [trigger_id, secret].into_iter().any(|segment| {
             segment.is_empty()
                 || !segment
@@ -200,7 +215,7 @@ impl GatewayBaseUrl {
         }
         Url::parse(self.as_str())
             .expect("GatewayBaseUrl invariant")
-            .join(&format!("webhooks/tasks/{trigger_id}/{secret}"))
+            .join(&format!("webhooks/{target}/{trigger_id}/{secret}"))
             .map_err(|_| GatewayBaseUrlError::InvalidWebhookPath)
     }
 
@@ -495,7 +510,17 @@ mod tests {
                     .as_str(),
                 expected
             );
+            assert_eq!(
+                base.workflow_webhook_url("id_21", "secret-42")
+                    .unwrap()
+                    .as_str(),
+                expected.replace("/tasks/", "/workflows/")
+            );
             for invalid in ["", "..", "a/b", "a?secret", "%2f"] {
+                assert_eq!(
+                    base.workflow_webhook_url("id_21", invalid),
+                    Err(GatewayBaseUrlError::InvalidWebhookPath)
+                );
                 assert_eq!(
                     base.task_webhook_url("id_21", invalid),
                     Err(GatewayBaseUrlError::InvalidWebhookPath)

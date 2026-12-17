@@ -24,6 +24,76 @@ use serde_json::Value as JsonValue;
 use std::hash::Hash;
 use std::hash::Hasher;
 
+fn workflow_time(millis: i64) -> Option<String> {
+    Some(
+        chrono::DateTime::from_timestamp_millis(millis)?
+            .with_timezone(&chrono::Local)
+            .format("%d.%m.%Y %H:%M:%S %:z")
+            .to_string(),
+    )
+}
+
+fn workflow_timers(details: &JsonValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(time) = details["wakeAtMs"].as_i64().and_then(workflow_time) {
+        lines.push(t!("timeline.workflow.trigger.wake", time = time).to_string());
+    }
+    for item in details["schedules"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let source = match item["kind"].as_str() {
+            Some("external") => t!("timeline.workflow.trigger.webhook"),
+            Some("dependency") => t!("timeline.workflow.trigger.task_event"),
+            Some("workflow_events") => t!("timeline.workflow.trigger.workflow_event"),
+            _ => t!("timeline.workflow.trigger.schedule"),
+        };
+        let n = item["runCount"].as_u64().unwrap_or(0);
+        let mut parts = vec![
+            source.to_string(),
+            format!("v{}", item["revision"]),
+            t!("timeline.workflow.trigger.runs", n = n).to_string(),
+        ];
+        match item["state"].as_str() {
+            Some("paused") => parts.push(t!("timeline.workflow.trigger.paused").to_string()),
+            Some("finished") => parts.push(t!("timeline.workflow.trigger.finished").to_string()),
+            _ => {}
+        }
+        let state = match item["lastOccurrence"]["outcome"].as_str() {
+            Some("skipped") => Some(t!("timeline.workflow.trigger.skipped")),
+            Some("published") => match item["lastStatus"].as_str() {
+                Some("succeeded") => Some(t!("timeline.workflow.trigger.succeeded")),
+                Some("queued" | "running") => Some(t!("timeline.workflow.trigger.running")),
+                Some("cancelled" | "declined") => Some(t!("timeline.workflow.trigger.cancelled")),
+                Some("suspended") => Some(t!("timeline.workflow.trigger.waiting")),
+                Some("paused" | "pausing") => Some(t!("timeline.workflow.trigger.paused")),
+                Some("failed" | "blocked" | "timed_out") => {
+                    Some(t!("timeline.workflow.trigger.failed"))
+                }
+                _ => None,
+            },
+            Some(_) => Some(t!("timeline.workflow.trigger.rejected")),
+            None => None,
+        };
+        if let Some(state) = state {
+            parts.push(state.to_string());
+        }
+        lines.push(parts.join(" · "));
+        if let Some(time) = item["wakeAtMs"].as_i64().and_then(workflow_time) {
+            lines.push(t!("timeline.workflow.trigger.wake", time = time).to_string());
+        }
+        if let Some(time) = item["nextFireAt"]
+            .as_i64()
+            .and_then(|n| n.checked_mul(1000))
+            .and_then(workflow_time)
+        {
+            lines.push(t!("timeline.workflow.trigger.next", time = time).to_string());
+        }
+    }
+    lines
+}
+
 fn workflow_call(item: &JsonValue) -> Option<String> {
     let mut parts = vec![item["stepId"].as_str()?.to_string()];
     if item["type"] == "foreach" {
@@ -362,6 +432,12 @@ impl RowPresentation {
                                 .text_ellipsis()
                                 .child(meta),
                         )
+                        .children(workflow_timers(details).into_iter().map(|text| {
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(text)
+                        }))
                         .children(
                             details["calls"]
                                 .as_array()

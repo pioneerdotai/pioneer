@@ -80,6 +80,31 @@ impl Repository<'_> {
         }
         Ok(results)
     }
+    // Global lookup is restricted to the unauthenticated webhook handshake.
+    // The caller authenticates the capability before resolving the scoped head.
+    pub async fn webhook(&self, id: &str) -> Result<Option<Record>> {
+        Ok(Entity::find_by_id(id)
+            .filter(Column::Kind.eq("trigger"))
+            .one(self.0)
+            .await?)
+    }
+
+    pub async fn next_outcome(
+        &self,
+        scope: &Scope,
+        source: &str,
+        after: i64,
+    ) -> Result<Option<Record>> {
+        Ok(Entity::find()
+            .filter(scope.filter())
+            .filter(Column::Kind.eq("outcome"))
+            .filter(Column::WorkflowId.eq(source))
+            .filter(Column::Id.gt(format!("outcome_{source}_{after:020}")))
+            .order_by_asc(Column::Id)
+            .one(self.0)
+            .await?)
+    }
+
     fn pending() -> Condition {
         Condition::any()
             .add(Column::Active.eq(true))
@@ -156,12 +181,32 @@ impl Repository<'_> {
                 return Ok(false);
             }
         }
-        for (row, expected) in writes {
+        for (mut row, expected) in writes {
+            if row.kind == "outcome" {
+                // Serialize the per-source event sequence under the capsule
+                // lock above. Completion order can differ from run ID order.
+                // The history index covers both the tail and forward reads.
+                let last = Entity::find()
+                    .filter(scope.filter())
+                    .filter(Column::Kind.eq("outcome"))
+                    .filter(Column::WorkflowId.eq(&row.workflow_id))
+                    .select_only()
+                    .column(Column::Version)
+                    .order_by_desc(Column::Id)
+                    .into_tuple::<i64>()
+                    .one(tx)
+                    .await?
+                    .unwrap_or_default();
+                row.version = last
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("sequence exhausted"))?;
+                row.id = format!("outcome_{}_{:020}", row.workflow_id, row.version);
+            }
             // Avoid loading large run bodies under the write lock. The scoped
             // update itself is the version check. Immutable rows are insert-only.
             let applied = if let Some(version) = expected {
                 ensure!(
-                    matches!(row.kind.as_str(), "workflow" | "run"),
+                    matches!(row.kind.as_str(), "workflow" | "run" | "trigger"),
                     "immutable workflow record"
                 );
                 ensure!(

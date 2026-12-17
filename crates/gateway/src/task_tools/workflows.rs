@@ -13,9 +13,11 @@ pub(crate) fn action(name: &str) -> ResourceAction {
         "artifact_read" => ResourceAction::ArtifactRead,
         "artifact_create" => ResourceAction::ArtifactCreateThread,
         "secrets_list" | "secrets_request" => ResourceAction::AgentRequestObserve,
-        "workflow_create" | "workflow_run" | "workflow_run_fork" | "workflow_update" => {
-            ResourceAction::TaskCreate
-        }
+        "workflow_create"
+        | "workflow_run"
+        | "workflow_run_fork"
+        | "workflow_update"
+        | "workflow_schedule_set" => ResourceAction::TaskCreate,
         "workflow_run_cancel" => ResourceAction::TaskCancel,
         "workflow_run_pause" | "workflow_run_resume" => ResourceAction::TaskScheduleManage,
         _ => ResourceAction::TaskRead,
@@ -222,6 +224,43 @@ impl Adapter {
 
 #[async_trait]
 impl Host for Adapter {
+    async fn check_trigger(
+        &self,
+        scope: &WorkflowScope,
+        authority: &JsonValue,
+        read: bool,
+        sources: Option<&pioneer_protocol::TaskDependencyTriggerPolicy>,
+    ) -> anyhow::Result<bool> {
+        let context = ExecutionAuthorizationContext::from_persisted_json(
+            authority.as_str().context("access_denied")?,
+        )?;
+        ensure!(
+            context.root_thread_id() == scope.root
+                && context.workspace_id() == scope.workspace
+                && context.initiating_principal_id().as_str() == scope.owner,
+            "access_denied"
+        );
+        self.background_processor()?
+            .validate_trigger_grants(&context, read, sources)
+            .await
+    }
+
+    async fn webhook_endpoint(
+        &self,
+        id: &str,
+        key: &str,
+        create: bool,
+    ) -> anyhow::Result<(String, String)> {
+        let p = self.foreground()?;
+        if create {
+            p.gateway_secrets().ensure_webhook_secret(key)?;
+        }
+        let (url, scope) = p
+            .webhook_endpoint(pioneer_protocol::WebhookTarget::Workflow, id, key)
+            .await?;
+        Ok((url, scope.to_owned()))
+    }
+
     async fn catalog(&self, origin: &Origin) -> anyhow::Result<Vec<pioneer_tools::ProgramTool>> {
         let ctx = self.context(origin)?;
         let (auth, current) = self
@@ -319,6 +358,11 @@ impl Host for Adapter {
         let p = self.foreground()?;
         let ctx = self.context(origin)?;
         let authority = resolve_task_tool_action_scope(p, &ctx, action(operation)).await?;
+        if operation == "workflow_schedule_set" {
+            authority
+                .authorize_root_action(&p.crud_store, ResourceAction::TaskScheduleManage)
+                .await?;
+        }
         let binding = p
             .agent_action_binding(&ctx.turn_id)
             .await
@@ -653,10 +697,13 @@ mod tests {
         use AgentToolCapability::*;
         let mut caps = BTreeSet::from([ResultRead, TaskCreate]);
         assert!(visible("workflow_run_result", &caps));
+        assert!(visible("workflow_schedule_list", &caps));
+        assert!(!visible("workflow_schedule_set", &caps));
         assert!(!visible("workflow_run", &caps));
         assert!(!visible("workflow_run_cancel", &caps));
         caps.insert(TaskSchedule);
         assert!(visible("workflow_run", &caps));
+        assert!(visible("workflow_schedule_set", &caps));
         assert!(visible("workflow_run_fork", &caps));
         assert!(!visible(
             "workflow_run_fork",

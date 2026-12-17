@@ -9877,7 +9877,7 @@ async fn create_task_for_test(
         let secret_ref = pioneer_protocol::generate_id(21);
         processor
             .gateway_secrets
-            .ensure_task_webhook_secret(&secret_ref)?;
+            .ensure_webhook_secret(&secret_ref)?;
         context.webhook_secret_ref = Some(secret_ref);
     }
     let principal = authenticated_test_superuser();
@@ -96690,7 +96690,7 @@ async fn task_webhook_url_uses_actual_bind_and_rejects_persisted_disconnected_re
         .with_runtime_home_for_tests(directory.path().to_path_buf())
         .with_remote_access_supervisor(supervisor);
     processor.set_gateway_listen_addr("[::1]:41234".parse().unwrap());
-    let (base, scope) = processor.task_webhook_base_url().await.unwrap();
+    let (base, scope) = processor.webhook_base_url().await.unwrap();
     assert_eq!(base.as_str(), "http://[::1]:41234/");
     assert_eq!(scope, "loopback");
     processor

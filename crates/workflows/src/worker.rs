@@ -14,6 +14,7 @@ pub struct Worker {
     store: CrudStore,
     host: Arc<dyn Host>,
     jobs: program::Jobs,
+    clocks: triggers::Clocks,
 }
 
 impl Worker {
@@ -21,6 +22,7 @@ impl Worker {
         Self {
             store: store.with_maintenance_access(),
             host,
+            clocks: Default::default(),
             jobs: Default::default(),
         }
     }
@@ -35,9 +37,11 @@ impl Worker {
                 own.begin_pass(&db).await?;
                 tasks.begin_pass(&db).await?;
                 let Some(through) = self.store.workflow_frontier().await? else {
+                    self.clocks.retain(&BTreeSet::new());
                     plans.clear();
                     return Ok(());
                 };
+                let mut observed = BTreeSet::new();
                 let mut active = Plans::new();
                 let mut after = String::new();
                 let mut failed = false;
@@ -46,6 +50,9 @@ impl Worker {
                     let full = batch.len() == WORKFLOW_PAGE as usize;
                     for row in batch {
                         after = row.id.clone();
+                        if row.kind == "trigger" {
+                            observed.insert(row.id.clone());
+                        }
                         if self
                             .process_with_plans(row, &plans, &mut active, &mut deadline)
                             .await
@@ -59,6 +66,7 @@ impl Worker {
                     }
                     tokio::task::yield_now().await;
                 }
+                self.clocks.retain(&observed);
                 plans = active;
                 ensure!(!failed, "workflow recovery pending");
                 Ok(())
@@ -87,16 +95,24 @@ impl Worker {
 
     async fn publish_head(&self, scope: &Scope, row: &Record) -> Result<()> {
         let head: Head = serde_json::from_str(&row.body)?;
+        let mut view = head.view(row);
+        let summary = triggers::summary(&self.store, scope, &row.id).await?;
+        if !summary.is_null() {
+            view["schedules"] = summary;
+        }
         self.host
             .publish(
                 &head.origin,
                 &scope.workspace,
                 &row.id,
-                head.view(row),
-                row.version == 1,
+                view,
+                row.version == 1 && row.pending_card,
             )
             .await?;
-        self.store.workflow_card_published(row).await
+        if row.pending_card {
+            self.store.workflow_card_published(row).await?;
+        }
+        Ok(())
     }
     #[cfg(test)]
     pub(crate) async fn process(&self, row: Record) -> Result<()> {
@@ -111,6 +127,17 @@ impl Worker {
         deadline: &mut Option<u64>,
     ) -> Result<()> {
         let scope = Scope::of(&row);
+        if row.kind == "trigger" {
+            // A broken timeline must not prevent a scheduled start. Publish
+            // the current summary after dispatch, with a version-fenced ACK.
+            triggers::advance(&self.store, &*self.host, &row, &self.clocks, deadline).await?;
+            if row.pending_card {
+                let head = service::load(&self.store, &scope, &row.workflow_id, "workflow").await?;
+                self.publish_head(&scope, &head).await?;
+                self.store.workflow_card_published(&row).await?;
+            }
+            return Ok(());
+        }
         if row.kind == "workflow" {
             return self.publish_head(&scope, &row).await;
         }
@@ -122,6 +149,18 @@ impl Worker {
                 return Ok(());
             }
             *deadline = Some(deadline.map_or(at, |t| t.min(at)));
+        }
+        // A blocked child does not stop timers in independent siblings.
+        if row.active && !matches!(run.status, Status::Paused | Status::Suspended) {
+            if let Some(at) = run
+                .all_runs()
+                .filter(|r| r.status == Status::Running)
+                .flat_map(|r| r.wake_at.values().copied())
+                .filter(|at| *at > execution::now_ms())
+                .min()
+            {
+                *deadline = Some(deadline.map_or(at, |t| t.min(at)));
+            }
         }
         if let Some(at) = run.all_runs().filter_map(Run::retry_deadline).min()
             && at > execution::now_ms()
@@ -150,18 +189,23 @@ impl Worker {
             {
                 retry_card = true;
             }
-            if self
-                .host
-                .publish(
-                    &run.origin,
-                    &scope.workspace,
-                    &row.id,
-                    run.view(&row),
-                    row.version == 1,
-                )
-                .await
-                .is_ok()
-            {
+            // Scheduled traffic updates one definition card. Questions keep
+            // their own run identity and the normal questionnaire projection.
+            let published = if run.trigger.is_some() {
+                let head = service::load(&self.store, &scope, &row.workflow_id, "workflow").await?;
+                self.publish_head(&scope, &head).await
+            } else {
+                self.host
+                    .publish(
+                        &run.origin,
+                        &scope.workspace,
+                        &row.id,
+                        run.view(&row),
+                        row.version == 1,
+                    )
+                    .await
+            };
+            if published.is_ok() {
                 if !retry_card {
                     self.store.workflow_card_published(&row).await?;
                 }
@@ -201,7 +245,7 @@ impl Worker {
             next.pending_card = false;
         }
         self.store
-            .workflow_commit(scope, None, vec![(next, Some(row.version)), (event, None)])
+            .workflow_commit(scope, None, triggers::transition(next, event)?)
             .await
     }
 }
@@ -299,7 +343,7 @@ impl Worker {
     async fn save_tick(&self, scope: &Scope, tick: &mut Tick<'_>, run: &mut Run) -> Result<bool> {
         let (next, event) = tick.snapshot(scope, run)?;
         self.store
-            .workflow_commit(scope, None, vec![(next, Some(tick.version)), (event, None)])
+            .workflow_commit(scope, None, triggers::transition(next, event)?)
             .await
     }
 
@@ -392,10 +436,11 @@ impl Worker {
         }
         // The flat table includes all descendants. Park only when no leaf
         // has a Task, VM, claim or retry that can make independent progress.
-        if root
-            .all_runs()
-            .any(|r| r.locally_accepted() || r.retry_deadline().is_some())
-        {
+        if root.all_runs().any(|r| {
+            r.locally_accepted()
+                || r.retry_deadline().is_some()
+                || (r.status == Status::Running && !r.wake_at.is_empty())
+        }) {
             return Ok(());
         }
         if root.status == Status::Pausing {
@@ -676,6 +721,7 @@ impl Worker {
                 return self.admit(scope, row, run, plan, next).await;
             } else if !draining
                 && run.retry_deadline().is_none()
+                && run.wake_at.is_empty()
                 && run.waits.iter().any(|w| w.pending())
             {
                 run.status = Status::Suspended;
@@ -911,6 +957,32 @@ impl Worker {
             return Ok(());
         }
         let id = &step.id;
+        // An absolute deadline is part of the same CAS as starting the step.
+        // No lease, task or VM is held during a sleep. A resumed invocation
+        // keeps the original deadline, including after Gateway restart.
+        if let Op::Timer(timer) = &step.op {
+            let now = execution::now_ms();
+            if !run.wake_at.contains_key(id) {
+                run.begin_invocation(step);
+                run.start_step(id);
+                let at = timer.deadline(now);
+                if at > now {
+                    run.wake_at.insert(id.clone(), at);
+                    run.status = Status::Running;
+                    run.transition_at(id, Status::Running, None);
+                    self.save_tick(scope, row, run).await?;
+                    return Ok(());
+                }
+            }
+            if run.wake_at.get(id).is_some_and(|at| *at > now) {
+                return Ok(());
+            }
+            run.wake_at.remove(id);
+            let input = run.step_argument(step).clone();
+            finish_invocation(run, plan, step, input);
+            self.save_tick(scope, row, run).await?;
+            return Ok(());
+        }
         run.begin_invocation(step);
         run.start_step(id);
         let value = run.step_argument(step);

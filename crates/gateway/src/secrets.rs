@@ -1023,20 +1023,22 @@ impl GatewaySecrets {
     /// Gateway processes converge on one secret for the stable creation ref.
     /// This happens before the task write transaction; a failed task creation
     /// leaves reusable keystore material rather than rotating the endpoint.
-    pub(crate) fn ensure_task_webhook_secret(&self, secret_ref: &str) -> Result<()> {
+    // The keystore service ID predates Workflow triggers. Keep it stable so
+    // installed Task URLs stay valid. Callers domain-separate the key references.
+    pub(crate) fn ensure_webhook_secret(&self, secret_ref: &str) -> Result<()> {
         self.load_or_create_auth_key(
             SecretId::task_webhook_secret(secret_ref)?,
             SecretKind::TaskWebhookSecret,
-            "Task webhook secret",
+            "Webhook secret",
             32,
         )?;
         Ok(())
     }
 
-    pub(crate) fn get_task_webhook_secret(&self, secret_ref: &str) -> Result<Option<String>> {
+    pub(crate) fn get_webhook_secret(&self, secret_ref: &str) -> Result<Option<String>> {
         self.store
             .get_string(&SecretId::task_webhook_secret(secret_ref)?)
-            .context("failed to read task webhook secret")
+            .context("failed to read webhook secret")
     }
 
     pub(crate) fn get_remote_access_secret(&self, ref_id: &str) -> Result<Option<String>> {
@@ -1343,36 +1345,25 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let secrets = GatewaySecrets::open(home.path()).unwrap();
         let secret_ref = "stable-webhook-creation-ref";
-        assert!(
-            secrets
-                .get_task_webhook_secret(secret_ref)
-                .unwrap()
-                .is_none()
-        );
-        secrets.ensure_task_webhook_secret(secret_ref).unwrap();
-        let original = secrets
-            .get_task_webhook_secret(secret_ref)
-            .unwrap()
-            .unwrap();
+        assert!(secrets.get_webhook_secret(secret_ref).unwrap().is_none());
+        secrets.ensure_webhook_secret(secret_ref).unwrap();
+        let original = secrets.get_webhook_secret(secret_ref).unwrap().unwrap();
         // A task DB failure does not rotate the already provisioned credential.
-        secrets.ensure_task_webhook_secret(secret_ref).unwrap();
+        secrets.ensure_webhook_secret(secret_ref).unwrap();
         drop(secrets);
         let reopened = GatewaySecrets::open(home.path()).unwrap();
-        reopened.ensure_task_webhook_secret(secret_ref).unwrap();
+        reopened.ensure_webhook_secret(secret_ref).unwrap();
         assert_eq!(
-            reopened
-                .get_task_webhook_secret(secret_ref)
-                .unwrap()
-                .as_deref(),
+            reopened.get_webhook_secret(secret_ref).unwrap().as_deref(),
             Some(original.as_str())
         );
         assert_eq!(original.len(), 64);
         reopened
-            .ensure_task_webhook_secret("another-trigger-ref")
+            .ensure_webhook_secret("another-trigger-ref")
             .unwrap();
         assert_ne!(
             reopened
-                .get_task_webhook_secret("another-trigger-ref")
+                .get_webhook_secret("another-trigger-ref")
                 .unwrap()
                 .as_deref(),
             Some(original.as_str())

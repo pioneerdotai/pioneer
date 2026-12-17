@@ -26,6 +26,38 @@ For example, after `analyze` returns `risk` and `area`, this mapping sends just 
 
 The next agent receives the mapped prompt. An ordinary tool call made by that agent stays inside its Task. A mapping cannot execute a script. Use only step types advertised by the catalog.
 
+## Automatic starts
+
+Use `workflow_schedule_set` to attach a trigger to a saved revision. An example request for a weekday schedule follows.
+
+```json
+{
+  "action": "create",
+  "workflowId": "WORKFLOW_ID",
+  "revision": 1,
+  "requestId": "unique-request-id",
+  "trigger": { "kind": "cron", "cronExpr": "0 9 * * 1-5", "timezone": "Europe/Moscow" },
+  "inputData": { "region": "eu" }
+}
+```
+
+| Trigger | Fields |
+| --- | --- |
+| `scheduled_at` | `scheduledAt` is an absolute Unix timestamp in seconds. Optional `timezone` names the display zone. |
+| `interval` | `intervalSeconds`, optionally anchored by Unix seconds in `intervalAnchorAt`. The shared Tasks scheduler accepts intervals from 10 seconds. |
+| `cron` | Five fields in `cronExpr` and an IANA `timezone`. |
+| `external` | `source` is `webhook`. POST text, JSON, binary data or an empty body. |
+| `dependency` | `policy` has `mode` set to `task_events`, `dependsOnTaskIds` and `events` selected from `review_required`, `run_succeeded`, `run_failed`, `run_blocked`, `run_cancelled`. |
+| `workflow_events` | `workflowIds` and `events` selected from `succeeded`, `failed`, `blocked`, `cancelled`, `declined`, `timed_out`. |
+
+Calendar triggers accept `catchUpPolicy` with a `mode` of `skip_missed`, `run_once_for_latest_missed` (default) or `run_all_missed` with optional positive `maxCount` per recovery batch. Use `policy.schedule` for Tasks or `schedule` for workflow subscriptions to add an interval or cron. Subscriptions start at activation. Resuming skips events that occurred during the pause. Repeated delivery through the same subscription in a causal cycle is recorded as skipped.
+
+Scheduled runs use the configured input unchanged. POST and event starts add a `webhook` or `event` field, replacing that field if present. Non-object defaults are wrapped under `inputData`. The webhook contains `encoding` (`utf8` or `base64`), original `body`, optional `contentType` and optional parsed `json`. Empty bodies produce an empty string. Task events carry task, run, event and optional candidate IDs. Workflow events carry workflow ID, revision, run ID, sequence and status. Use schemas that accept each chosen input shape.
+
+Use `workflow_schedule_list` with an optional `workflowId` and `cursor`. Pass `scheduleId` for detail, including the current URL for an authorized active webhook, or add `view=history` for occurrences. Follow `nextCursor` until null. Compare `outcome` with `runStatus` and inspect the run's `trigger` field. An HTTP 202 confirms durable admission.
+
+To edit, send `workflowId`, `scheduleId`, a new `requestId` and `action` of `update`, `pause`, `resume`, `finish` or `delete`. Include `expectedGeneration` to detect a concurrent edit. Only `update` accepts replacement `trigger`, `inputData` or `revision`. A paused trigger stays paused on update. Finishing retires a trigger. Deletion hides it from the list. Previously admitted runs continue independently.
+
 ## Parallel steps
 
 Each entry in `steps` can be an agent, tool or code step with its own input mapping. Only agents accept `launch`. This block gives the first agent a single issue and the second agent the complete input.

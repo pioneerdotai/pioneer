@@ -193,6 +193,55 @@ impl MessageProcessor {
 }
 
 impl MessageProcessor {
+    pub(crate) async fn validate_trigger_grants(
+        &self,
+        context: &crate::authorization::ExecutionAuthorizationContext,
+        read: bool,
+        sources: Option<&pioneer_protocol::TaskDependencyTriggerPolicy>,
+    ) -> anyhow::Result<bool> {
+        use crate::authorization::ResourceAction;
+        let generation = self.current_authorization_revision().await?;
+        for action in [
+            Some(ResourceAction::TaskScheduleManage),
+            Some(ResourceAction::TaskCreate),
+            read.then_some(ResourceAction::TaskRead),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let current = match self
+                .execution_leases
+                .revalidate_context(&self.crud_store, context, action, generation)
+                .await
+            {
+                Ok(auth) => auth,
+                Err(e) if super::tasks::subscription_authority_storage_failure(&e) => {
+                    return Err(e);
+                }
+                Err(_) => return Ok(false),
+            };
+            if action == ResourceAction::TaskRead
+                && let Some(policy) = sources
+            {
+                let principal = match current.initiating_principal(&self.crud_store).await {
+                    Ok(principal) => principal,
+                    Err(e) if super::tasks::subscription_authority_storage_failure(&e) => {
+                        return Err(e);
+                    }
+                    Err(_) => return Ok(false),
+                };
+                return self
+                    .authorize_task_subscription_sources(
+                        &principal,
+                        context.workspace_id(),
+                        context.root_thread_id(),
+                        policy,
+                    )
+                    .await;
+            }
+        }
+        Ok(true)
+    }
     pub(crate) async fn validate_workflow_schedule(
         &self,
         context: &crate::authorization::ExecutionAuthorizationContext,
@@ -244,7 +293,9 @@ impl MessageProcessor {
             details: Some(last),
             ..
         }) = &previous
-            && last[sequence].as_i64() >= version
+            && (last[sequence].as_i64() > version
+                || (last[sequence].as_i64() == version
+                    && (code == "workflow_run" || last["schedules"] == card["schedules"])))
         {
             return Ok(());
         }
@@ -269,7 +320,7 @@ impl MessageProcessor {
         };
         // A preceding card may already be durable while the Turn projector
         // is still catching up. Keep the event kind stable across replays.
-        let event = if initial {
+        let event = if initial && previous.is_none() {
             Event::ItemCompleted(ItemCompletedNotification {
                 workspace_id: workspace.into(),
                 thread_id: thread.to_owned(),

@@ -49,6 +49,9 @@ pub struct Handler(pub WorkflowService);
 pub fn public_failure(label: &str) -> String {
     match label {
         "not_found"
+        | "invalid_trigger"
+        | "webhook_unavailable"
+        | "invalid scheduleId"
         | "request_conflict"
         | "revision_conflict"
         | "suspension_not_found"

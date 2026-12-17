@@ -13,7 +13,7 @@ use pioneer_protocol::{
 };
 use serde_json::json;
 
-fn subscription_authority_storage_failure(error: &anyhow::Error) -> bool {
+pub(super) fn subscription_authority_storage_failure(error: &anyhow::Error) -> bool {
     is_anyhow_database_transient_access(error)
         || error
             .chain()

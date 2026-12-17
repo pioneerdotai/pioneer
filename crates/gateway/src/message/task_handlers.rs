@@ -1226,7 +1226,7 @@ impl MessageProcessor {
             let secret_ref = pioneer_protocol::generate_id(21);
             if self
                 .gateway_secrets
-                .ensure_task_webhook_secret(&secret_ref)
+                .ensure_webhook_secret(&secret_ref)
                 .is_err()
             {
                 self.send_error(

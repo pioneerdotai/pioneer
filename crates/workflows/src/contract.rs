@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str) {
     match name {
         "workflow_catalog" => (
-            "Discover roles, tools, questions, mappings and predicates. Use kind=code for Python and Node.js availability, inputs and outputs. Use kind=tools for authorized tool schemas. Use kind=schema for the JSON schema or kind=example with query input, product, manifest, recheck, batch, group-issues or github for a sample graph.",
+            "Discover roles, tools, questions, mappings and predicates. Use kind=triggers for schedules, webhooks and event subscriptions. Use kind=code for Python and Node.js availability, inputs and outputs. Use kind=tools for authorized tool schemas. Use kind=schema for the JSON schema or kind=example with query timers, input, product, manifest, recheck, batch, group-issues or github for a sample graph.",
             "",
             "kind query ids cursor",
         ),
@@ -37,6 +37,16 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "Start a fresh run of a pinned workflow revision.",
             "workflowId revision inputData requestId",
             "",
+        ),
+        "workflow_schedule_list" => (
+            "List triggers, optionally by workflowId. Pass scheduleId for detail including a private webhook URL when authorized. With scheduleId and view=history read paginated occurrences. Published means admitted, inspect runId for final status.",
+            "",
+            "workflowId scheduleId view cursor",
+        ),
+        "workflow_schedule_set" => (
+            "Manage one independent trigger. Create with workflowId, revision, trigger and optional inputData. Other actions require scheduleId. Update preserves omitted fields and pins the selected revision. Pause/finish/delete leave admitted runs intact. Times are Unix seconds. See workflow_catalog kind=triggers.",
+            "workflowId action requestId",
+            "revision trigger inputData scheduleId expectedGeneration",
         ),
         "workflow_run_fork" => (
             "Continue from a step on the same or a compatible revision. Get beforeCheckpointId from workflow_run_get view=steps and pass it as checkpointId. For a foreach target, pass itemIndex to retain other completed items. Preview first with preview=true (no writes). Review reusedSteps, repeatedSteps, approvals and issues. Omit preview and send requestId and the returned previewHash to create a linked run.",
@@ -97,7 +107,21 @@ pub(crate) fn schema(name: &str) -> Value {
                 "resumeData":{"description":"Data answer for a selected input step. Cannot grant approval."}
             },"additionalProperties":false}),
             "formatVersion" => json!({"type":"integer","enum":[1]}),
-            "expectedRevision" | "revision" => json!({"type":"integer","minimum":1}),
+            "trigger" => {
+                json!({"type":"object","required":["kind"],"description":"Use a scheduled_at, interval, cron, external webhook, dependency task_events or workflow_events trigger. See workflow_catalog kind=triggers.","properties":{
+                "kind":{"enum":["scheduled_at","interval","cron","external","dependency","workflow_events"]},
+                "scheduledAt":{"type":"integer"},"intervalSeconds":{"type":"integer"},"intervalAnchorAt":{"type":"integer"},"timezone":{"type":"string"},"cronExpr":{"type":"string"},
+                "catchUpPolicy":{"type":"object","properties":{"mode":{"enum":["skip_missed","run_once_for_latest_missed","run_all_missed"]},"maxCount":{"type":"integer"}}},
+                "source":{"const":"webhook"},"policy":{"type":"object","description":"mode=task_events, dependsOnTaskIds, events and optional schedule"},
+                "workflowIds":{"type":"array","items":{"type":"string"}},"events":{"type":"array","items":{"type":"string"}},"schedule":{"type":"object"}
+            },"additionalProperties":false})
+            }
+            "action" => {
+                json!({"type":"string","enum":["create","update","pause","resume","finish","delete"]})
+            }
+            "expectedGeneration" | "expectedRevision" | "revision" => {
+                json!({"type":"integer","minimum":1})
+            }
             "mode" => {
                 json!({"type":"string","enum":["completion","progress"],"default":"completion"})
             }
@@ -106,7 +130,7 @@ pub(crate) fn schema(name: &str) -> Value {
                 json!({"type":"integer","minimum":0,"description":"Optional observation window in milliseconds. Omit to keep waiting. Zero returns immediately."})
             }
             "definition" => {
-                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of input, agent, mapping, tool, Python or Node.js code, parallel, conditional, loop, foreach and pinned workflow steps with optional retryConfig. See workflow_catalog."})
+                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of sleep, sleepUntil, input, agent, mapping, tool, Python or Node.js code, parallel, conditional, loop, foreach and pinned workflow steps with optional retryConfig. See workflow_catalog."})
             }
             "bundle" => {
                 json!({"type":"object","required":["root","workflows"],"additionalProperties":false,"properties":{
@@ -205,6 +229,30 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
             .any(|k| !matches!(k.as_str(), "initData" | "inputData" | "resumeData"))
     {
         return Err(invalid("unknown fork override"));
+    }
+    if name == "workflow_schedule_set" {
+        match args.get("action").and_then(Value::as_str) {
+            Some("create")
+                if args.contains_key("revision")
+                    && args.contains_key("trigger")
+                    && !args.contains_key("scheduleId")
+                    && !args.contains_key("expectedGeneration") => {}
+            Some("create") => {
+                return Err(invalid(
+                    "create requires revision and trigger and assigns its own scheduleId",
+                ));
+            }
+            Some("update" | "pause" | "resume" | "finish" | "delete")
+                if args.contains_key("scheduleId") => {}
+            _ => return Err(invalid("specify a supported action and scheduleId")),
+        }
+    }
+    if name == "workflow_schedule_list"
+        && args
+            .get("view")
+            .is_some_and(|v| v != "history" && v != "detail")
+    {
+        return Err(invalid("use detail or history"));
     }
     if name == "workflow_run_wait" {
         match args.get("mode").and_then(Value::as_str) {

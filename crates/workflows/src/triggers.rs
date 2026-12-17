@@ -1,0 +1,951 @@
+//! Triggers are versioned independently of the graph. Runtime progress and
+//! operator edits use the same CAS, but only edits change the public generation.
+//! A firing, its cursor, provenance and the new run are committed together.
+use super::*;
+use anyhow::{Context, bail, ensure};
+use pioneer_crud::{CrudStore, WORKFLOW_PAGE};
+use pioneer_triggers::{CatchUpPolicy, Schedule, Scheduler, TriggerSpec};
+use service::{load, string};
+use std::sync::Mutex;
+
+type Writes = Vec<(Record, Option<i64>)>;
+
+pub(super) fn transition(row: Record, event: Record) -> Result<Writes> {
+    let mut writes = vec![];
+    let body: Value = serde_json::from_str(&event.body)?;
+    if let Some(outcome) = body.get("outcome") {
+        let mut outcome = outcome.clone();
+        if let Some(via) = body.get("via") {
+            outcome["via"] = via.clone();
+        }
+        writes.push((
+            record(
+                &Scope::of(&row),
+                "outcome",
+                "",
+                &row.workflow_id,
+                0,
+                outcome.to_string(),
+                false,
+            ),
+            None,
+        ));
+    }
+    let prev = row.version - 1;
+    writes.extend([(row, Some(prev)), (event, None)]);
+    Ok(writes)
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum Spec {
+    ScheduledAt {
+        scheduled_at: i64,
+        timezone: Option<String>,
+        catch_up_policy: Option<CatchUpPolicy>,
+    },
+    Interval {
+        interval_seconds: i64,
+        interval_anchor_at: Option<i64>,
+        catch_up_policy: Option<CatchUpPolicy>,
+    },
+    Cron {
+        cron_expr: String,
+        timezone: String,
+        catch_up_policy: Option<CatchUpPolicy>,
+    },
+    External {
+        source: String,
+    },
+    Dependency {
+        policy: pioneer_protocol::TaskDependencyTriggerPolicy,
+    },
+    WorkflowEvents {
+        workflow_ids: Vec<String>,
+        events: Vec<Status>,
+        schedule: Option<Schedule>,
+    },
+}
+
+impl Spec {
+    fn timer(&self) -> Option<TriggerSpec> {
+        match self {
+            Self::ScheduledAt {
+                scheduled_at,
+                timezone,
+                catch_up_policy,
+            } => Some(TriggerSpec::ScheduledAt {
+                scheduled_at: *scheduled_at,
+                timezone: timezone.clone(),
+                catch_up_policy: *catch_up_policy,
+            }),
+            Self::Interval {
+                interval_seconds,
+                interval_anchor_at,
+                catch_up_policy,
+            } => Some(TriggerSpec::Interval {
+                interval_seconds: *interval_seconds,
+                interval_anchor_at: *interval_anchor_at,
+                catch_up_policy: *catch_up_policy,
+            }),
+            Self::Cron {
+                cron_expr,
+                timezone,
+                catch_up_policy,
+            } => Some(TriggerSpec::Cron {
+                cron_expr: cron_expr.clone(),
+                timezone: timezone.clone(),
+                catch_up_policy: *catch_up_policy,
+            }),
+            Self::Dependency { policy } => policy.schedule.as_ref().map(Into::into),
+            Self::WorkflowEvents { schedule, .. } => schedule.as_ref().map(Into::into),
+            Self::External { .. } => None,
+        }
+    }
+    fn events(&self) -> bool {
+        matches!(self, Self::WorkflowEvents { .. } | Self::Dependency { .. })
+    }
+    fn task_sources(&self) -> Option<&pioneer_protocol::TaskDependencyTriggerPolicy> {
+        match self {
+            Self::Dependency { policy } => Some(policy),
+            _ => None,
+        }
+    }
+    fn webhook(&self) -> bool {
+        matches!(self, Self::External { .. })
+    }
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::WorkflowEvents {
+                workflow_ids,
+                events,
+                ..
+            } => {
+                ensure!(
+                    !workflow_ids.is_empty()
+                        && !events.is_empty()
+                        && events.iter().all(|s| s.terminal() || *s == Status::Blocked),
+                    "invalid_trigger"
+                );
+            }
+            Self::Dependency { policy } => {
+                let spec = TriggerSpec::Dependency {
+                    policy: policy.clone(),
+                };
+                ensure!(
+                    spec.subscription().is_some() && Scheduler::validate(&spec).is_ok(),
+                    "invalid_trigger"
+                );
+            }
+            Self::External { source } => ensure!(source == "webhook", "invalid_trigger"),
+            _ => {}
+        }
+        if let Some(spec) = self.timer() {
+            Scheduler::validate(&spec).map_err(|_| {
+                Issue::new(
+                    "invalid_trigger",
+                    "trigger",
+                    "Check the time, timezone and catch-up settings against the trigger schema.",
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum State {
+    Active,
+    Paused,
+    Finished,
+    Deleted,
+}
+#[derive(Serialize, Deserialize)]
+struct Trigger {
+    spec: Spec,
+    state: State,
+    generation: i64,
+    next: Option<i64>,
+    cursors: BTreeMap<String, i64>,
+    template: Run,
+    admission: Value,
+    key: Option<String>,
+    last: Option<Value>,
+    count: u64,
+}
+
+fn now() -> i64 {
+    (execution::now_ms() / 1000) as i64
+}
+fn trigger_id(key: &str) -> String {
+    hash(&["workflow-trigger", key])[..21].to_owned()
+}
+impl Trigger {
+    fn view(&self, row: &Record) -> Value {
+        json!({"scheduleId":row.id,"workflowId":row.workflow_id,"revision":self.template.revision,
+            "generation":self.generation,"state":self.state,"trigger":self.spec,
+            "nextFireAt":self.next,"lastOccurrence":self.last,"runCount":self.count})
+    }
+    fn row(&self, scope: &Scope, id: &str, wf: &str, version: i64) -> Result<Record> {
+        let mut row = record(
+            scope,
+            "trigger",
+            id,
+            wf,
+            version,
+            serde_json::to_string(self)?,
+            self.state == State::Active && !self.spec.webhook(),
+        );
+        row.pending_card = true;
+        Ok(row)
+    }
+    async fn reset(&mut self, service: &WorkflowService, scope: &Scope) -> Result<()> {
+        self.cursors.clear();
+        match &self.spec {
+            Spec::Dependency { policy } => {
+                for id in &policy.depends_on_task_ids {
+                    service
+                        .host
+                        .authorize_binding(
+                            &service.origin,
+                            &Binding {
+                                task: id.clone(),
+                                run: None,
+                            },
+                            "workflow_run_get",
+                        )
+                        .await?;
+                    self.cursors
+                        .insert(id.clone(), service.store.task_event_frontier(id).await?);
+                }
+            }
+            Spec::WorkflowEvents { workflow_ids, .. } => {
+                for id in workflow_ids {
+                    load(&service.store, scope, id, "workflow").await?;
+                    let seq = service
+                        .store
+                        .workflow_history(scope, "outcome", Some(id), "")
+                        .await?
+                        .first()
+                        .map_or(0, |r| r.version);
+                    self.cursors.insert(id.clone(), seq);
+                }
+            }
+            _ => {}
+        }
+        ensure!(
+            service
+                .host
+                .check_trigger(
+                    scope,
+                    &self.admission,
+                    self.spec.events(),
+                    self.spec.task_sources()
+                )
+                .await?,
+            "access_denied"
+        );
+        self.next = self
+            .spec
+            .timer()
+            .map(|t| Scheduler::initial_next_fire_at(&t, now()))
+            .transpose()?
+            .flatten();
+        self.state = State::Active;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct ConcurrentFire;
+impl std::fmt::Display for ConcurrentFire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("concurrent firing")
+    }
+}
+impl std::error::Error for ConcurrentFire {}
+// Deleted bindings are retained for idempotent management and audit.
+// Use the last visible ID as a cursor when a page crosses tombstones.
+async fn binding_page(
+    store: &CrudStore,
+    scope: &Scope,
+    wf: Option<&str>,
+    cursor: &str,
+) -> Result<(Vec<(Record, Trigger)>, Option<String>)> {
+    let mut before = cursor.to_owned();
+    let mut items = Vec::new();
+    loop {
+        let rows = store
+            .workflow_history(scope, "trigger", wf, &before)
+            .await?;
+        let more = rows.len() == WORKFLOW_PAGE as usize;
+        for row in rows {
+            before = row.id.clone();
+            let binding: Trigger = serde_json::from_str(&row.body)?;
+            if binding.state == State::Deleted {
+                continue;
+            }
+            items.push((row, binding));
+            if items.len() == WORKFLOW_PAGE as usize {
+                return Ok((items, Some(before)));
+            }
+        }
+        if !more {
+            return Ok((items, None));
+        }
+    }
+}
+impl WorkflowService {
+    // URLs are issued only for explicit management/detail, never stored in
+    // receipts, cards, graph revisions or the schedule collection.
+    async fn endpoint(&self, scope: &Scope, mut result: Value) -> Result<Value> {
+        if result["trigger"]["kind"] == "external" && result["state"] == "active" {
+            let id = string(&result, "scheduleId")?;
+            let row = load(&self.store, scope, id, "trigger").await?;
+            let current: Trigger = serde_json::from_str(&row.body)?;
+            if current.state == State::Active
+                && result["generation"] == current.generation
+                && let Some(key) = &current.key
+            {
+                let (url, network) = self.host.webhook_endpoint(id, key, false).await?;
+                result["webhookUrl"] = json!(url);
+                result["webhookScope"] = json!(network);
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) async fn schedules(&self, scope: &Scope, args: &Value) -> Result<Value> {
+        let id = args["scheduleId"].as_str();
+        let wf = args["workflowId"].as_str();
+        let cursor = args["cursor"].as_str().unwrap_or("");
+        let history = args["view"] == "history";
+        if let Some(id) = id {
+            let row = load(&self.store, scope, id, "trigger").await?;
+            let t: Trigger = serde_json::from_str(&row.body)?;
+            ensure!(
+                (history || t.state != State::Deleted) && wf.is_none_or(|f| f == row.workflow_id),
+                "not_found"
+            );
+            if !history {
+                let view = t.view(&row);
+                if t.spec.webhook() && self.allowed.iter().any(|n| n == "workflow_schedule_set") {
+                    ensure!(
+                        self.host
+                            .authorize(&self.origin, "workflow_schedule_set")
+                            .await?
+                            == *scope,
+                        "access_denied"
+                    );
+                    return self.endpoint(scope, view).await;
+                }
+                return Ok(view);
+            }
+        }
+        if !history {
+            let (bindings, next) = binding_page(&self.store, scope, wf, cursor).await?;
+            let items = bindings
+                .iter()
+                .map(|(row, t)| t.view(row))
+                .collect::<Vec<_>>();
+            return Ok(json!({"items":items,"nextCursor":next}));
+        }
+        let id = id.context("invalid_trigger")?;
+        let rows = self
+            .store
+            .workflow_history(scope, "occurrence", Some(id), cursor)
+            .await?;
+        let mut items = vec![];
+        for row in &rows {
+            let mut occurrence = serde_json::from_str::<Value>(&row.body)?;
+            if let Some(rid) = occurrence["runId"].as_str()
+                && let Some(run) = self.store.workflow_record(scope, rid).await?
+            {
+                occurrence["runStatus"] = json!(serde_json::from_str::<Run>(&run.body)?.status);
+            }
+            items.push(occurrence);
+        }
+        let next = (rows.len() == WORKFLOW_PAGE as usize).then(|| &rows[rows.len() - 1].id);
+        Ok(json!({"items":items,"nextCursor":next}))
+    }
+
+    pub(super) async fn set_schedule(&self, scope: &Scope, args: &Value) -> Result<Value> {
+        // The dispatcher increments the storage version, never the user's
+        // generation. Re-read an intervening firing before applying an edit.
+        loop {
+            match self.try_set_schedule(scope, args).await {
+                Err(e) if e.is::<ConcurrentFire>() => tokio::task::yield_now().await,
+                other => return other,
+            }
+        }
+    }
+    async fn try_set_schedule(&self, scope: &Scope, args: &Value) -> Result<Value> {
+        let wf = string(args, "workflowId")?;
+        let key = format!(
+            "req_{}",
+            hash(&[
+                &scope.workspace,
+                &scope.root,
+                &scope.owner,
+                string(args, "requestId")?
+            ])
+        );
+        let mut canonical = args.clone();
+        canonical.sort_all_objects();
+        let signature = hash(&["workflow_schedule_set", &serde_json::to_string(&canonical)?]);
+        if let Some(view) = self.receipt(scope, &key, &signature).await? {
+            return self.endpoint(scope, view).await;
+        }
+        let action = string(args, "action")?;
+        let head = load(&self.store, scope, wf, "workflow").await?;
+        let meta: Head = serde_json::from_str(&head.body)?;
+        let mut grants = vec![];
+        let id = if action == "create" {
+            ensure!(args.get("scheduleId").is_none(), "invalid_trigger");
+            trigger_id(&key)
+        } else {
+            string(args, "scheduleId")?.to_owned()
+        };
+        let (mut prior, expected) = if action == "create" {
+            (None, None)
+        } else {
+            let row = load(&self.store, scope, &id, "trigger").await?;
+            let prior: Trigger = serde_json::from_str(&row.body)?;
+            ensure!(
+                row.workflow_id == wf && prior.state != State::Deleted,
+                "not_found"
+            );
+            if let Some(g) = args["expectedGeneration"].as_i64() {
+                ensure!(g == prior.generation, "revision_conflict");
+            }
+            (Some(prior), Some(row.version))
+        };
+        let generation = prior.as_ref().map_or(1, |t| t.generation + 1);
+        let mut t = match action {
+            "create" | "update" => {
+                ensure!(!meta.archived, "archived");
+                let rev = args["revision"]
+                    .as_i64()
+                    .or_else(|| prior.as_ref().map(|t| t.template.revision))
+                    .context("revision required")?;
+                let spec: Spec = if let Some(v) = args.get("trigger") {
+                    serde_json::from_value(v.clone())
+                        .map_err(|_| anyhow::anyhow!("invalid_trigger"))?
+                } else {
+                    prior.as_ref().context("invalid_trigger")?.spec.clone()
+                };
+                spec.validate()?;
+                let input = args
+                    .get("inputData")
+                    .cloned()
+                    .or_else(|| prior.as_ref().map(|t| t.template.input.clone()))
+                    .unwrap_or_else(|| json!({}));
+                let plan = service::definition(&self.store, scope, wf, rev).await?;
+                plan.require_resources(&*self.host)?;
+                if spec.timer().is_some() {
+                    plan.check_input(&input)?;
+                }
+                let title = plan
+                    .doc
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| plan.doc.id.clone());
+                let template = plan
+                    .prepare_run(
+                        &*self.host,
+                        &self.origin,
+                        rev,
+                        title,
+                        input,
+                        &mut grants,
+                        None,
+                    )
+                    .await?;
+                let admission = self.host.program_authority(&self.origin).await?;
+                let secret = if spec.webhook() {
+                    let secret = prior
+                        .as_ref()
+                        .and_then(|t| t.key.clone())
+                        .unwrap_or_else(|| hash(&["workflow-webhook", &key]));
+                    self.host.webhook_endpoint(&id, &secret, true).await?;
+                    Some(secret)
+                } else {
+                    None
+                };
+                let mut t = Trigger {
+                    spec,
+                    template,
+                    admission,
+                    key: secret,
+                    generation,
+                    state: State::Active,
+                    next: None,
+                    cursors: Default::default(),
+                    last: prior.as_ref().and_then(|t| t.last.clone()),
+                    count: prior.as_ref().map_or(0, |t| t.count),
+                };
+                t.reset(self, scope).await?;
+                if let Some(old) = prior.as_ref() {
+                    // Editing only the input or pinned revision must not discard
+                    // pending events or move an interval's anchor to edit time.
+                    if old.state == State::Active {
+                        if old.spec.timer() == t.spec.timer() {
+                            t.next = old.next;
+                        }
+                        if std::mem::discriminant(&old.spec) == std::mem::discriminant(&t.spec) {
+                            for (source, seq) in &mut t.cursors {
+                                if let Some(previous) = old.cursors.get(source) {
+                                    *seq = *previous;
+                                }
+                            }
+                        }
+                    } else if old.state == State::Paused {
+                        t.state = State::Paused;
+                        t.next = None;
+                    } else if args.get("trigger").is_none() {
+                        // A revision-only edit cannot re-arm a consumed one-shot.
+                        t.state = State::Finished;
+                        t.next = None;
+                    }
+                }
+                t
+            }
+            "pause" | "resume" | "finish" | "delete" => {
+                ensure!(
+                    args.get("revision").is_none()
+                        && args.get("trigger").is_none()
+                        && args.get("inputData").is_none(),
+                    "invalid_trigger"
+                );
+                let mut t = prior.take().context("not_found")?;
+                match action {
+                    "pause" if t.state == State::Active => {
+                        t.state = State::Paused;
+                        t.next = None;
+                    }
+                    "resume" if t.state == State::Paused => {
+                        ensure!(!meta.archived, "archived");
+                        t.reset(self, scope).await?;
+                    }
+                    "finish" => {
+                        t.state = State::Finished;
+                        t.next = None;
+                    }
+                    "delete" => {
+                        t.state = State::Deleted;
+                        t.key = None;
+                        t.next = None;
+                    }
+                    _ => bail!("invalid_transition"),
+                }
+                t
+            }
+            _ => bail!("invalid_trigger"),
+        };
+        t.generation = generation;
+        let row = t.row(scope, &id, wf, expected.unwrap_or(0) + 1)?;
+        let result = t.view(&row);
+        let receipt = record(
+            scope,
+            "receipt",
+            &key,
+            wf,
+            1,
+            json!({"signature":signature,"result":result}).to_string(),
+            false,
+        );
+        let applied = self
+            .store
+            .publish_workflow(
+                scope,
+                Some((wf, head.version)),
+                vec![(row, expected), (receipt, None)],
+                &grants,
+            )
+            .await?;
+        let result = if applied {
+            result
+        } else if let Some(replayed) = self.receipt(scope, &key, &signature).await? {
+            replayed
+        } else {
+            if let Some(version) = expected {
+                let latest = load(&self.store, scope, &id, "trigger").await?;
+                let current: Trigger = serde_json::from_str(&latest.body)?;
+                if current.generation == generation - 1 && latest.version != version {
+                    return Err(ConcurrentFire.into());
+                }
+            }
+            bail!("revision_conflict")
+        };
+        self.endpoint(scope, result).await
+    }
+}
+
+// An observation of a future deadline arms it for this live dispatcher.
+// Process-local state affects lateness only. Durable CAS decides ownership.
+#[derive(Default)]
+pub(super) struct Clocks(Mutex<BTreeMap<String, (i64, i64)>>);
+impl Clocks {
+    fn armed(&self, row: &Record, t: &Trigger, now: i64) -> bool {
+        let mut clocks = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(at) = t.next else {
+            clocks.remove(&row.id);
+            return false;
+        };
+        let slot = (t.generation, at);
+        if at > now {
+            clocks.insert(row.id.clone(), slot);
+            false
+        } else {
+            clocks.get(&row.id) == Some(&slot)
+        }
+    }
+    pub fn retain(&self, ids: &BTreeSet<String>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .retain(|id, _| ids.contains(id));
+    }
+}
+
+struct Fire {
+    origin: Value,
+    data: Option<(&'static str, Value)>,
+    via: Vec<String>,
+}
+
+impl Trigger {
+    // Read only committed source events, never reconstruct a missed firing
+    // from the latest status. Advance the cursor even over unmatched events.
+    async fn collect(
+        &mut self,
+        store: &CrudStore,
+        scope: &Scope,
+        events: &mut Vec<Fire>,
+    ) -> Result<bool> {
+        let mut changed = false;
+        for (id, seq) in &mut self.cursors {
+            match &self.spec {
+                Spec::Dependency { policy } => {
+                    let page = store
+                        .get_task_events_page(id, Some(*seq), WORKFLOW_PAGE as usize)
+                        .await?;
+                    for event in page.events {
+                        *seq = event.sequence;
+                        changed = true;
+                        if let Some(mut src) =
+                            pioneer_crud::task_subscription_source(&event.id, &event.payload)
+                            && policy.events.contains(&src.event)
+                        {
+                            store.resolve_task_subscription_candidate(&mut src).await?;
+                            events.push(Fire {
+                                origin: json!({"kind":"task_event","eventId":event.id,"taskId":id,
+                                    "sourceRunId":src.run_id,"event":src.event}),
+                                via: vec![],
+                                data: Some(("event", json!(src))),
+                            });
+                            break;
+                        }
+                    }
+                }
+                Spec::WorkflowEvents { events: filter, .. } => {
+                    if let Some(row) = store.workflow_next_outcome(scope, id, *seq).await? {
+                        changed = true;
+                        *seq = row.version;
+                        let mut data: Value = serde_json::from_str(&row.body)?;
+                        let via = match data.as_object_mut().and_then(|obj| obj.remove("via")) {
+                            Some(v) => serde_json::from_value(v)?,
+                            None => vec![],
+                        };
+                        let status: Status = serde_json::from_value(data["status"].clone())?;
+                        if filter.contains(&status) {
+                            events.push(Fire{
+                                origin:json!({"kind":"workflow_event","eventId":row.id,"sourceWorkflowId":id,
+                                    "sourceRunId":data["runId"],"event":status}),
+                                via,
+                                data:Some(("event",data)),
+                            });
+                        }
+                    }
+                }
+                _ => bail!("invalid_trigger"),
+            }
+        }
+        Ok(changed)
+    }
+    fn log(
+        &mut self,
+        row: &Record,
+        mut origin: Value,
+        outcome: &str,
+        run: Option<&str>,
+        writes: &mut Writes,
+    ) {
+        origin["outcome"] = json!(outcome);
+        origin["recordedAtMs"] = json!(execution::now_ms());
+        origin["revision"] = json!(self.template.revision);
+        origin["runId"] = json!(run);
+        let id = format!("occ_{}_{:020}_{:020}", row.id, row.version, writes.len());
+        writes.push((
+            record(
+                &Scope::of(row),
+                "occurrence",
+                &id,
+                &row.id,
+                row.version,
+                origin.to_string(),
+                false,
+            ),
+            None,
+        ));
+        self.last = Some(origin);
+    }
+    async fn dispatch(
+        &mut self,
+        store: &CrudStore,
+        host: &dyn Host,
+        row: &Record,
+        fires: Vec<Fire>,
+        mut writes: Writes,
+    ) -> Result<Option<Vec<String>>> {
+        let scope = Scope::of(row);
+        let wf = &row.workflow_id;
+        let visible = !fires.is_empty() || !writes.is_empty();
+        let mut guards = None;
+        let mut run_ids = vec![];
+        if !fires.is_empty() {
+            let head = load(store, &scope, wf, "workflow").await?;
+            let meta: Head = serde_json::from_str(&head.body)?;
+            guards = Some((wf.as_str(), head.version));
+            let plan = service::definition(store, &scope, wf, self.template.revision).await?;
+            let denied = if meta.archived {
+                Some("archived")
+            } else if !host
+                .check_trigger(
+                    &scope,
+                    &self.admission,
+                    self.spec.events(),
+                    self.spec.task_sources(),
+                )
+                .await?
+            {
+                Some("access_denied")
+            } else if plan.require_resources(host).is_err() {
+                Some("resource_unavailable")
+            } else {
+                None
+            };
+            for mut fire in fires {
+                fire.origin["scheduleId"] = json!(row.id);
+                fire.origin["generation"] = json!(self.generation);
+                let mut run = self.template.clone();
+                if let Some((field, data)) = fire.data {
+                    if !run.input.is_object() {
+                        run.input = json!({"inputData":run.input});
+                    }
+                    run.input[field] = data;
+                }
+                if let Some(code) = denied.or_else(|| {
+                    plan.check_input(&run.input)
+                        .is_err()
+                        .then_some("input_schema_failed")
+                }) {
+                    if self.spec.webhook() {
+                        bail!(code)
+                    }
+                    if code == "access_denied" {
+                        fire.origin = json!({"scheduleId":row.id,"kind":fire.origin["kind"],"generation":self.generation});
+                    }
+                    self.log(row, fire.origin, code, None, &mut writes);
+                    continue;
+                }
+                // Tickets pin the selection, not the identity of a dispatch.
+                // Child instances also receive fresh nonces in batch::poll_group.
+                for launch in &mut run.launches {
+                    launch.nonce = uuid::Uuid::new_v4().simple().to_string();
+                }
+                // A single event must not feed back into its own subscription.
+                // Independent deliveries (including identical POSTs) start new chains.
+                if fire.via.contains(&row.id) {
+                    fire.origin["reason"] = json!("event_feedback");
+                    self.log(row, fire.origin, "skipped", None, &mut writes);
+                    continue;
+                }
+                run.trigger_path = fire.via;
+                run.trigger_path.push(row.id.clone());
+                run.trigger = Some(fire.origin.clone());
+                let result = service::add_run(&scope, wf, run, &mut writes)?;
+                let rid = string(&result, "runId")?;
+                self.count += 1;
+                self.log(row, fire.origin, "published", Some(rid), &mut writes);
+                run_ids.push(rid.to_owned());
+            }
+        }
+        let mut changed = self.row(&scope, &row.id, wf, row.version + 1)?;
+        changed.pending_card = visible || row.pending_card;
+        writes.push((changed, Some(row.version)));
+        Ok(store
+            .workflow_commit(&scope, guards, writes)
+            .await?
+            .then_some(run_ids))
+    }
+}
+
+pub(super) async fn advance(
+    store: &CrudStore,
+    host: &dyn Host,
+    row: &Record,
+    clocks: &Clocks,
+    deadline: &mut Option<u64>,
+) -> Result<()> {
+    let mut t: Trigger = serde_json::from_str(&row.body)?;
+    if t.state != State::Active || t.spec.webhook() {
+        return Ok(());
+    }
+    let now = now();
+    let mut fires = vec![];
+    let mut writes = vec![];
+    let armed = clocks.armed(row, &t, now);
+    if let Some(at) = t.next {
+        if at > now {
+            let ms = (at as u64).saturating_mul(1000);
+            *deadline = Some(deadline.map_or(ms, |v| v.min(ms)));
+        } else {
+            let spec = t.spec.timer().context("missing timer")?;
+            let due = Scheduler::due(&spec, at, now, armed, WORKFLOW_PAGE as usize)?;
+            t.next = due.next_fire_at;
+            if due.exhausted && !t.spec.events() {
+                t.state = State::Finished;
+            }
+            if due.fire_times.first().copied() != Some(at) {
+                let mut skipped = json!({"kind":"schedule","scheduledAt":at,"scheduleId":row.id,"generation":t.generation});
+                if let Some(next) = due.fire_times.first() {
+                    skipped["before"] = json!(next);
+                } else {
+                    skipped["through"] = json!(due.last_fire_at);
+                }
+                t.log(row, skipped, "skipped", None, &mut writes);
+            }
+            for ts in due.fire_times {
+                fires.push(Fire {
+                    origin: json!({"kind":"schedule","scheduledAt":ts}),
+                    via: vec![],
+                    data: None,
+                });
+            }
+        }
+    }
+    let moved = t.collect(store, &Scope::of(row), &mut fires).await?;
+    if moved || !fires.is_empty() || !writes.is_empty() {
+        t.dispatch(store, host, row, fires, writes).await?;
+    }
+    Ok(())
+}
+
+// Only the HTTP adapter uses this lookup. Never return the raw binding or
+// launch authority to a remote caller. Authentication precedes body reads.
+pub async fn webhook_binding(store: &CrudStore, id: &str) -> Result<Option<String>> {
+    let Some(row) = store.workflow_webhook_binding(id).await? else {
+        return Ok(None);
+    };
+    let t: Trigger = serde_json::from_str(&row.body)?;
+    Ok(t.key)
+}
+
+pub async fn accept_webhook(
+    store: &CrudStore,
+    host: &dyn Host,
+    id: &str,
+    key: &str,
+    input: &pioneer_protocol::WebhookInput,
+) -> Result<String> {
+    let mut payload = json!(input);
+    if input.encoding == pioneer_protocol::WebhookEncoding::Utf8
+        && let Ok(parsed) = parse_json(input.body.as_bytes())
+    {
+        payload["json"] = parsed;
+    }
+    let request = uuid::Uuid::new_v4().simple().to_string();
+    loop {
+        let row = store
+            .workflow_webhook_binding(id)
+            .await?
+            .context("not_found")?;
+        let mut t: Trigger = serde_json::from_str(&row.body)?;
+        ensure!(
+            t.key.as_deref() == Some(key) && t.spec.webhook(),
+            "not_found"
+        );
+        ensure!(t.state == State::Active, "invalid_transition");
+        let fire = Fire {
+            origin: json!({"kind":"webhook","requestId":request}),
+            via: vec![],
+            data: Some(("webhook", payload.clone())),
+        };
+        if let Some(mut runs) = t.dispatch(store, host, &row, vec![fire], vec![]).await? {
+            return runs.pop().context("missing webhook run");
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+// Keep a compact projection on the definition, including the actual run
+// outcome. The history endpoint owns full keyset pagination.
+pub(super) async fn summary(store: &CrudStore, scope: &Scope, wf: &str) -> Result<Value> {
+    let (bindings, next) = binding_page(store, scope, Some(wf), "").await?;
+    if bindings.is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut items = vec![];
+    for (row, trigger) in bindings {
+        let mut item = json!({"scheduleId":row.id,"generation":trigger.generation,
+            "revision":trigger.template.revision,"kind":json!(trigger.spec)["kind"],
+            "state":trigger.state,"nextFireAt":trigger.next,"runCount":trigger.count,
+            "lastOccurrence":trigger.last});
+        if let Some(id) = item["lastOccurrence"]["runId"].as_str()
+            && let Some(record) = store.workflow_record(scope, id).await?
+        {
+            let run: Run = serde_json::from_str(&record.body)?;
+            item["lastStatus"] = json!(run.status);
+            item["wakeAtMs"] = run.view(&record)["wakeAtMs"].clone();
+        }
+        items.push(item);
+    }
+    Ok(json!({"items":items,"nextCursor":next}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_event_subscriptions_share_the_calendar_and_preserve_all_five_event_types() {
+        let mut spec = json!({"kind":"dependency","policy":{
+            "mode":"task_events","dependsOnTaskIds":["source"],
+            "events":["review_required","run_succeeded","run_failed","run_blocked","run_cancelled"],
+            "schedule":{"kind":"cron","cronExpr":"0 9 * * 1-5","timezone":"Europe/Moscow"}
+        }});
+        let subscription: Spec = serde_json::from_value(spec.clone()).unwrap();
+        subscription.validate().unwrap();
+        assert_eq!(subscription.task_sources().unwrap().events.len(), 5);
+        let calendar: Spec = serde_json::from_value(spec["policy"]["schedule"].clone()).unwrap();
+        assert_eq!(subscription.timer(), calendar.timer());
+        spec["policy"].as_object_mut().unwrap().remove("schedule");
+        let only_events: Spec = serde_json::from_value(spec.clone()).unwrap();
+        only_events.validate().unwrap();
+        assert!(only_events.timer().is_none());
+        spec["policy"]["events"] = json!([]);
+        assert!(
+            serde_json::from_value::<Spec>(spec)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+    }
+}

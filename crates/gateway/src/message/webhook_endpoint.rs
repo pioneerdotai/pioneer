@@ -17,7 +17,29 @@ impl MessageProcessor {
             .expect("Gateway listen address lock") = Some(address);
     }
 
-    pub(crate) async fn task_webhook_base_url(&self) -> Result<(GatewayBaseUrl, &'static str)> {
+    /// Only expose this capability after the caller has authorized access
+    /// to the individual binding. Never include it in a list or timeline.
+    pub(crate) async fn webhook_endpoint(
+        &self,
+        target: pioneer_protocol::WebhookTarget,
+        id: &str,
+        key: &str,
+    ) -> Result<(String, &'static str)> {
+        use pioneer_protocol::WebhookTarget;
+        let (base, scope) = self.webhook_base_url().await?;
+        let secret = zeroize::Zeroizing::new(
+            self.gateway_secrets()
+                .get_webhook_secret(key)?
+                .context("webhook_unavailable")?,
+        );
+        let url = match target {
+            WebhookTarget::Task => base.task_webhook_url(id, secret.as_str())?,
+            WebhookTarget::Workflow => base.workflow_webhook_url(id, secret.as_str())?,
+        };
+        Ok((url.to_string(), scope))
+    }
+
+    pub(crate) async fn webhook_base_url(&self) -> Result<(GatewayBaseUrl, &'static str)> {
         let _settings_guard = self.gateway_settings_update_lock.lock().await;
         if let Some(supervisor) = &self.remote_access_supervisor {
             let status = supervisor.status_snapshot();

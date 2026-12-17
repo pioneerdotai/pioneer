@@ -145,6 +145,21 @@ struct Fake {
 }
 #[async_trait]
 impl Host for Fake {
+    async fn check_trigger(
+        &self,
+        _: &Scope,
+        _: &Value,
+        _: bool,
+        _: Option<&pioneer_protocol::TaskDependencyTriggerPolicy>,
+    ) -> Result<bool> {
+        Ok(!self.hide_tasks)
+    }
+    async fn webhook_endpoint(&self, id: &str, _: &str, _: bool) -> Result<(String, String)> {
+        Ok((
+            format!("https://example.invalid/webhooks/workflows/{id}/private-test-key"),
+            "loopback".into(),
+        ))
+    }
     async fn catalog(&self, _: &Origin) -> Result<Vec<ProgramTool>> {
         if self.route_gate.is_some() {
             return Ok(["contrast-test","restore-test"].into_iter().map(|id| ProgramTool {
@@ -705,7 +720,7 @@ async fn withdrawn_access_blocks_the_next_task() {
 #[test]
 fn published_commands_and_examples_describe_the_same_language() {
     let specs = specs();
-    assert_eq!(specs.len(), 14);
+    assert_eq!(specs.len(), 16);
     let commands = specs
         .iter()
         .map(|spec| spec.spec.name.as_str())
@@ -713,6 +728,8 @@ fn published_commands_and_examples_describe_the_same_language() {
     assert_eq!(commands.len(), specs.len());
     assert!(commands.contains("workflow_run_cancel"));
     assert!(commands.contains("workflow_run_fork"));
+    assert!(commands.contains("workflow_schedule_set"));
+    assert!(commands.contains("workflow_schedule_list"));
     let wait = &specs
         .iter()
         .find(|s| s.spec.name == "workflow_run_wait")
@@ -1920,6 +1937,7 @@ fn bundled_scripts_are_valid_graphs_without_inherited_agent_tasks() {
         ),
         (include_bytes!("../examples/github.json").as_slice(), 2),
         (include_bytes!("../examples/recheck.json").as_slice(), 0),
+        (include_bytes!("../examples/timers.json").as_slice(), 0),
     ] {
         let doc = parse_json(bytes).unwrap();
         let plan = Plan::compile(doc, vec![]).unwrap();
@@ -3704,5 +3722,345 @@ async fn deep_package_validation_walks_references_and_detects_indirect_cycles() 
     assert_eq!(
         h.command("workflow_list", &json!({})).await.unwrap()["items"],
         json!([])
+    );
+}
+
+async fn timer_workflow(h: &WorkflowService, key: &str, step: Value) -> String {
+    let created=h.command("workflow_create",&json!({"formatVersion":1,"requestId":key,
+        "definition":{"id":key,"inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"graph":[step]}})).await.unwrap();
+    created["workflowId"].as_str().unwrap().into()
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn webhook_deliveries_keep_the_original_body_and_do_not_share_a_run_or_publish_a_secret() {
+    use pioneer_protocol::{WebhookEncoding, WebhookInput};
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let wf = timer_workflow(
+        &h,
+        "echo",
+        json!({"id":"echo","type":"sleepUntil","date":"2000-01-01T10:00:00+03:00"}),
+    )
+    .await;
+    let args = json!({"action":"create","workflowId":wf,"revision":1,"requestId":"bind",
+        "inputData":{"repo":"example"},"trigger":{"kind":"external","source":"webhook"}});
+    let binding = h.command("workflow_schedule_set", &args).await.unwrap();
+    assert_eq!(
+        h.command("workflow_schedule_set", &args).await.unwrap(),
+        binding
+    );
+    let id = binding["scheduleId"].as_str().unwrap();
+    assert!(
+        binding["webhookUrl"]
+            .as_str()
+            .unwrap()
+            .ends_with("/private-test-key")
+    );
+    let key = webhook_binding(&store, id).await.unwrap().unwrap();
+    let input = WebhookInput {
+        content_type: Some("application/json".into()),
+        encoding: WebhookEncoding::Utf8,
+        body: " {\"n\":42}\n".into(),
+    };
+    assert!(
+        accept_webhook(&store, &*h.host, id, "wrong", &input)
+            .await
+            .is_err()
+    );
+    let (a, b) = tokio::join!(
+        accept_webhook(&store, &*h.host, id, &key, &input),
+        accept_webhook(&store, &*h.host, id, &key, &input)
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_ne!(a, b);
+    let view = drive_until_parked(&h, &a).await;
+    assert_eq!(view["status"], "succeeded");
+    assert_eq!(view["trigger"]["scheduleId"], id);
+    let result = h
+        .command("workflow_run_result", &json!({"runId":a}))
+        .await
+        .unwrap();
+    assert_eq!(result["result"]["repo"], "example");
+    assert_eq!(result["result"]["webhook"]["body"], input.body);
+    assert_eq!(result["result"]["webhook"]["json"]["n"], 42);
+    let empty = WebhookInput {
+        body: String::new(),
+        content_type: None,
+        encoding: WebhookEncoding::Utf8,
+    };
+    let third = accept_webhook(&store, &*h.host, id, &key, &empty)
+        .await
+        .unwrap();
+    drive_until_parked(&h, &third).await;
+    let result = h
+        .command("workflow_run_result", &json!({"runId":third}))
+        .await
+        .unwrap();
+    assert_eq!(result["result"]["webhook"]["body"], "");
+    assert!(result["result"]["webhook"].get("json").is_none());
+    let history = h
+        .command(
+            "workflow_schedule_list",
+            &json!({"scheduleId":id,"view":"history"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(history["items"].as_array().unwrap().len(), 3);
+    assert!(!history.to_string().contains("private-test-key"));
+    assert!(!history.to_string().contains("body"));
+    let list = h
+        .command("workflow_schedule_list", &json!({"workflowId":wf}))
+        .await
+        .unwrap();
+    assert_eq!(list["items"][0]["runCount"], 3);
+    assert!(!list.to_string().contains("private-test-key"));
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_schedule_list")
+        .await
+        .unwrap();
+    for kind in ["receipt", "trigger"] {
+        for row in store
+            .workflow_history(&scope, kind, Some(&wf), "")
+            .await
+            .unwrap()
+        {
+            assert!(!row.body.contains("private-test-key"));
+        }
+    }
+    for (i, action) in ["pause", "resume", "delete"].iter().enumerate() {
+        let reply = h
+            .command(
+                "workflow_schedule_set",
+                &json!({"action":action,"workflowId":wf,
+            "scheduleId":id,"expectedGeneration":i+1,"requestId":action}),
+            )
+            .await
+            .unwrap();
+        if *action == "resume" {
+            assert_eq!(reply["webhookUrl"], binding["webhookUrl"]);
+        } else {
+            assert!(
+                accept_webhook(&store, &*h.host, id, &key, &empty)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    assert!(webhook_binding(&store, id).await.unwrap().is_none());
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn schedule_cas_survives_restart_and_keeps_the_pinned_revision_and_absolute_deadline() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let wf = timer_workflow(
+        &h,
+        "delayed",
+        json!({"id":"pause","type":"sleep","duration":300000}),
+    )
+    .await;
+    let binding = h
+        .command(
+            "workflow_schedule_set",
+            &json!({"action":"create","workflowId":wf,"revision":1,
+        "requestId":"once","trigger":{"kind":"scheduled_at","scheduledAt":1}}),
+        )
+        .await
+        .unwrap();
+    let id = binding["scheduleId"].as_str().unwrap();
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_schedule_set")
+        .await
+        .unwrap();
+    let snapshot = service::load(&store, &scope, id, "trigger").await.unwrap();
+    h.command("workflow_update",&json!({"workflowId":wf,"formatVersion":1,"requestId":"edit","expectedRevision":1,
+         "definition":{"id":"delayed","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},
+         "graph":[{"id":"pause","type":"sleep","duration":0}]}})).await.unwrap();
+    for _ in 0..2 {
+        Worker::new(&store, h.host.clone())
+            .process(snapshot.clone())
+            .await
+            .unwrap();
+    }
+    let query = json!({"scheduleId":id,"view":"history"});
+    let history = h.command("workflow_schedule_list", &query).await.unwrap();
+    assert_eq!(history["items"].as_array().unwrap().len(), 1);
+    let run = history["items"][0]["runId"].as_str().unwrap();
+    let current = drive_until_parked(&h, run).await;
+    assert_eq!(current["revision"], 1);
+    assert_eq!(current["status"], "running");
+    assert!(current["wakeAtMs"].as_u64().unwrap() > execution::now_ms());
+    let replayed = drive_until_parked(&h, run).await;
+    assert_eq!(replayed["wakeAtMs"], current["wakeAtMs"]);
+    assert_eq!(replayed["sequence"], current["sequence"]);
+    assert_eq!(
+        h.command("workflow_schedule_list", &json!({"scheduleId":id}))
+            .await
+            .unwrap()["state"],
+        "finished"
+    );
+    h.command(
+        "workflow_run_cancel",
+        &json!({"runId":run,"requestId":"cancel"}),
+    )
+    .await
+    .unwrap();
+    let cancelled = drive_until_parked(&h, run).await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert!(cancelled.get("wakeAtMs").is_none());
+    assert_eq!(
+        h.command("workflow_schedule_list", &query).await.unwrap()["items"][0]["runStatus"],
+        "cancelled"
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn workflow_subscription_reads_each_source_once_and_stops_feedback() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let step = json!({"id":"echo","type":"sleep","duration":0});
+    let a = timer_workflow(&h, "source-a", step.clone()).await;
+    let b = timer_workflow(&h, "source-b", step.clone()).await;
+    let target = timer_workflow(&h, "target", step).await;
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_schedule_set")
+        .await
+        .unwrap();
+    let sub=h.command("workflow_schedule_set",&json!({"workflowId":target,"revision":1,"requestId":"follow",
+        "action":"create","trigger":{"kind":"workflow_events","workflowIds":[a,b,target],"events":["succeeded"]}})).await.unwrap();
+    let sid = sub["scheduleId"].as_str().unwrap();
+    for wf in [&a, &b] {
+        let run = h
+            .command(
+                "workflow_run",
+                &json!({"workflowId":wf,"revision":1,"requestId":wf,"inputData":{}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            drive_until_parked(&h, run["runId"].as_str().unwrap()).await["status"],
+            "succeeded"
+        );
+    }
+    let worker = Worker::new(&store, h.host.clone());
+    let snapshot = service::load(&store, &scope, sid, "trigger").await.unwrap();
+    worker.process(snapshot.clone()).await.unwrap();
+    worker.process(snapshot).await.unwrap();
+    let query = json!({"scheduleId":sid,"view":"history"});
+    let history = h.command("workflow_schedule_list", &query).await.unwrap();
+    let events = history["items"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_ne!(events[0]["sourceWorkflowId"], events[1]["sourceWorkflowId"]);
+    for event in events {
+        let run = event["runId"].as_str().unwrap();
+        drive_until_parked(&h, run).await;
+        let value = h
+            .command("workflow_run_result", &json!({"runId":run}))
+            .await
+            .unwrap();
+        assert_eq!(
+            value["result"]["event"]["workflowId"],
+            event["sourceWorkflowId"]
+        );
+    }
+    for _ in 0..3 {
+        worker
+            .process(service::load(&store, &scope, sid, "trigger").await.unwrap())
+            .await
+            .unwrap();
+    }
+    let list = h.command("workflow_schedule_list", &query).await.unwrap();
+    assert_eq!(list["items"].as_array().unwrap().len(), 4);
+    assert_eq!(list["items"][0]["reason"], "event_feedback");
+    assert_eq!(
+        h.command("workflow_schedule_list", &json!({"scheduleId":sid}))
+            .await
+            .unwrap()["runCount"],
+        2
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn independent_triggers_keep_their_deadlines_and_recheck_permission_before_publication() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let wf = timer_workflow(
+        &h,
+        "monitor",
+        json!({"id":"ready","type":"sleep","duration":0}),
+    )
+    .await;
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_schedule_set")
+        .await
+        .unwrap();
+    let upcoming = execution::now_ms() / 1000 + 3600;
+    let interval = h
+        .command(
+            "workflow_schedule_set",
+            &json!({"workflowId":wf,"revision":1,"action":"create","requestId":"clock",
+        "trigger":{"kind":"interval","intervalSeconds":60,"intervalAnchorAt":upcoming}}),
+        )
+        .await
+        .unwrap();
+    let once = h
+        .command(
+            "workflow_schedule_set",
+            &json!({"workflowId":wf,"revision":1,"action":"create","requestId":"once",
+        "trigger":{"kind":"scheduled_at","scheduledAt":1}}),
+        )
+        .await
+        .unwrap();
+    assert_ne!(interval["scheduleId"], once["scheduleId"]);
+    let update = json!({"workflowId":wf,"action":"update","requestId":"new-input","expectedGeneration":1,
+        "scheduleId":interval["scheduleId"],"inputData":{"check":2}});
+    let edited = h.command("workflow_schedule_set", &update).await.unwrap();
+    assert_eq!(edited["nextFireAt"], upcoming);
+    let paused = h
+        .command(
+            "workflow_schedule_set",
+            &json!({"workflowId":wf,"action":"pause","requestId":"stop-clock",
+        "scheduleId":interval["scheduleId"],"expectedGeneration":2}),
+        )
+        .await
+        .unwrap();
+    assert!(paused["nextFireAt"].is_null());
+    let denied = client(
+        &store,
+        Fake {
+            hide_tasks: true,
+            ..Default::default()
+        },
+    );
+    let id = once["scheduleId"].as_str().unwrap();
+    Worker::new(&store, denied.host.clone())
+        .process(service::load(&store, &scope, id, "trigger").await.unwrap())
+        .await
+        .unwrap();
+    let history = h
+        .command(
+            "workflow_schedule_list",
+            &json!({"scheduleId":id,"view":"history"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(history["items"][0]["outcome"], "access_denied");
+    assert!(history["items"][0]["runId"].is_null());
+    let view = h
+        .command("workflow_get", &json!({"workflowId":wf,"view":"summary"}))
+        .await
+        .unwrap();
+    assert_eq!(view["schedules"]["items"].as_array().unwrap().len(), 2);
+    assert!(
+        h.command("workflow_list", &json!({"workflowId":wf}))
+            .await
+            .unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
 }

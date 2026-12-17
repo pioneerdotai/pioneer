@@ -13780,6 +13780,7 @@ dependencies = [
  "pioneer-postgres-pools",
  "pioneer-postgres-test",
  "pioneer-protocol",
+ "pioneer-triggers",
  "sea-orm",
  "serde",
  "serde_json",
@@ -13834,6 +13835,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pioneer-triggers"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "chrono-tz",
+ "pioneer-protocol",
+]
+
+[[package]]
 name = "pioneer-tunnel"
 version = "1.9.0"
 dependencies = [
@@ -13860,6 +13871,7 @@ version = "1.9.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
  "hex",
  "jsonschema 0.61.2",
  "pioneer-crud",
@@ -13868,6 +13880,7 @@ dependencies = [
  "pioneer-protocol",
  "pioneer-tasks",
  "pioneer-tools",
+ "pioneer-triggers",
  "sea-orm",
  "serde",
  "serde_json",

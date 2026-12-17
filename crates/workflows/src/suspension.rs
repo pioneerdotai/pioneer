@@ -515,7 +515,7 @@ pub async fn respond_to_questionnaire(
         run.answer(id, reply.clone(), Some(form))?;
         let (next, event) = run.snapshot(scope, run_id, &row.workflow_id, row.version + 1)?;
         if store
-            .workflow_commit(scope, None, vec![(next, Some(row.version)), (event, None)])
+            .workflow_commit(scope, None, crate::triggers::transition(next, event)?)
             .await?
         {
             return Ok(());

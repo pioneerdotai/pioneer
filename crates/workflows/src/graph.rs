@@ -88,6 +88,13 @@ fn compile_launch(raw: &Value, path: &str, id: &str) -> Result<Box<AgentToolLaun
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum Node {
+    Sleep {
+        duration: u64,
+    },
+    #[serde(rename = "sleepUntil")]
+    SleepUntil {
+        date: String,
+    },
     Agent {
         #[serde(rename = "agentId")]
         agent: String,
@@ -192,8 +199,22 @@ enum Expr {
 }
 #[derive(Debug)]
 pub struct Mapping(Vec<(Option<String>, Expr)>);
+#[derive(Debug, Clone, Copy)]
+pub enum Timer {
+    Delay(u64),
+    Until(u64),
+}
+impl Timer {
+    pub fn deadline(self, now: u64) -> u64 {
+        match self {
+            Self::Delay(ms) => now.saturating_add(ms),
+            Self::Until(at) => at,
+        }
+    }
+}
 #[derive(Debug)]
 pub enum Op {
+    Timer(Timer),
     Workflow(crate::bundle::Pin),
     Foreach {
         body: Box<Plan>,
@@ -402,6 +423,8 @@ impl Compiler {
             matches!(
                 ty,
                 "input"
+                    | "sleep"
+                    | "sleepUntil"
                     | "agent"
                     | "mapping"
                     | "parallel"
@@ -414,7 +437,10 @@ impl Compiler {
             ) && expected.is_none_or(|x| x == ty
                 || (x == "branch" && matches!(ty, "loop" | "foreach"))
                 || (matches!(x, "branch" | "body")
-                    && matches!(ty, "input" | "tool" | "code" | "agent" | "workflow"))),
+                    && matches!(
+                        ty,
+                        "input" | "sleep" | "sleepUntil" | "tool" | "code" | "agent" | "workflow"
+                    ))),
             Issue::new(
                 "unsupported_feature",
                 format!("{path}.type"),
@@ -598,7 +624,10 @@ impl Compiler {
             incoming = shape;
         }
         let previous = local.as_ref().map(|m| m.id.as_str()).or(input.previous);
-        if matches!(&node, Node::Tool { .. } | Node::Code { .. }) {
+        if matches!(
+            &node,
+            Node::Tool { .. } | Node::Code { .. } | Node::Sleep { .. } | Node::SleepUntil { .. }
+        ) {
             self.connections.push(json!({"target":{"stepId":id,"path":""},"kind":"inputData","sources":[source(previous,&json!(""),"inputData")]}));
         }
         let check = |constraint: &Schema| -> Result<()> {
@@ -607,6 +636,21 @@ impl Compiler {
         };
         let mut approval = None;
         let (op, shape) = match node {
+            Node::Sleep { duration } => (Op::Timer(Timer::Delay(duration)), incoming.clone()),
+            Node::SleepUntil { date } => {
+                let date = chrono::DateTime::parse_from_rfc3339(&date).map_err(|_| {
+                    Issue::new(
+                        "invalid-date",
+                        format!("{path}.date"),
+                        "Use an RFC 3339 timestamp with a time zone.",
+                    )
+                    .step(&id)
+                })?;
+                (
+                    Op::Timer(Timer::Until(date.timestamp_millis().max(0) as u64)),
+                    incoming.clone(),
+                )
+            }
             Node::Workflow {
                 workflow, revision, ..
             } => {
@@ -977,7 +1021,8 @@ impl Plan {
     pub fn leaves(&self) -> impl Iterator<Item = &Step> {
         self.steps.iter().flat_map(|step| match &step.op {
             Op::Parallel(children) => children.as_slice(),
-            Op::Workflow(_)
+            Op::Timer(_)
+            | Op::Workflow(_)
             | Op::Foreach { .. }
             | Op::Input(_)
             | Op::Agent { .. }
@@ -1172,7 +1217,8 @@ impl Plan {
         for step in &self.steps {
             match &step.op {
                 Op::Map(map) => outputs.push(evaluate(step, map, input, &outputs, None)?),
-                Op::Workflow(_)
+                Op::Timer(_)
+                | Op::Workflow(_)
                 | Op::Foreach { .. }
                 | Op::Input(_)
                 | Op::Code { .. }
@@ -1269,6 +1315,8 @@ impl Step {
     }
     pub fn kind(&self) -> &'static str {
         match &self.op {
+            Op::Timer(Timer::Delay(_)) => "sleep",
+            Op::Timer(Timer::Until(_)) => "sleepUntil",
             Op::Workflow(_) => "workflow",
             Op::Foreach { .. } => "foreach",
             Op::Input(_) => "input",

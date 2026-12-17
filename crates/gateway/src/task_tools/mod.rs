@@ -2408,7 +2408,7 @@ impl TaskToolHandler {
             let secret_ref = hex::encode(fingerprint.finalize());
             self.processor
                 .gateway_secrets()
-                .ensure_task_webhook_secret(&secret_ref)
+                .ensure_webhook_secret(&secret_ref)
                 .map_err(|_| ToolError::execution_failed("task_operation_failed"))?;
             create_context.webhook_secret_ref = Some(secret_ref);
         }
@@ -5894,18 +5894,17 @@ pub(crate) async fn enrich_task_webhook_output(
         .webhook_secret_ref
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("webhook secret unavailable"))?;
-    let secret = zeroize::Zeroizing::new(
-        processor
-            .gateway_secrets()
-            .get_task_webhook_secret(secret_ref)?
-            .ok_or_else(|| anyhow::anyhow!("webhook secret unavailable"))?,
-    );
-    let (base_url, scope) = processor.task_webhook_base_url().await?;
-    let url = base_url.task_webhook_url(&trigger.id, secret.as_str())?;
+    let (url, scope) = processor
+        .webhook_endpoint(
+            pioneer_protocol::WebhookTarget::Task,
+            &trigger.id,
+            secret_ref,
+        )
+        .await?;
     let object = output
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("invalid task response"))?;
-    object.insert("webhookUrl".to_owned(), JsonValue::String(url.to_string()));
+    object.insert("webhookUrl".to_owned(), JsonValue::String(url));
     object.insert(
         "webhookScope".to_owned(),
         JsonValue::String(scope.to_owned()),

@@ -81,6 +81,8 @@ workflow_commands!(
     "workflow_update",
     "workflow_run",
     "workflow_run_fork",
+    "workflow_schedule_list",
+    "workflow_schedule_set",
     "workflow_run_get",
     "workflow_run_wait",
     "workflow_run_result",

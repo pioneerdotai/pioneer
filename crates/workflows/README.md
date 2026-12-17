@@ -1,6 +1,14 @@
 # Headless workflows
 
-An agent can save a review procedure once, run it on several changes and retrieve each report after the planning turn ends. The planner can use the same commands in native and CLI turns. A thread shows one definition card and one progress card per run.
+An agent can save a review procedure once, run it on several changes and retrieve each report after the planning turn ends. The planner can use the same commands in native and CLI turns. Manual runs have individual progress cards. Automatic starts update the definition card with the latest occurrence per trigger.
+
+## Timers and triggers
+
+[Timers](examples/timers.json) pass the input through an elapsed absolute date and a relative delay. A running step persists its absolute deadline in milliseconds. The worker wakes at the earliest deadline or a database change. It can still dispatch other branches and release its process between passes. Pausing a run preserves the deadline.
+
+See [automatic starts](../../resources/skills/pioneer/workflows/references/tool-schemas.md#automatic-starts) for the command contract. The [shared scheduler](../triggers/src/lib.rs) computes deadlines and handles missed occurrences for both engines. The [HTTP adapter](../gateway/src/transport/http/webhooks.rs) authenticates incoming POSTs for both endpoint families before reading the body. The existing Tasks route and keystore namespace are stable. Workflow credentials have independent references. Only the reference is stored in the trigger.
+
+The trigger, its launch template and cursors are scoped to the owning workspace, root thread and principal. Each admission rechecks authority. The trigger version fences concurrent dispatch. A separate generation detects operator edits. One transaction advances the cursor, records each decision and adds the run and initial event. Independent requests, even with identical payloads, receive distinct run IDs. Task subscriptions use the existing event log. A scoped per-workflow outcome sequence orders committed transitions independently of the run start order. A subscription that would reconsume its own event chain records a skipped occurrence.
 
 ## First run
 
