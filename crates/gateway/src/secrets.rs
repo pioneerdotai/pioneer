@@ -221,6 +221,7 @@ impl GatewaySecrets {
                 &id,
                 proxy_url.trim(),
                 SecretMeta {
+                    user_secret: None,
                     kind: SecretKind::ModelCatalogProxy,
                     label: Some("model catalog proxy".to_owned()),
                     created_at_unix: created_at,
@@ -255,6 +256,7 @@ impl GatewaySecrets {
                 &id,
                 api_key,
                 SecretMeta {
+                    user_secret: None,
                     kind: SecretKind::ProviderApiKey,
                     label: Some(normalized_provider.clone()),
                     created_at_unix: created_at,
@@ -294,6 +296,7 @@ impl GatewaySecrets {
                 &id,
                 api_key,
                 SecretMeta {
+                    user_secret: None,
                     kind: SecretKind::ProviderApiKey,
                     label: Some(normalized_provider.clone()),
                     created_at_unix: created_at,
@@ -333,6 +336,7 @@ impl GatewaySecrets {
                 &id,
                 proxy_url.trim(),
                 SecretMeta {
+                    user_secret: None,
                     kind: SecretKind::ProviderProxy,
                     label: Some(normalized_provider.clone()),
                     created_at_unix: created_at,
@@ -372,6 +376,7 @@ impl GatewaySecrets {
                 &id,
                 base_url.trim(),
                 SecretMeta {
+                    user_secret: None,
                     kind: SecretKind::ProviderBaseUrl,
                     label: Some(normalized_provider.clone()),
                     created_at_unix: created_at,
@@ -408,6 +413,7 @@ impl GatewaySecrets {
                 &id,
                 proxy_url.trim(),
                 SecretMeta {
+                    user_secret: None,
                     kind: SecretKind::CliRuntimeProxy,
                     label: Some(normalized_runtime.clone()),
                     created_at_unix: created_at,
@@ -689,6 +695,7 @@ impl GatewaySecrets {
                     &target_id,
                     api_key.as_str(),
                     SecretMeta {
+                        user_secret: None,
                         kind: SecretKind::ProviderApiKey,
                         label: Some(provider_name),
                         created_at_unix: entry.created_at_unix.unwrap_or(now),
@@ -927,6 +934,85 @@ impl GatewaySecrets {
         Ok(Some(AuthKeyInitializationLock { file }))
     }
 
+    pub(crate) fn user_secrets(
+        &self,
+        workspace: &str,
+        owner: &str,
+    ) -> Result<Vec<pioneer_keystore::UserSecretMeta>> {
+        let mut entries = vec![];
+        for entry in self
+            .store
+            .list(SecretFilter::Kind(SecretKind::UserSecret))?
+        {
+            if let Some(meta) = entry.user_secret
+                && SecretId::user_secret(workspace, owner, &meta.name)
+                    .is_ok_and(|id| id == entry.id)
+            {
+                entries.push(meta);
+            }
+        }
+        Ok(entries)
+    }
+    pub(crate) fn create_user_secret(
+        &self,
+        workspace: &str,
+        owner: &str,
+        fields: pioneer_keystore::UserSecretMeta,
+        value: &str,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            !fields.description.trim().is_empty() && !value.is_empty(),
+            "invalid user secret"
+        );
+        let id = SecretId::user_secret(workspace, owner, &fields.name)?;
+        // Serialize create-if-absent across Gateway processes and in-memory stores.
+        static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _local = CREATE
+            .lock()
+            .map_err(|_| anyhow::anyhow!("keystore unavailable"))?;
+        let _guard = self.acquire_auth_key_initialization_lock()?;
+        if self.store.exists(&id)? {
+            return Ok(false);
+        }
+        let mut meta = SecretMeta::new(
+            SecretKind::UserSecret,
+            Some(fields.name.clone()),
+            current_unix_i64()?,
+        );
+        meta.user_secret = Some(fields);
+        if let Err(e) = self.store.put_string(&id, value, meta) {
+            // Some backends set the password before updating its metadata.
+            let _ = self.store.delete(&id);
+            return Err(e.into());
+        }
+        Ok(true)
+    }
+    pub(crate) fn user_secret_for_request(
+        &self,
+        workspace: &str,
+        owner: &str,
+        name: &str,
+        url: &url::Url,
+        method: &str,
+        header: &str,
+    ) -> Result<Zeroizing<String>> {
+        let origin = url.origin().ascii_serialization();
+        let id = SecretId::user_secret(workspace, owner, name)?;
+        let valid = self.store.user_secret_meta(&id)?.is_some_and(|m| {
+            m.name == name
+                && url.scheme() == "https"
+                && m.origin.as_deref() == Some(origin.as_str())
+                && m.method.as_deref().is_none_or(|s| s == method)
+                && m.path.as_deref().is_none_or(|s| s == url.path())
+                && m.header
+                    .as_deref()
+                    .is_none_or(|s| s.eq_ignore_ascii_case(header))
+        });
+        anyhow::ensure!(valid, "secret_unavailable");
+        Ok(Zeroizing::new(
+            self.store.get_string(&id)?.context("secret_unavailable")?,
+        ))
+    }
     pub(crate) fn list_secret_entries(&self) -> Result<Vec<SecretEntryMeta>> {
         self.store
             .list(SecretFilter::All)
@@ -999,6 +1085,7 @@ impl GatewaySecrets {
                 &id,
                 value,
                 SecretMeta {
+                    user_secret: None,
                     kind: SecretKind::GatewayRemoteAccessSecret,
                     label: Some(label),
                     created_at_unix: created_at,
@@ -1100,6 +1187,7 @@ impl GatewaySecrets {
                 &id,
                 value,
                 SecretMeta {
+                    user_secret: None,
                     kind: SecretKind::McpSecret,
                     label: Some(label),
                     created_at_unix: created_at,
@@ -1578,6 +1666,7 @@ mod tests {
                     &id,
                     value,
                     SecretMeta {
+                        user_secret: None,
                         kind,
                         label: Some("grok".into()),
                         created_at_unix: 1,
@@ -1597,6 +1686,7 @@ mod tests {
                     id,
                     value,
                     SecretMeta {
+                        user_secret: None,
                         kind: SecretKind::ProviderBaseUrl,
                         label: Some("grok".into()),
                         created_at_unix: 1,
@@ -1890,6 +1980,7 @@ mod tests {
                 &id,
                 "old",
                 SecretMeta {
+                    user_secret: None,
                     kind: SecretKind::McpSecret,
                     label: Some("old label".to_owned()),
                     created_at_unix: 123,

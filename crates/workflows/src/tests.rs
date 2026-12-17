@@ -122,6 +122,8 @@ fn reject_future_steps_recursive_interpolation_and_duplicate_keys() {
 
 #[derive(Default)]
 struct Fake {
+    code_enabled: bool,
+    sandbox: Option<Arc<TestSandbox>>,
     prompts: Mutex<Vec<String>>,
     pending: Mutex<BTreeSet<String>>,
     replies: Mutex<BTreeMap<String, Value>>,
@@ -139,6 +141,20 @@ struct Fake {
 }
 #[async_trait]
 impl Host for Fake {
+    async fn execute_code(&self, call: CodeInvocation) -> Result<Value> {
+        let sandbox = self.sandbox.as_ref().unwrap();
+        assert_eq!(call.language, "node");
+        assert_eq!(call.input, json!({"item":1}));
+        assert_eq!(call.secrets, BTreeSet::from(["KEY".to_string()]));
+        sandbox.started.notify_one();
+        call.cancellation.cancelled().await;
+        sandbox.cleaning.notify_one();
+        sandbox.release.notified().await;
+        anyhow::bail!("cancelled")
+    }
+    fn code_available(&self) -> bool {
+        self.code_enabled
+    }
     async fn authorize(&self, _: &Origin, _: &str) -> Result<Scope> {
         Ok(Scope {
             workspace: "ws".into(),
@@ -354,6 +370,46 @@ async fn fixture_store() -> Arc<CrudStore> {
     .unwrap();
     db.execute_unprepared("INSERT INTO thread(id,workspace_id,preview,mode,model,model_provider,status,origin_kind,access_class,created_at,updated_at) VALUES ('thread','ws','','agent','m','p','active','user','workspace',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)").await.unwrap();
     Arc::new(CrudStore::new(db))
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn identical_creates_have_independent_revisions_and_runs_but_retries_replay() {
+    let store = fixture_store().await;
+    let user = client(&store, Fake::default());
+    let mut create = json!({
+        "formatVersion": 1,
+        "definition": review(),
+        "start": {"inputData": {"brief": "same input"}},
+        "requestId": "first"
+    });
+    let first = user.command("workflow_create", &create).await.unwrap();
+    create["requestId"] = json!("second");
+    let second = user.command("workflow_create", &create).await.unwrap();
+    assert_ne!(first["workflowId"], second["workflowId"]);
+    assert_ne!(first["runId"], second["runId"]);
+    assert_eq!(user.command("workflow_create", &create).await.unwrap(), second);
+
+    let workflows = user.command("workflow_list", &json!({})).await.unwrap();
+    assert_eq!(workflows["items"].as_array().unwrap().len(), 2);
+    for copy in [&first, &second] {
+        assert_eq!(copy["revision"], 1);
+        let query = json!({"workflowId": copy["workflowId"]});
+        let runs = user.command("workflow_list", &query).await.unwrap();
+        assert_eq!(runs["items"].as_array().unwrap().len(), 1);
+        assert_eq!(runs["items"][0]["runId"], copy["runId"]);
+    }
+
+    let edit = json!({
+        "workflowId": first["workflowId"], "expectedRevision": 1,
+        "archived": true, "requestId": "archive-first"
+    });
+    let archived = user.command("workflow_update", &edit).await.unwrap();
+    assert_eq!(archived["revision"], 2);
+    let query = json!({"workflowId": second["workflowId"]});
+    let unchanged = user.command("workflow_get", &query).await.unwrap();
+    assert_eq!(unchanged["revision"], 1);
+    assert_eq!(unchanged["archived"], false);
+    assert_eq!(unchanged["definition"], create["definition"]);
 }
 
 #[pioneer_postgres_test::postgres_test]
@@ -623,7 +679,7 @@ fn published_commands_and_examples_describe_the_same_language() {
     open["inputSchema"]["additionalProperties"] = json!(true);
     assert!(Plan::parse(open).is_ok());
     let mut unsupported = review();
-    unsupported["graph"][0]["type"] = json!("tool");
+    unsupported["graph"][0]["type"] = json!("unknown");
     assert!(
         Plan::parse(unsupported)
             .unwrap_err()
@@ -1747,4 +1803,224 @@ async fn list_and_revision_history_cross_internal_batch_boundaries() {
         .unwrap();
     assert_eq!(history["revisions"].as_array().unwrap().len(), 23);
     assert_eq!(history["revisions"][22], 1);
+}
+
+#[test]
+fn conditional_selects_all_matches_before_starting_siblings() {
+    let doc = parse_json(include_bytes!("../examples/manifest.json")).unwrap();
+    let plan = Plan::compile(doc.clone(), vec![]).unwrap();
+    assert_eq!(plan.agent_count(), 0);
+    assert!(
+        plan.leaves()
+            .any(|s| matches!(&s.op, Op::Code { language, .. } if language == "node"))
+    );
+    assert!(
+        plan.check_input(&json!({"document":{},"schema":{}}))
+            .is_ok()
+    );
+    assert!(plan.check_input(&json!({"schema":{}})).is_err());
+    for (ok, paths, skipped) in [
+        (true, json!([]), vec!["problems"]),
+        (false, json!([]), vec!["accepted", "problems"]),
+        (true, json!(["/name"]), vec![]),
+        (false, json!(["/name"]), vec!["accepted"]),
+    ] {
+        let outputs = [json!({}), json!({"ok":ok,"paths":paths})];
+        assert_eq!(
+            plan.skipped(&plan.steps[2], &Value::Null, &outputs),
+            skipped
+                .into_iter()
+                .map(String::from)
+                .collect::<BTreeSet<_>>()
+        );
+    }
+    let mut invalid = doc.clone();
+    invalid["graph"][2]["predicates"][0]["value"]["path"] = json!("stepResults.problems");
+    assert_eq!(
+        Issue::from_error(&Plan::compile(invalid, vec![]).unwrap_err()).code,
+        "invalid-predicate"
+    );
+    let mut bad = doc;
+    bad["graph"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"mapping","id":"last","source":{"step":"accepted","path":""}}));
+    assert_eq!(
+        Issue::from_error(&Plan::compile(bad, vec![]).unwrap_err()).code,
+        "optional-branch"
+    );
+}
+
+#[test]
+fn bundled_scripts_are_valid_graphs_without_inherited_agent_tasks() {
+    for (bytes, agents) in [
+        (
+            include_bytes!("../examples/group-issues.json").as_slice(),
+            0,
+        ),
+        (include_bytes!("../examples/github.json").as_slice(), 2),
+    ] {
+        let doc = parse_json(bytes).unwrap();
+        let plan = Plan::compile(doc, vec![]).unwrap();
+        assert_eq!(plan.agent_count(), agents);
+    }
+}
+
+#[test]
+fn predicate_paths_distinguish_null_missing_and_empty_arrays() {
+    let initial = json!({"value":null,"empty":[],"count":0,"flag":false});
+    let null = Value::Null;
+    let ctx = predicate::Context {
+        initial: &initial,
+        current: &initial,
+        results: BTreeMap::from([("done", &null)]),
+    };
+    for p in [
+        json!({"op":"exists","path":"inputData.value"}),
+        json!({"op":"notExists","path":"stepResults.done"}),
+        json!({"op":"truthy","value":{"path":"initData.empty"}}),
+        json!({"op":"falsy","value":{"path":"inputData.flag"}}),
+        json!({"op":"notIn","value":{"path":"inputData.unknown"},"set":[false]}),
+        json!({"op":"in","value":{"path":"inputData.count"},"set":[0]}),
+        json!({"op":"not","arg":{"op":"ne","left":{"path":"inputData.unknown"},"right":{"literal":0}}}),
+        json!({"op":"and","args":[{"op":"lte","left":{"literal":0},"right":{"literal":0}},{"op":"gte","left":{"literal":2},"right":{"literal":1}}]}),
+        json!({"op":"or","args":[{"op":"lt","left":{"literal":2},"right":{"literal":1}},{"op":"eq","left":{"literal":1},"right":{"literal":1.0}}]}),
+    ] {
+        assert!(predicate::valid(&p, &|id| id == "done"));
+        assert!(ctx.matches(&p), "{p}");
+    }
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn unavailable_sandbox_rejects_code_before_publication_and_run() {
+    let store = fixture_store().await;
+    let unsupported = client(&store, Fake::default());
+    let catalog = unsupported
+        .command("workflow_catalog", &json!({"kind":"code"}))
+        .await
+        .unwrap();
+    assert_eq!(catalog["code"]["available"], false);
+    assert!(
+        !catalog["steps"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("code"))
+    );
+    let definition = parse_json(include_bytes!("../examples/manifest.json")).unwrap();
+    let mut args = json!({"formatVersion":1,"definition":definition});
+    let invalid = unsupported
+        .command("workflow_validate", &args)
+        .await
+        .unwrap();
+    assert_eq!(invalid["issues"][0]["code"], "code-unavailable");
+    args["requestId"] = json!("publish");
+    let err = unsupported
+        .command("workflow_create", &args)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<Issue>().unwrap().code,
+        "code-unavailable"
+    );
+    let supported = client(
+        &store,
+        Fake {
+            code_enabled: true,
+            ..Default::default()
+        },
+    );
+    let head = supported.command("workflow_create", &args).await.unwrap();
+    let run = json!({"requestId":"run","workflowId":head["workflowId"],"revision":1,"inputData":{"document":{},"schema":{}}});
+    let err = unsupported.command("workflow_run", &run).await.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<Issue>().unwrap().code,
+        "code-unavailable"
+    );
+}
+
+#[tokio::test]
+async fn preflight_covers_both_languages_and_scopes_dynamic_secrets() {
+    let host = Fake {
+        code_enabled: true,
+        ..Default::default()
+    };
+    for bytes in [
+        include_bytes!("../examples/manifest.json").as_slice(),
+        include_bytes!("../examples/group-issues.json").as_slice(),
+        include_bytes!("../examples/github.json").as_slice(),
+    ] {
+        let doc = parse_json(bytes).unwrap();
+        let plan = Plan::compile(doc, vec![]).unwrap();
+        let report = plan.preflight(&host, &origin()).await.unwrap();
+        if plan.doc.id.contains("github") {
+            assert_eq!(report["secrets"]["missing"], json!(["GITHUB_TOKEN"]));
+        }
+    }
+    let mut doc = parse_json(include_bytes!("../examples/manifest.json")).unwrap();
+    doc["graph"][0]["source"] = json!("return secret_urls[input_data.key];");
+    doc["graph"][0]["secrets"] = json!(["KEY"]);
+    let plan = Plan::compile(doc, vec![]).unwrap();
+    let report = plan.preflight(&host, &origin()).await.unwrap();
+    assert_eq!(report["secrets"]["missing"], json!(["KEY"]));
+    assert_eq!(report["secrets"]["dynamic"][0]["line"], 1);
+}
+
+#[derive(Default)]
+struct TestSandbox {
+    started: tokio::sync::Notify,
+    cleaning: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn cancellation_waits_for_sandbox_teardown() {
+    let store = fixture_store().await;
+    let sandbox = Arc::new(TestSandbox::default());
+    let service = client(
+        &store,
+        Fake {
+            code_enabled: true,
+            sandbox: Some(sandbox.clone()),
+            ..Default::default()
+        },
+    );
+    let doc = json!({
+        "id":"stop-code","inputSchema":{"type":"object"},"outputSchema":true,
+        "graph":[{"type":"code","id":"long","language":"node",
+            "inputSchema":{"type":"object"},"outputSchema":true,
+            "source":"return await fetch(secret_urls.KEY);"}]
+    });
+    let head = service.command("workflow_create",&json!({
+        "definition":doc,"formatVersion":1,"requestId":"publish","start":{"inputData":{"item":1}}
+    })).await.unwrap();
+    let run = head["runId"].as_str().unwrap();
+    let scope = service
+        .host
+        .authorize(&service.origin, "workflow_run_get")
+        .await
+        .unwrap();
+    let worker = Worker::new(&store, service.host.clone());
+    let advance = || async {
+        let row = service::load(&store, &scope, run, "run").await.unwrap();
+        worker.process(row).await.unwrap();
+        service
+            .command("workflow_run_get", &json!({"runId":run}))
+            .await
+            .unwrap()
+    };
+    advance().await;
+    sandbox.started.notified().await;
+    service
+        .command(
+            "workflow_run_cancel",
+            &json!({"runId":run,"requestId":"stop"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(advance().await["status"], "cancelling");
+    sandbox.cleaning.notified().await;
+    assert_eq!(advance().await["status"], "cancelling");
+    sandbox.release.notify_one();
+    tokio::task::yield_now().await;
+    assert_eq!(advance().await["status"], "cancelled");
 }

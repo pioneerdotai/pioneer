@@ -501,6 +501,7 @@ mod tests {
     fn pending(id: &str, native: bool) -> PendingRequest {
         if native {
             PendingRequest::from_native_permission_request(TurnPermissionApprovalRequest {
+                secret_fields: vec![],
                 request_id: id.into(),
                 workspace_id: "ws".into(),
                 thread_id: "a".into(),

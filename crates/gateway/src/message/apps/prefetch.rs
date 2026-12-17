@@ -1,7 +1,7 @@
 //! Warm the same layered image cache that the local SDK uses to create App VMs.
 use super::provision;
 use anyhow::{Context, Result};
-use microsandbox::LocalBackend;
+use microsandbox::LocalContext;
 use microsandbox_image::{GlobalCache, Platform, PullOptions, Registry};
 use pioneer_apps::runtime::Environment;
 use pioneer_observability::{app_startup::AppTrace, scenario::Outcome};
@@ -77,7 +77,7 @@ impl ImagePrefetch {
 
     pub(super) async fn run(
         &self,
-        backend: Arc<LocalBackend>,
+        backend: Arc<LocalContext>,
         preferred: Vec<Environment>,
         cancel: CancellationToken,
     ) {
@@ -125,7 +125,7 @@ impl ImagePrefetch {
 }
 
 pub(super) async fn prepare_image(
-    backend: Arc<LocalBackend>,
+    backend: Arc<LocalContext>,
     environment: Environment,
     pin_for_launch: bool,
     cancel: &CancellationToken,
@@ -162,7 +162,7 @@ fn run_oci_worker<T>(
 }
 
 async fn pull_image(
-    backend: &LocalBackend,
+    backend: &LocalContext,
     environment: Environment,
     pin_for_launch: bool,
 ) -> Result<GlobalCache> {

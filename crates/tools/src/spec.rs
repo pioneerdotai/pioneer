@@ -214,6 +214,8 @@ impl ToolSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfiguredToolSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<ProgramTool>,
     pub spec: ToolSpec,
     pub execution_class: ExecutionClass,
     pub output_policy: ToolOutputPolicy,
@@ -222,7 +224,28 @@ pub struct ConfiguredToolSpec {
     pub payload_binding: ToolPayloadBinding,
 }
 
+/// An explicit opt-in. Provider-facing payloads and descriptions never
+/// constitute permission to pass arbitrary tool output to a script.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgramTool {
+    pub id: String,
+    pub version: String,
+    pub input_schema: JsonValue,
+    pub output_schema: JsonValue,
+    pub effect: String,
+}
 impl ConfiguredToolSpec {
+    pub fn with_program(mut self, effect: &str, output: JsonValue) -> Self {
+        self.program = Some(ProgramTool {
+            id: self.spec.name.clone(),
+            version: "1".into(),
+            input_schema: self.spec.parameters.clone(),
+            output_schema: output,
+            effect: effect.into(),
+        });
+        self
+    }
     pub fn new(
         spec: ToolSpec,
         execution_class: ExecutionClass,
@@ -248,6 +271,7 @@ impl ConfiguredToolSpec {
             output_policy,
             output_projection,
             payload_binding: ToolPayloadBinding::default(),
+            program: None,
         }
     }
 

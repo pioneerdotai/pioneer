@@ -195,6 +195,17 @@ fn can_flow(to: &Value, from: &Value) -> bool {
     true
 }
 pub fn compatible(to: &Value, from: &Value, path: &str, id: Option<&str>) -> Result<()> {
+    if from["x-pioneer-conditional"] == true
+        && to["required"].as_array().is_some_and(|xs| !xs.is_empty())
+    {
+        let mut issue = Issue::new(
+            "optional-branch",
+            path,
+            "A conditional may return an empty object. Handle absent branches explicitly.",
+        );
+        issue.step_id = id.map(str::to_owned);
+        return Err(issue.into());
+    }
     if !can_flow(to, from) {
         let mut issue = Issue::new(
             "incompatible-schema",

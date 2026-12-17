@@ -15655,7 +15655,14 @@ mod tests {
                     .any(|tool| tool.canonical_callable_name == "cua_click"),
                 cfg!(feature = "computer-use"),
             );
-            for slug in ["tasks", "subagents", "threads", "html", "workflows"] {
+            for slug in [
+                "tasks",
+                "subagents",
+                "threads",
+                "html",
+                "workflows",
+                "secrets",
+            ] {
                 assert!(
                     prepared
                         .plan

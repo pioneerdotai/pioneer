@@ -112,6 +112,7 @@ impl DesktopSecrets {
                 &id,
                 serialized.as_str(),
                 SecretMeta {
+                    user_secret: None,
                     kind: SecretKind::DesktopGatewaySession,
                     label: Some(label),
                     created_at_unix: created_at,
@@ -204,6 +205,7 @@ mod tests {
                 &id,
                 &value.to_string(),
                 SecretMeta {
+                    user_secret: None,
                     kind: SecretKind::DesktopGatewaySession,
                     label: Some("Remote".to_owned()),
                     created_at_unix: 1,

@@ -114,6 +114,74 @@ fn start_task_cli_fixture_with_models<'a>(
 }
 
 #[test]
+fn workflow_steps_verify_the_originating_turn_separately_from_the_authorized_root() {
+    run_standard_stack_message_test("CLI workflow child authorization", async {
+        let (harness, processor, parent) = start_task_cli_fixture(CLIAgentRuntimeKind::Codex).await;
+        harness
+            .cli_session
+            .set_next_native_turn_id("workflow-child")
+            .await;
+        let created = invoke_task(
+            &processor,
+            &parent,
+            "create-workflow-child",
+            "task_create",
+            json!({"title":"Workflow child", "goal":"Prepare the manifest report."}),
+        )
+        .await
+        .unwrap();
+        assert!(!created.is_error, "{created:?}");
+        let task = created.structured_content.unwrap();
+        let child =
+            wait_for_task_cli_child(&processor, task["runId"].as_str().unwrap(), None).await;
+        let admission = processor
+            .load_turn_execution_authorization_context(&child.turn_id)
+            .await
+            .unwrap();
+        let scope = pioneer_crud::WorkflowScope {
+            workspace: harness.workspace_id.clone(),
+            root: admission.root_thread_id().to_owned(),
+            owner: admission.initiating_principal_id().to_string(),
+        };
+        let authority = JsonValue::String(admission.to_persisted_json().unwrap());
+        let origin = pioneer_workflows::Origin {
+            thread: child.thread_id.clone(),
+            turn: Some(child.turn_id.clone()),
+        };
+        assert_ne!(origin.thread, scope.root);
+        processor
+            .revalidate_workflow_step(&scope, &origin, &authority, None)
+            .await
+            .unwrap();
+
+        // The workflow keeps its admission after the foreground turn closes.
+        finish_task_cli_child(&harness, &processor, &child.turn_id, "Report queued.").await;
+        let wrong_turn = pioneer_workflows::Origin {
+            thread: child.thread_id.clone(),
+            turn: Some(parent),
+        };
+        let wrong_root = pioneer_crud::WorkflowScope {
+            root: child.thread_id.clone(),
+            ..scope.clone()
+        };
+        for tool in [None, Some("artifact_read"), Some("artifact_create")] {
+            processor
+                .revalidate_workflow_step(&scope, &origin, &authority, tool)
+                .await
+                .unwrap();
+            for (scope, origin) in [(&scope, &wrong_turn), (&wrong_root, &origin)] {
+                let error = processor
+                    .revalidate_workflow_step(scope, origin, &authority, tool)
+                    .await
+                    .err()
+                    .expect("a mismatched turn or workflow root must be denied");
+                assert_eq!(error.to_string(), "access_denied");
+            }
+        }
+    });
+}
+
+#[test]
 fn workflow_catalog_aliases_resolve_and_pin_a_step_model_before_dispatch() {
     run_standard_stack_message_test("CLI workflow model selection", async {
         let (harness, processor, parent) = start_task_cli_fixture(CLIAgentRuntimeKind::Codex).await;
@@ -2464,7 +2532,7 @@ fn cli_automatic_orchestration_skills_coexist_with_selected_user_names() {
             CLIAgentRuntimeKind::Claude,
             CLIAgentRuntimeKind::OpenCode,
         ] {
-            for user_name in ["tasks", "subagents", "workflows"] {
+            for user_name in ["tasks", "subagents", "workflows", "secrets"] {
                 let harness = setup_cli_runtime_skill_preflight_harness(kind, false).await;
                 *harness.cli_session.projected_mcp_store.lock().await =
                     Some(harness.crud_store.clone());
@@ -2527,9 +2595,16 @@ fn cli_automatic_orchestration_skills_coexist_with_selected_user_names() {
                         label: Some(format!("tests/{user_name}")),
                     }]
                 );
-                assert_eq!(bindings.len(), 6);
+                assert_eq!(bindings.len(), 7);
                 assert!(bindings.iter().any(|binding| binding.skill_id == user_id && binding.source_kind == "user"));
-                for slug in ["tasks", "subagents", "html", "threads", "workflows"] {
+                for slug in [
+                    "tasks",
+                    "subagents",
+                    "html",
+                    "threads",
+                    "workflows",
+                    "secrets",
+                ] {
                     assert!(
                         bindings
                             .iter()
@@ -2620,8 +2695,15 @@ fn cli_automatic_orchestration_skills_coexist_with_selected_user_names() {
                             .unwrap()
                             .unwrap();
                     let exports = exports.as_array().unwrap();
-                    assert_eq!(exports.len(), 5);
-                    for slug in ["tasks", "subagents", "html", "threads", "workflows"] {
+                    assert_eq!(exports.len(), 6);
+                    for slug in [
+                        "tasks",
+                        "subagents",
+                        "html",
+                        "threads",
+                        "workflows",
+                        "secrets",
+                    ] {
                         let name = format!("pioneer-system-{slug}");
                         let export = exports
                             .iter()
@@ -2905,10 +2987,17 @@ fn cli_tasks_share_authorization_schemas_skills_and_durable_replay_for_all_provi
                 .unwrap();
             assert_eq!(
                 skills.len(),
-                5,
+                6,
                 "system skills are automatic even without user attachments"
             );
-            for slug in ["tasks", "subagents", "html", "threads", "workflows"] {
+            for slug in [
+                "tasks",
+                "subagents",
+                "html",
+                "threads",
+                "workflows",
+                "secrets",
+            ] {
                 assert!(
                     skills
                         .iter()
@@ -2949,6 +3038,7 @@ fn cli_tasks_share_authorization_schemas_skills_and_durable_replay_for_all_provi
             assert!(instructions.contains("Do not finish the parent turn while attached"));
             assert!(instructions.contains("task_wait"));
             assert!(instructions.contains("pioneer-system-workflows"));
+            assert!(instructions.contains("pioneer-system-secrets"));
             assert!(!instructions.contains("call `read_skill`"));
 
             // Inheritance works without a preliminary options call. Discard the

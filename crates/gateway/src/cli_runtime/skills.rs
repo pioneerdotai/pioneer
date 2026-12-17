@@ -96,7 +96,14 @@ fn verify_system_skill_export_alias(
     Ok(())
 }
 
-const CLI_ORCHESTRATION_SKILLS: &[&str] = &["tasks", "subagents", "html", "threads", "workflows"];
+const CLI_ORCHESTRATION_SKILLS: &[&str] = &[
+    "tasks",
+    "subagents",
+    "html",
+    "threads",
+    "workflows",
+    "secrets",
+];
 
 pub(crate) fn cli_orchestration_skill(definition: &pioneer_skills::SkillDefinition) -> bool {
     // Required-skill export eligibility is separate from installation naming.
@@ -530,6 +537,12 @@ pub(crate) fn implicit_orchestration_skills(
     }
     if tools.iter().any(is_workflow_operation) {
         required.push("workflows");
+    }
+    if tools
+        .iter()
+        .any(crate::turn_mcp::native_tools::is_secret_operation)
+    {
+        required.push("secrets");
     }
     required
 }
@@ -1306,7 +1319,14 @@ mod tests {
 
     #[test]
     fn cli_orchestration_skills_are_supported_without_enabling_other_required_skills() {
-        for slug in ["tasks", "subagents", "html", "threads", "workflows"] {
+        for slug in [
+            "tasks",
+            "subagents",
+            "html",
+            "threads",
+            "workflows",
+            "secrets",
+        ] {
             let mut skill = resolved_skill(slug, SkillSourceKind::System);
             skill.definition.identity.owner = Some("pioneer".to_owned());
             skill.definition.policy_hints.implicit_invocation =
@@ -1324,22 +1344,29 @@ mod tests {
     }
 
     fn canonical_orchestration_skills() -> Vec<pioneer_skills::ResolvedSkill> {
-        ["tasks", "subagents", "html", "threads", "workflows"]
-            .into_iter()
-            .map(|slug| {
-                let mut skill = resolved_skill(slug, SkillSourceKind::System);
-                skill.definition.identity.owner = Some("pioneer".to_owned());
-                skill.definition.identity.skill_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../resources/skills/pioneer")
-                    .join(slug)
-                    .display()
-                    .to_string();
-                skill.definition.policy_hints.implicit_invocation =
-                    SkillImplicitInvocationPolicy::Required;
-                skill.reason = SkillResolvedReason::Implicit;
-                skill
-            })
-            .collect()
+        [
+            "tasks",
+            "subagents",
+            "html",
+            "threads",
+            "workflows",
+            "secrets",
+        ]
+        .into_iter()
+        .map(|slug| {
+            let mut skill = resolved_skill(slug, SkillSourceKind::System);
+            skill.definition.identity.owner = Some("pioneer".to_owned());
+            skill.definition.identity.skill_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../resources/skills/pioneer")
+                .join(slug)
+                .display()
+                .to_string();
+            skill.definition.policy_hints.implicit_invocation =
+                SkillImplicitInvocationPolicy::Required;
+            skill.reason = SkillResolvedReason::Implicit;
+            skill
+        })
+        .collect()
     }
 
     #[tokio::test]
@@ -1361,7 +1388,14 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let home = temp.path().join("native");
             let runtime = runtime_instance(config_kind, home.display().to_string(), None);
-            for name in ["tasks", "subagents", "html", "threads", "workflows"] {
+            for name in [
+                "tasks",
+                "subagents",
+                "html",
+                "threads",
+                "workflows",
+                "secrets",
+            ] {
                 let foreign = home.join("skills").join(name);
                 fs::create_dir_all(&foreign).unwrap();
                 fs::write(foreign.join("SKILL.md"), format!("user {name}")).unwrap();
@@ -1469,6 +1503,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [
                     "pioneer-system-html",
+                    "pioneer-system-secrets",
                     "pioneer-system-subagents",
                     "pioneer-system-tasks",
                     "pioneer-system-threads",
@@ -1508,7 +1543,14 @@ mod tests {
                 .unwrap(),
                 restored
             );
-            for name in ["tasks", "subagents", "html", "threads", "workflows"] {
+            for name in [
+                "tasks",
+                "subagents",
+                "html",
+                "threads",
+                "workflows",
+                "secrets",
+            ] {
                 let foreign = home.join("skills").join(name);
                 assert_eq!(
                     fs::read_to_string(foreign.join("SKILL.md")).unwrap(),
@@ -1603,6 +1645,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "pioneer-system-html",
+                "pioneer-system-secrets",
                 "pioneer-system-subagents",
                 "pioneer-system-tasks",
                 "pioneer-system-threads",
@@ -1623,6 +1666,7 @@ mod tests {
                 "pioneer-system-html",
                 "pioneer-system-threads",
                 "pioneer-system-workflows",
+                "pioneer-system-secrets",
             ]
         );
         assert_claude_skill_projection_reuses_process(initial, restored);
@@ -1736,6 +1780,7 @@ mod tests {
                 false,
             ),
             (vec!["workflow_run_get"], false),
+            (vec!["secrets_request"], false),
             (vec!["task_get", "workflow_validate", "threads_list"], false),
             (vec![], true),
         ] {
@@ -1789,6 +1834,7 @@ mod tests {
                 ("subagents", task),
                 ("threads", explicit || operations.contains(&"threads_list")),
                 ("workflows", explicit || workflow),
+                ("secrets", operations.contains(&"secrets_request")),
                 ("html", false),
             ] {
                 assert_eq!(

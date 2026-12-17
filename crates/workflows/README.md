@@ -10,6 +10,10 @@ An agent can save a review procedure once, run it on several changes and retriev
 4. Call `workflow_run_wait` once with `{"runId":"…"}`. After success use `workflow_run_result` for the final value or pass `stepPath` for a completed step.
 5. Use `workflow_list` to find the workflow later, or pass `workflowId` for its runs. Read the document via `workflow_get` with `view` set to `definition`. Start another `workflow_run` with `workflowId`, `revision`, `inputData` and `requestId`. Publish a full replacement via `workflow_update` with `expectedRevision` and `formatVersion`, or set `archived`. Active runs retain their original revisions.
 
+## Creating independent copies
+
+Each `workflow_create` with a fresh `requestId` assigns a new `workflowId` and starts at revision 1. Copies can share the entire definition, including `definition.id` and the title. Each has its own revisions and run history. Repeating the identical request with the original `requestId` returns the saved receipt. Use `workflow_run` to add another run to a specific copy.
+
 ## Waiting for a run
 
 - `completion` is the default. One call waits across steps and returns on success, failure, cancellation, run timeout, pause or blockage. The run card continues to update independently.
@@ -20,7 +24,7 @@ The Gateway uses the existing `DurableWait` policy. Committed changes to this ru
 
 ## Execution
 
-The graph accepts ordered `agent`, `mapping` and `parallel` steps. A graph can consist entirely of mappings. The [two-block example](examples/product.json) compares three options, chooses one and runs two independent checks. The [backlog example](examples/branches.json) gives one branch the first issue and its sibling the original input. The [design example](examples/theme.json) reads both results by branch ID.
+The graph accepts ordered `agent`, `mapping`, `tool` and `code` steps, with `parallel` and `conditional` blocks. A graph can consist entirely of mappings. The [two-block example](examples/product.json) compares three options, chooses one and runs two independent checks. The [backlog example](examples/branches.json) gives one branch the first issue and its sibling the original input. The [design example](examples/theme.json) reads both results by branch ID.
 
 Use JSON Schema for the workflow input and output. Agents can declare `inputSchema` and `outputSchema`. The default agent output is `{"text":"…"}`. The Task adapter accepts a plain prompt object or serializes the complete input. New Tasks wrap the result in `data.value` to keep Task metadata separate. The adapter includes a complete example response in the Task instructions when it can generate a sample that passes the step's schema. Otherwise it supplies the wrapper instructions and schema alone. The worker unwraps and validates the actual value. Existing launch tickets keep their original result contract.
 
@@ -29,6 +33,22 @@ Use `mapConfig` for named fields and `source` for a whole JSON value. Paths acce
 The Gateway adapter resolves the current identity, model, capabilities and permissions during admission. Each agent step uses the ordinary Task service with a one-shot `scheduled_at` trigger due immediately. This gives the occurrence an independent execution lifetime. Launch requires Task creation and scheduling privileges. Each step can select its own model. Normal Task security, approvals, tools and review behavior apply. A successful Task with an invalid structured result still fails the workflow.
 
 Agent steps use the Task `empty` context policy. The worker supplies the step input as the Task goal. The parent conversation, summary and attachments stay out of the step's context, including progress updates from parallel branches. Include the relevant user requirements and data in the graph. Pending steps in older runs also use this policy when the worker creates their Tasks. Existing Tasks retain their original settings.
+
+### Run Python and Node.js in MicroSandbox
+
+Use `workflow_catalog` with `kind=code` to check availability on the Gateway. Macs require Apple silicon and macOS 26 or newer. An unsupported Gateway reports `code-unavailable` when validating, publishing or starting a graph with a code step. Existing revisions remain readable.
+
+Each executed step gets a fresh MicroSandbox VM with one vCPU and 512 MiB of memory. Apps and Workflows share the private runtime installation and the same digest-pinned Python and Node.js images. No host directories are mounted. A step receives JSON through stdin and writes a JSON result inside the VM. Standard output and standard error stay out of the run record. Scripts can use the interpreter and libraries supplied by the selected image. The Node.js image is distroless. Check the image before relying on external packages, shells or package managers.
+
+- Set `language` to `python` for CPython. Read `input_data` and put a JSON-compatible expression last. A script without a final expression returns null.
+- Set `language` to `node` for Node.js. Write an async function body using `input_data`, `require` or dynamic imports. Use `return` explicitly.
+- Each step declares `inputSchema` and `outputSchema`. The Gateway checks both. Tree-sitter checks syntax and identifies literal references without running user code. The guest interpreter performs final compilation and module resolution.
+- Call `workflow_catalog` with `kind=tools` for permitted schemas. Use `artifact_read`, pass its JSON to a code step and return arguments for `artifact_create`. Handle `base64`, `truncated` and `nextOffset` before treating the input as a complete file. Only the authorized artifact steps access the workspace.
+- The worker waits for teardown on success, failure and cancellation. If deletion fails, the Gateway retries cleanup while keeping the step pending. A pause preserves completed JSON checkpoints. On restart the Gateway removes abandoned workflow VMs in its own runtime home before admitting new VMs. A lost execution result remains unknown to avoid repeating external effects.
+
+The [manifest example](examples/manifest.json) checks required keys with Node.js and formats errors with Python. The [grouping example](examples/group-issues.json) runs entirely in Python. The [GitHub example](examples/github.json) uses Python's HTTP client for pagination and starts a Task for each nonempty group. Replace the repository and the credential name before using it.
+
+Use `secrets_list` to find metadata and `secrets_request` to collect missing credentials in the private form before starting a run. The [Secrets guide](../../resources/skills/pioneer/secrets/SKILL.md) describes the scope. A code step receives a temporary URL per referenced name in `secret_urls`. Append the approved path and query. The Gateway checks the destination, method, path and header and supplies the credential over HTTPS. It disables upstream redirects and closes the routes before completing the step. Ordinary outbound networking follows the turn's network policy and current authorization. Never return a temporary URL in a result.
 
 ### Choose a step model
 
@@ -56,7 +76,7 @@ Trusted adapters construct `WorkflowService` with their own authenticated `Host`
 
 ## Reconstructing a run
 
-Read `workflow_run_get` with `view=steps`. Match the snapshot to `runId` and `sequence`, then open its pinned definition. The progress counter counts agent steps, or mappings for graphs without agents. The `parallel` summary includes the current block counts and `activeStepIds` lists active branches. The detailed list includes mappings. Each entry carries a `stepPath` (its unique ID), optional `blockId`, status, attempt number, checkpoint and any step error. `startedAt` and `finishedAt` are Unix milliseconds observed by the workflow worker. Missing observations in older snapshots remain null. A terminal run clears `stepId` and retains `stopReason` and any `errorStepPath`. While work is pending, `pauseRequested` and `cancelRequested` distinguish requests from completed transitions.
+Read `workflow_run_get` with `view=steps`. Match the snapshot to `runId` and `sequence`, then open its pinned definition. Progress counts agent, tool and code steps, including skipped branches. Graphs containing only mappings count those mappings. The `parallel` summary includes the current block counts and `activeStepIds` lists active branches. The detailed list includes mappings. Each entry carries a `stepPath` (its unique ID), optional `blockId`, status, attempt number, checkpoint and any step error. `startedAt` and `finishedAt` are Unix milliseconds observed by the workflow worker. Missing observations in older snapshots remain null. A terminal run clears `stepId` and retains `stopReason` and any `errorStepPath`. While work is pending, `pauseRequested` and `cancelRequested` distinguish requests from completed transitions.
 
 Task links and outcomes require current Task access. An authorized client can distinguish a successful `taskStatus` from a step rejected for `output_schema_failed`. With revoked access, `bindingRestricted` replaces the link and protected details. Result reads, including subsequent pages, check access again.
 

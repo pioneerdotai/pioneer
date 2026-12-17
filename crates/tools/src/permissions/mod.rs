@@ -550,6 +550,7 @@ fn extract_internal_permission_intent(invocation: &ToolInvocation) -> Option<Per
         "request_tools" => Some("request tools"),
         "read_skill" => Some("read skill"),
         tool_name if MEMORY_DOMAIN_TOOL_NAMES.contains(&tool_name) => Some("memory bookkeeping"),
+        "secrets_list" | "secrets_request" => Some("manage saved secret names"),
         tool_name if ARTIFACT_DOMAIN_TOOL_NAMES.contains(&tool_name) => {
             Some("artifact bookkeeping")
         }

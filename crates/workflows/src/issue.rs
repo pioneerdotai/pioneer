@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Issue {
+    #[serde(flatten)]
+    pub diagnostic: BTreeMap<String, serde_json::Value>,
     pub code: &'static str,
     pub path: String,
     pub message: &'static str,
@@ -25,6 +27,7 @@ pub struct Issue {
 impl Issue {
     pub(crate) fn new(code: &'static str, path: impl Into<String>, message: &'static str) -> Self {
         Self {
+            diagnostic: Default::default(),
             code,
             path: path.into(),
             message,

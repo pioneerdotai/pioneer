@@ -20,6 +20,15 @@ impl MessageProcessor {
         &self,
         request: crate::permissions::GatewayPermissionApprovalRequest,
     ) {
+        self.open_native_form(request, vec![], None).await
+    }
+
+    pub(super) async fn open_native_form(
+        &self,
+        request: crate::permissions::GatewayPermissionApprovalRequest,
+        secret_fields: Vec<pioneer_protocol::SecretField>,
+        secret_receipt: Option<tokio::sync::oneshot::Sender<Vec<serde_json::Value>>>,
+    ) {
         let opened_producer = self.pending_delivery_order.opened(&request.request_id);
         let Some(workspace_id) = request.workspace_id.clone() else {
             let _ = request
@@ -96,6 +105,7 @@ impl MessageProcessor {
             .native_permission_visible_thread_ids(thread_id.as_str())
             .await;
         let protocol_request = TurnPermissionApprovalRequest {
+            secret_fields,
             request_id: request.request_id.clone(),
             workspace_id: workspace_id.clone(),
             thread_id: thread_id.clone(),
@@ -296,6 +306,7 @@ impl MessageProcessor {
             return;
         }
         let pending = PendingNativePermissionApprovalRequest {
+            secret_receipt,
             workspace_id: workspace_id.clone(),
             thread_id,
             turn_id,
@@ -578,6 +589,42 @@ impl MessageProcessor {
                 return;
             }
         };
+        // A secret submission is ephemeral. Only the winner of the durable
+        // response CAS below may consume it. Never serialize these values into
+        // an approval resolution or deliver them to a provider.
+        let fields = self
+            .native_permission_pending_requests
+            .lock()
+            .await
+            .get(&params.request_id)
+            .map(|p| p.request.secret_fields.clone())
+            .unwrap_or_default();
+        let secret_form = !fields.is_empty();
+        let allowed = match (&params.secret_values, &params.resolution) {
+            (Some(values), TurnPermissionApprovalResolution::AllowOnce) => {
+                secret_form
+                    && request_context.principal().principal_id == initiating_principal_id
+                    && fields.len() == values.0.len()
+                    && fields
+                        .iter()
+                        .all(|f| values.0.get(&f.name).is_some_and(|s| !s.is_empty()))
+            }
+            (Some(_), _) => false,
+            (
+                None,
+                TurnPermissionApprovalResolution::AllowOnce
+                | TurnPermissionApprovalResolution::AllowForTurn,
+            ) => !secret_form,
+            _ => true,
+        };
+        if !allowed {
+            self.send_error(
+                connection_id,
+                AuthorizationExternalError::NotFound.response(request_id),
+            )
+            .await;
+            return;
+        }
         let approval_cap = current_context.approval_scope_cap();
         let Some(responder_approval_cap) = crate::authorization::AuthorizationService::new()
             .approval_scope_cap(
@@ -594,7 +641,7 @@ impl MessageProcessor {
         };
         let resolution_is_allowed = match &params.resolution {
             TurnPermissionApprovalResolution::AllowOnce => {
-                approval_cap.allow_once && responder_approval_cap.allow_once
+                secret_form || (approval_cap.allow_once && responder_approval_cap.allow_once)
             }
             TurnPermissionApprovalResolution::AllowForTurn => {
                 approval_cap.allow_for_turn && responder_approval_cap.allow_for_turn
@@ -718,24 +765,37 @@ impl MessageProcessor {
                 return;
             }
         };
-        let pending = {
-            let mut requests = self.native_permission_pending_requests.lock().await;
-            let unchanged = requests
-                .get(params.request_id.as_str())
-                .is_some_and(|pending| {
-                    pending.workspace_id == pending_workspace_id
-                        && pending.thread_id == pending_thread_id
-                        && pending.turn_id == pending_turn_id
-                        && pending.initiating_principal_id == initiating_principal_id
-                        && pending.initiating_session_id == initiating_session_id
-                        && pending.authorization_context_fingerprint
-                            == authorization_context_fingerprint
-                });
-            unchanged
-                .then(|| requests.remove(params.request_id.as_str()))
-                .flatten()
+        let matches_request = |pending: &PendingNativePermissionApprovalRequest| {
+            pending.workspace_id == pending_workspace_id
+                && pending.thread_id == pending_thread_id
+                && pending.turn_id == pending_turn_id
+                && pending.initiating_principal_id == initiating_principal_id
+                && pending.initiating_session_id == initiating_session_id
+                && pending.authorization_context_fingerprint == authorization_context_fingerprint
         };
-        let Some(pending) = pending else {
+        // Keep both senders live while writing credentials. Cancellation and expiry
+        // must still be able to close the form if the keystore is unavailable.
+        let (live, mut pending) = {
+            let mut requests = self.native_permission_pending_requests.lock().await;
+            let live = requests
+                .get(&params.request_id)
+                .is_some_and(matches_request);
+            let pending = if live && params.secret_values.is_none() {
+                requests.remove(&params.request_id)
+            } else {
+                None
+            };
+            (live, pending)
+        };
+        if !live {
+            if params.secret_values.is_some() {
+                self.send_error(
+                    connection_id,
+                    AuthorizationExternalError::NotFound.response(request_id),
+                )
+                .await;
+                return;
+            }
             // The Gateway may have restarted after the durable response was
             // accepted.  Keep the response in `ResponseAccepted` so the
             // recovered native executor can rendezvous with it using the same
@@ -790,6 +850,90 @@ impl MessageProcessor {
             }
         };
 
+        if let Some(values) = params.secret_values {
+            let store = self.gateway_secrets.clone();
+            let workspace = pending_workspace_id.clone();
+            let owner = initiating_principal_id.to_string();
+            // Keep a per-field receipt on the private response lane. Concurrent
+            // submissions can lose the create race even for identical metadata.
+            let receipt = tokio::task::spawn_blocking(move || {
+                let mut receipt = vec![];
+                for field in fields {
+                    if let Some(value) = values.0.get(&field.name) {
+                        let meta = pioneer_keystore::UserSecretMeta {
+                            method: field.method,
+                            path: field.path,
+                            header: field.header,
+                            name: field.name,
+                            description: field.description,
+                            origin: field.origin,
+                            account: field.account,
+                            environment: field.environment,
+                        };
+                        let name = meta.name.clone();
+                        let status = match store.create_user_secret(&workspace, &owner, meta, value)
+                        {
+                            Ok(true) => "saved",
+                            Ok(false) => "already_exists",
+                            Err(_) => return None,
+                        };
+                        receipt.push(serde_json::json!({"name":name,"status":status}));
+                    }
+                }
+                Some(receipt)
+            })
+            .await;
+            let Ok(Some(receipt)) = receipt else {
+                // Reopen the same request without persisting a draft. On retry,
+                // create_user_secret leaves previously saved entries untouched.
+                let reopened = self
+                    .crud_store
+                    .transition_native_human_interaction_delivery(
+                        pioneer_crud::TransitionCliRuntimePendingRequestDelivery {
+                            request_id: delivering.request_id,
+                            expected_status: StoredCliRuntimePendingRequestStatus::Delivering,
+                            status: StoredCliRuntimePendingRequestStatus::Pending,
+                            delivery_error: None,
+                            updated_at: chrono::Utc::now().fixed_offset(),
+                            resolved_at: None,
+                        },
+                    )
+                    .await;
+                if !matches!(reopened, Ok(Some(_))) {
+                    self.expire_native_permission_request(&params.request_id)
+                        .await;
+                }
+                self.send_error(
+                    connection_id,
+                    public_permission_error(
+                        Some(request_id),
+                        INVALID_REQUEST_CODE,
+                        pioneer_protocol::PublicErrorStage::Persistence,
+                        "could not save credentials",
+                    ),
+                )
+                .await;
+                return;
+            };
+            let mut requests = self.native_permission_pending_requests.lock().await;
+            if requests
+                .get(&params.request_id)
+                .is_some_and(matches_request)
+            {
+                pending = requests.remove(&params.request_id);
+            }
+            if let Some(tx) = pending.as_mut().and_then(|p| p.secret_receipt.take()) {
+                let _ = tx.send(receipt);
+            }
+        }
+        let Some(pending) = pending else {
+            self.send_error(
+                connection_id,
+                AuthorizationExternalError::NotFound.response(request_id),
+            )
+            .await;
+            return;
+        };
         let notification_request = pending.request.clone();
         let resolution = params.resolution;
         if pending
@@ -1435,6 +1579,7 @@ fn same_native_permission_request_contract(
         && left.reason == right.reason
         && left.summary == right.summary
         && left.details == right.details
+        && left.secret_fields == right.secret_fields
 }
 
 fn durable_native_permission_resolution(

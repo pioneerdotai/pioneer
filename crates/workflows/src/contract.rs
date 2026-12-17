@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str) {
     match name {
         "workflow_catalog" => (
-            "Discover workflow roles and mappings. Use kind=schema for the JSON schema or kind=example for a runnable graph.",
+            "Discover roles, tools, mappings and predicates. Use kind=code for Python and Node.js availability, inputs and outputs. Use kind=tools for authorized tool schemas. Use kind=schema for the JSON schema or kind=example with query product, manifest, group-issues or github for a sample graph.",
             "",
             "kind query ids cursor",
         ),
@@ -14,7 +14,7 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "definition definitionRef inputData",
         ),
         "workflow_create" => (
-            "Save a reusable graph. Supply definition or definitionRef and optionally start.inputData to start atomically.",
+            "Save a new workflow from definition or definitionRef. A fresh requestId creates an independent workflow even for an identical definition. Optionally include start.inputData to start atomically.",
             "formatVersion requestId",
             "definition definitionRef start",
         ),
@@ -86,7 +86,7 @@ pub(crate) fn schema(name: &str) -> Value {
                 json!({"type":"integer","minimum":0,"description":"Optional observation window in milliseconds. Omit to keep waiting. Zero returns immediately."})
             }
             "definition" => {
-                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of agent, mapping and parallel steps. See workflow_catalog."})
+                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of agent, mapping, tool, Python or Node.js code, parallel and conditional steps. See workflow_catalog."})
             }
             "definitionRef" => {
                 json!({"type":"object","properties":{"artifactId":{"type":"string"},"versionId":{"type":"string"}},"required":["artifactId","versionId"],"additionalProperties":false})

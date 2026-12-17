@@ -33,6 +33,17 @@ use crate::{
 
 pub const ARTIFACT_PREPARE_TOOL: &str = "artifact_prepare";
 pub const ARTIFACT_REGISTER_TOOL: &str = "artifact_register";
+pub const ARTIFACT_CREATE_TOOL: &str = "artifact_create";
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateParams {
+    display_name: String,
+    content: String,
+    #[serde(default)]
+    base64: bool,
+    kind: Option<ArtifactKind>,
+    mime_type: Option<String>,
+}
 pub const ARTIFACT_READ_TOOL: &str = "artifact_read";
 pub const ARTIFACT_OUTPUT_DIR_ENV: &str = PIONEER_ARTIFACT_OUTPUT_DIR_ENV;
 
@@ -232,6 +243,7 @@ impl ArtifactToolNotificationSink for NoopArtifactToolNotificationSink {
 }
 
 pub struct ArtifactToolHandler {
+    programmatic: bool,
     artifact_service: Arc<ArtifactService>,
     context: ArtifactToolContext,
     state: Arc<ArtifactToolState>,
@@ -246,6 +258,7 @@ impl ArtifactToolHandler {
         notification_sink: Arc<dyn ArtifactToolNotificationSink>,
     ) -> Self {
         Self {
+            programmatic: false,
             artifact_service,
             context,
             state,
@@ -253,6 +266,10 @@ impl ArtifactToolHandler {
         }
     }
 
+    pub fn for_program(mut self) -> Self {
+        self.programmatic = true;
+        self
+    }
     async fn handle_prepare(
         &self,
         invocation: ToolInvocation,
@@ -350,6 +367,59 @@ impl ArtifactToolHandler {
             })
     }
 
+    async fn handle_create(
+        &self,
+        invocation: ToolInvocation,
+    ) -> Result<Box<dyn ToolOutput>, ToolError> {
+        use base64::Engine;
+        let call_id = invocation.call_id.clone();
+        let input = decode_artifact_tool_args::<CreateParams>(invocation)?;
+        let bytes = if input.base64 {
+            base64::engine::general_purpose::STANDARD
+                .decode(input.content)
+                .map_err(|_| ToolError::invalid_arguments("invalid base64 content"))?
+        } else {
+            input.content.into_bytes()
+        };
+        let summary = self
+            .artifact_service
+            .ingest_bytes(crate::IngestArtifactBytesRequest {
+                workspace_id: self.context.workspace_id.clone(),
+                primary_thread_id: Some(self.context.thread_id.clone()),
+                display_name: sanitize_display_name(&input.display_name),
+                bytes,
+                kind: input.kind.unwrap_or(if input.base64 {
+                    ArtifactKind::File
+                } else {
+                    ArtifactKind::Text
+                }),
+                mime_type: input.mime_type,
+                created_by_kind: ArtifactCreatedByKind::Tool,
+                created_by_actor_id: Some(ARTIFACT_CREATE_TOOL.into()),
+                binding: Some(crate::ArtifactBindingTarget {
+                    thread_id: Some(self.context.thread_id.clone()),
+                    turn_id: Some(self.context.turn_id.clone()),
+                    message_id: None,
+                    turn_item_id: None,
+                    tool_call_id: Some(call_id),
+                    task_id: None,
+                    task_run_id: None,
+                    binding_kind: ArtifactBindingKind::ToolOutput,
+                    direction: ArtifactBindingDirection::Output,
+                    role: Some(ArtifactRole::Tool),
+                    item_index: None,
+                }),
+                metadata: Default::default(),
+            })
+            .await
+            .map_err(|_| ToolError::execution_failed("artifact creation failed"))?;
+        self.emit_artifact_register_notifications(&summary).await;
+        let data = json!({"artifactId":summary.artifact.artifact_id,"versionId":summary.artifact.version_id});
+        Ok(Box::new(
+            FunctionToolOutput::with_payload(data.to_string(), true, data.clone())
+                .with_program_result(data),
+        ))
+    }
     async fn handle_read(
         &self,
         invocation: ToolInvocation,
@@ -382,6 +452,16 @@ impl ArtifactToolHandler {
             projection_kind,
             response.bytes.as_slice(),
         );
+        use base64::Engine;
+        let data = json!({"artifactId":response.artifact.artifact_id,"versionId":response.artifact.version_id,
+            "content":text.clone().unwrap_or_else(||base64::engine::general_purpose::STANDARD.encode(&response.bytes)),
+            "base64":text.is_none(),"offset":response.offset,"len":response.len,"totalSizeBytes":response.total_size_bytes,
+            "truncated":response.truncated,"nextOffset":response.truncated.then(||response.offset.saturating_add(response.len))});
+        if self.programmatic {
+            return Ok(Box::new(
+                FunctionToolOutput::new("Read artifact", true).with_program_result(data),
+            ));
+        }
         let attachment = if text.is_none() {
             Some(
                 self.artifact_service
@@ -494,6 +574,7 @@ impl ToolHandler for ArtifactToolHandler {
         match invocation.tool_name.as_str() {
             ARTIFACT_PREPARE_TOOL => self.handle_prepare(invocation).await,
             ARTIFACT_REGISTER_TOOL => self.handle_register(invocation).await,
+            ARTIFACT_CREATE_TOOL => self.handle_create(invocation).await,
             ARTIFACT_READ_TOOL => self.handle_read(invocation).await,
             other => Err(ToolError::NotFound(other.to_owned())),
         }
@@ -537,7 +618,9 @@ pub fn artifact_tool_specs() -> Vec<ConfiguredToolSpec> {
                 can_resume: false,
                 max_wall_clock_secs: None,
             },
-        ),
+        ).with_program("read",json!({"type":"object","properties":{"artifactId":{"type":"string"},"versionId":{"type":"string"},"content":{"type":"string"},"base64":{"type":"boolean"},"offset":{"type":"integer"},"len":{"type":"integer"},"totalSizeBytes":{"type":"integer"},"truncated":{"type":"boolean"},"nextOffset":{"type":["integer","null"]}},"required":["artifactId","versionId","content","base64","offset","len","totalSizeBytes","truncated","nextOffset"],"additionalProperties":false})),
+        artifact_tool_spec(ARTIFACT_CREATE_TOOL,"Create a thread artifact from text or base64 content. Returns artifactId and versionId.",tool_input_schema::<CreateParams>(),ToolRecoveryMetadata{retry_class:ToolRetryClass::Arguments,idempotency_mode:ToolIdempotencyMode::None,max_attempts:1,can_resume:false,max_wall_clock_secs:None})
+        .with_program("write",json!({"type":"object","properties":{"artifactId":{"type":"string"},"versionId":{"type":"string"}},"required":["artifactId","versionId"],"additionalProperties":false}))
     ]
 }
 
@@ -571,6 +654,7 @@ fn artifact_tool_schema_for_name(tool_name: &str) -> JsonValue {
     match tool_name {
         ARTIFACT_PREPARE_TOOL => artifact_prepare_schema(),
         ARTIFACT_REGISTER_TOOL => artifact_register_schema(),
+        ARTIFACT_CREATE_TOOL => tool_input_schema::<CreateParams>(),
         ARTIFACT_READ_TOOL => artifact_read_schema(),
         _ => json!({ "type": "object" }),
     }
@@ -2284,6 +2368,57 @@ mod tests {
             artifact_read_text(ArtifactKind::Image, Some("image/jpeg"), None, b"jpeg"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn program_artifact_round_trip_uses_only_versioned_content() {
+        with_database(async |database| {
+            let service = Arc::new(
+                artifact_register_service(database, temp_output_dir("program-artifacts")).await,
+            );
+            let handler = ArtifactToolHandler::new(
+                service,
+                artifact_register_context(),
+                Arc::new(ArtifactToolState::default()),
+                Arc::new(NoopArtifactToolNotificationSink),
+            )
+            .for_program();
+            let mut create = invocation(
+                None,
+                serde_json::json!({
+                    "displayName":"report.txt","content":"hello world","mimeType":"text/plain"
+                }),
+                "call_create",
+            );
+            create.tool_name = ARTIFACT_CREATE_TOOL.to_owned();
+            let descriptor = handler
+                .handle(create, trace())
+                .await
+                .unwrap()
+                .program_result()
+                .unwrap();
+            assert!(descriptor["artifactId"].is_string());
+            assert!(descriptor["versionId"].is_string());
+            assert_eq!(descriptor.as_object().unwrap().len(), 2);
+            let mut params = descriptor.clone();
+            params["maxBytes"] = serde_json::json!(5);
+            let mut read = invocation(None, params, "call_read");
+            read.tool_name = ARTIFACT_READ_TOOL.to_owned();
+            let page = handler
+                .handle(read, trace())
+                .await
+                .unwrap()
+                .program_result()
+                .unwrap();
+            assert_eq!(page["versionId"], descriptor["versionId"]);
+            assert_eq!(page["content"], "hello");
+            assert_eq!(page["base64"], false);
+            assert_eq!(page["nextOffset"], 5);
+            assert!(page.get("path").is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

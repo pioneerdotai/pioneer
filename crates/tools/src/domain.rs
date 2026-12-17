@@ -64,7 +64,13 @@ pub const TASK_DOMAIN_TOOL_NAMES: &[&str] = &[
     "task_pause",
     "task_resume",
 ];
-pub const WORKFLOW_DOMAIN_TOOL_NAMES: &[&str] = &[
+macro_rules! workflow_commands {
+    ($($command:expr),+ $(,)?) => {
+        pub const WORKFLOW_DOMAIN_TOOL_NAMES:&[&str]=&[$($command),+];
+        const WORKFLOW_DISCOVERY:&[&str]=&[$($command),+,"secrets_list","secrets_request"];
+    }
+}
+workflow_commands!(
     WORKFLOW_START_OPTIONS_TOOL,
     WORKFLOW_IDENTITY_MODELS_LIST_TOOL,
     "workflow_catalog",
@@ -80,9 +86,13 @@ pub const WORKFLOW_DOMAIN_TOOL_NAMES: &[&str] = &[
     "workflow_run_pause",
     "workflow_run_resume",
     "workflow_run_cancel",
+);
+pub const ARTIFACT_DOMAIN_TOOL_NAMES: &[&str] = &[
+    "artifact_prepare",
+    "artifact_register",
+    "artifact_read",
+    "artifact_create",
 ];
-pub const ARTIFACT_DOMAIN_TOOL_NAMES: &[&str] =
-    &["artifact_prepare", "artifact_register", "artifact_read"];
 pub const THREADS_DOMAIN_TOOL_NAMES: &[&str] = &[
     "threads_tools_result_read",
     "threads_list",
@@ -112,7 +122,7 @@ pub const BUILTIN_TOOL_DOMAIN_MAP: [(BuiltinToolDomain, &'static [&'static str])
     (BuiltinToolDomain::Threads, THREADS_DOMAIN_TOOL_NAMES),
     (BuiltinToolDomain::Memory, MEMORY_DOMAIN_TOOL_NAMES),
     (BuiltinToolDomain::Task, TASK_DOMAIN_TOOL_NAMES),
-    (BuiltinToolDomain::Workflow, WORKFLOW_DOMAIN_TOOL_NAMES),
+    (BuiltinToolDomain::Workflow, WORKFLOW_DISCOVERY),
     (BuiltinToolDomain::Artifact, ARTIFACT_DOMAIN_TOOL_NAMES),
     (
         BuiltinToolDomain::ComputerUse,
@@ -157,7 +167,7 @@ impl BuiltinToolDomain {
             Self::Threads => THREADS_DOMAIN_TOOL_NAMES,
             Self::Memory => MEMORY_DOMAIN_TOOL_NAMES,
             Self::Task => TASK_DOMAIN_TOOL_NAMES,
-            Self::Workflow => WORKFLOW_DOMAIN_TOOL_NAMES,
+            Self::Workflow => WORKFLOW_DISCOVERY,
             Self::Artifact => ARTIFACT_DOMAIN_TOOL_NAMES,
             Self::ComputerUse => COMPUTER_USE_DOMAIN_TOOL_NAMES,
         }
@@ -323,7 +333,12 @@ mod tests {
         );
         assert_eq!(
             BuiltinToolDomain::Artifact.tool_names(),
-            ["artifact_prepare", "artifact_register", "artifact_read"]
+            [
+                "artifact_prepare",
+                "artifact_register",
+                "artifact_read",
+                "artifact_create"
+            ]
         );
     }
 

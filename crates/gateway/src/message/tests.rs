@@ -2907,7 +2907,7 @@ async fn setup_cli_runtime_skill_preflight_harness_with_workspace(
     {
         if matches!(
             entry.slug.as_str(),
-            "tasks" | "subagents" | "html" | "threads" | "workflows"
+            "tasks" | "subagents" | "html" | "threads" | "workflows" | "secrets"
         ) {
             let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../resources/skills/pioneer")
@@ -3308,8 +3308,8 @@ async fn capability_persistence_order_impl() {
                     turn_id: committed_turn_id,
                     bindings,
                     ..
-                } if committed_turn_id == turn_id && bindings.len() == 7
-                    && bindings.iter().filter(|binding| binding.source_kind == "system").count() == 5
+                } if committed_turn_id == turn_id && bindings.len() == 8
+                    && bindings.iter().filter(|binding| binding.source_kind == "system").count() == 6
                     && bindings.iter().any(|binding| binding.source_kind == "system" && binding.skill_slug == "html")
                     && bindings.iter().any(|binding| binding.source_kind == "system" && binding.skill_slug == "threads")
                     && bindings.iter().any(|binding| binding.source_kind == "system" && binding.skill_slug == "workflows" && binding.resolved_reason == "implicit")
@@ -3341,6 +3341,7 @@ async fn capability_persistence_order_impl() {
                     "pioneer-system-html",
                     "pioneer-system-threads",
                     "pioneer-system-workflows",
+                    "pioneer-system-secrets",
                 ] {
                     assert!(required.contains(name));
                 }
@@ -3390,6 +3391,7 @@ async fn capability_persistence_order_impl() {
                                         | "pioneer-system-html"
                                         | "pioneer-system-threads"
                                         | "pioneer-system-workflows"
+                                        | "pioneer-system-secrets"
                                 )
                             )
                     })
@@ -3566,7 +3568,7 @@ async fn gateway_cli_skill_full_turn_first_noop_update_and_zero_skill_matrix_imp
             let first_receipt_bytes = first_receipt_snapshot.unwrap();
             let first_receipt =
                 pioneer_skills::read_external_runtime_receipt(&receipt_path).unwrap();
-            assert_eq!(first_receipt.entries.len(), 6);
+            assert_eq!(first_receipt.entries.len(), 7);
             assert_eq!(first_receipt.entries[0].skill_id, lifecycle_id);
             assert_eq!(first_receipt.entries[0].owner.as_deref(), Some("tests"));
             assert_eq!(first_receipt.entries[0].slug, "lifecycle");
@@ -3664,8 +3666,15 @@ async fn gateway_cli_skill_full_turn_first_noop_update_and_zero_skill_matrix_imp
                 .find_turn_skill_bindings(&zero_turn)
                 .await
                 .expect("must read zero-skill CLI runtime turn bindings");
-            assert_eq!(zero_bindings.len(), 5);
-            for slug in ["tasks", "subagents", "html", "threads", "workflows"] {
+            assert_eq!(zero_bindings.len(), 6);
+            for slug in [
+                "tasks",
+                "subagents",
+                "html",
+                "threads",
+                "workflows",
+                "secrets",
+            ] {
                 assert!(
                     zero_bindings
                         .iter()
@@ -8122,12 +8131,13 @@ fn test_gateway_secrets_with_store() -> (Arc<GatewaySecrets>, Arc<MemorySecretSt
     )
 }
 
-struct FailOneBaseUrlWrite {
+struct FailOneSecretWrite {
     inner: Arc<MemorySecretStore>,
-    fail_next_base_url: std::sync::atomic::AtomicBool,
+    kind: SecretKind,
+    fail_next: std::sync::atomic::AtomicBool,
 }
 
-impl SecretStore for FailOneBaseUrlWrite {
+impl SecretStore for FailOneSecretWrite {
     fn get_string(&self, id: &SecretId) -> pioneer_keystore::Result<Option<String>> {
         self.inner.get_string(id)
     }
@@ -8137,11 +8147,9 @@ impl SecretStore for FailOneBaseUrlWrite {
         value: &str,
         meta: pioneer_keystore::SecretMeta,
     ) -> pioneer_keystore::Result<()> {
-        if meta.kind == SecretKind::ProviderBaseUrl
-            && self.fail_next_base_url.swap(false, Ordering::SeqCst)
-        {
+        if meta.kind == self.kind && self.fail_next.swap(false, Ordering::SeqCst) {
             return Err(pioneer_keystore::KeystoreError::WriteFailed(
-                "synthetic base URL write failure".into(),
+                "synthetic secret write failure".into(),
             ));
         }
         self.inner.put_string(id, value, meta)
@@ -8913,9 +8921,10 @@ async fn provider_configure_rejects_invalid_or_unsupported_base_url_before_any_w
 async fn partial_base_url_write_failure_reconciles_only_its_workspace_authority() {
     let (mut processor, _, mut rx, connection_id, _, workspace_id, _) =
         setup_provider_api_key_processor("partial_base_url_failure").await;
-    let store = Arc::new(FailOneBaseUrlWrite {
+    let store = Arc::new(FailOneSecretWrite {
+        kind: SecretKind::ProviderBaseUrl,
         inner: Arc::new(MemorySecretStore::new()),
-        fail_next_base_url: std::sync::atomic::AtomicBool::new(false),
+        fail_next: std::sync::atomic::AtomicBool::new(false),
     });
     let secrets = Arc::new(GatewaySecrets::new(store.clone()));
     secrets
@@ -8948,7 +8957,7 @@ async fn partial_base_url_write_failure_reconciles_only_its_workspace_authority(
         .provider_registry
         .get_or_create_for_workspace("workspace-b", "openai")
         .unwrap();
-    store.fail_next_base_url.store(true, Ordering::SeqCst);
+    store.fail_next.store(true, Ordering::SeqCst);
     let context = registered_request_context(&processor, connection_id, "provider/test").await;
     let id = pioneer_protocol::RequestId::new(generate_test_request_id("provider", "partialwrite"))
         .unwrap();
@@ -31438,8 +31447,8 @@ fn composer_cli_skill_pack_matches_individual_members_and_preserves_presentation
                         .list_turn_skill_bindings(&lineage.child_turn_id)
                         .await
                         .unwrap();
-                    assert_eq!(bindings.len(), skill_ids.len() + 5);
-                    for slug in ["tasks", "subagents", "html", "threads", "workflows"] {
+                    assert_eq!(bindings.len(), skill_ids.len() + 6);
+                    for slug in ["tasks", "subagents", "html", "threads", "workflows", "secrets"] {
                         assert!(bindings.iter().any(|binding| {
                             binding.source_kind == "system"
                                 && binding.skill_owner.as_deref() == Some("pioneer")
@@ -39342,7 +39351,8 @@ async fn cli_task_bootstrap_honors_empty_parent_context_policy_impl() {
             "pioneer-system-subagents",
             "pioneer-system-html",
             "pioneer-system-threads",
-            "pioneer-system-workflows"
+            "pioneer-system-workflows",
+            "pioneer-system-secrets"
         ]
     );
     let adapter_messages = adapter_input
@@ -60925,6 +60935,120 @@ async fn native_permission_request_from_grandchild_is_visible_in_all_ancestor_sc
     })
     .await
     .unwrap();
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn native_secret_form_retries_a_failed_write_without_closing_or_disclosing_values() {
+    let (mut processor, inner, mut rx, connection_id, _, workspace, _) =
+        setup_provider_api_key_processor("secret_form_retry").await;
+    processor.gateway_secrets = Arc::new(GatewaySecrets::new(Arc::new(FailOneSecretWrite {
+        inner,
+        kind: SecretKind::UserSecret,
+        fail_next: std::sync::atomic::AtomicBool::new(true),
+    })));
+    processor
+        .session_manager
+        .set_connection_workspace(connection_id, Some(workspace.clone()))
+        .await;
+    let thread = "thread_secret_form";
+    let turn = "turn_secret_form";
+    let id = "secret-form-retry";
+    materialize_artifact_api_thread(processor.crud_store.as_ref(), &workspace, thread, turn).await;
+    persist_test_execution_authorization_context(
+        &processor,
+        connection_id,
+        &workspace,
+        thread,
+        turn,
+    )
+    .await;
+    subscribe_test_connection_to_materialized_thread(&processor, connection_id, &workspace, thread)
+        .await;
+    let (respond_to, mut response) = tokio::sync::oneshot::channel();
+    let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel();
+    processor
+        .open_native_form(
+            crate::permissions::GatewayPermissionApprovalRequest {
+                request_id: id.into(),
+                workspace_id: Some(workspace),
+                thread_id: Some(thread.into()),
+                turn_id: Some(turn.into()),
+                tool_name: "secrets_request".into(),
+                key: pioneer_tools::PermissionRequestKey {
+                    profile_mode: pioneer_protocol::TurnPermissionMode::Supervised,
+                    tool_name: "secrets_request".into(),
+                    action: pioneer_protocol::TurnPermissionActionKind::Internal,
+                    normalized_scope_hash: "secret-form-scope".into(),
+                    turn_id: turn.into(),
+                },
+                reason: pioneer_tools::PermissionDecisionReason::PolicyRequiresApproval,
+                summary: None,
+                details: vec![],
+                respond_to,
+            },
+            vec![
+                serde_json::from_value(
+                    json!({"name":"TOKEN","question":"Which token?","description":"Read issues"}),
+                )
+                .unwrap(),
+            ],
+            Some(receipt_tx),
+        )
+        .await;
+    let opened = recv_notification_by_method(&mut rx, events::TURN_PERMISSION_REQUEST_OPENED).await;
+    let field = &opened.params.as_ref().unwrap()["request"]["secret_fields"][0];
+    assert_eq!(field["question"], "Which token?");
+    assert_eq!(field["description"], "Read issues");
+    let submit = |rpc_id: &str| {
+        json!({
+        "jsonrpc":"2.0", "id":rpc_id,
+        "method":pioneer_protocol::constants::methods::TURN_PERMISSION_REQUEST_RESPOND,
+        "params":{"request_id":id, "resolution":"allow_once", "secret_values":{"TOKEN":"test-private-input"}}
+    }).to_string()
+    };
+    let first = "secretformfirst000001";
+    message_future(processor.process_request_for_connection(connection_id, &submit(first))).await;
+    let err = recv_error_by_id(&mut rx, first).await;
+    assert!(!format!("{err:?}").contains("test-private-input"));
+    let record = processor
+        .crud_store
+        .get_cli_runtime_pending_request(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.status,
+        pioneer_crud::CliRuntimePendingRequestStatus::Pending
+    );
+    assert!(record.response_json.is_none());
+    assert!(matches!(
+        response.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+
+    let retry = "secretformretry000001";
+    message_future(processor.process_request_for_connection(connection_id, &submit(retry))).await;
+    let (_, resolved) = recv_response_and_notification_by_id_method(
+        &mut rx,
+        retry,
+        events::TURN_PERMISSION_REQUEST_RESOLVED,
+    )
+    .await;
+    assert!(
+        !resolved
+            .params
+            .unwrap()
+            .to_string()
+            .contains("test-private-input")
+    );
+    assert_eq!(
+        response.await.unwrap(),
+        pioneer_tools::PermissionApprovalResolution::AllowOnce
+    );
+    assert_eq!(
+        receipt_rx.await.unwrap(),
+        vec![json!({"name":"TOKEN","status":"saved"})]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

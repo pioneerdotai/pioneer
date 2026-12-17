@@ -9,6 +9,9 @@ use pioneer_workflows::{Binding, Host, Origin, task::Ticket};
 
 pub(crate) fn action(name: &str) -> ResourceAction {
     match name {
+        "artifact_read" => ResourceAction::ArtifactRead,
+        "artifact_create" => ResourceAction::ArtifactCreateThread,
+        "secrets_list" | "secrets_request" => ResourceAction::AgentRequestObserve,
         "workflow_create" | "workflow_run" | "workflow_update" => ResourceAction::TaskCreate,
         "workflow_run_cancel" => ResourceAction::TaskCancel,
         "workflow_run_pause" | "workflow_run_resume" => ResourceAction::TaskScheduleManage,
@@ -17,6 +20,9 @@ pub(crate) fn action(name: &str) -> ResourceAction {
 }
 pub(crate) fn visible(name: &str, caps: &BTreeSet<AgentToolCapability>) -> bool {
     use AgentToolCapability::*;
+    if !name.starts_with("workflow_") {
+        return true;
+    }
     match action(name) {
         ResourceAction::TaskCreate => caps.contains(&TaskCreate) && caps.contains(&TaskSchedule),
         ResourceAction::TaskRead => caps.contains(&ResultRead),
@@ -149,6 +155,75 @@ impl Adapter {
 
 #[async_trait]
 impl Host for Adapter {
+    async fn catalog(&self, origin: &Origin) -> anyhow::Result<Vec<pioneer_tools::ProgramTool>> {
+        let ctx = self.context(origin)?;
+        let (auth, current) = self
+            .foreground()?
+            .revalidate_execution_authorization_projection_for_turn(
+                &ctx.workspace_id,
+                &ctx.thread_id,
+                &ctx.turn_id,
+                ResourceAction::TaskRead,
+            )
+            .await?;
+        let policy = &current.effective_permission_profile().effective_policy;
+        Ok(crate::message::program_tools::catalog(&auth)
+            .into_iter()
+            .filter(|spec| pioneer_tools::policy_denies_tool_name(policy, &spec.id).is_none())
+            .collect())
+    }
+    async fn secret_names(&self, origin: &Origin) -> anyhow::Result<BTreeSet<String>> {
+        let ctx = self.context(origin)?;
+        let p = self.foreground()?;
+        let (auth, current) = p
+            .revalidate_execution_authorization_projection_for_turn(
+                &ctx.workspace_id,
+                &ctx.thread_id,
+                &ctx.turn_id,
+                ResourceAction::AgentRequestObserve,
+            )
+            .await?;
+        ensure!(
+            pioneer_tools::policy_denies_tool_name(
+                &current.effective_permission_profile().effective_policy,
+                "secrets_list"
+            )
+            .is_none(),
+            "access_denied"
+        );
+        p.secret_names(&auth).await
+    }
+    async fn program_authority(&self, origin: &Origin) -> anyhow::Result<serde_json::Value> {
+        let ctx = self.context(origin)?;
+        let auth = self
+            .foreground()?
+            .revalidate_execution_authorization_for_turn(
+                &ctx.workspace_id,
+                &ctx.thread_id,
+                &ctx.turn_id,
+                ResourceAction::TaskScheduleManage,
+            )
+            .await?;
+        Ok(serde_json::Value::String(auth.to_persisted_json()?))
+    }
+    fn code_available(&self) -> bool {
+        crate::message::MessageProcessor::workflow_code_available()
+    }
+    async fn execute_code(
+        &self,
+        call: pioneer_workflows::CodeInvocation,
+    ) -> anyhow::Result<serde_json::Value> {
+        self.background_processor()?
+            .execute_workflow_code(call)
+            .await
+    }
+    async fn invoke(
+        &self,
+        call: pioneer_workflows::Invocation,
+    ) -> anyhow::Result<serde_json::Value> {
+        self.background_processor()?.invoke_workflow(call).await
+    }
+
     async fn authorize(&self, origin: &Origin, operation: &str) -> anyhow::Result<WorkflowScope> {
         let p = self.foreground()?;
         let ctx = self.context(origin)?;

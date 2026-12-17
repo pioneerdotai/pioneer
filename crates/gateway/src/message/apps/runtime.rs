@@ -9,6 +9,7 @@ use super::prefetch::ImagePrefetch;
 use super::provision;
 use super::storage::AppInstallAdmission;
 use anyhow::{Context, Result, bail};
+use microsandbox::Context as _;
 use pioneer_observability::{
     app_startup::AppTrace,
     scenario::{Correlation, Outcome},
@@ -16,6 +17,10 @@ use pioneer_observability::{
 use sha2::Digest;
 use std::collections::BTreeMap;
 use tokio_util::sync::CancellationToken;
+
+mod credentials;
+mod guest;
+mod workflow;
 
 const ROOT_DISK_MIB: u32 = 1024;
 
@@ -110,9 +115,10 @@ pub(crate) struct AppRuntime {
     launch: Mutex<()>,
     image_prefetch: ImagePrefetch,
     setup: Mutex<()>,
-    backend: tokio::sync::OnceCell<Arc<microsandbox::LocalBackend>>,
+    backend: tokio::sync::OnceCell<Arc<microsandbox::LocalContext>>,
     bootstrap_failure: RwLock<Option<String>>,
     recovered: AtomicBool,
+    workflow_jobs: tokio_util::task::TaskTracker,
 }
 impl AppRuntime {
     #[cfg(test)]
@@ -530,6 +536,7 @@ impl MessageProcessor {
             }
             *owner.app_runtime.bootstrap_failure.write().await = None;
             owner.app_runtime.recovered.store(true, Ordering::Release);
+            owner.app_runtime.changed.send_replace(());
             let database = owner.crud_store.database_connection();
             let mut changes = database.work_signal("apps.lifecycle").subscribe();
             let mut prefetch = tokio::task::JoinSet::new();
@@ -665,6 +672,8 @@ impl MessageProcessor {
             cancel.cancel();
             let _ = task.await;
         }
+        self.app_runtime.workflow_jobs.close();
+        self.app_runtime.workflow_jobs.wait().await;
         self.app_runtime.recovered.store(false, Ordering::Release);
         let ids: Vec<_> = self
             .app_runtime
@@ -998,7 +1007,7 @@ impl MessageProcessor {
                 tokio::select! {
                     biased;
                     _ = token.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(10)) => {},
+                    _ = tokio::time::sleep(provision::CLEANUP_RETRY) => {},
                 }
                 if owner.cleanup_app_vm(&app_id).await.is_ok() {
                     pending.store(false, Ordering::Release);
@@ -1184,7 +1193,7 @@ impl MessageProcessor {
     async fn check_launch(
         &self,
         parent: &pioneer_crud::PackageRecord,
-        backend: &microsandbox::LocalBackend,
+        backend: &microsandbox::LocalContext,
     ) -> Result<Result<SandboxLimits, &'static str>> {
         let executions: Vec<_> = self
             .app_runtime
@@ -1300,14 +1309,14 @@ impl MessageProcessor {
         let cwd = pioneer_apps::canonical_package_path(&runtime.cwd, "runtime/cwd")?;
         let mut attempts = 0u32;
         while attempts < 5 && !cancel.is_cancelled() {
-            if attempts == 0 && !microsandbox::setup::is_runtime_installed(backend.config()) {
+            if attempts == 0 && !provision::ready(&backend) {
                 let (_, preparation_failures) = prepare_with_recovery(cancel, status, || async {
                     let _setup = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => bail!("apps.cancelled"),
                         lock = self.app_runtime.setup.lock() => lock,
                     };
-                    if microsandbox::setup::is_runtime_installed(backend.config()) {
+                    if provision::ready(&backend) {
                         return Ok(());
                     }
                     let setup = trace.stage("startup.runtime_setup");
@@ -1440,7 +1449,7 @@ impl MessageProcessor {
                     .build()?;
                 host_policy.rules.extend(policy.rules);
                 policy.rules = host_policy.rules;
-                let mut builder = microsandbox::Sandbox::builder(&name)
+                let mut builder = backend.sandboxes().builder(&name)
                     .image(image.as_str())
                     .pull_policy(microsandbox::sandbox::PullPolicy::Never)
                     .memory(limits.memory_mib)
@@ -1502,7 +1511,6 @@ impl MessageProcessor {
             // A cancellation can abort transition-lock admission immediately;
             // the isolated runtime then drains blocking writes before release.
             let mut creating = creation_slot.lock().await;
-            let scoped: Arc<dyn microsandbox::Backend> = backend.clone();
             let stop = cancel.child_token();
             let stop_job = stop.clone();
             let (send_progress, recv_progress) = tokio::sync::oneshot::channel();
@@ -1514,10 +1522,7 @@ impl MessageProcessor {
                     .build()?;
                 let result = worker.block_on(async move {
                     anyhow::ensure!(!stop_job.is_cancelled(), "apps.cancelled");
-                    let (progress, task) = microsandbox::with_backend(scoped, async {
-                        builder.create_with_progress()
-                    })
-                    .await?;
+                    let (progress, task) = builder.create_with_progress()?;
                     let _ = send_progress.send(progress);
                     finish_sdk_creation(task, stop_job).await
                 });

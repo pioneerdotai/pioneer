@@ -13,6 +13,7 @@ type Plans = BTreeMap<(String, i64), Arc<Plan>>;
 pub struct Worker {
     store: CrudStore,
     host: Arc<dyn Host>,
+    jobs: program::Jobs,
 }
 
 impl Worker {
@@ -20,6 +21,7 @@ impl Worker {
         Self {
             store: store.with_maintenance_access(),
             host,
+            jobs: Default::default(),
         }
     }
     pub async fn run(self) {
@@ -68,7 +70,7 @@ impl Worker {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
-            tokio::select! {_=own.changed()=>{},_=tasks.changed()=>{}}
+            tokio::select! {_=own.changed()=>{},_=tasks.changed()=>{},_=self.jobs.ready.notified()=>{}}
         }
     }
 
@@ -271,6 +273,62 @@ impl Worker {
             Op::Parallel(children) => children.as_slice(),
             _ => std::slice::from_ref(stage),
         };
+        if stage.predicates.is_some() && !run.decisions.contains_key(&stage.id) {
+            let skipped = plan.skipped(stage, &run.input, &run.outputs);
+            run.decisions.insert(stage.id.clone(), skipped);
+            run.changed_step = Some(stage.id.clone());
+            run.status = Status::Running;
+            self.save(scope, row, run).await?;
+            return Ok(());
+        }
+        for id in run.programs.clone() {
+            let Some(done) = self.jobs.outcome(row, &id, run.cancelling()) else {
+                continue;
+            };
+            run.programs.remove(&id);
+            if run.cancelling() {
+                run.transition_at(&id, Status::Cancelled, Some("cancelled_by_request"));
+                if run.branches().is_none() {
+                    run.status = Status::Cancelled;
+                    run.error = None;
+                }
+            } else {
+                match done.get().expect("completed call") {
+                    Ok(data) if run.branches().is_some() => {
+                        run.partial.insert(id.clone(), data.clone());
+                        run.transition_at(&id, Status::Succeeded, None)
+                    }
+                    Ok(data) => complete(run, plan, data.clone()),
+                    Err(error) => {
+                        let code = if let Some(failure) =
+                            error.downcast_ref::<program::CallFailure>()
+                        {
+                            run.diagnostics.insert(id.clone(),json!({"toolId":failure.tool,"callId":failure.id,"reason":failure.reason}));
+                            failure.reason
+                        } else if error.is::<Issue>() {
+                            "output_schema_failed"
+                        } else {
+                            match error.to_string().as_str() {
+                                "outcome_unknown" => "outcome_unknown",
+                                "access_denied" => "access_denied",
+                                "secret_unavailable" => "secret_unavailable",
+                                "tool_changed" => "tool_changed",
+                                "code_unavailable" => "code_unavailable",
+                                "code_execution_failed" => "code_execution_failed",
+                                "sandbox_cleanup_failed" => "sandbox_cleanup_failed",
+                                "sandbox_start_failed" => "sandbox_start_failed",
+                                _ => "program_failed",
+                            }
+                        };
+                        run.reject(&id, Status::Failed, code);
+                    }
+                }
+            }
+            if self.save(scope, row, run).await? {
+                self.jobs.clear(row, &id);
+            }
+            return Ok(());
+        }
         if let Some(id) = run.dispatch_id().map(str::to_owned)
             && self.reconcile(scope, run, &id).await?
         {
@@ -306,9 +364,15 @@ impl Worker {
                 }
                 let code = code.to_owned();
                 fail(run, Status::Failed, &code);
-            } else if steps.iter().all(|s| run.success(&s.id)) {
+            } else if steps
+                .iter()
+                .all(|s| run.success(&s.id) || run.skipped(&s.id))
+            {
                 let mut joined = serde_json::Map::new();
                 for step in steps {
+                    if run.skipped(&step.id) {
+                        continue;
+                    }
                     joined.insert(
                         step.id.clone(),
                         run.partial
@@ -332,10 +396,25 @@ impl Worker {
                     return Ok(());
                 }
                 run.status = Status::Paused;
-            } else if let Some(next) = steps.iter().find(|s| !run.bindings.contains_key(&s.id)) {
+            } else if let Some(next) = steps.iter().find(|s| {
+                !run.skipped(&s.id)
+                    && !run.finished(&s.id)
+                    && !run.programs.contains(&s.id)
+                    && !run.bindings.contains_key(&s.id)
+            }) {
                 if !draining
                     && !steps.iter().any(|s| run.bindings.contains_key(&s.id))
-                    && let Err(error) = graph::check_inputs(steps, &run.input, &run.outputs)
+                    && let Err(error) =
+                        steps
+                            .iter()
+                            .filter(|s| !run.skipped(&s.id))
+                            .try_for_each(|s| {
+                                graph::check_inputs(
+                                    std::slice::from_ref(s),
+                                    &run.input,
+                                    &run.outputs,
+                                )
+                            })
                 {
                     let issue = Issue::from_error(&error);
                     let id = issue.step_id.as_deref().unwrap_or(&next.id);
@@ -540,14 +619,39 @@ impl Worker {
             .and_then(|m| run.partial.get(&m.id))
             .or_else(|| run.outputs.last())
             .unwrap_or(&run.input);
-        if let Op::Agent {
-            input: Some(constraint),
-            ..
-        } = &step.op
+        if let Some(constraint) = step.input_schema()
             && constraint.check(value).is_err()
         {
             run.reject(id, Status::Failed, "input_schema_failed");
             self.save(scope, row, run).await?;
+            return Ok(());
+        }
+        if matches!(step.op, Op::Tool(_) | Op::Code { .. }) {
+            let input = value.clone();
+            run.status = Status::Running;
+            run.changed_step = Some(id.clone());
+            run.programs.insert(id.clone());
+            let metadata = match &step.op {
+                Op::Code {
+                    language, source, ..
+                } => {
+                    json!({"revision":run.revision,"runtime":"microsandbox","language":language,"sourceSha256":hex::encode(Sha256::digest(source.as_bytes()))})
+                }
+                Op::Tool(spec) => {
+                    json!({"revision":run.revision,"toolId":spec.id,"version":spec.version,"effect":spec.effect})
+                }
+                _ => unreachable!(),
+            };
+            run.executions
+                .get_mut(id)
+                .context("missing execution")?
+                .program = Some(metadata);
+            // The claim precedes any external effect. Losing the process after
+            // this commit is an unknown outcome, never permission to replay.
+            if self.save(scope, row, run).await? {
+                self.jobs
+                    .start(self.host.clone(), scope, row, run, step, input);
+            }
             return Ok(());
         }
         let prompt = match value

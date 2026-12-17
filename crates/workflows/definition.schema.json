@@ -12,8 +12,9 @@
       "type": "array", "minItems": 1,
       "items": {
         "oneOf": [
-          { "allOf": [{ "$ref": "#/$defs/agent" }, { "not": { "required": ["inputMapping"] } }] },
+          { "allOf": [{ "$ref": "#/$defs/branch" }, { "not": { "required": ["inputMapping"] } }] },
           { "$ref": "#/$defs/mapping" },
+          { "$ref": "#/$defs/conditional" },
           { "$ref": "#/$defs/parallel" }
         ]
       }
@@ -35,13 +36,55 @@
         "inputMapping": { "$ref": "#/$defs/mapping" }
       }
     },
+    "tool": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "toolId"],
+      "properties": {
+        "type": { "const": "tool" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "toolId": { "$ref": "#/$defs/id", "description": "Use an authorized ID from workflow_catalog. The step input supplies all tool arguments." },
+        "inputMapping": { "$ref": "#/$defs/mapping" }
+      }
+    },
+    "code": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "language", "source", "inputSchema", "outputSchema"],
+      "properties": {
+        "type": { "const": "code" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "language": { "enum": ["python", "node"] }, "secrets": {"type":"array","items":{"$ref":"#/$defs/id"},"description":"Additional saved names for dynamic secret_urls lookups."}, "source": { "$ref": "#/$defs/id", "description": "Read input_data. Python returns the last expression. Node.js uses an async function body with an explicit return." },
+        "inputSchema": { "$ref": "#/$defs/schema" }, "outputSchema": { "$ref": "#/$defs/schema" },
+        "inputMapping": { "$ref": "#/$defs/mapping" }
+      }
+    },
+    "branch": { "oneOf": [{ "$ref": "#/$defs/agent" }, { "$ref": "#/$defs/tool" }, { "$ref": "#/$defs/code" }] },
+    "scalar": { "type": ["string", "number", "boolean", "null"] },
+    "operand": {
+      "type": "object", "additionalProperties": false, "minProperties": 1, "maxProperties": 1,
+      "properties": { "literal": { "$ref": "#/$defs/scalar" }, "path": { "$ref": "#/$defs/id" } }
+    },
+    "predicate": {
+      "type": "object", "required": ["op"], "unevaluatedProperties": false,
+      "oneOf": [
+        { "required": ["args"], "properties": { "op": { "enum": ["and", "or"] }, "args": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/predicate" } } } },
+        { "required": ["arg"], "properties": { "op": { "const": "not" }, "arg": { "$ref": "#/$defs/predicate" } } },
+        { "required": ["path"], "properties": { "op": { "enum": ["exists", "notExists"] }, "path": { "$ref": "#/$defs/id" } } },
+        { "required": ["value"], "properties": { "op": { "enum": ["truthy", "falsy"] }, "value": { "$ref": "#/$defs/operand" } } },
+        { "required": ["value", "set"], "properties": { "op": { "enum": ["in", "notIn"] }, "value": { "$ref": "#/$defs/operand" }, "set": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/scalar" } } } },
+        { "required": ["left", "right"], "properties": { "op": { "enum": ["eq", "ne", "gt", "gte", "lt", "lte"] }, "left": { "$ref": "#/$defs/operand" }, "right": { "$ref": "#/$defs/operand" } } }
+      ]
+    },
+    "conditional": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "steps", "predicates"],
+      "properties": {
+        "type": { "const": "conditional" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "predicates": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/predicate" }, "description": "One predicate per branch in steps order. Paths start with initData, inputData or stepResults.<stepId>." },
+        "steps": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/branch" } }
+      }
+    },
     "parallel": {
       "type": "object", "additionalProperties": false, "required": ["type", "id", "steps"],
       "properties": {
         "type": { "const": "parallel" },
         "id": { "$ref": "#/$defs/id" },
         "description": { "type": "string" },
-        "steps": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/agent" } }
+        "steps": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/branch" } }
       }
     },
     "mapping": {

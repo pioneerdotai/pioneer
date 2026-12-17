@@ -6,7 +6,9 @@ mod permissions;
 
 pub use crate::db::{DbKeyStore, DbKeyStoreConfig};
 pub use crate::error::{KeystoreError, Result};
-pub use crate::id::{SecretEntryMeta, SecretFilter, SecretId, SecretKind, SecretMeta};
+pub use crate::id::{
+    SecretEntryMeta, SecretFilter, SecretId, SecretKind, SecretMeta, UserSecretMeta,
+};
 pub use crate::memory::MemorySecretStore;
 pub use crate::permissions::{
     SecretPermissionHealthReport, SecretPermissionHealthStatus, ensure_keystore_sqlite_files,
@@ -20,4 +22,13 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, id: &SecretId) -> Result<bool>;
     fn exists(&self, id: &SecretId) -> Result<bool>;
     fn list(&self, filter: SecretFilter) -> Result<Vec<SecretEntryMeta>>;
+    /// Read the grant without retrieving the credential. Database stores
+    /// override this to avoid a full scan for every authenticated request.
+    fn user_secret_meta(&self, id: &SecretId) -> Result<Option<UserSecretMeta>> {
+        Ok(self
+            .list(SecretFilter::Kind(SecretKind::UserSecret))?
+            .into_iter()
+            .find(|e| &e.id == id)
+            .and_then(|e| e.user_secret))
+    }
 }

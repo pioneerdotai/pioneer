@@ -19,8 +19,20 @@ Respect the user's choice and the object they already have. A `workflowId` ident
 ## Find the tools
 
 - In native Pioneer, use the exact `skill:<id>` shown under Internal Skill References with `read_skill`. Resolve references under the returned `skill_asset_root`. If the tools are hidden, call `request_tools` with `{"domains":["workflow"],"reason":"Inspect and manage the requested workflow"}`.
-- In CLI and ACP, use the matching callable names in the current MCP catalog. The exported guides are `pioneer-system-workflows`, `pioneer-system-tasks` and `pioneer-system-subagents`. Resolve references from the loaded skill folder. No `request_tools` call is needed.
+- In CLI and ACP, use the matching callable names in the current MCP catalog. The exported guides are `pioneer-system-workflows`, `pioneer-system-secrets`, `pioneer-system-tasks` and `pioneer-system-subagents` when their operations are available. Resolve references from the loaded skill folder. No `request_tools` call is needed.
 - Use only available operations and authorized inputs. A skill grants no permissions. If the user asks for an unsupported feature, explain the limitation before offering a different process.
+
+## Tools, code and conditions
+
+Check `workflow_catalog` with `kind=code` first. On Intel Macs and on macOS before 26 the Gateway cannot execute code. If `code.available` is false, explain the limitation. Do not create a code step or try to run the source on the host.
+
+Each code step uses a fresh MicroSandbox VM with 1 vCPU and 512 MiB of memory. Use the existing Pioneer Python or Node.js image. Only JSON results persist between steps. The VM is removed on success, failure or cancellation. Do not assume files, installed packages, a shell or npm persist or are available.
+
+Supply `inputSchema` and `outputSchema`. In `python`, read `input_data` and return the last expression. In `node`, write an async function body with an explicit JSON-compatible return. Use standard HTTP clients for permitted network access. Use authorized `artifact_read` and `artifact_create` tool steps around scripts. Check their schemas with `workflow_catalog` and pass data through mappings.
+
+Use `system:pioneer/secrets` in native API and `pioneer-system-secrets` in CLI or ACP. The planning agent looks up metadata and requests missing credentials before starting the workflow. Use `secret_urls["GITHUB_TOKEN"]` as a temporary base URL and append the approved path and query. For computed lookups list every needed name in the step's `secrets` array. Check `workflow_validate` for missing and dynamic references. Keep temporary URLs and credentials out of output and artifacts.
+
+Choose `conditional` for independently evaluated branches. Every matching branch runs. The join returns values keyed by branch ID, or an empty object when none match. Use a code step to handle missing keys explicitly before a required mapping.
 
 ## Choose who runs each step
 
@@ -35,7 +47,7 @@ Each agent step starts without the parent conversation, its summary or its attac
 1. For an existing process, use `workflow_get` or find it with `workflow_list`. To locate runs, pass `workflowId` to `workflow_list`. Reuse the requested definition when only the input changes.
 2. For new work, consult `workflow_catalog` for step types, example specializations and schemas. Use `kind=example` for a complete request and `kind=schema` for the definition schema. Read [Tool contracts](references/tool-schemas.md) when constructing mappings or editing a graph.
 3. Submit one complete JSON definition. Use `workflow_validate` to check a draft and its optional input without saving or starting anything. Resolve issues at the reported field paths.
-4. Use `workflow_create` without `start` to save only. Include `start.inputData` to save and run together when execution is requested. This already starts a run. For a saved definition, call `workflow_run` with the chosen revision and new input.
+4. When the user asks to create a workflow, use `workflow_create` with a fresh `requestId`. Identical definitions, including their `definition.id` and title, can be saved independently. Include `start.inputData` to save and start together, or omit `start` to save only. When the user asks to run a saved workflow again, call `workflow_run` with its `workflowId`, revision and input.
 5. For an edit, read the current definition, preserve unchanged fields and step IDs, then publish the complete document with `workflow_update` and `expectedRevision`. Existing runs keep their original revisions.
 
 Give each mutation a fresh `requestId`. If a response is lost, repeat the identical request with the same ID. Confirm creation from `workflowId` and execution from `runId`. Report what was actually saved or started.

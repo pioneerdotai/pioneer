@@ -16,6 +16,7 @@ mod cli_runtime;
 mod compaction_background;
 mod control_work;
 mod dispatch;
+pub(crate) mod program_tools;
 
 tokio::task_local! {
     static APP_CONTEXT_SEND: (ConnectionId, RequestId, Arc<std::sync::atomic::AtomicBool>);
@@ -1130,6 +1131,7 @@ struct CLIRuntimeMachineRequestRegistry {
 }
 
 struct PendingNativePermissionApprovalRequest {
+    secret_receipt: Option<oneshot::Sender<Vec<serde_json::Value>>>,
     workspace_id: String,
     thread_id: String,
     turn_id: String,

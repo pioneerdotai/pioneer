@@ -1,5 +1,5 @@
 //! Compile Mastra-style graphs. Resolve branch references only after joining.
-use crate::Issue;
+use crate::{Issue, ProgramTool, predicate};
 use anyhow::{Context, Result, ensure};
 use pioneer_protocol::{AgentToolLaunchSelection, AgentToolProfileChoice};
 use serde::{Deserialize, Serialize};
@@ -71,6 +71,29 @@ enum Node {
     Parallel {
         steps: Vec<Value>,
     },
+    Conditional {
+        steps: Vec<Value>,
+        #[serde(rename = "predicates")]
+        _predicates: Vec<Value>,
+    },
+    Tool {
+        #[serde(rename = "toolId")]
+        tool: String,
+        #[serde(rename = "inputMapping")]
+        local: Option<Value>,
+    },
+    Code {
+        language: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secrets: Option<Vec<String>>,
+        source: String,
+        #[serde(rename = "inputSchema")]
+        input: Schema,
+        #[serde(rename = "outputSchema")]
+        output: Schema,
+        #[serde(rename = "inputMapping")]
+        local: Option<Value>,
+    },
 }
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -125,18 +148,28 @@ pub enum Op {
         launch: Option<Box<AgentToolLaunchSelection>>,
     },
     Parallel(Vec<Step>),
+    Tool(ProgramTool),
+    Code {
+        language: String,
+        secrets: Vec<String>,
+        source: String,
+        input: Schema,
+        output: Schema,
+    },
 }
 #[derive(Debug)]
 pub struct Step {
     pub id: String,
     pub path: String,
     pub op: Op,
+    pub predicates: Option<Vec<Value>>,
     pub local: Option<Box<Step>>,
 }
 #[derive(Debug)]
 pub struct Plan {
     pub doc: Definition,
     pub steps: Vec<Step>,
+    pub tools: Vec<ProgramTool>,
     connections: Vec<Value>,
 }
 fn source(id: Option<&str>, path: &Value, via: &str) -> Value {
@@ -149,6 +182,9 @@ struct Location {
 }
 #[derive(Default)]
 struct Compiler {
+    tools: Vec<ProgramTool>,
+    conditional: BTreeSet<String>,
+    optional: BTreeSet<String>,
     seen: BTreeSet<String>,
     prior: BTreeMap<String, Location>,
     connections: Vec<Value>,
@@ -190,6 +226,12 @@ impl Compiler {
                 .transpose()?;
             let (mut keys, shape) = select(loc.map(|l| &l.schema).unwrap_or(input.initial), &key)
                 .ok_or_else(|| invalid().reference(label))?;
+            if let Some(name) = step
+                && (self.optional.contains(name)
+                    || (self.conditional.contains(name) && !keys.is_empty()))
+            {
+                return Err(Issue::new("optional-branch",path,"The branch can be skipped. Pass the joined object and check for the key before reading it.").step(id).reference(label).into());
+            }
             if let Some(name) = step
                 && loc.is_some_and(|l| l.branch)
             {
@@ -287,7 +329,12 @@ impl Compiler {
         );
         let ty = raw["type"].as_str().unwrap_or("");
         ensure!(
-            matches!(ty, "agent" | "mapping" | "parallel") && expected.is_none_or(|x| x == ty),
+            matches!(
+                ty,
+                "agent" | "mapping" | "parallel" | "conditional" | "tool" | "code"
+            ) && expected.is_none_or(
+                |x| x == ty || (x == "branch" && matches!(ty, "tool" | "code" | "agent"))
+            ),
             Issue::new(
                 "unsupported_feature",
                 format!("{path}.type"),
@@ -311,7 +358,7 @@ impl Compiler {
             bad()
         );
         ensure!(
-            raw.get("inputMapping").is_none() || expected == Some("agent"),
+            raw.get("inputMapping").is_none() || expected == Some("branch"),
             bad()
         );
         if let Some(config) = raw.get_mut("mapConfig")
@@ -325,6 +372,29 @@ impl Compiler {
         obj.remove("description");
         let node: Node = serde_json::from_value(data).map_err(|_| bad())?;
         let mut local = None;
+        let mut predicates = None;
+        let mut incoming = input.shape.clone();
+        if let Node::Tool { local: Some(_), .. }
+        | Node::Code { local: Some(_), .. }
+        | Node::Agent { local: Some(_), .. } = &node
+        {
+            let (m, shape) = self.step(
+                &mut raw["inputMapping"],
+                format!("{path}.inputMapping"),
+                input,
+                Some("mapping"),
+            )?;
+            local = Some(Box::new(m));
+            incoming = shape;
+        }
+        let previous = local.as_ref().map(|m| m.id.as_str()).or(input.previous);
+        if matches!(&node, Node::Tool { .. } | Node::Code { .. }) {
+            self.connections.push(json!({"target":{"stepId":id,"path":""},"kind":"inputData","sources":[source(previous,&json!(""),"inputData")]}));
+        }
+        let check = |constraint: &Schema| -> Result<()> {
+            constraint.validate(&format!("{path}.inputSchema"))?;
+            compatible(&constraint.0, &incoming, &path, Some(&id))
+        };
         let (op, shape) = match node {
             Node::Mapping {
                 fields,
@@ -366,7 +436,7 @@ impl Compiler {
                 input: constraint,
                 output,
                 launch,
-                local: map,
+                local: _,
             } => {
                 ensure!(
                     !agent.trim().is_empty(),
@@ -377,23 +447,11 @@ impl Compiler {
                     )
                     .step(&id)
                 );
-                let mut shape = input.shape.clone();
-                let mut prev = input.previous;
-                if map.is_some() {
-                    let (m, s) = self.step(
-                        &mut raw["inputMapping"],
-                        format!("{path}.inputMapping"),
-                        input,
-                        Some("mapping"),
-                    )?;
-                    local = Some(Box::new(m));
-                    prev = local.as_ref().map(|m| m.id.as_str());
-                    shape = s;
-                }
                 if let Some(c) = &constraint {
-                    c.validate(&format!("{path}.inputSchema"))?;
-                    compatible(&c.0, &shape, &path, Some(&id))?;
+                    check(c)?;
                 }
+                let prev = previous;
+                let shape = &incoming;
                 let key = if shape["properties"]
                     .as_object()
                     .is_some_and(|p| p.len() == 1 && p.contains_key("prompt"))
@@ -419,7 +477,69 @@ impl Compiler {
                     shape,
                 )
             }
-            Node::Parallel { steps } => {
+            Node::Tool { tool, .. } => {
+                let spec = self.tools.iter().find(|t| t.id == tool).ok_or_else(|| {
+                    Issue::new(
+                        "missing-tool",
+                        format!("{path}.toolId"),
+                        "Choose an available tool from workflow_catalog.",
+                    )
+                    .step(&id)
+                    .reference(&tool)
+                })?;
+                check(&Schema(spec.input_schema.clone()))?;
+                Schema(spec.output_schema.clone()).validate(&format!("{path}.outputSchema"))?;
+                (Op::Tool(spec.clone()), spec.output_schema.clone())
+            }
+            Node::Code {
+                language,
+                secrets,
+                source,
+                input,
+                output,
+                ..
+            } => {
+                ensure!(
+                    matches!(language.as_str(), "python" | "node") && !source.trim().is_empty(),
+                    Issue::new(
+                        "invalid-code",
+                        format!("{path}.source"),
+                        "Supply a nonempty script and set language to python or node."
+                    )
+                    .step(&id)
+                );
+                check(&input)?;
+                output.validate(&format!("{path}.outputSchema"))?;
+                let shape = output.0.clone();
+                (
+                    Op::Code {
+                        language,
+                        secrets: secrets.unwrap_or_default(),
+                        source,
+                        input,
+                        output,
+                    },
+                    shape,
+                )
+            }
+            Node::Conditional { steps, .. } | Node::Parallel { steps } => {
+                if raw["type"] == "conditional" {
+                    let ps = raw["predicates"].as_array().ok_or_else(bad)?;
+                    ensure!(
+                        ps.len() == steps.len(),
+                        Issue::new(
+                            "invalid-conditional",
+                            format!("{path}.predicates"),
+                            "Provide one predicate for each branch in the same order."
+                        )
+                        .step(&id)
+                    );
+                    for (i, p) in ps.iter().enumerate() {
+                        ensure!(predicate::valid(p,&|s|self.prior.contains_key(s)),Issue::new("invalid-predicate",format!("{path}.predicates.{i}"),"Check the operator, operands and paths. Only earlier steps are available.").step(&id));
+                    }
+                    predicates = Some(ps.clone());
+                    self.conditional.insert(id.clone());
+                }
                 ensure!(!steps.is_empty(), bad());
                 let mut children = Vec::new();
                 let mut props = BTreeMap::new();
@@ -431,11 +551,14 @@ impl Compiler {
                     .enumerate()
                 {
                     let (step, shape) =
-                        self.step(child, format!("{path}.steps.{j}"), input, Some("agent"))?;
+                        self.step(child, format!("{path}.steps.{j}"), input, Some("branch"))?;
                     props.insert(step.id.clone(), shape);
                     children.push(step);
                 }
                 for child in &children {
+                    if predicates.is_some() {
+                        self.optional.insert(child.id.clone());
+                    }
                     self.prior.insert(
                         child.id.clone(),
                         Location {
@@ -446,7 +569,12 @@ impl Compiler {
                     );
                     self.connections.push(json!({"target":{"stepId":id,"path":child.id},"kind":"join","sources":[source(Some(&child.id),&json!(""),"step")]}));
                 }
-                (Op::Parallel(children), crate::schema::object(props))
+                let mut shape = crate::schema::object(props);
+                if predicates.is_some() {
+                    shape["required"] = json!([]);
+                    shape["x-pioneer-conditional"] = json!(true);
+                }
+                (Op::Parallel(children), shape)
             }
         };
         Ok((
@@ -454,6 +582,7 @@ impl Compiler {
                 id,
                 path,
                 op,
+                predicates,
                 local,
             },
             shape,
@@ -462,7 +591,11 @@ impl Compiler {
 }
 
 impl Plan {
+    #[cfg(test)]
     pub fn parse(raw: Value) -> Result<Self> {
+        Self::compile(raw, vec![])
+    }
+    pub fn compile(raw: Value, tools: Vec<ProgramTool>) -> Result<Self> {
         let invalid = || {
             Issue::new(
                 "invalid_definition",
@@ -482,7 +615,10 @@ impl Plan {
         );
         doc.input_schema.validate("inputSchema")?;
         doc.output_schema.validate("outputSchema")?;
-        let mut compiler = Compiler::default();
+        let mut compiler = Compiler {
+            tools,
+            ..Default::default()
+        };
         let mut shape = doc.input_schema.0.clone();
         let mut steps: Vec<Step> = Vec::new();
         for (index, node) in doc.graph.iter_mut().enumerate() {
@@ -521,18 +657,26 @@ impl Plan {
             doc,
             steps,
             connections: compiler.connections,
+            tools: compiler.tools,
         })
     }
     pub fn agents(&self) -> impl Iterator<Item = &Step> {
+        self.leaves().filter(|s| matches!(s.op, Op::Agent { .. }))
+    }
+    pub fn leaves(&self) -> impl Iterator<Item = &Step> {
         self.steps.iter().flat_map(|step| match &step.op {
             Op::Parallel(children) => children.as_slice(),
-            Op::Agent { .. } => std::slice::from_ref(step),
+            Op::Agent { .. } | Op::Code { .. } | Op::Tool(_) => std::slice::from_ref(step),
             Op::Map(_) => &[],
         })
     }
     pub fn resource_issues(&self, host: &dyn crate::Host) -> Vec<Issue> {
-        self.agents()
+        self.leaves()
             .filter_map(|s| match &s.op {
+                Op::Code { .. } if !host.code_available() => Some(
+                    Issue::new("code-unavailable", &s.path, crate::program::UNAVAILABLE)
+                        .step(&s.id),
+                ),
                 Op::Agent { agent, .. } if !host.role_available(agent) => Some(
                     Issue::new(
                         "missing-reference",
@@ -566,15 +710,17 @@ impl Plan {
                     .map(|c| json!({"id":c.id,"inputMapping":c.local.as_ref().map(|m|&m.id)}))
                     .collect::<Vec<_>>();
                 blocks.push(json!({
-                    "id":step.id,"steps":members,"join":"all",
+                    "id":step.id,"steps":members,"join":"all","predicates":step.predicates,
                     "input":source(prior,&json!(""),"inputData")
                 }));
             }
         }
         let agents = self.agent_count();
         let dependencies = self
-            .agents()
+            .leaves()
             .filter_map(|s| match &s.op {
+                Op::Tool(spec)=>Some(json!({"stepId":s.id,"toolId":spec.id,"version":spec.version,"effect":spec.effect})),
+                Op::Code{language,..}=>Some(json!({"stepId":s.id,"runtime":"microsandbox","language":language})),
                 Op::Agent { agent, .. } => {
                     Some(json!({"stepId":s.id,"agentId":agent,"effect":"task","version":1}))
                 }
@@ -584,7 +730,7 @@ impl Plan {
         json!({
             "steps":self.steps.iter().map(|s|&s.id).collect::<Vec<_>>(),
             "parallel":blocks, "branches":branches,
-            "nodes":self.steps.len()+branches+self.agents().filter(|s|s.local.is_some()).count(),
+            "nodes":self.steps.len()+branches+self.leaves().filter(|s|s.local.is_some()).count(),
             "requires":if agents>0{vec!["task_create","task_schedule_manage"]}else{vec![]},
             "agents":agents, "connections":self.connections, "dependencies":dependencies
         })
@@ -637,16 +783,48 @@ pub fn mapping(map: &Mapping, initial: &Value, outputs: &[Value]) -> Result<Valu
 // Evaluate the deterministic prefix before creating any Tasks. Later blocks
 // repeat this check with their actual shared input, before the first dispatch.
 impl Plan {
+    pub fn skipped(&self, stage: &Step, initial: &Value, outputs: &[Value]) -> BTreeSet<String> {
+        let (Op::Parallel(branches), Some(ps)) = (&stage.op, &stage.predicates) else {
+            return Default::default();
+        };
+        let mut ctx = predicate::Context {
+            initial,
+            current: outputs.last().unwrap_or(initial),
+            results: Default::default(),
+        };
+        for (prev, value) in self.steps.iter().zip(outputs) {
+            ctx.results.insert(&prev.id, value);
+            if let Op::Parallel(children) = &prev.op {
+                for c in children {
+                    if let Some(v) = value.get(&c.id) {
+                        ctx.results.insert(&c.id, v);
+                    }
+                }
+            }
+        }
+        branches
+            .iter()
+            .zip(ps)
+            .filter(|(_, p)| !ctx.matches(p))
+            .map(|(b, _)| b.id.clone())
+            .collect()
+    }
     pub fn check_input(&self, input: &Value) -> Result<()> {
         self.doc.input_schema.check(input)?;
         let mut outputs = Vec::new();
         for step in &self.steps {
             match &step.op {
                 Op::Map(map) => outputs.push(evaluate(step, map, input, &outputs)?),
-                Op::Agent { .. } => {
+                Op::Code { .. } | Op::Tool(_) | Op::Agent { .. } => {
                     return check_inputs(std::slice::from_ref(step), input, &outputs);
                 }
-                Op::Parallel(branches) => return check_inputs(branches, input, &outputs),
+                Op::Parallel(branches) => {
+                    let skipped = self.skipped(step, input, &outputs);
+                    for branch in branches.iter().filter(|s| !skipped.contains(&s.id)) {
+                        check_inputs(std::slice::from_ref(branch), input, &outputs)?;
+                    }
+                    return Ok(());
+                }
             }
         }
         if let Some(value) = outputs.last() {
@@ -673,20 +851,37 @@ pub fn check_inputs(steps: &[Step], initial: &Value, outputs: &[Value]) -> Resul
             _ => None,
         };
         let value = local.as_ref().or_else(|| outputs.last()).unwrap_or(initial);
-        if let Op::Agent {
-            input: Some(schema),
-            ..
-        } = &step.op
-        {
+        if let Some(schema) = step.input_schema() {
             schema.check(value).map_err(|_| {
                 Issue::new(
                     "incompatible-schema",
                     &step.path,
-                    "The mapped input does not satisfy this agent's inputSchema.",
+                    "The mapped input does not satisfy this step's input schema.",
                 )
                 .step(&step.id)
             })?;
         }
     }
     Ok(())
+}
+
+impl Step {
+    pub fn input_schema(&self) -> Option<Schema> {
+        match &self.op {
+            Op::Code { input, .. } => Some(input.clone()),
+            Op::Tool(t) => Some(Schema(t.input_schema.clone())),
+            Op::Agent { input, .. } => input.clone(),
+            _ => None,
+        }
+    }
+    pub fn kind(&self) -> &'static str {
+        match &self.op {
+            Op::Map(_) => "mapping",
+            Op::Agent { .. } => "agent",
+            Op::Tool(_) => "tool",
+            Op::Code { .. } => "code",
+            Op::Parallel(_) if self.predicates.is_some() => "conditional",
+            Op::Parallel(_) => "parallel",
+        }
+    }
 }

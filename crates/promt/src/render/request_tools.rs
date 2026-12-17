@@ -8,7 +8,6 @@ pub fn render_request_tools_hidden_domain_catalog_prompt(computer_use_available:
         "Call request_tools to open a domain.".to_owned(),
         "Open shared tools through any listed domain.".to_owned(),
         String::new(),
-        "Domains:".to_owned(),
     ];
 
     for (domain, tool_names) in pioneer_tools::builtin_tool_domain_map() {
@@ -17,7 +16,7 @@ pub fn render_request_tools_hidden_domain_catalog_prompt(computer_use_available:
         {
             continue;
         }
-        lines.push(format!("- {}: {}.", domain.as_str(), tool_names.join(", ")));
+        lines.push(format!("- {}: {}.", domain.as_str(), tool_names.join(" ")));
     }
 
     lines.join("\n")
@@ -88,7 +87,7 @@ mod tests {
                     *domain != pioneer_tools::BuiltinToolDomain::ComputerUse || cua_available
                 })
                 .map(|(domain, tool_names)| {
-                    format!("- {}: {}.", domain.as_str(), tool_names.join(", "))
+                    format!("- {}: {}.", domain.as_str(), tool_names.join(" "))
                 })
                 .collect::<Vec<_>>();
             assert_eq!(domain_lines, expected);
@@ -109,7 +108,7 @@ mod tests {
     #[test]
     fn request_tools_hidden_domain_catalog_token_guard_stays_compact() {
         let catalog = render_request_tools_hidden_domain_catalog_prompt(true);
-        // The workflow domain adds 300 characters, including its two launch aliases.
+        // Share names, keeping argument schemas out of the discovery prompt.
         const HIDDEN_DOMAIN_CATALOG_CHAR_LIMIT: usize = 1_500;
 
         assert!(

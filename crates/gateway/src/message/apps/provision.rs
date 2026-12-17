@@ -1,11 +1,11 @@
 //! SDK configuration for this Gateway's private local Microsandbox backend.
 use anyhow::{Context, Result, bail};
-use microsandbox::{LocalBackend, MicrosandboxError};
+use microsandbox::{Context as _, LocalContext, MicrosandboxError};
 use std::{path::Path, sync::Arc};
 
 use super::architecture;
 
-pub(super) fn backend(root: &Path) -> Result<Arc<LocalBackend>> {
+pub(super) fn backend(root: &Path) -> Result<Arc<LocalContext>> {
     architecture()?;
     let home = root.join("msb");
     // Unix-domain sockets have a pathname budget. The SDK uses named pipes on
@@ -15,10 +15,10 @@ pub(super) fn backend(root: &Path) -> Result<Arc<LocalBackend>> {
         home.as_os_str().as_encoded_bytes().len() + 52 < 104,
         "apps.runtime_home_too_long"
     );
-    let backend = LocalBackend::builder()
+    let backend = LocalContext::builder()
         .home(&home)
         .config_path(home.join("gateway.json"))
-        .build_lazy()?;
+        .build()?;
     anyhow::ensure!(
         backend.config().home() == home,
         "apps.runtime_home_redirected"
@@ -47,19 +47,39 @@ pub(super) fn backend(root: &Path) -> Result<Arc<LocalBackend>> {
     }
     Ok(Arc::new(backend))
 }
+const RUNTIME_MARKER: &str = ".pioneer-runtime-version";
+
+pub(super) fn ready(backend: &LocalContext) -> bool {
+    // SDK ensure_runtime accepts any complete pair, including an older release.
+    microsandbox::setup::is_runtime_installed(backend.config())
+        && std::fs::read_to_string(backend.config().home().join(RUNTIME_MARKER))
+            .is_ok_and(|version| version == microsandbox::setup::InstallOptions::default().version)
+}
+
 pub(super) async fn prepare(
-    backend: &LocalBackend,
+    backend: &LocalContext,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
-    // Setup has not created an environment. The SDK owns atomic component
-    // installation; no custom downloader or runtime subprocess is introduced.
+    if ready(backend) {
+        return Ok(());
+    }
+    // Follow the prebuilt release pinned by the SDK. Publish the marker only
+    // after the SDK has installed and verified both runtime components.
+    let options = microsandbox::setup::InstallOptions {
+        force: true,
+        ..Default::default()
+    };
+    let version = options.version.clone();
+    let install = microsandbox::setup::install_runtime(backend.config(), options);
     tokio::select! {
         biased;
         _ = cancel.cancelled() => bail!("apps.cancelled"),
-        result = tokio::time::timeout(std::time::Duration::from_secs(180), microsandbox::setup::ensure_runtime(backend.config(), microsandbox::setup::InstallOptions {
-            version: "0.7.15".into(), ..Default::default()
-        })) => match result {
-            Ok(result) => { result?; Ok(()) },
+        result = tokio::time::timeout(std::time::Duration::from_secs(180), install) => match result {
+            Ok(result) => {
+                result?;
+                tokio::fs::write(backend.config().home().join(RUNTIME_MARKER), version).await?;
+                Ok(())
+            },
             Err(_) => Err(MicrosandboxError::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)).into()),
         }
     }
@@ -128,7 +148,7 @@ fn retryable_io(error: &std::io::Error) -> bool {
     )
 }
 
-// SDK 0.7.15 flattens the I/O source for these local OCI cache writes.
+// SDK 0.8.5 flattens the I/O source for these local OCI cache writes.
 const OCI_WRITE_ERROR_PREFIXES: &[&str] = &[
     "tar ingestion failed: I/O error: ",
     "EROFS write failed: I/O error: ",
@@ -176,7 +196,7 @@ pub(super) fn disk_error(error: &anyhow::Error) -> Option<&'static str> {
         Some(MicrosandboxError::BootStart { err, .. }) if err.reason.is_none() => err
             .errno
             .is_some_and(|errno| Error::from_raw_os_error(errno).kind() == ErrorKind::StorageFull),
-        // SDK 0.7.15 flattens the ext4 formatter I/O source at this boundary.
+        // SDK 0.8.5 flattens the ext4 formatter I/O source at this boundary.
         Some(MicrosandboxError::Custom(message)) => message
             .strip_prefix("failed to create upper.ext4: ext4 I/O error: ")
             .is_some_and(flattened_disk_full),
@@ -250,14 +270,17 @@ pub(super) fn image(environment: pioneer_apps::runtime::Environment) -> Result<S
         .context("apps.invalid_runtime_catalog")
 }
 pub(super) fn owned_name(name: &str) -> bool {
-    name.strip_prefix("pioneer-app-").is_some_and(|suffix| {
-        suffix.len() == 64
-            && suffix
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
+    name.strip_prefix("pioneer-app-")
+        .or_else(|| name.strip_prefix("pioneer-workflow-"))
+        .is_some_and(|suffix| {
+            suffix.len() == 64
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
 }
 pub(super) const CLEANUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+pub(super) const CLEANUP_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 
 // The SDK timeout only bounds stopped-state observation. Keep one Gateway
 // deadline around lookup, transition-lock acquisition, termination and removal.
@@ -275,7 +298,7 @@ pub(super) async fn cleanup_before<T>(
 }
 
 pub(super) async fn remove(
-    backend: Arc<LocalBackend>,
+    backend: Arc<LocalContext>,
     name: &str,
     deadline: tokio::time::Instant,
 ) -> Result<()> {
@@ -290,13 +313,62 @@ pub(super) async fn remove(
             .write()
             .transaction(|transaction| async move { Ok::<_, MicrosandboxError>((transaction, ())) })
             .await?;
-        let scoped: Arc<dyn microsandbox::Backend> = backend;
-        microsandbox::with_backend(scoped, async {
-            let handle = match microsandbox::Sandbox::get(name).await {
-                Ok(handle) => handle,
-                Err(MicrosandboxError::SandboxNotFound(_)) => return Ok(()),
-                Err(error) => return Err(error.into()),
-            };
+        let handle = match backend.sandboxes().get(name).await {
+            Ok(handle) => handle,
+            Err(MicrosandboxError::SandboxNotFound(_)) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        handle
+            .destroy_with(microsandbox::sandbox::DestroyOptions {
+                force: true,
+                timeout: CLEANUP_BUDGET,
+            })
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+pub(super) async fn recover(
+    backend: Arc<LocalContext>,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let mut cursor = None;
+    let mut survivors = Vec::new();
+    loop {
+        anyhow::ensure!(!shutdown.is_cancelled(), "apps.cancelled");
+        let page = cleanup_before(tokio::time::Instant::now() + CLEANUP_BUDGET, async {
+            Ok(backend
+                .sandboxes()
+                .list_with(|query| {
+                    let query = query.limit(64);
+                    match cursor.as_ref() {
+                        Some(cursor) => query.cursor(cursor),
+                        None => query,
+                    }
+                })
+                .await?)
+        })
+        .await?;
+        cursor = page.next_cursor;
+        survivors.extend(
+            page.sandboxes
+                .into_iter()
+                .filter(|handle| owned_name(handle.name())),
+        );
+        if cursor.is_none() {
+            break;
+        }
+    }
+    if survivors.is_empty() {
+        return Ok(());
+    }
+
+    prepare(&backend, shutdown).await?;
+    for handle in survivors {
+        anyhow::ensure!(!shutdown.is_cancelled(), "apps.cancelled");
+        // An in-progress destroy must settle even when shutdown is requested.
+        cleanup_before(tokio::time::Instant::now() + CLEANUP_BUDGET, async {
             handle
                 .destroy_with(microsandbox::sandbox::DestroyOptions {
                     force: true,
@@ -305,64 +377,9 @@ pub(super) async fn remove(
                 .await?;
             Ok(())
         })
-        .await
-    })
-    .await
-}
-
-pub(super) async fn recover(
-    backend: Arc<LocalBackend>,
-    shutdown: &tokio_util::sync::CancellationToken,
-) -> Result<()> {
-    let scoped: Arc<dyn microsandbox::Backend> = backend.clone();
-    microsandbox::with_backend(scoped, async {
-        let mut cursor = None;
-        let mut survivors = Vec::new();
-        loop {
-            anyhow::ensure!(!shutdown.is_cancelled(), "apps.cancelled");
-            let page = cleanup_before(tokio::time::Instant::now() + CLEANUP_BUDGET, async {
-                Ok(microsandbox::Sandbox::list_with(|query| {
-                    let query = query.limit(64);
-                    match cursor.as_ref() {
-                        Some(cursor) => query.cursor(cursor),
-                        None => query,
-                    }
-                })
-                .await?)
-            })
-            .await?;
-            cursor = page.next_cursor;
-            survivors.extend(
-                page.sandboxes
-                    .into_iter()
-                    .filter(|handle| owned_name(handle.name())),
-            );
-            if cursor.is_none() {
-                break;
-            }
-        }
-        if survivors.is_empty() {
-            return Ok(());
-        }
-
-        prepare(&backend, shutdown).await?;
-        for handle in survivors {
-            anyhow::ensure!(!shutdown.is_cancelled(), "apps.cancelled");
-            // An in-progress destroy must settle even when shutdown is requested.
-            cleanup_before(tokio::time::Instant::now() + CLEANUP_BUDGET, async {
-                handle
-                    .destroy_with(microsandbox::sandbox::DestroyOptions {
-                        force: true,
-                        timeout: CLEANUP_BUDGET,
-                    })
-                    .await?;
-                Ok(())
-            })
-            .await?;
-        }
-        Ok(())
-    })
-    .await
+        .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -448,10 +465,12 @@ mod sdk_boundary_tests {
     }
 
     #[test]
-    fn recovery_only_accepts_gateway_app_execution_names() {
+    fn recovery_only_accepts_gateway_execution_names() {
+        assert!(owned_name(&format!("pioneer-workflow-{}", "b".repeat(64))));
         assert!(owned_name(&format!("pioneer-app-{}", "a".repeat(64))));
         for name in [
             "pioneer-app-test".to_owned(),
+            "pioneer-workflow-test".to_owned(),
             format!("other-{}", "a".repeat(64)),
             format!("pioneer-app-{}", "A".repeat(64)),
             format!("pioneer-app-{}", "a".repeat(63)),

@@ -3,7 +3,12 @@
 mod contract;
 mod execution;
 mod graph;
+mod predicate;
+mod program;
+use pioneer_tools::ProgramTool;
+pub use program::{CodeInvocation, Invocation};
 mod issue;
+mod script;
 pub use issue::Issue;
 pub use service::WorkflowService;
 mod service;
@@ -43,6 +48,24 @@ pub struct Binding {
 /// or credentials. It is private to the run and never serialized to a tool.
 #[async_trait]
 pub trait Host: Send + Sync {
+    async fn catalog(&self, _origin: &Origin) -> Result<Vec<ProgramTool>> {
+        Ok(vec![])
+    }
+    async fn secret_names(&self, _origin: &Origin) -> Result<BTreeSet<String>> {
+        Ok(Default::default())
+    }
+    async fn program_authority(&self, _origin: &Origin) -> Result<Value> {
+        Ok(Value::Null)
+    }
+    fn code_available(&self) -> bool {
+        false
+    }
+    async fn execute_code(&self, _call: CodeInvocation) -> Result<Value> {
+        anyhow::bail!("code_unavailable")
+    }
+    async fn invoke(&self, _call: Invocation) -> Result<Value> {
+        anyhow::bail!("access_denied")
+    }
     async fn authorize(&self, origin: &Origin, operation: &str) -> Result<Scope>;
     /// Restrict the role catalog without changing the meaning of saved documents.
     fn role_available(&self, _role: &str) -> bool {
@@ -154,6 +177,16 @@ struct Branch {
 #[derive(Serialize, Deserialize)]
 struct Run {
     #[serde(default)]
+    authority: Value,
+    #[serde(default)]
+    programs: BTreeSet<String>,
+    #[serde(default)]
+    kinds: BTreeMap<String, String>,
+    #[serde(default)]
+    decisions: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    diagnostics: BTreeMap<String, Value>,
+    #[serde(default)]
     blocks: BTreeMap<String, Vec<Branch>>,
     // Only unjoined results and local mappings need separate storage.
     #[serde(default)]
@@ -222,11 +255,12 @@ impl Run {
     fn active_ids(&self) -> Vec<&str> {
         self.open_bindings()
             .map(|(id, _)| id)
+            .chain(self.programs.iter().map(String::as_str))
             .chain(self.dispatch_id())
             .collect()
     }
     fn accepted(&self) -> bool {
-        self.dispatching || self.open_bindings().next().is_some()
+        !self.programs.is_empty() || self.dispatching || self.open_bindings().next().is_some()
     }
     fn result(&self, id: &str) -> Result<Option<&Value>> {
         if let Some(v) = self.partial.get(id) {
@@ -249,10 +283,13 @@ impl Run {
         }
         anyhow::bail!("unknown_step")
     }
+    fn skipped(&self, id: &str) -> bool {
+        self.decisions.values().any(|ids| ids.contains(id))
+    }
     fn block_view(&self) -> Option<Value> {
         let branches = self.branches()?;
         Some(
-            json!({"id":self.current(),"total":branches.len(),"completed":branches.iter().filter(|b|self.success(&b.id)).count()}),
+            json!({"id":self.current(),"total":branches.len(),"skipped":branches.iter().filter(|b|self.skipped(&b.id)).count(),"completed":branches.iter().filter(|b|self.success(&b.id)).count()}),
         )
     }
     fn view(&self, row: &Record) -> Value {
@@ -268,13 +305,25 @@ impl Run {
             }
             _ => {}
         }
-        let completed = self
+        let mut work = self
             .launches
             .iter()
-            .filter(|t| {
-                self.success(&t.step)
-                    || (self.executions.get(&t.step).is_none()
-                        && self.ids[..self.outputs.len()].contains(&t.step))
+            .map(|t| t.step.as_str())
+            .collect::<BTreeSet<_>>();
+        work.extend(
+            self.kinds
+                .iter()
+                .filter(|(_, kind)| matches!(kind.as_str(), "code" | "tool"))
+                .map(|(id, _)| id.as_str()),
+        );
+        let completed = work
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.success(id)
+                    || self.skipped(id)
+                    || (!self.executions.contains_key(id)
+                        && self.ids.iter().take(self.outputs.len()).any(|s| s == id))
             })
             .count();
         json!({"kind":"run","runId":row.id,"workflowId":row.workflow_id,"revision":self.revision,
@@ -283,8 +332,8 @@ impl Run {
                "errorStepPath":self.failure_path(),
                "stopReason":self.error.as_deref().or((self.status==Cancelled).then_some("cancelled_by_request")),
                "pauseRequested":!self.cancel_requested && (self.status==Pausing || self.reconcile_to==Some(Pausing)||self.blocked_from==Some(Pausing)),
-               "completed":if self.launches.is_empty(){self.outputs.len()}else{completed},
-               "total":if self.launches.is_empty(){self.ids.len()}else{self.launches.len()},
+               "completed":if work.is_empty(){self.outputs.len()}else{completed},
+               "total":if work.is_empty(){self.ids.len()}else{work.len()},
                "parallel":self.block_view(),"activeStepIds":self.active_ids(),
                "error":self.error,"cancelRequested":self.cancel_requested || self.status==Cancelling || self.reconcile_to==Some(Cancelling),
                "availableActions":actions})
@@ -295,9 +344,10 @@ impl Run {
             ("workflow_run_pause", Queued | Running) => {
                 if self.accepted()
                     || self.error.is_some()
-                    || self
-                        .branches()
-                        .is_some_and(|bs| bs.iter().all(|b| self.success(&b.id)))
+                    || self.branches().is_some_and(|bs| {
+                        bs.iter()
+                            .all(|b| self.success(&b.id) || self.skipped(&b.id))
+                    })
                 {
                     Pausing
                 } else {
@@ -485,7 +535,25 @@ impl Plan {
                 _ => None,
             })
             .collect();
+        let authority = if self
+            .leaves()
+            .any(|s| matches!(s.op, Op::Tool(_) | Op::Code { .. }))
+        {
+            host.program_authority(origin).await?
+        } else {
+            Value::Null
+        };
         Ok(Run {
+            authority,
+            programs: Default::default(),
+            decisions: Default::default(),
+            diagnostics: Default::default(),
+            kinds: self
+                .steps
+                .iter()
+                .chain(self.leaves())
+                .map(|s| (s.id.clone(), s.kind().into()))
+                .collect(),
             blocks,
             partial: BTreeMap::new(),
             sending: None,

@@ -1116,6 +1116,8 @@ pub struct TurnSecurityParentCapSnapshot {
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
 pub struct TurnPermissionApprovalRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_fields: Vec<SecretField>,
     pub request_id: String,
     pub workspace_id: String,
     pub thread_id: String,
@@ -1238,7 +1240,45 @@ pub struct TurnPermissionRequestResolvedNotification {
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
+pub struct SecretField {
+    /// Display copy for this request only. Older pending forms omit it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub question: String,
+    /// Optional constraints on the HTTP use the user confirms in the form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub name: String,
+    pub description: String,
+    pub origin: Option<String>,
+    pub account: Option<String>,
+    pub environment: Option<String>,
+}
+
+/// Sent only in a single response RPC. Never part of a stored resolution.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq, Default)]
+#[serde(transparent)]
+pub struct SecretValues(pub std::collections::BTreeMap<String, String>);
+impl std::fmt::Debug for SecretValues {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+impl Drop for SecretValues {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for value in self.0.values_mut() {
+            value.zeroize();
+        }
+    }
+}
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
 pub struct TurnPermissionRequestRespondParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_values: Option<SecretValues>,
     pub request_id: String,
     pub resolution: TurnPermissionApprovalResolution,
 }

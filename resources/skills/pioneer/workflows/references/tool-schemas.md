@@ -28,7 +28,7 @@ The next agent receives the mapped prompt. An ordinary tool call made by that ag
 
 ## Parallel steps
 
-Each entry in `steps` is an agent with its own optional `launch`, schemas and local mapping. This block gives the first agent a single issue and the second agent the complete input.
+Each entry in `steps` can be an agent, tool or code step with its own input mapping. Only agents accept `launch`. This block gives the first agent a single issue and the second agent the complete input.
 
 ```json
 {
@@ -75,3 +75,31 @@ The definition stores the request. Pioneer resolves all steps against current pe
 - To publish an edit, pass `workflowId`, `expectedRevision`, `formatVersion`, the replacement definition or reference, and `requestId`. Base edits on the revision you actually read. Send `archived` separately for archive or restore. Archiving does not cancel a run.
 - To run again, pass `workflowId`, `revision`, `inputData` and `requestId` to `workflow_run`. Use the returned `runId` for every control or observation of that run.
 - Use `workflow_run_result` with `runId` for the final result or add `stepPath` for a completed step. Read a completed branch by its step ID, including during a partial failure. A successful null result has a present `result` field. A missing field means the result is unavailable. Use Pioneer’s full tool output if the conversation preview is shortened. Keep prompts and private results out of progress messages.
+
+## Tools, Python, Node.js and routing
+
+Use `workflow_catalog` with `{"kind":"example","query":"manifest"}` for the complete graph below. Other example names are `product`, `group-issues` and `github`. The GitHub sample requires the intended repository and a confirmed credential name.
+
+A tool receives the incoming JSON object as its arguments. Read `workflow_catalog` with `kind=tools` for the current contracts. Map data to the required shape first. A script receives `input_data`. The following graph reads an authorized text artifact and creates a new one. Supply the artifact ID and version in the workflow input. For binary content decode base64 inside the VM. If a read is truncated, request the remaining offsets before processing the complete document.
+
+```json
+[
+  {"type":"tool","id":"read","toolId":"artifact_read"},
+  {
+    "type":"code","id":"normalize","language":"node",
+    "inputSchema":{"type":"object","required":["content","base64","truncated"]},
+    "outputSchema":{"type":"object","properties":{"displayName":{"type":"string"},"content":{"type":"string"}},"required":["displayName","content"]},
+    "source":"if (input_data.base64 || input_data.truncated) throw Error(); return {displayName: 'report.txt', content: input_data.content.trim()};"
+  },
+  {"type":"tool","id":"write","toolId":"artifact_create"}
+]
+```
+
+Use `language: "python"` for a Python script with a final expression such as `{"displayName": "report.txt", "content": input_data["content"].strip()}`. For Node.js use `language: "node"` and return a JSON value from the async function body. Both images use the same secret URL contract. Validation parses source without running it or importing packages.
+
+For a `conditional` block, pair each entry in `steps` with the predicate at the same index in `predicates`. For example, `{"op":"gt","left":{"path":"inputData.paths.length"},"right":{"literal":0}}` selects a branch when the current object has a nonempty paths array. On a bare array use `inputData.length`. Each selected branch may have its own `inputMapping`. Check for a branch ID before reading its output in a later script.
+
+- Use `left` and `right` for `eq`, `ne`, `gt`, `gte`, `lt` and `lte`. An operand is a `path` or a scalar `literal`.
+- Use a `path` for `exists` and `notExists`. Paths start with `initData`, `inputData` or `stepResults.<id>`.
+- Use a `value` operand for `truthy` and `falsy`. For `in` or `notIn`, add a `set` of scalar values.
+- Combine predicates with `and` or `or` and an `args` array. Supply one `arg` for `not`.

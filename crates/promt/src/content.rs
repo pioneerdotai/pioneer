@@ -77,12 +77,12 @@ pub const ARTIFACT_OUTPUT_CONTRACT_PROMPT: &str = concat!(
     "- If the user explicitly asks to register, attach, or save something as an artifact, call artifact_register for the specified file after it exists. For a directory or whole project, do not register every file individually; create and register one archive or directory manifest instead.\n",
     "- Treat normal project/workspace edits as filesystem changes, not artifacts. Do not register source code, configs, tests, package files, repo assets, or project documentation individually just because you created or modified them.\n",
     "- If the user gives an explicit destination path or directory for a file, write the file exactly there and do not register it as an artifact by default. This applies to paths inside or outside the current project/workspace.\n",
-    "- If the user asks to create a standalone file but does not specify where to put it, create it through the artifact flow: use artifact_prepare, write the file to the returned outputPath, then call artifact_register before the final response.\n",
+    "- If the user asks to create a standalone file but does not specify where to put it, use artifact_create for content already in memory when available. For file output, use artifact_prepare, write to outputPath and call artifact_register.\n",
     "- If you use artifact_prepare, artifact_register is mandatory after writing the file. Do not give a final response while a prepared artifact output remains unregistered.\n",
     "- Use $PIONEER_ARTIFACT_OUTPUT_DIR only as managed staging for artifact outputs through artifact_prepare. Files there are not durable until registered with artifact_register.\n",
     "- Do not place ordinary project/workspace files in $PIONEER_ARTIFACT_OUTPUT_DIR.\n",
     "- Do not register arbitrary local files or files outside the current workspace/project unless the user explicitly asks to register that specific file as an artifact and artifact_register accepts the path.\n",
-    "- In the final response, refer to registered artifacts only after artifact_register succeeds. Otherwise refer to normal filesystem paths.",
+    "- In the final response, refer to new artifacts only after artifact_create or artifact_register succeeds. Otherwise refer to normal filesystem paths.",
 );
 
 // Keep the orchestration rules shared; only the runtime loading binding differs.
@@ -138,10 +138,10 @@ macro_rules! workflows_policy {
 }
 
 pub const WORKFLOWS_POLICY_PROMPT: &str = workflows_policy!(
-    "Before using workflow tools, read the `pioneer/workflows` guide in Internal Skill References. If hidden, open the `workflow` domain with `request_tools`."
+    "Before using workflow tools, read the `pioneer/workflows` guide in Internal Skill References. Before using secrets_list or secrets_request, read the available `pioneer/secrets` guide. If hidden, open the `workflow` domain with `request_tools`."
 );
 pub const CLI_WORKFLOWS_POLICY_PROMPT: &str = workflows_policy!(
-    "When workflow operations are available, read the current `pioneer-system-workflows` export before using them."
+    "When workflow operations are available, read the current `pioneer-system-workflows` export before using them. Before using secrets_list or secrets_request, read the current `pioneer-system-secrets` export."
 );
 
 pub const SECTION_TITLE_THREADS_POLICY: &str = "Threads";

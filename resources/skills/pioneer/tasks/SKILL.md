@@ -227,3 +227,5 @@ an explicit permitted policy wins. Results, errors and blocked/exhausted outcome
 follow that same policy. None keeps results/history available without delivery.
 Scheduled work retains its existing delivery defaults and requires self-contained
 instructions and available Skills/MCP; capability inheritance is not promised.
+
+When delegating, pass only the necessary secret names. The receiving agent must check its own access using the Secrets guide.

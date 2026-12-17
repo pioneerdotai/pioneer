@@ -138,7 +138,7 @@ pub use shell_format::{
 };
 pub use spec::{
     ConfiguredToolSpec, DynamicSkillPermissionKind, DynamicSkillPermissionMetadata, ExecutionClass,
-    PayloadKind, REQUEST_TOOLS_TOOL_NAME, ToolIdempotencyMode, ToolPayloadBinding,
+    PayloadKind, ProgramTool, REQUEST_TOOLS_TOOL_NAME, ToolIdempotencyMode, ToolPayloadBinding,
     ToolPermissionMetadata, ToolRecoveryMetadata, ToolRetryClass, ToolSpec,
     builtin_tool_recovery_metadata, builtin_tool_specs,
 };

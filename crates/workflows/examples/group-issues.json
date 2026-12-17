@@ -1,0 +1,112 @@
+{
+  "id": "group-issues",
+  "description": "Group issue numbers by label without calling a model",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "issues": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "number": {
+              "type": "integer"
+            },
+            "labels": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "number",
+            "labels"
+          ]
+        }
+      }
+    },
+    "required": [
+      "issues"
+    ]
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "critical": {
+        "type": "array",
+        "items": {
+          "type": "integer"
+        }
+      },
+      "ideas": {
+        "type": "array",
+        "items": {
+          "type": "integer"
+        }
+      }
+    },
+    "required": [
+      "critical",
+      "ideas"
+    ]
+  },
+  "graph": [
+    {
+      "type": "code",
+      "id": "group",
+      "language": "python",
+      "source": "issues = input_data[\"issues\"]\ncritical = [item[\"number\"] for item in issues if \"critical\" in item[\"labels\"]]\nideas = [item[\"number\"] for item in issues if \"enhancement\" in item[\"labels\"]]\n{\"critical\": critical, \"ideas\": ideas}",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "number": {
+                  "type": "integer"
+                },
+                "labels": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "number",
+                "labels"
+              ]
+            }
+          }
+        },
+        "required": [
+          "issues"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "critical": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "ideas": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          }
+        },
+        "required": [
+          "critical",
+          "ideas"
+        ]
+      }
+    }
+  ]
+}

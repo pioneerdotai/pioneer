@@ -649,6 +649,7 @@ mod tests {
                 "kcprPhkEf6KnCKygNQGBS",
                 &["tool-schemas.md", "troubleshooting.md"][..],
             ),
+            ("secrets", "S3crEtS5qFk4Vr1Lh8ozN", &["requests.md"][..]),
         ] {
             let resolved = resolution
                 .active
@@ -750,7 +751,7 @@ mod tests {
             if skill.policy_hints.implicit_invocation == SkillImplicitInvocationPolicy::Required
                 && !matches!(
                     skill.identity.slug.as_str(),
-                    "tasks" | "subagents" | "html" | "threads" | "workflows" | "memory"
+                    "tasks" | "subagents" | "html" | "threads" | "workflows" | "secrets" | "memory"
                 )
             {
                 let unsupported = [ResolvedSkill {
@@ -864,6 +865,12 @@ mod tests {
                 "pioneer",
                 "runtime-diagnostics",
                 "pioneer/runtime-diagnostics",
+            ),
+            (
+                "S3crEtS5qFk4Vr1Lh8ozN",
+                "pioneer",
+                "secrets",
+                "pioneer/secrets",
             ),
             (
                 "7Ejrf61g4oqigkv3LMNE9",

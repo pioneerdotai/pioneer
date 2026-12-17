@@ -53,3 +53,9 @@ skill_id = "kcprPhkEf6KnCKygNQGBS"
 owner = "pioneer"
 slug = "workflows"
 resource_path = "pioneer/workflows"
+
+[[skills]]
+skill_id = "S3crEtS5qFk4Vr1Lh8ozN"
+owner = "pioneer"
+slug = "secrets"
+resource_path = "pioneer/secrets"

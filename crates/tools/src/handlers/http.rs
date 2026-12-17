@@ -40,6 +40,34 @@ pub(crate) struct BufferedHttpResponse {
     pub elapsed_ms: u64,
 }
 
+/// A scoped credential may only be delivered to an approved public HTTPS
+/// origin. Never let redirects or environment proxy settings change the peer.
+pub fn credential_http_client(
+    snapshot: &TurnExecutionSecuritySnapshot,
+    url: &Url,
+) -> Result<reqwest::Client, ToolError> {
+    enforce_network_url(Some(snapshot), url.as_str(), "workflow code")?;
+    if url.scheme() != "https"
+        || url.host().is_none_or(|h| match h {
+            url::Host::Ipv4(ip) => ip_is_non_public(ip.into()),
+            url::Host::Ipv6(ip) => ip_is_non_public(ip.into()),
+            url::Host::Domain(_) => false,
+        })
+    {
+        return Err(ToolError::Rejected("invalid credential origin".into()));
+    }
+    let mut snapshot = snapshot.clone();
+    snapshot.network.mode = TurnNetworkMode::Restricted;
+    snapshot.network.allow_localhost = false;
+    reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .dns_resolver(PolicyDnsResolver { snapshot })
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| ToolError::internal("HTTPS client unavailable"))
+}
+
 pub(crate) fn build_http_client(
     timeout_ms: u64,
     follow_redirects: bool,

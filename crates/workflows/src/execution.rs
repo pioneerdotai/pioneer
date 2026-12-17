@@ -13,6 +13,8 @@ pub(super) fn now_ms() -> u64 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Execution {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) program: Option<Value>,
     attempt_no: u32,
     status: Status,
     started_at: Option<u64>,
@@ -27,6 +29,7 @@ pub(super) struct Execution {
 impl Execution {
     fn new(started_at: Option<u64>) -> Self {
         Self {
+            program: None,
             attempt_no: 1,
             status: Status::Running,
             started_at,
@@ -130,7 +133,7 @@ impl Run {
             .filter(|id| self.blocks.contains_key(*id))
             .or_else(|| self.branches().and_then(|_| self.current()));
         json!({"sequence":sequence,"status":self.status,"stepId":if self.status.terminal(){None}else{self.current()},
-            "stepPath":path,"attemptNo":exec.map(|e|e.attempt_no),"stepStatus":exec.map(|e|e.status),
+            "stepPath":path,"skippedStepIds":path.and_then(|id|self.decisions.get(id)),"attemptNo":exec.map(|e|e.attempt_no),"stepStatus":exec.map(|e|e.status),
             "timestamp":now_ms(),"blockId":block,"stepError":exec.and_then(|e|e.error.as_deref()),"completedSteps":self.outputs.len(),"error":self.error,
             "taskAccepted":path.is_some_and(|id|self.bindings.contains_key(id))})
     }
@@ -183,6 +186,23 @@ impl Run {
                 "completed":done,"checkpoint":if parent.is_some(){exec.and_then(|e|e.checkpoint)}else{done.then_some((i+1) as i64)},
                 "error":error.map(|code|json!({"code":code,"stepPath":id})),
             });
+            if let Some(program) = exec.and_then(|e| e.program.as_ref()) {
+                item["program"] = program.clone();
+            }
+            if let Some(kind) = self.kinds.get(id) {
+                item["type"] = json!(kind);
+            }
+            if let Some(skipped) = self.decisions.get(id) {
+                item["skippedStepIds"] = json!(skipped);
+            }
+            if let Some(branch) = branch
+                && self.skipped(branch)
+            {
+                item["status"] = json!("skipped");
+            }
+            if let Some(details) = self.diagnostics.get(id) {
+                item["diagnostic"] = details.clone();
+            }
             if let Some(b) = binding {
                 // Links and Task metadata are protected separately. Revocation
                 // must leave the workflow's own progress available.

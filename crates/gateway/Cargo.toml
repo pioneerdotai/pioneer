@@ -101,8 +101,10 @@ tokio-tungstenite.workspace = true
 
 [target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
 ort = "=2.0.0-rc.15"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 microsandbox.workspace = true
-microsandbox-image = "=0.7.15"
+microsandbox-image = "=0.8.5"
 microsandbox-metrics.workspace = true
 oci-client = { version = "=0.18.0", default-features = false }
 

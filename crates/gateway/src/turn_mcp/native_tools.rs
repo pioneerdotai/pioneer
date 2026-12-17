@@ -117,6 +117,7 @@ impl NativeToolFamily {
             }),
             Self::Workflows => WORKFLOWS.get_or_init(|| {
                 let mut specs = pioneer_workflows::specs();
+                specs.extend(crate::message::program_tools::specs());
                 specs.extend(launch_catalog_specs(
                     WORKFLOW_START_OPTIONS_TOOL,
                     WORKFLOW_IDENTITY_MODELS_LIST_TOOL,
@@ -360,8 +361,16 @@ pub(crate) fn is_task_operation(tool: &ResolvedMcpTurnTool) -> bool {
         && !NativeToolFamily::Tasks.is_launch_catalog(&tool.raw_tool_name)
 }
 
+pub(crate) fn is_secret_operation(tool: &ResolvedMcpTurnTool) -> bool {
+    exact_definition(tool) == Some(NativeToolFamily::Workflows)
+        && matches!(
+            tool.raw_tool_name.as_str(),
+            "secrets_list" | "secrets_request"
+        )
+}
 pub(crate) fn is_workflow_operation(tool: &ResolvedMcpTurnTool) -> bool {
     exact_definition(tool) == Some(NativeToolFamily::Workflows)
+        && tool.raw_tool_name.starts_with("workflow_")
         && !NativeToolFamily::Workflows.is_launch_catalog(&tool.raw_tool_name)
 }
 
@@ -510,6 +519,9 @@ async fn materialize_task_tools_internal(
     }
     let provider =
         crate::task_tools::GatewayTaskToolProvider::for_cli(std::sync::Arc::downgrade(&processor));
+    actions
+        .bundles
+        .push(processor.shared_tools(context.clone(), true).await);
     let task_context = pioneer_agent::TaskTurnContext {
         workspace_id: context.workspace_id,
         thread_id: context.thread_id,
