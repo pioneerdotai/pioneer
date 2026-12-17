@@ -286,9 +286,10 @@ async fn try_deliver_completion_live(
             .next_turn_event_delivery_deadline(consumer)
             .await
             .unwrap()?;
+        let now = std::cmp::max(deadline, now_timestamp_secs());
         let deliveries = processor
             .crud_store
-            .claim_due_turn_event_deliveries(consumer, deadline.max(now_timestamp_secs()), 64)
+            .claim_due_turn_event_deliveries(consumer, now, 64)
             .await
             .unwrap();
         assert!(
