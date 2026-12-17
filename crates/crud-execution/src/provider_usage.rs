@@ -1,7 +1,7 @@
 //! Bounded auxiliary-call usage journal. No provider payload or replay history.
 use super::execution_observability::{ExecutionObservationInput, ExecutionObservationRepository};
 use anyhow::{Result, ensure};
-use pioneer_entity::provider_usage_observation as journal;
+use pioneer_entity::{provider_usage_observation as journal, thread};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter,
     QueryOrder, QuerySelect, Set, Statement, TransactionSession, TransactionTrait,
@@ -80,10 +80,13 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
         {
             // Legacy owners are not inferred from names or model identifiers.
             // Only a verified thread relation gives thread-scoped attribution.
-            let owner = pioneer_entity::thread::Entity::find_by_id(&record.owner_id)
+            let owner = thread::Entity::find_by_id(&record.owner_id)
+                .filter(thread::Column::WorkspaceId.eq(&record.workspace_id))
+                .select_only()
+                .column(thread::Column::Id)
+                .into_tuple::<String>()
                 .one(self.connection)
-                .await?
-                .filter(|row| row.workspace_id == record.workspace_id);
+                .await?;
             ensure!(
                 value["_pioneer_observation"]["bound_thread"] != true || owner.is_some(),
                 "prepared usage thread removed"
@@ -95,12 +98,15 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
                     .one(self.connection)
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("usage causal turn unavailable"))?;
-                let thread = pioneer_entity::thread::Entity::find_by_id(&turn.thread_id)
+                let workspace_id = thread::Entity::find_by_id(&turn.thread_id)
+                    .select_only()
+                    .column(thread::Column::WorkspaceId)
+                    .into_tuple::<String>()
                     .one(self.connection)
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("usage causal thread unavailable"))?;
                 ensure!(
-                    thread.workspace_id == record.workspace_id,
+                    workspace_id == record.workspace_id,
                     "usage causal workspace conflict"
                 );
                 Some(turn)
@@ -123,7 +129,7 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
                 .as_ref()
                 .and_then(|row| row.thread_id.clone())
                 .or_else(|| causal_turn.as_ref().map(|row| row.thread_id.clone()))
-                .or_else(|| owner.map(|row| row.id));
+                .or(owner);
             let turn_id = parent
                 .as_ref()
                 .and_then(|row| row.turn_id.clone())
@@ -221,7 +227,9 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
             ))
             .await?;
             let mut workspace = pioneer_entity::workspace::Entity::find_by_id(&record.workspace_id);
-            let mut owner = pioneer_entity::thread::Entity::find_by_id(&record.owner_id);
+            let mut owner = thread::Entity::find_by_id(&record.owner_id)
+                .select_only()
+                .column(thread::Column::WorkspaceId);
             if native_turn.is_some() {
                 // Hold the native source owners through journal publication so
                 // the Turn-delete trigger sees the committed snapshot or wins first.
@@ -232,9 +240,9 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
                 workspace.one(&tx).await?.is_some(),
                 "usage workspace missing"
             );
-            if let Some(owner) = owner.one(&tx).await? {
+            if let Some(workspace_id) = owner.into_tuple::<String>().one(&tx).await? {
                 ensure!(
-                    owner.workspace_id == record.workspace_id,
+                    workspace_id == record.workspace_id,
                     "usage owner workspace conflict"
                 );
             }
@@ -262,12 +270,15 @@ impl<C: ConnectionTrait + TransactionTrait> ExecutionObservationRepository<'_, C
                     owner.thread_id == record.owner_id,
                     "native usage owner conflict"
                 );
-                let thread = pioneer_entity::thread::Entity::find_by_id(&owner.thread_id)
+                let workspace_id = thread::Entity::find_by_id(&owner.thread_id)
+                    .select_only()
+                    .column(thread::Column::WorkspaceId)
+                    .into_tuple::<String>()
                     .one(&tx)
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("native usage thread missing"))?;
                 ensure!(
-                    thread.workspace_id == record.workspace_id,
+                    workspace_id == record.workspace_id,
                     "native usage workspace conflict"
                 );
             }

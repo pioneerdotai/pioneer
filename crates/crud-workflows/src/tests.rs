@@ -44,21 +44,6 @@ async fn conflicting_batch_rolls_back_and_stale_ack_cannot_hide_progress() {
     };
     assert!(repo.get(&other, "a").await.unwrap().is_none());
 
-    let tx = db.begin().await.unwrap();
-    assert!(
-        !repo
-            .apply(
-                &tx,
-                &scope,
-                None,
-                vec![(snapshot("b", 1), None), (snapshot("a", 2), Some(0))]
-            )
-            .await
-            .unwrap()
-    );
-    tx.rollback().await.unwrap();
-    assert!(repo.get(&scope, "b").await.unwrap().is_none());
-    assert_eq!(repo.get(&scope, "a").await.unwrap(), Some(first.clone()));
     let end = repo.frontier().await.unwrap().unwrap();
     let tx = db.begin().await.unwrap();
     assert!(
@@ -72,6 +57,24 @@ async fn conflicting_batch_rolls_back_and_stale_ack_cannot_hide_progress() {
         .unwrap()
     );
     tx.commit().await.unwrap();
+
+    // A competing writer also prepared v2 from v1. Its update is well formed
+    // but stale, so the insert earlier in the same batch must roll back.
+    let tx = db.begin().await.unwrap();
+    assert!(
+        !repo
+            .apply(
+                &tx,
+                &scope,
+                None,
+                vec![(snapshot("b", 1), None), (snapshot("a", 2), Some(1))]
+            )
+            .await
+            .unwrap()
+    );
+    tx.rollback().await.unwrap();
+    assert!(repo.get(&scope, "b").await.unwrap().is_none());
+    assert_eq!(repo.get(&scope, "a").await.unwrap(), Some(snapshot("a", 2)));
     repo.ack(&first).await.unwrap();
     assert_eq!(repo.ready("", &end).await.unwrap(), vec![snapshot("a", 2)]);
     repo.ack(&snapshot("a", 2)).await.unwrap();

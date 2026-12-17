@@ -2238,9 +2238,25 @@ mod tests {
             ("task_run_now", PermissionActionKind::TaskSubagent),
             ("task_pause", PermissionActionKind::TaskSubagent),
             ("task_resume", PermissionActionKind::TaskSubagent),
+            ("workflow_catalog", PermissionActionKind::Internal),
+            ("workflow_validate", PermissionActionKind::Internal),
+            ("workflow_create", PermissionActionKind::Internal),
+            ("workflow_list", PermissionActionKind::Internal),
+            ("workflow_get", PermissionActionKind::Internal),
+            ("workflow_update", PermissionActionKind::Internal),
+            ("workflow_run", PermissionActionKind::Internal),
+            ("workflow_run_get", PermissionActionKind::Internal),
+            ("workflow_run_wait", PermissionActionKind::Internal),
+            ("workflow_run_result", PermissionActionKind::Internal),
+            ("workflow_run_pause", PermissionActionKind::Internal),
+            ("workflow_run_resume", PermissionActionKind::Internal),
+            ("workflow_run_cancel", PermissionActionKind::Internal),
+            ("secrets_list", PermissionActionKind::Internal),
+            ("secrets_request", PermissionActionKind::Internal),
             ("artifact_prepare", PermissionActionKind::Internal),
             ("artifact_register", PermissionActionKind::Internal),
             ("artifact_read", PermissionActionKind::Internal),
+            ("artifact_create", PermissionActionKind::Internal),
             ("threads_tools_result_read", PermissionActionKind::Internal),
             ("threads_list", PermissionActionKind::Internal),
             ("threads_history_read", PermissionActionKind::Internal),
@@ -2310,7 +2326,7 @@ mod tests {
             .map(str::to_owned),
         );
 
-        assert_eq!(registered.len(), 71, "native tool inventory changed");
+        assert_eq!(registered.len(), 89, "native tool inventory changed");
         assert_eq!(
             registered,
             expected_actions

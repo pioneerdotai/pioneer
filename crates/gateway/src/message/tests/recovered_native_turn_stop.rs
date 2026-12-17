@@ -267,14 +267,28 @@ async fn deliver_completion_live(
     store: &CrudStore,
     turn_id: &str,
 ) -> pioneer_crud::ClaimedTurnEventDeliveryRecord {
+    try_deliver_completion_live(processor, store, turn_id)
+        .await
+        .expect("projected completion must become eligible for live delivery")
+}
+
+async fn try_deliver_completion_live(
+    processor: &MessageProcessor,
+    store: &CrudStore,
+    turn_id: &str,
+) -> Option<pioneer_crud::ClaimedTurnEventDeliveryRecord> {
     let completion = completion_live_delivery(store, turn_id).await;
-    let now = std::cmp::max(completion.next_run_at.timestamp(), now_timestamp_secs());
-    // Each claim admits only the eligible causal head for a Turn. Deliver its
-    // predecessors through the real consumer before claiming the completion.
+    let consumer = pioneer_crud::NATIVE_TURN_EVENT_LIVE_CONSUMER;
+    // Drain projected predecessors through the real consumer. The next
+    // eligible deadline disappears at the unprojected end of the stream.
     for _ in 0..64 {
+        let deadline = store
+            .next_turn_event_delivery_deadline(consumer)
+            .await
+            .unwrap()?;
         let deliveries = processor
             .crud_store
-            .claim_due_turn_event_deliveries(pioneer_crud::NATIVE_TURN_EVENT_LIVE_CONSUMER, now, 64)
+            .claim_due_turn_event_deliveries(consumer, deadline.max(now_timestamp_secs()), 64)
             .await
             .unwrap();
         assert!(
@@ -292,7 +306,7 @@ async fn deliver_completion_live(
                 .unwrap();
         }
         if let Some(claim) = completion_claim {
-            return claim;
+            return Some(claim);
         }
     }
     panic!("completion must be reached within the fixture's bounded delivery batch");
@@ -976,11 +990,17 @@ async fn exercise(kind: TurnExecutorKind, scenario: Scenario, delivery_before_ro
         assert!(!store.native_cancellation_was_accepted(turn).await.unwrap());
         assert_no_interruption_fanout(&mut rx, turn);
         if !projected_before_ack {
-            // Live delivery can precede aggregate projection. Keep its real
-            // obligation until it can synchronize the rolled-back control state.
-            let _ = deliver_completion_live(&delivery_processor, &store, turn).await;
+            // Acceptance creates the outbox row. A client must be able to read
+            // the projected state before the notification can be claimed.
+            assert!(
+                try_deliver_completion_live(&delivery_processor, &store, turn)
+                    .await
+                    .is_none()
+            );
             let delivery = completion_live_delivery(&store, turn).await;
-            assert_eq!(delivery.status, "failed");
+            assert_eq!(delivery.status, "pending");
+            assert_eq!(delivery.attempt_count, 0);
+            assert!(delivery.claim_token.is_none());
             assert!(delivery.delivered_at.is_none());
             assert_eq!(
                 processor

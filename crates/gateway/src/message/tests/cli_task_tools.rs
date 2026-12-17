@@ -5634,6 +5634,7 @@ impl ThreadsFacade {
             NativeToolFamily::ComputerUse,
             NativeToolFamily::Tasks,
             NativeToolFamily::Threads,
+            NativeToolFamily::Workflows,
         ]
         .into_iter()
         .flat_map(|family| {
