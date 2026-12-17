@@ -24,7 +24,9 @@ const COMPILER_VERSION: &str = "1";
 /// Keep the authoring document separate from the mutable head.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Revision {
+pub(super) struct Revision {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pins: bundle::Pins,
     #[serde(default)]
     tools: Vec<ProgramTool>,
     format_version: u32,
@@ -35,8 +37,20 @@ struct Revision {
     document: String,
 }
 impl Revision {
-    fn encode(scope: &Scope, document: String, tools: &[ProgramTool]) -> Result<String> {
+    pub(super) fn digest(document: &str, pins: &bundle::Pins) -> Result<String> {
+        if pins.is_empty() {
+            return Ok(hash(&[document]));
+        }
+        Ok(hash(&[document, &serde_json::to_string(pins)?]))
+    }
+    pub(super) fn encode(
+        scope: &Scope,
+        document: String,
+        tools: &[ProgramTool],
+        pins: &bundle::Pins,
+    ) -> Result<String> {
         Ok(serde_json::to_string(&Self {
+            pins: pins.clone(),
             tools: tools.to_vec(),
             format_version: 1,
             compiler: COMPILER_VERSION.into(),
@@ -44,13 +58,16 @@ impl Revision {
             created_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs(),
-            digest: hash(&[&document]),
+            digest: Self::digest(&document, pins)?,
             document,
         })?)
     }
-    fn decode(row: &Record) -> Result<Self> {
+    pub(super) fn decode(row: &Record) -> Result<Self> {
         let mut rev: Self = serde_json::from_str(&row.body)?;
-        ensure!(rev.digest == hash(&[&rev.document]), "revision_corrupt");
+        ensure!(
+            rev.digest == Self::digest(&rev.document, &rev.pins)?,
+            "revision_corrupt"
+        );
         // Older snapshots prefixed the compiler version. Normalize the known
         // version on read and preserve unknown identifiers for inspection.
         if rev.compiler.strip_prefix('r') == Some(COMPILER_VERSION) {
@@ -59,7 +76,7 @@ impl Revision {
         Ok(rev)
     }
 
-    fn compile(&self) -> Result<Plan> {
+    pub(super) fn compile(&self) -> Result<Plan> {
         ensure!(
             self.format_version == 1 && self.compiler == COMPILER_VERSION,
             Issue::new(
@@ -68,12 +85,23 @@ impl Revision {
                 "This revision requires another compiler."
             )
         );
-        Plan::compile(serde_json::from_str(&self.document)?, self.tools.clone())
+        Plan::compile_pinned(
+            serde_json::from_str(&self.document)?,
+            self.tools.clone(),
+            self.pins.clone(),
+        )
     }
 
     // Return the saved bytes as JSON even when the currently installed compiler
     // cannot describe them. Never serialize an incomplete subset over a revision.
-    fn describe(&self, view: &mut Value, host: &dyn Host) -> Result<()> {
+    async fn describe(
+        &self,
+        view: &mut Value,
+        host: &dyn Host,
+        store: &CrudStore,
+        scope: &Scope,
+        id: &str,
+    ) -> Result<()> {
         let raw: Value = serde_json::from_str(&self.document)?;
         view["hash"] = json!(self.digest);
         view["createdAt"] = json!(self.created_at);
@@ -84,12 +112,24 @@ impl Revision {
         view["agentCount"] = Value::Null;
         let mut issues = Vec::new();
         match self.compile() {
-            Ok(plan) => {
-                issues = plan.resource_issues(host);
+            Ok(mut plan) => {
+                if let Err(error) =
+                    bundle::link(store, scope, &mut plan, Some(id), Default::default()).await
+                {
+                    issues.push(Issue::from_error(&error));
+                }
+                issues.extend(plan.resource_issues(host));
                 let mut summary = plan.summary();
                 view["dependencies"] = summary["dependencies"].take();
                 view["connections"] = summary["connections"].take();
-                for key in ["parallel", "branches", "nodes", "loops", "retryPolicies"] {
+                for key in [
+                    "parallel",
+                    "branches",
+                    "nodes",
+                    "loops",
+                    "retryPolicies",
+                    "foreach",
+                ] {
                     view[key] = summary[key].take();
                 }
                 view["agentCount"] = summary["agents"].take();
@@ -119,7 +159,9 @@ pub(crate) async fn definition(
     rev: i64,
 ) -> Result<Plan> {
     let row = load(store, scope, &revision_key(id, rev), "revision").await?;
-    Revision::decode(&row)?.compile()
+    let mut plan = Revision::decode(&row)?.compile()?;
+    bundle::link(store, scope, &mut plan, Some(id), Default::default()).await?;
+    Ok(plan)
 }
 
 /// Created by a trusted adapter, never deserialized from request arguments.
@@ -201,7 +243,13 @@ impl WorkflowService {
         Ok(response)
     }
 
-    async fn parse(&self, args: &Value) -> Result<Plan> {
+    async fn parse(
+        &self,
+        scope: &Scope,
+        args: &Value,
+        previous: Option<&Plan>,
+        writes: &mut Vec<(Record, Option<i64>)>,
+    ) -> Result<Plan> {
         ensure!(
             args["formatVersion"].as_i64() == Some(1),
             Issue::new(
@@ -210,7 +258,18 @@ impl WorkflowService {
                 "This compiler supports formatVersion 1."
             )
         );
-        let raw = match (args.get("definition"), args.get("definitionRef")) {
+        let package = args.get("bundle");
+        ensure!(
+            package.is_none()
+                || (args.get("definition").is_none() && args.get("definitionRef").is_none()),
+            "ambiguous_update"
+        );
+        let raw = match (
+            package
+                .map(|p| &p["root"])
+                .or_else(|| args.get("definition")),
+            args.get("definitionRef"),
+        ) {
             (Some(raw), None) => raw.clone(),
             (None, Some(r)) => {
                 let b = self
@@ -245,14 +304,11 @@ impl WorkflowService {
                 .into());
             }
         };
-        let tools = if program::uses_tools(&raw["graph"]) {
-            self.host.catalog(&self.origin).await?
-        } else {
-            vec![]
-        };
-        let plan = Plan::compile(raw, tools)?;
-        plan.require_resources(&*self.host)?;
-        Ok(plan)
+        if let Some(base) = previous {
+            ensure!(raw["id"] == base.doc.id, "immutable_key");
+        }
+        let prior = previous.map(|p| p.pins.clone()).unwrap_or_default();
+        self.compile_bundle(scope, raw, args, prior, writes).await
     }
 
     async fn receipt(&self, scope: &Scope, key: &str, signature: &str) -> Result<Option<Value>> {
@@ -291,6 +347,9 @@ impl WorkflowService {
         match name {
             "workflow_catalog" => {
                 let mut out = catalog(args, &*self.host)?;
+                if matches!(args["kind"].as_str(), Some("workflows" | "workflow")) {
+                    out["workflows"] = self.catalog_workflows(&scope, args).await?;
+                }
                 if matches!(
                     args["kind"].as_str(),
                     None | Some("tools" | "tool" | "summary")
@@ -315,7 +374,22 @@ impl WorkflowService {
                 draft.sort_all_objects();
                 let draft_hash = hash(&[&serde_json::to_string(&draft)?]);
                 let validation: Result<_> = async {
-                    let p = self.parse(args).await?;
+                    let previous = if let Some(id) = args["workflowId"].as_str() {
+                        let expected = args["expectedRevision"]
+                            .as_i64()
+                            .context("expectedRevision required")?;
+                        let head = load(&self.store, &scope, id, "workflow").await?;
+                        ensure!(head.version == expected, "revision_conflict");
+                        let row =
+                            load(&self.store, &scope, &revision_key(id, expected), "revision")
+                                .await?;
+                        Some(Revision::decode(&row)?.compile()?)
+                    } else {
+                        None
+                    };
+                    let p = self
+                        .parse(&scope, args, previous.as_ref(), &mut vec![])
+                        .await?;
                     let analysis = p.preflight(&*self.host, &self.origin).await?;
                     if let Some(input) = args.get("inputData") {
                         p.check_input(input)?;
@@ -399,7 +473,9 @@ impl WorkflowService {
                         v["headRevision"] = row.version.into();
                         v["revision"] = rev.into();
                         let saved = Revision::decode(&doc)?;
-                        saved.describe(&mut v, &*self.host)?;
+                        saved
+                            .describe(&mut v, &*self.host, &self.store, &scope, id)
+                            .await?;
                     }
                     "history" => {
                         let before = args["cursor"]
@@ -448,11 +524,12 @@ impl WorkflowService {
         let mut preflight = None;
         let mut result = match name {
             "workflow_create" => {
-                let plan = self.parse(args).await?;
+                let plan = self.parse(&scope, args, None, &mut writes).await?;
                 preflight = Some(plan.preflight(&*self.host, &self.origin).await?);
                 // Each create owns its revision history, even for identical definitions.
                 // The request receipt handles retries of the same create.
                 let id = format!("wf_{}", uuid::Uuid::new_v4().simple());
+                let root_position = writes.len();
                 let tools = &plan.tools;
                 let body = serde_json::to_string(&plan.doc)?;
                 let head = Head {
@@ -465,7 +542,7 @@ impl WorkflowService {
                         .unwrap_or_else(|| plan.doc.id.clone()),
                     archived: false,
                     agents: plan.agent_count(),
-                    digest: hash(&[&body]),
+                    digest: Revision::digest(&body, &plan.pins)?,
                 };
                 writes.push((
                     record(
@@ -486,7 +563,7 @@ impl WorkflowService {
                         &revision_key(&id, 1),
                         &id,
                         1,
-                        Revision::encode(&scope, body, tools)?,
+                        Revision::encode(&scope, body, tools, &plan.pins)?,
                         false,
                     ),
                     None,
@@ -504,7 +581,7 @@ impl WorkflowService {
                         .await?;
                     add_run(&scope, &id, run, &mut writes)?
                 } else {
-                    head.view(&writes[0].0)
+                    head.view(&writes[root_position].0)
                 }
             }
             "workflow_update" => {
@@ -529,10 +606,13 @@ impl WorkflowService {
                 // Check the head as well as the proposed replacement. An older
                 // client cannot discard an unfamiliar node by omitting it.
                 let base_plan = base.compile()?;
+                let mut pins = base.pins;
                 let mut tools = base.tools;
                 let body = if let Some(flag) = args.get("archived") {
                     ensure!(
-                        args.get("definition").is_none() && args.get("definitionRef").is_none(),
+                        args.get("definition").is_none()
+                            && args.get("definitionRef").is_none()
+                            && args.get("bundle").is_none(),
                         "ambiguous_update"
                     );
                     head.archived = flag.as_bool().context("invalid archived")?;
@@ -541,8 +621,11 @@ impl WorkflowService {
                     }
                     base.document
                 } else {
-                    let plan = self.parse(args).await?;
+                    let plan = self
+                        .parse(&scope, args, Some(&base_plan), &mut writes)
+                        .await?;
                     preflight = Some(plan.preflight(&*self.host, &self.origin).await?);
+                    pins = plan.pins.clone();
                     tools = plan.tools.clone();
                     ensure!(head.key == plan.doc.id, "immutable_key");
                     head.title = plan
@@ -559,9 +642,10 @@ impl WorkflowService {
                         serde_json::to_string(&plan.doc)?
                     }
                 };
-                let digest = hash(&[&body]);
+                let digest = Revision::digest(&body, &pins)?;
                 if head.archived == was_archived
                     && head.digest == digest
+                    && pins == base_plan.pins
                     && tools == base_plan.tools
                 {
                     guard = Some((id, row.version));
@@ -586,7 +670,7 @@ impl WorkflowService {
                             &revision_key(id, next),
                             id,
                             next,
-                            Revision::encode(&scope, body, &tools)?,
+                            Revision::encode(&scope, body, &tools, &pins)?,
                             false,
                         ),
                         None,
@@ -646,7 +730,7 @@ impl WorkflowService {
                     run.view(&row)
                 } else {
                     if name == "workflow_run_cancel" {
-                        for (_, binding) in run.open_bindings() {
+                        for (_, binding) in run.all_open_bindings() {
                             self.host
                                 .authorize_binding(&self.origin, binding, name)
                                 .await?;
@@ -659,7 +743,7 @@ impl WorkflowService {
                             None,
                         )?;
                     } else {
-                        run.control(name, args["reason"].as_str().map(str::to_owned))?;
+                        run.tree_control(name, args["reason"].as_str().map(str::to_owned))?;
                     }
                     let (updated, event) =
                         run.snapshot(&scope, &row.id, &row.workflow_id, row.version + 1)?;
@@ -671,6 +755,18 @@ impl WorkflowService {
             }
             _ => bail!("unknown_operation"),
         };
+        if args.get("bundle").is_some() {
+            result["bundle"] = Value::Array(
+                writes
+                    .iter()
+                    .filter(|(r, _)| r.kind == "workflow")
+                    .map(|(r, _)| {
+                        let h: Head = serde_json::from_str(&r.body)?;
+                        Ok(json!({"key":h.key,"workflowId":r.id,"revision":r.version}))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            );
+        }
         if let Some(analysis) = preflight {
             program::report(&mut result, analysis);
         }
@@ -700,7 +796,35 @@ impl WorkflowService {
         Ok(result)
     }
 
-    async fn authorize_result(&self, run: &Run, path: Option<&str>) -> Result<()> {
+    async fn authorize_inputs(&self, run: &Run, id: &str) -> Result<()> {
+        for stage in &run.ids {
+            if stage == id
+                || run
+                    .blocks
+                    .get(stage)
+                    .is_some_and(|b| b.iter().any(|c| c.id == id))
+            {
+                break;
+            }
+            if let Some(branches) = run.blocks.get(stage) {
+                for branch in branches {
+                    for binding in run.result_bindings(&branch.id) {
+                        self.host
+                            .authorize_binding(&self.origin, binding, "workflow_run_result")
+                            .await?;
+                    }
+                }
+            } else {
+                for binding in run.result_bindings(stage) {
+                    self.host
+                        .authorize_binding(&self.origin, binding, "workflow_run_result")
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) async fn authorize_result(&self, run: &Run, path: Option<&str>) -> Result<()> {
         // A branch can depend on all earlier blocks but cannot have read its
         // siblings or later steps. A joined result requires the whole block.
         for stage in &run.ids {
@@ -752,7 +876,7 @@ impl WorkflowService {
         {
             actions.retain(|a| a != "result");
         }
-        for (_, binding) in run.open_bindings() {
+        for (_, binding) in run.all_open_bindings() {
             if actions.iter().any(|a| a == "cancel")
                 && self
                     .allowed
@@ -771,15 +895,64 @@ impl WorkflowService {
     }
 
     async fn read_run(&self, name: &str, args: &Value, scope: &Scope) -> Result<Value> {
-        let id = string(args, "runId")?;
+        let requested = string(args, "runId")?;
+        let id = requested
+            .split_once(':')
+            .map_or(requested, |(root, _)| root);
         let row = load(&self.store, scope, id, "run").await?;
-        let mut run: Run = serde_json::from_str(&row.body)?;
+        let mut tree: Run = serde_json::from_str(&row.body)?;
+        if name == "workflow_run_result" && requested == id {
+            tree.hydrate(&self.store, scope, &row.workflow_id).await?;
+        }
+        let run = if requested == id {
+            &tree
+        } else {
+            tree.batch.frames.get(requested).context("not_found")?
+        };
         let mut v = run.view(&row);
+        if requested != id {
+            run.batch.project(&mut v, &tree.batch);
+            let addr = run.batch.address.as_ref().context("not_found")?;
+            for question in v["suspensions"].as_array_mut().into_iter().flatten() {
+                question["childRunId"] = json!(requested);
+            }
+            v["runId"] = json!(requested);
+            v["rootRunId"] = json!(id);
+            v["workflowId"] = json!(addr.workflow_id);
+        }
         let after = args["afterSequence"].as_i64().unwrap_or(0);
         if name == "workflow_run_result" {
-            self.authorize_result(&run, args["stepPath"].as_str())
+            if requested != id {
+                // A descendant may consume earlier Task results through any
+                // ancestor's input. Recheck that chain for this reader.
+                let mut current = run;
+                while let Some(a) = &current.batch.address {
+                    let parent = if a.parent_run_id == id {
+                        &tree
+                    } else {
+                        tree.batch
+                            .frames
+                            .get(&a.parent_run_id)
+                            .context("not_found")?
+                    };
+                    self.authorize_inputs(parent, &a.step_id).await?;
+                    // Later iterations may consume a previous child's Task result.
+                    if let Some(iteration) = a.iteration.filter(|n| *n > 1) {
+                        for earlier in tree.batch.frames.values().filter(|r| {
+                            r.batch.address.as_ref().is_some_and(|at| {
+                                at.parent_run_id == a.parent_run_id
+                                    && at.step_id == a.step_id
+                                    && at.iteration.is_some_and(|n| n < iteration)
+                            })
+                        }) {
+                            self.authorize_result(earlier, None).await?;
+                        }
+                    }
+                    current = parent;
+                }
+            }
+            self.authorize_result(run, args["stepPath"].as_str())
                 .await?;
-            run.hydrate(&self.store, scope, &row.workflow_id).await?;
             if let Some(path) = args["stepPath"].as_str() {
                 if let Some(origin) = run.inherited_from(path) {
                     v["inheritedFrom"] = origin;
@@ -794,7 +967,7 @@ impl WorkflowService {
             }
         }
         if name == "workflow_run_get" {
-            self.filter_task_actions(&run, &mut v).await;
+            self.filter_task_actions(run, &mut v).await;
         }
         if name == "workflow_run_get" && args["view"] == "events" {
             let cursor = args["cursor"]
@@ -810,7 +983,8 @@ impl WorkflowService {
                 .unwrap_or(1);
             let mut events = run
                 .events
-                .into_iter()
+                .iter()
+                .cloned()
                 .filter(|e| e["sequence"].as_i64().is_some_and(|n| n > cursor))
                 .collect::<Vec<_>>();
             let mut recent = Vec::new();
@@ -843,11 +1017,28 @@ impl WorkflowService {
             v["nextCursor"] = Value::Null;
             v["oldestSequence"] = json!(oldest);
             v["historyTruncated"] = json!(cursor < oldest - 1);
+            if requested != id {
+                events = events
+                    .into_iter()
+                    .filter_map(|mut e| {
+                        (e["child"]["childRunId"] == requested).then(|| e["child"].take())
+                    })
+                    .collect();
+            }
             v["events"] = Value::Array(events);
             return Ok(v);
         }
         if name == "workflow_run_get" && args["view"] == "steps" {
-            v["steps"] = Value::Array(run.step_views(&*self.host, &self.origin).await);
+            let mut steps = run.step_views(&*self.host, &self.origin).await;
+            for s in &mut steps {
+                if let Some(group) = s["id"]
+                    .as_str()
+                    .and_then(|id| run.describe_items(&tree, id))
+                {
+                    s["call"] = group;
+                }
+            }
+            v["steps"] = Value::Array(steps);
             v["cancelReason"] = json!(run.reason);
         }
         Ok(v)
@@ -964,7 +1155,9 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
                 "input":"JSON","defaultOutput":{"text":"string"}})
         })
         .collect::<Vec<_>>();
-    let mut out = json!({"formatVersion":1,"steps":["agent","mapping","parallel","tool","code","conditional","input","loop"],
+    let mut out = json!({"formatVersion":1,"steps":["agent","mapping","parallel","tool","code","conditional","input","loop","workflow","foreach"],
+        "workflow":"Use workflowId and revision from kind=workflows or a local key from bundle.workflows. Supply bundle {root, workflows} instead of definition for atomic publication.",
+        "foreach":"Receives an array. Set step to an agent, input, code, tool or workflow. opts.concurrency defaults to 1. Results follow input order. See example batch.",
         "loop":"Run step once, then evaluate predicate against the body result (inputData). dountil exits on true, dowhile on false. A continuation feeds the result back into the same step. Use the outer id downstream. See example recheck.",
         "retry":"Defaults to zero. retryConfig.attempts sets extra attempts for transient failures, delay is milliseconds and backoff is fixed or exponential. A step's retries overrides its loop and workflow, including zero.",
         "fork":"Pass sourceRunId, targetPath, its beforeCheckpointId as checkpointId, revision and preview=true to workflow_run_fork. Check reusedSteps, repeatedSteps, conditionalSteps and approvals. Execute with a fresh requestId and previewHash. The source run is unchanged.",
@@ -973,7 +1166,7 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
         "limits":limits(),
         "schema":"Use JSON Schema, including arrays, nested values, optional fields and null. Use kind=schema for the full document and kind=example for a graph.",
         "mapping":["value","initData + path","inputData + path","step + path","Use source for a whole value. Paths accept JSON Pointer, dot notation or an array of exact keys. Empty path selects the root.","template: ${initData.field}, ${inputData.field}, ${stepResults.id.field}"],
-        "examples":["product","group-issues","manifest","github","input","recheck"],"commands":pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES,"nextCursor":null});
+        "examples":["product","group-issues","manifest","github","input","recheck","batch"],"commands":pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES,"nextCursor":null});
     let available = host.code_available();
     out["code"] = json!({"available":available,"runtime":"microsandbox","languages":["python","node"],"cpus":1,"memoryMiB":512,"input":"input_data","output":"Python last expression or Node.js async function body with return","secrets":"Use secret_urls[NAME] as the base URL. Declare computed names in secrets."});
     if !available {
@@ -981,6 +1174,9 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
         out["code"]["reason"] = json!(program::UNAVAILABLE);
     }
     match kind {
+        "example" if query == "batch" => {
+            out["example"] = json!({"formatVersion":1,"bundle":parse_json(include_bytes!("../examples/batch.json"))?,"requestId":"replace-with-unique-command-id","start":{"inputData":[1,2,3,4]}})
+        }
         "example" => {
             let (source, input): (&[u8], Value) = match query.as_str() {
                 "input" => (include_bytes!("../examples/input.json"), json!({})),
@@ -1007,7 +1203,7 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
         }
         "schema" => out["definitionSchema"] = definition_schema()?,
         "agent" | "agents" | "summary" | "steps" | "tool" | "tools" | "code" | "conditional"
-        | "input" | "loop" => {}
+        | "input" | "loop" | "foreach" | "workflows" | "workflow" => {}
         _ => bail!("unsupported_catalog"),
     }
     Ok(out)

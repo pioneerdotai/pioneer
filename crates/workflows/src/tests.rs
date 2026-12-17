@@ -125,6 +125,7 @@ struct Fake {
     code_enabled: bool,
     sandbox: Option<Arc<TestSandbox>>,
     patch: Option<Arc<TestPatch>>,
+    route_gate: Option<Arc<tokio::sync::Notify>>,
     prompts: Mutex<Vec<String>>,
     pending: Mutex<BTreeSet<String>>,
     replies: Mutex<BTreeMap<String, Value>>,
@@ -145,6 +146,13 @@ struct Fake {
 #[async_trait]
 impl Host for Fake {
     async fn catalog(&self, _: &Origin) -> Result<Vec<ProgramTool>> {
+        if self.route_gate.is_some() {
+            return Ok(["contrast-test","restore-test"].into_iter().map(|id| ProgramTool {
+                id:id.into(),version:"1".into(),input_schema:json!({"type":"object"}),
+                output_schema:json!({"type":"object","properties":{"test":{"type":"string"}},"required":["test"]}),
+                effect:"read".into()
+            }).collect());
+        }
         if self.patch.is_none() {
             return Ok(vec![]);
         }
@@ -161,6 +169,12 @@ impl Host for Fake {
         Ok(format!("{}@{}", text, patch.base.lock().unwrap()))
     }
     async fn invoke(&self, call: Invocation) -> Result<Value> {
+        if let Some(gate) = &self.route_gate {
+            if call.tool.id == "contrast-test" && call.arguments["prefs"] == false {
+                gate.notified().await;
+            }
+            return Ok(json!({"test":call.tool.id}));
+        }
         assert!(call.approved());
         let patch = self.patch.as_ref().unwrap();
         patch.writes.lock().unwrap().push(call.call_id);
@@ -3188,5 +3202,507 @@ async fn identical_patch_arguments_cannot_reuse_an_earlier_approval() {
         )
         .get("callId")
         .is_none()
+    );
+}
+
+fn batch_example() -> Value {
+    parse_json(include_bytes!("../examples/batch.json")).unwrap()
+}
+fn foreach_doc(body: Value, concurrency: u64) -> Value {
+    json!({"id":"list","inputSchema":{"type":"array"},"outputSchema":{"type":"array"},
+        "graph":[{"id":"each","type":"foreach","opts":{"concurrency":concurrency},"step":body}]})
+}
+
+#[test]
+fn foreach_compiles_inline_executables_and_checks_the_collection_boundary() {
+    for body in [
+        json!({"type":"agent","id":"classify","agentId":"analyst"}),
+        json!({"type":"input","id":"answer","question":"Why?","control":"textarea"}),
+        json!({"type":"code","id":"check","language":"node","inputSchema":true,"outputSchema":true,"source":"return input_data;"}),
+        json!({"type":"code","id":"check","language":"python","inputSchema":true,"outputSchema":true,"source":"input_data"}),
+    ] {
+        let mut doc = foreach_doc(body, 5);
+        let plan = Plan::parse(doc.clone()).unwrap();
+        assert_eq!(plan.summary()["foreach"][0]["concurrency"], 5);
+        assert!(plan.check_input(&json!([1, null, {}])).is_ok());
+        assert!(plan.check_input(&json!(1)).is_err());
+        doc["graph"][0]["opts"] = json!({});
+        assert_eq!(
+            Plan::parse(doc.clone()).unwrap().summary()["foreach"][0]["concurrency"],
+            1
+        );
+        doc["graph"][0]["opts"]["concurrency"] = json!(0);
+        assert_eq!(
+            Issue::from_error(&Plan::parse(doc).unwrap_err()).code,
+            "invalid-concurrency"
+        );
+    }
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn bundle_publish_replays_atomically_and_new_child_heads_do_not_retarget_old_runs() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let sample = h
+        .command(
+            "workflow_catalog",
+            &json!({"kind":"example","query":"batch"}),
+        )
+        .await
+        .unwrap();
+    let mut args = sample["example"].clone();
+    args["requestId"] = json!("batch");
+    args["start"]["inputData"] = json!((1..=20).collect::<Vec<_>>());
+    let saved = h.command("workflow_create", &args).await.unwrap();
+    assert_eq!(saved, h.command("workflow_create", &args).await.unwrap());
+    let catalog = h
+        .command(
+            "workflow_catalog",
+            &json!({"kind":"workflows","ids":["label-request"]}),
+        )
+        .await
+        .unwrap();
+    let child = &catalog["workflows"][0]["workflowId"];
+    assert_eq!(child, &saved["bundle"][0]["workflowId"]);
+    let mut change = args["bundle"]["workflows"][0].clone();
+    change["graph"][1]["mapConfig"]["label"] = json!({"value":"new"});
+    let update = json!({"workflowId":child,"expectedRevision":1,"formatVersion":1,"requestId":"child","definition":change});
+    h.command("workflow_update", &update).await.unwrap();
+    let mut edit = args["bundle"]["root"].clone();
+    edit["description"] = json!("Revised title");
+    let mut draft = json!({"workflowId":saved["workflowId"],"expectedRevision":1,"formatVersion":1,"definition":edit});
+    let validation = h.command("workflow_validate", &draft).await.unwrap();
+    assert_eq!(validation["plan"]["dependencies"][0]["revision"], 1);
+    draft["requestId"] = json!("title");
+    assert_eq!(
+        h.command("workflow_update", &draft).await.unwrap()["revision"],
+        2
+    );
+    let parent = h
+        .command("workflow_get", &json!({"workflowId":saved["workflowId"]}))
+        .await
+        .unwrap();
+    assert_eq!(parent["dependencies"][0]["revision"], 1);
+    let id = saved["runId"].as_str().unwrap();
+    let done = drive_until_parked(&h, id).await;
+    assert_eq!(done["status"], "succeeded");
+    assert_eq!(done["calls"][0]["completed"], 20);
+    let items = &done["steps"][0]["call"]["items"];
+    assert_ne!(items[0]["childRunId"], items[1]["childRunId"]);
+    for i in 0..20usize {
+        assert_eq!(items[i]["index"], i);
+        assert_eq!(items[i]["address"]["workflowId"], *child);
+        assert_eq!(items[i]["address"]["revision"], 1);
+    }
+    let result = h
+        .command("workflow_run_result", &json!({"runId":id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        result["result"],
+        json!(
+            (1..=20)
+                .map(|n| json!({"label":format!("Request #{n}")}))
+                .collect::<Vec<_>>()
+        )
+    );
+    let one = h
+        .command(
+            "workflow_run_result",
+            &json!({"runId":items[3]["childRunId"],"stepPath":"read"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(one["result"], json!({"number":4}));
+    let empty=h.command("workflow_run",&json!({"requestId":"empty","workflowId":saved["workflowId"],"revision":1,"inputData":[]})).await.unwrap();
+    let empty_id = empty["runId"].as_str().unwrap();
+    assert_eq!(
+        drive_until_parked(&h, empty_id).await["status"],
+        "succeeded"
+    );
+    assert_eq!(
+        h.command("workflow_run_result", &json!({"runId":empty_id}))
+            .await
+            .unwrap()["result"],
+        json!([])
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn bundle_cycle_missing_target_and_invalid_sibling_leave_no_partial_publication() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let mut cycle = batch_example();
+    cycle["workflows"][0]["graph"] = json!([{"type":"workflow","id":"call","workflowId":"batch"}]);
+    let mut missing = batch_example();
+    missing["root"]["graph"][0]["step"]["workflowId"] = json!("absent");
+    let mut bad = batch_example();
+    bad["workflows"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"invalid","inputSchema":true,"outputSchema":true,"graph":[]}));
+    for package in [cycle, missing, bad] {
+        let mut args = json!({"bundle":package,"formatVersion":1});
+        assert_eq!(
+            h.command("workflow_validate", &args).await.unwrap()["valid"],
+            false
+        );
+        args["requestId"] = json!("publish");
+        assert!(h.command("workflow_create", &args).await.is_err());
+        assert_eq!(
+            h.command("workflow_list", &json!({})).await.unwrap()["items"],
+            json!([])
+        );
+    }
+    let head = h
+        .command(
+            "workflow_create",
+            &json!({"requestId":"publish","formatVersion":1,"bundle":batch_example()}),
+        )
+        .await
+        .unwrap();
+    let mut edit = batch_example();
+    edit["workflows"][0] = json!({"workflowId":head["bundle"][0]["workflowId"],"expectedRevision":1,"definition":batch_example()["workflows"][0]});
+    let args = json!({"workflowId":head["workflowId"],"expectedRevision":1,"formatVersion":1,"requestId":"replace","bundle":edit});
+    let updated = h.command("workflow_update", &args).await.unwrap();
+    assert_eq!(updated["revision"], 2);
+    assert_eq!(updated["bundle"][0]["revision"], 2);
+    let saved = h
+        .command("workflow_get", &json!({"workflowId":head["workflowId"]}))
+        .await
+        .unwrap();
+    assert_eq!(saved["dependencies"][0]["revision"], 2);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn foreach_reverse_answers_share_one_form_and_an_index_fork_reuses_finished_siblings() {
+    let doc = foreach_doc(
+        json!({"type":"input","id":"explain","question":"Explain","control":"textarea"}),
+        2,
+    );
+    let (h, _, id) = setup_run(doc, json!(["A", "B", "C"]), &[]).await;
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_run_get")
+        .await
+        .unwrap();
+    let mut view = drive_until_parked(&h, &id).await;
+    assert_eq!(view["status"], "suspended");
+    assert_eq!(view["calls"][0]["active"], 2);
+    assert_eq!(
+        view["steps"][0]["call"]["items"][2]["status"],
+        "not_started"
+    );
+    let row = service::load(&h.store, &scope, &id, "run").await.unwrap();
+    let run: Run = serde_json::from_str(&row.body).unwrap();
+    let forms = run.forms(row.version);
+    assert_eq!(forms.len(), 1);
+    assert_eq!(forms[0].questions.len(), 2);
+    for i in [1usize, 2, 0] {
+        let question = view["suspensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|q| q["address"]["index"] == i)
+            .unwrap();
+        let reply = json!({"decision":"answer","suspensionId":question["suspensionId"],"text":format!("reply {i}")});
+        respond_to_questionnaire(
+            &h.store,
+            &scope,
+            &id,
+            "thread",
+            "turn",
+            &forms[0].request_id,
+            &reply,
+        )
+        .await
+        .unwrap();
+        view = drive_until_parked(&h, &id).await;
+    }
+    assert_eq!(view["status"], "succeeded");
+    let result = h
+        .command("workflow_run_result", &json!({"runId":id}))
+        .await
+        .unwrap();
+    assert_eq!(result["result"], json!(["reply 0", "reply 1", "reply 2"]));
+    let mut args = json!({"sourceRunId":id,"targetPath":"each","itemIndex":1,"checkpointId":0,"revision":1,"preview":true});
+    let preview = h.command("workflow_run_fork", &args).await.unwrap();
+    assert_eq!(preview["repeatedItems"], json!([1]));
+    assert_eq!(preview["reusedItems"].as_array().unwrap().len(), 2);
+    args["requestId"] = json!("repeat-1");
+    args["preview"] = json!(false);
+    args["previewHash"] = preview["previewHash"].clone();
+    let fork = h.command("workflow_run_fork", &args).await.unwrap();
+    let new_id = fork["runId"].as_str().unwrap();
+    let parked = drive_until_parked(&h, new_id).await;
+    assert_eq!(parked["suspensions"].as_array().unwrap().len(), 1);
+    assert_eq!(parked["suspensions"][0]["address"]["index"], 1);
+    h.command("workflow_run_resume",&json!({"runId":new_id,"requestId":"reply","suspensionId":parked["suspensions"][0]["suspensionId"],"resumeData":"edited"})).await.unwrap();
+    assert_eq!(drive_until_parked(&h, new_id).await["status"], "succeeded");
+    assert_eq!(
+        h.command("workflow_run_result", &json!({"runId":new_id}))
+            .await
+            .unwrap()["result"],
+        json!(["reply 0", "edited", "reply 2"])
+    );
+    assert_eq!(
+        h.command("workflow_run_result", &json!({"runId":id}))
+            .await
+            .unwrap()["result"],
+        result["result"]
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn parent_cancellation_drains_admitted_items_without_starting_the_rest() {
+    let doc = foreach_doc(json!({"type":"agent","id":"check","agentId":"reviewer"}), 2);
+    let (h, host, id) = setup_run(doc, json!([1, 2, 3, 4]), &["check"]).await;
+    let view = drive_until_parked(&h, &id).await;
+    assert_eq!(view["calls"][0]["active"], 2);
+    assert_eq!(host.prompts.lock().unwrap().len(), 2);
+    h.command(
+        "workflow_run_cancel",
+        &json!({"requestId":"stop","runId":id}),
+    )
+    .await
+    .unwrap();
+    drive_until_parked(&h, &id).await;
+    assert_eq!(host.cancelled.lock().unwrap().len(), 2);
+    host.pending.lock().unwrap().clear();
+    let done = drive_until_parked(&h, &id).await;
+    assert_eq!(done["status"], "cancelled");
+    assert_eq!(host.prompts.lock().unwrap().len(), 2);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn failed_item_restarts_from_its_own_input_and_retains_successful_siblings() {
+    let doc = foreach_doc(json!({"type":"agent","id":"check","agentId":"reviewer"}), 1);
+    let (h, host, id) = setup_run(doc, json!([10, 20, 30]), &[]).await;
+    host.observations.lock().unwrap().extend([
+        Observation::Finished(
+            TaskRunStatus::Succeeded,
+            Some(json!({"value":{"text":"first"}})),
+        ),
+        Observation::Finished(TaskRunStatus::Failed, None),
+    ]);
+    let failed = drive_until_parked(&h, &id).await;
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["calls"][0]["failedIndices"], json!([1]));
+    assert_eq!(
+        failed["steps"][0]["call"]["items"][2]["status"],
+        "not_started"
+    );
+    let mut args = json!({"sourceRunId":id,"checkpointId":0,"revision":1,"targetPath":"each","itemIndex":1,"preview":true});
+    let preview = h.command("workflow_run_fork", &args).await.unwrap();
+    assert_eq!(preview["repeatedItems"], json!([1, 2]));
+    assert_eq!(preview["reusedItems"][0]["index"], 0);
+    args["preview"] = json!(false);
+    args["requestId"] = json!("recover");
+    args["previewHash"] = preview["previewHash"].clone();
+    let next = h.command("workflow_run_fork", &args).await.unwrap();
+    let result = drive_until_parked(&h, next["runId"].as_str().unwrap()).await;
+    assert_eq!(result["status"], "succeeded");
+    assert_eq!(
+        host.prompts.lock().unwrap().as_slice(),
+        ["10", "20", "20", "30"]
+    );
+    assert_eq!(
+        result["steps"][0]["call"]["items"][0]["childRunId"],
+        failed["steps"][0]["call"]["items"][0]["childRunId"]
+    );
+    assert_eq!(
+        h.command("workflow_run_get", &json!({"runId":id}))
+            .await
+            .unwrap()["status"],
+        "failed"
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn multistep_calls_in_a_loop_and_a_parallel_branch_keep_independent_frames() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let bundle = json!({
+        "root":{"id":"parent","inputSchema":true,"outputSchema":true,"graph":[
+            {"id":"both","type":"parallel","steps":[
+                {"id":"first","type":"workflow","workflowId":"child"},
+                {"id":"loop","type":"loop","loopType":"dountil",
+                 "step":{"id":"again","type":"workflow","workflowId":"child"},
+                 "predicate":{"op":"eq","left":{"path":"inputData"},"right":{"literal":"done"}}}
+            ]}
+        ]},
+        "workflows":[
+            {"id":"child","inputSchema":true,"outputSchema":true,"graph":[
+                {"id":"prepare","type":"mapping","source":{"inputData":true,"path":""}},
+                {"id":"ask","type":"workflow","workflowId":"leaf"}
+            ]},
+            {"id":"leaf","inputSchema":true,"outputSchema":true,"graph":[
+                {"id":"reply","type":"input","question":"Result?"}
+            ]}
+        ]
+    });
+    let saved = h.command("workflow_create",&json!({"formatVersion":1,"bundle":bundle,"requestId":"nest","start":{"inputData":"initial"}})).await.unwrap();
+    let id = saved["runId"].as_str().unwrap();
+    let mut view = drive_until_parked(&h, id).await;
+    assert_eq!(view["suspensions"].as_array().unwrap().len(), 2);
+    for (i, (branch, text)) in [("loop", "again"), ("first", "one"), ("loop", "done")]
+        .into_iter()
+        .enumerate()
+    {
+        let q = view["suspensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["question"].as_str().unwrap().starts_with(branch))
+            .unwrap();
+        h.command("workflow_run_resume",&json!({"runId":id,"suspensionId":q["suspensionId"],"resumeData":text,"requestId":format!("nested-{i}")})).await.unwrap();
+        view = drive_until_parked(&h, id).await;
+    }
+    assert_eq!(view["status"], "succeeded");
+    assert_eq!(view["repetitions"][0]["iteration"], 2);
+    let result = h
+        .command("workflow_run_result", &json!({"runId":id}))
+        .await
+        .unwrap();
+    assert_eq!(result["result"], json!({"first":"one","loop":"done"}));
+}
+
+#[tokio::test]
+async fn inline_tool_approval_is_kept_on_each_item() {
+    let host = Fake {
+        patch: Some(Arc::new(TestPatch::default())),
+        ..Default::default()
+    };
+    let doc = foreach_doc(
+        json!({"id":"write","type":"tool","toolId":"apply_patch"}),
+        3,
+    );
+    let plan = Plan::compile(doc, host.catalog(&origin()).await.unwrap()).unwrap();
+    assert!(plan.steps[0].executable().approval.is_some());
+    assert!(
+        plan.check_input(&json!([{"patch":"first"},{"patch":"second"}]))
+            .is_ok()
+    );
+    assert!(plan.check_input(&json!([{"patch":"first"},1])).is_err());
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn batch_routes_twenty_changes_and_joins_out_of_order_tool_results_by_index() {
+    let store = fixture_store().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let h = client(
+        &store,
+        Fake {
+            route_gate: Some(gate.clone()),
+            ..Default::default()
+        },
+    );
+    let item = json!({"type":"object","properties":{"ui":{"type":"boolean"},"prefs":{"type":"boolean"}},
+        "required":["ui","prefs"],"additionalProperties":false});
+    let bundle = json!({
+        "root":{"id":"batch-checks","inputSchema":{"type":"array","items":item},
+            "outputSchema":{"type":"array","items":{"type":"object"}},
+            "graph":[{"type":"foreach","id":"batch","opts":{"concurrency":2},
+                "step":{"type":"workflow","id":"per-change","workflowId":"select-checks"}}]},
+        "workflows":[{"id":"select-checks","inputSchema":item,"outputSchema":{"type":"object"},
+            "graph":[{"type":"conditional","id":"select","steps":[
+                {"type":"tool","id":"contrast","toolId":"contrast-test"},
+                {"type":"tool","id":"restore","toolId":"restore-test"}
+            ],"predicates":[
+                {"op":"eq","left":{"path":"inputData.ui"},"right":{"literal":true}},
+                {"op":"eq","left":{"path":"inputData.prefs"},"right":{"literal":true}}
+            ]}]}]
+    });
+    let input = (0..20)
+        .map(|i| json!({"ui": i==0 || i%4==3,"prefs":i%2==1}))
+        .collect::<Vec<_>>();
+    let saved = h
+        .command(
+            "workflow_create",
+            &json!({
+                "formatVersion":1,"requestId":"route","bundle":bundle,"start":{"inputData":input}
+            }),
+        )
+        .await
+        .unwrap();
+    let id = saved["runId"].as_str().unwrap();
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_run_get")
+        .await
+        .unwrap();
+    let worker = Worker::new(&store, h.host.clone());
+    let mut released = false;
+    let mut ids = BTreeSet::new();
+    loop {
+        let row = service::load(&store, &scope, id, "run").await.unwrap();
+        let run: Run = serde_json::from_str(&row.body).unwrap();
+        if let Some(group) = run.batch.groups.get("batch") {
+            let frames = group
+                .items
+                .iter()
+                .flatten()
+                .map(|k| &run.batch.frames[k])
+                .collect::<Vec<_>>();
+            assert!(frames.iter().filter(|r| !r.status.terminal()).count() <= 2);
+            if !released && frames.get(1).is_some_and(|r| r.status == Status::Succeeded) {
+                assert!(!frames[0].status.terminal());
+                gate.notify_one();
+                released = true;
+            }
+            if run.status.terminal() {
+                assert_eq!(run.status, Status::Succeeded);
+                for (index, rid) in group.items.iter().enumerate() {
+                    let rid = rid.as_ref().unwrap();
+                    let address = run.batch.frames[rid].batch.address.as_ref().unwrap();
+                    assert_eq!(address.index, Some(index));
+                    assert_eq!(address.revision, 1);
+                    assert!(ids.insert(rid.clone()));
+                }
+                break;
+            }
+        }
+        assert!(run.status.active());
+        worker.process(row).await.unwrap();
+        tokio::task::yield_now().await;
+    }
+    assert!(released);
+    assert_eq!(ids.len(), 20);
+    let result = h
+        .command("workflow_run_result", &json!({"runId":id}))
+        .await
+        .unwrap();
+    for (index, change) in input.iter().enumerate() {
+        let output = &result["result"][index];
+        assert_eq!(output.get("contrast").is_some(), change["ui"] == true);
+        assert_eq!(output.get("restore").is_some(), change["prefs"] == true);
+    }
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn deep_package_validation_walks_references_and_detects_indirect_cycles() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let mut definitions = (0..=128)
+        .map(|i| {
+            let step = if i == 128 {
+                json!({"id":"end","type":"mapping","source":{"inputData":true,"path":""}})
+            } else {
+                json!({"id":"call","type":"workflow","workflowId":format!("level-{}",i+1)})
+            };
+            json!({"id":format!("level-{i}"),"inputSchema":true,"outputSchema":true,"graph":[step]})
+        })
+        .collect::<Vec<_>>();
+    let root = definitions.remove(0);
+    let mut args = json!({"formatVersion":1, "bundle":{"root":root,"workflows":definitions}});
+    let valid = h.command("workflow_validate", &args).await.unwrap();
+    assert_eq!(valid["valid"], true);
+    args["bundle"]["workflows"][127]["graph"][0] =
+        json!({"id":"cycle","type":"workflow","workflowId":"level-1"});
+    let invalid = h.command("workflow_validate", &args).await.unwrap();
+    assert_eq!(invalid["issues"][0]["code"], "workflow-cycle");
+    assert_eq!(
+        h.command("workflow_list", &json!({})).await.unwrap()["items"],
+        json!([])
     );
 }

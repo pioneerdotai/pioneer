@@ -4,19 +4,19 @@ use serde_json::{Value, json};
 pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str) {
     match name {
         "workflow_catalog" => (
-            "Discover roles, tools, questions, mappings and predicates. Use kind=code for Python and Node.js availability, inputs and outputs. Use kind=tools for authorized tool schemas. Use kind=schema for the JSON schema or kind=example with query input, product, manifest, recheck, group-issues or github for a sample graph.",
+            "Discover roles, tools, questions, mappings and predicates. Use kind=code for Python and Node.js availability, inputs and outputs. Use kind=tools for authorized tool schemas. Use kind=schema for the JSON schema or kind=example with query input, product, manifest, recheck, batch, group-issues or github for a sample graph.",
             "",
             "kind query ids cursor",
         ),
         "workflow_validate" => (
-            "Validate without saving. Returns the draft hash, structured issues and resolved field connections. Provide definition or immutable definitionRef.",
+            "Validate without saving. Returns the draft hash, structured issues and resolved field connections. Provide definition, immutable definitionRef or a bundle.",
             "formatVersion",
-            "definition definitionRef inputData",
+            "definition definitionRef bundle inputData workflowId expectedRevision",
         ),
         "workflow_create" => (
-            "Save a new workflow from definition or definitionRef. A fresh requestId creates an independent workflow even for an identical definition. Optionally include start.inputData to start atomically.",
+            "Save a new workflow from definition, definitionRef or an atomic bundle. A fresh requestId creates an independent workflow even for an identical definition. Optionally include start.inputData to start atomically.",
             "formatVersion requestId",
-            "definition definitionRef start",
+            "definition definitionRef bundle start",
         ),
         "workflow_get" => (
             "Read a saved graph, field connections, resource issues, summary or revision history.",
@@ -31,7 +31,7 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
         "workflow_update" => (
             "Publish a complete new definition with its formatVersion, or set archived. Current runs keep their revisions.",
             "workflowId expectedRevision requestId",
-            "formatVersion definition definitionRef archived",
+            "formatVersion definition definitionRef bundle archived",
         ),
         "workflow_run" => (
             "Start a fresh run of a pinned workflow revision.",
@@ -39,9 +39,9 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "",
         ),
         "workflow_run_fork" => (
-            "Continue from a step on the same or a compatible revision. Get beforeCheckpointId from workflow_run_get view=steps and pass it as checkpointId. Preview first with preview=true (no writes). Review reusedSteps, repeatedSteps, approvals and issues. Omit preview and send requestId and the returned previewHash to create a linked run.",
+            "Continue from a step on the same or a compatible revision. Get beforeCheckpointId from workflow_run_get view=steps and pass it as checkpointId. For a foreach target, pass itemIndex to retain other completed items. Preview first with preview=true (no writes). Review reusedSteps, repeatedSteps, approvals and issues. Omit preview and send requestId and the returned previewHash to create a linked run.",
             "sourceRunId checkpointId targetPath revision requestId",
-            "preview previewHash overrides",
+            "preview previewHash overrides itemIndex",
         ),
         "workflow_run_get" => (
             "Read status, progress and available actions. Use view=steps for execution outcomes and checkpoints or view=events for the complete history or changes after a sequence.",
@@ -85,6 +85,9 @@ pub(crate) fn schema(name: &str) -> Value {
     {
         fields[key] = match key {
             "archived" | "preview" => json!({"type":"boolean"}),
+            "itemIndex" => {
+                json!({"type":"integer","minimum":0,"description":"Zero-based foreach element to rerun. Keep the other compatible completed items."})
+            }
             "checkpointId" => {
                 json!({"type":"integer","minimum":0,"description":"Number of completed top-level steps before the target. Zero starts at the beginning."})
             }
@@ -103,7 +106,13 @@ pub(crate) fn schema(name: &str) -> Value {
                 json!({"type":"integer","minimum":0,"description":"Optional observation window in milliseconds. Omit to keep waiting. Zero returns immediately."})
             }
             "definition" => {
-                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of input, agent, mapping, tool, Python or Node.js code, parallel, conditional and loop steps with optional retryConfig. See workflow_catalog."})
+                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of input, agent, mapping, tool, Python or Node.js code, parallel, conditional, loop, foreach and pinned workflow steps with optional retryConfig. See workflow_catalog."})
+            }
+            "bundle" => {
+                json!({"type":"object","required":["root","workflows"],"additionalProperties":false,"properties":{
+                    "root":{"type":"object","description":"Root workflow definition. Use local keys in workflowId."},
+                    "workflows":{"type":"array","items":{"type":"object"},"description":"Child definitions. To revise an existing child on workflow_update, use {workflowId,expectedRevision,definition}."}
+                }})
             }
             "definitionRef" => {
                 json!({"type":"object","properties":{"artifactId":{"type":"string"},"versionId":{"type":"string"}},"required":["artifactId","versionId"],"additionalProperties":false})
@@ -123,6 +132,10 @@ pub(crate) fn schema(name: &str) -> Value {
     if name == "workflow_run_fork" {
         // Preview is a read and needs no command receipt.
         shape["required"] = json!(["sourceRunId", "checkpointId", "targetPath", "revision"]);
+    }
+    if name == "workflow_validate" {
+        shape["dependentRequired"] =
+            json!({"workflowId":["expectedRevision"],"expectedRevision":["workflowId"]});
     }
     if name == "workflow_run_resume" {
         shape["dependentRequired"] =
@@ -173,6 +186,13 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
             return Err(InvalidArguments(format!("missing {key}")));
         }
     }
+    if name == "workflow_validate"
+        && args.contains_key("workflowId") != args.contains_key("expectedRevision")
+    {
+        return Err(invalid(
+            "provide both workflowId and expectedRevision for an edit",
+        ));
+    }
     if name == "workflow_run_resume"
         && args.contains_key("suspensionId") != args.contains_key("resumeData")
     {
@@ -193,6 +213,13 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
             Some("progress") => return Err(invalid("progress requires afterSequence")),
             _ => return Err(invalid("mode must be completion or progress")),
         }
+    }
+    if let Some(bundle) = args.get("bundle")
+        && (bundle.as_object().map(|o| o.len()) != Some(2)
+            || !bundle["root"].is_object()
+            || !bundle["workflows"].is_array())
+    {
+        return Err(invalid("bundle requires root and workflows"));
     }
     if let Some(start) = args.get("start")
         && (start.as_object().map(|o| o.len()) != Some(1) || start.get("inputData").is_none())

@@ -82,7 +82,7 @@ impl WorkflowService {
                 .replace(row.version)
                 .is_some_and(|old| old < row.version);
             let task_runs = run
-                .open_bindings()
+                .all_open_bindings()
                 .filter_map(|(_, b)| b.run.clone())
                 .collect::<BTreeSet<_>>();
             // Never keep an entire run (including launch tickets) across a long wait.

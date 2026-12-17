@@ -32,6 +32,28 @@
     "id": { "type": "string", "pattern": "\\S" },
     "schema": { "type": ["object", "boolean"], "description": "JSON Schema for the complete value, including scalar and null roots." },
     "retries": { "type": "integer", "minimum": 0, "description": "Extra attempts after a transient failure. Zero disables retries." },
+    "workflow": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "id", "workflowId"],
+      "properties": {
+        "type": { "const": "workflow" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "workflowId": { "$ref": "#/$defs/id", "description": "A local bundle key or a saved workflow ID." },
+        "revision": { "type": "integer", "minimum": 1, "description": "Omit to pin the resolved version at publication." },
+        "inputMapping": { "$ref": "#/$defs/mapping" }
+      }
+    },
+    "foreach": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "id", "step"],
+      "properties": {
+        "type": { "const": "foreach" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "step": { "allOf": [{ "$ref": "#/$defs/executable" }, { "not": { "required": ["inputMapping"] } }] },
+        "opts": {
+          "type": "object", "additionalProperties": false,
+          "properties": { "concurrency": { "type": "integer", "minimum": 1, "default": 1 } }
+        }
+      }
+    },
     "loop": {
       "type": "object", "additionalProperties": false,
       "required": ["type", "id", "loopType", "step", "predicate"],
@@ -94,8 +116,8 @@
         "inputMapping": { "$ref": "#/$defs/mapping" }
       }
     },
-    "branch": { "oneOf": [{ "$ref": "#/$defs/executable" }, { "$ref": "#/$defs/loop" }] },
-    "executable": { "oneOf": [{ "$ref": "#/$defs/input" }, { "$ref": "#/$defs/agent" }, { "$ref": "#/$defs/tool" }, { "$ref": "#/$defs/code" }] },
+    "branch": { "oneOf": [{ "$ref": "#/$defs/executable" }, { "$ref": "#/$defs/loop" }, { "$ref": "#/$defs/foreach" }] },
+    "executable": { "oneOf": [{ "$ref": "#/$defs/input" }, { "$ref": "#/$defs/agent" }, { "$ref": "#/$defs/tool" }, { "$ref": "#/$defs/code" }, { "$ref": "#/$defs/workflow" }] },
     "scalar": { "type": ["string", "number", "boolean", "null"] },
     "operand": {
       "type": "object", "additionalProperties": false, "minProperties": 1, "maxProperties": 1,

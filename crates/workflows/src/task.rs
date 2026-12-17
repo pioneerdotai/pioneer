@@ -208,7 +208,15 @@ pub async fn has_workflow_card(
     let Some(row) = store.workflow_record(&scope, id).await? else {
         return Ok(false);
     };
-    let run: crate::Run = serde_json::from_str(&row.body)?;
+    let tree: crate::Run = serde_json::from_str(&row.body)?;
+    let run = if let Some(child) = link["child"].as_str() {
+        let Some(run) = tree.batch.frames.get(child) else {
+            return Ok(false);
+        };
+        run
+    } else {
+        &tree
+    };
     Ok(
         task.created_by_thread_id.as_deref() == Some(run.origin.thread.as_str())
             && task.created_by_turn_id.as_deref() == run.origin.turn.as_deref()

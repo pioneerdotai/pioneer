@@ -42,9 +42,17 @@ A `tool` step may include `approval` with a required `question` and optional `de
 
 The Gateway uses the existing `DurableWait` policy. Committed changes to this run and confirmed heartbeats from any active Task execution can renew the tool attempt. Provider transport limits and Task execution policies still apply. After a disconnect, use the original `runId` to resume observation.
 
+## Collections and nested calls
+
+The [batch example](examples/batch.json) publishes a two-step child and a parent in one request. Get a complete create request from `workflow_catalog` with `{"kind":"example","query":"batch"}`. Both validation and publication accept `bundle: {root, workflows}`. Local keys resolve within that package. A saved `workflowId` can also be used directly with an optional revision from `kind=workflows`. Each revision stores its exact call targets. Edits to a child leave earlier parent revisions unchanged. Pass the parent’s `workflowId` and `expectedRevision` together to validate an edit. Saving an unchanged call preserves the prior pin. Set an explicit revision or update the local child in the bundle to retarget it. Compilation resolves the dependency graph iteratively and rejects cycles. Scoped head comparisons, all new revisions, the command receipt, grants and an optional first run share one transaction.
+
+A `foreach` accepts a JSON array. Its `step` can directly invoke an agent, tool, code, question or nested workflow. `opts.concurrency` defaults to 1. Each open item occupies one slot, including while waiting for input. Results join in input order and an empty array returns immediately. Child frames have independent checkpoints, dispatch nonces, attempts, deadlines and suspension IDs. Their flat table shares the parent's snapshot and sequence. A single version check covers each transition, so a racing pause or cancellation fences new dispatches. The same worker resumes the tree after restart.
+
+Inspect `calls` for progress and `workflow_run_get` with `view=steps` for `call.items`. Use an item's `childRunId` to read its steps, events or results. The root owns control commands and the combined questionnaire. A fork with the foreach step as `targetPath` and a zero-based `itemIndex` retains compatible successful siblings. The preview lists their producer IDs and the indexes to run again.
+
 ## Loops and retries
 
-A `loop` executes its `step` at least once. The body can be an agent, code, a tool or a question. After output validation the worker evaluates `predicate` using the body's output as `inputData`, the original input as `initData` and earlier results plus the current body in `stepResults`. A `dountil` exits on true and a `dowhile` exits on false. Otherwise the output becomes the next input. A following step reads the final value by the outer loop ID. Loops can also run in independent branches.
+A `loop` executes its `step` at least once. The body can be an agent, code, a tool, a question or a workflow. After output validation the worker evaluates `predicate` using the body's output as `inputData`, the original input as `initData` and earlier results plus the current body in `stepResults`. A `dountil` exits on true and a `dowhile` exits on false. Otherwise the output becomes the next input. A following step reads the final value by the outer loop ID. Loops can also run in independent branches.
 
 The [recheck example](examples/recheck.json) simulates a check with `count=0`. Set `passAt=1` or `2` for a passing result. With `passAt=4` the author's third-check condition ends the loop with `ready=false`. The workflow completed and the check still fails. The count belongs to this example. Each author supplies their own condition.
 
@@ -54,7 +62,7 @@ Run summaries expose `repetitions` and step views and events carry `repetition`.
 
 ## Execution
 
-The graph accepts ordered `input`, `agent`, `mapping`, `tool` and `code` steps, with `parallel`, `conditional` and `loop` blocks. A graph can consist entirely of mappings. The [two-block example](examples/product.json) compares three options, chooses one and runs two independent checks. The [backlog example](examples/branches.json) gives one branch the first issue and its sibling the original input. The [design example](examples/theme.json) reads both results by branch ID.
+The graph accepts ordered `input`, `agent`, `mapping`, `tool`, `code` and `workflow` steps, with `parallel`, `conditional`, `foreach` and `loop` blocks. A graph can consist entirely of mappings. The [two-block example](examples/product.json) compares three options, chooses one and runs two independent checks. The [backlog example](examples/branches.json) gives one branch the first issue and its sibling the original input. The [design example](examples/theme.json) reads both results by branch ID.
 
 Use JSON Schema for the workflow input and output. Agents can declare `inputSchema` and `outputSchema`. The default agent output is `{"text":"…"}`. The Task adapter accepts a plain prompt object or serializes the complete input. New Tasks wrap the result in `data.value` to keep Task metadata separate. The adapter includes a complete example response in the Task instructions when it can generate a sample that passes the step's schema. Otherwise it supplies the wrapper instructions and schema alone. The worker unwraps and validates the actual value. Existing launch tickets keep their original result contract.
 

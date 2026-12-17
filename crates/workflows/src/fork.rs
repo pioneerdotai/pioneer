@@ -13,7 +13,7 @@ struct ResultRef {
     executor: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Fork {
     source_run_id: String,
     source_revision: i64,
@@ -21,6 +21,8 @@ pub(super) struct Fork {
     source_card: Value,
     checkpoint_id: usize,
     target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    item_index: Option<usize>,
     values: BTreeMap<String, ResultRef>,
     overrides: Value,
 }
@@ -40,7 +42,7 @@ impl Fork {
         json!({"sourceRunId":self.source_run_id,"sourceRevision":self.source_revision,
             "sourceThreadId":self.source.thread,"sourceTurnId":self.source.turn,
             "sourceItemId":format!("workflow:{}",self.source_run_id),"sourceCard":self.source_card,
-            "checkpointId":self.checkpoint_id,"targetPath":self.target})
+            "checkpointId":self.checkpoint_id,"targetPath":self.target,"itemIndex":self.item_index})
     }
 
     fn remember(&mut self, source: &Run, id: &str) -> Result<()> {
@@ -278,6 +280,11 @@ fn compatible_step(old: &Step, new: &Step) -> bool {
         return false;
     }
     match (&old.op, &new.op) {
+        (Op::Workflow(a), Op::Workflow(b)) => a == b,
+        (Op::Foreach { body: a, .. }, Op::Foreach { body: b, .. }) => {
+            normalized(&a.doc.graph[0]) == normalized(&b.doc.graph[0])
+                && compatible_step(&a.steps[0], &b.steps[0])
+        }
         (Op::Tool(a), Op::Tool(b)) => a == b,
         (Op::Input(a), Op::Input(b)) => json!(a) == json!(b),
         (Op::Parallel(left), Op::Parallel(right)) => {
@@ -325,6 +332,82 @@ fn executor(ticket: &Value) -> Value {
         ticket.pointer("/params/agentSpec/model"),
         ticket.pointer("/params/launch/execution/reasoning")
     ])
+}
+
+// Store only executor identities, never a reusable ticket. A nested workflow
+// may have executed several models or images before its result was joined.
+#[derive(Clone, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) enum Executor {
+    Agent {
+        slot: Option<String>,
+        step: String,
+        fingerprint: String,
+    },
+    Image {
+        language: String,
+        image: String,
+    },
+}
+
+impl Run {
+    pub(super) fn item_executors(&self, root: &str) -> BTreeSet<Executor> {
+        let mut used = self
+            .batch
+            .executors
+            .values()
+            .flatten()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let slot = self
+            .batch
+            .address
+            .as_ref()
+            .filter(|a| a.workflow_id != root)
+            .map(|a| revision_key(&a.workflow_id, a.revision));
+        for launch in &self.launches {
+            if self.bindings.contains_key(&launch.step) {
+                used.insert(Executor::Agent {
+                    slot: slot.clone(),
+                    step: launch.step.clone(),
+                    fingerprint: digest(&executor(&launch.ticket)),
+                });
+            }
+        }
+        for p in self.executions.values().filter_map(|e| e.program.as_ref()) {
+            if let (Some(language), Some(image)) =
+                (p["language"].as_str(), p["runtimeImage"].as_str())
+            {
+                used.insert(Executor::Image {
+                    language: language.into(),
+                    image: image.into(),
+                });
+            }
+        }
+        used
+    }
+
+    fn matches_executor(&self, host: &dyn Host, used: &Executor) -> bool {
+        match used {
+            Executor::Image { language, image } => {
+                host.code_image(language).as_ref() == Some(image)
+            }
+            Executor::Agent {
+                slot,
+                step,
+                fingerprint,
+            } => {
+                let owner = match slot {
+                    Some(key) => self.batch.templates.get(key),
+                    None => Some(self),
+                };
+                owner.is_some_and(|r| {
+                    r.launches
+                        .iter()
+                        .any(|l| l.step == *step && digest(&executor(&l.ticket)) == *fingerprint)
+                })
+            }
+        }
+    }
 }
 
 fn inherit_leaf(fork: &mut Fork, source: &Run, s: &Step) -> Result<()> {
@@ -518,6 +601,12 @@ impl Run {
         for id in fork.values.keys() {
             self.executions
                 .insert(id.clone(), execution::Execution::inherited());
+            if let Some(used) = source.batch.executors.get(id) {
+                self.batch.executors.insert(id.clone(), used.clone());
+            }
+            if let Some(bindings) = source.batch.dependencies.get(id) {
+                self.batch.dependencies.insert(id.clone(), bindings.clone());
+            }
             if let Some(progress) = source.repetitions.get(id) {
                 self.repetitions.insert(id.clone(), progress.clone());
             }
@@ -609,15 +698,48 @@ impl Run {
                         json!({"stepPath":step.id,"loop":step.repeat,"retryConfig":step.retry}),
                     );
                 }
-                if step.approval.is_some() {
-                    approvals.push(&step.id);
+                if step.executable().approval.is_some() {
+                    approvals.push(step.id.clone());
                 }
-                match &step.op {
+                if let Op::Workflow(pin) = &step.executable().op {
+                    let mut todo = vec![pin.clone()];
+                    let mut visited = BTreeSet::new();
+                    while let Some(dep) = todo.pop() {
+                        let key = dep.slot();
+                        if !visited.insert(key.clone()) {
+                            continue;
+                        }
+                        let child = plan
+                            .children
+                            .get(&key)
+                            .context("missing pinned definition")?;
+                        todo.extend(child.pins.values().cloned());
+                        for sub in child.executables() {
+                            let path = format!("{}/{}/{}", step.id, dep.workflow_id, sub.id);
+                            if sub.approval.is_some() {
+                                approvals.push(path.clone());
+                            }
+                            let mut effect = json!({"stepPath":path, "workflowId":dep.workflow_id,"revision":dep.revision});
+                            match &sub.op {
+                                Op::Tool(t) => {
+                                    effect["toolId"] = json!(t.id);
+                                    effect["effect"] = json!(t.effect);
+                                }
+                                Op::Code { .. } | Op::Agent { .. } => {
+                                    effect["effect"] = json!(sub.kind())
+                                }
+                                _ => continue,
+                            }
+                            effects.push(effect);
+                        }
+                    }
+                }
+                match &step.executable().op {
                     Op::Tool(t) => {
                         effects.push(json!({"stepPath":step.id,"toolId":t.id,"effect":t.effect}))
                     }
-                    Op::Code { .. } | Op::Agent { .. } => {
-                        effects.push(json!({"stepPath":step.id,"effect":step.kind()}))
+                    Op::Code { .. } | Op::Agent { .. } | Op::Workflow(_) => {
+                        effects.push(json!({"stepPath":step.id,"effect":step.executable().kind()}))
                     }
                     _ => {}
                 }
@@ -650,9 +772,33 @@ impl Run {
         if !repetitions.is_empty() {
             preview["repetitions"] = Value::Array(repetitions);
         }
+        if let Some(index) = fork.item_index
+            && let Some(group) = self.batch.groups.get(&fork.target)
+        {
+            preview["itemIndex"] = json!(index);
+            preview["reusedItems"] = json!(
+                group
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, rid)| rid
+                        .as_ref()
+                        .map(|id| json!({"index":i,"childRunId":id})))
+                    .collect::<Vec<_>>()
+            );
+            preview["repeatedItems"] = json!(
+                group
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, rid)| rid.is_none().then_some(i))
+                    .collect::<Vec<_>>()
+            );
+        }
         let models = self
             .launches
             .iter()
+            .chain(self.batch.templates.values().flat_map(|r| &r.launches))
             .map(|l| executor(&l.ticket))
             .collect::<Vec<_>>();
         // An unrelated progress update of the source should not invalidate
@@ -662,6 +808,9 @@ impl Run {
             fork.source_run_id,
             fork.checkpoint_id,
             fork.target,
+            fork.item_index,
+            preview["reusedItems"],
+            preview["repeatedItems"],
             preview["effects"],
             preview["approvals"],
             preview["skippedSteps"],
@@ -723,6 +872,10 @@ impl WorkflowService {
             source: source.origin.clone(),
             checkpoint_id,
             target: target.into(),
+            item_index: args["itemIndex"]
+                .as_u64()
+                .map(usize::try_from)
+                .transpose()?,
             values: Default::default(),
             overrides: args["overrides"].clone(),
         };
@@ -765,18 +918,37 @@ impl WorkflowService {
             })?;
         fork.select(&source, old.as_ref().unwrap_or(&plan), &plan, &input)?;
 
-        let tools = if plan.leaves().any(|s| matches!(s.op, Op::Tool(_))) {
+        let tools = if plan
+            .executables()
+            .chain(plan.children.values().flat_map(Plan::executables))
+            .any(|s| matches!(s.op, Op::Tool(_)))
+        {
             self.host.catalog(&self.origin).await?
         } else {
             vec![]
         };
+        for dep in plan.children.values() {
+            for s in dep.executables() {
+                if let Op::Tool(t) = &s.op
+                    && !tools.contains(t)
+                {
+                    return Err(Issue::new(
+                        "tool_changed",
+                        &s.path,
+                        "A tool required by the nested workflow has changed.",
+                    )
+                    .step(&s.id)
+                    .into());
+                }
+            }
+        }
         let mut artifacts = BTreeSet::new();
         artifact_refs(&input, &mut artifacts);
         artifact_refs(&args["overrides"], &mut artifacts);
         let mut checked = BTreeSet::new();
         for (i, stage) in plan.steps.iter().enumerate() {
             for leaf in members(stage) {
-                if let Op::Tool(spec) = &leaf.op
+                if let Op::Tool(spec) = &leaf.executable().op
                     && !tools.contains(spec)
                 {
                     return Err(incompatible(
@@ -890,10 +1062,119 @@ impl WorkflowService {
                 .into());
             }
         }
+        for (i, stage) in plan.steps.iter().enumerate() {
+            for leaf in members(stage).iter().filter(|s| fork.inherits(&s.id)) {
+                if source
+                    .batch
+                    .executors
+                    .get(&leaf.id)
+                    .into_iter()
+                    .flatten()
+                    .any(|e| !run.matches_executor(&*self.host, e))
+                {
+                    return Err(incompatible(
+                        "checkpoint_incompatible",
+                        "A nested executor changed. Restart at this step.",
+                        &stage.id,
+                        i,
+                    )
+                    .step(&leaf.id)
+                    .into());
+                }
+            }
+        }
+        let needed = plan.invoked_slots(Some(fork));
+        run.batch.templates.retain(|key, _| needed.contains(key));
         // Keep only the executor fingerprint for inherited actions. A
         // reference can never be used as a new Task launch or dispatch.
-        run.launches.retain(|launch| !fork.inherits(&launch.step));
+        run.launches.retain(|launch| {
+            !fork.inherits(&launch.step)
+                && !plan
+                    .leaves()
+                    .any(|s| s.executable().id == launch.step && fork.inherits(&s.id))
+        });
         run.restore_prefix(&source, &plan)?;
+        if let Some(index) = run.fork.as_ref().and_then(|f| f.item_index) {
+            let stage = &plan.steps[checkpoint_id];
+            let bad = || {
+                incompatible(
+                    "checkpoint_incompatible",
+                    "Select an existing foreach item with the same input and pinned body.",
+                    target,
+                    checkpoint_id,
+                )
+            };
+            let step = members(stage)
+                .iter()
+                .find(|s| s.id == target)
+                .ok_or_else(bad)?;
+            let Op::Foreach { concurrency, .. } = &step.op else {
+                return Err(bad().into());
+            };
+            let prev = old
+                .as_ref()
+                .unwrap_or(&plan)
+                .steps
+                .get(checkpoint_id)
+                .and_then(|s| members(s).iter().find(|c| c.id == target))
+                .ok_or_else(bad)?;
+            let prior = source
+                .batch
+                .groups
+                .get(target)
+                .filter(|g| g.each)
+                .ok_or_else(bad)?;
+            let values = run.step_argument(step).as_array().ok_or_else(bad)?;
+            ensure!(
+                index < values.len()
+                    && prior.items.len() == values.len()
+                    && compatible_step(prev, step),
+                bad()
+            );
+            let mut items = vec![None; values.len()];
+            let mut inherited_frames = BTreeMap::new();
+            for (i, rid) in prior.items.iter().enumerate() {
+                let Some(rid) = rid else { continue };
+                let child = source.batch.frames.get(rid).ok_or_else(bad)?;
+                if i == index || child.status != Status::Succeeded {
+                    continue;
+                }
+                ensure!(child.input == values[i], bad());
+                let used = child.item_executors(wf);
+                ensure!(
+                    used.iter().all(|e| run.matches_executor(&*self.host, e)),
+                    bad()
+                );
+                self.authorize_result(child, None).await?;
+                let mut refs = BTreeSet::new();
+                artifact_refs(child.outputs.last().ok_or_else(bad)?, &mut refs);
+                for (id, version) in refs {
+                    self.host.verify_artifact(&self.origin, id, version).await?;
+                }
+                // Keep the original childRunId as the immutable producer link.
+                // No source launch ticket or authority is reused in this run.
+                let mut inherited = child.clone();
+                inherited.authority = Value::Null;
+                inherited.launches.clear();
+                if !used.is_empty() {
+                    inherited.batch.executors.insert(target.to_owned(), used);
+                }
+                inherited
+                    .batch
+                    .address
+                    .as_mut()
+                    .ok_or_else(bad)?
+                    .inherited_from = Some(source_id.to_owned());
+                inherited_frames.insert(rid.clone(), inherited);
+                items[i] = Some(rid.clone());
+            }
+            run.batch.frames.extend(inherited_frames);
+            run.start_step(target);
+            run.status = Status::Running;
+            run.batch
+                .groups
+                .insert(target.into(), batch::Group::new(step, *concurrency, items));
+        }
         let mut preview = run.preview(&plan)?;
         preview["workflowId"] = json!(wf);
         if let Some(expected) = args.get("previewHash") {

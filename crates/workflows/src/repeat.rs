@@ -91,6 +91,7 @@ impl Run {
             .into_iter()
             .flat_map(|p| p.previous.iter().map(|t| &t.binding))
             .chain(self.bindings.get(id))
+            .chain(self.batch.dependencies.get(id).into_iter().flatten())
     }
 
     pub(super) fn previous_task(&self, id: &str, nonce: &str, task: &str) -> bool {

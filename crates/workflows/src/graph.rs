@@ -99,6 +99,13 @@ enum Node {
         local: Option<Value>,
         launch: Option<Value>,
     },
+    Workflow {
+        #[serde(rename = "workflowId")]
+        workflow: String,
+        revision: Option<i64>,
+        #[serde(rename = "inputMapping")]
+        local: Option<Value>,
+    },
     Mapping {
         #[serde(rename = "mapConfig")]
         fields: Option<BTreeMap<String, Source>>,
@@ -187,6 +194,11 @@ enum Expr {
 pub struct Mapping(Vec<(Option<String>, Expr)>);
 #[derive(Debug)]
 pub enum Op {
+    Workflow(crate::bundle::Pin),
+    Foreach {
+        body: Box<Plan>,
+        concurrency: u64,
+    },
     Map(Mapping),
     Agent {
         agent: String,
@@ -221,6 +233,9 @@ pub struct Plan {
     pub doc: Definition,
     pub steps: Vec<Step>,
     pub tools: Vec<ProgramTool>,
+    pub pins: crate::bundle::Pins,
+    // Flat registry of immutable dependencies, populated only on the root.
+    pub children: BTreeMap<String, Plan>,
     connections: Vec<Value>,
 }
 fn source(id: Option<&str>, path: &Value, via: &str) -> Value {
@@ -233,6 +248,7 @@ struct Location {
 }
 #[derive(Default)]
 struct Compiler {
+    pins: crate::bundle::Pins,
     retry: RetryConfig,
     variant: Option<(Schema, String)>,
     tools: Vec<ProgramTool>,
@@ -393,10 +409,12 @@ impl Compiler {
                     | "tool"
                     | "code"
                     | "loop"
+                    | "foreach"
+                    | "workflow"
             ) && expected.is_none_or(|x| x == ty
-                || (x == "branch" && ty == "loop")
+                || (x == "branch" && matches!(ty, "loop" | "foreach"))
                 || (matches!(x, "branch" | "body")
-                    && matches!(ty, "input" | "tool" | "code" | "agent"))),
+                    && matches!(ty, "input" | "tool" | "code" | "agent" | "workflow"))),
             Issue::new(
                 "unsupported_feature",
                 format!("{path}.type"),
@@ -427,6 +445,80 @@ impl Compiler {
         if let Some(count) = raw.get("retries") {
             ensure!(matches!(ty, "agent" | "code" | "tool" | "loop"), bad());
             retry.attempts = Some(count.as_u64().ok_or_else(bad)?);
+        }
+        if ty == "foreach" {
+            ensure!(
+                raw.as_object().is_some_and(|o| o.keys().all(|k| matches!(
+                    k.as_str(),
+                    "id" | "type" | "description" | "step" | "opts"
+                ))),
+                bad()
+            );
+            if let Some(opts) = raw.get("opts") {
+                ensure!(
+                    opts.as_object()
+                        .is_some_and(|o| o.keys().all(|k| k == "concurrency")),
+                    bad()
+                );
+            }
+            let concurrency = match raw["opts"].get("concurrency") {
+                None => 1,
+                Some(v) => v.as_u64().filter(|n| *n > 0).ok_or_else(|| {
+                    Issue::new(
+                        "invalid-concurrency",
+                        format!("{path}.opts.concurrency"),
+                        "Supply a positive integer.",
+                    )
+                    .step(&id)
+                })?,
+            };
+            compatible(&json!({"type":"array"}), input.shape, &path, Some(&id))?;
+            let item = input.shape.get("items").cloned().unwrap_or(json!(true));
+            let argument = Input {
+                shape: &item,
+                initial: &item,
+                previous: None,
+                index: 0,
+            };
+            let (step, output) = self.step(
+                &mut raw["step"],
+                format!("{path}.step"),
+                &argument,
+                Some("body"),
+            )?;
+            self.connections.push(json!({"target":{"stepId":step.id,"path":""},"kind":"foreach","sources":[source(input.previous,&json!(""),"inputData")]}));
+            self.connections.push(json!({"target":{"stepId":id,"path":""},"kind":"collect","sources":[source(Some(&step.id),&json!(""),"step")]}));
+            let shape = json!({"type":"array","items":output});
+            // Inline items use the same execution path as a one-step definition.
+            // The executable checks its own schema, including local $refs.
+            let body = Box::new(Plan {
+                doc: Definition {
+                    id: step.id.clone(),
+                    description: None,
+                    input_schema: Schema(json!(true)),
+                    output_schema: Schema(json!(true)),
+                    retry_config: None,
+                    graph: vec![raw["step"].clone()],
+                },
+                steps: vec![step],
+                connections: vec![],
+                tools: vec![],
+                pins: Default::default(),
+                children: Default::default(),
+            });
+            return Ok((
+                Step {
+                    id,
+                    path,
+                    op: Op::Foreach { body, concurrency },
+                    local: None,
+                    approval: None,
+                    predicates: None,
+                    repeat: None,
+                    retry: Default::default(),
+                },
+                shape,
+            ));
         }
         if ty == "loop" {
             ensure!(
@@ -491,7 +583,8 @@ impl Compiler {
         let mut local = None;
         let mut predicates = None;
         let mut incoming = input.shape.clone();
-        if let Node::Tool { local: Some(_), .. }
+        if let Node::Workflow { local: Some(_), .. }
+        | Node::Tool { local: Some(_), .. }
         | Node::Code { local: Some(_), .. }
         | Node::Agent { local: Some(_), .. } = &node
         {
@@ -514,6 +607,30 @@ impl Compiler {
         };
         let mut approval = None;
         let (op, shape) = match node {
+            Node::Workflow {
+                workflow, revision, ..
+            } => {
+                let pin = self
+                    .pins
+                    .get(&id)
+                    .filter(|p| {
+                        (p.key == workflow || p.workflow_id == workflow)
+                            && revision.is_none_or(|n| n == p.revision)
+                    })
+                    .ok_or_else(|| {
+                        Issue::new(
+                            "missing-workflow",
+                            format!("{path}.workflowId"),
+                            "Use a bundle key or a saved workflow ID and revision.",
+                        )
+                        .step(&id)
+                    })?
+                    .clone();
+                check(&pin.input)?;
+                self.connections.push(json!({"target":{"stepId":id,"path":""},"kind":"workflow","sources":[source(previous,&json!(""),"inputData")]}));
+                let shape = pin.output.0.clone();
+                (Op::Workflow(pin), shape)
+            }
             Node::Mapping {
                 fields,
                 source: root,
@@ -769,7 +886,15 @@ impl Plan {
     pub fn parse(raw: Value) -> Result<Self> {
         Self::compile(raw, vec![])
     }
+    #[cfg(test)]
     pub fn compile(raw: Value, tools: Vec<ProgramTool>) -> Result<Self> {
+        Self::compile_pinned(raw, tools, Default::default())
+    }
+    pub fn compile_pinned(
+        raw: Value,
+        tools: Vec<ProgramTool>,
+        pins: crate::bundle::Pins,
+    ) -> Result<Self> {
         let invalid = || {
             Issue::new(
                 "invalid_definition",
@@ -790,6 +915,7 @@ impl Plan {
         doc.input_schema.validate("inputSchema")?;
         doc.output_schema.validate("outputSchema")?;
         let mut compiler = Compiler {
+            pins,
             retry: doc.retry_config.unwrap_or_default(),
             variant: Some((
                 doc.output_schema.clone(),
@@ -837,22 +963,32 @@ impl Plan {
             steps,
             connections: compiler.connections,
             tools: compiler.tools,
+            pins: compiler.pins,
+            children: Default::default(),
         })
     }
     pub fn agents(&self) -> impl Iterator<Item = &Step> {
-        self.leaves().filter(|s| matches!(s.op, Op::Agent { .. }))
+        self.executables()
+            .filter(|s| matches!(s.op, Op::Agent { .. }))
+    }
+    pub fn executables(&self) -> impl Iterator<Item = &Step> {
+        self.leaves().map(Step::executable)
     }
     pub fn leaves(&self) -> impl Iterator<Item = &Step> {
         self.steps.iter().flat_map(|step| match &step.op {
             Op::Parallel(children) => children.as_slice(),
-            Op::Input(_) | Op::Agent { .. } | Op::Code { .. } | Op::Tool(_) => {
-                std::slice::from_ref(step)
-            }
+            Op::Workflow(_)
+            | Op::Foreach { .. }
+            | Op::Input(_)
+            | Op::Agent { .. }
+            | Op::Code { .. }
+            | Op::Tool(_) => std::slice::from_ref(step),
             Op::Map(_) => &[],
         })
     }
     pub fn resource_issues(&self, host: &dyn crate::Host) -> Vec<Issue> {
-        self.leaves()
+        self.executables()
+            .chain(self.children.values().flat_map(Plan::executables))
             .filter_map(|s| match &s.op {
                 Op::Code { .. } if !host.code_available() => Some(
                     Issue::new("code-unavailable", &s.path, crate::program::UNAVAILABLE)
@@ -878,6 +1014,12 @@ impl Plan {
     }
     pub fn agent_count(&self) -> usize {
         self.agents().count()
+            + self
+                .invoked_slots(None)
+                .iter()
+                .filter_map(|key| self.children.get(key))
+                .map(|dep| dep.agents().count())
+                .sum::<usize>()
     }
     pub fn summary(&self) -> Value {
         let mut blocks = Vec::new();
@@ -898,8 +1040,9 @@ impl Plan {
         }
         let agents = self.agent_count();
         let dependencies = self
-            .leaves()
+            .executables()
             .filter_map(|s| match &s.op {
+                Op::Workflow(pin)=>Some(json!({"stepId":s.id,"workflowId":pin.workflow_id,"revision":pin.revision,"effect":"workflow"})),
                 Op::Input(p)=>Some(json!({"stepId":s.id,"effect":"input","resumeSchema":p.schema})),
                 Op::Tool(spec)=>Some(json!({"stepId":s.id,"requiresApproval":s.approval.is_some(),"toolId":spec.id,"version":spec.version,"effect":spec.effect})),
                 Op::Code{language,..}=>Some(json!({"stepId":s.id,"runtime":"microsandbox","language":language})),
@@ -911,10 +1054,11 @@ impl Plan {
             .collect::<Vec<_>>();
         json!({
             "steps":self.steps.iter().map(|s|&s.id).collect::<Vec<_>>(),
+            "foreach":self.leaves().filter_map(|s| match &s.op{Op::Foreach{body,concurrency}=>Some(json!({"id":s.id,"bodyId":body.steps[0].id,"bodyType":body.steps[0].kind(),"concurrency":concurrency})),_=>None}).collect::<Vec<_>>(),
             "parallel":blocks, "branches":branches,
             "loops": self.leaves().filter_map(|s| s.repeat.as_ref().map(|r|json!({"id":s.id,"bodyType":s.kind(),"loop":r}))).collect::<Vec<_>>(),
             "retryPolicies": self.leaves().filter(|s|s.retry.attempts.is_some() && !matches!(s.op,Op::Input(_))).map(|s|json!({"stepId":s.id,"retryConfig":s.retry})).collect::<Vec<_>>(),
-            "nodes":self.steps.len()+branches+self.leaves().filter(|s|s.local.is_some() || s.repeat.is_some()).count(),
+            "nodes":self.steps.len()+branches+self.leaves().filter(|s|s.local.is_some() || s.repeat.is_some() || matches!(s.op, Op::Foreach{..})).count(),
             "requires":if agents>0{vec!["task_create","task_schedule_manage"]}else{vec![]},
             "agents":agents, "connections":self.connections, "dependencies":dependencies
         })
@@ -1028,7 +1172,12 @@ impl Plan {
         for step in &self.steps {
             match &step.op {
                 Op::Map(map) => outputs.push(evaluate(step, map, input, &outputs, None)?),
-                Op::Input(_) | Op::Code { .. } | Op::Tool(_) | Op::Agent { .. } => {
+                Op::Workflow(_)
+                | Op::Foreach { .. }
+                | Op::Input(_)
+                | Op::Code { .. }
+                | Op::Tool(_)
+                | Op::Agent { .. } => {
                     return step.check_input(input, &outputs, None, None);
                 }
                 Op::Parallel(branches) => {
@@ -1064,6 +1213,12 @@ pub fn evaluate(
     })
 }
 impl Step {
+    pub fn executable(&self) -> &Step {
+        match &self.op {
+            Op::Foreach { body, .. } => &body.steps[0],
+            _ => self,
+        }
+    }
     pub fn check_input(
         &self,
         initial: &Value,
@@ -1082,6 +1237,13 @@ impl Step {
             .or(common)
             .or_else(|| outputs.last())
             .unwrap_or(initial);
+        if let Op::Foreach { body, .. } = &self.op
+            && let Some(items) = value.as_array()
+        {
+            for item in items {
+                body.steps[0].check_input(item, &[], None, None)?;
+            }
+        }
         if let Some(schema) = self.input_schema() {
             schema.check(value).map_err(|_| {
                 Issue::new(
@@ -1097,6 +1259,8 @@ impl Step {
 
     pub fn input_schema(&self) -> Option<Schema> {
         match &self.op {
+            Op::Workflow(pin) => Some(pin.input.clone()),
+            Op::Foreach { .. } => Some(Schema(json!({"type":"array"}))),
             Op::Code { input, .. } => Some(input.clone()),
             Op::Tool(t) => Some(Schema(t.input_schema.clone())),
             Op::Agent { input, .. } => input.clone(),
@@ -1105,6 +1269,8 @@ impl Step {
     }
     pub fn kind(&self) -> &'static str {
         match &self.op {
+            Op::Workflow(_) => "workflow",
+            Op::Foreach { .. } => "foreach",
             Op::Input(_) => "input",
             Op::Map(_) => "mapping",
             Op::Agent { .. } => "agent",

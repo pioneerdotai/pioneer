@@ -34,6 +34,14 @@ Use `system:pioneer/secrets` in native API and `pioneer-system-secrets` in CLI o
 
 Choose `conditional` for independently evaluated branches. Every matching branch runs. The join returns values keyed by branch ID, or an empty object when none match. Use a code step to handle missing keys explicitly before a required mapping.
 
+## Process a list or call a saved workflow
+
+Use `foreach` to run one step per array item. Supply an `agent`, `tool`, `code`, `input` or `workflow` directly in `step`. Set `opts.concurrency` to the desired number of simultaneous items. The default is one. The result array follows input order, including when questions are answered out of order. An empty list returns an empty list.
+
+For a multi-step branch or loop body, use a `workflow` step. Retrieve accessible IDs and revisions with `workflow_catalog` and `kind=workflows`. To publish related definitions together, provide a `bundle` with `root` and `workflows`. Use the local definition keys as `workflowId` in the package. The service pins each call to a saved ID and revision. See the [batch example](references/tool-schemas.md#collections-and-nested-workflows) or request `kind=example` with `query=batch`.
+
+Use the root run for waiting, answering, pausing and cancelling. Inspect `workflow_run_get` with `view=steps` and follow `call.items[].childRunId` with `workflow_run_get` or `workflow_run_result`. To continue one item, preview a fork at the foreach step with its zero-based `itemIndex`. Review `reusedItems` and `repeatedItems` before continuing.
+
 ## Repeat a check
 
 Use a `loop` with one `step` and an explicit `predicate`. Both modes run the body first. Choose `dountil` to stop when the predicate is true or `dowhile` to continue while it is true. The body output is the next input. Preserve the instructions and any artifact references needed on the next pass. See [Loops and retries](references/tool-schemas.md#loops-and-retries) and the `recheck` catalog example.
@@ -54,7 +62,7 @@ Each agent step starts without the parent conversation, its summary or its attac
 
 1. For an existing process, use `workflow_get` or find it with `workflow_list`. To locate runs, pass `workflowId` to `workflow_list`. Reuse the requested definition when only the input changes.
 2. For new work, consult `workflow_catalog` for step types, example specializations and schemas. Use `kind=example` for a complete request and `kind=schema` for the definition schema. Read [Tool contracts](references/tool-schemas.md) when constructing mappings or editing a graph.
-3. Submit one complete JSON definition. Use `workflow_validate` to check a draft and its optional input without saving or starting anything. Resolve issues at the reported field paths.
+3. Submit a complete JSON definition or bundle. Use `workflow_validate` to check a draft and its optional input without saving or starting anything. Resolve issues at the reported field paths.
 4. When the user asks to create a workflow, use `workflow_create` with a fresh `requestId`. Identical definitions, including their `definition.id` and title, can be saved independently. Include `start.inputData` to save and start together, or omit `start` to save only. When the user asks to run a saved workflow again, call `workflow_run` with its `workflowId`, revision and input.
 5. For an edit, read the current definition, preserve unchanged fields and step IDs, then publish the complete document with `workflow_update` and `expectedRevision`. Existing runs keep their original revisions.
 

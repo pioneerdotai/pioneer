@@ -81,7 +81,10 @@ impl Plan {
     pub(super) async fn preflight(&self, host: &dyn Host, origin: &Origin) -> Result<Value> {
         let mut uses = BTreeMap::<String, Vec<Value>>::new();
         let mut dynamic = vec![];
-        for step in self.leaves() {
+        for step in self
+            .executables()
+            .chain(self.children.values().flat_map(Plan::executables))
+        {
             let Op::Code {
                 language,
                 source,

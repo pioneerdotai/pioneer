@@ -158,6 +158,7 @@ impl Run {
     }
     pub(super) fn event(&mut self, sequence: i64) -> Value {
         let changed = self.changed_step.take();
+        let frame = self.batch.changed.take();
         if let Some(id) = &changed
             && !self.pending_next(id)
             && let Some(exec) = self.executions.get_mut(id)
@@ -184,6 +185,14 @@ impl Run {
             && let Some(fork) = &self.fork
         {
             event["fork"] = fork.summary();
+        }
+        if let Some(rid) = frame
+            && let Some(child) = self.batch.frames.get_mut(&rid)
+        {
+            let mut nested = child.event(sequence);
+            nested["childRunId"] = json!(rid);
+            nested["address"] = json!(child.batch.address);
+            event["child"] = nested;
         }
         event
     }

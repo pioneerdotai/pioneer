@@ -24,6 +24,31 @@ use serde_json::Value as JsonValue;
 use std::hash::Hash;
 use std::hash::Hasher;
 
+fn workflow_call(item: &JsonValue) -> Option<String> {
+    let mut parts = vec![item["stepId"].as_str()?.to_string()];
+    if item["type"] == "foreach" {
+        let done = item["completed"].as_u64()?;
+        let total = item["total"].as_u64()?;
+        let n = item["concurrency"].as_u64()?;
+        parts.push(t!("timeline.workflow.items", done = done, total = total).to_string());
+        parts.push(t!("timeline.workflow.concurrency", n = n).to_string());
+        let items = item["failedIndices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i.as_u64().map(|n| format!("#{}", n + 1)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !items.is_empty() {
+            parts.push(t!("timeline.workflow.failed_items", items = items).to_string());
+        }
+    }
+    if let Some(n) = item["revision"].as_u64() {
+        parts.push(format!("v{n}"));
+    }
+    (parts.len() > 1).then(|| parts.join(" · "))
+}
+
 fn workflow_progress(item: &JsonValue) -> Option<String> {
     let mut parts = vec![item["stepId"].as_str()?.to_owned()];
     if let Some(n) = item["iteration"].as_u64() {
@@ -336,6 +361,21 @@ impl RowPresentation {
                                 .overflow_hidden()
                                 .text_ellipsis()
                                 .child(meta),
+                        )
+                        .children(
+                            details["calls"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|item| {
+                                    let text = workflow_call(item)?;
+                                    let color = if item["failed"].as_u64().unwrap_or_default() > 0 {
+                                        cx.theme().danger
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    };
+                                    Some(div().text_xs().text_color(color).child(text))
+                                }),
                         )
                         .children(
                             details["repetitions"]

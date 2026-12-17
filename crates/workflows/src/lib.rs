@@ -1,5 +1,7 @@
 //! Headless Workflows. The Gateway supplies authenticated ports; this crate
 //! owns the graph, command protocol, run lifecycle and recovery.
+mod batch;
+mod bundle;
 mod contract;
 mod execution;
 mod fork;
@@ -206,19 +208,21 @@ impl Status {
         )
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Launch {
     step: String,
     nonce: String,
     ticket: Value,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Branch {
     id: String,
     mapping: Option<String>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Run {
+    #[serde(default, skip_serializing_if = "batch::State::empty")]
+    batch: batch::State,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     repetitions: BTreeMap<String, repeat::Progress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -310,9 +314,19 @@ impl Run {
             .map(|(id, _)| id)
             .chain(self.programs.iter().map(String::as_str))
             .chain(self.dispatch_id())
+            .chain(
+                self.batch
+                    .groups
+                    .iter()
+                    .filter(|(_, g)| !g.joined)
+                    .map(|(id, _)| id.as_str()),
+            )
             .collect()
     }
     fn accepted(&self) -> bool {
+        self.batch.in_flight() || self.locally_accepted()
+    }
+    fn locally_accepted(&self) -> bool {
         !self.programs.is_empty() || self.dispatching || self.open_bindings().next().is_some()
     }
     fn result(&self, id: &str) -> Result<Option<&Value>> {
@@ -361,19 +375,27 @@ impl Run {
         }
         if !actions.contains(&"resume")
             && self.can_answer()
-            && self.waits.iter().any(|w| w.pending() && !w.approval())
+            && self
+                .all_runs()
+                .any(|r| r.waits.iter().any(|w| w.pending() && !w.approval()))
         {
             actions.push("resume");
         }
         let mut work = self
             .launches
             .iter()
+            .filter(|t| self.kinds.is_empty() || self.kinds.contains_key(&t.step))
             .map(|t| t.step.as_str())
             .collect::<BTreeSet<_>>();
         work.extend(
             self.kinds
                 .iter()
-                .filter(|(_, kind)| matches!(kind.as_str(), "agent" | "input" | "code" | "tool"))
+                .filter(|(_, kind)| {
+                    matches!(
+                        kind.as_str(),
+                        "agent" | "input" | "code" | "tool" | "workflow" | "foreach"
+                    )
+                })
                 .map(|(id, _)| id.as_str()),
         );
         let completed = work
@@ -403,6 +425,7 @@ impl Run {
                "parallel":self.block_view(),"activeStepIds":self.active_ids(),
                "error":self.error,"cancelRequested":self.cancel_requested || self.status==Cancelling || self.reconcile_to==Some(Cancelling),
                "availableActions":actions});
+        self.batch.project(&mut view, &self.batch);
         if !self.repetitions.is_empty() {
             view["repetitions"] =
                 Value::Array(self.repetitions.iter().map(|(id, p)| p.view(id)).collect());
@@ -465,8 +488,8 @@ impl Run {
         wf: &str,
         sequence: i64,
     ) -> Result<(Record, Record)> {
+        self.settle_forms(sequence);
         self.stop_repetitions();
-        self.close_inactive_forms();
         let event = record(
             scope,
             "event",
@@ -485,6 +508,7 @@ impl Run {
                 sequence,
                 self.stored_body()?,
                 self.status.active()
+                    || self.batch.blocked && !self.status.terminal()
                     || self.next_expiry().is_some()
                     || self.reconcile_to.is_some()
                     || (!self.blocked_bindings.is_empty() && self.accepted()),
@@ -565,6 +589,28 @@ impl Plan {
             .await
     }
 
+    // The publication can include independently reusable definitions. Prepare
+    // only definitions reachable from this run, once per immutable revision.
+    fn invoked_slots(&self, fork: Option<&fork::Fork>) -> BTreeSet<String> {
+        let mut todo = self
+            .leaves()
+            .filter(|s| !fork.is_some_and(|f| f.inherits(&s.id)))
+            .filter_map(|s| match &s.executable().op {
+                Op::Workflow(pin) => Some(pin.slot()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut slots = BTreeSet::new();
+        while let Some(slot) = todo.pop() {
+            if slots.insert(slot.clone())
+                && let Some(dep) = self.children.get(&slot)
+            {
+                todo.extend(dep.pins.values().map(bundle::Pin::slot));
+            }
+        }
+        slots
+    }
+
     // Forks validate the restored boundary and the actual target input before
     // admission. Never schedule a Task grant for a result being inherited.
     async fn prepare_run(
@@ -577,8 +623,49 @@ impl Plan {
         actions: &mut Vec<pioneer_crud::AgentCommitInput>,
         fork: Option<fork::Fork>,
     ) -> Result<Run> {
+        let mut run = self
+            .prepare_local(host, origin, revision, title, input, actions, fork)
+            .await?;
+        let needed = self.invoked_slots(run.fork.as_ref());
+        for key in self.invoked_slots(None) {
+            let dep = self
+                .children
+                .get(&key)
+                .ok_or_else(|| anyhow::anyhow!("missing pinned definition"))?;
+            let rev = key.rsplit_once('_').expect("revision slot").1.parse()?;
+            let title = dep
+                .doc
+                .description
+                .clone()
+                .unwrap_or_else(|| dep.doc.id.clone());
+            // Resolve inherited executors for compatibility checks only.
+            let mut grants = Vec::new();
+            let template = dep
+                .prepare_local(host, origin, rev, title, Value::Null, &mut grants, None)
+                .await?;
+            if needed.contains(&key) {
+                actions.extend(grants);
+            }
+            if needed.contains(&key) && run.authority.is_null() {
+                run.authority = template.authority.clone();
+            }
+            run.batch.templates.insert(key, template);
+        }
+        Ok(run)
+    }
+    async fn prepare_local(
+        &self,
+        host: &dyn Host,
+        origin: &Origin,
+        revision: i64,
+        title: String,
+        input: Value,
+        actions: &mut Vec<pioneer_crud::AgentCommitInput>,
+        fork: Option<fork::Fork>,
+    ) -> Result<Run> {
         let mut launches = vec![];
-        for step in self.agents() {
+        for outer in self.leaves() {
+            let step = outer.executable();
             if let Op::Agent {
                 agent,
                 schema,
@@ -608,7 +695,7 @@ impl Plan {
                         error
                     })?;
                 if let Some(action) = action
-                    && !fork.as_ref().is_some_and(|f| f.inherits(&step.id))
+                    && !fork.as_ref().is_some_and(|f| f.inherits(&outer.id))
                 {
                     actions.push(action)
                 }
@@ -619,6 +706,26 @@ impl Plan {
                 });
             }
         }
+        let authority = if self
+            .executables()
+            .any(|s| matches!(s.op, Op::Input(_) | Op::Tool(_) | Op::Code { .. }))
+        {
+            host.program_authority(origin).await?
+        } else {
+            Value::Null
+        };
+        Ok(self.new_run(origin, revision, title, input, launches, authority, fork))
+    }
+    fn new_run(
+        &self,
+        origin: &Origin,
+        revision: i64,
+        title: String,
+        input: Value,
+        launches: Vec<Launch>,
+        authority: Value,
+        fork: Option<fork::Fork>,
+    ) -> Run {
         let blocks = self
             .steps
             .iter()
@@ -636,15 +743,8 @@ impl Plan {
                 _ => None,
             })
             .collect();
-        let authority = if self
-            .leaves()
-            .any(|s| matches!(s.op, Op::Input(_) | Op::Tool(_) | Op::Code { .. }))
-        {
-            host.program_authority(origin).await?
-        } else {
-            Value::Null
-        };
-        Ok(Run {
+        Run {
+            batch: Default::default(),
             repetitions: Default::default(),
             fork,
             waits: vec![],
@@ -690,7 +790,7 @@ impl Plan {
             executions: Default::default(),
             changed_step: None,
             published: None,
-        })
+        }
     }
 }
 

@@ -123,7 +123,7 @@ impl Worker {
             }
             *deadline = Some(deadline.map_or(at, |t| t.min(at)));
         }
-        if let Some(at) = run.retry_deadline()
+        if let Some(at) = run.all_runs().filter_map(Run::retry_deadline).min()
             && at > execution::now_ms()
         {
             *deadline = Some(deadline.map_or(at, |t| t.min(at)));
@@ -185,7 +185,7 @@ impl Worker {
             if !retry_card {
                 run.published = Some(run.view(&row));
             }
-            self.advance(&scope, &row, &mut run, &plan).await?;
+            self.advance_tree(&scope, &row, &mut run, &plan).await?;
         }
         ensure!(!retry_card, "card publication pending");
         Ok(())
@@ -292,10 +292,140 @@ pub(crate) async fn observe(
     Ok(Finished(status, data))
 }
 
+use batch::Tick;
 use graph::Step;
 
 impl Worker {
-    async fn advance(&self, scope: &Scope, row: &Record, run: &mut Run, plan: &Plan) -> Result<()> {
+    async fn save_tick(&self, scope: &Scope, tick: &mut Tick<'_>, run: &mut Run) -> Result<bool> {
+        let (next, event) = tick.snapshot(scope, run)?;
+        self.store
+            .workflow_commit(scope, None, vec![(next, Some(tick.version)), (event, None)])
+            .await
+    }
+
+    async fn advance_tree(
+        &self,
+        scope: &Scope,
+        row: &Record,
+        root: &mut Run,
+        plan: &Plan,
+    ) -> Result<()> {
+        if root.batch.blocked && root.blocked_child().is_none() && !root.cancel_requested {
+            root.batch.blocked = false;
+            root.status = Status::Running;
+            root.error = root.first_failure().map(|(_, code)| code.to_owned());
+            self.save(scope, row, root).await?;
+            return Ok(());
+        }
+        // Give every active item a turn. A pending effect never monopolizes
+        // the worker. Only a committed transition requests another pass.
+        let mut ids = root
+            .batch
+            .frames
+            .iter()
+            .filter(|(_, r)| r.status.active() || r.status == Status::Blocked)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        ids.insert(0, String::new());
+        if let Some(last) = &root.batch.cursor {
+            let n = ids.partition_point(|key| key <= last);
+            ids.rotate_left(n);
+        }
+        for id in ids {
+            if id.is_empty() {
+                if root.batch.blocked && !root.cancel_requested && !root.locally_accepted() {
+                    continue;
+                }
+                let mut tick = Tick {
+                    base: row,
+                    local: None,
+                    root: None,
+                    written: false,
+                    plan,
+                };
+                self.advance(scope, &mut tick, root, plan).await?;
+                if tick.written {
+                    return Ok(());
+                }
+            } else {
+                let mut child = root.batch.frames[&id].clone();
+                let addr = child
+                    .batch
+                    .address
+                    .as_ref()
+                    .context("missing call address")?;
+                let local = record(
+                    scope,
+                    "run",
+                    &id,
+                    &addr.workflow_id,
+                    row.version,
+                    String::new(),
+                    true,
+                );
+                let sub = plan.frame_plan(row, &child)?;
+                let mut tick = Tick {
+                    base: row,
+                    local: Some(local),
+                    root: Some(&mut *root),
+                    written: false,
+                    plan,
+                };
+                self.advance(scope, &mut tick, &mut child, sub).await?;
+                if tick.written {
+                    return Ok(());
+                }
+            }
+        }
+        if !root.cancel_requested
+            && root.status == Status::Running
+            && let Some(code) = root.blocked_child().map(str::to_owned)
+        {
+            root.status = Status::Blocked;
+            root.error = Some(code);
+            root.batch.blocked = true;
+            self.save(scope, row, root).await?;
+            return Ok(());
+        }
+        if root.batch.frames.is_empty() {
+            return Ok(());
+        }
+        // The flat table includes all descendants. Park only when no leaf
+        // has a Task, VM, claim or retry that can make independent progress.
+        if root
+            .all_runs()
+            .any(|r| r.locally_accepted() || r.retry_deadline().is_some())
+        {
+            return Ok(());
+        }
+        if root.status == Status::Pausing {
+            for child in root
+                .batch
+                .frames
+                .values_mut()
+                .filter(|c| c.status == Status::Pausing)
+            {
+                child.status = Status::Paused;
+            }
+            root.status = Status::Paused;
+        } else if root.status == Status::Running
+            && root.all_runs().any(|r| r.waits.iter().any(|w| w.pending()))
+        {
+            root.status = Status::Suspended;
+        } else {
+            return Ok(());
+        }
+        self.save(scope, row, root).await?;
+        Ok(())
+    }
+
+    async fn advance(
+        &self,
+        scope: &Scope,
+        row: &mut Tick<'_>,
+        run: &mut Run,
+        plan: &Plan,
+    ) -> Result<()> {
         let stage = plan
             .steps
             .get(run.outputs.len())
@@ -309,7 +439,7 @@ impl Worker {
         };
         if checkpoint_missing && !run.accepted() && !run.cancelling() {
             fail(run, Status::Failed, "checkpoint_unavailable");
-            self.save(scope, row, run).await?;
+            self.save_tick(scope, row, run).await?;
             return Ok(());
         }
         run.start_step(&stage.id);
@@ -318,7 +448,7 @@ impl Worker {
                 Ok(v) => complete(run, plan, v),
                 Err(_) => fail(run, Status::Failed, "mapping_failed"),
             }
-            self.save(scope, row, run).await?;
+            self.save_tick(scope, row, run).await?;
             return Ok(());
         }
         let steps = match &stage.op {
@@ -331,7 +461,7 @@ impl Worker {
             run.decisions.insert(stage.id.clone(), skipped);
             run.changed_step = Some(stage.id.clone());
             run.status = Status::Running;
-            self.save(scope, row, run).await?;
+            self.save_tick(scope, row, run).await?;
             return Ok(());
         }
         for id in run.programs.clone() {
@@ -398,7 +528,7 @@ impl Worker {
                     }
                 }
             }
-            if self.save(scope, row, run).await? {
+            if self.save_tick(scope, row, run).await? {
                 self.jobs.clear(row, &id);
             }
             return Ok(());
@@ -406,7 +536,7 @@ impl Worker {
         if let Some(id) = run.dispatch_id().map(str::to_owned)
             && self.reconcile(scope, run, &id).await?
         {
-            self.save(scope, row, run).await?;
+            self.save_tick(scope, row, run).await?;
             return Ok(());
         }
         // A pending Task never prevents admission of its siblings. Consume
@@ -416,7 +546,13 @@ impl Worker {
                 && let Some(binding) = run.bindings.get(&step.id).cloned()
                 && self.observe_step(scope, run, plan, step, binding).await?
             {
-                self.save(scope, row, run).await?;
+                self.save_tick(scope, row, run).await?;
+                return Ok(());
+            }
+        }
+        for step in steps {
+            if run.batch.open(&step.id) && row.poll_group(run, plan, step)? {
+                self.save_tick(scope, row, run).await?;
                 return Ok(());
             }
         }
@@ -454,7 +590,7 @@ impl Worker {
                     } else {
                         Status::Suspended
                     };
-                    self.save(scope, row, run).await?;
+                    self.save_tick(scope, row, run).await?;
                     return Ok(());
                 }
                 if draining {
@@ -504,6 +640,7 @@ impl Worker {
                     !run.skipped(&s.id)
                         && !run.waiting(&s.id)
                         && !run.programs.contains(&s.id)
+                        && !run.batch.open(&s.id)
                         && (!run.bindings.contains_key(&s.id) || run.pending_next(&s.id))
                 })
                 .filter_map(|s| {
@@ -533,7 +670,7 @@ impl Worker {
                             "input_schema_failed"
                         },
                     );
-                    self.save(scope, row, run).await?;
+                    self.save_tick(scope, row, run).await?;
                     return Ok(());
                 }
                 return self.admit(scope, row, run, plan, next).await;
@@ -545,10 +682,10 @@ impl Worker {
             } else {
                 return Ok(());
             }
-            self.save(scope, row, run).await?;
+            self.save_tick(scope, row, run).await?;
         } else if run.waiting(&stage.id) {
             run.status = Status::Suspended;
-            self.save(scope, row, run).await?;
+            self.save_tick(scope, row, run).await?;
         } else if !run.accepted()
             && run
                 .admission_order(&stage.id, execution::now_ms())
@@ -705,7 +842,7 @@ impl Worker {
     async fn start_program(
         &self,
         scope: &Scope,
-        row: &Record,
+        row: &mut Tick<'_>,
         run: &mut Run,
         step: &Step,
         input: Value,
@@ -735,7 +872,7 @@ impl Worker {
             .program = Some(metadata);
         // The claim precedes any external effect. Losing the process after
         // this commit is an unknown outcome, never permission to replay.
-        if self.save(scope, row, run).await? {
+        if self.save_tick(scope, row, run).await? {
             self.jobs
                 .start(self.host.clone(), scope, row, run, step, input, approval);
         }
@@ -745,7 +882,7 @@ impl Worker {
     async fn admit(
         &self,
         scope: &Scope,
-        row: &Record,
+        row: &mut Tick<'_>,
         run: &mut Run,
         plan: &Plan,
         step: &Step,
@@ -770,7 +907,7 @@ impl Worker {
                 }
                 Err(_) => run.reject(&local.id, Status::Failed, "mapping_failed"),
             }
-            self.save(scope, row, run).await?;
+            self.save_tick(scope, row, run).await?;
             return Ok(());
         }
         let id = &step.id;
@@ -781,7 +918,12 @@ impl Worker {
             && constraint.check(value).is_err()
         {
             run.reject(id, Status::Failed, "input_schema_failed");
-            self.save(scope, row, run).await?;
+            self.save_tick(scope, row, run).await?;
+            return Ok(());
+        }
+        if matches!(step.op, Op::Workflow(_) | Op::Foreach { .. }) {
+            run.open_group(step)?;
+            self.save_tick(scope, row, run).await?;
             return Ok(());
         }
         if matches!(step.op, Op::Input(_)) || step.approval.is_some() {
@@ -795,7 +937,7 @@ impl Worker {
                 // this run and requires no pending questionnaire or form ID.
                 if prompt.expired() {
                     run.reject(id, Status::TimedOut, "suspension_expired");
-                    self.save(scope, row, run).await?;
+                    self.save_tick(scope, row, run).await?;
                     return Ok(());
                 }
                 if let Some(exec) = run.executions.get_mut(id) {
@@ -810,14 +952,14 @@ impl Worker {
                 if run.branches().is_none() {
                     run.status = Status::Declined;
                 }
-                self.save(scope, row, run).await?;
+                self.save_tick(scope, row, run).await?;
                 return Ok(());
             }
             let action = if let Op::Tool(tool) = &step.op {
                 if tool.id == "apply_patch" {
                     let Some(patch) = value["patch"].as_str() else {
                         run.reject(id, Status::Failed, "invalid_patch");
-                        self.save(scope, row, run).await?;
+                        self.save_tick(scope, row, run).await?;
                         return Ok(());
                     };
                     match self
@@ -833,7 +975,7 @@ impl Worker {
                                 _ => "access_denied",
                             };
                             run.reject(id, Status::Failed, code);
-                            self.save(scope, row, run).await?;
+                            self.save_tick(scope, row, run).await?;
                             return Ok(());
                         }
                     }
@@ -886,7 +1028,7 @@ impl Worker {
                     },
                 ),
             }
-            self.save(scope, row, run).await?;
+            self.save_tick(scope, row, run).await?;
             return Ok(());
         }
         if matches!(step.op, Op::Tool(_) | Op::Code { .. }) {
@@ -915,14 +1057,15 @@ impl Worker {
             &format!("dispatch_{}", launch.nonce),
             &row.workflow_id,
             1,
-            json!({"run":row.id,"step":id}).to_string(),
+            json!({"run":row.base.id,"child":row.local.as_ref().map(|r|&r.id),"step":id})
+                .to_string(),
             false,
         );
         run.dispatching = true;
         run.sending = Some(id.clone());
         run.changed_step = Some(id.clone());
         run.status = Status::Running;
-        let (next, event) = run.snapshot(scope, &row.id, &row.workflow_id, row.version + 1)?;
+        let (next, event) = row.snapshot(scope, run)?;
         if !self
             .store
             .workflow_commit(
@@ -937,8 +1080,17 @@ impl Worker {
         let result = self.host.launch(scope, &ticket, &prompt, &nonce).await;
         // Merge a concurrent command without ever resending the external call.
         loop {
-            let latest = service::load(&self.store, scope, &row.id, "run").await?;
-            let mut current: Run = serde_json::from_str(&latest.body)?;
+            let latest = service::load(&self.store, scope, &row.base.id, "run").await?;
+            let mut tree: Run = serde_json::from_str(&latest.body)?;
+            let current = if let Some(local) = &row.local {
+                tree.batch.changed = Some(local.id.clone());
+                tree.batch
+                    .frames
+                    .get_mut(&local.id)
+                    .context("missing claimed frame")?
+            } else {
+                &mut tree
+            };
             if current.dispatch_id() != Some(id.as_str())
                 || !current
                     .launches
@@ -966,7 +1118,7 @@ impl Worker {
                     return Ok(());
                 }
             }
-            if self.save(scope, &latest, &mut current).await? {
+            if self.save(scope, &latest, &mut tree).await? {
                 return Ok(());
             }
             tokio::task::yield_now().await;
@@ -975,7 +1127,7 @@ impl Worker {
 }
 
 impl Run {
-    fn cancelling(&self) -> bool {
+    pub(super) fn cancelling(&self) -> bool {
         self.cancel_requested
             || self.status == Status::Cancelling
             || self.reconcile_to == Some(Status::Cancelling)
@@ -1003,7 +1155,7 @@ impl Run {
         self.status = Status::Blocked;
     }
 }
-fn finish_invocation(run: &mut Run, plan: &Plan, step: &Step, value: Value) {
+pub(super) fn finish_invocation(run: &mut Run, plan: &Plan, step: &Step, value: Value) {
     if run.continue_loop(plan, step, &value) {
         return;
     }

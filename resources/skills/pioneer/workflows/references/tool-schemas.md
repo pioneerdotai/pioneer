@@ -48,6 +48,23 @@ Each entry in `steps` can be an agent, tool or code step with its own input mapp
 
 After both succeed, the next step receives `{"risk":{"text":"…"},"triage":{"text":"…"}}`. Use `{"step":"risk","path":"text"}` or `${stepResults.triage.text}` in a subsequent mapping. Use `path:""` for a whole value, a JSON Pointer such as `/issues/0` for nested data, or an array such as `["key.with.dots","имя поля"]` for exact keys. A missing key fails the mapping. An explicit null passes through unchanged. Keep IDs unique across the entire graph, including local mappings.
 
+## Collections and nested workflows
+
+A single operation can process an array directly. For example, each input is an object with a prompt for the reviewer.
+
+```json
+{
+  "type": "foreach", "id": "reviews", "opts": { "concurrency": 3 },
+  "step": { "type": "agent", "id": "review", "agentId": "reviewer" }
+}
+```
+
+For several operations per item, request `workflow_catalog` with `{"kind":"example","query":"batch"}`. Use the returned `formatVersion` and `bundle` in `workflow_validate`, with optional `inputData`. A bundle contains a root definition and an array of child definitions in `workflows`. Each definition has its own step IDs. The root in this example calls the local key `label-request` once per number. The result for `[3,1]` is `[{"label":"Request #3"},{"label":"Request #1"}]`.
+
+Supply the same bundle to `workflow_create` with a fresh `requestId` and optional `start`. The receipt lists saved IDs and revisions. For `workflow_update`, provide the root ID and expected revision. A child entry can be a fresh definition or `{"workflowId":"wf_…","expectedRevision":1,"definition":{…}}` to replace an existing child. Each definition, reference and revision must be valid for the entire package to commit. Cycles fail validation. Call an existing workflow with `{"type":"workflow","id":"route","workflowId":"wf_…","revision":2}`. A new call without a revision resolves at publication. When validating an edit include the root `workflowId` and `expectedRevision`. An unchanged call keeps its pin unless you update that child in the bundle or choose another revision. Use the same step form in a branch or as a loop body. Each call consumes its input and returns the child's final result.
+
+The run summary includes `calls` with progress and concurrency. Step views include `call.items` in input order, the zero-based index, child run ID, status and pinned address. Use the child run ID for inspecting the child's steps, journal or result. To rerun a failed item, add `itemIndex` to both the fork preview and the continuation at the outer step ID. A changed body or child version requires a new calculation. An unstarted or unsuccessful sibling also needs execution. Use the original root run ID and the individual suspension ID to answer a question.
+
 ## Loops and retries
 
 Request `workflow_catalog` with `{"kind":"example","query":"recheck"}` for a complete simulated check. This fragment uses the author's condition to finish after a successful check or three completed checks.
@@ -140,7 +157,7 @@ Use `workflow_run_fork` for a new continuation. Use `workflow_run_resume` to ans
 
 ## Tools, Python, Node.js and routing
 
-Use `workflow_catalog` with `{"kind":"example","query":"manifest"}` for the complete graph below. Other example names are `recheck`, `input`, `product`, `group-issues` and `github`. The GitHub sample requires the intended repository and a confirmed credential name.
+Use `workflow_catalog` with `{"kind":"example","query":"manifest"}` for the complete graph below. Other example names are `batch`, `recheck`, `input`, `product`, `group-issues` and `github`. The GitHub sample requires the intended repository and a confirmed credential name.
 
 A tool receives the incoming JSON object as its arguments. Read `workflow_catalog` with `kind=tools` for the current contracts. Map data to the required shape first. A script receives `input_data`. The following graph reads an authorized text artifact and creates a new one. Supply the artifact ID and version in the workflow input. For binary content decode base64 inside the VM. If a read is truncated, request the remaining offsets before processing the complete document.
 

@@ -102,9 +102,11 @@ pub(super) enum Reply {
     Choice(usize),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Suspension {
     pub id: String,
+    #[serde(default)]
+    opened_at: Option<i64>,
     form: String,
     pub step: String,
     prompt: Prompt,
@@ -181,19 +183,88 @@ impl Run {
                     | Status::Blocked
             )
     }
+    fn questions(&self, form: bool) -> Vec<Value> {
+        let mut values = vec![];
+        for (rid, child) in
+            std::iter::once((None, self)).chain(self.batch.frames.iter().map(|(k, c)| (Some(k), c)))
+        {
+            for w in child.waits.iter().filter(|w| w.pending()) {
+                let mut v = if form {
+                    w.form_item()
+                } else {
+                    w.view(self.can_answer() && child.can_answer())
+                };
+                if let Some(addr) = &child.batch.address {
+                    v["childRunId"] = json!(rid);
+                    v["address"] = json!(addr);
+                    let mut label = vec![];
+                    let mut at = Some(addr);
+                    while let Some(a) = at {
+                        label.push(match a.index {
+                            Some(i) => format!("{} #{}", a.step_id, i + 1),
+                            None => a.step_id.clone(),
+                        });
+                        at = self
+                            .batch
+                            .frames
+                            .get(&a.parent_run_id)
+                            .and_then(|r| r.batch.address.as_ref());
+                    }
+                    label.reverse();
+                    v["question"] = json!(format!("{} · {}", label.join(" / "), w.prompt.question));
+                }
+                values.push((w.opened_at, v));
+            }
+        }
+        values.sort_by_key(|(sequence, _)| *sequence);
+        values.into_iter().map(|(_, v)| v).collect()
+    }
     pub(super) fn wait_views(&self) -> Vec<Value> {
-        self.waits
-            .iter()
-            .filter(|w| w.pending())
-            .map(|w| w.view(self.can_answer()))
-            .collect()
+        self.questions(false)
     }
     pub(super) fn next_expiry(&self) -> Option<u64> {
-        self.waits
-            .iter()
+        self.all_runs()
+            .flat_map(|r| &r.waits)
             .filter(|w| w.pending())
             .filter_map(|w| w.prompt.expires_at)
             .min()
+    }
+    pub(super) fn settle_forms(&mut self, sequence: i64) {
+        for w in self
+            .waits
+            .iter_mut()
+            .chain(self.batch.frames.values_mut().flat_map(|r| &mut r.waits))
+        {
+            w.opened_at.get_or_insert(sequence);
+        }
+        self.close_inactive_forms();
+        if self.batch.frames.is_empty() {
+            return;
+        }
+        for child in self.batch.frames.values_mut() {
+            child.stop_repetitions();
+            child.close_inactive_forms();
+            self.closed_forms.append(&mut child.closed_forms);
+        }
+        let pending = self
+            .all_runs()
+            .flat_map(|r| &r.waits)
+            .find(|w| w.pending())
+            .map(|w| w.form.clone());
+        if let Some(first) = pending {
+            let form = self.batch.form.get_or_insert(first).clone();
+            self.closed_forms.remove(&form);
+            for w in self
+                .waits
+                .iter_mut()
+                .chain(self.batch.frames.values_mut().flat_map(|r| &mut r.waits))
+                .filter(|w| w.pending())
+            {
+                w.form.clone_from(&form);
+            }
+        } else if let Some(form) = self.batch.form.take() {
+            self.closed_forms.insert(form);
+        }
     }
     pub(super) fn close_inactive_forms(&mut self) {
         for w in &mut self.waits {
@@ -231,16 +302,11 @@ impl Run {
                 questions: vec![],
             })
             .collect();
-        if let Some(first) = self.waits.iter().find(|w| w.pending()) {
+        if let Some(first) = self.all_runs().flat_map(|r| &r.waits).find(|w| w.pending()) {
             forms.push(Questionnaire {
                 request_id: first.form.clone(),
                 sequence,
-                questions: self
-                    .waits
-                    .iter()
-                    .filter(|w| w.pending())
-                    .map(Suspension::form_item)
-                    .collect(),
+                questions: self.questions(true),
             });
         }
         forms
@@ -267,6 +333,7 @@ impl Run {
         }
         self.waits.push(Suspension {
             id,
+            opened_at: None,
             form,
             step: step.into(),
             prompt,
@@ -290,6 +357,18 @@ impl Run {
         Some(reply)
     }
     pub(super) fn expire(&mut self, now: u64) -> bool {
+        for (id, child) in &mut self.batch.frames {
+            if child.expire_local(now) {
+                self.batch.changed = Some(id.clone());
+                if self.status == Status::Suspended {
+                    self.status = Status::Running;
+                }
+                return true;
+            }
+        }
+        self.expire_local(now)
+    }
+    fn expire_local(&mut self, now: u64) -> bool {
         let Some(w) = self
             .waits
             .iter_mut()
@@ -313,6 +392,23 @@ impl Run {
         true
     }
     pub(super) fn answer(&mut self, id: &str, reply: Reply, form: Option<&str>) -> Result<()> {
+        ensure!(self.can_answer(), "invalid_transition");
+        if let Some((rid, child)) = self
+            .batch
+            .frames
+            .iter_mut()
+            .find(|(_, r)| r.waits.iter().any(|w| w.id == id && w.pending()))
+        {
+            child.answer_local(id, reply, form)?;
+            self.batch.changed = Some(rid.clone());
+            if self.status == Status::Suspended {
+                self.status = Status::Running;
+            }
+            return Ok(());
+        }
+        self.answer_local(id, reply, form)
+    }
+    fn answer_local(&mut self, id: &str, reply: Reply, form: Option<&str>) -> Result<()> {
         ensure!(self.can_answer(), "invalid_transition");
         let w = self
             .waits

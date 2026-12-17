@@ -1,0 +1,25 @@
+{
+  "root": {
+    "id": "batch",
+    "description": "Label each incoming request in order",
+    "inputSchema": { "type": "array", "items": { "type": "integer" } },
+    "outputSchema": { "type": "array", "items": { "type": "object", "required": ["label"] } },
+    "graph": [
+      {
+        "type": "foreach", "id": "requests", "opts": { "concurrency": 2 },
+        "step": { "type": "workflow", "id": "label", "workflowId": "label-request" }
+      }
+    ]
+  },
+  "workflows": [
+    {
+      "id": "label-request",
+      "inputSchema": { "type": "integer" },
+      "outputSchema": { "type": "object", "properties": { "label": { "type": "string" } }, "required": ["label"] },
+      "graph": [
+        { "type": "mapping", "id": "read", "mapConfig": { "number": { "inputData": true, "path": "" } } },
+        { "type": "mapping", "id": "format", "mapConfig": { "label": { "template": "Request #${inputData.number}" } } }
+      ]
+    }
+  ]
+}
