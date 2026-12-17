@@ -199,20 +199,20 @@ mod tests {
         )
     }
 
+    fn artifact_tools() -> impl Iterator<Item = String> {
+        crate::ARTIFACT_DOMAIN_TOOL_NAMES
+            .iter()
+            .copied()
+            .map(str::to_owned)
+    }
+
     #[tokio::test]
     async fn request_tools_result_reports_added_visible_and_unavailable_tools() {
         let visibility = visibility(&["request_tools", "artifact_prepare"]);
         visibility
             .set_visible_by_name(&["request_tools".to_owned(), "artifact_prepare".to_owned()])
             .await;
-        let handler = RequestToolsHandler::new(
-            visibility,
-            [
-                "artifact_prepare".to_owned(),
-                "artifact_register".to_owned(),
-                "artifact_read".to_owned(),
-            ],
-        );
+        let handler = RequestToolsHandler::new(visibility, artifact_tools());
 
         let result = handler
             .resolve(&serde_json::json!({
@@ -226,7 +226,8 @@ mod tests {
             result.added.get("artifact"),
             Some(&vec![
                 "artifact_register".to_owned(),
-                "artifact_read".to_owned()
+                "artifact_read".to_owned(),
+                "artifact_create".to_owned(),
             ])
         );
         assert_eq!(
@@ -242,18 +243,11 @@ mod tests {
     #[tokio::test]
     async fn request_tools_result_reports_host_policy_blocked_tools() {
         let visibility = visibility(&["request_tools"]);
-        let handler = RequestToolsHandler::new(
-            visibility,
-            [
-                "artifact_prepare".to_owned(),
+        let handler = RequestToolsHandler::new(visibility, artifact_tools())
+            .with_blocked_tool_names([(
                 "artifact_register".to_owned(),
-                "artifact_read".to_owned(),
-            ],
-        )
-        .with_blocked_tool_names([(
-            "artifact_register".to_owned(),
-            "blocked_by_host_policy".to_owned(),
-        )]);
+                "blocked_by_host_policy".to_owned(),
+            )]);
 
         let result = handler
             .resolve(&serde_json::json!({
@@ -267,7 +261,8 @@ mod tests {
             result.added.get("artifact"),
             Some(&vec![
                 "artifact_prepare".to_owned(),
-                "artifact_read".to_owned()
+                "artifact_read".to_owned(),
+                "artifact_create".to_owned(),
             ])
         );
         assert_eq!(result.blocked.len(), 1);
@@ -277,28 +272,13 @@ mod tests {
 
     #[tokio::test]
     async fn request_tools_result_reports_repeated_visible_domain_as_already_visible() {
-        let visibility = visibility(&[
-            "request_tools",
-            "artifact_prepare",
-            "artifact_register",
-            "artifact_read",
-        ]);
-        visibility
-            .set_visible_by_name(&[
-                "request_tools".to_owned(),
-                "artifact_prepare".to_owned(),
-                "artifact_register".to_owned(),
-                "artifact_read".to_owned(),
-            ])
-            .await;
-        let handler = RequestToolsHandler::new(
-            visibility,
-            [
-                "artifact_prepare".to_owned(),
-                "artifact_register".to_owned(),
-                "artifact_read".to_owned(),
-            ],
-        );
+        let names = std::iter::once("request_tools")
+            .chain(crate::ARTIFACT_DOMAIN_TOOL_NAMES.iter().copied())
+            .collect::<Vec<_>>();
+        let visibility = visibility(&names);
+        let visible = names.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        visibility.set_visible_by_name(&visible).await;
+        let handler = RequestToolsHandler::new(visibility, artifact_tools());
 
         let result = handler
             .resolve(&serde_json::json!({
@@ -314,7 +294,8 @@ mod tests {
             Some(&vec![
                 "artifact_prepare".to_owned(),
                 "artifact_register".to_owned(),
-                "artifact_read".to_owned()
+                "artifact_read".to_owned(),
+                "artifact_create".to_owned(),
             ])
         );
         assert!(result.blocked.is_empty());
