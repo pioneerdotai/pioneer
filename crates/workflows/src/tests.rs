@@ -387,7 +387,10 @@ async fn identical_creates_have_independent_revisions_and_runs_but_retries_repla
     let second = user.command("workflow_create", &create).await.unwrap();
     assert_ne!(first["workflowId"], second["workflowId"]);
     assert_ne!(first["runId"], second["runId"]);
-    assert_eq!(user.command("workflow_create", &create).await.unwrap(), second);
+    assert_eq!(
+        user.command("workflow_create", &create).await.unwrap(),
+        second
+    );
 
     let workflows = user.command("workflow_list", &json!({})).await.unwrap();
     assert_eq!(workflows["items"].as_array().unwrap().len(), 2);
