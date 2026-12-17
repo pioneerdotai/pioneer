@@ -3,7 +3,7 @@ use anyhow::{Context, bail, ensure};
 use pioneer_crud::{CrudStore, WORKFLOW_PAGE};
 use std::sync::Arc;
 
-fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+pub(super) fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -421,6 +421,15 @@ impl WorkflowService {
             }
             _ => {}
         }
+        if name == "workflow_run_fork" && args["preview"] == true {
+            // No run, action commits, receipts or notifications on a preview.
+            return match self.prepare_fork(&scope, args, &mut vec![]).await {
+                Ok(prepared) => Ok(prepared.preview),
+                Err(error) if error.is::<Issue>() => Ok(json!({"preview":true,"valid":false,
+                    "issues":[Issue::from_error(&error)]})),
+                Err(error) => Err(error),
+            };
+        }
         let request = string(args, "requestId")?;
         let key = format!(
             "req_{}",
@@ -433,6 +442,7 @@ impl WorkflowService {
             return Ok(result);
         }
         let mut writes = vec![];
+        let fork_workflow;
         let mut guard = None;
         let mut actions = vec![];
         let mut preflight = None;
@@ -583,6 +593,17 @@ impl WorkflowService {
                     ));
                     view
                 }
+            }
+            "workflow_run_fork" => {
+                // Source outputs are immutable once checkpointed. Re-read
+                // permissions, dependencies and exact versions on admission.
+                // The existing head guard fences archive and revision races.
+                let prepared = self.prepare_fork(&scope, args, &mut actions).await?;
+                fork_workflow = prepared.workflow;
+                guard = Some((fork_workflow.as_str(), prepared.head_version));
+                let mut view = add_run(&scope, &fork_workflow, prepared.run, &mut writes)?;
+                view["previewHash"] = prepared.preview["previewHash"].clone();
+                view
             }
             "workflow_run" => {
                 let id = string(args, "workflowId")?;
@@ -750,13 +771,17 @@ impl WorkflowService {
     async fn read_run(&self, name: &str, args: &Value, scope: &Scope) -> Result<Value> {
         let id = string(args, "runId")?;
         let row = load(&self.store, scope, id, "run").await?;
-        let run: Run = serde_json::from_str(&row.body)?;
+        let mut run: Run = serde_json::from_str(&row.body)?;
         let mut v = run.view(&row);
         let after = args["afterSequence"].as_i64().unwrap_or(0);
         if name == "workflow_run_result" {
             self.authorize_result(&run, args["stepPath"].as_str())
                 .await?;
+            run.hydrate(&self.store, scope, &row.workflow_id).await?;
             if let Some(path) = args["stepPath"].as_str() {
+                if let Some(origin) = run.inherited_from(path) {
+                    v["inheritedFrom"] = origin;
+                }
                 if run.skipped(path) {
                     v["stepStatus"] = json!("skipped");
                 } else if let Some(value) = run.result(path)? {
@@ -938,6 +963,7 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
         })
         .collect::<Vec<_>>();
     let mut out = json!({"formatVersion":1,"steps":["agent","mapping","parallel","tool","code","conditional","input"],
+        "fork":"Pass sourceRunId, targetPath, its beforeCheckpointId as checkpointId, revision and preview=true to workflow_run_fork. Check reusedSteps, repeatedSteps, conditionalSteps and approvals. Execute with a fresh requestId and previewHash. The source run is unchanged.",
         "input":"Use type=input with question, optional description, control (input, textarea or select), resumeSchema (default string, enum for choices) and optional expiresAt in Unix milliseconds. Each answer becomes that step output. Use approval on a tool for a human decision on the exact arguments. See example input. apply_patch always requires confirmation.","predicates":predicate::OPS,"agentIds":"Examples only. Describe any specialization. Permissions are resolved through launch and Tasks.","agents":agents,
         "launch":"Each agent step accepts an optional Task launch. Omit to inherit the launch settings at run start. Use workflow_start_options and workflow_identity_models_list for identity, provider, model and reasoning choices. Running requires permission to create and schedule Tasks. Steps start without parent chat history. Include instructions and required data in the JSON input or prompt object. Each parallel branch receives the same input and can apply its own inputMapping. Join by branch ID.",
         "limits":limits(),

@@ -295,9 +295,21 @@ impl Worker {
             .steps
             .get(run.outputs.len())
             .context("bad workflow cursor")?;
+        // A lost checkpoint closes new admissions. Already claimed Tasks
+        // and VMs still need observation, cancellation and teardown.
+        let checkpoint_missing = match run.hydrate(&self.store, scope, &row.workflow_id).await {
+            Ok(()) => false,
+            Err(error) if error.to_string() == "checkpoint_unavailable" => true,
+            Err(error) => return Err(error),
+        };
+        if checkpoint_missing && !run.accepted() && !run.cancelling() {
+            fail(run, Status::Failed, "checkpoint_unavailable");
+            self.save(scope, row, run).await?;
+            return Ok(());
+        }
         run.start_step(&stage.id);
         if let Op::Map(map) = &stage.op {
-            match graph::mapping(map, &run.input, &run.outputs) {
+            match run.mapped(stage, map) {
                 Ok(v) => complete(run, plan, v),
                 Err(_) => fail(run, Status::Failed, "mapping_failed"),
             }
@@ -309,7 +321,8 @@ impl Worker {
             _ => std::slice::from_ref(stage),
         };
         if stage.predicates.is_some() && !run.decisions.contains_key(&stage.id) {
-            let skipped = plan.skipped(stage, &run.input, &run.outputs);
+            let skipped =
+                plan.skipped_with_input(stage, &run.input, &run.outputs, run.block_input());
             run.decisions.insert(stage.id.clone(), skipped);
             run.changed_step = Some(stage.id.clone());
             run.status = Status::Running;
@@ -398,7 +411,10 @@ impl Worker {
                 return Ok(());
             }
         }
-        if run.dispatching || !run.blocked_bindings.is_empty() {
+        if run.dispatching
+            || !run.blocked_bindings.is_empty()
+            || (checkpoint_missing && !run.cancelling())
+        {
             return Ok(());
         }
         if run.branches().is_some() {
@@ -481,18 +497,13 @@ impl Worker {
                     && !run.bindings.contains_key(&s.id)
             }) {
                 if !draining
-                    && !steps.iter().any(|s| run.bindings.contains_key(&s.id))
-                    && let Err(error) =
-                        steps
-                            .iter()
-                            .filter(|s| !run.skipped(&s.id))
-                            .try_for_each(|s| {
-                                graph::check_inputs(
-                                    std::slice::from_ref(s),
-                                    &run.input,
-                                    &run.outputs,
-                                )
-                            })
+                    && !steps
+                        .iter()
+                        .any(|s| run.bindings.contains_key(&s.id) && !run.inherited(&s.id))
+                    && let Err(error) = steps
+                        .iter()
+                        .filter(|s| !run.skipped(&s.id) && !run.finished(&s.id))
+                        .try_for_each(|s| run.check_input_at(stage, s, &run.outputs))
                 {
                     let issue = Issue::from_error(&error);
                     let id = issue.step_id.as_deref().unwrap_or(&next.id);
@@ -688,7 +699,7 @@ impl Worker {
             Op::Code {
                 language, source, ..
             } => {
-                json!({"revision":run.revision,"runtime":"microsandbox","language":language,"sourceSha256":hex::encode(Sha256::digest(source.as_bytes()))})
+                json!({"revision":run.revision,"runtime":"microsandbox","language":language,"runtimeImage":self.host.code_image(language),"sourceSha256":hex::encode(Sha256::digest(source.as_bytes()))})
             }
             Op::Tool(spec) => {
                 json!({"revision":run.revision,"toolId":spec.id,"version":spec.version,"effect":spec.effect,"callId":program::call_id(&row.id,id)})
@@ -732,7 +743,7 @@ impl Worker {
             };
             run.start_step(&local.id);
             run.status = Status::Running;
-            match graph::mapping(mapping, &run.input, &run.outputs) {
+            match run.mapped(local, mapping) {
                 Ok(value) => {
                     run.partial.insert(local.id.clone(), value);
                     run.transition_at(&local.id, Status::Succeeded, None);
@@ -744,12 +755,7 @@ impl Worker {
         }
         let id = &step.id;
         run.start_step(id);
-        let value = step
-            .local
-            .as_ref()
-            .and_then(|m| run.partial.get(&m.id))
-            .or_else(|| run.outputs.last())
-            .unwrap_or(&run.input);
+        let value = run.step_argument(step);
         if let Some(constraint) = step.input_schema()
             && constraint.check(value).is_err()
         {
@@ -760,7 +766,23 @@ impl Worker {
         if matches!(step.op, Op::Input(_)) || step.approval.is_some() {
             use suspension::{Prompt, Reply};
             let mut value = value.clone();
-            let reply = run.take_reply(id);
+            let reply = if let Op::Input(prompt) = &step.op
+                && let Some(data) = run.override_for(id, "resumeData").cloned()
+            {
+                // The input was schema-checked at admission. It is local to
+                // this run and requires no pending questionnaire or form ID.
+                if prompt.expired() {
+                    run.reject(id, Status::TimedOut, "suspension_expired");
+                    self.save(scope, row, run).await?;
+                    return Ok(());
+                }
+                if let Some(exec) = run.executions.get_mut(id) {
+                    exec.resolution = Some("answered".into());
+                }
+                Some(Reply::Data(data))
+            } else {
+                run.take_reply(id)
+            };
             if matches!(reply, Some(Reply::Decline)) {
                 run.transition_at(id, Status::Declined, None);
                 if run.branches().is_none() {

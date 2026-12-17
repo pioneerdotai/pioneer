@@ -130,6 +130,7 @@ struct Fake {
     replies: Mutex<BTreeMap<String, Value>>,
     cancelled: Mutex<Vec<String>>,
     artifact: Option<Vec<u8>>,
+    missing_artifact: bool,
     selections: Mutex<Vec<(String, Option<pioneer_protocol::AgentToolLaunchSelection>)>>,
     lose_reply: bool,
     fallback: bool,
@@ -209,6 +210,7 @@ impl Host for Fake {
         Ok(())
     }
     async fn artifact(&self, _: &Origin, _: &str, _: &str) -> Result<Vec<u8>> {
+        anyhow::ensure!(!self.missing_artifact, "not_found");
         Ok(self
             .artifact
             .clone()
@@ -685,13 +687,14 @@ async fn withdrawn_access_blocks_the_next_task() {
 #[test]
 fn published_commands_and_examples_describe_the_same_language() {
     let specs = specs();
-    assert_eq!(specs.len(), 13);
+    assert_eq!(specs.len(), 14);
     let commands = specs
         .iter()
         .map(|spec| spec.spec.name.as_str())
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(commands.len(), specs.len());
     assert!(commands.contains("workflow_run_cancel"));
+    assert!(commands.contains("workflow_run_fork"));
     let wait = &specs
         .iter()
         .find(|s| s.spec.name == "workflow_run_wait")
@@ -2459,6 +2462,28 @@ async fn patch_rechecks_the_base_and_recovers_a_lost_result_without_reapplying()
             drop(worker);
             assert_eq!(drive_until_parked(&h, run).await["status"], "succeeded");
             assert_eq!(patch.writes.lock().unwrap().len(), 1);
+            let mut args = json!({"sourceRunId":run,"targetPath":"apply","checkpointId":0,"revision":1,"preview":true});
+            let preview = h.command("workflow_run_fork", &args).await.unwrap();
+            assert_eq!(preview["approvals"], json!(["apply"]));
+            args["overrides"] = json!({"resumeData": true});
+            assert_eq!(
+                h.command("workflow_run_fork", &args).await.unwrap()["valid"],
+                false
+            );
+            args.as_object_mut().unwrap().remove("overrides");
+            args["preview"] = json!(false);
+            args["requestId"] = json!("new-patch");
+            let fork = h.command("workflow_run_fork", &args).await.unwrap();
+            let second = fork["runId"].as_str().unwrap();
+            assert_eq!(drive_until_parked(&h, second).await["status"], "suspended");
+            let saved = service::load(&h.store, &scope, second, "run")
+                .await
+                .unwrap();
+            let run: Run = serde_json::from_str(&saved.body).unwrap();
+            let next = run.forms(saved.version).pop().unwrap();
+            assert_ne!(next.request_id, form.request_id);
+            assert_ne!(next.questions[0]["id"], q["id"]);
+            assert_eq!(patch.writes.lock().unwrap().len(), 1);
         } else {
             let view = drive_until_parked(&h, run).await;
             if decision == "stale" {
@@ -2484,4 +2509,312 @@ async fn patch_rechecks_the_base_and_recovers_a_lost_result_without_reapplying()
             assert!(patch.writes.lock().unwrap().is_empty());
         }
     }
+}
+
+fn chain(count: usize) -> Value {
+    let graph = (1..=count).map(|n|json!({"type":"agent","id":format!("s{n}"),"agentId":"reviewer","outputSchema":true})).collect::<Vec<_>>();
+    json!({"id":"review","inputSchema":true,"outputSchema":true,"graph":graph})
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn fork_reuses_two_steps_without_mutating_the_source_or_copying_results() {
+    let mut doc = chain(6);
+    let (h, host, id) = setup_run(doc.clone(), json!("original"), &[]).await;
+    host.replies
+        .lock()
+        .unwrap()
+        .insert("s1".into(), json!("private first result"));
+    let prior = drive_until_parked(&h, &id).await;
+    assert_eq!(prior["status"], "succeeded");
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_run_get")
+        .await
+        .unwrap();
+    let original = service::load(&h.store, &scope, &id, "run").await.unwrap();
+    doc["graph"][2]["agentId"] = json!("Check the corrected instructions");
+    h.command(
+        "workflow_update",
+        &json!({"workflowId":prior["workflowId"],"expectedRevision":1,
+        "formatVersion":1,"requestId":"edit","definition":doc}),
+    )
+    .await
+    .unwrap();
+    let mut args = json!({"preview":true,"sourceRunId":id,"checkpointId":prior["steps"][2]["beforeCheckpointId"],
+        "targetPath":"s3","revision":2,"overrides":{"inputData":{"prompt":"revised input"}}});
+    let preview = h.command("workflow_run_fork", &args).await.unwrap();
+    assert_eq!(preview["reusedSteps"], json!(["s1", "s2"]));
+    assert_eq!(preview["repeatedSteps"], json!(["s3", "s4", "s5", "s6"]));
+    assert!(!preview.to_string().contains("private first result"));
+    assert_eq!(host.prompts.lock().unwrap().len(), 6);
+    let runs = h
+        .command("workflow_list", &json!({"workflowId":prior["workflowId"]}))
+        .await
+        .unwrap();
+    assert_eq!(runs["items"].as_array().unwrap().len(), 1);
+    let mut incompatible = args.clone();
+    incompatible["overrides"]["initData"] = json!("changed");
+    let issue = h.command("workflow_run_fork", &incompatible).await.unwrap();
+    assert_eq!(issue["issues"][0]["suggestedCheckpointId"], 0);
+    incompatible = args.clone();
+    incompatible["targetPath"] = json!("s4");
+    incompatible["checkpointId"] = json!(3);
+    let issue = h.command("workflow_run_fork", &incompatible).await.unwrap();
+    assert_eq!(issue["issues"][0]["suggestedTargetPath"], "s3");
+    args["preview"] = json!(false);
+    args["requestId"] = json!("fork");
+    args["previewHash"] = preview["previewHash"].clone();
+    let mut changed = args.clone();
+    changed["overrides"]["inputData"] = Value::Null;
+    assert!(h.command("workflow_run_fork", &changed).await.is_err());
+    let child = h.command("workflow_run_fork", &args).await.unwrap();
+    assert_eq!(h.command("workflow_run_fork", &args).await.unwrap(), child);
+    assert_eq!(child["fork"]["sourceRunId"], id);
+    assert_eq!(child["workflowId"], prior["workflowId"]);
+    assert_ne!(child["runId"], id);
+    let next = child["runId"].as_str().unwrap();
+    let done = drive_until_parked(&h, next).await;
+    assert_eq!(done["status"], "succeeded");
+    assert_eq!(done["steps"][1]["inheritedFrom"]["runId"], id);
+    assert_eq!(done["steps"][1]["attemptNo"], 0);
+    assert!(done["steps"][2].get("inheritedFrom").is_none());
+    assert_eq!(host.prompts.lock().unwrap().len(), 10);
+    assert_eq!(host.prompts.lock().unwrap()[6], "revised input");
+    assert_eq!(
+        host.cards.lock().unwrap()[next]["fork"]["sourceItemId"],
+        format!("workflow:{id}")
+    );
+    let row = service::load(&h.store, &scope, next, "run").await.unwrap();
+    assert!(!row.body.contains("private first result"));
+    let grandchild = h
+        .command(
+            "workflow_run_fork",
+            &json!({"sourceRunId":next,"revision":2,
+        "checkpointId":3,"targetPath":"s4","requestId":"again"}),
+        )
+        .await
+        .unwrap();
+    let value = h
+        .command(
+            "workflow_run_result",
+            &json!({"runId":grandchild["runId"],"stepPath":"s1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(value["result"], "private first result");
+    assert_eq!(value["inheritedFrom"]["runId"], next);
+    assert_eq!(value["inheritedFrom"]["producerRunId"], id);
+    let source = service::load(&h.store, &scope, &id, "run").await.unwrap();
+    assert_eq!(source.version, original.version);
+    assert_eq!(source.body, original.body);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn fork_keeps_a_completed_sibling_across_a_failed_join_and_rechecks_result_rights() {
+    let (h, host, id) =
+        setup_run(branches(), json!({"issues":[{"title":"first"}]}), &["risk"]).await;
+    let middle = drive_until_parked(&h, &id).await;
+    assert_eq!(middle["parallel"]["completed"], 1);
+    host.pending.lock().unwrap().clear();
+    // Fake's usual object violates the risk branch's string-or-null schema.
+    assert_eq!(drive_until_parked(&h, &id).await["status"], "failed");
+    let mut args =
+        json!({"sourceRunId":id,"preview":true,"targetPath":"risk","checkpointId":0,"revision":1});
+    let preview = h.command("workflow_run_fork", &args).await.unwrap();
+    assert_eq!(preview["reusedSteps"], json!(["overview"]));
+    assert_eq!(
+        preview["repeatedSteps"],
+        json!(["first issue", "risk", "report"])
+    );
+    args["preview"] = json!(false);
+    args["requestId"] = json!("recover");
+    args["previewHash"] = preview["previewHash"].clone();
+    let mut restricted = client(
+        &h.store,
+        Fake {
+            hidden_task: Some("overview".into()),
+            ..Default::default()
+        },
+    );
+    restricted.origin = origin();
+    let error = restricted
+        .command("workflow_run_fork", &args)
+        .await
+        .unwrap_err();
+    assert_eq!(Issue::from_error(&error).code, "access_denied");
+    host.replies
+        .lock()
+        .unwrap()
+        .insert("risk".into(), Value::Null);
+    let fork = h.command("workflow_run_fork", &args).await.unwrap();
+    let second = fork["runId"].as_str().unwrap();
+    assert_eq!(drive_until_parked(&h, second).await["status"], "succeeded");
+    assert_eq!(host.prompts.lock().unwrap().len(), 3);
+    let output = h
+        .command("workflow_run_result", &json!({"runId":second}))
+        .await
+        .unwrap();
+    assert_eq!(
+        output["result"],
+        json!({"risk":null,"summary":"test reload"})
+    );
+    assert!(
+        restricted
+            .command("workflow_run_result", &json!({"runId":second}))
+            .await
+            .is_err()
+    );
+    let again = h
+        .command(
+            "workflow_run_fork",
+            &json!({"sourceRunId":second,"requestId":"join",
+        "targetPath":"report","checkpointId":1,"revision":1}),
+        )
+        .await
+        .unwrap();
+    let done = drive_until_parked(&h, again["runId"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded");
+    assert_eq!(host.prompts.lock().unwrap().len(), 3);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn fork_rechecks_exact_artifact_versions_after_preview() {
+    let (h, host, id) = setup_run(chain(2), json!(null), &[]).await;
+    host.replies.lock().unwrap().insert(
+        "s1".into(),
+        json!({"report":{"artifactId":"report","versionId":"v1"}}),
+    );
+    drive_until_parked(&h, &id).await;
+    let mut args =
+        json!({"sourceRunId":id,"targetPath":"s2","revision":1,"preview":true,"checkpointId":1});
+    let preview = h.command("workflow_run_fork", &args).await.unwrap();
+    assert_eq!(preview["valid"], true);
+    let mut removed = client(
+        &h.store,
+        Fake {
+            missing_artifact: true,
+            ..Default::default()
+        },
+    );
+    removed.origin = origin();
+    args["requestId"] = json!("missing");
+    args["preview"] = json!(false);
+    args["previewHash"] = preview["previewHash"].clone();
+    let error = removed
+        .command("workflow_run_fork", &args)
+        .await
+        .unwrap_err();
+    assert_eq!(Issue::from_error(&error).code, "checkpoint_unavailable");
+    assert_eq!(host.prompts.lock().unwrap().len(), 2);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn fork_answers_only_the_addressed_input_and_leaves_the_original_question_open() {
+    let doc = json!({"id":"ask","inputSchema":true,"outputSchema":true,
+        "graph":[{"type":"input","id":"brief","question":"Describe the change","control":"textarea"}]});
+    let (h, _, id) = setup_run(doc, json!({}), &[]).await;
+    assert_eq!(drive_until_parked(&h, &id).await["status"], "suspended");
+    let fork = h
+        .command(
+            "workflow_run_fork",
+            &json!({"sourceRunId":id,"requestId":"answer",
+        "revision":1,"targetPath":"brief","checkpointId":0,"overrides":{"resumeData":"a\nb"}}),
+        )
+        .await
+        .unwrap();
+    let second = fork["runId"].as_str().unwrap();
+    assert_eq!(drive_until_parked(&h, second).await["status"], "succeeded");
+    let data = h
+        .command("workflow_run_result", &json!({"runId":second}))
+        .await
+        .unwrap();
+    assert_eq!(data["result"], "a\nb");
+    assert_eq!(drive_until_parked(&h, &id).await["status"], "suspended");
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn fork_review_edits_the_handoff_and_preserves_the_named_analysis() {
+    let mut doc = review();
+    let (h, host, id) = setup_run(doc.clone(), json!({"brief":"original"}), &[]).await;
+    let prior = drive_until_parked(&h, &id).await;
+    assert_eq!(prior["status"], "succeeded");
+    doc["graph"][2]["mapConfig"]["prompt"] = json!({"template":"Check ${inputData.risk} / ${stepResults.analyze.risk} / ${initData.brief}"});
+    h.command(
+        "workflow_update",
+        &json!({"workflowId":prior["workflowId"],"expectedRevision":1,
+        "formatVersion":1,"requestId":"edit","definition":doc}),
+    )
+    .await
+    .unwrap();
+    let mut args = json!({"sourceRunId":id,"checkpointId":2,"targetPath":"handoff","revision":2,"preview":true,
+        "overrides":{"inputData":{"risk":"revised"}}});
+    let preview = h.command("workflow_run_fork", &args).await.unwrap();
+    assert_eq!(preview["reusedSteps"], json!(["prepare", "analyze"]));
+    assert_eq!(
+        preview["repeatedSteps"],
+        json!(["handoff", "check", "report"])
+    );
+    args["preview"] = json!(false);
+    args["requestId"] = json!("handoff");
+    args["previewHash"] = preview["previewHash"].clone();
+    let fork = h.command("workflow_run_fork", &args).await.unwrap();
+    let run = fork["runId"].as_str().unwrap();
+    assert_eq!(drive_until_parked(&h, run).await["status"], "succeeded");
+    assert_eq!(host.prompts.lock().unwrap().len(), 3);
+    assert_eq!(
+        host.prompts.lock().unwrap()[2],
+        "Check revised / cache / original"
+    );
+    let events = h
+        .command("workflow_run_get", &json!({"runId":run,"view":"events"}))
+        .await
+        .unwrap();
+    assert_eq!(events["events"][0]["fork"]["sourceRunId"], id);
+    let value = h
+        .command("workflow_run_result", &json!({"runId":run}))
+        .await
+        .unwrap();
+    assert_eq!(value["result"]["risk"], "cache");
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn fork_preserves_only_compatible_siblings_and_rejects_an_outdated_preview() {
+    let mut doc = json!({"id":"triage","inputSchema":true,"outputSchema":true,"graph":[
+        {"type":"parallel","id":"batch","steps":[
+            {"type":"agent","id":"left","agentId":"summarize"},
+            {"type":"agent","id":"right","agentId":"analyze"},
+            {"type":"agent","id":"other","agentId":"review"}
+        ]},
+        {"type":"agent","id":"report","agentId":"report"}
+    ]});
+    let (h, host, id) = setup_run(doc.clone(), json!({}), &["right"]).await;
+    let first = drive_until_parked(&h, &id).await;
+    assert_eq!(first["parallel"]["completed"], 2);
+    doc["graph"][0]["steps"][0]["agentId"] = json!("summarize the latest changes");
+    h.command(
+        "workflow_update",
+        &json!({"workflowId":first["workflowId"],"definition":doc,
+        "expectedRevision":1,"formatVersion":1,"requestId":"triage-update"}),
+    )
+    .await
+    .unwrap();
+    let mut args =
+        json!({"sourceRunId":id,"revision":2,"checkpointId":0,"targetPath":"left","preview":true});
+    let preview = h.command("workflow_run_fork", &args).await.unwrap();
+    assert_eq!(preview["reusedSteps"], json!(["other"]));
+    host.pending.lock().unwrap().clear();
+    assert_eq!(drive_until_parked(&h, &id).await["status"], "succeeded");
+    let current = h.command("workflow_run_fork", &args).await.unwrap();
+    assert_eq!(current["reusedSteps"], json!(["right", "other"]));
+    assert_eq!(current["repeatedSteps"], json!(["left", "report"]));
+    args["requestId"] = json!("new-triage");
+    args["preview"] = json!(false);
+    args["previewHash"] = preview["previewHash"].clone();
+    let error = h.command("workflow_run_fork", &args).await.unwrap_err();
+    assert_eq!(Issue::from_error(&error).code, "preview_changed");
+    args["previewHash"] = current["previewHash"].clone();
+    let next = h.command("workflow_run_fork", &args).await.unwrap();
+    let done = drive_until_parked(&h, next["runId"].as_str().unwrap()).await;
+    assert_eq!(done["completed"], 4);
+    assert_eq!(host.prompts.lock().unwrap().len(), 6);
 }

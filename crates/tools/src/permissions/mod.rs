@@ -2245,6 +2245,7 @@ mod tests {
             ("workflow_get", PermissionActionKind::Internal),
             ("workflow_update", PermissionActionKind::Internal),
             ("workflow_run", PermissionActionKind::Internal),
+            ("workflow_run_fork", PermissionActionKind::Internal),
             ("workflow_run_get", PermissionActionKind::Internal),
             ("workflow_run_wait", PermissionActionKind::Internal),
             ("workflow_run_result", PermissionActionKind::Internal),

@@ -132,6 +132,7 @@ enum Source {
 
 #[derive(Debug)]
 struct Reference {
+    current: bool,
     index: Option<usize>,
     keys: Vec<String>,
 }
@@ -253,6 +254,7 @@ impl Compiler {
             sources.push(source(step, &key, via));
             Ok((
                 Reference {
+                    current: via == "inputData",
                     index: loc.map(|l| l.index),
                     keys,
                 },
@@ -811,11 +813,21 @@ impl Plan {
         })
     }
 }
+#[cfg(test)]
 pub fn mapping(map: &Mapping, initial: &Value, outputs: &[Value]) -> Result<Value> {
+    mapping_with_input(map, initial, outputs, None)
+}
+pub fn mapping_with_input(
+    map: &Mapping,
+    initial: &Value,
+    outputs: &[Value],
+    current: Option<&Value>,
+) -> Result<Value> {
     let get = |r: &Reference| -> Result<&Value> {
-        let mut v = match r.index {
-            Some(i) => outputs.get(i).context("missing step")?,
-            None => initial,
+        let mut v = match (current, r.current, r.index) {
+            (Some(value), true, _) => value,
+            (_, _, Some(i)) => outputs.get(i).context("missing step")?,
+            (_, _, None) => initial,
         };
         for key in &r.keys {
             v = if v.is_array() {
@@ -859,12 +871,21 @@ pub fn mapping(map: &Mapping, initial: &Value, outputs: &[Value]) -> Result<Valu
 // repeat this check with their actual shared input, before the first dispatch.
 impl Plan {
     pub fn skipped(&self, stage: &Step, initial: &Value, outputs: &[Value]) -> BTreeSet<String> {
+        self.skipped_with_input(stage, initial, outputs, None)
+    }
+    pub fn skipped_with_input(
+        &self,
+        stage: &Step,
+        initial: &Value,
+        outputs: &[Value],
+        current: Option<&Value>,
+    ) -> BTreeSet<String> {
         let (Op::Parallel(branches), Some(ps)) = (&stage.op, &stage.predicates) else {
             return Default::default();
         };
         let mut ctx = predicate::Context {
             initial,
-            current: outputs.last().unwrap_or(initial),
+            current: current.or_else(|| outputs.last()).unwrap_or(initial),
             results: Default::default(),
         };
         for (prev, value) in self.steps.iter().zip(outputs) {
@@ -889,14 +910,14 @@ impl Plan {
         let mut outputs = Vec::new();
         for step in &self.steps {
             match &step.op {
-                Op::Map(map) => outputs.push(evaluate(step, map, input, &outputs)?),
+                Op::Map(map) => outputs.push(evaluate(step, map, input, &outputs, None)?),
                 Op::Input(_) | Op::Code { .. } | Op::Tool(_) | Op::Agent { .. } => {
-                    return check_inputs(std::slice::from_ref(step), input, &outputs);
+                    return step.check_input(input, &outputs, None, None);
                 }
                 Op::Parallel(branches) => {
                     let skipped = self.skipped(step, input, &outputs);
                     for branch in branches.iter().filter(|s| !skipped.contains(&s.id)) {
-                        check_inputs(std::slice::from_ref(branch), input, &outputs)?;
+                        branch.check_input(input, &outputs, None, None)?;
                     }
                     return Ok(());
                 }
@@ -908,8 +929,14 @@ impl Plan {
         Ok(())
     }
 }
-fn evaluate(step: &Step, map: &Mapping, initial: &Value, outputs: &[Value]) -> Result<Value> {
-    mapping(map, initial, outputs).map_err(|_| {
+pub fn evaluate(
+    step: &Step,
+    map: &Mapping,
+    initial: &Value,
+    outputs: &[Value],
+    current: Option<&Value>,
+) -> Result<Value> {
+    mapping_with_input(map, initial, outputs, current).map_err(|_| {
         Issue::new(
             "invalid-map-reference",
             &step.path,
@@ -919,28 +946,38 @@ fn evaluate(step: &Step, map: &Mapping, initial: &Value, outputs: &[Value]) -> R
         .into()
     })
 }
-pub fn check_inputs(steps: &[Step], initial: &Value, outputs: &[Value]) -> Result<()> {
-    for step in steps {
-        let local = match step.local.as_deref() {
-            Some(m) if let Op::Map(map) = &m.op => Some(evaluate(m, map, initial, outputs)?),
+impl Step {
+    pub fn check_input(
+        &self,
+        initial: &Value,
+        outputs: &[Value],
+        common: Option<&Value>,
+        argument: Option<&Value>,
+    ) -> Result<()> {
+        let local = match self.local.as_deref() {
+            Some(m) if let Op::Map(map) = &m.op => {
+                Some(evaluate(m, map, initial, outputs, common)?)
+            }
             _ => None,
         };
-        let value = local.as_ref().or_else(|| outputs.last()).unwrap_or(initial);
-        if let Some(schema) = step.input_schema() {
+        let value = argument
+            .or(local.as_ref())
+            .or(common)
+            .or_else(|| outputs.last())
+            .unwrap_or(initial);
+        if let Some(schema) = self.input_schema() {
             schema.check(value).map_err(|_| {
                 Issue::new(
                     "incompatible-schema",
-                    &step.path,
+                    &self.path,
                     "The mapped input does not satisfy this step's input schema.",
                 )
-                .step(&step.id)
+                .step(&self.id)
             })?;
         }
+        Ok(())
     }
-    Ok(())
-}
 
-impl Step {
     pub fn input_schema(&self) -> Option<Schema> {
         match &self.op {
             Op::Code { input, .. } => Some(input.clone()),

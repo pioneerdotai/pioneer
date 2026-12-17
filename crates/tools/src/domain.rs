@@ -80,6 +80,7 @@ workflow_commands!(
     "workflow_get",
     "workflow_update",
     "workflow_run",
+    "workflow_run_fork",
     "workflow_run_get",
     "workflow_run_wait",
     "workflow_run_result",

@@ -602,7 +602,7 @@ fn internal_tool_records() -> impl Iterator<Item = AuthorizationCatalogRecord> {
                         | "workflow_run_cancel"
                         | "workflow_run_pause"
                         | "workflow_run_resume" => "mutation",
-                        "workflow_run" => "execution",
+                        "workflow_run" | "workflow_run_fork" => "execution",
                         _ => "read",
                     };
                     record(

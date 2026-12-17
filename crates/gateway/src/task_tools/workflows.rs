@@ -13,7 +13,9 @@ pub(crate) fn action(name: &str) -> ResourceAction {
         "artifact_read" => ResourceAction::ArtifactRead,
         "artifact_create" => ResourceAction::ArtifactCreateThread,
         "secrets_list" | "secrets_request" => ResourceAction::AgentRequestObserve,
-        "workflow_create" | "workflow_run" | "workflow_update" => ResourceAction::TaskCreate,
+        "workflow_create" | "workflow_run" | "workflow_run_fork" | "workflow_update" => {
+            ResourceAction::TaskCreate
+        }
         "workflow_run_cancel" => ResourceAction::TaskCancel,
         "workflow_run_pause" | "workflow_run_resume" => ResourceAction::TaskScheduleManage,
         _ => ResourceAction::TaskRead,
@@ -23,6 +25,9 @@ pub(crate) fn visible(name: &str, caps: &BTreeSet<AgentToolCapability>) -> bool 
     use AgentToolCapability::*;
     if !name.starts_with("workflow_") {
         return true;
+    }
+    if name == "workflow_run_fork" && !caps.contains(&ResultRead) {
+        return false;
     }
     match action(name) {
         ResourceAction::TaskCreate => caps.contains(&TaskCreate) && caps.contains(&TaskSchedule),
@@ -45,7 +50,9 @@ pub(super) fn bundle(
         .filter(|spec| {
             let name = &spec.spec.name;
             let permission = action(name);
-            auth.granted_actions.contains(&permission)
+            (name != "workflow_run_fork"
+                || auth.granted_actions.contains(&ResourceAction::TaskRead))
+                && auth.granted_actions.contains(&permission)
                 && visible(name, caps)
                 && (permission != ResourceAction::TaskCreate
                     || (can_create
@@ -114,6 +121,65 @@ impl Adapter {
             turn_id: origin.turn.clone().context("missing workflow turn")?,
         })
     }
+    async fn read_workflow_artifact(
+        &self,
+        origin: &Origin,
+        id: &str,
+        version: &str,
+        max_bytes: Option<u64>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let action = ResourceAction::ArtifactRead;
+        let p = self.foreground()?;
+        let current = p
+            .revalidate_tool_execution_authorization(
+                &self.workspace,
+                &origin.thread,
+                origin.turn.as_deref().context("missing workflow turn")?,
+                None,
+                action,
+            )
+            .await?;
+        let gate = crate::authorization::AuthorizationService::new().authorize_action(
+            current.principal().kind,
+            current.principal().role_key.as_ref(),
+            action,
+        );
+        let proof = crate::authorization::AuthorizationResolver::new(p.crud_store.as_ref().clone())
+            .authorize_artifact(
+                current.principal(),
+                &gate,
+                action,
+                id,
+                Some(&self.workspace),
+                Some(current.authorization().thread_id()),
+            )
+            .await?;
+        ensure!(
+            matches!(proof, crate::authorization::ProofResolution::Authorized(_)),
+            "access_denied"
+        );
+        let result = p
+            .artifact_service
+            .read_bounded_artifact(
+                pioneer_artifacts::ArtifactBoundedReadRequest {
+                    workspace_id: self.workspace.clone(),
+                    artifact_id: id.into(),
+                    version_id: Some(version.into()),
+                    projection_kind: None,
+                    offset: None,
+                    max_bytes,
+                },
+                u64::MAX,
+            )
+            .await?;
+        ensure!(
+            result.total_size_bytes.min(max_bytes.unwrap_or(u64::MAX)) == result.bytes.len() as u64
+                && (max_bytes.is_some() || !result.truncated),
+            "incomplete_artifact_read"
+        );
+        Ok(result.bytes)
+    }
+
     async fn admit(
         &self,
         scope: &WorkflowScope,
@@ -210,6 +276,10 @@ impl Host for Adapter {
     fn code_available(&self) -> bool {
         crate::message::MessageProcessor::workflow_code_available()
     }
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    fn code_image(&self, language: &str) -> Option<String> {
+        MessageProcessor::workflow_code_image(language)
+    }
     async fn execute_code(
         &self,
         call: pioneer_workflows::CodeInvocation,
@@ -280,55 +350,20 @@ impl Host for Adapter {
     }
 
     async fn artifact(&self, origin: &Origin, id: &str, version: &str) -> anyhow::Result<Vec<u8>> {
-        let action = ResourceAction::ArtifactRead;
-        let p = self.foreground()?;
-        let current = p
-            .revalidate_tool_execution_authorization(
-                &self.workspace,
-                &origin.thread,
-                origin.turn.as_deref().context("missing workflow turn")?,
-                None,
-                action,
-            )
-            .await?;
-        let gate = crate::authorization::AuthorizationService::new().authorize_action(
-            current.principal().kind,
-            current.principal().role_key.as_ref(),
-            action,
-        );
-        let proof = crate::authorization::AuthorizationResolver::new(p.crud_store.as_ref().clone())
-            .authorize_artifact(
-                current.principal(),
-                &gate,
-                action,
-                id,
-                Some(&self.workspace),
-                Some(current.authorization().thread_id()),
-            )
-            .await?;
-        ensure!(
-            matches!(proof, crate::authorization::ProofResolution::Authorized(_)),
-            "access_denied"
-        );
-        let result = p
-            .artifact_service
-            .read_bounded_artifact(
-                pioneer_artifacts::ArtifactBoundedReadRequest {
-                    workspace_id: self.workspace.clone(),
-                    artifact_id: id.into(),
-                    version_id: Some(version.into()),
-                    projection_kind: None,
-                    offset: None,
-                    max_bytes: None,
-                },
-                u64::MAX,
-            )
-            .await?;
-        ensure!(
-            !result.truncated && result.total_size_bytes == result.bytes.len() as u64,
-            "incomplete_artifact_read"
-        );
-        Ok(result.bytes)
+        self.read_workflow_artifact(origin, id, version, None).await
+    }
+
+    async fn verify_artifact(
+        &self,
+        origin: &Origin,
+        id: &str,
+        version: &str,
+    ) -> anyhow::Result<()> {
+        // Resolve the exact version and open its blob under the same ACL as
+        // an ordinary read, without loading an entire attachment for preview.
+        self.read_workflow_artifact(origin, id, version, Some(1))
+            .await
+            .map(drop)
     }
 
     async fn prepare(
@@ -604,6 +639,11 @@ mod tests {
         assert!(!visible("workflow_run_cancel", &caps));
         caps.insert(TaskSchedule);
         assert!(visible("workflow_run", &caps));
+        assert!(visible("workflow_run_fork", &caps));
+        assert!(!visible(
+            "workflow_run_fork",
+            &BTreeSet::from([TaskCreate, TaskSchedule])
+        ));
         caps.insert(TaskControl);
         assert!(visible("workflow_run_pause", &caps));
         assert!(visible("workflow_run_cancel", &caps));

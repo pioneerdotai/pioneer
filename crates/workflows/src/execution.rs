@@ -31,6 +31,13 @@ pub(super) struct Execution {
 }
 
 impl Execution {
+    pub(super) fn inherited() -> Self {
+        let mut exec = Self::new(None);
+        exec.attempt_no = 0;
+        exec.transition(Status::Succeeded, None);
+        exec
+    }
+
     fn new(started_at: Option<u64>) -> Self {
         Self {
             suspension_id: None,
@@ -147,10 +154,16 @@ impl Run {
         let block = path
             .filter(|id| self.blocks.contains_key(*id))
             .or_else(|| self.branches().and_then(|_| self.current()));
-        json!({"sequence":sequence,"suspensionId":exec.and_then(|e|e.suspension_id.as_deref()),"resolution":exec.and_then(|e|e.resolution.as_deref()),"status":self.status,"stepId":if self.status.terminal(){None}else{self.current()},
+        let mut event = json!({"sequence":sequence,"suspensionId":exec.and_then(|e|e.suspension_id.as_deref()),"resolution":exec.and_then(|e|e.resolution.as_deref()),"status":self.status,"stepId":if self.status.terminal(){None}else{self.current()},
             "stepPath":path,"skippedStepIds":path.and_then(|id|self.decisions.get(id)),"attemptNo":exec.map(|e|e.attempt_no),"stepStatus":exec.map(|e|e.status),
             "timestamp":now_ms(),"blockId":block,"stepError":exec.and_then(|e|e.error.as_deref()),"completedSteps":self.outputs.len(),"error":self.error,
-            "taskAccepted":path.is_some_and(|id|self.bindings.contains_key(id))})
+            "taskAccepted":path.is_some_and(|id|self.bindings.contains_key(id))});
+        if sequence == 1
+            && let Some(fork) = &self.fork
+        {
+            event["fork"] = fork.summary();
+        }
+        event
     }
 
     pub(super) async fn step_views(&self, host: &dyn Host, reader: &Origin) -> Vec<Value> {
@@ -201,7 +214,15 @@ impl Run {
                 "completed":done,"checkpoint":if parent.is_some(){exec.and_then(|e|e.checkpoint)}else{done.then_some((i+1) as i64)},
                 "error":error.map(|code|json!({"code":code,"stepPath":id})),
             });
-            if let Some(wait) = exec.filter(|e| e.suspension_id.is_some()) {
+            item["beforeCheckpointId"] = json!(i);
+            if done && parent.is_none() {
+                item["checkpointId"] = json!(i + 1);
+            }
+            if let Some(origin) = self.inherited_from(id) {
+                item["inheritedFrom"] = origin;
+            }
+            if let Some(wait) = exec.filter(|e| e.suspension_id.is_some() || e.resolution.is_some())
+            {
                 item["suspensionId"] = json!(wait.suspension_id);
                 item["resolution"] = json!(wait.resolution);
             }

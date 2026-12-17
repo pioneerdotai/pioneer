@@ -544,6 +544,17 @@ impl MessageProcessor {
         super::apps::architecture().is_ok()
     }
 
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    pub(crate) fn workflow_code_image(language: &str) -> Option<String> {
+        use pioneer_apps::runtime::Environment;
+        let environment = match language {
+            "python" => Environment::Python,
+            "node" => Environment::Node,
+            _ => return None,
+        };
+        super::apps::provision::image(environment).ok()
+    }
+
     pub(super) async fn revalidate_workflow_step<'a>(
         &self,
         scope: &pioneer_crud::WorkflowScope,

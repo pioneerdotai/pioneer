@@ -24,6 +24,10 @@ pub struct Prompt {
 }
 
 impl Prompt {
+    pub(super) fn expired(&self) -> bool {
+        self.expires_at.is_some_and(|at| at <= execution::now_ms())
+    }
+
     pub fn new(
         question: String,
         description: Option<&str>,
@@ -315,10 +319,7 @@ impl Run {
             .iter_mut()
             .find(|w| w.pending() && w.id == id && form.is_none_or(|f| w.form == f))
             .context("suspension_not_found")?;
-        ensure!(
-            w.prompt.expires_at.is_none_or(|t| t > execution::now_ms()),
-            "suspension_expired"
-        );
+        ensure!(!w.prompt.expired(), "suspension_expired");
         let reply = match reply {
             Reply::Text(text) if form.is_some() && w.prompt.control != "select" => {
                 let value = if matches!(

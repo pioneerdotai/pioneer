@@ -293,6 +293,8 @@
 "timeline.workflow.archived" = "Archivado"
 "timeline.workflow.pausing" = "Pausando"
 "timeline.workflow.suspended" = "Esperando respuesta"
+"timeline.workflow.continued" = "Continuación desde el paso %{step}"
+"timeline.workflow.source" = "Ejecución original"
 "timeline.workflow.declined" = "Rechazado"
 "timeline.workflow.paused" = "En pausa"
 "timeline.workflow.cancelling" = "Cancelando"

@@ -291,6 +291,8 @@
 "timeline.workflow.archived" = "В архиве"
 "timeline.workflow.pausing" = "Приостанавливается"
 "timeline.workflow.suspended" = "Ожидает ответа"
+"timeline.workflow.continued" = "Продолжен с шага %{step}"
+"timeline.workflow.source" = "Исходный запуск"
 "timeline.workflow.declined" = "Отклонено"
 "timeline.workflow.paused" = "На паузе"
 "timeline.workflow.cancelling" = "Отменяется"

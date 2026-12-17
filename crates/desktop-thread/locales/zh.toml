@@ -293,6 +293,8 @@
 "timeline.workflow.archived" = "已归档"
 "timeline.workflow.pausing" = "正在暂停"
 "timeline.workflow.suspended" = "等待回复"
+"timeline.workflow.continued" = "从步骤 %{step} 继续"
+"timeline.workflow.source" = "原始运行"
 "timeline.workflow.declined" = "已拒绝"
 "timeline.workflow.paused" = "已暂停"
 "timeline.workflow.cancelling" = "正在取消"

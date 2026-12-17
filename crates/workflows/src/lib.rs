@@ -2,6 +2,7 @@
 //! owns the graph, command protocol, run lifecycle and recovery.
 mod contract;
 mod execution;
+mod fork;
 mod graph;
 mod predicate;
 mod program;
@@ -62,6 +63,9 @@ pub trait Host: Send + Sync {
     fn code_available(&self) -> bool {
         false
     }
+    fn code_image(&self, _language: &str) -> Option<String> {
+        None
+    }
     async fn execute_code(&self, _call: CodeInvocation) -> Result<Value> {
         anyhow::bail!("code_unavailable")
     }
@@ -86,6 +90,10 @@ pub trait Host: Send + Sync {
         true
     }
     async fn artifact(&self, origin: &Origin, id: &str, version: &str) -> Result<Vec<u8>>;
+
+    async fn verify_artifact(&self, origin: &Origin, id: &str, version: &str) -> Result<()> {
+        self.artifact(origin, id, version).await.map(drop)
+    }
     async fn prepare(
         &self,
         origin: &Origin,
@@ -202,6 +210,8 @@ struct Branch {
 }
 #[derive(Serialize, Deserialize)]
 struct Run {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fork: Option<fork::Fork>,
     #[serde(default)]
     waits: Vec<suspension::Suspension>,
     #[serde(default)]
@@ -323,7 +333,7 @@ impl Run {
         )
     }
     fn view(&self, row: &Record) -> Value {
-        let mut actions = vec!["get", "result"];
+        let mut actions = vec!["get", "result", "fork"];
         use Status::*;
         match self.status {
             Suspended => actions.extend(["pause", "cancel"]),
@@ -350,7 +360,7 @@ impl Run {
         work.extend(
             self.kinds
                 .iter()
-                .filter(|(_, kind)| matches!(kind.as_str(), "input" | "code" | "tool"))
+                .filter(|(_, kind)| matches!(kind.as_str(), "agent" | "input" | "code" | "tool"))
                 .map(|(id, _)| id.as_str()),
         );
         let completed = work
@@ -368,7 +378,7 @@ impl Run {
             Cancelled => Some("cancelled_by_request"),
             _ => None,
         });
-        json!({"kind":"run","runId":row.id,"workflowId":row.workflow_id,"revision":self.revision,
+        let mut view = json!({"kind":"run","runId":row.id,"checkpointId":self.outputs.len(),"workflowId":row.workflow_id,"revision":self.revision,
                "title":self.title,"status":self.status,"sequence":row.version,
                "stepId":if self.status.terminal(){None}else{self.current()},
                "errorStepPath":self.failure_path(),
@@ -379,7 +389,11 @@ impl Run {
                "suspensions":self.wait_views(),
                "parallel":self.block_view(),"activeStepIds":self.active_ids(),
                "error":self.error,"cancelRequested":self.cancel_requested || self.status==Cancelling || self.reconcile_to==Some(Cancelling),
-               "availableActions":actions})
+               "availableActions":actions});
+        if let Some(fork) = &self.fork {
+            view["fork"] = fork.summary();
+        }
+        view
     }
     fn control(&mut self, name: &str, reason: Option<String>) -> Result<()> {
         use Status::*;
@@ -451,7 +465,7 @@ impl Run {
                 id,
                 wf,
                 sequence,
-                serde_json::to_string(self)?,
+                self.stored_body()?,
                 self.status.active()
                     || self.next_expiry().is_some()
                     || self.reconcile_to.is_some()
@@ -529,6 +543,22 @@ impl Plan {
         actions: &mut Vec<pioneer_crud::AgentCommitInput>,
     ) -> Result<Run> {
         self.check_input(&input)?;
+        self.prepare_run(host, origin, revision, title, input, actions, None)
+            .await
+    }
+
+    // Forks validate the restored boundary and the actual target input before
+    // admission. Never schedule a Task grant for a result being inherited.
+    async fn prepare_run(
+        &self,
+        host: &dyn Host,
+        origin: &Origin,
+        revision: i64,
+        title: String,
+        input: Value,
+        actions: &mut Vec<pioneer_crud::AgentCommitInput>,
+        fork: Option<fork::Fork>,
+    ) -> Result<Run> {
         let mut launches = vec![];
         for step in self.agents() {
             if let Op::Agent {
@@ -559,7 +589,9 @@ impl Plan {
                         }
                         error
                     })?;
-                if let Some(action) = action {
+                if let Some(action) = action
+                    && !fork.as_ref().is_some_and(|f| f.inherits(&step.id))
+                {
                     actions.push(action)
                 }
                 launches.push(Launch {
@@ -595,6 +627,7 @@ impl Plan {
             Value::Null
         };
         Ok(Run {
+            fork,
             waits: vec![],
             closed_forms: Default::default(),
             authority,

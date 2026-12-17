@@ -23,3 +23,11 @@ Read `workflow_run_get` with `view=steps`. Use the run's pinned revision to insp
 - For `output_schema_failed`, a Task may have succeeded while its structured result failed validation. Inspect permitted field diagnostics and the pinned output schema. Fix the contract or instructions before a new run.
 - For `bindingRestricted` or `access_denied`, respect current access. A visible workflow does not guarantee access to its linked Task or result. Report only the progress and cause that are available.
 - Use `view=events` for history or `afterSequence` for later changes. If `historyTruncated` is true, reload the step snapshot and continue from its `sequence`. Do not infer missing outcomes from the retained events alone.
+
+## Continuing a run
+
+- `checkpoint_mismatch` or `checkpoint_incompatible` means the selected boundary or a dependency changed. Read `suggestedCheckpointId` and `suggestedTargetPath` together and preview again. Explain any additional repeated effects before proceeding.
+- For `checkpoint_unavailable`, verify the source step and exact artifact version. A later artifact version can contain different data. Choose an earlier checkpoint to regenerate the missing result if appropriate.
+- For `preview_changed`, obtain a new preview. A parallel sibling may have finished or a launch selection may have changed.
+- For `target_skipped`, inspect the block's predicates and input. For `access_denied`, check the current permissions on the workflow and linked Tasks. For `tool_changed`, inspect the available tool contract and publish a compatible revision.
+- A previous approval cannot authorize a repeated action. For a changed patch, inspect the current base and request a fresh decision on the new patch.

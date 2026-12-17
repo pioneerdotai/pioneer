@@ -259,7 +259,7 @@ pub(super) fn failure_detail(error: &anyhow::Error) -> &'static str {
         _ => "startup_error",
     }
 }
-pub(super) fn image(environment: pioneer_apps::runtime::Environment) -> Result<String> {
+pub(in crate::message) fn image(environment: pioneer_apps::runtime::Environment) -> Result<String> {
     let value: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../packaging/app-runtimes/runtime-catalog.candidate.json"
     ))?;

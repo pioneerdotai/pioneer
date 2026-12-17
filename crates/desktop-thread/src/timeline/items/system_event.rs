@@ -270,43 +270,98 @@ impl RowPresentation {
                 Some("blocked" | "paused") => cx.theme().warning,
                 _ => cx.theme().foreground,
             };
-            let content =
-                h_flex()
-                    .w_full()
-                    .gap_3()
-                    .items_center()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .px_3()
-                    .py_2()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div().text_sm().overflow_hidden().text_ellipsis().child(
-                                    details["title"].as_str().unwrap_or_default().to_owned(),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(meta),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_sm()
-                            .text_color(tone)
-                            .child(label.to_string()),
-                    )
-                    .into_any_element();
+            let fork = &details["fork"];
+            let source = fork["sourceItemId"]
+                .as_str()
+                .zip(fork["targetPath"].as_str());
+            let content = h_flex()
+                .w_full()
+                .gap_3()
+                .items_center()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().border)
+                .px_3()
+                .py_2()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(details["title"].as_str().unwrap_or_default().to_owned()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(meta),
+                        )
+                        .when_some(source, |column, (item, step)| {
+                            let source_item = item.to_owned();
+                            let entry_id = entry.id.clone();
+                            let card = &fork["sourceCard"];
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            entry_id.hash(&mut hasher);
+                            column
+                                .child(
+                                    div()
+                                        .id(("workflow-source", hasher.finish()))
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .hover(|s| s.underline())
+                                        .child(format!(
+                                            "{} · {}",
+                                            t!("timeline.workflow.continued", step = step),
+                                            t!("timeline.workflow.source")
+                                        ))
+                                        .on_click(self.actions.listener(
+                                            move |this, _, window, cx| {
+                                                if !this.scroll_to_timeline_item(&source_item, cx) {
+                                                    this.toggle_timeline_item_expanded(
+                                                        &entry_id, window, cx,
+                                                    );
+                                                }
+                                            },
+                                        )),
+                                )
+                                .when(self.is_expanded(), |column| {
+                                    column.child(
+                                        v_flex()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "{} · v{} · {} · {}/{}",
+                                                card["title"].as_str().unwrap_or_default(),
+                                                fork["sourceRevision"],
+                                                card["status"].as_str().unwrap_or_default(),
+                                                card["completed"],
+                                                card["total"]
+                                            ))
+                                            .child(
+                                                fork["sourceRunId"]
+                                                    .as_str()
+                                                    .unwrap_or_default()
+                                                    .to_string(),
+                                            ),
+                                    )
+                                })
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .text_color(tone)
+                        .child(label.to_string()),
+                )
+                .into_any_element();
             return self.render_item_row(top_spacing, is_last_row, content_width, content);
         }
         let presentation = system_event_presentation(

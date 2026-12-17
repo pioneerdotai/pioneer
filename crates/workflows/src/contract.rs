@@ -38,6 +38,11 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "workflowId revision inputData requestId",
             "",
         ),
+        "workflow_run_fork" => (
+            "Continue from a step on the same or a compatible revision. Get beforeCheckpointId from workflow_run_get view=steps and pass it as checkpointId. Preview first with preview=true (no writes). Review reusedSteps, repeatedSteps, approvals and issues. Omit preview and send requestId and the returned previewHash to create a linked run.",
+            "sourceRunId checkpointId targetPath revision requestId",
+            "preview previewHash overrides",
+        ),
         "workflow_run_get" => (
             "Read status, progress and available actions. Use view=steps for execution outcomes and checkpoints or view=events for the complete history or changes after a sequence.",
             "runId",
@@ -79,7 +84,15 @@ pub(crate) fn schema(name: &str) -> Value {
         .chain(optional.split_whitespace())
     {
         fields[key] = match key {
-            "archived" => json!({"type":"boolean"}),
+            "archived" | "preview" => json!({"type":"boolean"}),
+            "checkpointId" => {
+                json!({"type":"integer","minimum":0,"description":"Number of completed top-level steps before the target. Zero starts at the beginning."})
+            }
+            "overrides" => json!({"type":"object","properties":{
+                "initData":{"description":"Replacement initial workflow input."},
+                "inputData":{"description":"Replacement input for the selected step only."},
+                "resumeData":{"description":"Data answer for a selected input step. Cannot grant approval."}
+            },"additionalProperties":false}),
             "formatVersion" => json!({"type":"integer","enum":[1]}),
             "expectedRevision" | "revision" => json!({"type":"integer","minimum":1}),
             "mode" => {
@@ -107,6 +120,10 @@ pub(crate) fn schema(name: &str) -> Value {
         };
     }
     let mut shape = json!({"type":"object","properties":fields,"required":required.split_whitespace().collect::<Vec<_>>(),"additionalProperties":false});
+    if name == "workflow_run_fork" {
+        // Preview is a read and needs no command receipt.
+        shape["required"] = json!(["sourceRunId", "checkpointId", "targetPath", "revision"]);
+    }
     if name == "workflow_run_resume" {
         shape["dependentRequired"] =
             json!({"suspensionId":["resumeData"],"resumeData":["suspensionId"]});
@@ -146,6 +163,12 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
         }
     }
     for key in operation(name).1.split_whitespace() {
+        if name == "workflow_run_fork"
+            && key == "requestId"
+            && args.get("preview") == Some(&Value::Bool(true))
+        {
+            continue;
+        }
         if args.get(key).is_none() {
             return Err(InvalidArguments(format!("missing {key}")));
         }
@@ -154,6 +177,14 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
         && args.contains_key("suspensionId") != args.contains_key("resumeData")
     {
         return Err(invalid("provide both suspensionId and resumeData"));
+    }
+    if name == "workflow_run_fork"
+        && let Some(Value::Object(overrides)) = args.get("overrides")
+        && overrides
+            .keys()
+            .any(|k| !matches!(k.as_str(), "initData" | "inputData" | "resumeData"))
+    {
+        return Err(invalid("unknown fork override"));
     }
     if name == "workflow_run_wait" {
         match args.get("mode").and_then(Value::as_str) {

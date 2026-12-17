@@ -58,6 +58,12 @@ Choose `parallel` when independent work belongs to the same process and the next
 
 Give every step a unique ID. Each branch starts with the same JSON value. Add an `inputMapping` to a branch that needs a different view. Read sibling results only after the block, by ID. All branches must succeed. Use ordinary `mapping` steps alone when no model is needed. See [branch examples](references/tool-schemas.md#parallel-steps).
 
+## Continue from a chosen step
+
+When a user wants to keep completed work and change the rest, read `workflow_run_get` with `view: "steps"`. Save edits as a new revision when needed. Preview `workflow_run_fork` with `sourceRunId`, the target's `beforeCheckpointId` as `checkpointId`, its `stepPath` as `targetPath`, the intended `revision` and `preview: true`. For independent branches select the branch ID to keep successful siblings. Select the block to repeat all its branches.
+
+Explain what will be reused, what may run again and which actions require approval. Account for external effects that already happened. When the continuation is authorized, use the same arguments without `preview`, add the returned `previewHash` and a fresh `requestId`. Follow the new `runId`. The original stays available for comparison. See [checkpoint selection and overrides](references/tool-schemas.md#continuing-from-a-checkpoint).
+
 ## Follow one run
 
 When the user wants the result, call `workflow_run_wait` once with just `{"runId":"…"}` as soon as you have an active run ID. The default `completion` mode waits through intermediate steps until the run succeeds, fails, times out, is declined, is cancelled, pauses, waits for user input or becomes blocked. No preliminary status call or polling loop is needed. On success, read `workflow_run_result` for the full value. For a background launch, return the confirmed run ID and status without waiting.
