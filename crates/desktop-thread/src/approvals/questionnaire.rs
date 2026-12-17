@@ -12,21 +12,21 @@ pub(super) struct WorkflowDrafts {
     fields: std::collections::BTreeMap<String, ApprovalForm>,
 }
 impl WorkflowDrafts {
-    pub(super) fn reconcile(&mut self, p: Option<&ApprovalActionPublication>) {
-        let questions = p
-            .filter(|p| p.can_respond)
-            .and_then(|p| p.request.as_ref())
-            .and_then(PendingRequest::workflow_form)
-            .and_then(|f| f["questions"].as_array());
-        self.fields
-            .retain(|id, _| questions.is_some_and(|qs| qs.iter().any(|q| q["id"] == id.as_str())));
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|id| !self.fields.contains_key(id))
-        {
-            self.current = None;
-        }
+    fn select(
+        &mut self,
+        request: &PendingRequest,
+        generation: u64,
+        question: &Value,
+        window: &mut Window,
+        cx: &mut Context<PendingRequestView>,
+    ) -> Option<&mut ApprovalForm> {
+        let id = question["id"].as_str()?;
+        self.current = Some(id.to_owned());
+        Some(
+            self.fields.entry(id.to_owned()).or_insert_with(|| {
+                ApprovalForm::new(request, generation, Some(question), window, cx)
+            }),
+        )
     }
 }
 
@@ -386,11 +386,111 @@ impl PendingRequestView {
         }
     }
 
-    pub(super) fn render_questionnaire(
+    fn select_workflow_question(
         &mut self,
+        generation: u64,
+        target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.form_active(generation) {
+            return;
+        }
+        let input = self.binding.input.borrow().clone();
+        if let Some(request) = input.as_ref().and_then(|p| p.request.as_ref())
+            && let Some(question) = request
+                .workflow_form()
+                .and_then(|f| f["questions"].as_array())
+                .and_then(|qs| qs.iter().find(|q| q["id"] == target))
+            && self
+                .workflow
+                .select(request, generation, question, window, cx)
+                .is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn reconcile_questionnaire(
+        &mut self,
+        input: Option<&ApprovalActionPublication>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((input, request, generation)) = input.and_then(|p| {
+            let request = p.request.as_ref()?;
+            (p.can_respond && uses_questionnaire(request)).then_some((
+                p,
+                request,
+                p.request_generation?,
+            ))
+        }) else {
+            self.questionnaire = None;
+            self.workflow = WorkflowDrafts::default();
+            return;
+        };
+
+        let form = if let Some(workflow) = request.workflow_form() {
+            self.questionnaire = None;
+            let questions = workflow["questions"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            // Independent waits can arrive or finish while the user is typing.
+            // Keep editors by suspension ID and create one only when selected.
+            self.workflow
+                .fields
+                .retain(|id, _| questions.iter().any(|q| q["id"] == id.as_str()));
+            let Some(question) = questions
+                .iter()
+                .find(|q| q["id"].as_str() == self.workflow.current.as_deref())
+                .or_else(|| questions.first())
+            else {
+                self.workflow.current = None;
+                return;
+            };
+            let Some(form) = self
+                .workflow
+                .select(request, generation, question, window, cx)
+            else {
+                return;
+            };
+            form
+        } else {
+            self.workflow = WorkflowDrafts::default();
+            if self
+                .questionnaire
+                .as_ref()
+                .is_some_and(|form| !form.matches(Some(input)))
+            {
+                self.questionnaire = None;
+            }
+            self.questionnaire
+                .get_or_insert_with(|| ApprovalForm::new(request, generation, None, window, cx))
+        };
+
+        if matches!(input.state, ApprovalActionState::Failed { .. })
+            && form.failure != Some(input.generation)
+            && let Some(item) = form.state.read(cx).current_item().cloned()
+        {
+            form.failure = Some(input.generation);
+            let message = if request.workflow_form().is_none()
+                && request.kind == PendingRequestKind::UserInput
+            {
+                t!("approval.save_error")
+            } else {
+                t!("approval.send_error")
+            };
+            form.state.update(cx, |s, cx| {
+                let _ = s.set_external_error(&item, message.to_string(), cx);
+            });
+        }
+    }
+
+    pub(super) fn render_questionnaire(
+        &self,
         input: &ApprovalActionPublication,
         request: &PendingRequest,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(generation) = input.request_generation else {
@@ -401,7 +501,6 @@ impl PendingRequestView {
             .and_then(|f| f["questions"].as_array());
         let secrets = questions.is_none() && request.kind == PendingRequestKind::UserInput;
         if !input.can_respond {
-            self.questionnaire = None;
             return div()
                 .text_color(cx.theme().muted_foreground)
                 .child(if secrets {
@@ -415,35 +514,26 @@ impl PendingRequestView {
                 })
                 .into_any_element();
         }
-        let mut position = 0;
-        let current = questions.and_then(|qs| {
-            position = qs
-                .iter()
-                .position(|q| q["id"].as_str() == self.workflow.current.as_deref())
-                .unwrap_or(0);
-            qs.get(position)
-        });
-        let form = if let Some(q) = current {
-            let Some(id) = q["id"].as_str() else {
+        let (form, current, position) = if let Some(qs) = questions {
+            let Some(id) = self.workflow.current.as_deref() else {
                 return div().into_any_element();
             };
-            self.workflow.current = Some(id.to_owned());
-            self.workflow
-                .fields
-                .entry(id.to_owned())
-                .or_insert_with(|| ApprovalForm::new(request, generation, Some(q), window, cx))
-        } else {
-            if questions.is_some() {
+            let Some((position, q)) = qs.iter().enumerate().find(|(_, q)| q["id"] == id) else {
                 return div().into_any_element();
-            }
-            if self
+            };
+            let Some(form) = self.workflow.fields.get(id) else {
+                return div().into_any_element();
+            };
+            (form, Some(q), position)
+        } else {
+            let Some(form) = self
                 .questionnaire
                 .as_ref()
-                .is_none_or(|f| !f.matches(Some(input)))
-            {
-                self.questionnaire = Some(ApprovalForm::new(request, generation, None, window, cx));
-            }
-            self.questionnaire.as_mut().unwrap()
+                .filter(|form| form.matches(Some(input)))
+            else {
+                return div().into_any_element();
+            };
+            (form, None, 0)
         };
         let state = &form.state;
         let Some(item) = state.read(cx).current_item().cloned() else {
@@ -459,19 +549,6 @@ impl PendingRequestView {
         let first = progress.current() == 1;
         let last = progress.current() == progress.total();
         let busy = matches!(input.state, ApprovalActionState::Pending);
-        if matches!(input.state, ApprovalActionState::Failed { .. })
-            && form.failure != Some(input.generation)
-        {
-            form.failure = Some(input.generation);
-            let message = if secrets {
-                t!("approval.save_error")
-            } else {
-                t!("approval.send_error")
-            };
-            state.update(cx, |s, cx| {
-                let _ = s.set_external_error(&item, message.to_string(), cx);
-            });
-        }
         let error = state.read(cx).error(&item);
         let retry = error.is_some_and(|e| e.message().is_some());
         let label = match (secrets, busy, retry, last) {
@@ -576,11 +653,8 @@ impl PendingRequestView {
                 {
                     actions =
                         actions.child(form_button(name, label.to_string(), false, busy).on_click(
-                            cx.listener(move |view, _, _, cx| {
-                                if view.form_active(generation) {
-                                    view.workflow.current = Some(target.clone());
-                                    cx.notify();
-                                }
+                            cx.listener(move |view, _, window, cx| {
+                                view.select_workflow_question(generation, &target, window, cx);
                             }),
                         ));
                 }
@@ -736,6 +810,7 @@ mod tests {
                 can_respond: true,
                 state: ApprovalActionState::Idle,
             }));
+            view.update(cx, |view, cx| view.reconcile_publication(window, cx));
             Host(view)
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -811,6 +886,20 @@ mod tests {
             );
             assert_eq!(editor.read(cx).value().to_string(), "First\nSecond");
         });
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.select_workflow_question(8, "title", window, cx);
+                assert_eq!(v.workflow.current.as_deref(), Some("notes"));
+                v.select_workflow_question(9, "title", window, cx);
+                assert_eq!(v.workflow.current.as_deref(), Some("title"));
+                assert!(v.workflow.fields.contains_key("title"));
+                v.select_workflow_question(9, "notes", window, cx);
+                assert_eq!(v.workflow.current.as_deref(), Some("notes"));
+                let retained = v.workflow.fields["notes"].textarea.as_ref().unwrap();
+                assert_eq!(retained.entity_id(), editor.entity_id());
+                assert_eq!(retained.read(cx).value().to_string(), "First\nSecond");
+            });
+        });
         show(cx, 10, json!([title]));
         cx.update(|_, cx| {
             let draft = &view.read(cx).workflow;
@@ -864,7 +953,17 @@ mod tests {
                 next.request_generation = Some(8);
                 *view.binding.input.borrow_mut() = Some(Arc::new(next));
                 view.reconcile_publication(window, cx);
-                assert!(view.questionnaire.is_none());
+                let replacement = view.questionnaire.as_ref().unwrap();
+                assert_ne!(replacement.state.entity_id(), state.entity_id());
+                assert!(
+                    replacement
+                        .state
+                        .read(cx)
+                        .answer("A")
+                        .unwrap()
+                        .freeform()
+                        .is_none_or(|value| value.is_empty())
+                );
                 assert!(!view.form_active(7));
             });
         });

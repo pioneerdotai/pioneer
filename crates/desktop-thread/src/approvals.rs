@@ -120,7 +120,7 @@ impl PendingRequestView {
             });
             let release =
                 cx.on_release_in(window, |view, window, cx| view.dismiss_dialog(window, cx));
-            Self {
+            let mut view = Self {
                 client,
                 thread_id,
                 request_id,
@@ -133,19 +133,14 @@ impl PendingRequestView {
                 workflow: Default::default(),
                 dialog_open: Rc::new(Cell::new(false)),
                 dialog_generation: Cell::new(None),
-            }
+            };
+            view.reconcile_publication(window, cx);
+            view
         })
     }
-    fn reconcile_publication(&mut self, window: &mut Window, cx: &mut App) {
+    fn reconcile_publication(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.binding.input.borrow().clone();
-        self.workflow.reconcile(input.as_deref());
-        if self
-            .questionnaire
-            .as_ref()
-            .is_some_and(|form| !form.matches(input.as_deref()))
-        {
-            self.questionnaire = None;
-        }
+        self.reconcile_questionnaire(input.as_deref(), window, cx);
         if input.as_ref().is_none_or(|p| {
             !p.can_respond
                 || (self.dialog_open.get() && p.request_generation != self.dialog_generation.get())
@@ -187,7 +182,7 @@ impl PendingRequestView {
     }
 }
 impl Render for PendingRequestView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(input) = self.binding.input.borrow().clone() else {
             return div().into_any_element();
         };
@@ -195,7 +190,7 @@ impl Render for PendingRequestView {
             return div().into_any_element();
         };
         if questionnaire::uses_questionnaire(&request) {
-            return self.render_questionnaire(&input, &request, window, cx);
+            return self.render_questionnaire(&input, &request, cx);
         }
         self.render_pending_request_card(request, cx)
     }
