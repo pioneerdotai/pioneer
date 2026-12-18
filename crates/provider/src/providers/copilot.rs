@@ -776,6 +776,7 @@ impl crate::traits::Provider for CopilotProvider {
             streaming: true,
             vision: true,
             tool_calling: true,
+            decision: true,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities {

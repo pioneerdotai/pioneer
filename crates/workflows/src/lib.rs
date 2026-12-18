@@ -4,7 +4,9 @@ mod triggers;
 pub use triggers::{accept_webhook, webhook_binding};
 mod batch;
 mod bundle;
+mod context;
 mod contract;
+pub use context::DecisionCall;
 mod execution;
 mod fork;
 mod graph;
@@ -72,6 +74,20 @@ pub trait Host: Send + Sync {
         _create: bool,
     ) -> Result<(String, String)> {
         anyhow::bail!("webhook_unavailable")
+    }
+    async fn decision_models(&self, _origin: &Origin, _provider: &str) -> Result<Value> {
+        Ok(json!([]))
+    }
+    async fn decision_profile(
+        &self,
+        _origin: &Origin,
+        _authority: Option<&Value>,
+        _config: &Value,
+    ) -> Result<Value> {
+        anyhow::bail!("decision_unavailable")
+    }
+    async fn decide(&self, _call: DecisionCall) -> Result<Value> {
+        anyhow::bail!("decision_unavailable")
     }
     async fn catalog(&self, _origin: &Origin) -> Result<Vec<ProgramTool>> {
         Ok(vec![])
@@ -240,6 +256,8 @@ struct Branch {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Run {
+    #[serde(default)]
+    data: context::RunData,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     wake_at: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -422,6 +440,8 @@ impl Run {
                     matches!(
                         kind.as_str(),
                         "agent"
+                            | "classifier"
+                            | "state"
                             | "input"
                             | "code"
                             | "tool"
@@ -670,7 +690,10 @@ impl Plan {
             if slots.insert(slot.clone())
                 && let Some(dep) = self.children.get(&slot)
             {
-                todo.extend(dep.pins.values().map(bundle::Pin::slot));
+                todo.extend(dep.executables().filter_map(|s| match &s.op {
+                    Op::Workflow(pin) => Some(pin.slot()),
+                    _ => None,
+                }));
             }
         }
         slots
@@ -771,15 +794,19 @@ impl Plan {
                 });
             }
         }
-        let authority = if self
-            .executables()
-            .any(|s| matches!(s.op, Op::Input(_) | Op::Tool(_) | Op::Code { .. }))
-        {
+        let authority = if self.executables().any(|s| {
+            matches!(
+                s.op,
+                Op::Input(_) | Op::Tool(_) | Op::Classifier(_) | Op::Code { .. }
+            )
+        }) {
             host.program_authority(origin).await?
         } else {
             Value::Null
         };
-        Ok(self.new_run(origin, revision, title, input, launches, authority, fork))
+        let mut run = self.new_run(origin, revision, title, input, launches, authority, fork);
+        run.resolve_decisions(host, self).await?;
+        Ok(run)
     }
     fn new_run(
         &self,
@@ -809,6 +836,7 @@ impl Plan {
             })
             .collect();
         Run {
+            data: context::RunData::new(&self.doc.id),
             wake_at: Default::default(),
             trigger: None,
             trigger_path: vec![],

@@ -286,6 +286,8 @@ pub(crate) async fn before_send(
     let path = request.url().path();
     let route_kind = if path.ends_with("/api/show") {
         "provider_preparation"
+    } else if path.ends_with("/decisions") || path.ends_with("/systemone") {
+        "decision_inference"
     } else if path.ends_with("/embeddings") {
         "embedding_inference"
     } else if path.ends_with("/files") {
@@ -325,6 +327,8 @@ pub(crate) async fn before_send(
                     ("tools", "tool_definitions"),
                     ("messages", "messages"),
                     ("input", "input"),
+                    ("state", "input"),
+                    ("questions", "decision_questions"),
                     ("contents", "messages"),
                 ] {
                     if let Some(component) = value.get(field) {
@@ -392,9 +396,10 @@ pub(crate) fn headers_received(
     observation: &DispatchObservation,
     elapsed: std::time::Duration,
     dispatch_point: Value,
+    http_status: u16,
 ) {
     observation.record(json!({"dispatch_start":dispatch_point,"dispatch_start_basis":"reqwest_send_future_poll_boundary_confirmed_by_response_headers",
-        "phase":"headers_received","request_sent":true,"elapsed_ns":elapsed.as_nanos().min(u64::MAX as u128) as u64,
+        "phase":"headers_received","http_status":http_status,"request_sent":true,"elapsed_ns":elapsed.as_nanos().min(u64::MAX as u128) as u64,
         "timing_basis":"monotonic_send_to_headers"}));
 }
 pub(crate) fn body_finished(observation: &DispatchObservation, elapsed: std::time::Duration) {
@@ -439,7 +444,7 @@ mod tests {
             let builder=reqwest::Client::new().post("https://example.invalid/v1/responses")
                 .json(&json!({"instructions":"RENDERED_PRIVATE","input":[{"role":"user","content":"VISIBLE_PRIVATE"}],"service_tier":"priority","tools":[{"type":"function","name":"fixture"}]}));
             let dispatch=before_send(&builder).await?.unwrap();
-            headers_received(&dispatch,std::time::Duration::from_millis(2),observation_point());
+            headers_received(&dispatch,std::time::Duration::from_millis(2),observation_point(),403);
             body_finished(&dispatch,std::time::Duration::from_millis(5));
             anyhow::Ok(7)
         }),move |fact|{
@@ -462,6 +467,7 @@ mod tests {
         );
         assert!(facts[0]["context_manifest"]["rendered_definitions_hash"].is_string());
         assert_eq!(facts[1]["request_sent"], true);
+        assert_eq!(facts[1]["http_status"], 403);
         assert!(!serde_json::to_string(&*facts).unwrap().contains("PRIVATE"));
     }
 

@@ -6062,6 +6062,29 @@ impl MessageProcessor {
                         }
                     }
                 }
+                methods::PROVIDER_DECISION_MODELS_LIST => {
+                    let params_value = request.params.unwrap_or_else(empty_object_value);
+                    match serde_json::from_value::<ProviderListModelsParams>(params_value) {
+                        Ok(params) => {
+                            self.provider_list_decision_models(&context, request.id, params)
+                                .await;
+                        }
+                        Err(error) => {
+                            self.send_error(
+                                connection_id,
+                                JsonRpcErrorResponse::new(
+                                    Some(request.id),
+                                    INVALID_PARAMS_CODE,
+                                    format!(
+                                        "invalid params for `{}`: {error}",
+                                        methods::PROVIDER_DECISION_MODELS_LIST
+                                    ),
+                                ),
+                            )
+                            .await;
+                        }
+                    }
+                }
                 methods::PROVIDER_TRANSCRIPTION_MODELS_LIST => {
                     let params_value = request.params.unwrap_or_else(empty_object_value);
                     match serde_json::from_value::<ProviderListModelsParams>(params_value) {

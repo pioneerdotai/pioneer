@@ -814,6 +814,13 @@ impl GatewayWsCommandSender {
         client_ws_commands::provider_list_embedding_models(self, params)
     }
 
+    pub fn provider_list_decision_models(
+        &self,
+        params: ProviderListModelsParams,
+    ) -> Result<ProviderListModelsResponse> {
+        client_ws_commands::provider_list_decision_models(self, params)
+    }
+
     pub fn provider_list_transcription_models(
         &self,
         params: ProviderListModelsParams,

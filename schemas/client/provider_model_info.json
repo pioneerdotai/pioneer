@@ -421,6 +421,12 @@
     "ProviderModelCapabilities": {
       "type": "object",
       "properties": {
+        "decision": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "embeddings": {
           "type": [
             "boolean",
@@ -465,6 +471,21 @@
           "minimum": 0
         },
         "output_modalities": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "probabilityDistribution": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "questionTypes": {
           "type": [
             "array",
             "null"

@@ -28,13 +28,54 @@ fn path(raw: &str) -> &str {
         .unwrap_or(s)
         .trim()
 }
+fn context_path(v: &Value) -> Option<String> {
+    ["systemContext", "requestContext", "state"]
+        .iter()
+        .find_map(|root| {
+            let path = v.get(format!("{root}Path"))?.as_str()?;
+            Some(if path.is_empty() {
+                root.to_string()
+            } else {
+                format!("{root}.{path}")
+            })
+        })
+}
+pub(super) fn context_paths(v: &Value, paths: &mut std::collections::BTreeSet<Vec<String>>) {
+    if let Some(raw) = v
+        .get("path")
+        .and_then(Value::as_str)
+        .map(path)
+        .map(str::to_owned)
+        .or_else(|| context_path(v))
+    {
+        let keys = raw.split('.').map(str::to_owned).collect::<Vec<_>>();
+        if matches!(
+            keys[0].as_str(),
+            "state" | "systemContext" | "requestContext"
+        ) {
+            paths.insert(keys);
+        }
+    }
+    for field in ["arg", "left", "right", "value"] {
+        if let Some(child) = v.get(field) {
+            context_paths(child, paths);
+        }
+    }
+    if let Some(args) = v["args"].as_array() {
+        for arg in args {
+            context_paths(arg, paths);
+        }
+    }
+}
 pub fn valid(p: &Value, prior: &impl Fn(&str) -> bool) -> bool {
     let scalar = |v: &Value| !v.is_object() && !v.is_array();
     let reference = |v: &Value| {
         v.as_str().is_some_and(|s| {
             let mut keys = path(s).split('.');
             match keys.next() {
-                Some("inputData" | "initData") => true,
+                Some("inputData" | "initData" | "requestContext" | "systemContext" | "state") => {
+                    true
+                }
                 Some("stepResults") => keys.next().is_some_and(prior),
                 _ => false,
             }
@@ -42,7 +83,10 @@ pub fn valid(p: &Value, prior: &impl Fn(&str) -> bool) -> bool {
     };
     let operand = |v: &Value| {
         v.as_object().is_some_and(|m| {
-            m.len() == 1 && (v.get("literal").is_some_and(scalar) || reference(&v["path"]))
+            m.len() == 1
+                && (v.get("literal").is_some_and(scalar)
+                    || reference(&v["path"])
+                    || context_path(v).is_some())
         })
     };
     let Some(obj) = p.as_object() else {
@@ -73,6 +117,7 @@ pub fn valid(p: &Value, prior: &impl Fn(&str) -> bool) -> bool {
 }
 
 pub struct Context<'a> {
+    pub extra: Option<&'a Value>,
     pub initial: &'a Value,
     pub current: &'a Value,
     pub results: BTreeMap<&'a str, &'a Value>,
@@ -81,6 +126,7 @@ impl Context<'_> {
     fn lookup<'a>(&'a self, raw: &str) -> Option<std::borrow::Cow<'a, Value>> {
         let mut keys = path(raw).split('.').peekable();
         let mut v = match keys.next()? {
+            ns @ ("requestContext" | "systemContext" | "state") => self.extra?.get(ns)?,
             "initData" => self.initial,
             "inputData" => self.current,
             "stepResults" => *self.results.get(keys.next()?).filter(|x| !x.is_null())?,
@@ -106,6 +152,9 @@ impl Context<'_> {
         if let Some(v) = operand.get("literal") {
             Some(std::borrow::Cow::Borrowed(v))
         } else {
+            if let Some(path) = context_path(operand) {
+                return self.lookup(&path);
+            }
             self.lookup(operand["path"].as_str()?)
         }
     }

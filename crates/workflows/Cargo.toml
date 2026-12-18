@@ -9,6 +9,8 @@ authors.workspace = true
 anyhow.workspace = true
 pioneer-triggers.workspace = true
 chrono.workspace = true
+iana-time-zone = "0.1"
+pioneer-provider.workspace = true
 async-trait.workspace = true
 hex.workspace = true
 jsonschema = { version = "0.61", default-features = false }

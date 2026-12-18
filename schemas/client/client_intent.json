@@ -6727,6 +6727,7 @@
         "video",
         "speech",
         "embeddings",
+        "decision",
         "transcription"
       ]
     },
@@ -8386,6 +8387,7 @@
         "AuxiliaryChat",
         "SelfImprovement",
         "Embeddings",
+        "Decision",
         "Transcription"
       ]
     },
@@ -9031,6 +9033,22 @@
           "required": [
             "kind",
             "enabled"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "decision_model"
+            },
+            "selection": {
+              "$ref": "#/$defs/GatewayModelSelection"
+            }
+          },
+          "required": [
+            "kind",
+            "selection"
           ]
         },
         {

@@ -424,6 +424,10 @@ microphone_no_input_stream = "默认麦克风无法提供输入流。"
 microphone_capture_failed = "麦克风采集失败：%{error}"
 
 
+[settings.decision.model]
+label = "决策模型"
+description = "工作流分类器的默认模型。留空时使用发起代理的模型。"
+
 [settings.compaction.model]
 description = "用于自动总结对话历史的模型。"
 label = "压缩模型"

@@ -353,6 +353,9 @@
         "compaction_model": {
           "source": "inherit"
         },
+        "decision_model": {
+          "source": "inherit"
+        },
         "keepawake": false,
         "model_catalog": {
           "catalog_available": false,
@@ -522,6 +525,12 @@
       "type": "object",
       "properties": {
         "compaction_model": {
+          "$ref": "#/$defs/GatewayModelSelection",
+          "default": {
+            "source": "inherit"
+          }
+        },
+        "decision_model": {
           "$ref": "#/$defs/GatewayModelSelection",
           "default": {
             "source": "inherit"

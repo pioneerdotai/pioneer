@@ -36,6 +36,7 @@ impl ProviderUsageObservation {
                     | "self_improvement"
                     | "memory_extraction"
                     | "embedding"
+                    | "decision"
                     | "main"
             ),
             "invalid usage operation"

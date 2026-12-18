@@ -940,6 +940,7 @@ mod tests {
             streaming: true,
             vision: true,
             tool_calling: true,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities {

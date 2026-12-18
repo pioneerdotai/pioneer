@@ -1,0 +1,24 @@
+{
+  "id": "triage",
+  "description": "Triage one report and keep a history of accepted decisions",
+  "inputSchema": {"type":"object","required":["message"],"properties":{"message":{"type":"string"}}},
+  "requestContextSchema": {"type":"object","required":["project"],"properties":{"project":{"type":"string"}}},
+  "stateSchema": {"type":"object","properties":{"reviews":{"type":"array"}}},
+  "outputSchema": {"type":"object","required":["reviews","trigger"]},
+  "graph": [
+    {
+      "type": "classifier", "id": "triage-report",
+      "inputMapping": {
+        "type": "mapping", "id": "select-report",
+        "mapConfig": {"message":{"inputData":true,"path":"message"},"project":{"requestContextPath":"project"}}
+      },
+      "questions": {
+        "component": {"type":"choice","instructions":"Which component is responsible?","criteria":{"storage":"Database or disk","network":"Connection or sync","other":"Other component"}},
+        "severity": {"type":"score","instructions":"How disruptive is this?","criteria":["Cosmetic","Degraded","Blocked"]},
+        "dataLoss": {"type":"boolean","instructions":"Does the report suggest data loss?"}
+      }
+    },
+    {"type":"state","id":"record","action":"append","path":"reviews"},
+    {"type":"mapping","id":"report","mapConfig":{"reviews":{"statePath":"reviews"},"trigger":{"systemContextPath":"trigger.kind"}}}
+  ]
+}

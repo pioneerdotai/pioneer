@@ -96,6 +96,8 @@ pub struct GatewaySettingsUpdate {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GatewayGeneralSettingsUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_model: Option<crate::GatewayModelSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_model: Option<crate::GatewayModelSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keepawake: Option<bool>,
@@ -260,6 +262,8 @@ pub struct GatewayVoiceInputStatusChangedNotification {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GatewayGeneralSettings {
     #[serde(default)]
+    pub decision_model: crate::GatewayModelSelection,
+    #[serde(default)]
     pub compaction_model: crate::GatewayModelSelection,
     #[serde(default)]
     pub keepawake: bool,
@@ -272,6 +276,7 @@ pub struct GatewayGeneralSettings {
 impl Default for GatewayGeneralSettings {
     fn default() -> Self {
         Self {
+            decision_model: Default::default(),
             compaction_model: Default::default(),
             keepawake: false,
             telemetry_enabled: default_telemetry_enabled(),

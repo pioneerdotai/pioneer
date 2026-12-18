@@ -83,8 +83,8 @@ pub(crate) fn catalog(auth: &ExecutionAuthorizationContext) -> Vec<ProgramTool> 
 
 pub(super) struct WorkflowStepAccess<'a> {
     turn: &'a str,
-    admission: ExecutionAuthorizationContext,
-    current: RevalidatedExecutionAuthorization,
+    pub(super) admission: ExecutionAuthorizationContext,
+    pub(super) current: RevalidatedExecutionAuthorization,
     snapshot: TurnExecutionSecuritySnapshot,
 }
 

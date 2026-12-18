@@ -227,6 +227,10 @@ impl CallContext {
                     _ => match err.to_string().as_str() {
                         "temporarily_unavailable" => "temporarily_unavailable",
                         "quota_exhausted" => "quota_exhausted",
+                        "invalid_decision" => "invalid_decision",
+                        "decision_failed" => "decision_failed",
+                        "decision_unavailable" => "decision_unavailable",
+                        "cancelled" => "cancelled",
                         "tool_changed" => "tool_changed",
                         "base_changed" => "base_changed",
                         "patch_failed" => "patch_failed",
@@ -297,6 +301,22 @@ impl Jobs {
             step: step.id.clone(),
             cancellation: cancel.clone(),
         };
+        let decision = if let Op::Classifier(config) = &step.op {
+            let active = &run.data.attempts[&step.id];
+            Some((
+                config.clone(),
+                run.data.profiles[&step.id].clone(),
+                json!({
+                    "workflowId":row.workflow_id,"revision":run.revision,"runId":row.id,
+                    "rootRunId":run.data.base["run"]["rootRunId"],"stepPath":active["step"]["path"],"attempt":ctx.attempt_no,
+                    "iteration":active["step"]["iteration"],"itemIndex":active["step"]["itemIndex"],
+                    "classifierId":config["classifierId"],"classifierRevision":config["revision"],
+                    "invocation":ctx.invocation_id
+                }),
+            ))
+        } else {
+            None
+        };
         let code = match &step.op {
             Op::Code {
                 language,
@@ -318,10 +338,43 @@ impl Jobs {
         };
         let result = Arc::new(OnceLock::new());
         let done = Finished(self.ready.clone(), result.clone());
-        let drain_on_cancel =
-            code.is_some() || direct.as_ref().is_some_and(|t| t.id == "apply_patch");
+        let drain_on_cancel = decision.is_some()
+            || code.is_some()
+            || direct.as_ref().is_some_and(|t| t.id == "apply_patch");
         let handle = tokio::spawn(async move {
             let outcome = async {
+                if let Some((config, profile, coordinates)) = decision {
+                    let request = pioneer_provider::DecisionRequest {
+                        native: serde_json::from_value(profile["nativeProtocol"].clone())
+                            .context("decision_unavailable")?,
+                        model: profile["model"]
+                            .as_str()
+                            .context("decision_unavailable")?
+                            .to_owned(),
+                        input,
+                        questions: config["questions"].clone(),
+                        temperature: config["options"]["temperature"].as_f64().map(|x| x as f32),
+                        max_tokens: config["options"]["maxTokens"].as_u64().map(|x| x as u32),
+                    };
+                    let result = ctx
+                        .host
+                        .decide(DecisionCall {
+                            scope: ctx.scope,
+                            origin: ctx.origin,
+                            authority: ctx.authority,
+                            profile,
+                            request,
+                            coordinates,
+                            cancellation: ctx.cancellation,
+                        })
+                        .await?;
+                    pioneer_provider::decision::validate_answers(
+                        &config["questions"],
+                        &result["answers"],
+                    )
+                    .map_err(|_| anyhow::anyhow!("invalid_decision"))?;
+                    return Ok(result);
+                }
                 if let Some(t) = direct {
                     return ctx.call(t, input).await;
                 }

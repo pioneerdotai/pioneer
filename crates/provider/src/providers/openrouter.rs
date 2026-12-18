@@ -38,13 +38,16 @@ const APP_REFERER: &str = "https://getpioneer.dev";
 const APP_TITLE: &str = "Pioneer";
 const APP_CATEGORIES: &str = "personal-agent,general-chat";
 
+type TariffSnapshot =
+    std::sync::RwLock<std::collections::BTreeMap<String, crate::catalog::CatalogModel>>;
+
 pub struct OpenRouterProvider {
     api_key: String,
     base_url: String,
     timeout_policy: ProviderTimeoutPolicy,
     client: Client,
-    embedding_tariffs:
-        std::sync::RwLock<std::collections::BTreeMap<String, crate::catalog::CatalogModel>>,
+    embedding_tariffs: TariffSnapshot,
+    decision_tariffs: TariffSnapshot,
 }
 
 // ── OpenRouter API request types ────────────────────────────────────────────
@@ -702,7 +705,7 @@ impl OpenRouterArchitecture {
             && values.iter().all(|v| {
                 matches!(
                     v.as_str(),
-                    "text" | "image" | "audio" | "video" | "file" | "pdf"
+                    "text" | "image" | "audio" | "video" | "file" | "pdf" | "decisions"
                 )
             }))
         .then_some(values)
@@ -731,6 +734,79 @@ struct OpenRouterPricing {
 // ── Implementation ──────────────────────────────────────────────────────────
 
 impl OpenRouterProvider {
+    fn capture_operation_tariffs(
+        &self,
+        entries: &[OpenRouterModelEntry],
+        api: &str,
+        snapshot: &TariffSnapshot,
+    ) -> Result<()> {
+        let captured = chrono::Utc::now().to_rfc3339();
+        let source_url = if api == "decisions" {
+            crate::catalog::generator::ROUTER_DECISIONS
+        } else {
+            crate::catalog::generator::SOURCE_URLS[1]
+        };
+        let mut tariffs = std::collections::BTreeMap::new();
+        for entry in entries {
+            if let Some(pricing) = &entry.pricing {
+                let mut raw = serde_json::to_value(pricing)?;
+                let mut unknown = false;
+                if let Some(fields) = raw.as_object_mut() {
+                    fields.retain(|key, _| {
+                        let allowed = matches!(
+                            key.as_str(),
+                            "prompt"
+                                | "completion"
+                                | "image"
+                                | "request"
+                                | "input_cache_read"
+                                | "input_cache_write"
+                                | "overrides"
+                                | "web_search"
+                                | "audio"
+                                | "internal_reasoning"
+                        );
+                        unknown |= !allowed;
+                        // Public pricing evidence is lossless even for unknown
+                        // conditions. Private responses retain only the allowlist.
+                        allowed || self.base_url == BASE_URL
+                    });
+                }
+                let metadata = std::collections::BTreeMap::from([
+                    ("pricingEvidenceVersion".into(), serde_json::json!(1)),
+                    (
+                        "pricingUnits".into(),
+                        serde_json::json!("USD_per_million_tokens"),
+                    ),
+                    ("pricingCapturedAt".into(), serde_json::json!(captured)),
+                    (
+                        "pricingSource".into(),
+                        serde_json::json!({"url":source_url,"units":"USD_per_token","raw":raw,
+                        "unknownRateContract":(unknown || self.base_url!=BASE_URL).then_some("unsupported_or_nonpublic_source_contract")}),
+                    ),
+                ]);
+                tariffs.insert(
+                    entry.id.clone(),
+                    crate::catalog::CatalogModel {
+                        id: entry.id.clone(),
+                        name: entry.id.clone(),
+                        provider: "openrouter".into(),
+                        api: api.into(),
+                        base_url: self.base_url.clone(),
+                        context_window: entry.context_length.unwrap_or(0),
+                        max_tokens: 0,
+                        reasoning: false,
+                        input: vec!["text".into()],
+                        cost: serde_json::json!({}),
+                        metadata,
+                    },
+                );
+            }
+        }
+        *snapshot.write().expect("operation tariff snapshot") = tariffs;
+        Ok(())
+    }
+
     fn build_chat_request(
         request: &ChatRequest,
         messages: Vec<ApiMessage>,
@@ -792,7 +868,8 @@ impl OpenRouterProvider {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             timeout_policy,
             client: crate::http::build_client(timeout_policy),
-            embedding_tariffs: std::sync::RwLock::new(Default::default()),
+            embedding_tariffs: Default::default(),
+            decision_tariffs: Default::default(),
         }
     }
 
@@ -1627,6 +1704,7 @@ impl crate::traits::Provider for OpenRouterProvider {
             streaming: true,
             vision: true,
             tool_calling: true,
+            decision: true,
             embeddings: true,
             transcription: false,
             input_types: ProviderInputCapabilities {
@@ -2059,6 +2137,65 @@ impl crate::traits::Provider for OpenRouterProvider {
         crate::image_generation::send(request, self.timeout_policy, self.name()).await
     }
 
+    fn decision_inventory(&self) -> Option<crate::decision::Inventory> {
+        Some(crate::decision::Inventory {
+            wire: crate::decision::Wire::SystemOne,
+            independent: true,
+        })
+    }
+
+    async fn native_decision_models(
+        &self,
+        available: &[ProviderModelInfo],
+    ) -> Result<Vec<ProviderModelInfo>> {
+        let mut entries = self
+            .list_model_entries(
+                self.models_request()
+                    .query(&[("output_modalities", "decisions")]),
+            )
+            .await?;
+        // Some proxies ignore the filter and return their default text inventory.
+        entries.retain(|entry| {
+            entry
+                .architecture
+                .as_ref()
+                .and_then(|arch| {
+                    arch.output_modalities
+                        .clone()
+                        .or_else(|| arch.legacy_side(false))
+                })
+                .map_or_else(
+                    || {
+                        available
+                            .iter()
+                            .any(|m| m.id == entry.id && m.capabilities.decision == Some(true))
+                    },
+                    |out| {
+                        out.iter()
+                            .any(|m| matches!(m.as_str(), "decision" | "decisions"))
+                    },
+                )
+        });
+        self.capture_operation_tariffs(&entries, "decisions", &self.decision_tariffs)?;
+        Ok(entries
+            .into_iter()
+            .map(provider_model_from_openrouter_model_entry)
+            .collect())
+    }
+
+    fn decision_endpoint(
+        &self,
+        _protocol: Option<crate::decision::Wire>,
+    ) -> Result<crate::decision::Endpoint> {
+        Ok(crate::decision::Endpoint::new(
+            &self.base_url,
+            "/decisions",
+            crate::decision::Wire::SystemOne,
+            self.timeout_policy,
+            |url| Self::with_app_attribution(self.client.post(url).bearer_auth(&self.api_key)),
+        ))
+    }
+
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {
         Ok(self
             .list_model_entries(self.models_request())
@@ -2093,77 +2230,23 @@ impl crate::traits::Provider for OpenRouterProvider {
                     .query(&[("output_modalities", "embeddings")]),
             )
             .await?;
-        let captured = chrono::Utc::now().to_rfc3339();
-        let mut tariffs = std::collections::BTreeMap::new();
-        for entry in &entries {
-            if let Some(pricing) = &entry.pricing {
-                let mut raw = serde_json::to_value(pricing)?;
-                let mut unknown = false;
-                if let Some(fields) = raw.as_object_mut() {
-                    fields.retain(|key, _| {
-                        let allowed = matches!(
-                            key.as_str(),
-                            "prompt"
-                                | "completion"
-                                | "image"
-                                | "request"
-                                | "input_cache_read"
-                                | "input_cache_write"
-                                | "overrides"
-                                | "web_search"
-                                | "audio"
-                                | "internal_reasoning"
-                        );
-                        unknown |= !allowed;
-                        // Public pricing evidence is lossless even for unknown
-                        // conditions. Private responses retain only the allowlist.
-                        allowed || self.base_url == BASE_URL
-                    });
-                }
-                let metadata = std::collections::BTreeMap::from([
-                    ("pricingEvidenceVersion".into(), serde_json::json!(1)),
-                    (
-                        "pricingUnits".into(),
-                        serde_json::json!("USD_per_million_tokens"),
-                    ),
-                    ("pricingCapturedAt".into(), serde_json::json!(captured)),
-                    (
-                        "pricingSource".into(),
-                        serde_json::json!({"url":"https://openrouter.ai/api/v1/models","units":"USD_per_token","raw":raw,
-                        "unknownRateContract":(unknown || self.base_url!=BASE_URL).then_some("unsupported_or_nonpublic_source_contract")}),
-                    ),
-                ]);
-                tariffs.insert(
-                    entry.id.clone(),
-                    crate::catalog::CatalogModel {
-                        id: entry.id.clone(),
-                        name: entry.id.clone(),
-                        provider: "openrouter".into(),
-                        api: "openai-embeddings".into(),
-                        base_url: self.base_url.clone(),
-                        context_window: entry.context_length.unwrap_or(0),
-                        max_tokens: 0,
-                        reasoning: false,
-                        input: vec!["text".into()],
-                        cost: serde_json::json!({}),
-                        metadata,
-                    },
-                );
-            }
-        }
-        self.embedding_tariffs
-            .write()
-            .expect("embedding tariff snapshot")
-            .extend(tariffs);
+        self.capture_operation_tariffs(&entries, "openai-embeddings", &self.embedding_tariffs)?;
         Ok(entries
             .into_iter()
             .map(openrouter_embedding_model_from_openrouter_model_entry)
             .collect())
     }
+    fn decision_tariff(&self, model: &str) -> Option<crate::catalog::CatalogModel> {
+        self.decision_tariffs
+            .read()
+            .expect("decision tariff snapshot")
+            .get(model)
+            .cloned()
+    }
     fn model_catalog_entry(&self, model: &str) -> Option<crate::catalog::CatalogModel> {
         self.embedding_tariffs
             .read()
-            .expect("embedding tariff snapshot")
+            .expect("operation tariff snapshot")
             .get(model)
             .cloned()
     }
@@ -2464,6 +2547,31 @@ pub(crate) async fn render_chat_request_mode_for_test(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decision_and_embedding_prices_refresh_independently_for_the_same_model() {
+        use crate::Provider;
+        let provider = OpenRouterProvider::new("key");
+        let entries: Vec<OpenRouterModelEntry> = serde_json::from_value(serde_json::json!([
+            {"id":"shared", "pricing":{"prompt":"0.000001","completion":"0"}}
+        ]))
+        .unwrap();
+        provider
+            .capture_operation_tariffs(&entries, "openai-embeddings", &provider.embedding_tariffs)
+            .unwrap();
+        provider
+            .capture_operation_tariffs(&entries, "decisions", &provider.decision_tariffs)
+            .unwrap();
+        assert_eq!(provider.decision_tariff("shared").unwrap().api, "decisions");
+        provider
+            .capture_operation_tariffs(&[], "decisions", &provider.decision_tariffs)
+            .unwrap();
+        assert!(provider.decision_tariff("shared").is_none());
+        assert_eq!(
+            provider.model_catalog_entry("shared").unwrap().api,
+            "openai-embeddings"
+        );
+    }
+
     #[test]
     fn native_unknown_router_prices_remain_unknown_and_explicit_zero_remains_free() {
         for (raw, expected) in [

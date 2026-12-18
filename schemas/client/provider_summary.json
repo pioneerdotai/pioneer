@@ -22,6 +22,7 @@
     "capabilities": {
       "$ref": "#/$defs/ProviderSummaryCapabilities",
       "default": {
+        "decision": false,
         "embeddings": false,
         "self_improvement": false,
         "transcription": false
@@ -44,6 +45,10 @@
     "ProviderSummaryCapabilities": {
       "type": "object",
       "properties": {
+        "decision": {
+          "type": "boolean",
+          "default": false
+        },
         "embeddings": {
           "type": "boolean",
           "default": false

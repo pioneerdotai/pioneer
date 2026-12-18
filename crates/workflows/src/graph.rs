@@ -19,6 +19,10 @@ pub struct Definition {
     pub output_schema: Schema,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_config: Option<RetryConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_context_schema: Option<Schema>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_schema: Option<Schema>,
     pub graph: Vec<Value>,
 }
 
@@ -88,6 +92,22 @@ fn compile_launch(raw: &Value, path: &str, id: &str) -> Result<Box<AgentToolLaun
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum Node {
+    Classifier {
+        questions: Option<Value>,
+        #[serde(rename = "classifierId")]
+        classifier_id: Option<String>,
+        revision: Option<i64>,
+        model: Option<Value>,
+        #[serde(rename = "inputMapping")]
+        local: Option<Value>,
+        options: Option<Value>,
+    },
+    State {
+        action: String,
+        path: Option<Value>,
+        #[serde(rename = "inputMapping")]
+        local: Option<Value>,
+    },
     Sleep {
         duration: u64,
     },
@@ -109,6 +129,10 @@ enum Node {
     Workflow {
         #[serde(rename = "workflowId")]
         workflow: String,
+        #[serde(rename = "requestContext")]
+        request: Option<Source>,
+        #[serde(rename = "initialState")]
+        state: Option<Source>,
         revision: Option<i64>,
         #[serde(rename = "inputMapping")]
         local: Option<Value>,
@@ -158,6 +182,18 @@ enum Node {
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Source {
+    Request {
+        #[serde(rename = "requestContextPath")]
+        key: Value,
+    },
+    System {
+        #[serde(rename = "systemContextPath")]
+        key: Value,
+    },
+    State {
+        #[serde(rename = "statePath")]
+        key: Value,
+    },
     Literal {
         value: Value,
     },
@@ -182,6 +218,7 @@ enum Source {
 
 #[derive(Debug)]
 struct Reference {
+    context: Option<&'static str>,
     current: bool,
     index: Option<usize>,
     keys: Vec<String>,
@@ -199,6 +236,39 @@ enum Expr {
 }
 #[derive(Debug)]
 pub struct Mapping(Vec<(Option<String>, Expr)>);
+impl Mapping {
+    fn context_paths(&self, paths: &mut BTreeSet<Vec<String>>) {
+        let mut add = |r: &Reference| {
+            if let Some(ns) = r.context {
+                let mut path = vec![ns.to_owned()];
+                path.extend(r.keys.iter().cloned());
+                paths.insert(path);
+            }
+        };
+        for (_, expr) in &self.0 {
+            match expr {
+                Expr::Ref(r) => add(r),
+                Expr::Template(parts) => {
+                    for part in parts {
+                        if let Part::Ref(r) = part {
+                            add(r)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    pub fn contextual(&self) -> bool {
+        self.0.iter().any(|(_, e)| match e {
+            Expr::Ref(r) => r.context.is_some(),
+            Expr::Template(parts) => parts
+                .iter()
+                .any(|p| matches!(p,Part::Ref(r) if r.context.is_some())),
+            _ => false,
+        })
+    }
+}
 #[derive(Debug, Clone, Copy)]
 pub enum Timer {
     Delay(u64),
@@ -214,6 +284,11 @@ impl Timer {
 }
 #[derive(Debug)]
 pub enum Op {
+    Classifier(Value),
+    State {
+        action: String,
+        path: Vec<String>,
+    },
     Timer(Timer),
     Workflow(crate::bundle::Pin),
     Foreach {
@@ -248,6 +323,7 @@ pub struct Step {
     pub approval: Option<crate::suspension::Approval>,
     pub predicates: Option<Vec<Value>>,
     pub local: Option<Box<Step>>,
+    pub child_context: Option<Mapping>,
 }
 #[derive(Debug)]
 pub struct Plan {
@@ -307,6 +383,22 @@ impl Compiler {
                            key: Value,
                            label: &str|
          -> Result<(Reference, Value)> {
+            if let Some(ns) = ["requestContext", "systemContext", "state"]
+                .into_iter()
+                .find(|s| *s == via)
+            {
+                let (keys, shape) = select(&Value::Bool(true), &key).ok_or_else(invalid)?;
+                sources.push(source(None, &key, via));
+                return Ok((
+                    Reference {
+                        context: Some(ns),
+                        current: false,
+                        index: None,
+                        keys,
+                    },
+                    shape,
+                ));
+            }
             let loc = step
                 .map(|name| {
                     self.prior
@@ -314,8 +406,13 @@ impl Compiler {
                         .ok_or_else(|| invalid().reference(label))
                 })
                 .transpose()?;
-            let (mut keys, shape) = select(loc.map(|l| &l.schema).unwrap_or(input.initial), &key)
-                .ok_or_else(|| invalid().reference(label))?;
+            let schema = if via == "inputData" {
+                input.shape
+            } else {
+                loc.map(|l| &l.schema).unwrap_or(input.initial)
+            };
+            let (mut keys, shape) =
+                select(schema, &key).ok_or_else(|| invalid().reference(label))?;
             if let Some(name) = step
                 && (self.optional.contains(name)
                     || (self.conditional.contains(name) && !keys.is_empty()))
@@ -330,6 +427,7 @@ impl Compiler {
             sources.push(source(step, &key, via));
             Ok((
                 Reference {
+                    context: None,
                     current: via == "inputData",
                     index: loc.map(|l| l.index),
                     keys,
@@ -338,7 +436,16 @@ impl Compiler {
             ))
         };
         let initial = matches!(src, Source::Initial { .. });
+        let namespace = match &src {
+            Source::Request { .. } => "requestContext",
+            Source::System { .. } => "systemContext",
+            _ => "state",
+        };
         let (expr, shape, kind) = match src {
+            Source::Request { key } | Source::System { key } | Source::State { key } => {
+                let (r, _) = resolve(namespace, None, key, namespace)?;
+                (Expr::Ref(r), json!(true), namespace)
+            }
             Source::Literal { value } => {
                 let shape = crate::schema::literal(&value);
                 (Expr::Literal(value), shape, "value")
@@ -371,7 +478,7 @@ impl Compiler {
                     let (token, next) = rest.split_once('}').ok_or_else(invalid)?;
                     let (via, key) = token.split_once('.').unwrap_or((token, ""));
                     let (step, key) = match via {
-                        "initData" => (None, key),
+                        "initData" | "requestContext" | "systemContext" | "state" => (None, key),
                         "inputData" => (input.previous, key),
                         "stepResults" => {
                             let (s, k) = key.split_once('.').unwrap_or((key, ""));
@@ -426,6 +533,8 @@ impl Compiler {
                     | "sleep"
                     | "sleepUntil"
                     | "agent"
+                    | "classifier"
+                    | "state"
                     | "mapping"
                     | "parallel"
                     | "conditional"
@@ -439,7 +548,15 @@ impl Compiler {
                 || (matches!(x, "branch" | "body")
                     && matches!(
                         ty,
-                        "input" | "sleep" | "sleepUntil" | "tool" | "code" | "agent" | "workflow"
+                        "input"
+                            | "sleep"
+                            | "sleepUntil"
+                            | "tool"
+                            | "code"
+                            | "agent"
+                            | "workflow"
+                            | "classifier"
+                            | "state"
                     ))),
             Issue::new(
                 "unsupported_feature",
@@ -464,12 +581,15 @@ impl Compiler {
             bad()
         );
         ensure!(
-            raw.get("inputMapping").is_none() || expected == Some("branch"),
+            raw.get("inputMapping").is_none() || expected != Some("mapping"),
             bad()
         );
         let mut retry = self.retry;
         if let Some(count) = raw.get("retries") {
-            ensure!(matches!(ty, "agent" | "code" | "tool" | "loop"), bad());
+            ensure!(
+                matches!(ty, "agent" | "code" | "tool" | "loop" | "classifier"),
+                bad()
+            );
             retry.attempts = Some(count.as_u64().ok_or_else(bad)?);
         }
         if ty == "foreach" {
@@ -524,6 +644,8 @@ impl Compiler {
                     input_schema: Schema(json!(true)),
                     output_schema: Schema(json!(true)),
                     retry_config: None,
+                    request_context_schema: None,
+                    state_schema: None,
                     graph: vec![raw["step"].clone()],
                 },
                 steps: vec![step],
@@ -538,6 +660,7 @@ impl Compiler {
                     path,
                     op: Op::Foreach { body, concurrency },
                     local: None,
+                    child_context: None,
                     approval: None,
                     predicates: None,
                     repeat: None,
@@ -607,11 +730,14 @@ impl Compiler {
         obj.remove("description");
         let node: Node = serde_json::from_value(data).map_err(|_| bad())?;
         let mut local = None;
+        let mut child_context = None;
         let mut predicates = None;
         let mut incoming = input.shape.clone();
         if let Node::Workflow { local: Some(_), .. }
         | Node::Tool { local: Some(_), .. }
         | Node::Code { local: Some(_), .. }
+        | Node::Classifier { local: Some(_), .. }
+        | Node::State { local: Some(_), .. }
         | Node::Agent { local: Some(_), .. } = &node
         {
             let (m, shape) = self.step(
@@ -626,7 +752,11 @@ impl Compiler {
         let previous = local.as_ref().map(|m| m.id.as_str()).or(input.previous);
         if matches!(
             &node,
-            Node::Tool { .. } | Node::Code { .. } | Node::Sleep { .. } | Node::SleepUntil { .. }
+            Node::State { .. }
+                | Node::Tool { .. }
+                | Node::Code { .. }
+                | Node::Sleep { .. }
+                | Node::SleepUntil { .. }
         ) {
             self.connections.push(json!({"target":{"stepId":id,"path":""},"kind":"inputData","sources":[source(previous,&json!(""),"inputData")]}));
         }
@@ -636,6 +766,62 @@ impl Compiler {
         };
         let mut approval = None;
         let (op, shape) = match node {
+            Node::Classifier {
+                questions,
+                classifier_id,
+                revision,
+                model,
+                options,
+                ..
+            } => {
+                let mut config = match (questions, classifier_id) {
+                    (Some(q), None) if revision.is_none() => json!({"questions":q}),
+                    (None, Some(key)) => {
+                        let pin = self
+                            .pins
+                            .get(&id)
+                            .filter(|p| {
+                                (p.key == key || p.workflow_id == key)
+                                    && revision.is_none_or(|v| p.revision == v)
+                            })
+                            .ok_or_else(bad)?;
+                        let mut c = pin.classifier.clone().ok_or_else(bad)?;
+                        c["classifierId"] = json!(pin.workflow_id);
+                        c["revision"] = json!(pin.revision);
+                        c
+                    }
+                    _ => return Err(bad().into()),
+                };
+                if let Some(m) = model {
+                    config["model"] = m
+                }
+                if let Some(o) = options {
+                    config["options"] = o
+                }
+                crate::context::validate_classifier(&config).map_err(|_| {
+                    Issue::new(
+                        "invalid-classifier",
+                        &path,
+                        "Supply valid questions and an optional Decision model.",
+                    )
+                    .step(&id)
+                })?;
+                self.connections.push(json!({"target":{"stepId":id,"path":""},"kind":"classifier","sources":[source(previous,&json!(""),"inputData")]}));
+                (
+                    Op::Classifier(config),
+                    json!({"type":"object","properties":{"answers":{"type":"object"},"usage":{"type":"object"}},"required":["answers","usage"]}),
+                )
+            }
+            Node::State {
+                action, path: key, ..
+            } => {
+                ensure!(
+                    matches!(action.as_str(), "set" | "merge" | "increment" | "append"),
+                    bad()
+                );
+                let (keys, _) = select(&json!(true), &key.unwrap_or(json!(""))).ok_or_else(bad)?;
+                (Op::State { action, path: keys }, incoming.clone())
+            }
             Node::Sleep { duration } => (Op::Timer(Timer::Delay(duration)), incoming.clone()),
             Node::SleepUntil { date } => {
                 let date = chrono::DateTime::parse_from_rfc3339(&date).map_err(|_| {
@@ -652,8 +838,28 @@ impl Compiler {
                 )
             }
             Node::Workflow {
-                workflow, revision, ..
+                workflow,
+                revision,
+                request,
+                state,
+                ..
             } => {
+                let mut fields = vec![];
+                let argument = Input {
+                    shape: &incoming,
+                    ..*input
+                };
+                for (name, src) in [("requestContext", request), ("initialState", state)] {
+                    if let Some(src) = src {
+                        let (expr, _, kind, sources) =
+                            self.expression(src, &argument, &id, &path)?;
+                        self.connections.push(json!({"target":{"stepId":id,"path":name},"kind":kind,"sources":sources}));
+                        fields.push((Some(name.into()), expr));
+                    }
+                }
+                if !fields.is_empty() {
+                    child_context = Some(Mapping(fields));
+                }
                 let pin = self
                     .pins
                     .get(&id)
@@ -919,6 +1125,7 @@ impl Compiler {
                 approval,
                 predicates,
                 local,
+                child_context,
             },
             shape,
         ))
@@ -956,6 +1163,12 @@ impl Plan {
             !doc.graph.is_empty(),
             Issue::new("invalid-graph", "graph", "Expected a nonempty graph.")
         );
+        if let Some(schema) = &doc.request_context_schema {
+            schema.validate("requestContextSchema")?;
+        }
+        if let Some(schema) = &doc.state_schema {
+            schema.validate("stateSchema")?;
+        }
         doc.input_schema.validate("inputSchema")?;
         doc.output_schema.validate("outputSchema")?;
         let mut compiler = Compiler {
@@ -1021,7 +1234,9 @@ impl Plan {
     pub fn leaves(&self) -> impl Iterator<Item = &Step> {
         self.steps.iter().flat_map(|step| match &step.op {
             Op::Parallel(children) => children.as_slice(),
-            Op::Timer(_)
+            Op::Classifier(_)
+            | Op::State { .. }
+            | Op::Timer(_)
             | Op::Workflow(_)
             | Op::Foreach { .. }
             | Op::Input(_)
@@ -1087,6 +1302,8 @@ impl Plan {
         let dependencies = self
             .executables()
             .filter_map(|s| match &s.op {
+                Op::Classifier(c)=>Some(json!({"stepId":s.id,"effect":"decision","classifierId":c["classifierId"],"revision":c["revision"],"model":c["model"]})),
+                Op::State{action,path}=>Some(json!({"stepId":s.id,"effect":"state","action":action,"path":path})),
                 Op::Workflow(pin)=>Some(json!({"stepId":s.id,"workflowId":pin.workflow_id,"revision":pin.revision,"effect":"workflow"})),
                 Op::Input(p)=>Some(json!({"stepId":s.id,"effect":"input","resumeSchema":p.schema})),
                 Op::Tool(spec)=>Some(json!({"stepId":s.id,"requiresApproval":s.approval.is_some(),"toolId":spec.id,"version":spec.version,"effect":spec.effect})),
@@ -1119,11 +1336,26 @@ pub fn mapping_with_input(
     outputs: &[Value],
     current: Option<&Value>,
 ) -> Result<Value> {
+    map_context(map, initial, outputs, current, None)
+}
+pub fn map_context(
+    map: &Mapping,
+    initial: &Value,
+    outputs: &[Value],
+    current: Option<&Value>,
+    context: Option<&Value>,
+) -> Result<Value> {
     let get = |r: &Reference| -> Result<&Value> {
-        let mut v = match (current, r.current, r.index) {
-            (Some(value), true, _) => value,
-            (_, _, Some(i)) => outputs.get(i).context("missing step")?,
-            (_, _, None) => initial,
+        let mut v = if let Some(key) = r.context {
+            context
+                .and_then(|v| v.get(key))
+                .context("context_unavailable")?
+        } else {
+            match (current, r.current, r.index) {
+                (Some(value), true, _) => value,
+                (_, _, Some(i)) => outputs.get(i).context("missing step")?,
+                (_, _, None) => initial,
+            }
         };
         for key in &r.keys {
             v = if v.is_array() {
@@ -1178,6 +1410,7 @@ impl Plan {
         let mut ctx = predicate::Context {
             initial,
             current: current.or_else(|| outputs.last()).unwrap_or(initial),
+            extra: None,
             results: Default::default(),
         };
         for (prev, value) in self.steps.iter().zip(outputs) {
@@ -1200,10 +1433,21 @@ impl Plan {
         outputs: &[Value],
         current: Option<&Value>,
     ) -> BTreeSet<String> {
+        self.skipped_context(stage, initial, outputs, current, None)
+    }
+    pub fn skipped_context(
+        &self,
+        stage: &Step,
+        initial: &Value,
+        outputs: &[Value],
+        current: Option<&Value>,
+        extra: Option<&Value>,
+    ) -> BTreeSet<String> {
         let (Op::Parallel(branches), Some(ps)) = (&stage.op, &stage.predicates) else {
             return Default::default();
         };
-        let ctx = self.predicate_context(initial, outputs, current);
+        let mut ctx = self.predicate_context(initial, outputs, current);
+        ctx.extra = extra;
         branches
             .iter()
             .zip(ps)
@@ -1216,8 +1460,11 @@ impl Plan {
         let mut outputs = Vec::new();
         for step in &self.steps {
             match &step.op {
+                Op::Map(map) if map.contextual() => return Ok(()),
                 Op::Map(map) => outputs.push(evaluate(step, map, input, &outputs, None)?),
-                Op::Timer(_)
+                Op::Classifier(_)
+                | Op::State { .. }
+                | Op::Timer(_)
                 | Op::Workflow(_)
                 | Op::Foreach { .. }
                 | Op::Input(_)
@@ -1227,6 +1474,11 @@ impl Plan {
                     return step.check_input(input, &outputs, None, None);
                 }
                 Op::Parallel(branches) => {
+                    // A predicate that reads a runtime fact cannot select its
+                    // branch until that attempt has an observation.
+                    if step.predicates.is_some() && !step.context_paths().is_empty() {
+                        return Ok(());
+                    }
                     let skipped = self.skipped(step, input, &outputs);
                     for branch in branches.iter().filter(|s| !skipped.contains(&s.id)) {
                         branch.check_input(input, &outputs, None, None)?;
@@ -1259,6 +1511,34 @@ pub fn evaluate(
     })
 }
 impl Step {
+    pub(super) fn context_paths(&self) -> BTreeSet<Vec<String>> {
+        let mut paths = BTreeSet::new();
+        if let Op::Map(map) = &self.op {
+            map.context_paths(&mut paths);
+        }
+        if let Some(local) = &self.local
+            && let Op::Map(map) = &local.op
+        {
+            map.context_paths(&mut paths);
+        }
+        if let Some(map) = &self.child_context {
+            map.context_paths(&mut paths);
+        }
+        if let Some(spec) = &self.repeat {
+            predicate::context_paths(&spec.predicate, &mut paths);
+        }
+        if let Some(ps) = &self.predicates {
+            for pred in ps {
+                predicate::context_paths(pred, &mut paths);
+            }
+        }
+        if let Op::Foreach { body, .. } = &self.op {
+            paths.extend(body.steps[0].context_paths());
+        }
+        paths
+    }
+}
+impl Step {
     pub fn executable(&self) -> &Step {
         match &self.op {
             Op::Foreach { body, .. } => &body.steps[0],
@@ -1274,6 +1554,9 @@ impl Step {
     ) -> Result<()> {
         let local = match self.local.as_deref() {
             Some(m) if let Op::Map(map) = &m.op => {
+                if map.contextual() {
+                    return Ok(());
+                }
                 Some(evaluate(m, map, initial, outputs, common)?)
             }
             _ => None,
@@ -1321,6 +1604,8 @@ impl Step {
             Op::Foreach { .. } => "foreach",
             Op::Input(_) => "input",
             Op::Map(_) => "mapping",
+            Op::Classifier(_) => "classifier",
+            Op::State { .. } => "state",
             Op::Agent { .. } => "agent",
             Op::Tool(_) => "tool",
             Op::Code { .. } => "code",

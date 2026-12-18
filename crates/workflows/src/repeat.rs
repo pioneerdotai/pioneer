@@ -178,6 +178,10 @@ impl Run {
             }
             Next::Retry(_) => p.attempt += 1,
         }
+        if let Some(local) = &step.local {
+            self.partial.remove(&local.id);
+            self.executions.remove(&local.id);
+        }
         self.executions.remove(id);
         self.diagnostics.remove(id);
         if let Some(binding) = self.bindings.remove(id) {
@@ -204,6 +208,8 @@ impl Run {
             return false;
         };
         let mut ctx = plan.predicate_context(&self.input, &self.outputs, Some(value));
+        let values = self.data.lookup(&step.id);
+        ctx.extra = Some(&values);
         ctx.results.insert(&spec.body_id, value);
         let matched = ctx.matches(&spec.predicate);
         let p = self.repetitions.get_mut(&step.id).expect("loop admission");

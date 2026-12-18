@@ -71,7 +71,8 @@ impl SavedCatalog {
             &serde_json::to_string(&self.catalog.provenance)?,
             self.catalog.tool_capabilities.clone(),
         )?
-        .with_billing_models(self.catalog.billing_models.clone())?;
+        .with_billing_models(self.catalog.billing_models.clone())?
+        .with_decision_models(self.catalog.decision_models.clone())?;
         catalog.image_models = self.catalog.image_models.clone();
         catalog.video_models = self.catalog.video_models.clone();
         Ok(catalog)
@@ -255,6 +256,18 @@ fn retain_unavailable_sources(
         .chain(generator::OPERATION_SOURCES)
         .filter(|url| snapshot.source_body(url).is_some())
         .collect::<std::collections::BTreeSet<_>>();
+    for (provider, models) in previous.decision_models {
+        for (id, facts) in models {
+            if !refreshed.contains(facts.source.as_str()) {
+                current
+                    .decision_models
+                    .entry(provider.clone())
+                    .or_default()
+                    .entry(id)
+                    .or_insert(facts);
+            }
+        }
+    }
     for (provider, models) in previous.video_models {
         for (id, facts) in models {
             if !refreshed.contains(facts.source.as_str()) {
@@ -534,6 +547,56 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn decision_inventory_is_scoped_and_survives_only_unavailable_refreshes() {
+        use super::super::generator::{ROUTER_DECISIONS, SourceResponse};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = snapshot("decision catalog");
+        let listing = |id: &str| {
+            json!({"data":[
+                {"id":id,"architecture":{"output_modalities":["decisions"]},"pricing":{"prompt":"0.000001","completion":"0"}},
+                {"id":"looks-like-decision","architecture":{"output_modalities":["text"]}}
+            ]})
+        };
+        source.sources.insert(
+            ROUTER_DECISIONS.into(),
+            SourceResponse {
+                status: 200,
+                body: listing("opaque"),
+                error: None,
+            },
+        );
+        prepare_update(dir.path(), source.clone()).unwrap();
+        let cached = load_saved_cache(dir.path())
+            .unwrap()
+            .unwrap()
+            .validate()
+            .unwrap();
+        let facts = cached.decision_facts("openrouter", "opaque").unwrap();
+        assert_eq!(facts.tariff.as_ref().unwrap().api, "decisions");
+        assert!(cached.model("openrouter", "opaque").is_none());
+        assert!(
+            cached
+                .decision_facts("openrouter", "looks-like-decision")
+                .is_none()
+        );
+        assert!(cached.decision_facts("openai", "opaque").is_none());
+        source.sources.get_mut(ROUTER_DECISIONS).unwrap().status = 503;
+        assert!(
+            prepare_update(dir.path(), source.clone())
+                .unwrap()
+                .decision_facts("openrouter", "opaque")
+                .is_some()
+        );
+        let response = source.sources.get_mut(ROUTER_DECISIONS).unwrap();
+        response.status = 200;
+        response.body = listing("replacement");
+        let fresh = prepare_update(dir.path(), source).unwrap();
+        assert!(fresh.decision_facts("openrouter", "opaque").is_none());
+        assert!(fresh.decision_facts("openrouter", "replacement").is_some());
     }
 
     #[test]

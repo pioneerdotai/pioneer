@@ -46,6 +46,7 @@ fn apply_app_context_send_write_result<T>(previous: Option<bool>, result: &anyho
         });
     }
 }
+mod decision;
 mod execution_observability;
 pub(crate) mod html_tools;
 mod invitation_handlers;

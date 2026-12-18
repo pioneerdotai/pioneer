@@ -30,6 +30,7 @@ pub struct VercelAiGatewayProvider {
 
 #[derive(Default)]
 struct ModelSnapshot {
+    decisions: BTreeMap<String, crate::catalog::CatalogModel>,
     context_tiers: BTreeMap<String, pioneer_protocol::ProviderContextTiers>,
     entries: BTreeMap<String, crate::catalog::CatalogModel>,
     complete: bool,
@@ -363,6 +364,7 @@ impl VercelAiGatewayProvider {
             .ok_or_else(|| anyhow::anyhow!("Vercel model catalog is malformed"))?;
         *self.account.write().await = account_status(&value).map(str::to_owned);
         let mut native = BTreeMap::new();
+        let mut decisions = BTreeMap::new();
         let mut result = Vec::new();
         for raw in rows {
             let Some(mut model) = crate::catalog::generator::vercel_model(raw) else {
@@ -393,6 +395,23 @@ impl VercelAiGatewayProvider {
                 "pricingCapturedAt".into(),
                 json!(chrono::Utc::now().to_rfc3339()),
             );
+            // A tag can enable an additional operation on a Chat model.
+            // Only an independently priced Decision product owns this tariff.
+            if crate::catalog::generator::vercel_decision_eligible(raw) && !http_ineligible(raw) {
+                let mut decision = model.clone();
+                if crate::catalog::generator::vercel_decision_product(raw) {
+                    decision.api = "decisions".into();
+                } else {
+                    decision.cost = json!({});
+                    decision.metadata.remove("pricingSource");
+                }
+                // Dedicated product evidence wins regardless of listing order.
+                if decision.api == "decisions" {
+                    decisions.insert(model.id.clone(), decision);
+                } else {
+                    decisions.entry(model.id.clone()).or_insert(decision);
+                }
+            }
             let eligible = if image {
                 !http_ineligible(raw) && image_route(raw).is_some()
             } else if embeddings {
@@ -419,7 +438,12 @@ impl VercelAiGatewayProvider {
                 }
                 result.push(info);
             }
-            native.insert(model.id.clone(), model);
+            if crate::catalog::generator::vercel_decision_product(raw) {
+                model.api = "decisions".into();
+                native.entry(model.id.clone()).or_insert(model);
+            } else {
+                native.insert(model.id.clone(), model);
+            }
         }
         // Only an explicit complete catalog establishes deletions. Missing or
         // future status values use the same conservative merge as partial.
@@ -430,10 +454,13 @@ impl VercelAiGatewayProvider {
         let mut snapshot = self.models.write().expect("Vercel model snapshot");
         snapshot.complete = value["catalog_status"] == "complete";
         if snapshot.complete {
+            snapshot.decisions = decisions;
             snapshot.entries = native;
             snapshot.context_tiers = context_tiers;
         } else {
             // Replace whole present rows, including negative/unknown facts.
+            snapshot.decisions.retain(|id, _| !native.contains_key(id));
+            snapshot.decisions.extend(decisions);
             snapshot.entries.extend(native);
             snapshot.context_tiers.extend(context_tiers);
         }
@@ -725,6 +752,7 @@ impl Provider for VercelAiGatewayProvider {
     }
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
+            decision: true,
             embeddings: true,
             ..self.adapter.capabilities()
         }
@@ -822,6 +850,59 @@ impl Provider for VercelAiGatewayProvider {
         self.scoped(self.adapter.stream_chat_with_diagnostics(request))
             .await
     }
+    fn decision_inventory(&self) -> Option<crate::decision::Inventory> {
+        Some(crate::decision::Inventory {
+            wire: crate::decision::Wire::OpenAi,
+            independent: false,
+        })
+    }
+
+    fn decision_tariff(&self, id: &str) -> Option<crate::catalog::CatalogModel> {
+        self.models
+            .read()
+            .expect("Vercel model snapshot")
+            .decisions
+            .get(id)
+            .filter(|entry| entry.api == "decisions")
+            .cloned()
+    }
+
+    async fn native_decision_models(
+        &self,
+        _available: &[ProviderModelInfo],
+    ) -> Result<Vec<ProviderModelInfo>> {
+        // list_models captured the full authority snapshot including non-chat rows.
+        let unavailable = self.account.read().await.as_deref() == Some("unavailable");
+        if unavailable {
+            return Ok(Vec::new());
+        }
+        let models = self.models.read().expect("model snapshot");
+        Ok(models
+            .decisions
+            .values()
+            .filter_map(|entry| {
+                let mut info = model_info(entry.metadata.get("sourceMetadata")?, entry);
+                if entry.api != "decisions" {
+                    info.pricing = None;
+                }
+                Some(info)
+            })
+            .collect())
+    }
+
+    fn decision_endpoint(
+        &self,
+        _protocol: Option<crate::decision::Wire>,
+    ) -> Result<crate::decision::Endpoint> {
+        Ok(crate::decision::Endpoint::new(
+            &self.root,
+            "/decisions",
+            crate::decision::Wire::OpenAi,
+            self.policy,
+            |url| self.client.post(url).bearer_auth(&self.key),
+        ))
+    }
+
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {
         self.discover_models(false).await
     }
@@ -1449,6 +1530,34 @@ mod tests {
             };
             assert!(requests.iter().all(|request| request.starts_with(route)));
         }
+    }
+
+    #[tokio::test]
+    async fn decision_catalog_keeps_chat_prices_separate_and_obeys_http_eligibility() {
+        let provider = VercelAiGatewayProvider::new("fixture");
+        let listing = json!({"catalog_status":"complete","data":[
+            {"id":"shared","type":"language","tags":["decision"],"pricing":{"input":"4"}},
+            {"id":"dedicated","type":"evaluation","pricing":{"input":"1","output":"0"}},
+            {"id":"disabled","type":"evaluation","model_eligibility":{"evaluated_runtime":"http","status":"ineligible"}}
+        ]});
+        provider.apply_snapshot(&listing, false).await.unwrap();
+        let rows = provider.native_decision_models(&[]).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(provider.decision_tariff("shared").is_none());
+        assert_eq!(
+            provider.model_catalog_entry("shared").unwrap().api,
+            "openai-responses"
+        );
+        assert_eq!(
+            provider.decision_tariff("dedicated").unwrap().api,
+            "decisions"
+        );
+        assert!(provider.decision_tariff("disabled").is_none());
+        provider
+            .apply_snapshot(&json!({"data":[{"id":"shared","type":"language"}]}), false)
+            .await
+            .unwrap();
+        assert_eq!(provider.native_decision_models(&[]).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

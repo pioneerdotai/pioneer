@@ -84,6 +84,7 @@ pub mod methods {
     pub const VOICE_SESSION_CANCEL: &str = "voice/session/cancel";
     pub const PROVIDER_LIST: &str = "provider/list";
     pub const PROVIDER_MODELS_LIST: &str = "provider/models/list";
+    pub const PROVIDER_DECISION_MODELS_LIST: &str = "provider/decision_models/list";
     pub const PROVIDER_EMBEDDING_MODELS_LIST: &str = "provider/embedding_models/list";
     pub const PROVIDER_TRANSCRIPTION_MODELS_LIST: &str = "provider/transcription_models/list";
     pub const PROVIDER_CONFIGURE: &str = "provider/configure";
@@ -291,6 +292,7 @@ pub mod methods {
         PROVIDER_LIST,
         PROVIDER_MODELS_LIST,
         PROVIDER_EMBEDDING_MODELS_LIST,
+        PROVIDER_DECISION_MODELS_LIST,
         PROVIDER_TRANSCRIPTION_MODELS_LIST,
         PROVIDER_CONFIGURE,
         PROVIDER_SET_API_KEY,

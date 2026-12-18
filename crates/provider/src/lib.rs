@@ -8,6 +8,8 @@
 pub mod attachments;
 pub mod catalog;
 pub mod continuation;
+pub mod decision;
+pub use decision::{DecisionRequest, DecisionResponse};
 pub mod definition;
 pub mod factory;
 pub mod failure;

@@ -224,6 +224,54 @@ impl Adapter {
 
 #[async_trait]
 impl Host for Adapter {
+    async fn decision_models(&self, origin: &Origin, provider: &str) -> anyhow::Result<JsonValue> {
+        let ctx = self.context(origin)?;
+        let p = self.foreground()?;
+        let auth = p
+            .revalidate_execution_authorization_for_turn(
+                &ctx.workspace_id,
+                &ctx.thread_id,
+                &ctx.turn_id,
+                ResourceAction::TaskRead,
+            )
+            .await?;
+        p.workflow_decision_models(&auth, provider).await
+    }
+    async fn decision_profile(
+        &self,
+        origin: &Origin,
+        authority: Option<&JsonValue>,
+        config: &JsonValue,
+    ) -> anyhow::Result<JsonValue> {
+        let Some(authority) = authority else {
+            let p = self.foreground()?;
+            let ctx = self.context(origin)?;
+            let auth = p
+                .revalidate_execution_authorization_for_turn(
+                    &ctx.workspace_id,
+                    &ctx.thread_id,
+                    &ctx.turn_id,
+                    ResourceAction::TaskRead,
+                )
+                .await?;
+            return p
+                .workflow_decision_profile(&auth, config, ResourceAction::TaskRead)
+                .await;
+        };
+        let auth = ExecutionAuthorizationContext::from_persisted_json(
+            authority.as_str().context("access_denied")?,
+        )?;
+        let p = match &self.foreground {
+            Some(p) => p.clone(),
+            None => self.background_processor()?,
+        };
+        p.workflow_decision_profile(&auth, config, ResourceAction::TaskScheduleManage)
+            .await
+    }
+    async fn decide(&self, call: pioneer_workflows::DecisionCall) -> anyhow::Result<JsonValue> {
+        self.background_processor()?.workflow_decide(call).await
+    }
+
     async fn check_trigger(
         &self,
         scope: &WorkflowScope,

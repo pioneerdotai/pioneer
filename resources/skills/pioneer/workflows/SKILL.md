@@ -22,6 +22,12 @@ Respect the user's choice and the object they already have. A `workflowId` ident
 - In CLI and ACP, use the matching callable names in the current MCP catalog. The exported guides are `pioneer-system-workflows`, `pioneer-system-secrets`, `pioneer-system-tasks` and `pioneer-system-subagents` when their operations are available. Resolve references from the loaded skill folder. No `request_tools` call is needed.
 - Use only available operations and authorized inputs. A skill grants no permissions. If the user asks for an unsupported feature, explain the limitation before offering a different process.
 
+## Classify input and keep run state
+
+For triage or scoring, read `workflow_catalog` with `kind=example` and `query=classify`. A `classifier` evaluates named questions in one model call. Route on the answers with a `conditional` and handle a refusal per question. Check `kind=decisions` with the provider for compatible models. Look for `native=true` when the user wants a dedicated Decision API. Ordinary tool-calling models can also classify. Check `kind=classifiers` for reusable question sets.
+
+Pass `requestContext` and `initialState` next to `inputData`. Select just the fields a step needs through `inputMapping`. Agent steps start without the parent chat. Use `state` for durable updates and read them with `statePath`. See [questions and run data](references/tool-schemas.md#questions-and-run-data).
+
 ## Timers and automatic starts
 
 Use `sleep` with a millisecond `duration` or `sleepUntil` with an RFC 3339 `date` to wait **inside** a run. Both pass their input through unchanged. Read `wakeAtMs` on the run. For a working example use `workflow_catalog` with `kind=example` and `query=timers`.

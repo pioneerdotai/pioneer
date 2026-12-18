@@ -3,6 +3,7 @@
 use crate::types::TokenUsage;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
+pub(crate) use tariff::per_token_to_million;
 mod manifest;
 mod tariff;
 pub(crate) mod transport;
@@ -16,6 +17,27 @@ pub(crate) type GeminiUsage = WireUsage<3>;
 pub(crate) fn normalize_responses(value: &Value) -> anyhow::Result<TokenUsage> {
     anyhow::ensure!(value.is_object(), "invalid Responses usage");
     Ok(WireUsage::<4>(bounded_usage(value)).normalized())
+}
+
+/// Normalize only reported counters. Gemini Decisions and OpenAI-compatible
+/// chat usage envelopes use different names for the same measurements.
+pub(crate) fn decision_usage(value: &Value) -> TokenUsage {
+    if value.get("prompt_tokens").is_some() && value.get("input_tokens").is_none() {
+        return WireUsage::<0>(bounded_usage(value)).normalized();
+    }
+    let mut raw = bounded_usage(value);
+    for (from, to) in [
+        ("total_input_tokens", "input_tokens"),
+        ("total_output_tokens", "output_tokens"),
+    ] {
+        if let Some(n) = value[from].as_u64() {
+            raw[to] = json!(n);
+        }
+    }
+    if let Some(n) = value["total_cached_tokens"].as_u64() {
+        raw["input_tokens_details"] = json!({"cached_tokens":n});
+    }
+    WireUsage::<4>(raw).normalized()
 }
 
 /// The same API-specific counters can accompany an HTTP failure. Decode only
@@ -40,6 +62,7 @@ pub(crate) fn http_error_usage(
         "bedrock_converse" => WireUsage::<2>(raw).normalized(),
         "generate_content" => WireUsage::<3>(raw).normalized(),
         "responses" => WireUsage::<4>(raw).normalized(),
+        "decisions" | "systemone" => decision_usage(&value["usage"]),
         "chat_completions" | "embeddings" => WireUsage::<0>(raw).normalized(),
         _ => return None,
     }
@@ -628,6 +651,18 @@ pub(crate) fn accounting_with_entry(
     catalog: Option<&crate::catalog::ModelCatalog>,
     native: Option<&crate::catalog::CatalogModel>,
 ) -> Value {
+    let snapshot_id = catalog.map(|c| c.snapshot_id());
+    // Scope both the price and the retained evidence to this operation. A
+    // shared ID must never pick up Chat pricing, including on journal replay.
+    let decision = matches!(usage.api.as_deref(), Some("decisions" | "systemone"));
+    let (catalog, native) = if decision {
+        let price = native
+            .filter(|m| m.api == "decisions" && m.id == model)
+            .or_else(|| catalog?.decision_facts(provider, model)?.tariff.as_ref());
+        (None, price)
+    } else {
+        (catalog, native)
+    };
     let raw = usage.raw_usage.as_ref();
     let reported = raw
         .and_then(|r| {
@@ -641,15 +676,16 @@ pub(crate) fn accounting_with_entry(
     let reported_cost = reported.map(|amount|json!({
         "amount":amount,"amount_lexical":amount.to_string(),"amount_decimal":tariff::add_amounts("0",&amount.to_string()),
         "unresolved_reason":tariff::add_amounts("0",&amount.to_string()).is_none().then_some("unsupported_reported_decimal_precision_or_range"),
-        "currency":if provider == "openrouter" && ["/chat/completions","/embeddings","/images"].into_iter().any(|path|usage.route==route(crate::providers::openrouter::BASE_URL,path)) {Some("credits")} else {raw.and_then(|r|r["currency"].as_str())},
+        "currency":if provider == "openrouter" && ["/chat/completions","/embeddings","/images","/decisions"].into_iter().any(|path|usage.route==route(crate::providers::openrouter::BASE_URL,path)) {Some("credits")} else {raw.and_then(|r|r["currency"].as_str())},
         "provenance":"provider_response_usage.cost",
         "details":raw.map(|r|r["cost_details"].clone()),
     }));
     let requested_entry = native
         .filter(|entry| entry.id == model)
         .or_else(|| catalog.and_then(|c| c.billing_model(provider, model)));
-    let dynamic_router =
-        provider == "openrouter" && matches!(model, "openrouter/auto" | "openrouter/auto-beta");
+    let dynamic_router = !decision
+        && provider == "openrouter"
+        && matches!(model, "openrouter/auto" | "openrouter/auto-beta");
     let billing_model = match usage.reported_model.as_deref() {
         Some(reported) if reported != model => {
             // Auto Router documents response.model as the selected billed model.
@@ -687,6 +723,8 @@ pub(crate) fn accounting_with_entry(
                         url,
                         "https://models.dev/api.json"
                             | "https://openrouter.ai/api/v1/models"
+                            | crate::catalog::generator::ROUTER_DECISIONS
+                            | crate::catalog::generator::OPERATION_METADATA
                             | "https://ai-gateway.vercel.sh/v1/models"
                     )
                 })
@@ -695,7 +733,7 @@ pub(crate) fn accounting_with_entry(
                 object.remove("raw");object.insert("raw_coverage".into(),json!("nonpublic_source_not_retained"));
             }
         }
-        json!({"catalog_snapshot":catalog.map(|c|c.snapshot_id()),
+        json!({"catalog_snapshot":snapshot_id,
         "provider":e.provider,"model":e.id,"catalog_api":e.api,
         "basis":if eligibility.is_ok(){"observed_billing_identity"}else{"reference_tariff_only"},
         "cost":retained_cost,"source":source,
@@ -746,7 +784,7 @@ pub(crate) fn accounting_with_entry(
     };
     let selected = select_cost_basis(reported_cost.as_ref(), estimate.as_ref());
     json!({"reported_cost":reported_cost,"estimated_cost":estimate,"selected_cost":selected,"cost_resolution":resolution,
-        "catalog_snapshot":catalog.map(|c|c.snapshot_id()),
+        "catalog_snapshot":snapshot_id,
         "pricing":pricing,"pricing_eligibility":{
             "eligible":eligibility.is_ok(),"reason":eligibility.err(),
             "requested_model":model,"reported_model":usage.reported_model,
@@ -787,11 +825,13 @@ fn pricing_eligibility(
     // OpenAI documents shared model token tariffs for Chat and Responses:
     // https://developers.openai.com/api/docs/pricing (APIs not priced separately).
     // This narrow API equivalence does not confer endpoint/model equivalence.
-    let matching_api = (provider == "vercel-ai-gateway"
-        && matches!(
-            (usage.api.as_deref(), entry.api.as_str()),
-            (Some("responses"), "openai-responses") | (Some("embeddings"), "openai-embeddings")
-        ))
+    let matching_api = (matches!(usage.api.as_deref(), Some("decisions" | "systemone"))
+        && entry.api == "decisions")
+        || (provider == "vercel-ai-gateway"
+            && matches!(
+                (usage.api.as_deref(), entry.api.as_str()),
+                (Some("responses"), "openai-responses") | (Some("embeddings"), "openai-embeddings")
+            ))
         || (matches!(provider, "openai" | "openrouter")
             && usage.api.as_deref() == Some("embeddings")
             && entry.api == "openai-embeddings")
@@ -988,7 +1028,9 @@ fn guarded_resolution_with_service_rates(
     let mut unresolved = Vec::new();
     if let Some(raw) = source.and_then(|s| s.get("raw")).and_then(Value::as_object) {
         let router = source.is_some_and(|s| {
-            s["url"] == "https://openrouter.ai/api/v1/models" && s["units"] == "USD_per_token"
+            (s["url"] == "https://openrouter.ai/api/v1/models"
+                || s["url"] == crate::catalog::generator::ROUTER_DECISIONS)
+                && s["units"] == "USD_per_token"
         });
         let vercel = source.is_some_and(|s| {
             s["url"] == "https://ai-gateway.vercel.sh/v1/models" && s["units"] == "USD_per_token"
@@ -1149,7 +1191,19 @@ fn guarded_resolution_with_service_rates(
     {
         unresolved.push(json!({"meter":"provider_server_tools","reason":"known_service_units_without_applicable_tariff"}));
     }
-    let mut resolution = tariff::resolve(usage, &normalized);
+    // Some decision providers charge all input at one rate. Resolve
+    // that meter on a copy, preserving the provider's original cache evidence.
+    let mut resolution = if source.is_some_and(|s| s["meter"] == "all_decision_input")
+        && matches!(usage.api.as_deref(), Some("decisions" | "systemone"))
+    {
+        let mut billable = usage.clone();
+        billable.uncached_input_tokens = usage.input_tokens;
+        billable.cache_read_input_tokens = Some(0);
+        billable.cache_write_input_tokens = Some(0);
+        tariff::resolve(&billable, &normalized)
+    } else {
+        tariff::resolve(usage, &normalized)
+    };
     if !unresolved.is_empty() {
         if let Some(reasons) = resolution["reasons"].as_array_mut() {
             reasons.extend(unresolved);
@@ -1364,6 +1418,10 @@ impl UsageContext {
         context.api = profile.api;
         context.api_version = profile.api_version;
         context.route = profile.route;
+        if matches!(context.api.as_str(), "decisions" | "systemone") {
+            // Never let a chat tariff for the same ID override operation-specific evidence.
+            context.native = provider.decision_tariff(model);
+        }
         context
     }
     pub fn finalize_usage(&self, usage: &mut TokenUsage) {

@@ -1884,6 +1884,32 @@ where
     )
 }
 
+pub fn provider_list_decision_models<TTransport>(
+    transport: &TTransport,
+    params: ProviderListModelsParams,
+) -> Result<ProviderListModelsResponse>
+where
+    TTransport: JsonRpcRequestTransport + ?Sized,
+{
+    require_non_empty_field(
+        params.workspace_id.as_str(),
+        "workspace_id",
+        methods::PROVIDER_DECISION_MODELS_LIST,
+    )?;
+    require_non_empty_field(
+        params.provider.as_str(),
+        "provider",
+        methods::PROVIDER_DECISION_MODELS_LIST,
+    )?;
+
+    send_json_rpc_request_typed(
+        transport,
+        methods::PROVIDER_DECISION_MODELS_LIST,
+        &params,
+        PROVIDER_MODELS_TIMEOUT,
+    )
+}
+
 pub fn provider_list_transcription_models<TTransport>(
     transport: &TTransport,
     params: ProviderListModelsParams,

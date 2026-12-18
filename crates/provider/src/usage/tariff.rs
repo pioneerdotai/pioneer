@@ -294,7 +294,7 @@ pub fn add_amounts(a: &str, b: &str) -> Option<String> {
     Some(amount(parse(a)?.checked_add(parse(b)?)?))
 }
 
-fn per_token_to_million(value: &Value) -> Option<String> {
+pub(crate) fn per_token_to_million(value: &Value) -> Option<String> {
     let text = match value {
         Value::String(v) => v.clone(),
         Value::Number(v) => v.to_string(),

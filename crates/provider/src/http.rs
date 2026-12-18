@@ -74,7 +74,12 @@ impl ObservedRequestBuilder {
         let started = std::time::Instant::now();
         let mut response = self.0.send().await?;
         if let Some(dispatch) = observed {
-            crate::usage::transport::headers_received(&dispatch, started.elapsed(), dispatch_point);
+            crate::usage::transport::headers_received(
+                &dispatch,
+                started.elapsed(),
+                dispatch_point,
+                response.status().as_u16(),
+            );
             response
                 .extensions_mut()
                 .insert(ObservedBody { dispatch, started });
@@ -113,7 +118,12 @@ pub(crate) async fn send_stream_request(
         })?
         .map_err(anyhow::Error::from)?;
     if let Some(dispatch) = observed {
-        crate::usage::transport::headers_received(&dispatch, started.elapsed(), dispatch_point);
+        crate::usage::transport::headers_received(
+            &dispatch,
+            started.elapsed(),
+            dispatch_point,
+            response.status().as_u16(),
+        );
         response
             .extensions_mut()
             .insert(ObservedBody { dispatch, started });
@@ -200,16 +210,26 @@ pub(crate) async fn provider_api_error(response: Response, provider: &str) -> an
         "bedrock_converse"
     } else if path.ends_with(":generateContent") || path.ends_with(":streamGenerateContent") {
         "generate_content"
+    } else if path.ends_with("/systemone") {
+        "systemone"
+    } else if path.ends_with("/decisions") {
+        "decisions"
     } else if path.ends_with("/chat/completions") {
         "chat_completions"
     } else {
         "unclassified"
     };
-    let request_id = ["x-request-id", "request-id", "x-amzn-requestid"]
-        .into_iter()
-        .find_map(|key| {
-            crate::usage::native_id(response.headers().get(key).and_then(|v| v.to_str().ok()))
-        });
+    let request_id = [
+        "x-request-id",
+        "request-id",
+        "x-amzn-requestid",
+        "x-goog-request-id",
+        "apim-request-id",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        crate::usage::native_id(response.headers().get(key).and_then(|v| v.to_str().ok()))
+    });
     let retry_after_ms = response
         .headers()
         .get(reqwest::header::RETRY_AFTER)

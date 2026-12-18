@@ -225,6 +225,7 @@ impl GatewayGeneralSettings {
 
     fn effective(&self, config: &GatewayConfig) -> pioneer_protocol::GatewayGeneralSettings {
         pioneer_protocol::GatewayGeneralSettings {
+            decision_model: Default::default(),
             compaction_model: legacy_model_selection(
                 config.thread.summary_model_provider.as_deref(),
                 config.thread.summary_model.as_deref(),
@@ -367,6 +368,8 @@ struct GatewayThreadEpisodicSettingsOverride {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct GatewayWorkspaceSettingsOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_model: Option<pioneer_protocol::GatewayModelSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     app_idle_timeout_secs: Option<std::num::NonZeroU32>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -843,6 +846,16 @@ impl GatewaySettings {
         let mut changes = GatewaySettingsChangeSet::default();
         let normalized_workspace_id = normalize_workspace_settings_key(workspace_id);
         if let Some(mut general) = update.general {
+            if let Some(selection) = general.decision_model.take() {
+                let id = normalized_workspace_id
+                    .as_deref()
+                    .context("workspace required for Decision settings")?;
+                let selected = selection.normalized().map_err(anyhow::Error::msg)?;
+                self.workspaces.entry(id.into()).or_default().decision_model = match selected {
+                    pioneer_protocol::GatewayModelSelection::Inherit => None,
+                    model => Some(model),
+                };
+            }
             if let Some(selection) = general.compaction_model.take() {
                 let workspace_id = normalized_workspace_id
                     .as_deref()
@@ -1054,6 +1067,7 @@ impl GatewaySettings {
     ) -> pioneer_protocol::GatewayGeneralSettings {
         let mut general = self.effective_general_settings(config);
         if let Some(workspace) = workspace_id.and_then(|id| self.workspaces.get(id)) {
+            general.decision_model = workspace.decision_model.clone().unwrap_or_default();
             if let Some(selection) = &workspace.compaction_model {
                 general.compaction_model = if selection.supports_compaction() {
                     selection.clone()
@@ -3275,6 +3289,7 @@ backend = "keystore"
         settings
             .apply_protocol_update(pioneer_protocol::GatewaySettingsUpdate {
                 general: Some(pioneer_protocol::GatewayGeneralSettingsUpdate {
+                    decision_model: None,
                     compaction_model: None,
                     keepawake: Some(true),
                     telemetry_enabled: Some(false),
@@ -5482,6 +5497,53 @@ stderr_ring_lines = 73
         assert_eq!(
             admitted.compaction(&Default::default()).selection,
             Some(expected)
+        );
+    }
+
+    #[test]
+    fn workspace_decision_default_is_independent_and_resettable() {
+        use pioneer_protocol::{
+            GatewayGeneralSettingsUpdate, GatewayModelSelection as Selection,
+            GatewaySettingsUpdate, ModelSelectionTransport as Transport,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        let config = gateway_config_with_keepawake(false);
+        let mut settings = load_or_create_gateway_settings(&path, 1, "settings.toml").unwrap();
+        let model = Selection::Explicit {
+            transport: Transport::Api,
+            instance: "api".into(),
+            model: "triage".into(),
+            reasoning_effort: None,
+            service_mode: None,
+            context_window: None,
+            context_authority: None,
+        };
+        let update = |selection| GatewaySettingsUpdate {
+            general: Some(GatewayGeneralSettingsUpdate {
+                decision_model: Some(selection),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        settings
+            .apply_protocol_update_for_workspace(update(model.clone()), Some("a"))
+            .unwrap();
+        save_gateway_settings(&path, &settings).unwrap();
+        let mut settings = load_or_create_gateway_settings(&path, 1, "settings.toml").unwrap();
+        let a = settings.effective_general_settings_for_workspace(&config, Some("a"));
+        let b = settings.effective_general_settings_for_workspace(&config, Some("b"));
+        assert_eq!(a.decision_model, model);
+        assert_eq!(b.decision_model, Selection::Inherit);
+        assert_eq!(a.compaction_model, b.compaction_model);
+        settings
+            .apply_protocol_update_for_workspace(update(Selection::Inherit), Some("a"))
+            .unwrap();
+        assert_eq!(
+            settings
+                .effective_general_settings_for_workspace(&config, Some("a"))
+                .decision_model,
+            Selection::Inherit
         );
     }
 

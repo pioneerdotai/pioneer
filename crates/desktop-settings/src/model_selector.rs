@@ -411,7 +411,10 @@ fn picker_input(
         .selected_service_mode
         .as_ref()
         .map(|mode| mode.id.clone());
-    let mut reasoning_rows = if mode == ProviderModelSelectorMode::Transcription {
+    let mut reasoning_rows = if matches!(
+        mode,
+        ProviderModelSelectorMode::Transcription | ProviderModelSelectorMode::Decision
+    ) {
         Vec::new()
     } else {
         input
@@ -438,8 +441,16 @@ fn picker_input(
     ModelPickerInput {
         selector: input.selector.clone(),
         reasoning_rows,
-        service_rows: input.service_rows.clone(),
-        context_rows: input.context_rows.clone(),
+        service_rows: if mode == ProviderModelSelectorMode::Decision {
+            Vec::new()
+        } else {
+            input.service_rows.clone()
+        },
+        context_rows: if mode == ProviderModelSelectorMode::Decision {
+            Vec::new()
+        } else {
+            input.context_rows.clone()
+        },
         selected_reasoning_effort: input.selected_reasoning_effort.clone(),
         selected_service_mode_id: service_mode,
         selected_context_window: input.selected_context_window,

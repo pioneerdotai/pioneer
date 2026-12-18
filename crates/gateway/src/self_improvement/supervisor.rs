@@ -2089,6 +2089,7 @@ mod tests {
                 streaming: false,
                 vision: false,
                 tool_calling: true,
+                decision: false,
                 embeddings: false,
                 transcription: false,
                 input_types: ProviderInputCapabilities::fallback_for_all_file_types(),

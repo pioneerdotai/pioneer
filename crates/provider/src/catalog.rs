@@ -166,6 +166,17 @@ pub struct CatalogLimits {
     pub max_input: Option<u64>,
 }
 
+/// Decision facts are scoped to the operation. Chat and Decision can share an ID.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct DecisionFacts {
+    pub source: String,
+    #[serde(default)]
+    pub deprecated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tariff: Option<CatalogModel>,
+}
+pub(crate) type DecisionModels = BTreeMap<String, BTreeMap<String, DecisionFacts>>;
+
 pub(crate) type VideoModels =
     BTreeMap<String, BTreeMap<String, crate::video_generation::VideoFacts>>;
 pub(crate) type ImageModels =
@@ -196,6 +207,7 @@ pub(crate) fn catalog_provider(provider: &str) -> String {
 pub struct ModelCatalog {
     image_models: ImageModels,
     video_models: VideoModels,
+    decision_models: DecisionModels,
     models: BTreeMap<String, BTreeMap<String, CatalogModel>>,
     billing_models: BTreeMap<String, BTreeMap<String, CatalogModel>>,
     origins: BTreeMap<String, BTreeMap<String, ModelOrigins>>,
@@ -226,6 +238,36 @@ impl ModelCatalog {
         self.context_tiers
             .get(&catalog_provider(provider))?
             .get(model)
+    }
+
+    pub(crate) fn decision_facts(&self, provider: &str, id: &str) -> Option<&DecisionFacts> {
+        self.decision_models
+            .get(&catalog_provider(provider))?
+            .get(id)
+    }
+
+    pub(crate) fn with_decision_models(mut self, models: DecisionModels) -> anyhow::Result<Self> {
+        use sha2::{Digest, Sha256};
+        if !models.is_empty() {
+            let mut snapshot = Sha256::new();
+            snapshot.update(self.snapshot_id.as_bytes());
+            snapshot.update(serde_json::to_vec(&models)?);
+            self.snapshot_id = hex::encode(snapshot.finalize());
+        }
+        for (provider, entries) in &models {
+            for (id, facts) in entries {
+                anyhow::ensure!(
+                    !id.trim().is_empty()
+                        && !facts.source.is_empty()
+                        && facts.tariff.as_ref().is_none_or(|m| m.id == *id
+                            && catalog_provider(&m.provider) == *provider
+                            && m.api == "decisions"),
+                    "invalid decision billing identity"
+                );
+            }
+        }
+        self.decision_models = models;
+        Ok(self)
     }
 
     pub(crate) fn video_facts(
@@ -300,6 +342,7 @@ impl ModelCatalog {
             models: serde_json::from_str(models)?,
             image_models: BTreeMap::new(),
             video_models: BTreeMap::new(),
+            decision_models: BTreeMap::new(),
             billing_models: BTreeMap::new(),
             retained_pricing,
             origins: serde_json::from_str(origins)?,

@@ -122,6 +122,7 @@ fn reject_future_steps_recursive_interpolation_and_duplicate_keys() {
 
 #[derive(Default)]
 struct Fake {
+    decisions: Mutex<Vec<Value>>,
     code_enabled: bool,
     sandbox: Option<Arc<TestSandbox>>,
     patch: Option<Arc<TestPatch>>,
@@ -145,6 +146,26 @@ struct Fake {
 }
 #[async_trait]
 impl Host for Fake {
+    async fn decision_profile(
+        &self,
+        _: &Origin,
+        _: Option<&Value>,
+        config: &Value,
+    ) -> Result<Value> {
+        Ok(
+            json!({"provider":"test","nativeProtocol":"system_one","model":config["model"]["model"].as_str().unwrap_or("triage"),"runtime":"api","source":"explicit"}),
+        )
+    }
+    async fn decide(&self, call: DecisionCall) -> Result<Value> {
+        let mut calls = self.decisions.lock().unwrap();
+        calls.push(json!({"native":call.request.native,"input":call.request.input,"model":call.request.model,"coordinates":call.coordinates}));
+        if call.request.input["attempt"] == 1 {
+            anyhow::bail!("temporarily_unavailable")
+        }
+        Ok(
+            json!({"answers":{"component":{"type":"choice","choice":"network"},"severity":{"type":"score","score":1.5},"dataLoss":{"type":"refusal"}},"usage":{"inputTokens":30,"outputTokens":12,"totalTokens":42}}),
+        )
+    }
     async fn check_trigger(
         &self,
         _: &Scope,
@@ -1950,6 +1971,7 @@ fn predicate_paths_distinguish_null_missing_and_empty_arrays() {
     let initial = json!({"value":null,"empty":[],"count":0,"flag":false});
     let null = Value::Null;
     let ctx = predicate::Context {
+        extra: None,
         initial: &initial,
         current: &initial,
         results: BTreeMap::from([("done", &null)]),
@@ -4062,5 +4084,224 @@ async fn independent_triggers_keep_their_deadlines_and_recheck_permission_before
             .as_array()
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn context_is_data_and_only_explicit_mappings_cross_the_step_boundary() {
+    let plan =
+        Plan::parse(parse_json(include_bytes!("../examples/classify.json")).unwrap()).unwrap();
+    let mut data = context::RunData::new("triage");
+    assert!(
+        data.configure(&plan, &json!({"requestContext":{},"initialState":{}}), None)
+            .is_err()
+    );
+    assert!(
+        data.configure(
+            &plan,
+            &json!({"requestContext":{"project":"P"},"initialState":{"reviews":false}}),
+            None
+        )
+        .is_err()
+    );
+    data.configure(&plan,&json!({"requestContext":{"project":"P","systemContext":{"trigger":{"kind":"fake"}},"private":"hidden"},"initialState":{"reviews":[]}}),None).unwrap();
+    data.base = json!({"trigger":{"kind":"manual"}});
+    let context = data.lookup("triage-report");
+    let Op::Map(map) = &plan.steps[0].local.as_ref().unwrap().op else {
+        panic!()
+    };
+    let selected = graph::map_context(
+        map,
+        &json!({"message":"offline","extra":5}),
+        &[],
+        None,
+        Some(&context),
+    )
+    .unwrap();
+    assert_eq!(selected, json!({"message":"offline","project":"P"}));
+    assert_eq!(context["systemContext"]["trigger"]["kind"], "manual");
+    let pred = json!({"op":"eq","left":{"requestContextPath":"project"},"right":{"literal":"P"}});
+    let mut ctx = plan.predicate_context(&selected, &[], None);
+    ctx.extra = Some(&context);
+    assert!(ctx.matches(&pred));
+    assert!(!plan.summary().to_string().contains("hidden"));
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn classifier_retries_with_fresh_attempt_input_and_records_one_state_change() {
+    let store = fixture_store().await;
+    let host = Arc::new(Fake::default());
+    let h = WorkflowService {
+        store: store.clone(),
+        host: host.clone(),
+        allowed: commands(),
+        origin: origin(),
+    };
+    let mut doc = parse_json(include_bytes!("../examples/classify.json")).unwrap();
+    doc["graph"][0]["retries"] = json!(1);
+    doc["graph"][0]["inputMapping"]["mapConfig"]["attempt"] =
+        json!({"systemContextPath":"step.attempt"});
+    let command = json!({"requestId":"classify","formatVersion":1,"definition":doc,"start":{"inputData":{"message":"offline"},"requestContext":{"project":"P","hidden":true},"initialState":{"reviews":[]}}});
+    let first = h.command("workflow_create", &command).await.unwrap();
+    let rid = first["runId"].as_str().unwrap();
+    let scope = host.authorize(&h.origin, "workflow_run_get").await.unwrap();
+    let worker = Worker::new(&store, host.clone());
+    for _ in 0..40 {
+        let row = service::load(&store, &scope, rid, "run").await.unwrap();
+        if !row.active {
+            break;
+        }
+        worker.process(row).await.unwrap();
+        tokio::task::yield_now().await;
+    }
+    let result = h
+        .command("workflow_run_result", &json!({"runId":rid}))
+        .await
+        .unwrap();
+    assert_eq!(result["result"]["trigger"], "manual");
+    let reviews = result["result"]["reviews"].as_array().unwrap();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0]["answers"]["severity"]["score"], 1.5);
+    assert_eq!(reviews[0]["answers"]["dataLoss"], json!({"type":"refusal"}));
+    assert_eq!(reviews[0]["usage"]["totalTokens"], 42);
+    assert_eq!(
+        h.command("workflow_create", &command).await.unwrap()["runId"],
+        rid
+    );
+    assert!(host.prompts.lock().unwrap().is_empty());
+    let calls = host.decisions.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    for (i, call) in calls.iter().enumerate() {
+        assert_eq!(call["native"], "system_one");
+        assert_eq!(call["coordinates"]["attempt"], i + 1);
+        assert_eq!(
+            call["input"],
+            json!({"project":"P","message":"offline","attempt":i+1})
+        );
+    }
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn parallel_state_is_merged_by_declaration_and_fork_reuses_one_sibling_once() {
+    let doc = json!({"id":"state-join","inputSchema":true,"outputSchema":true,"graph":[
+        {"id":"both","type":"parallel","steps":[
+            {"id":"left","type":"state","action":"append","path":"seen","inputMapping":{"id":"mapLeft","type":"mapping","source":{"value":"A"}}},
+            {"id":"right","type":"state","action":"append","path":"seen","inputMapping":{"id":"mapRight","type":"mapping","source":{"value":"B"}}}
+        ]},{"id":"result","type":"mapping","source":{"statePath":"seen"}}
+    ]});
+    let (h, _, rid) = setup_run(doc, json!({}), &[]).await;
+    assert_eq!(drive_until_parked(&h, &rid).await["status"], "succeeded");
+    let result = h
+        .command("workflow_run_result", &json!({"runId":rid}))
+        .await
+        .unwrap();
+    assert_eq!(result["result"], json!(["A", "B"]));
+    let mut args = json!({"sourceRunId":rid,"checkpointId":0,"targetPath":"left","revision":1,"preview":true,"overrides":{"inputData":"C"}});
+    let preview = h.command("workflow_run_fork", &args).await.unwrap();
+    args.as_object_mut().unwrap().remove("preview");
+    args["previewHash"] = preview["previewHash"].clone();
+    args["requestId"] = json!("fork");
+    let fork = h.command("workflow_run_fork", &args).await.unwrap();
+    let id = fork["runId"].as_str().unwrap();
+    assert_eq!(drive_until_parked(&h, id).await["status"], "succeeded");
+    let result = h
+        .command("workflow_run_result", &json!({"runId":id}))
+        .await
+        .unwrap();
+    assert_eq!(result["result"], json!(["C", "B"]));
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn shared_classifier_pins_questions_without_executing_an_extra_workflow() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let sample = parse_json(include_bytes!("../examples/classify.json")).unwrap();
+    let mut resource = json!({"id":"shared","inputSchema":true,"outputSchema":true,
+        "graph":[{"type":"classifier","id":"evaluate","questions":sample["graph"][0]["questions"]}]});
+    let saved = h
+        .command(
+            "workflow_create",
+            &json!({"formatVersion":1,"definition":resource,"requestId":"save-resource"}),
+        )
+        .await
+        .unwrap();
+    let key = &saved["workflowId"];
+    let catalog = h
+        .command(
+            "workflow_catalog",
+            &json!({"kind":"classifiers","ids":[key]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(&catalog["classifiers"][0]["classifierId"], key);
+    let parent = json!({"id":"consumer","inputSchema":true,"outputSchema":true,
+        "graph":[{"type":"classifier","id":"review","classifierId":key,"revision":1}]});
+    let head = h
+        .command(
+            "workflow_create",
+            &json!({"formatVersion":1,"definition":parent,"requestId":"save-consumer"}),
+        )
+        .await
+        .unwrap();
+    resource["graph"][0]["questions"]["component"]["instructions"] = json!("New question");
+    h.command(
+        "workflow_update",
+        &json!({"formatVersion":1,"workflowId":key,"expectedRevision":1,
+        "definition":resource,"requestId":"update-resource"}),
+    )
+    .await
+    .unwrap();
+    let scope = h.host.authorize(&h.origin, "workflow_get").await.unwrap();
+    let plan = service::definition(&store, &scope, head["workflowId"].as_str().unwrap(), 1)
+        .await
+        .unwrap();
+    let Op::Classifier(config) = &plan.steps[0].op else {
+        panic!()
+    };
+    assert_eq!(config["revision"], 1);
+    assert_eq!(config["questions"], sample["graph"][0]["questions"]);
+    assert!(plan.invoked_slots(None).is_empty());
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn named_foreach_maps_each_input_before_context_and_merges_in_index_order() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let bundle = json!({
+        "root":{"id":"reports","inputSchema":{"type":"array","items":{"type":"string"}},"outputSchema":true,"graph":[
+            {"id":"items","type":"foreach","opts":{"concurrency":2},"step":{
+                "id":"process","type":"workflow","workflowId":"child",
+                "inputMapping":{"id":"item","type":"mapping","mapConfig":{
+                    "message":{"inputData":true,"path":""},"index":{"systemContextPath":"step.itemIndex"},
+                    "project":{"requestContextPath":"project"}
+                }},
+                "requestContext":{"inputData":true,"path":"project"},
+                "initialState":{"value":{"seen":[]}}
+            }},
+            {"id":"result","type":"mapping","source":{"statePath":"seen"}}
+        ]},
+        "workflows":[{"id":"child","inputSchema":{"type":"object"},"outputSchema":true,
+            "requestContextSchema":{"type":"string"},"graph":[
+                {"id":"record","type":"state","action":"append","path":"seen",
+                "inputMapping":{"id":"select","type":"mapping","mapConfig":{
+                    "index":{"inputData":true,"path":"index"},"message":{"inputData":true,"path":"message"},
+                    "context":{"requestContextPath":""},"trigger":{"systemContextPath":"trigger.kind"}
+                }}}
+            ]}]
+    });
+    let saved=h.command("workflow_create",&json!({"formatVersion":1,"bundle":bundle,"requestId":"nested-context",
+        "start":{"inputData":["B","A"],"requestContext":{"project":"P","unrelated":true},"initialState":{"seen":[]}}})).await.unwrap();
+    let id = saved["runId"].as_str().unwrap();
+    assert_eq!(drive_until_parked(&h, id).await["status"], "succeeded");
+    let result = h
+        .command("workflow_run_result", &json!({"runId":id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        result["result"],
+        json!([
+            {"index":0,"message":"B","context":"P","trigger":"manual"},
+            {"index":1,"message":"A","context":"P","trigger":"manual"}
+        ])
     );
 }

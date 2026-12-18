@@ -4,14 +4,14 @@ use serde_json::{Value, json};
 pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str) {
     match name {
         "workflow_catalog" => (
-            "Discover roles, tools, questions, mappings and predicates. Use kind=triggers for schedules, webhooks and event subscriptions. Use kind=code for Python and Node.js availability, inputs and outputs. Use kind=tools for authorized tool schemas. Use kind=schema for the JSON schema or kind=example with query timers, input, product, manifest, recheck, batch, group-issues or github for a sample graph.",
+            "Use kind=decisions with provider for supported Decision models or kind=classifiers for shared resources. Discover roles, tools, questions, mappings and predicates. Use kind=triggers for schedules, webhooks and event subscriptions. Use kind=code for Python and Node.js availability, inputs and outputs. Use kind=tools for authorized tool schemas. Use kind=schema for the JSON schema or kind=example with query timers, input, product, manifest, classify, recheck, batch, group-issues or github for a sample graph.",
             "",
-            "kind query ids cursor",
+            "kind query ids cursor provider",
         ),
         "workflow_validate" => (
             "Validate without saving. Returns the draft hash, structured issues and resolved field connections. Provide definition, immutable definitionRef or a bundle.",
             "formatVersion",
-            "definition definitionRef bundle inputData workflowId expectedRevision",
+            "definition definitionRef bundle inputData workflowId expectedRevision requestContext initialState",
         ),
         "workflow_create" => (
             "Save a new workflow from definition, definitionRef or an atomic bundle. A fresh requestId creates an independent workflow even for an identical definition. Optionally include start.inputData to start atomically.",
@@ -36,7 +36,7 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
         "workflow_run" => (
             "Start a fresh run of a pinned workflow revision.",
             "workflowId revision inputData requestId",
-            "",
+            "requestContext initialState",
         ),
         "workflow_schedule_list" => (
             "List triggers, optionally by workflowId. Pass scheduleId for detail including a private webhook URL when authorized. With scheduleId and view=history read paginated occurrences. Published means admitted, inspect runId for final status.",
@@ -46,7 +46,7 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
         "workflow_schedule_set" => (
             "Manage one independent trigger. Create with workflowId, revision, trigger and optional inputData. Other actions require scheduleId. Update preserves omitted fields and pins the selected revision. Pause/finish/delete leave admitted runs intact. Times are Unix seconds. See workflow_catalog kind=triggers.",
             "workflowId action requestId",
-            "revision trigger inputData scheduleId expectedGeneration",
+            "revision trigger inputData scheduleId expectedGeneration requestContext initialState",
         ),
         "workflow_run_fork" => (
             "Continue from a step on the same or a compatible revision. Get beforeCheckpointId from workflow_run_get view=steps and pass it as checkpointId. For a foreach target, pass itemIndex to retain other completed items. Preview first with preview=true (no writes). Review reusedSteps, repeatedSteps, approvals and issues. Omit preview and send requestId and the returned previewHash to create a linked run.",
@@ -102,6 +102,7 @@ pub(crate) fn schema(name: &str) -> Value {
                 json!({"type":"integer","minimum":0,"description":"Number of completed top-level steps before the target. Zero starts at the beginning."})
             }
             "overrides" => json!({"type":"object","properties":{
+                "requestContext":{},"initialState":{},
                 "initData":{"description":"Replacement initial workflow input."},
                 "inputData":{"description":"Replacement input for the selected step only."},
                 "resumeData":{"description":"Data answer for a selected input step. Cannot grant approval."}
@@ -130,20 +131,20 @@ pub(crate) fn schema(name: &str) -> Value {
                 json!({"type":"integer","minimum":0,"description":"Optional observation window in milliseconds. Omit to keep waiting. Zero returns immediately."})
             }
             "definition" => {
-                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of sleep, sleepUntil, input, agent, mapping, tool, Python or Node.js code, parallel, conditional, loop, foreach and pinned workflow steps with optional retryConfig. See workflow_catalog."})
+                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of sleep, sleepUntil, input, agent, classifier, state, mapping, tool, Python or Node.js code, parallel, conditional, loop, foreach and pinned workflow steps with optional retryConfig. See workflow_catalog."})
             }
             "bundle" => {
                 json!({"type":"object","required":["root","workflows"],"additionalProperties":false,"properties":{
-                    "root":{"type":"object","description":"Root workflow definition. Use local keys in workflowId."},
+                    "root":{"type":"object","description":"Root workflow definition. Use local keys in workflowId or classifierId."},
                     "workflows":{"type":"array","items":{"type":"object"},"description":"Child definitions. To revise an existing child on workflow_update, use {workflowId,expectedRevision,definition}."}
                 }})
             }
             "definitionRef" => {
                 json!({"type":"object","properties":{"artifactId":{"type":"string"},"versionId":{"type":"string"}},"required":["artifactId","versionId"],"additionalProperties":false})
             }
-            "inputData" | "resumeData" => json!({}),
+            "inputData" | "resumeData" | "requestContext" | "initialState" => json!({}),
             "start" => {
-                json!({"type":"object","properties":{"inputData":{}},"required":["inputData"],"additionalProperties":false})
+                json!({"type":"object","properties":{"inputData":{},"initialState":{},"requestContext":{}},"required":["inputData"],"additionalProperties":false})
             }
             "ids" => json!({"type":"array","items":{"type":"string"}}),
             "requestId" => {
@@ -183,8 +184,10 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
     let args = args.as_object().ok_or_else(|| invalid("expected object"))?;
 
     for (k, v) in args {
-        let accepted = (matches!(k.as_str(), "inputData" | "resumeData")
-            && shape["properties"].get(k).is_some())
+        let accepted = (matches!(
+            k.as_str(),
+            "inputData" | "resumeData" | "requestContext" | "initialState"
+        ) && shape["properties"].get(k).is_some())
             || match shape["properties"][k]["type"].as_str() {
                 Some("object") => v.is_object(),
                 Some("integer") => v
@@ -224,9 +227,12 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
     }
     if name == "workflow_run_fork"
         && let Some(Value::Object(overrides)) = args.get("overrides")
-        && overrides
-            .keys()
-            .any(|k| !matches!(k.as_str(), "initData" | "inputData" | "resumeData"))
+        && overrides.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "initData" | "inputData" | "resumeData" | "requestContext" | "initialState"
+            )
+        })
     {
         return Err(invalid("unknown fork override"));
     }
@@ -270,7 +276,10 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
         return Err(invalid("bundle requires root and workflows"));
     }
     if let Some(start) = args.get("start")
-        && (start.as_object().map(|o| o.len()) != Some(1) || start.get("inputData").is_none())
+        && (!start.as_object().is_some_and(|o| {
+            o.keys()
+                .all(|k| matches!(k.as_str(), "inputData" | "requestContext" | "initialState"))
+        }) || start.get("inputData").is_none())
     {
         return Err(invalid("start requires inputData"));
     }

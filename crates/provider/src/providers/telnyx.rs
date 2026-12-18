@@ -280,6 +280,8 @@ struct ModelsListResponse {
 
 #[derive(Debug, Deserialize)]
 struct ApiModelEntry {
+    #[serde(flatten)]
+    metadata: crate::decision::ModelMetadata,
     id: String,
     #[serde(default)]
     created: Option<i64>,
@@ -765,6 +767,7 @@ impl crate::traits::Provider for TelnyxProvider {
             streaming: true,
             vision: false,
             tool_calling: true,
+            decision: true,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::disabled_for_all_file_types(),
@@ -893,6 +896,26 @@ impl crate::traits::Provider for TelnyxProvider {
         Ok(Self::decode_stream(byte_stream))
     }
 
+    fn decision_inventory(&self) -> Option<crate::decision::Inventory> {
+        Some(crate::decision::Inventory {
+            wire: crate::decision::Wire::SystemOne,
+            independent: false,
+        })
+    }
+
+    fn decision_endpoint(
+        &self,
+        _protocol: Option<crate::decision::Wire>,
+    ) -> Result<crate::decision::Endpoint> {
+        Ok(crate::decision::Endpoint::new(
+            &self.base_url,
+            "/typesafe/v1/systemone",
+            crate::decision::Wire::SystemOne,
+            self.timeout_policy,
+            |url| self.client.post(url).bearer_auth(&self.api_key),
+        ))
+    }
+
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {
         let request_builder = self
             .client
@@ -927,7 +950,10 @@ impl crate::traits::Provider for TelnyxProvider {
                 provider: "telnyx".to_owned(),
                 owned_by: m.owned_by.or(Some("telnyx".to_owned())),
                 limits: ProviderModelLimits::default(),
-                capabilities: ProviderModelCapabilities::default(),
+                capabilities: ProviderModelCapabilities {
+                    decision: m.metadata.decision_support(),
+                    ..Default::default()
+                },
                 transcription: None,
                 pricing: None,
                 active: Some(true),

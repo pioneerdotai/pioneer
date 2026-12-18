@@ -193,18 +193,24 @@ impl Run {
         self.override_for(self.current()?, "inputData")
     }
     pub(super) fn mapped(&self, step: &Step, map: &graph::Mapping) -> Result<Value> {
-        graph::mapping_with_input(
+        self.mapped_for(step, map, &step.id)
+    }
+    pub(super) fn mapped_for(&self, step: &Step, map: &graph::Mapping, id: &str) -> Result<Value> {
+        graph::map_context(
             map,
             &self.input,
             &self.outputs,
-            self.override_for(&step.id, "inputData")
+            self.feedback(id)
+                .or_else(|| self.override_for(&step.id, "inputData"))
                 .or_else(|| self.block_input()),
+            Some(&self.data.lookup(id)),
         )
     }
     pub(super) fn step_argument<'a>(&'a self, step: &Step) -> &'a Value {
-        self.feedback(&step.id)
-            .or_else(|| self.override_for(&step.id, "inputData"))
+        self.override_for(&step.id, "inputData")
+            .filter(|_| self.feedback(&step.id).is_none())
             .or_else(|| step.local.as_ref().and_then(|m| self.partial.get(&m.id)))
+            .or_else(|| self.feedback(&step.id))
             .or_else(|| self.block_input())
             .or_else(|| self.outputs.last())
             .unwrap_or(&self.input)
@@ -280,6 +286,7 @@ fn compatible_step(old: &Step, new: &Step) -> bool {
         return false;
     }
     match (&old.op, &new.op) {
+        (Op::Classifier(a), Op::Classifier(b)) => a == b,
         (Op::Workflow(a), Op::Workflow(b)) => a == b,
         (Op::Foreach { body: a, .. }, Op::Foreach { body: b, .. }) => {
             normalized(&a.doc.graph[0]) == normalized(&b.doc.graph[0])
@@ -338,6 +345,11 @@ fn executor(ticket: &Value) -> Value {
 // may have executed several models or images before its result was joined.
 #[derive(Clone, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) enum Executor {
+    Decision {
+        slot: Option<String>,
+        step: String,
+        fingerprint: String,
+    },
     Agent {
         slot: Option<String>,
         step: String,
@@ -364,6 +376,15 @@ impl Run {
             .as_ref()
             .filter(|a| a.workflow_id != root)
             .map(|a| revision_key(&a.workflow_id, a.revision));
+        for (id, profile) in &self.data.profiles {
+            if self.success(id) {
+                used.insert(Executor::Decision {
+                    slot: slot.clone(),
+                    step: id.clone(),
+                    fingerprint: digest(profile),
+                });
+            }
+        }
         for launch in &self.launches {
             if self.bindings.contains_key(&launch.step) {
                 used.insert(Executor::Agent {
@@ -388,6 +409,19 @@ impl Run {
 
     fn matches_executor(&self, host: &dyn Host, used: &Executor) -> bool {
         match used {
+            Executor::Decision {
+                slot,
+                step,
+                fingerprint,
+            } => {
+                let owner = match slot {
+                    Some(key) => self.batch.templates.get(key),
+                    None => Some(self),
+                };
+                owner
+                    .and_then(|r| r.data.profiles.get(step))
+                    .is_some_and(|v| digest(v) == *fingerprint)
+            }
             Executor::Image { language, image } => {
                 host.code_image(language).as_ref() == Some(image)
             }
@@ -522,7 +556,10 @@ impl Fork {
         if self.target == stage.id {
             return Ok(());
         }
-        let skipped = plan.skipped(stage, input, &source.outputs[..n]);
+        let mut snapshot = source.data.lookup(&stage.id);
+        snapshot["state"] = source.data.state_at(n)?;
+        let skipped =
+            plan.skipped_context(stage, input, &source.outputs[..n], None, Some(&snapshot));
         if children
             .iter()
             .any(|s| matches_target(s, &self.target) && skipped.contains(&s.id))
@@ -535,8 +572,7 @@ impl Fork {
             )
             .into());
         }
-        // No shared state in this graph version. Siblings can only consume the
-        // common prefix and their own local mapping. Compare them by stable ID.
+        // Each sibling reads the same pre-join state. Restore its updates by stable ID.
         let Some(previous) = old
             .steps
             .get(n)
@@ -585,9 +621,84 @@ impl Fork {
 }
 
 impl Run {
+    fn check_context_dependencies(&self, source: &Run, plan: &Plan) -> Result<()> {
+        fn read<'a>(mut v: &'a Value, path: &[String]) -> Option<&'a Value> {
+            for k in path {
+                v = if v.is_array() {
+                    v.get(k.parse::<usize>().ok()?)?
+                } else {
+                    v.get(k)?
+                };
+            }
+            Some(v)
+        }
+        let fork = self.fork.as_ref().context("missing fork")?;
+        for (i, stage) in plan.steps.iter().enumerate().take(fork.checkpoint_id + 1) {
+            let inherited =
+                |id: &str| fork.inherits(id) || fork.item_index.is_some() && id == fork.target;
+            let reuse = members(stage).iter().any(|s| inherited(&s.id));
+            if i == fork.checkpoint_id && !reuse {
+                continue;
+            }
+            let mut paths = stage.context_paths();
+            for step in members(stage).iter().filter(|s| inherited(&s.id)) {
+                if let Some(nested) = source.data.nested_paths.get(&step.id) {
+                    paths.extend(nested.iter().cloned());
+                }
+            }
+            if let Op::Parallel(branches) = &stage.op {
+                for step in branches.iter().filter(|s| inherited(&s.id)) {
+                    paths.extend(step.context_paths());
+                }
+            }
+            if paths.is_empty() {
+                continue;
+            }
+            let mut before = source.data.lookup(&stage.id);
+            before["state"] = source.data.state_at(i)?;
+            let mut after = self.data.lookup(&stage.id);
+            after["state"] = self.data.state_at(i)?;
+            for path in paths {
+                // Attempt facts travel with the accepted result. Provider,
+                // model and image identity are checked independently.
+                if path[0] == "systemContext"
+                    && path
+                        .get(1)
+                        .is_some_and(|k| matches!(k.as_str(), "step" | "execution" | "time"))
+                {
+                    continue;
+                }
+                if read(&before, &path) != read(&after, &path) {
+                    return Err(incompatible("checkpoint_incompatible","A referenced context or state value changed. Restart at the consuming step.",&stage.id,i).into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn restore_prefix(&mut self, source: &Run, plan: &Plan) -> Result<()> {
         let fork = self.fork.as_ref().context("missing fork")?;
         let n = fork.checkpoint_id;
+        self.data
+            .configure(plan, &fork.overrides, Some(&source.data))?;
+        self.data.merge(
+            plan,
+            source
+                .data
+                .changes
+                .iter()
+                .filter(|c| c.boundary <= n)
+                .cloned()
+                .collect(),
+            n,
+        )?;
+        self.data.changes = source
+            .data
+            .changes
+            .iter()
+            .filter(|c| c.boundary <= n)
+            .cloned()
+            .collect();
         self.outputs = source.outputs[..n].to_vec();
         for step in &plan.steps[..n] {
             if let Some(skipped) = source.decisions.get(&step.id) {
@@ -599,6 +710,20 @@ impl Run {
             }
         }
         for id in fork.values.keys() {
+            if let Some(paths) = source.data.nested_paths.get(id) {
+                self.data.nested_paths.insert(id.clone(), paths.clone());
+            }
+            if let Some(a) = source.data.attempts.get(id) {
+                self.data.attempts.insert(id.clone(), a.clone());
+            }
+            if let Some(changes) = source.data.pending.get(id) {
+                if let Some(branch) = members(&plan.steps[n])
+                    .iter()
+                    .find(|branch| branch.id == *id)
+                {
+                    self.data.save_changes(plan, branch, changes.clone(), n)?;
+                }
+            }
             self.executions
                 .insert(id.clone(), execution::Execution::inherited());
             if let Some(used) = source.batch.executors.get(id) {
@@ -622,6 +747,16 @@ impl Run {
         let stage = &plan.steps[n];
         if let Op::Parallel(children) = &stage.op {
             for child in children.iter().filter(|s| fork.inherits(&s.id)) {
+                let updates = source
+                    .data
+                    .changes
+                    .iter()
+                    .filter(|c| c.boundary == n + 1 && c.step == child.id)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !updates.is_empty() {
+                    self.data.save_changes(plan, child, updates, n)?;
+                }
                 self.partial.insert(
                     child.id.clone(),
                     source
@@ -651,11 +786,12 @@ impl Run {
             let excluded = if before {
                 self.decisions.get(&stage.id).cloned().unwrap_or_default()
             } else if known {
-                plan.skipped_with_input(
+                plan.skipped_context(
                     stage,
                     &self.input,
                     &outputs,
                     self.override_for(&stage.id, "inputData"),
+                    Some(&self.data.lookup(&stage.id)),
                 )
             } else {
                 BTreeSet::new()
@@ -725,7 +861,7 @@ impl Run {
                                     effect["toolId"] = json!(t.id);
                                     effect["effect"] = json!(t.effect);
                                 }
-                                Op::Code { .. } | Op::Agent { .. } => {
+                                Op::Classifier(_) | Op::Code { .. } | Op::Agent { .. } => {
                                     effect["effect"] = json!(sub.kind())
                                 }
                                 _ => continue,
@@ -738,7 +874,7 @@ impl Run {
                     Op::Tool(t) => {
                         effects.push(json!({"stepPath":step.id,"toolId":t.id,"effect":t.effect}))
                     }
-                    Op::Code { .. } | Op::Agent { .. } | Op::Workflow(_) => {
+                    Op::Classifier(_) | Op::Code { .. } | Op::Agent { .. } | Op::Workflow(_) => {
                         effects.push(json!({"stepPath":step.id,"effect":step.executable().kind()}))
                     }
                     _ => {}
@@ -751,6 +887,10 @@ impl Run {
                 continue;
             }
             if known && let Op::Map(map) = &stage.op {
+                if map.contextual() {
+                    known = false;
+                    continue;
+                }
                 let v = graph::evaluate(
                     stage,
                     map,
@@ -817,6 +957,12 @@ impl Run {
             &fork.values,
             &fork.overrides,
             &self.input,
+            &self.data.profiles,
+            self.batch
+                .templates
+                .iter()
+                .map(|(key, r)| (key, &r.data.profiles))
+                .collect::<BTreeMap<_, _>>(),
             models
         ]));
         preview["previewHash"] = json!(signature);
@@ -1083,6 +1229,20 @@ impl WorkflowService {
                 }
             }
         }
+        for (i, stage) in plan.steps.iter().enumerate() {
+            for leaf in members(stage).iter().filter(|s| fork.inherits(&s.id)) {
+                let key = &leaf.executable().id;
+                if source.data.profiles.get(key) != run.data.profiles.get(key) {
+                    return Err(incompatible(
+                        "checkpoint_incompatible",
+                        "Decision profile changed.",
+                        &stage.id,
+                        i,
+                    )
+                    .into());
+                }
+            }
+        }
         let needed = plan.invoked_slots(Some(fork));
         run.batch.templates.retain(|key, _| needed.contains(key));
         // Keep only the executor fingerprint for inherited actions. A
@@ -1093,7 +1253,11 @@ impl WorkflowService {
                     .leaves()
                     .any(|s| s.executable().id == launch.step && fork.inherits(&s.id))
         });
+        // Simulate a distinct run before issuing the receipt. The committed
+        // run receives its real ID at publication, never this placeholder.
+        run.start_context(scope, wf, "", None);
         run.restore_prefix(&source, &plan)?;
+        run.check_context_dependencies(&source, &plan)?;
         if let Some(index) = run.fork.as_ref().and_then(|f| f.item_index) {
             let stage = &plan.steps[checkpoint_id];
             let bad = || {
@@ -1139,7 +1303,18 @@ impl WorkflowService {
                 if i == index || child.status != Status::Succeeded {
                     continue;
                 }
-                ensure!(child.input == values[i], bad());
+                let (mapped, args) = run
+                    .child_arguments(step, &values[i], Some(i), source.data.attempts.get(target))
+                    .map_err(|_| bad())?;
+                ensure!(child.input == mapped, bad());
+                if matches!(step.executable().op, Op::Workflow(_)) {
+                    let empty = json!({});
+                    ensure!(
+                        args.get("requestContext").unwrap_or(&empty) == &child.data.request
+                            && args.get("initialState").unwrap_or(&empty) == &child.data.initial,
+                        bad()
+                    );
+                }
                 let used = child.item_executors(wf);
                 ensure!(
                     used.iter().all(|e| run.matches_executor(&*self.host, e)),

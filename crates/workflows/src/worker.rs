@@ -488,6 +488,7 @@ impl Worker {
             return Ok(());
         }
         run.start_step(&stage.id);
+        run.capture(stage, &*self.host);
         if let Op::Map(map) = &stage.op {
             match run.mapped(stage, map) {
                 Ok(v) => complete(run, plan, v),
@@ -501,8 +502,13 @@ impl Worker {
             _ => std::slice::from_ref(stage),
         };
         if stage.predicates.is_some() && !run.decisions.contains_key(&stage.id) {
-            let skipped =
-                plan.skipped_with_input(stage, &run.input, &run.outputs, run.block_input());
+            let skipped = plan.skipped_context(
+                stage,
+                &run.input,
+                &run.outputs,
+                run.block_input(),
+                Some(&run.data.lookup(&stage.id)),
+            );
             run.decisions.insert(stage.id.clone(), skipped);
             run.changed_step = Some(stage.id.clone());
             run.status = Status::Running;
@@ -556,6 +562,10 @@ impl Worker {
                             "output_schema_failed"
                         } else {
                             match error.to_string().as_str() {
+                                "decision_failed" => "decision_failed",
+                                "binding_changed" => "binding_changed",
+                                "decision_unavailable" => "decision_unavailable",
+                                "invalid_decision" => "invalid_decision",
                                 "temporarily_unavailable" => "temporarily_unavailable",
                                 "quota_exhausted" => "quota_exhausted",
                                 "outcome_unknown" => "outcome_unknown",
@@ -672,7 +682,20 @@ impl Worker {
                     }
                     fail(run, Status::Failed, "output_schema_failed");
                 } else {
-                    run.checkpoint(joined);
+                    let updates = steps
+                        .iter()
+                        .filter_map(|s| run.data.pending.remove(&s.id))
+                        .flatten()
+                        .collect();
+                    if run
+                        .data
+                        .merge(plan, updates, run.outputs.len() + 1)
+                        .is_err()
+                    {
+                        fail(run, Status::Failed, "state_schema_failed");
+                    } else {
+                        run.checkpoint(joined);
+                    }
                 }
             } else if run.status == Status::Pausing {
                 if draining {
@@ -899,6 +922,10 @@ impl Worker {
         run.changed_step = Some(id.clone());
         run.programs.insert(id.clone());
         let mut metadata = match &step.op {
+            Op::Classifier(config) => {
+                let profile = &run.data.profiles[id];
+                json!({"classifierId":config["classifierId"],"classifierRevision":config["revision"],"revision":run.revision,"callId":run.invocation_id(&row.id,id),"provider":profile["provider"],"model":profile["model"],"runtime":profile["runtime"],"source":profile["source"]})
+            }
             Op::Code {
                 language, source, ..
             } => {
@@ -938,6 +965,16 @@ impl Worker {
                 && (run.error.is_none() || run.answered(&step.id)),
             "closed admission"
         );
+        run.begin_invocation(step);
+        // A restored classifier must use the admitted binding. A missing
+        // profile cannot be reconstructed from today's workspace default.
+        if matches!(&step.op, Op::Classifier(_)) && !run.data.profiles.contains_key(&step.id) {
+            run.start_step(&step.id);
+            run.reject(&step.id, Status::Failed, "decision_unavailable");
+            self.save_tick(scope, row, run).await?;
+            return Ok(());
+        }
+        run.capture(step, &*self.host);
         if let Some(local) = &step.local
             && !run.partial.contains_key(&local.id)
         {
@@ -946,7 +983,7 @@ impl Worker {
             };
             run.start_step(&local.id);
             run.status = Status::Running;
-            match run.mapped(local, mapping) {
+            match run.mapped_for(local, mapping, &step.id) {
                 Ok(value) => {
                     run.partial.insert(local.id.clone(), value);
                     run.transition_at(&local.id, Status::Succeeded, None);
@@ -963,7 +1000,6 @@ impl Worker {
         if let Op::Timer(timer) = &step.op {
             let now = execution::now_ms();
             if !run.wake_at.contains_key(id) {
-                run.begin_invocation(step);
                 run.start_step(id);
                 let at = timer.deadline(now);
                 if at > now {
@@ -983,13 +1019,33 @@ impl Worker {
             self.save_tick(scope, row, run).await?;
             return Ok(());
         }
-        run.begin_invocation(step);
         run.start_step(id);
         let value = run.step_argument(step);
         if let Some(constraint) = step.input_schema()
             && constraint.check(value).is_err()
         {
             run.reject(id, Status::Failed, "input_schema_failed");
+            self.save_tick(scope, row, run).await?;
+            return Ok(());
+        }
+        if let Op::State { action, path } = &step.op {
+            let input = value.clone();
+            let update = context::Change {
+                boundary: 0,
+                step: id.clone(),
+                action: action.clone(),
+                path: path.clone(),
+                value: input.clone(),
+            };
+            if run
+                .data
+                .save_changes(plan, step, vec![update], run.outputs.len())
+                .is_err()
+            {
+                run.reject(id, Status::Failed, "state_schema_failed");
+            } else {
+                finish_invocation(run, plan, step, input);
+            }
             self.save_tick(scope, row, run).await?;
             return Ok(());
         }
@@ -1103,7 +1159,7 @@ impl Worker {
             self.save_tick(scope, row, run).await?;
             return Ok(());
         }
-        if matches!(step.op, Op::Tool(_) | Op::Code { .. }) {
+        if matches!(step.op, Op::Classifier(_) | Op::Tool(_) | Op::Code { .. }) {
             let input = value.clone();
             return self.start_program(scope, row, run, step, input, None).await;
         }

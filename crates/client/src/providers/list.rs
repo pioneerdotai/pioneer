@@ -180,12 +180,16 @@ pub enum ProviderModelSelectorMode {
     AuxiliaryChat,
     SelfImprovement,
     Embeddings,
+    Decision,
     Transcription,
 }
 
 impl ProviderModelSelectorMode {
     pub(crate) fn has_cli_runtimes(self) -> bool {
-        matches!(self, Self::Chat | Self::Compaction | Self::AuxiliaryChat)
+        matches!(
+            self,
+            Self::Chat | Self::Compaction | Self::AuxiliaryChat | Self::Decision
+        )
     }
 
     fn has_native_chat_options(self) -> bool {
@@ -357,6 +361,7 @@ impl ProviderModelSelectorState {
                     provider.capabilities.self_improvement
                 }
                 ProviderModelSelectorMode::Embeddings => provider.capabilities.embeddings,
+                ProviderModelSelectorMode::Decision => provider.capabilities.decision,
                 ProviderModelSelectorMode::Transcription => {
                     provider.name == "local" && provider.capabilities.transcription
                 }
@@ -739,10 +744,14 @@ fn provider_model_from_runtime_model(
         capabilities: ProviderModelCapabilities {
             chat: None,
             chat_operation: None,
+            native_decision: None,
             vision: model.supports_vision,
             tool_calling: None,
             json_output: None,
             streaming: Some(true),
+            decision: None,
+            question_types: None,
+            probability_distribution: None,
             embeddings: None,
             transcription: None,
             thinking: supports_reasoning,

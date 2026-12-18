@@ -424,6 +424,10 @@ microphone_no_input_stream = "El micrófono predeterminado no puede proporcionar
 microphone_capture_failed = "Error al capturar desde el micrófono: %{error}"
 
 
+[settings.decision.model]
+label = "Modelo de decisión"
+description = "Modelo para clasificar en los flujos de trabajo. Si no se elige, se usa el modelo del agente que inició el flujo."
+
 [settings.compaction.model]
 description = "Modelo para resumir automáticamente el historial de conversación."
 label = "Modelo de compresión"

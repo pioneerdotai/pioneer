@@ -107,6 +107,23 @@ impl Spec {
             Self::External { .. } => None,
         }
     }
+    fn timer_context(&self) -> Option<Value> {
+        // Event subscriptions can have their own independent calendar.
+        match self.timer()? {
+            TriggerSpec::ScheduledAt { timezone, .. } => {
+                Some(json!({"kind":"scheduled_at","timezone":timezone}))
+            }
+            TriggerSpec::Interval {
+                interval_seconds, ..
+            } => Some(json!({"kind":"interval","intervalSeconds":interval_seconds})),
+            TriggerSpec::Cron {
+                cron_expr,
+                timezone,
+                ..
+            } => Some(json!({"kind":"cron","cronExpr":cron_expr,"timezone":timezone})),
+            _ => None,
+        }
+    }
     fn events(&self) -> bool {
         matches!(self, Self::WorkflowEvents { .. } | Self::Dependency { .. })
     }
@@ -456,7 +473,7 @@ impl WorkflowService {
                     .description
                     .clone()
                     .unwrap_or_else(|| plan.doc.id.clone());
-                let template = plan
+                let mut template = plan
                     .prepare_run(
                         &*self.host,
                         &self.origin,
@@ -467,6 +484,9 @@ impl WorkflowService {
                         None,
                     )
                     .await?;
+                template
+                    .data
+                    .configure(&plan, args, prior.as_ref().map(|p| &p.template.data))?;
                 let admission = self.host.program_authority(&self.origin).await?;
                 let secret = if spec.webhook() {
                     let secret = prior
@@ -780,6 +800,29 @@ impl Trigger {
                 run.trigger_path = fire.via;
                 run.trigger_path.push(row.id.clone());
                 run.trigger = Some(fire.origin.clone());
+                if run.data.key.is_empty() {
+                    run.data.key = plan.doc.id.clone();
+                }
+                if fire.origin["kind"] == "schedule" {
+                    run.data.trigger_details = self.spec.timer_context();
+                }
+                let refresh = async {
+                    run.resolve_decisions(host, &plan).await?;
+                    for (slot, child) in &mut run.batch.templates {
+                        if let Some(dep) = plan.children.get(slot) {
+                            child.resolve_decisions(host, dep).await?;
+                        }
+                    }
+                    Ok::<_, anyhow::Error>(())
+                }
+                .await;
+                if refresh.is_err() {
+                    if self.spec.webhook() {
+                        bail!("decision_unavailable")
+                    }
+                    self.log(row, fire.origin, "decision_unavailable", None, &mut writes);
+                    continue;
+                }
                 let result = service::add_run(&scope, wf, run, &mut writes)?;
                 let rid = string(&result, "runId")?;
                 self.count += 1;
@@ -871,6 +914,7 @@ pub async fn accept_webhook(
     {
         payload["json"] = parsed;
     }
+    let received = chrono::Utc::now().to_rfc3339();
     let request = uuid::Uuid::new_v4().simple().to_string();
     loop {
         let row = store
@@ -884,7 +928,7 @@ pub async fn accept_webhook(
         );
         ensure!(t.state == State::Active, "invalid_transition");
         let fire = Fire {
-            origin: json!({"kind":"webhook","requestId":request}),
+            origin: json!({"kind":"webhook","requestId":request,"receivedAt":received}),
             via: vec![],
             data: Some(("webhook", payload.clone())),
         };
@@ -936,6 +980,10 @@ mod tests {
         assert_eq!(subscription.task_sources().unwrap().events.len(), 5);
         let calendar: Spec = serde_json::from_value(spec["policy"]["schedule"].clone()).unwrap();
         assert_eq!(subscription.timer(), calendar.timer());
+        assert_eq!(
+            subscription.timer_context(),
+            Some(spec["policy"]["schedule"].clone())
+        );
         spec["policy"].as_object_mut().unwrap().remove("schedule");
         let only_events: Spec = serde_json::from_value(spec.clone()).unwrap();
         only_events.validate().unwrap();

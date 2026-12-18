@@ -258,6 +258,10 @@ fn apply_show_input(model: &mut ProviderModelInfo, response: OllamaShowResponse)
         });
     }
     if let Some(capabilities) = response.capabilities {
+        model.capabilities.decision = capabilities
+            .iter()
+            .any(|v| matches!(v.as_str(), "decision" | "decisions" | "systemone"))
+            .then_some(true);
         // The existing /api/show read supplies this closed capability list.
         // /api/tags membership alone says nothing about the /api/chat route.
         model.capabilities.chat = Some(capabilities.iter().any(|v| v == "completion"));
@@ -918,6 +922,7 @@ impl crate::traits::Provider for OllamaProvider {
             streaming: true,
             vision: true,
             tool_calling: true,
+            decision: true,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities {
@@ -998,6 +1003,26 @@ impl crate::traits::Provider for OllamaProvider {
         );
 
         Ok(Self::decode_stream(byte_stream))
+    }
+
+    fn decision_inventory(&self) -> Option<crate::decision::Inventory> {
+        Some(crate::decision::Inventory {
+            wire: crate::decision::Wire::SystemOne,
+            independent: false,
+        })
+    }
+
+    fn decision_endpoint(
+        &self,
+        _protocol: Option<crate::decision::Wire>,
+    ) -> Result<crate::decision::Endpoint> {
+        Ok(crate::decision::Endpoint::new(
+            &self.base_url,
+            "/v1/systemone",
+            crate::decision::Wire::SystemOne,
+            self.timeout_policy,
+            |url| self.client.post(url),
+        ))
     }
 
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {

@@ -1125,6 +1125,7 @@ impl crate::traits::Provider for BedrockProvider {
             streaming: false,
             vision: true,
             tool_calling: true,
+            decision: true,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities {

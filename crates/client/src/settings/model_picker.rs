@@ -896,6 +896,7 @@ fn model_work(session: &Session, provider: String, selector: &ProviderModelSelec
         ProviderModelSelectorMode::Video => ProviderModelKind::Video,
         ProviderModelSelectorMode::Speech => ProviderModelKind::Speech,
         ProviderModelSelectorMode::Embeddings => ProviderModelKind::Embeddings,
+        ProviderModelSelectorMode::Decision => ProviderModelKind::Decision,
         ProviderModelSelectorMode::Transcription => ProviderModelKind::Transcription,
         _ => ProviderModelKind::Chat,
     };

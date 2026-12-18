@@ -10,6 +10,57 @@ use pioneer_provider::{
 };
 use std::sync::Arc;
 
+/// Use the actual service transport profile and keep one observation, including
+/// when the provider returned paid tokens with an invalid answer.
+pub(crate) async fn decision(
+    provider: &dyn Provider,
+    store: &CrudStore,
+    workspace: &str,
+    owner: &str,
+    request: pioneer_provider::DecisionRequest,
+    manifest: serde_json::Value,
+) -> Result<pioneer_provider::DecisionResponse> {
+    let context = pioneer_provider::usage::UsageContext::prepare_profile(
+        provider,
+        &request.model,
+        provider.decision_usage_profile(&request)?,
+    );
+    let mut usage = context.initial_usage();
+    let call = Call::start_with_connection(
+        store,
+        workspace,
+        "decision",
+        owner,
+        &usage,
+        provider.authority_fingerprint(),
+        Some(manifest),
+    )
+    .await?;
+    let questions = request.questions.clone();
+    let result = context
+        .scope_with_observations(provider.decide(request), |fact| call.phase(fact))
+        .await;
+    let response = result.and_then(|response| response);
+    let observed = match &response {
+        Ok(response) => response.usage.as_ref(),
+        Err(error) => pioneer_provider::usage::error_usage(error),
+    };
+    if let Some(observed) = observed {
+        usage.update(observed);
+    }
+    context.finalize_usage(&mut usage);
+    let response = response.and_then(|mut response| {
+        pioneer_provider::decision::validate_answers(&questions, &response.answers)
+            .map_err(|error| error.context("invalid_decision"))?;
+        response.usage = Some(usage.clone());
+        Ok(response)
+    });
+    if call.record_result(&response, &usage).await.is_err() {
+        tracing::warn!("decision usage settlement commit unconfirmed");
+    }
+    response
+}
+
 pub(crate) fn observe(
     inner: Arc<dyn Provider>,
     store: &CrudStore,
@@ -61,7 +112,7 @@ impl Call {
     ) -> Result<Self> {
         Self::start_with_connection(store, workspace, operation, owner, usage, None, None).await
     }
-    async fn start_with_connection(
+    pub(crate) async fn start_with_connection(
         store: &CrudStore,
         workspace: &str,
         operation: &str,
@@ -124,6 +175,30 @@ impl Call {
         result
     }
     pub(crate) async fn record(&self, status: &str, usage: &TokenUsage) -> Result<()> {
+        self.record_with_reason(status, usage, None).await
+    }
+    pub(crate) async fn record_result<T>(
+        &self,
+        result: &Result<T>,
+        usage: &TokenUsage,
+    ) -> Result<()> {
+        let status = if result.is_ok() {
+            "completed"
+        } else {
+            "failed"
+        };
+        let reason = result
+            .as_ref()
+            .err()
+            .and_then(pioneer_provider::decision::rejection_reason);
+        self.record_with_reason(status, usage, reason).await
+    }
+    async fn record_with_reason(
+        &self,
+        status: &str,
+        usage: &TokenUsage,
+        reason: Option<&'static str>,
+    ) -> Result<()> {
         let mut record = self.record.clone();
         record.status = status.into();
         let mut value = serde_json::to_value(usage)?;
@@ -153,6 +228,9 @@ impl Call {
                 "dispatch_at":null,"provider_body_finished_at":null,
                 "coverage":"preparation_and_observation_only"}
         });
+        if let Some(reason) = reason {
+            value["_pioneer_observation"]["decision_rejection"] = serde_json::json!(reason);
+        }
         record.usage_json = serde_json::to_string(&value)?;
         record.updated_at = chrono::Utc::now().timestamp();
         self.store.record_provider_usage(record).await?;
@@ -248,6 +326,9 @@ impl Provider for JournalProvider {
     }
     fn model_catalog_entry(&self, model: &str) -> Option<pioneer_provider::catalog::CatalogModel> {
         self.inner.model_catalog_entry(model)
+    }
+    fn decision_tariff(&self, model: &str) -> Option<pioneer_provider::catalog::CatalogModel> {
+        self.inner.decision_tariff(model)
     }
     fn model_tool_calling(&self, model: &str) -> bool {
         self.inner.model_tool_calling(model)
@@ -547,6 +628,29 @@ impl Provider for JournalProvider {
     }
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {
         self.inner.list_models().await
+    }
+    async fn list_decision_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        self.inner.list_decision_models().await
+    }
+    fn decision_usage_profile(
+        &self,
+        request: &pioneer_provider::DecisionRequest,
+    ) -> Result<pioneer_provider::ProviderUsageProfile> {
+        self.inner.decision_usage_profile(request)
+    }
+    async fn decide(
+        &self,
+        request: pioneer_provider::DecisionRequest,
+    ) -> Result<pioneer_provider::DecisionResponse> {
+        decision(
+            self.inner.as_ref(),
+            &self.store,
+            &self.workspace,
+            &self.owner,
+            request,
+            serde_json::Value::Null,
+        )
+        .await
     }
     async fn list_embedding_models(&self) -> Result<Vec<ProviderModelInfo>> {
         self.inner.list_embedding_models().await

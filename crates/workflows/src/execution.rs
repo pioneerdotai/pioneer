@@ -184,6 +184,9 @@ impl Run {
             event["trigger"] = trigger.clone();
         }
         if let Some(id) = &changed {
+            if let Some(attempt) = self.data.attempts.get(id) {
+                event["time"] = attempt["time"].clone();
+            }
             if let Some(at) = self.wake_at.get(id) {
                 event["wakeAtMs"] = json!(at);
             }
@@ -253,6 +256,9 @@ impl Run {
                 "completed":done,"checkpoint":if parent.is_some(){exec.and_then(|e|e.checkpoint)}else{done.then_some((i+1) as i64)},
                 "error":error.map(|code|json!({"code":code,"stepPath":id})),
             });
+            if let Some(attempt) = self.data.attempts.get(id) {
+                item["time"] = attempt["time"].clone();
+            }
             if let Some(at) = self.wake_at.get(id) {
                 item["wakeAtMs"] = json!(at);
             }

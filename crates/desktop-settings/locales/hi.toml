@@ -424,6 +424,10 @@ microphone_no_input_stream = "Default माइक्रोफ़ोन input st
 microphone_capture_failed = "माइक्रोफ़ोन capture विफल हुआ: %{error}"
 
 
+[settings.decision.model]
+label = "निर्णय मॉडल"
+description = "वर्कफ़्लो के वर्गीकरण के लिए मॉडल। चयन न करने पर आरंभ करने वाले एजेंट का मॉडल इस्तेमाल होगा।"
+
 [settings.compaction.model]
 description = "बातचीत के इतिहास का अपने आप सारांश बनाने के लिए मॉडल।"
 label = "संकुचन मॉडल"

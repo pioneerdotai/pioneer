@@ -82,6 +82,9 @@ pub enum SettingsIntent {
     Telemetry {
         enabled: bool,
     },
+    DecisionModel {
+        selection: GatewayModelSelection,
+    },
     CompactionModel {
         selection: GatewayModelSelection,
     },
@@ -152,6 +155,7 @@ impl SettingsIntent {
             Self::Keepawake { .. }
             | Self::Telemetry { .. }
             | Self::CompactionModel { .. }
+            | Self::DecisionModel { .. }
             | Self::ModelCatalogProxy { .. } => SettingsPage::General,
             Self::RemoteAccess { .. } => SettingsPage::RemoteAccess,
             Self::Memory { .. }
@@ -184,6 +188,13 @@ impl SettingsIntent {
             Self::Telemetry { enabled } => {
                 g::telemetry_enabled_update_plan(Some(snapshot), *enabled).map(|p| p.update)
             }
+            Self::DecisionModel { selection } => Some(GatewaySettingsUpdate {
+                general: Some(GatewayGeneralSettingsUpdate {
+                    decision_model: Some(selection.clone().normalized().ok()?),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
             Self::CompactionModel { selection } => Some(GatewaySettingsUpdate {
                 general: Some(GatewayGeneralSettingsUpdate {
                     compaction_model: Some(selection.clone().normalized_for_compaction().ok()?),

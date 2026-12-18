@@ -125,7 +125,7 @@ fn catalog_support(
         ModelPurpose::Image | ModelPurpose::Video | ModelPurpose::Speech => None,
         // Current catalog sources have no operation-specific transcription
         // evidence. Audio input + text output can also describe chat.
-        ModelPurpose::Transcription => None,
+        ModelPurpose::Decision | ModelPurpose::Transcription => None,
     }
 }
 
@@ -236,6 +236,7 @@ pub(crate) fn filter_models(
             !provider.trim().is_empty() && !provider.trim().starts_with("cli_runtime:")
         }
         ModelPurpose::Embeddings => capabilities.embeddings,
+        ModelPurpose::Decision => capabilities.decision,
         ModelPurpose::Transcription => capabilities.transcription,
     };
     models.retain_mut(|model| {
@@ -274,6 +275,7 @@ pub(crate) fn filter_models(
                 embedding_output_support(model.capabilities.output_modalities.as_ref()?)
             }),
             ModelPurpose::Transcription => model.capabilities.transcription,
+            ModelPurpose::Decision => model.capabilities.decision,
         };
         adapter_supports
             && prefer_native(native, || {

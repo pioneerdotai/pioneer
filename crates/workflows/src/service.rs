@@ -353,6 +353,41 @@ impl WorkflowService {
             "workflow_schedule_list" => return self.schedules(&scope, args).await,
             "workflow_schedule_set" => return self.set_schedule(&scope, args).await,
             "workflow_catalog" => {
+                if args["kind"] == "decisions" {
+                    return Ok(
+                        json!({"models":self.host.decision_models(&self.origin,args["provider"].as_str().unwrap_or("")).await?}),
+                    );
+                }
+                if args["kind"] == "classifiers" {
+                    let mut models = vec![];
+                    for mut item in self
+                        .catalog_workflows(&scope, args)
+                        .await?
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                    {
+                        let Some(wf) = item["workflowId"].as_str() else {
+                            continue;
+                        };
+                        let Some(rev) = item["revision"].as_i64() else {
+                            continue;
+                        };
+                        let row =
+                            load(&self.store, &scope, &revision_key(wf, rev), "revision").await?;
+                        let doc = Revision::decode(&row)?.compile()?.doc;
+                        if let [node] = doc.graph.as_slice()
+                            && node["type"] == "classifier"
+                            && node.get("questions").is_some()
+                        {
+                            item["classifierId"] = item["workflowId"].clone();
+                            item["questions"] = node["questions"].clone();
+                            models.push(item);
+                        }
+                    }
+                    return Ok(json!({"classifiers":models}));
+                }
                 let mut out = catalog(args, &*self.host)?;
                 if matches!(args["kind"].as_str(), Some("workflows" | "workflow")) {
                     out["workflows"] = self.catalog_workflows(&scope, args).await?;
@@ -400,6 +435,19 @@ impl WorkflowService {
                     let analysis = p.preflight(&*self.host, &self.origin).await?;
                     if let Some(input) = args.get("inputData") {
                         p.check_input(input)?;
+                    }
+                    if ["inputData", "requestContext", "initialState"]
+                        .iter()
+                        .any(|key| args.get(*key).is_some())
+                    {
+                        context::RunData::default().configure(&p, args, None)?;
+                    }
+                    let slots = p.invoked_slots(None);
+                    for plan in std::iter::once(&p)
+                        .chain(slots.iter().filter_map(|slot| p.children.get(slot)))
+                    {
+                        plan.decision_profiles(&*self.host, &self.origin, None)
+                            .await?;
                     }
                     Ok((p.summary(), analysis))
                 }
@@ -580,7 +628,7 @@ impl WorkflowService {
                     None,
                 ));
                 if let Some(start) = args.get("start") {
-                    let run = plan
+                    let mut run = plan
                         .prepare(
                             &*self.host,
                             &self.origin,
@@ -590,6 +638,7 @@ impl WorkflowService {
                             &mut actions,
                         )
                         .await?;
+                    run.data.configure(&plan, start, None)?;
                     add_run(&scope, &id, run, &mut writes)?
                 } else {
                     head.view(&writes[root_position].0)
@@ -709,7 +758,7 @@ impl WorkflowService {
                 let plan = definition(&self.store, &scope, id, rev).await?;
                 plan.require_resources(&*self.host)?;
                 let title = plan.doc.description.clone().unwrap_or(plan.doc.id.clone());
-                let run = plan
+                let mut run = plan
                     .prepare(
                         &*self.host,
                         &self.origin,
@@ -720,6 +769,7 @@ impl WorkflowService {
                     )
                     .await?;
                 guard = Some((id, row.version));
+                run.data.configure(&plan, args, None)?;
                 add_run(&scope, id, run, &mut writes)?
             }
             "workflow_run_pause" | "workflow_run_resume" | "workflow_run_cancel" => {
@@ -1064,6 +1114,7 @@ pub(super) fn add_run(
         .duration_since(std::time::UNIX_EPOCH)?
         .as_micros();
     let rid = format!("run_{micros:020}_{}", uuid::Uuid::new_v4().simple());
+    run.start_context(scope, id, &rid, None);
     let (row, event) = run.snapshot(scope, &rid, id, 1)?;
     let result = run.view(&row);
     writes.push((row, None));
@@ -1165,7 +1216,7 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
                 "input":"JSON","defaultOutput":{"text":"string"}})
         })
         .collect::<Vec<_>>();
-    let mut out = json!({"formatVersion":1,"steps":["agent","mapping","parallel","tool","code","conditional","input","loop","workflow","foreach","sleep","sleepUntil"],
+    let mut out = json!({"formatVersion":1,"steps":["agent","classifier","state","mapping","parallel","tool","code","conditional","input","loop","workflow","foreach","sleep","sleepUntil"],
         "timers":"sleep uses duration in milliseconds. sleepUntil uses date as RFC 3339. Both return the incoming value and persist the absolute wakeAtMs.",
         "triggers":"Use workflow_schedule_set and workflow_schedule_list. See kind=triggers.",
         "workflow":"Use workflowId and revision from kind=workflows or a local key from bundle.workflows. Supply bundle {root, workflows} instead of definition for atomic publication.",
@@ -1177,8 +1228,11 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
         "launch":"Each agent step accepts an optional Task launch. Omit to inherit the launch settings at run start. Use workflow_start_options and workflow_identity_models_list for identity, provider, model and reasoning choices. Running requires permission to create and schedule Tasks. Steps start without parent chat history. Include instructions and required data in the JSON input or prompt object. Each parallel branch receives the same input and can apply its own inputMapping. Join by branch ID.",
         "limits":limits(),
         "schema":"Use JSON Schema, including arrays, nested values, optional fields and null. Use kind=schema for the full document and kind=example for a graph.",
-        "mapping":["value","initData + path","inputData + path","step + path","Use source for a whole value. Paths accept JSON Pointer, dot notation or an array of exact keys. Empty path selects the root.","template: ${initData.field}, ${inputData.field}, ${stepResults.id.field}"],
-        "examples":["product","group-issues","manifest","github","input","recheck","batch"],"commands":pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES,"nextCursor":null});
+        "classifier":"Use questions keyed by name. Each question has instructions and type choice (criteria object), score (criteria array, zero-based), or boolean. Optional model {provider,model}. Or use classifierId and revision of a saved single-classifier workflow. Use kind=decisions with provider to inspect native, nativeProtocol and question types per model. Use kind=classifiers for saved classifiers. Output {answers,usage}, including per-question refusal.",
+        "state":"Pass requestContext and initialState when starting. Optional requestContextSchema and stateSchema. State step {type:state,id,action,path} uses its mapped input for set, merge, append or increment. Joins apply changes in graph/item order. Nested workflow fields requestContext and initialState take mapping sources.",
+        "context":"Use requestContextPath, systemContextPath or statePath. System fields workspace, conversation, workflow, run, trigger, step, execution, time are read-only. Select only fields needed by each step. Use inputMapping on agent, classifier, code, tool, workflow and state steps.",
+        "mapping":["requestContextPath","systemContextPath","statePath","value","initData + path","inputData + path","step + path","Use source for a whole value. Paths accept JSON Pointer, dot notation or an array of exact keys. Empty path selects the root.","template: ${initData.field}, ${inputData.field}, ${stepResults.id.field}"],
+        "examples":["product","group-issues","manifest","github","input","classify","recheck","batch"],"commands":pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES,"nextCursor":null});
     let available = host.code_available();
     out["code"] = json!({"available":available,"runtime":"microsandbox","languages":["python","node"],"cpus":1,"memoryMiB":512,"input":"input_data","output":"Python last expression or Node.js async function body with return","secrets":"Use secret_urls[NAME] as the base URL. Declare computed names in secrets."});
     if !available {
@@ -1208,6 +1262,10 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
                     json!({"message":"ready"}),
                 ),
                 "input" => (include_bytes!("../examples/input.json"), json!({})),
+                "classify" => (
+                    include_bytes!("../examples/classify.json"),
+                    json!({"message":"Cannot save changes while offline"}),
+                ),
                 "recheck" => (
                     include_bytes!("../examples/recheck.json"),
                     json!({"count":0,"passAt":2}),
@@ -1227,11 +1285,15 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
                 ),
             };
             out["example"] = json!({"formatVersion":1,"definition":parse_json(source)?,
-            "requestId":"replace-with-unique-command-id","start":{"inputData":input}})
+            "requestId":"replace-with-unique-command-id","start":{"inputData":input}});
+            if query == "classify" {
+                out["example"]["start"]["requestContext"] = json!({"project":"Pioneer"});
+                out["example"]["start"]["initialState"] = json!({"reviews":[]});
+            }
         }
         "schema" => out["definitionSchema"] = definition_schema()?,
         "agent" | "agents" | "summary" | "steps" | "tool" | "tools" | "code" | "conditional"
-        | "input" | "loop" | "foreach" | "workflows" | "workflow" => {}
+        | "input" | "classifier" | "state" | "loop" | "foreach" | "workflows" | "workflow" => {}
         _ => bail!("unsupported_catalog"),
     }
     Ok(out)

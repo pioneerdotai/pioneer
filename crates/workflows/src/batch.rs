@@ -137,6 +137,65 @@ impl State {
 }
 
 impl Run {
+    // A named foreach dispatches its pinned workflow directly. There is no
+    // inline frame to evaluate the item mapping. Use the same input boundary
+    // for dispatch and for checking inherited items during a fork.
+    pub(super) fn child_arguments(
+        &self,
+        step: &Step,
+        input: &Value,
+        index: Option<usize>,
+        observation: Option<&Value>,
+    ) -> Result<(Value, Value)> {
+        let body = step.executable();
+        if !matches!(body.op, Op::Workflow(_)) {
+            return Ok((
+                input.clone(),
+                json!({"requestContext":self.data.request,"initialState":self.data.state}),
+            ));
+        }
+        if body.child_context.is_none() && (index.is_none() || body.local.is_none()) {
+            return Ok((input.clone(), json!({})));
+        }
+        let mut context = self.data.lookup(&step.id);
+        if let Some(fields) = observation.and_then(Value::as_object)
+            && let Some(system) = context["systemContext"].as_object_mut()
+        {
+            system.extend(fields.clone());
+        }
+        if let Some(i) = index {
+            let id = &step.id;
+            context["systemContext"]["step"]["itemIndex"] = json!(i);
+            context["systemContext"]["step"]["id"] = json!(body.id);
+            context["systemContext"]["step"]["type"] = json!(body.kind());
+            let parent = context["systemContext"]["step"]["path"]
+                .as_str()
+                .unwrap_or(id);
+            let path = format!("{parent}[{i}].{}", body.id);
+            context["systemContext"]["step"]["path"] = json!(path);
+        }
+        let mapped = if index.is_some()
+            && let Some(local) = &body.local
+            && let Op::Map(mapping) = &local.op
+        {
+            graph::map_context(mapping, input, &[], Some(input), Some(&context))?
+        } else {
+            input.clone()
+        };
+        let args = if let Some(mapping) = &body.child_context {
+            graph::map_context(
+                mapping,
+                if index.is_some() { input } else { &self.input },
+                if index.is_some() { &[] } else { &self.outputs },
+                Some(&mapped),
+                Some(&context),
+            )?
+        } else {
+            json!({})
+        };
+        Ok((mapped, args))
+    }
+
     pub fn all_runs(&self) -> impl Iterator<Item = &Run> {
         std::iter::once(self).chain(self.batch.frames.values())
     }
@@ -262,12 +321,12 @@ impl Tick<'_> {
     pub fn poll_group(&self, run: &mut Run, plan: &Plan, step: &Step) -> Result<bool> {
         let id = &step.id;
         let group = &run.batch.groups[id];
-        let tree = self.root.as_deref().unwrap_or(run);
+        let tree = self.root.as_deref().map_or(&run.batch, |root| &root.batch);
         let mut active = 0u64;
         let mut failure = None;
         let mut waiting = false;
         for rid in group.items.iter().flatten() {
-            let child = tree.batch.frames.get(rid).context("missing child")?;
+            let child = tree.frames.get(rid).context("missing child")?;
             match child.status {
                 Status::Succeeded => {}
                 s if s.terminal() => {
@@ -306,7 +365,6 @@ impl Tick<'_> {
             let body = step.executable();
             let (mut child, workflow_id, inline) = if let Op::Workflow(pin) = &body.op {
                 let template = tree
-                    .batch
                     .templates
                     .get(&pin.slot())
                     .context("missing launch template")?;
@@ -338,11 +396,15 @@ impl Tick<'_> {
             for launch in &mut child.launches {
                 launch.nonce = uuid::Uuid::new_v4().simple().to_string();
             }
-            child.input = input;
+            let args = run.child_arguments(step, &input, each.then_some(i), None);
+            if inline {
+                child.data.profiles = run.data.profiles.clone();
+                child.data.key = run.data.key.clone();
+            }
             child.batch.address = Some(Address {
                 parent_run_id: self.id.clone(),
                 step_id: id.clone(),
-                workflow_id,
+                workflow_id: workflow_id.clone(),
                 revision: child.revision,
                 index: each.then_some(i),
                 iteration: run.repetitions.get(id).map(|p| p.iteration),
@@ -361,7 +423,15 @@ impl Tick<'_> {
                 uuid::Uuid::new_v4().simple()
             );
             let child_plan = self.plan.frame_plan(self.base, &child)?;
-            if child_plan.check_input(&child.input).is_err() {
+            child.start_context(&Scope::of(self.base), &workflow_id, &rid, Some(run));
+            if args
+                .and_then(|(mapped, a)| {
+                    child.input = mapped;
+                    child.data.configure(child_plan, &a, None)
+                })
+                .is_err()
+                || child_plan.check_input(&child.input).is_err()
+            {
                 child.status = Status::Failed;
                 child.error = Some("input_schema_failed".into());
             }
@@ -380,7 +450,7 @@ impl Tick<'_> {
                 .iter()
                 .flatten()
                 .map(|rid| {
-                    tree.batch.frames[rid]
+                    tree.frames[rid]
                         .outputs
                         .last()
                         .cloned()
@@ -395,10 +465,14 @@ impl Tick<'_> {
         } else {
             None
         };
+        let mut updates = Vec::new();
         let mut consumed = vec![];
         let mut executors = BTreeSet::new();
         for rid in group.items.iter().flatten() {
-            let child = &tree.batch.frames[rid];
+            let child = &tree.frames[rid];
+            let child_plan = self.plan.frame_plan(self.base, child)?;
+            run.data.record_child_reads(id, child, child_plan);
+            updates.extend(child.data.changes.iter().cloned());
             executors.extend(child.item_executors(&self.base.workflow_id));
             for key in child.kinds.keys() {
                 consumed.extend(child.result_bindings(key).cloned());
@@ -435,7 +509,15 @@ impl Tick<'_> {
                 run.reject(id, status, code.as_deref().unwrap_or("child_failed"));
             }
         } else if let Some(data) = output {
-            worker::finish_invocation(run, plan, step, data);
+            if run
+                .data
+                .save_changes(plan, step, updates, run.outputs.len())
+                .is_err()
+            {
+                run.reject(id, Status::Failed, "state_schema_failed");
+            } else {
+                worker::finish_invocation(run, plan, step, data);
+            }
         } else {
             run.transition_at(id, Status::Cancelled, None);
         }

@@ -61,6 +61,8 @@ pub struct ProviderSummaryCapabilities {
     #[serde(default)]
     pub embeddings: bool,
     #[serde(default)]
+    pub decision: bool,
+    #[serde(default)]
     pub transcription: bool,
     /// Gateway-authoritative eligibility for the API-only self-improvement
     /// model selectors.
@@ -93,6 +95,7 @@ pub enum ModelPurpose {
     Video,
     Speech,
     Embeddings,
+    Decision,
     Transcription,
 }
 
@@ -102,7 +105,7 @@ impl ModelPurpose {
             Self::Image => Some("image"),
             Self::Video => Some("video"),
             Self::Speech => Some("speech"),
-            Self::Chat | Self::Embeddings | Self::Transcription => None,
+            Self::Chat | Self::Embeddings | Self::Decision | Self::Transcription => None,
         }
     }
 
@@ -190,8 +193,26 @@ pub struct ProviderModelReasoningCapabilities {
     pub source: Option<ReasoningCapabilitySource>,
 }
 
+/// Internal decision transport pinned at workflow admission. Client input
+/// cannot select an endpoint or override discovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeDecisionProtocol {
+    /// OpenAI, Azure and Vercel use arrays of named questions and answers.
+    OpenAi,
+    /// Named questions and answers with shared input in the input field.
+    Gemini,
+    /// Jev, Venice and OpenRouter use the state field.
+    SystemOne,
+    /// Some inference servers restrict state to a single text string.
+    SystemOneText,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProviderModelCapabilities {
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub native_decision: Option<NativeDecisionProtocol>,
     /// Authority-native proof of conversational API support, consumed before
     /// publishing picker lists. This is not a wire capability or a runtime gate.
     #[serde(skip)]
@@ -207,6 +228,20 @@ pub struct ProviderModelCapabilities {
     pub json_output: Option<bool>,
     pub streaming: Option<bool>,
     pub embeddings: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<bool>,
+    #[serde(
+        default,
+        rename = "questionTypes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub question_types: Option<Vec<String>>,
+    #[serde(
+        default,
+        rename = "probabilityDistribution",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub probability_distribution: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcription: Option<bool>,
     pub thinking: Option<bool>,

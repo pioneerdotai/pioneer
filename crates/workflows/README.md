@@ -70,7 +70,7 @@ Run summaries expose `repetitions` and step views and events carry `repetition`.
 
 ## Execution
 
-The graph accepts ordered `input`, `agent`, `mapping`, `tool`, `code` and `workflow` steps, with `parallel`, `conditional`, `foreach` and `loop` blocks. A graph can consist entirely of mappings. The [two-block example](examples/product.json) compares three options, chooses one and runs two independent checks. The [backlog example](examples/branches.json) gives one branch the first issue and its sibling the original input. The [design example](examples/theme.json) reads both results by branch ID.
+The graph accepts ordered `input`, `agent`, `mapping`, `classifier`, `state`, `tool`, `code` and `workflow` steps, with `parallel`, `conditional`, `foreach` and `loop` blocks. A graph can consist entirely of mappings. The [two-block example](examples/product.json) compares three options, chooses one and runs two independent checks. The [backlog example](examples/branches.json) gives one branch the first issue and its sibling the original input. The [design example](examples/theme.json) reads both results by branch ID.
 
 Use JSON Schema for the workflow input and output. Agents can declare `inputSchema` and `outputSchema`. The default agent output is `{"text":"…"}`. The Task adapter accepts a plain prompt object or serializes the complete input. New Tasks wrap the result in `data.value` to keep Task metadata separate. The adapter includes a complete example response in the Task instructions when it can generate a sample that passes the step's schema. Otherwise it supplies the wrapper instructions and schema alone. The worker unwraps and validates the actual value. Existing launch tickets keep their original result contract.
 
@@ -122,8 +122,77 @@ Trusted adapters construct `WorkflowService` with their own authenticated `Host`
 
 ## Reconstructing a run
 
-Read `workflow_run_get` with `view=steps`. Match the snapshot to `runId` and `sequence`, then open its pinned definition. Progress counts agent, tool and code steps, including skipped branches. Graphs containing only mappings count those mappings. The `parallel` summary includes the current block counts and `activeStepIds` lists active branches. The detailed list includes mappings. Each entry carries a `stepPath` (its unique ID), optional `blockId`, status, attempt number, checkpoint and any step error. `startedAt` and `finishedAt` are Unix milliseconds observed by the workflow worker. Missing observations in older snapshots remain null. A terminal run clears `stepId` and retains `stopReason` and any `errorStepPath`. While work is pending, `pauseRequested` and `cancelRequested` distinguish requests from completed transitions.
+Read `workflow_run_get` with `view=steps`. Match the snapshot to `runId` and `sequence`, then open its pinned definition. Progress includes agent, input, classifier, tool and code steps, including skipped branches. Graphs containing only mappings count those mappings. The `parallel` summary includes the current block counts and `activeStepIds` lists active branches. The detailed list includes mappings. Each entry carries a `stepPath` (its unique ID), optional `blockId`, status, attempt number, checkpoint and any step error. `startedAt` and `finishedAt` are Unix milliseconds observed by the workflow worker. Missing observations in older snapshots remain null. A terminal run clears `stepId` and retains `stopReason` and any `errorStepPath`. While work is pending, `pauseRequested` and `cancelRequested` distinguish requests from completed transitions.
 
 Task links and outcomes require current Task access. An authorized client can distinguish a successful `taskStatus` from a step rejected for `output_schema_failed`. With revoked access, `bindingRestricted` replaces the link and protected details. Result reads, including subsequent pages, check access again.
 
 Use `view=events` for all available events or pass `afterSequence` for changes. Legacy cursors still work. A previously truncated history reports `historyTruncated` and `oldestSequence`. Read the step snapshot to recover known outcomes. Lists, revisions and results are returned in full by default. Transport projections can still use Pioneer's full tool output mechanism.
+
+## Decision Models, context and state
+
+Use `workflow_catalog` with `kind=example` and `query=classify` for a [complete triage graph](examples/classify.json). Its sample start includes `inputData.message`, `requestContext.project` and an empty `initialState.reviews` array. It selects the message and project, asks three questions and appends the accepted response to the array.
+
+A `classifier` step uses Decision Models. Authors can define questions inside a workflow revision or reference a reusable, versioned classifier. A single call evaluates all named questions against the selected input and returns `{answers, usage}`. A subsequent `conditional` decides how to act.
+
+| Question | Answer |
+|---|---|
+| `choice` | A key from the author's categories, optionally with a distribution |
+| `score` | A possibly fractional position on the author's zero-based scale, optionally with a distribution |
+| `boolean` | The estimated probability that the statement is true |
+
+An individual answer can be `{ "type": "refusal" }`. Preserve the remaining answers. Invalid output and provider errors fail the step. Thresholds belong to the workflow.
+
+For a score distribution Pioneer computes the probability-weighted mean of the zero-based levels before saving any answer. Equal weights on levels 3 and 4 yield 3.5. The model can omit the scalar when supplying a distribution. A redundant scalar must be in range, and the computed mean takes precedence. Without a distribution the supplied score is required. A distribution must cover every key and sum to one within 0.000001. A selected category must have maximum probability, including ties.
+
+### Provider integration
+
+The [provider interface](../provider/src/traits.rs) and [registry](../provider/src/registry.rs) expose `ProviderCapabilities.decision`, `list_decision_models()`, `decision_usage_profile()` and `decide(DecisionRequest) -> DecisionResponse`. The [model picker](../provider/src/selection.rs) uses `ModelPurpose::Decision` through `provider/decision_models/list`. Use `workflow_catalog` with `kind=decisions` and `provider` to inspect the supported question types and distribution support per model. A model may support both Chat and Decision.
+
+To share a question set, save a workflow with a single inline `classifier`. Find it with `workflow_catalog` using `kind=classifiers`. Use its workflow ID as `classifierId` and select a `revision` in the consuming graph. Publication pins the questions, model and options. The consumer defines its own input mapping and may override the model and options. Editing the source leaves published references unchanged.
+
+An explicit `model` contains `provider` and `model`. If omitted, the workspace Decision default applies. With no default, the initiating agent's compatible model is used. An unavailable selection produces a validation issue. The [gateway](../gateway/src/message/decision.rs) pins the provider, model, connection and protocol for each run. Resuming a run or retrying a step uses the saved binding. There is no second Chat request after a failed native call.
+
+Gateway checks workspace connection availability before listing Decision models, pinning a selection and sending a request. A public inventory alone cannot enable an unconfigured provider. This check uses the same registry rules as Task launches, including proxy and local connections.
+
+The [Decision catalog](../provider/src/decision.rs) combines native models and compatible tool-calling LLMs for the selected connection. In `workflow_catalog` with `kind=decisions`, check `native` and `nativeProtocol` on each model. Native models can be used without Chat or tool support. A shared ID appears once, with the native method preferred. The author supplies only `{"provider":"…","model":"…"}` in the step. Structured adapters forward `options.temperature` and `options.maxTokens` to Chat. Native and CLI calls use provider or runtime defaults. A classifier creates no agent Task. The structured Chat path asks for one `submit_decision` call with all question names and disables parallel calls when the API and model allow it. Multiple tool calls fail the step without an implicit retry.
+
+| Providers | Native discovery and execution |
+|---|---|
+| [OpenAI](https://developers.openai.com/api/docs/guides/decisions), [Azure OpenAI](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/decisions), [Vercel AI Gateway](https://vercel.com/changelog/openai-decisions-api-now-available-on-ai-gateway) | The provider inventory identifies supported models, including evaluation models on Vercel. The `open_ai` protocol sends named question arrays to `/decisions`. Azure uses the configured deployment. |
+| [OpenRouter](https://openrouter.ai/blog/announcements/decisions-api-v1/), [Venice](https://docs.venice.ai/api-reference/endpoint/decisions/create) | Request a separate inventory with `output_modalities=decisions` or `type=decision`. Both accept `state` and named questions at `/decisions`. |
+| [Gemini](https://ai.google.dev/gemini-api/docs/decisions) | Discover Decision models through the paginated model list. The `gemini` protocol sends `input` and named questions to `/decisions`. |
+| Perplexity, DeepInfra | Use provider-specific `/decisions` paths with System One questions. |
+| Telnyx, NVIDIA, Fireworks, Baseten, [FriendliAI](https://friendli.ai/blog/nvidia-nemotron-3.5-decision), AIHubMix, OVHcloud, Doubao Ark, SiliconFlow | Use the provider's `/systemone` route. FriendliAI uses the dedicated inventory and endpoint ID. Account permissions and deployment availability apply. |
+| Ollama, LM Studio, llama.cpp, vLLM, SGLang, LiteLLM | Discover installed or exposed models using capabilities, declared operations and local metadata. LiteLLM can select `/decisions` for OpenAI and Azure aliases and `/systemone` for System One models. |
+
+The [catalog generator](../provider/src/catalog/decision_sources.rs) records operation evidence separately from Chat, including OpenRouter's `output_modalities=decisions` inventory. Build packaging and periodic refresh use the same generator. A failed source retains its last valid entries. A successful replacement removes obsolete entries. Public facts qualify exact IDs listed by the matching connection. Private endpoints rely on their own metadata. Model names alone never establish support. The [native codec](../provider/src/decision/native.rs) converts predicate and `noul` responses to boolean probabilities, matches answers by name and checks distributions against the supplied criteria. The `system_one_text` variant serializes structured input as text. The `system_one` variant can preserve JSON objects and arrays.
+
+The [usage journal](../gateway/src/usage_journal.rs) records each actual call once under `decision` with run, step path and attempt. The [usage profile](../provider/src/usage.rs) identifies the actual API. The journal preserves observed usage on refusals and failures. Provider-reported cost takes precedence. Estimates require a matching [operation tariff](../provider/src/catalog/decision_sources.rs) or provider pricing snapshot. A missing price stays unknown, even if a Chat rate exists for the same ID. Reusing a saved answer incurs no new charge.
+
+For `invalid_decision`, inspect `provider_usage_observation.usage_json` at `_pioneer_observation.decision_rejection`. This field contains a validation code such as `multiple_tool_calls`, `answer_count` or `invalid_sum`. The code does not contain model output or question text.
+
+### Run data
+
+Keep `inputData`, user-supplied `requestContext`, read-only `systemContext`, mutable `state` and `stepResults` separate. The author can supply a `requestContextSchema` for arbitrary JSON. User keys never override runtime facts or grant permissions. Mappings, conditions, loop predicates and step inputs can read both sources. For example, a report can combine a user preference with facts about the current attempt.
+
+```json
+{
+  "language": {"requestContextPath": "language"},
+  "reportDate": {"systemContextPath": "time.date"},
+  "triggerType": {"systemContextPath": "trigger.kind"}
+}
+```
+
+Pass only the selected fields to agents, classifiers, tools, code and nested workflows. Keep the [agent step's empty parent context](src/task.rs) and the executor's own instructions. Permissions, credentials, tool lists and Task delegation settings stay with the executor. Definitions and exports retain path references without substituting values from a run.
+
+### System context
+
+Pioneer supplies eight sections. Record `workspace`, `conversation`, the pinned `workflow`, `run` and the original `trigger` at admission. Capture the [trigger](src/triggers.rs) kind (`manual`, `scheduled_at`, `interval`, `cron`, `webhook`, `task_event` or `workflow_event`) and applicable occurrence metadata before dispatch. The immediate Task used for an agent step preserves that origin. Webhook and event payloads stay in `inputData`. A nested workflow keeps the root run ID and original trigger, records its parent and uses its own run ID and pinned revision.
+
+Scope `step`, `execution` and `time` to the attempt. Record the step path, one-based attempt, optional one-based iteration and zero-based item index. Expose the actual executor details when known. Derive the local date and UTC offset from one `time.now` per attempt. Recovery preserves that observation. A retry or a later step takes a fresh observation while `run.startedAt` stays fixed. Compare consumed context values when evaluating checkpoint reuse. A fork has its own ID and identifies the source via `run.sourceRunId`.
+
+### Run state
+
+Supply `requestContext` and `initialState` alongside `inputData` on a start or trigger. Each defaults to `{}`. The optional `stateSchema` checks the initial value and merged state. A `state` step uses its mapped input to `set` a value, `merge` object fields, `increment` a number or `append` one array element at `path`. It passes that input on. Read the updated value through `statePath`.
+
+Branches start from the same snapshot. The join applies accepted changes once in declaration order or `foreach` item order. Inline items inherit the request and state. A named `workflow` step takes explicit mapping sources for `requestContext` and `initialState`. It returns its changes at the join. The persisted run retains the original inputs, accepted changes, model bindings and attempt observations across suspension and recovery.

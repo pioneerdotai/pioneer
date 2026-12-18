@@ -40,8 +40,9 @@ pub(super) async fn generate_thread_title(
     let (model_provider, model) = title_selection(config, &thread.model_provider, &thread.model);
 
     let text = if model_provider.starts_with("cli_runtime:") {
-        let instance = title_cli_instance(model_provider, processor.load_cli_runtime_instances()?)?
-            .context("selected CLI title instance is unavailable")?;
+        let instance =
+            service_cli_instance(model_provider, processor.load_cli_runtime_instances()?)?
+                .context("selected CLI service instance is unavailable")?;
         let proxy = processor
             .prepare_cli_runtime_proxy_url(&thread.workspace_id, &instance.id)
             .await?;
@@ -93,7 +94,7 @@ fn title_selection<'a>(
     )
 }
 
-fn title_cli_instance(
+pub(super) fn service_cli_instance(
     provider: &str,
     instances: Vec<EffectiveGatewayCliAgentRuntimeInstanceConfig>,
 ) -> Result<Option<EffectiveGatewayCliAgentRuntimeInstanceConfig>> {
@@ -103,8 +104,11 @@ fn title_cli_instance(
     let instance = instances
         .into_iter()
         .find(|instance| instance.id == id)
-        .context("selected CLI title instance is unavailable")?;
-    ensure!(instance.enabled, "selected CLI title instance is disabled");
+        .context("selected CLI service instance is unavailable")?;
+    ensure!(
+        instance.enabled,
+        "selected CLI service instance is disabled"
+    );
     Ok(Some(instance))
 }
 
@@ -118,6 +122,32 @@ async fn generate_cli_title(
     prompt: String,
     environment: pioneer_cli_agent_runtime::process::SensitiveEnvironment,
 ) -> Result<String> {
+    run_cli_service(
+        processor,
+        crud,
+        workspace,
+        thread_id,
+        instance,
+        model,
+        prompt,
+        environment,
+        None,
+    )
+    .await
+    .map(|(text, _)| text)
+}
+
+pub(super) async fn run_cli_service(
+    processor: &super::MessageProcessor,
+    crud: &CrudStore,
+    workspace: &str,
+    thread_id: &str,
+    instance: EffectiveGatewayCliAgentRuntimeInstanceConfig,
+    model: &str,
+    prompt: String,
+    environment: pioneer_cli_agent_runtime::process::SensitiveEnvironment,
+    decision: Option<(&pioneer_provider::DecisionRequest, serde_json::Value)>,
+) -> Result<(String, pioneer_provider::TokenUsage)> {
     use GatewayCliAgentRuntimeKindConfig::{Acp, Claude, Codex, OpenCode};
     let home = crate::cli_runtime::config::service_home(&instance)?;
     let kind = instance.kind;
@@ -141,11 +171,28 @@ async fn generate_cli_title(
     } else {
         0
     };
-    let call =
-        crate::usage_journal::Call::start(crud, workspace, "title", thread_id, &usage).await?;
+    let (call, instructions) = if let Some((_, manifest)) = &decision {
+        (
+            crate::usage_journal::Call::start_with_connection(
+                crud,
+                workspace,
+                "decision",
+                thread_id,
+                &usage,
+                Some(&instance.id),
+                Some(manifest.clone()),
+            )
+            .await?,
+            "Classify the supplied data. Return only the requested JSON object. Do not use tools.",
+        )
+    } else {
+        (
+            crate::usage_journal::Call::start(crud, workspace, "title", thread_id, &usage).await?,
+            title_instructions(),
+        )
+    };
     let timeout = std::time::Duration::from_millis(instance.request_timeout_ms);
-    // Title generation opens a separate context for the service prompt.
-    let result = match kind {
+    let mut result = match kind {
         Codex => {
             let service = CodexService::new(CodexServiceConfig {
                 executable: instance.binary_path,
@@ -157,7 +204,7 @@ async fn generate_cli_title(
                     CodexServiceRequest {
                         model: model.into(),
                         effort: None,
-                        instructions: title_instructions().into(),
+                        instructions: instructions.into(),
                         input: prompt,
                     },
                     timeout,
@@ -176,7 +223,7 @@ async fn generate_cli_title(
                     ClaudeServiceRequest {
                         model: model.into(),
                         effort: None,
-                        instructions: title_instructions().into(),
+                        instructions: instructions.into(),
                         input: prompt,
                         output_cap: claude_output_cap,
                     },
@@ -186,7 +233,7 @@ async fn generate_cli_title(
                 .map(|result| (result.text, result.observed_usage))
         }
         Acp => crate::cli_runtime::acp_provider::AcpSummaryService::new(instance, environment)
-            .summarize(model, None, title_instructions(), prompt, timeout)
+            .summarize(model, None, instructions, prompt, timeout)
             .await
             .map(|completion| (completion.text, completion.usage)),
         OpenCode => {
@@ -198,7 +245,7 @@ async fn generate_cli_title(
             );
             let result = match tokio::time::timeout(
                 timeout,
-                service.summarize(model.into(), None, title_instructions(), prompt, timeout),
+                service.summarize(model.into(), None, instructions, prompt, timeout),
             )
             .await
             {
@@ -236,23 +283,24 @@ async fn generate_cli_title(
             .as_mut()
             .and_then(|value| value.pointer_mut("/sdk_estimated_cost/scope"))
         {
-            *scope = serde_json::json!("isolated_cli_title_result");
+            *scope = serde_json::json!(if decision.is_some() {
+                "isolated_cli_decision_result"
+            } else {
+                "isolated_cli_title_result"
+            });
         }
     }
-    let recorded = call
-        .record(
-            if result.is_ok() {
-                "completed"
-            } else {
-                "failed"
-            },
-            &usage,
-        )
-        .await;
-    if recorded.is_err() {
-        tracing::warn!("external title usage settlement commit unconfirmed");
+    if let Some((request, _)) = &decision
+        && let Ok((text, _)) = &result
+        && let Err(error) = request.parse_text(text, None)
+    {
+        result = Err(error.context("invalid_decision"));
     }
-    result.map(|(text, _)| text)
+    let recorded = call.record_result(&result, &usage).await;
+    if recorded.is_err() {
+        tracing::warn!("external service usage settlement commit unconfirmed");
+    }
+    result.map(|(text, _)| (text, usage))
 }
 
 fn title_instructions() -> &'static str {
@@ -369,7 +417,7 @@ mod tests {
             let (provider, model) = title_selection(&config, "cli_runtime:work", "native-model");
             assert_eq!(model, "native-model");
             assert_eq!(
-                title_cli_instance(provider, vec![instance.clone()])
+                service_cli_instance(provider, vec![instance.clone()])
                     .unwrap()
                     .unwrap()
                     .kind,
@@ -385,13 +433,13 @@ mod tests {
         let (provider, model) = title_selection(&config, "cli_runtime:work", "native-model");
         assert_eq!((provider, model), ("openai", "explicit-model"));
         assert!(
-            title_cli_instance(provider, vec![instance.clone()])
+            service_cli_instance(provider, vec![instance.clone()])
                 .unwrap()
                 .is_none()
         );
-        assert!(title_cli_instance("cli_runtime:missing", vec![instance.clone()]).is_err());
+        assert!(service_cli_instance("cli_runtime:missing", vec![instance.clone()]).is_err());
         instance.enabled = false;
-        assert!(title_cli_instance("cli_runtime:work", vec![instance]).is_err());
+        assert!(service_cli_instance("cli_runtime:work", vec![instance]).is_err());
     }
 
     #[test]

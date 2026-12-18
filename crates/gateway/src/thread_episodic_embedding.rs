@@ -2635,6 +2635,7 @@ mod tests {
                 streaming: true,
                 vision: false,
                 tool_calling: false,
+                decision: false,
                 embeddings: self.embeddings,
                 transcription: false,
                 input_types:

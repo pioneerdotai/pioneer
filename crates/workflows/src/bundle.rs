@@ -12,6 +12,8 @@ pub(super) type Pins = BTreeMap<String, Pin>;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Pin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier: Option<Value>,
     pub workflow_id: String,
     pub revision: i64,
     pub key: String,
@@ -24,6 +26,18 @@ impl Pin {
     }
     fn new(id: &str, revision: i64, doc: &graph::Definition) -> Self {
         Self {
+            classifier: match doc.graph.as_slice() {
+                [step] if step["type"] == "classifier" && step.get("questions").is_some() => {
+                    let mut config = json!({"questions":step["questions"]});
+                    for key in ["model", "options"] {
+                        if let Some(v) = step.get(key) {
+                            config[key] = v.clone()
+                        }
+                    }
+                    Some(config)
+                }
+                _ => None,
+            },
             workflow_id: id.into(),
             revision,
             key: doc.id.clone(),
@@ -60,6 +74,7 @@ fn references(doc: &Value) -> Vec<&Value> {
     while let Some(node) = todo.pop() {
         match node["type"].as_str() {
             Some("workflow") => result.push(node),
+            Some("classifier") if node.get("classifierId").is_some() => result.push(node),
             Some("loop" | "foreach") => todo.push(&node["step"]),
             Some("parallel" | "conditional") => {
                 todo.extend(node["steps"].as_array().into_iter().flatten())
@@ -250,15 +265,20 @@ impl WorkflowService {
         for (doc, previous) in docs.iter().zip(prior) {
             let mut pins = Pins::new();
             for node in references(doc) {
-                let name = string(node, "workflowId").map_err(|_| missing())?;
+                let name = string(
+                    node,
+                    if node["type"] == "classifier" {
+                        "classifierId"
+                    } else {
+                        "workflowId"
+                    },
+                )
+                .map_err(|_| missing())?;
                 let requested = node
                     .get("revision")
                     .map(|v| v.as_i64().filter(|n| *n > 0).ok_or_else(missing))
                     .transpose()?;
-                ensure!(
-                    Some(name) != root_id && node["workflowId"] != docs[0]["id"],
-                    cycle()
-                );
+                ensure!(Some(name) != root_id && name != docs[0]["id"], cycle());
                 let step = string(node, "id")?;
                 // Editing the parent alone must not retarget calls to a newer
                 // child head, including calls originally written with local keys.

@@ -205,6 +205,7 @@ pub fn keepawake_update_plan(
         snapshot,
         update: GatewaySettingsUpdate {
             general: Some(GatewayGeneralSettingsUpdate {
+                decision_model: None,
                 compaction_model: None,
                 keepawake: Some(enabled),
                 telemetry_enabled: None,
@@ -231,6 +232,7 @@ pub fn telemetry_enabled_update_plan(
         snapshot,
         update: GatewaySettingsUpdate {
             general: Some(GatewayGeneralSettingsUpdate {
+                decision_model: None,
                 compaction_model: None,
                 keepawake: None,
                 telemetry_enabled: Some(enabled),
