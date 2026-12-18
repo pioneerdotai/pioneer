@@ -402,6 +402,13 @@ async fn assert_output_discovery_plans(store: &CompactionStore, statements: &Rec
         assert!(!statement.sql.contains("compaction_event_revision WHERE"));
         assert!(!statement.sql.contains("rowid"));
         assert!(!statement.sql.contains("payload"));
+        if event_page {
+            assert_eq!(
+                statement.sql.matches("compaction_event_revision").count(),
+                1,
+                "project delivery metadata from the scoped revision lookup"
+            );
+        }
         if event_page && !exact_recheck {
             assert!(statement.sql.contains("e.sequence > $4"));
             assert!(statement.sql.contains("e.sequence<=$5"));
