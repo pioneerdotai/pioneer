@@ -6,6 +6,9 @@
     "provider": {
       "type": "string"
     },
+    "purpose": {
+      "$ref": "#/$defs/ModelPurpose"
+    },
     "workspace_id": {
       "type": "string"
     }
@@ -13,5 +16,18 @@
   "required": [
     "workspace_id",
     "provider"
-  ]
+  ],
+  "$defs": {
+    "ModelPurpose": {
+      "type": "string",
+      "enum": [
+        "chat",
+        "image",
+        "video",
+        "speech",
+        "embeddings",
+        "transcription"
+      ]
+    }
+  }
 }

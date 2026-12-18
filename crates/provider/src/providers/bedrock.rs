@@ -570,6 +570,36 @@ impl BedrockProvider {
         )
     }
 
+    fn signed_model_post(&self, url_str: String, body: &[u8]) -> Result<reqwest::RequestBuilder> {
+        let url: Url = url_str.parse()?;
+
+        let datetime = Self::amz_datetime();
+        let authorization = sign_request(
+            "POST",
+            &url,
+            body,
+            &self.access_key_id,
+            &self.secret_access_key,
+            self.session_token.as_deref(),
+            &self.region,
+            SERVICE,
+            &datetime,
+        );
+
+        let mut req = self
+            .client
+            .post(url_str)
+            .header("Content-Type", "application/json")
+            .header("X-Amz-Date", &datetime)
+            .header("Authorization", &authorization);
+
+        if let Some(ref token) = self.session_token {
+            req = req.header("X-Amz-Security-Token", token);
+        }
+
+        Ok(req)
+    }
+
     fn mime_subtype(mime: &str) -> Option<&str> {
         mime.split_once('/').map(|(_, subtype)| subtype)
     }
@@ -1125,32 +1155,7 @@ impl crate::traits::Provider for BedrockProvider {
 
         let body = serde_json::to_vec(&bedrock_request)?;
         let url_str = self.converse_url(&request.model);
-        let url: Url = url_str.parse()?;
-
-        let datetime = Self::amz_datetime();
-        let authorization = sign_request(
-            "POST",
-            &url,
-            &body,
-            &self.access_key_id,
-            &self.secret_access_key,
-            self.session_token.as_deref(),
-            &self.region,
-            SERVICE,
-            &datetime,
-        );
-
-        let mut req = self
-            .client
-            .post(url_str)
-            .header("Content-Type", "application/json")
-            .header("X-Amz-Date", &datetime)
-            .header("Authorization", &authorization);
-
-        if let Some(ref token) = self.session_token {
-            req = req.header("X-Amz-Security-Token", token);
-        }
-
+        let req = self.signed_model_post(url_str, &body)?;
         let response = crate::http::non_stream_request(req.body(body), self.timeout_policy)
             .send()
             .await?;
@@ -1217,6 +1222,72 @@ impl crate::traits::Provider for BedrockProvider {
         Ok(Box::pin(futures_util::stream::iter(chunks)))
     }
 
+    async fn list_image_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        let mut models = self.list_models().await?;
+        models.retain(|model| BedrockImageCodec::for_model(model).is_some());
+        for model in &mut models {
+            let max = match BedrockImageCodec::for_model(model) {
+                Some(BedrockImageCodec::TextImage) => 5,
+                _ => 0,
+            };
+            crate::media::limit_references(std::slice::from_mut(model), max);
+        }
+        Ok(models)
+    }
+
+    fn supports_image_generation(&self) -> bool {
+        true
+    }
+
+    async fn generate_image(
+        &self,
+        request: crate::ImageGenerationRequest,
+    ) -> Result<crate::GenerationResult<crate::ImageGenerationResponse>> {
+        let model = &request.model;
+        let prompt = request.prompt.as_str();
+        self.validate_connection()?;
+        let url = format!(
+            "https://bedrock-runtime.{}.{}/model/{}/invoke",
+            self.region,
+            self.dns_suffix(),
+            crate::definition::encode_path_segment(&model.id)
+        );
+        // Foundation model metadata identifies both the operation (IMAGE
+        // output) and the vendor that owns the InvokeModel body schema.
+        let payload = match BedrockImageCodec::for_model(model) {
+            Some(BedrockImageCodec::TextImage) if !request.images.is_empty() => {
+                anyhow::ensure!(
+                    request
+                        .images
+                        .iter()
+                        .all(|v| matches!(v.mime.as_str(), "image/png" | "image/jpeg")),
+                    "Bedrock image variation requires JPEG or PNG images"
+                );
+                let mut params = serde_json::json!({"images":request.images.iter().map(|v| &v.data).collect::<Vec<_>>()});
+                if !prompt.is_empty() {
+                    params["text"] = serde_json::json!(prompt);
+                }
+                serde_json::json!({"taskType":"IMAGE_VARIATION","imageVariationParams":params,
+                    "imageGenerationConfig":{"numberOfImages":1}})
+            }
+            Some(BedrockImageCodec::TextImage) => {
+                serde_json::json!({"taskType":"TEXT_IMAGE","textToImageParams":{"text":prompt},
+                "imageGenerationConfig":{"numberOfImages":1}})
+            }
+            Some(BedrockImageCodec::Stability) => {
+                anyhow::ensure!(
+                    request.images.is_empty(),
+                    "This Bedrock operation requires a text prompt only"
+                );
+                serde_json::json!({"prompt":prompt})
+            }
+            None => anyhow::bail!("Unsupported Bedrock image request format"),
+        };
+        let body = serde_json::to_vec(&payload)?;
+        let request = self.signed_model_post(url, &body)?.body(body);
+        crate::image_generation::send(request, self.timeout_policy, self.name()).await
+    }
+
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {
         self.validate_connection()?;
         let url_str = self.list_foundation_models_url();
@@ -1271,6 +1342,21 @@ impl crate::traits::Provider for BedrockProvider {
     async fn warmup(&self) -> Result<crate::ProviderWarmupOutcome> {
         self.list_models().await?;
         Ok(crate::ProviderWarmupOutcome::Completed)
+    }
+}
+
+enum BedrockImageCodec {
+    TextImage,
+    Stability,
+}
+
+impl BedrockImageCodec {
+    fn for_model(model: &ProviderModelInfo) -> Option<Self> {
+        match model.owned_by.as_deref()?.to_ascii_lowercase().as_str() {
+            "amazon" => Some(Self::TextImage),
+            "stability ai" => Some(Self::Stability),
+            _ => None,
+        }
     }
 }
 

@@ -162,6 +162,27 @@ impl ComposerView {
         )
         .capabilities
     }
+    pub(super) fn ask_runtime_unavailable(&self) -> bool {
+        let domain = self.composer_domain();
+        if domain.selected_mode != pioneer_client::timeline::types::ThreadMode::Chat {
+            return false;
+        }
+        let Some(id) = domain
+            .selected_provider
+            .as_deref()
+            .and_then(pioneer_client::providers::list::runtime_id_from_cli_runtime_provider_key)
+        else {
+            return false;
+        };
+        self.active_workspace_id()
+            .and_then(|workspace| self.client.provider_runtime_snapshot(&workspace))
+            .is_some_and(|p| {
+                p.runtimes().iter().any(|row| {
+                    row.runtime().runtime_id == id
+                        && !pioneer_client::providers::list::runtime_supports_ask(row.runtime())
+                })
+            })
+    }
     pub(super) fn has_complete_composer_model_selection(&self) -> bool {
         self.composer_input
             .as_ref()
@@ -206,47 +227,37 @@ use pioneer_client::providers::presentation::ProviderModelDisplayState;
 impl ComposerView {
     pub(super) fn composer_model_display_state(&self) -> ProviderModelDisplayState {
         use pioneer_client::composer::model_display::ComposerModelDisplayRequestState;
-        if !self
+        let Some(input) = self
             .composer_input
             .as_ref()
-            .is_some_and(|input| input.selected_provider_ready())
-        {
-            return ProviderModelDisplayState::Missing;
-        }
-        let Some(display) = self
-            .composer_input
-            .as_ref()
-            .and_then(|input| input.model_display())
+            .filter(|p| p.selected_provider_ready())
         else {
-            return if self.composer_model_selection_pending() {
-                ProviderModelDisplayState::Loading
-            } else {
-                ProviderModelDisplayState::Missing
-            };
+            return ProviderModelDisplayState::Missing;
         };
-        if display.key.provider
-            != self
-                .composer_domain()
-                .selected_provider
-                .as_deref()
-                .unwrap_or_default()
-            || display.key.model
-                != self
-                    .composer_domain()
-                    .selected_model
-                    .as_deref()
-                    .unwrap_or_default()
+        let domain = input.domain();
+        let selected = domain
+            .selected_provider
+            .as_deref()
+            .zip(domain.selected_model.as_deref());
+        let display = input.model_display().filter(|display| {
+            selected == Some((display.key.provider.as_str(), display.key.model.as_str()))
+        });
+        if let Some(label) = display.and_then(|display| display.label.as_ref()) {
+            return ProviderModelDisplayState::Label(label.clone());
+        }
+        // Optional metadata can be missing on restore or during a refresh.
+        if domain.model_manually_selected
+            && let Some((_, model)) = selected
         {
-            return ProviderModelDisplayState::Loading;
+            return ProviderModelDisplayState::Label(model.to_owned());
         }
-        if display.request == ComposerModelDisplayRequestState::Loading {
-            return ProviderModelDisplayState::Loading;
+        if display.is_some_and(|d| d.request == ComposerModelDisplayRequestState::Loading)
+            || (display.is_none() && self.composer_model_selection_pending())
+        {
+            ProviderModelDisplayState::Loading
+        } else {
+            ProviderModelDisplayState::Missing
         }
-        display
-            .label
-            .clone()
-            .map(ProviderModelDisplayState::Label)
-            .unwrap_or(ProviderModelDisplayState::Missing)
     }
 
     pub(super) fn composer_model_selection_pending(&self) -> bool {

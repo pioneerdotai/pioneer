@@ -97,11 +97,6 @@ impl TimelineView {
         self.thread_timeline_view_state
             .borrow_mut()
             .pending_follow_bottom |= should_follow_bottom;
-        let render_current_principal_id = self
-            .identity_input
-            .as_ref()
-            .and_then(|input| input.current_auth.as_ref())
-            .map(|auth| auth.principal.id.as_str().to_owned());
         let presentation_context = TimelinePresentationContext {
             task_child_thread: self.active_task_thread_navigation().is_some(),
         };
@@ -111,7 +106,7 @@ impl TimelineView {
             rows.as_ref(),
             model.groups.as_ref(),
             projection.as_ref(),
-            render_current_principal_id.as_deref(),
+            model.snapshot.as_deref(),
             presentation_context,
             message_text_bottom_inset,
         );

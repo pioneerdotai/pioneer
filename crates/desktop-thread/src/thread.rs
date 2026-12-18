@@ -105,6 +105,8 @@ impl ThreadViewConfig {
 
 /// Only semantic navigation crosses the feature boundary.
 pub enum ThreadNavigationEvent {
+    OpenFileViewer(AnyView, Entity<crate::FileViewerControls>),
+    CloseFileViewer,
     OpenTaskThread {
         parent_thread_id: String,
         child_thread_id: String,
@@ -189,9 +191,27 @@ impl ThreadView {
         }
         self.set_window_active(window.is_window_active(), cx);
     }
+    /// Temporarily cover the viewport without retiring the composer, its pending
+    /// operations, or the timeline's retained layout and scroll position.
+    pub fn set_file_viewer_open(&self, open: bool, window: &mut Window, cx: &mut App) {
+        if !self.visible {
+            return;
+        }
+        self.screen.update(cx, |screen, cx| {
+            screen.set_viewport_visible(!open, cx);
+            if !open {
+                crate::timeline::controller::DesktopTimelineController::schedule(
+                    screen, window, cx,
+                );
+                cx.notify();
+            }
+        });
+    }
+
     pub fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
         let active = active && self.visible;
         self.screen.update(cx, |screen, cx| {
+            let active = active && screen.thread_timeline_view_state.visible;
             if !active {
                 screen.set_row_activities_visible(&std::collections::HashSet::new(), cx);
             }
@@ -344,6 +364,17 @@ impl ThreadView {
                         ThreadScreenEvent::CancelMessageEdit => view
                             .composer
                             .update(cx, |view, cx| view.cancel_composer_message_edit(window, cx)),
+                        ThreadScreenEvent::OpenFileViewer(content, controls) => {
+                            if view.visible {
+                                cx.emit(ThreadNavigationEvent::OpenFileViewer(
+                                    content.clone(),
+                                    controls.clone(),
+                                ));
+                            }
+                        }
+                        ThreadScreenEvent::CloseFileViewer => {
+                            cx.emit(ThreadNavigationEvent::CloseFileViewer);
+                        }
                         ThreadScreenEvent::OpenArtifact(artifact) => view
                             .panels
                             .update(cx, |view, cx| view.open_artifact(artifact.clone(), cx)),

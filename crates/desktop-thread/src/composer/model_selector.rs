@@ -31,66 +31,22 @@ impl ComposerView {
             ProviderModelDisplayState::Loading | ProviderModelDisplayState::Missing => None,
         };
         let loading = matches!(display_state, ProviderModelDisplayState::Loading);
-        let capabilities = self.principal_presentation_capabilities();
-        let model_selection_available = (capabilities.can_use_providers
-            || capabilities.can_use_cli_runtimes)
-            && self.can_start_active_thread_agent_presentation();
-
-        Button::new("composer-model-trigger")
-            .small()
-            .ghost()
-            .compact()
-            .disabled(self.desktop_voice_context_locked() || !model_selection_available)
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_1()
-                    .opacity(0.6)
-                    .when(loading, |this| {
-                        this.child(
-                            crate::qualification_diagnostics::spinner!(
-                                pioneer_client::timeline::diagnostics::AnimationSourceId::ComposerModelSelector,
-                            )
-                            .with_size(gpui_kit::component::Size::Small)
-                            .color(cx.theme().muted_foreground),
-                        )
-                    })
-                    .when(!loading, |this| {
-                        this.child(
-                            h_flex()
-                                .min_w_0()
-                                .max_w(px(350.))
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_ellipsis()
-                                        .overflow_hidden()
-                                        .child(display_label),
-                                )
-                                .when_some(effort_label, |row, effort_label| {
-                                    row.child(div().flex_none().opacity(0.6).child(effort_label))
-                                }),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .child(Icon::new(IconName::ChevronDown).size_3()),
-                    )
-                    .font_medium(),
-            )
-            .on_click(cx.listener(|view, _, window, cx| {
-                view.open_composer_model_selector_dialog(window, cx);
-            }))
-            .into_any_element()
+        self.composer_picker_button(
+            "composer-model-trigger",
+            display_label,
+            effort_label,
+            loading,
+            350.,
+            cx,
+        )
+        .on_click(cx.listener(|view, _, window, cx| {
+            view.open_composer_model_selector_dialog(window, cx);
+        }))
+        .into_any_element()
     }
 
     fn open_composer_model_selector_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let capabilities = self.principal_presentation_capabilities();
-        if (!capabilities.can_use_providers && !capabilities.can_use_cli_runtimes)
-            || !self.can_start_active_thread_agent_presentation()
-        {
+        if !self.composer_picker_available() {
             return;
         }
         let Some(draft) = self.composer_input.as_ref() else {
@@ -122,7 +78,84 @@ impl ComposerView {
                 cx,
             )
         });
+        // Read the accepted draft on Save just as for a local mode change.
+        // The regular binding continues to deliver later catalog updates.
+        let committed = cx.subscribe(
+            &view,
+            |composer, _, event: &crate::model_picker::ModelPickerCommitted, cx| {
+                let identity = &event.0;
+                if composer.composer_key == identity.thread_id
+                    && let Some(input) = composer.client.composer_snapshot(&composer.composer_key)
+                    && input.draft_id() == identity.draft_id
+                {
+                    composer.composer_input = Some(input);
+                    cx.notify();
+                }
+            },
+        );
         view.update(cx, |view, cx| view.open(window, cx));
-        self.composer_model_picker = Some(view);
+        self.composer_model_picker = Some((view, committed));
+    }
+
+    pub(super) fn composer_picker_available(&self) -> bool {
+        let capabilities = self.principal_presentation_capabilities();
+        !self.desktop_voice_context_locked()
+            && (capabilities.can_use_providers || capabilities.can_use_cli_runtimes)
+            && self.can_start_active_thread_agent_presentation()
+    }
+
+    pub(super) fn composer_picker_button(
+        &self,
+        id: &'static str,
+        display_label: String,
+        effort_label: Option<String>,
+        loading: bool,
+        max_width: f32,
+        cx: &App,
+    ) -> Button {
+        Button::new(id)
+            .small()
+            .ghost()
+            .compact()
+            .disabled(!self.composer_picker_available())
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .opacity(0.6)
+                    .when(loading, |this| {
+                        this.child(
+                            crate::qualification_diagnostics::spinner!(
+                                pioneer_client::timeline::diagnostics::AnimationSourceId::ComposerModelSelector,
+                            )
+                            .with_size(gpui_kit::component::Size::Small)
+                            .color(cx.theme().muted_foreground),
+                        )
+                    })
+                    .when(!loading, |this| {
+                        this.child(
+                            h_flex()
+                                .min_w_0()
+                                .max_w(px(max_width))
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_ellipsis()
+                                        .overflow_hidden()
+                                        .child(display_label),
+                                )
+                                .when_some(effort_label, |row, effort_label| {
+                                    row.child(div().flex_none().opacity(0.6).child(effort_label))
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(Icon::new(IconName::ChevronDown).size_3()),
+                    )
+                    .font_medium(),
+            )
     }
 }

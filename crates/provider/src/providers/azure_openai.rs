@@ -1256,6 +1256,143 @@ impl crate::traits::Provider for AzureOpenAiProvider {
         ))
     }
 
+    fn video_usage_profile(&self, _image_count: usize) -> crate::ProviderUsageProfile {
+        crate::ProviderUsageProfile {
+            api: "video_generation".into(),
+            api_version: None,
+            route: crate::usage::route(&self.endpoint_root(), "/openai/v1/videos"),
+        }
+    }
+
+    fn supports_video_generation(&self) -> bool {
+        self.api_version == "v1"
+    }
+
+    async fn list_video_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        self.validate_connection(false)?;
+        if !self.supports_video_generation() {
+            return Ok(Vec::new());
+        }
+        let request = self
+            .client
+            .get(self.models_url())
+            .header("api-key", &self.api_key);
+        let mut models =
+            crate::video_generation::list(request, self.timeout_policy, self.name(), false).await?;
+        crate::media::limit_references(&mut models, 1);
+        Ok(models)
+    }
+
+    async fn generate_video(
+        &self,
+        request: crate::VideoGenerationRequest,
+    ) -> Result<crate::video_generation::Job> {
+        self.validate_connection(false)?;
+        anyhow::ensure!(
+            self.supports_video_generation(),
+            "Video requires Azure OpenAI v1"
+        );
+        let base = format!("{}/openai/v1", self.endpoint_root());
+        let form = request.openai_form(Some(&self.deployment_name))?;
+        let submit = self
+            .client
+            .post(format!("{base}/videos"))
+            .header("api-key", &self.api_key)
+            .multipart(form);
+        let data = crate::video_generation::json_response(submit, self.timeout_policy, self.name())
+            .await?;
+        crate::video_generation::video_job(
+            data,
+            None,
+            |id| {
+                self.client
+                    .get(format!("{base}/videos/{id}/content"))
+                    .header("api-key", &self.api_key)
+            },
+            self.timeout_policy,
+            self.name(),
+        )
+        .await
+    }
+
+    async fn poll_video_generation(
+        &self,
+        job: &crate::ProviderOperationHandle,
+    ) -> Result<crate::video_generation::Job> {
+        self.validate_connection(false)?;
+        anyhow::ensure!(
+            self.supports_video_generation(),
+            "Video requires Azure OpenAI v1"
+        );
+        let base = format!("{}/openai/v1", self.endpoint_root());
+        let id = crate::video_generation::segment(job.id())?;
+        let poll = self
+            .client
+            .get(format!("{base}/videos/{id}"))
+            .header("api-key", &self.api_key);
+        let data =
+            crate::video_generation::json_response(poll, self.timeout_policy, self.name()).await?;
+        crate::video_generation::video_job(
+            data,
+            Some(id),
+            |id| {
+                self.client
+                    .get(format!("{base}/videos/{id}/content"))
+                    .header("api-key", &self.api_key)
+            },
+            self.timeout_policy,
+            self.name(),
+        )
+        .await
+    }
+
+    async fn list_image_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        self.validate_connection(false)?;
+        let request = self
+            .client
+            .get(self.models_url())
+            .header("api-key", &self.api_key);
+        crate::image_generation::list(request, self.timeout_policy, self.name(), false).await
+    }
+
+    fn supports_image_generation(&self) -> bool {
+        true
+    }
+
+    async fn generate_image(
+        &self,
+        request: crate::ImageGenerationRequest,
+    ) -> Result<crate::GenerationResult<crate::ImageGenerationResponse>> {
+        self.validate_connection(false)?;
+        // Azure routes requests by deployment, which may be an alias.
+        // The base model from discovery supplies capability evidence only.
+        let deployment = if self.deployment_name.trim().is_empty() {
+            request.model.id.as_str()
+        } else {
+            self.deployment_name.as_str()
+        };
+        let (operation, body) = request.openai_payload(deployment);
+        let url = if self.api_version == "v1" {
+            format!(
+                "{}/openai/v1/images/{operation}?api-version=preview",
+                self.endpoint_root()
+            )
+        } else {
+            format!(
+                "{}/openai/deployments/{}/images/{operation}?api-version={}",
+                self.endpoint_root(),
+                crate::definition::encode_path_segment(deployment),
+                self.api_version
+            )
+        };
+        let request = self
+            .client
+            .post(url)
+            .header("api-key", &self.api_key)
+            .json(&body);
+        crate::image_generation::send(request, self.timeout_policy, self.name()).await
+    }
+
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {
         self.validate_connection(false)?;
         let request_builder = self

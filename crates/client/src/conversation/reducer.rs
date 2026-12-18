@@ -141,6 +141,8 @@ pub struct PermissionAuditDisplayItem {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct ItemView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<pioneer_protocol::ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub html_publications: Vec<pioneer_protocol::HtmlPublication>,
     pub id: String,
     pub turn_id: String,
@@ -1216,6 +1218,7 @@ impl ConversationProjector {
             index
         } else {
             self.view_state.items.push(ItemView {
+                outputs: Vec::new(),
                 html_publications: Vec::new(),
                 id: item_id.to_owned(),
                 turn_id: turn_id.to_owned(),

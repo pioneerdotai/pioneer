@@ -423,6 +423,23 @@ pub(crate) fn apply_turn_security_backend_capabilities(
         snapshot.authority_cap.approval.allow_for_session =
             snapshot.authority_cap.approval.allow_once;
     }
+    if snapshot.permission_profile.denies_all_actions() {
+        snapshot.sandbox.filesystem.entries.clear();
+        snapshot.authority_cap.filesystem = snapshot.sandbox.filesystem.clone();
+        snapshot.authority_cap.network = snapshot.network.clone();
+        snapshot.process.shell.enabled = false;
+        snapshot.process.shell.allow_stdin = false;
+        snapshot.process.shell.allow_session_inheritance = false;
+        snapshot.authority_cap.process = snapshot.process.clone();
+        snapshot.approval = pioneer_protocol::TurnApprovalScopePolicySnapshot {
+            allow_once: false,
+            allow_for_turn: false,
+            allow_for_session: false,
+            allow_always: false,
+            request_permissions: false,
+        };
+        snapshot.authority_cap.approval = snapshot.approval.clone();
+    }
     snapshot.backend = backend.clone();
     snapshot.enforcement = enforcement_status_for(&snapshot, &backend.capabilities);
     snapshot
@@ -2185,6 +2202,39 @@ mod tests {
         let rendered = format!("{diagnostic:?}");
         assert!(!rendered.contains("/tmp/workspace_1"));
         assert!(!rendered.contains("PATH"));
+    }
+
+    #[test]
+    fn ask_and_its_hidden_task_have_no_roots_process_or_approval_grants() {
+        let mut input = resolver_input_for_mode_and_backend(TurnPermissionMode::FullAccess, None);
+        input.resolved_permission_profile = pioneer_protocol::ask_turn_permission_profile();
+        let parent = resolve_turn_execution_security(&input).unwrap();
+        let child = resolve_task_child_execution_security(
+            "workspace_1",
+            "parent_turn",
+            &parent,
+            &task_security_cap_from_snapshot(&parent),
+            pioneer_protocol::default_turn_permission_profile_snapshot(),
+            "openai",
+            "child_thread",
+            "child_turn",
+            2,
+        )
+        .unwrap();
+        for snapshot in [parent, child] {
+            assert!(snapshot.permission_profile.denies_all_actions());
+            assert_eq!(snapshot.network.mode, TurnNetworkMode::Disabled);
+            assert!(snapshot.sandbox.filesystem.entries.is_empty());
+            assert_eq!(
+                snapshot.sandbox.filesystem,
+                snapshot.authority_cap.filesystem
+            );
+            assert!(!snapshot.process.shell.enabled);
+            assert!(!snapshot.approval.allow_once && !snapshot.approval.allow_for_turn);
+            assert!(!snapshot.approval.allow_for_session && !snapshot.approval.allow_always);
+            assert!(!snapshot.approval.request_permissions);
+            assert_eq!(snapshot.approval, snapshot.authority_cap.approval);
+        }
     }
 
     #[test]

@@ -16,6 +16,9 @@ impl ComposerView {
     fn composer_mode_label(mode: ThreadMode) -> String {
         match mode {
             ThreadMode::Agent => t!("chat.composer.mode.agent_label").to_string(),
+            ThreadMode::Image => t!("chat.composer.mode.image_label").to_string(),
+            ThreadMode::Speech => t!("chat.composer.mode.speech_label").to_string(),
+            ThreadMode::Video => t!("chat.composer.mode.video_label").to_string(),
             ThreadMode::Chat => t!("chat.composer.mode.chat_label").to_string(),
             ThreadMode::Message => t!("chat.composer.mode.message_label").to_string(),
         }
@@ -24,6 +27,9 @@ impl ComposerView {
     fn composer_mode_description(mode: ThreadMode) -> String {
         match mode {
             ThreadMode::Agent => t!("chat.composer.mode.agent_description").to_string(),
+            ThreadMode::Image => t!("chat.composer.mode.image_description").to_string(),
+            ThreadMode::Speech => t!("chat.composer.mode.speech_description").to_string(),
+            ThreadMode::Video => t!("chat.composer.mode.video_description").to_string(),
             ThreadMode::Chat => t!("chat.composer.mode.chat_description").to_string(),
             ThreadMode::Message => t!("chat.composer.mode.message_description").to_string(),
         }
@@ -32,6 +38,15 @@ impl ComposerView {
     fn composer_mode_button_icon(mode: ThreadMode) -> AnyElement {
         match mode {
             ThreadMode::Agent => Icon::new(PioneerIconName::Infinity)
+                .size_3p5()
+                .into_any_element(),
+            ThreadMode::Image => Icon::new(PioneerIconName::Image)
+                .size_3p5()
+                .into_any_element(),
+            ThreadMode::Speech => Icon::new(PioneerIconName::Speech)
+                .size_3p5()
+                .into_any_element(),
+            ThreadMode::Video => Icon::new(PioneerIconName::Video)
                 .size_3p5()
                 .into_any_element(),
             ThreadMode::Chat => Icon::new(PioneerIconName::MessageCircle)
@@ -58,6 +73,9 @@ impl ComposerView {
                 .map(|mode| {
                     let id = match mode {
                         ThreadMode::Agent => "composer-mode-agent",
+                        ThreadMode::Image => "composer-mode-image",
+                        ThreadMode::Video => "composer-mode-video",
+                        ThreadMode::Speech => "composer-mode-speech",
                         ThreadMode::Chat => "composer-mode-chat",
                         ThreadMode::Message => "composer-mode-message",
                     };
@@ -244,12 +262,13 @@ impl ComposerView {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn desktop_mode_selector_has_all_three_shared_modes_without_legacy_unreachable_path() {
+    fn desktop_mode_selector_has_all_four_shared_modes_without_legacy_unreachable_path() {
         let source = include_str!("mode_selector.rs");
         for id in [
             "composer-mode-message",
             "composer-mode-chat",
             "composer-mode-agent",
+            "composer-mode-image",
         ] {
             assert!(source.contains(id));
         }

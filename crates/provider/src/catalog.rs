@@ -166,6 +166,11 @@ pub struct CatalogLimits {
     pub max_input: Option<u64>,
 }
 
+pub(crate) type VideoModels =
+    BTreeMap<String, BTreeMap<String, crate::video_generation::VideoFacts>>;
+pub(crate) type ImageModels =
+    BTreeMap<String, BTreeMap<String, crate::image_generation::ImageFacts>>;
+
 pub type ToolCapabilities = BTreeMap<String, BTreeMap<String, bool>>;
 
 /// Registry aliases identify a provider; catalog aliases identify its source.
@@ -189,6 +194,8 @@ pub(crate) fn catalog_provider(provider: &str) -> String {
 }
 
 pub struct ModelCatalog {
+    image_models: ImageModels,
+    video_models: VideoModels,
     models: BTreeMap<String, BTreeMap<String, CatalogModel>>,
     billing_models: BTreeMap<String, BTreeMap<String, CatalogModel>>,
     origins: BTreeMap<String, BTreeMap<String, ModelOrigins>>,
@@ -219,6 +226,22 @@ impl ModelCatalog {
         self.context_tiers
             .get(&catalog_provider(provider))?
             .get(model)
+    }
+
+    pub(crate) fn video_facts(
+        &self,
+        provider: &str,
+        id: &str,
+    ) -> Option<&crate::video_generation::VideoFacts> {
+        self.video_models.get(&catalog_provider(provider))?.get(id)
+    }
+
+    pub(crate) fn image_facts(
+        &self,
+        provider: &str,
+        id: &str,
+    ) -> Option<&crate::image_generation::ImageFacts> {
+        self.image_models.get(&catalog_provider(provider))?.get(id)
     }
 
     pub fn tool_support(&self, provider: &str, id: &str) -> Option<bool> {
@@ -275,6 +298,8 @@ impl ModelCatalog {
             .collect();
         let mut catalog = Self {
             models: serde_json::from_str(models)?,
+            image_models: BTreeMap::new(),
+            video_models: BTreeMap::new(),
             billing_models: BTreeMap::new(),
             retained_pricing,
             origins: serde_json::from_str(origins)?,

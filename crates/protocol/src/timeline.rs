@@ -153,6 +153,9 @@ pub enum TimelineBlockKind {
     },
     #[serde(rename_all = "camelCase")]
     AssistantMessage {
+        /// Ordered, version-pinned outputs of this exact final answer.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outputs: Vec<crate::ArtifactRef>,
         /// Exact HTML content of this canonical response; source ownership is unchanged.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         html_publications: Vec<crate::HtmlPublication>,

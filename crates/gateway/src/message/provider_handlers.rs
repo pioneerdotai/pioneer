@@ -19,22 +19,31 @@ impl MessageProcessor {
             .collect())
     }
 
-    /// Selectable API chat models. Execution-bound profile lookups continue to
-    /// use provider_models_catalog so saved selections remain executable.
-    pub(super) async fn provider_chat_models_for_selection(
+    /// Selectable models for a single purpose. Execution-bound profile
+    /// lookups continue to use raw discovery for saved launch profiles.
+    pub(super) async fn provider_models_for_selection(
         &self,
         workspace_id: &str,
         provider_id: &str,
+        purpose: pioneer_protocol::ModelPurpose,
     ) -> anyhow::Result<Vec<ProviderModelInfo>> {
         let provider = self
             .provider_registry
             .get_or_create_for_workspace(workspace_id, provider_id)?;
-        Ok(provider
-            .list_models_for_selection(pioneer_provider::selection::ModelPurpose::Chat)
-            .await?
-            .into_iter()
-            .map(provider_model_info_to_protocol)
-            .collect())
+        let mut models = provider.list_models_for_selection(purpose).await?;
+        // The collection key belongs to the selected workspace connection.
+        // An adapter may use a registered alias for its own provider name.
+        if let Some(definition) = pioneer_provider::provider_definition(provider_id) {
+            for model in &mut models {
+                if model.provider != provider_id
+                    && pioneer_provider::provider_definition(&model.provider)
+                        .is_some_and(|alias| alias.name == definition.name)
+                {
+                    model.provider = provider_id.to_owned();
+                }
+            }
+        }
+        Ok(models)
     }
 
     pub(super) async fn provider_list(
@@ -181,6 +190,9 @@ impl MessageProcessor {
                     .map(|provider| {
                         let capabilities = provider.capabilities();
                         ProviderSummaryCapabilities {
+                            image_generation: provider.supports_image_generation(),
+                            video_generation: provider.supports_video_generation(),
+                            speech_generation: provider.supports_speech_generation(),
                             embeddings: capabilities.embeddings,
                             transcription: capabilities.transcription,
                             self_improvement:
@@ -262,6 +274,25 @@ impl MessageProcessor {
         request_id: RequestId,
         params: ProviderListModelsParams,
     ) {
+        // Keep the dedicated methods for existing callers and their operation-specific
+        // access checks. All new picker requests use the same typed purpose.
+        use pioneer_protocol::ModelPurpose;
+        match params.purpose {
+            ModelPurpose::Embeddings => {
+                return self
+                    .provider_list_embedding_models(request_context, request_id, params)
+                    .await;
+            }
+            ModelPurpose::Transcription => {
+                return self
+                    .provider_list_transcription_models(request_context, request_id, params)
+                    .await;
+            }
+            ModelPurpose::Chat
+            | ModelPurpose::Image
+            | ModelPurpose::Video
+            | ModelPurpose::Speech => {}
+        }
         let connection_id = request_context.connection_id();
         let Some(workspace_id) = self
             .validate_provider_workspace(
@@ -319,10 +350,10 @@ impl MessageProcessor {
 
         // Picker policy must not narrow the execution-bound catalog used by
         // saved launch profiles. Keep that raw discovery method unchanged.
-        match self
-            .provider_chat_models_for_selection(workspace_id.as_str(), &params.provider)
-            .await
-        {
+        let models = self
+            .provider_models_for_selection(&workspace_id, &params.provider, params.purpose)
+            .await;
+        match models {
             Ok(models) => {
                 let protocol_models = models
                     .into_iter()
@@ -1491,6 +1522,11 @@ fn provider_model_info_to_protocol(m: ProviderModelInfo) -> ProviderModelInfo {
             reasoning: m.capabilities.reasoning,
             fine_tuning: m.capabilities.fine_tuning,
             input_modalities: m.capabilities.input_modalities,
+            min_input_images: m.capabilities.min_input_images,
+            max_input_images: m.capabilities.max_input_images,
+            video_first_frame: m.capabilities.video_first_frame,
+            speech_voices: m.capabilities.speech_voices,
+            speech_format: m.capabilities.speech_format,
             output_modalities: m.capabilities.output_modalities,
         },
         transcription: m.transcription,

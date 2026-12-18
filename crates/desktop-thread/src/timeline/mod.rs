@@ -383,7 +383,9 @@ impl TimelineView {
                         .then(|| timeline_agent_label(author))
                         .flatten(),
                     principal: principal.clone(),
-                    task_child: self.active_task_thread_navigation().is_some(),
+                    // A task opened directly may have no navigation lineage.
+                    task_child: self.active_task_thread_navigation().is_some()
+                        || (row.is_running_media() && snapshot.is_task_run_thread()),
                 };
                 row_inputs.push((key.clone(), author.cloned()));
                 if self.layout_store.height(&key).is_none() {

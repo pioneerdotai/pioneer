@@ -50,6 +50,14 @@ pub struct ProviderSummary {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ProviderSummaryCapabilities {
+    // Transport support only. A selectable model still requires output
+    // evidence and live account discovery for this specific purpose.
+    #[serde(default)]
+    pub image_generation: bool,
+    #[serde(default)]
+    pub video_generation: bool,
+    #[serde(default)]
+    pub speech_generation: bool,
     #[serde(default)]
     pub embeddings: bool,
     #[serde(default)]
@@ -62,10 +70,73 @@ pub struct ProviderSummaryCapabilities {
 
 // --- Provider list models ---
 
+// The client cache, RPC and adapter share this purpose. Missing values select Chat.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelPurpose {
+    #[default]
+    Chat,
+    Image,
+    Video,
+    Speech,
+    Embeddings,
+    Transcription,
+}
+
+impl ModelPurpose {
+    pub const fn media_output(self) -> Option<&'static str> {
+        match self {
+            Self::Image => Some("image"),
+            Self::Video => Some("video"),
+            Self::Speech => Some("speech"),
+            Self::Chat | Self::Embeddings | Self::Transcription => None,
+        }
+    }
+
+    pub const fn is_media(self) -> bool {
+        self.media_output().is_some()
+    }
+
+    fn is_chat(&self) -> bool {
+        *self == Self::Chat
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ProviderListModelsParams {
+    #[serde(default, skip_serializing_if = "ModelPurpose::is_chat")]
+    pub purpose: ModelPurpose,
     pub workspace_id: String,
     pub provider: String,
+}
+
+#[cfg(test)]
+mod model_purpose_tests {
+    use super::*;
+    #[test]
+    fn legacy_lists_default_to_chat_and_image_is_explicit() {
+        let legacy = serde_json::json!({"workspace_id":"w","provider":"api"});
+        let mut params: ProviderListModelsParams = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(params.purpose, ModelPurpose::Chat);
+        assert_eq!(serde_json::to_value(&params).unwrap(), legacy);
+        params.purpose = ModelPurpose::Image;
+        assert_eq!(serde_json::to_value(&params).unwrap()["purpose"], "image");
+        params.purpose = ModelPurpose::Video;
+        assert_eq!(serde_json::to_value(&params).unwrap()["purpose"], "video");
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -119,7 +190,7 @@ pub struct ProviderModelReasoningCapabilities {
     pub source: Option<ReasoningCapabilitySource>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProviderModelCapabilities {
     /// Authority-native proof of conversational API support, consumed before
     /// publishing picker lists. This is not a wire capability or a runtime gate.
@@ -144,6 +215,67 @@ pub struct ProviderModelCapabilities {
     pub fine_tuning: Option<bool>,
     pub input_modalities: Option<Vec<String>>,
     pub output_modalities: Option<Vec<String>>,
+    // Operation-specific reference count, independent of chat vision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_input_images: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_images: Option<u64>,
+    /// A single source photo can anchor the opening frame of a video.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_first_frame: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speech_voices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_format: Option<String>,
+}
+
+impl ProviderModelCapabilities {
+    pub fn accepts_image_prompt(&self) -> bool {
+        self.input_modalities.as_ref().is_none_or(|inputs| {
+            inputs.is_empty() || inputs.iter().any(|v| v.eq_ignore_ascii_case("text"))
+        })
+    }
+
+    pub fn accepts_image_references(&self) -> bool {
+        self.max_input_images != Some(0)
+            && self
+                .input_modalities
+                .as_ref()
+                .is_some_and(|inputs| inputs.iter().any(|v| v.eq_ignore_ascii_case("image")))
+    }
+
+    /// Validate the complete Image request before reading or sending any bytes.
+    pub fn validate_image_inputs(&self, has_prompt: bool, count: usize) -> Result<(), String> {
+        let count = count as u64;
+        if has_prompt && !self.accepts_image_prompt() {
+            return Err("This model takes an image without a text prompt.".into());
+        }
+        if count > 0 && !self.accepts_image_references() {
+            return Err(
+                "This model does not accept source images. Choose an image-input model.".into(),
+            );
+        }
+        let min = self
+            .min_input_images
+            .unwrap_or(0)
+            .max(u64::from(!self.accepts_image_prompt()));
+        if count < min {
+            return Err(format!(
+                "Minimum number of source images for this model is {min}."
+            ));
+        }
+        if let Some(max) = self.max_input_images
+            && count > max
+        {
+            return Err(format!(
+                "Maximum number of source images for this model is {max}."
+            ));
+        }
+        if !has_prompt && self.accepts_image_prompt() {
+            return Err("Enter a prompt to describe the desired image.".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]

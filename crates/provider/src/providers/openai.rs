@@ -1437,6 +1437,21 @@ impl OpenAiProvider {
 
 #[async_trait]
 impl crate::traits::Provider for OpenAiProvider {
+    fn image_usage_profile(&self, image_count: usize) -> crate::ProviderUsageProfile {
+        crate::ProviderUsageProfile {
+            api: "image_generation".into(),
+            api_version: None,
+            route: crate::usage::route(
+                &self.base_url,
+                if image_count > 0 {
+                    "/images/edits"
+                } else {
+                    "/images/generations"
+                },
+            ),
+        }
+    }
+
     fn embedding_usage_profile(&self) -> crate::ProviderUsageProfile {
         crate::ProviderUsageProfile {
             api: "embeddings".into(),
@@ -1568,6 +1583,143 @@ impl crate::traits::Provider for OpenAiProvider {
             .materialize_upload_references(&prepared.request.model, prepared.messages)
             .await?;
         adapter.execute_stream(prepared).await
+    }
+
+    fn supports_speech_generation(&self) -> bool {
+        true
+    }
+
+    fn speech_usage_profile(&self) -> crate::ProviderUsageProfile {
+        crate::ProviderUsageProfile {
+            api: "speech_generation".into(),
+            api_version: None,
+            route: crate::usage::route(&self.base_url, "/audio/speech"),
+        }
+    }
+    async fn list_speech_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        let request = self
+            .client
+            .get(self.models_url())
+            .bearer_auth(&self.api_key);
+        crate::speech_generation::list(request, self.timeout_policy, self.name()).await
+    }
+    async fn generate_speech(
+        &self,
+        speech: crate::SpeechGenerationRequest,
+    ) -> Result<crate::SpeechGenerationResponse> {
+        let request = self
+            .client
+            .post(format!(
+                "{}/audio/speech",
+                self.base_url.trim_end_matches('/')
+            ))
+            .bearer_auth(&self.api_key);
+        crate::speech_generation::generate(request, self.timeout_policy, self.name(), speech).await
+    }
+
+    fn video_usage_profile(&self, _image_count: usize) -> crate::ProviderUsageProfile {
+        crate::ProviderUsageProfile {
+            api: "video_generation".into(),
+            api_version: None,
+            route: crate::usage::route(&self.base_url, "/videos"),
+        }
+    }
+
+    fn supports_video_generation(&self) -> bool {
+        true
+    }
+
+    async fn list_video_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        let request = self
+            .client
+            .get(self.models_url())
+            .bearer_auth(&self.api_key);
+        let mut models =
+            crate::video_generation::list(request, self.timeout_policy, self.name(), false).await?;
+        crate::media::limit_references(&mut models, 1);
+        Ok(models)
+    }
+
+    async fn generate_video(
+        &self,
+        request: crate::VideoGenerationRequest,
+    ) -> Result<crate::video_generation::Job> {
+        let base = self.base_url.trim_end_matches('/');
+        let form = request.openai_form(None)?;
+        let submit = self
+            .client
+            .post(format!("{base}/videos"))
+            .bearer_auth(&self.api_key)
+            .multipart(form);
+        let data = crate::video_generation::json_response(submit, self.timeout_policy, self.name())
+            .await?;
+        crate::video_generation::video_job(
+            data,
+            None,
+            |id| {
+                self.client
+                    .get(format!("{base}/videos/{id}/content"))
+                    .bearer_auth(&self.api_key)
+            },
+            self.timeout_policy,
+            self.name(),
+        )
+        .await
+    }
+
+    async fn poll_video_generation(
+        &self,
+        job: &crate::ProviderOperationHandle,
+    ) -> Result<crate::video_generation::Job> {
+        let base = self.base_url.trim_end_matches('/');
+        let id = crate::video_generation::segment(job.id())?;
+        let poll = self
+            .client
+            .get(format!("{base}/videos/{id}"))
+            .bearer_auth(&self.api_key);
+        let data =
+            crate::video_generation::json_response(poll, self.timeout_policy, self.name()).await?;
+        crate::video_generation::video_job(
+            data,
+            Some(id),
+            |id| {
+                self.client
+                    .get(format!("{base}/videos/{id}/content"))
+                    .bearer_auth(&self.api_key)
+            },
+            self.timeout_policy,
+            self.name(),
+        )
+        .await
+    }
+
+    async fn list_image_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        crate::image_generation::list(
+            self.client
+                .get(self.models_url())
+                .bearer_auth(&self.api_key),
+            self.timeout_policy,
+            self.name(),
+            false,
+        )
+        .await
+    }
+
+    fn supports_image_generation(&self) -> bool {
+        true
+    }
+
+    async fn generate_image(
+        &self,
+        request: crate::ImageGenerationRequest,
+    ) -> Result<crate::GenerationResult<crate::ImageGenerationResponse>> {
+        let (operation, body) = request.openai_payload(&request.model.id);
+        let request = self
+            .client
+            .post(format!("{}/images/{operation}", self.base_url))
+            .bearer_auth(&self.api_key)
+            .json(&body);
+        crate::image_generation::send(request, self.timeout_policy, self.name()).await
     }
 
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {

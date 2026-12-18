@@ -1,6 +1,9 @@
 use crate::buttons::{default_outline_button, default_primary_button};
 use gpui_kit::{
-    component::{StyledExt, WindowExt, dialog::DialogFooter},
+    component::{
+        Root, StyledExt, WindowExt,
+        dialog::{Dialog, DialogFooter},
+    },
     prelude::*,
     *,
 };
@@ -8,7 +11,6 @@ use pioneer_client::{
     composer::model_picker::{ComposerModelPickerIntent, ComposerModelPickerPublication},
     composer::store::ComposerOperationIdentity,
     core::{ClientCore, ClientPublicationReference, ClientScope},
-    providers::list::ProviderModelSelectorMode,
 };
 use pioneer_desktop_foundation::{
     ApiProviderTitle, ClientBindingRegistrar, ClientBindingRegistration, ClientPublicationSink,
@@ -63,6 +65,10 @@ pub(crate) struct ComposerModelPickerView {
     picker: ModelPicker,
 }
 
+pub(crate) struct ModelPickerCommitted(pub(crate) ComposerOperationIdentity);
+
+impl EventEmitter<ModelPickerCommitted> for ComposerModelPickerView {}
+
 impl ComposerModelPickerView {
     pub(crate) fn new(
         client: Arc<ClientCore>,
@@ -93,7 +99,9 @@ impl ComposerModelPickerView {
                         let input = view.binding.input.borrow().clone();
                         match input {
                             Some(input) if input.identity == view.identity && !input.closed => {
-                                view.input = input
+                                view.input = input;
+                                // The dialog is rendered by the window root, not the picker entity.
+                                Root::update(window, cx, |_, _, cx| cx.notify());
                             }
                             _ => view.close(window, cx),
                         }
@@ -107,10 +115,24 @@ impl ComposerModelPickerView {
         });
         let release = cx.on_release_in(window, |view, window, cx| view.close(window, cx));
         let picker = ModelPicker::new(
-            ProviderModelSelectorMode::Chat,
+            input.selector.mode(),
             false,
             api_provider_title,
-            picker_text,
+            if input.purpose == pioneer_client::providers::store::ProviderModelKind::Speech {
+                |key| {
+                    picker_text(if key == "no_models" {
+                        "no_speech_models"
+                    } else {
+                        key
+                    })
+                }
+            } else if input.purpose == pioneer_client::providers::store::ProviderModelKind::Video {
+                video_picker_text
+            } else if input.purpose == pioneer_client::providers::store::ProviderModelKind::Image {
+                image_picker_text
+            } else {
+                picker_text
+            },
             window,
             cx,
         );
@@ -178,12 +200,14 @@ impl ComposerModelPickerView {
     }
 
     fn commit(&mut self, cx: &mut Context<Self>) {
-        self.send(
-            ComposerModelPickerIntent::Commit {
+        let result = self
+            .client
+            .composer_model_picker_intent(ComposerModelPickerIntent::Commit {
                 identity: self.identity.clone(),
-            },
-            cx,
-        );
+            });
+        if result.outcome() == pioneer_client::core::ClientTransitionOutcome::Changed {
+            cx.emit(ModelPickerCommitted(self.identity.clone()));
+        }
     }
 
     pub(crate) fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -214,54 +238,78 @@ impl ComposerModelPickerView {
                     let _ = change.update(cx, |view, cx| view.change(action, cx));
                 },
             );
-            let cancel = owner.clone();
             let save = owner.clone();
-            let ok = owner.clone();
             let closed = owner.clone();
-            dialog
-                .gap_1()
-                .rounded_2xl()
-                .title(
-                    div()
-                        .text_base()
-                        .font_semibold()
-                        .child(t!("chat.composer.model.dialog_title").to_string()),
-                )
-                .on_close(move |_, _, cx| {
+            composer_settings_dialog(
+                dialog,
+                t!("chat.composer.model.dialog_title").to_string(),
+                move |cx| {
+                    let _ = save.update(cx, |view, cx| view.commit(cx));
+                },
+                move |cx| {
                     let _ = closed.update(cx, |view, _| {
                         view.dialog_open = false;
                         view.retire();
                     });
-                })
-                .on_ok(move |_, _, cx| {
-                    let _ = ok.update(cx, |view, cx| {
-                        view.commit(cx);
-                        view.dialog_open = false;
-                        view.retire();
-                    });
-                    true
-                })
-                .footer(DialogFooter::new().children(vec![
-                        default_outline_button("model-selector-cancel")
-                            .label(t!("buttons.cancel").to_string())
-                            .outline()
-                            .on_click(move |_, window, cx| {
-                                let _ = cancel.update(cx, |view, cx| view.close(window, cx));
-                            })
-                            .into_any_element(),
-                        default_primary_button("model-selector-save")
-                            .label(t!("buttons.save").to_string())
-                            .on_click(move |_, window, cx| {
-                                let _ = save.update(cx, |view, cx| {
-                                    view.commit(cx);
-                                    view.close(window, cx);
-                                });
-                            })
-                            .into_any_element(),
-                    ]))
-                .child(controls)
+                },
+            )
+            .child(controls)
         });
     }
+}
+
+pub(crate) fn composer_settings_dialog(
+    dialog: Dialog,
+    title: String,
+    save: impl Fn(&mut App) + Clone + 'static,
+    close: impl Fn(&mut App) + Clone + 'static,
+) -> Dialog {
+    let cancel = close.clone();
+    let closed = close.clone();
+    let ok = save.clone();
+    dialog
+        .gap_1()
+        .rounded_2xl()
+        .title(div().text_base().font_semibold().child(title))
+        .on_close(move |_, _, cx| closed(cx))
+        .on_ok(move |_, _, cx| {
+            ok(cx);
+            true
+        })
+        .footer(DialogFooter::new().children(vec![
+            default_outline_button("model-selector-cancel")
+                .label(t!("buttons.cancel").to_string())
+                .outline()
+                .on_click(move |_, window, cx| {
+                    cancel(cx);
+                    window.close_dialog(cx);
+                })
+                .into_any_element(),
+            default_primary_button("model-selector-save")
+                .label(t!("buttons.save").to_string())
+                .on_click(move |_, window, cx| {
+                    save(cx);
+                    close(cx);
+                    window.close_dialog(cx);
+                })
+                .into_any_element(),
+        ]))
+}
+
+fn image_picker_text(key: &str) -> String {
+    picker_text(if key == "no_models" {
+        "no_image_models"
+    } else {
+        key
+    })
+}
+
+fn video_picker_text(key: &str) -> String {
+    picker_text(if key == "no_models" {
+        "no_video_models"
+    } else {
+        key
+    })
 }
 
 fn picker_text(key: &str) -> String {
@@ -337,6 +385,7 @@ mod lifecycle_tests {
                 .clone();
             trigger.focus(window, cx);
             let input = Arc::new(ComposerModelPickerPublication {
+                purpose: Default::default(),
                 context_rows: vec![],
                 service_rows: vec![],
                 default_reasoning_only: false,

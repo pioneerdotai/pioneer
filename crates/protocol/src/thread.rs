@@ -27,6 +27,38 @@ pub enum ThreadMode {
     #[default]
     Chat,
     Agent,
+    Image,
+    Video,
+    Speech,
+}
+
+impl ThreadMode {
+    pub const fn is_media(self) -> bool {
+        matches!(self, Self::Image | Self::Video | Self::Speech)
+    }
+
+    /// Message has no model call and keeps the text picker's selection.
+    pub const fn model_purpose(self) -> crate::ModelPurpose {
+        match self {
+            Self::Message | Self::Agent | Self::Chat => crate::ModelPurpose::Chat,
+            Self::Image => crate::ModelPurpose::Image,
+            Self::Video => crate::ModelPurpose::Video,
+            Self::Speech => crate::ModelPurpose::Speech,
+        }
+    }
+
+    /// Only dialogue operations require a text model and its token limits.
+    pub const fn uses_text_model(self) -> bool {
+        matches!(self, Self::Agent | Self::Chat)
+    }
+
+    pub const fn updates_conversation_model(self) -> bool {
+        self.uses_text_model()
+    }
+
+    pub const fn is_tool_free(self) -> bool {
+        matches!(self, Self::Chat | Self::Image | Self::Video | Self::Speech)
+    }
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]

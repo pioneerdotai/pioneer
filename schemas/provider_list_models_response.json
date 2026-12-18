@@ -122,6 +122,22 @@
             "null"
           ]
         },
+        "max_input_images": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "min_input_images": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "output_modalities": {
           "type": [
             "array",
@@ -140,6 +156,18 @@
               "type": "null"
             }
           ]
+        },
+        "speech_format": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "speech_voices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "streaming": {
           "type": [
@@ -160,6 +188,13 @@
           ]
         },
         "transcription": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "video_first_frame": {
+          "description": "A single source photo can anchor the opening frame of a video.",
           "type": [
             "boolean",
             "null"

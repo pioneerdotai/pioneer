@@ -125,19 +125,20 @@ impl PreparedArtifactIngest {
                 .ok_or_else(|| ArtifactCrudError::InvalidRequest {
                     message: "tool artifact requires quotas".into(),
                 })?;
-            target.item_index = Some(
-                repository
-                    .reserve_tool_artifact_index(
-                        tx,
-                        &self.artifact.workspace_id,
-                        target,
-                        self.blob.size_bytes,
-                        bytes,
-                        files,
-                        publication,
-                    )
-                    .await?,
-            );
+            let reserved_index = repository
+                .reserve_tool_artifact_index(
+                    tx,
+                    &self.artifact.workspace_id,
+                    target,
+                    self.blob.size_bytes,
+                    bytes,
+                    files,
+                    publication,
+                )
+                .await?;
+            if target.binding_kind != pioneer_protocol::ArtifactBindingKind::AgentOutput {
+                target.item_index = Some(reserved_index);
+            }
         }
         let released_copies = self.has_released_copies();
         let blob = repository
@@ -237,20 +238,19 @@ pub async fn authorize_artifact_ingest(
         if cancel.is_cancelled() {
             transaction.rollback().await?;
             return Err(ArtifactCrudError::InvalidRequest {
-                message: "HTML invocation cancelled before commit".into(),
+                message: "Artifact publication cancelled before commit".into(),
             }
             .into());
         }
         let current = current_policy_generation_on(&transaction)
             .await
             .map_err(|error| ArtifactCrudError::InvalidRequest {
-                message: format!("HTML authorization unavailable: {error}"),
+                message: format!("Artifact publication authorization unavailable: {error}"),
             })?;
         if current.get() != *generation {
             transaction.rollback().await?;
             return Err(ArtifactCrudError::InvalidRequest {
-                message: "HTML authorization changed before commit; retry under current policy"
-                    .into(),
+                message: "Artifact publication authorization changed before commit".into(),
             }
             .into());
         }
@@ -311,7 +311,7 @@ impl<'a> ArtifactIngestStore<'a> {
                         .is_some_and(|(_, cancel)| cancel.is_cancelled())
                     {
                         transaction.rollback().await?;
-                        anyhow::bail!("HTML invocation cancelled before commit");
+                        anyhow::bail!("Artifact publication cancelled before commit");
                     }
                     transaction
                         .commit()

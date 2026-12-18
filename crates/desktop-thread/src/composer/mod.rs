@@ -7,6 +7,7 @@ mod commands;
 mod owner;
 mod permission_selector;
 mod queries;
+mod speech_settings;
 mod startup;
 mod view;
 mod voice;
@@ -37,7 +38,13 @@ impl ComposerView {
     }
 
     pub(crate) fn can_submit_message(&self, cx: &Context<Self>) -> bool {
-        if self.app_context_state().blocks_send() {
+        let app_context = self.app_context_state();
+        if app_context.blocks_send()
+            || self.ask_runtime_unavailable()
+            || self.composer_domain().has_unsupported_attachments()
+            || (self.composer_domain().selected_mode.is_media()
+                && app_context.attachment().is_some())
+        {
             return false;
         }
         let composer_text = self.composer_state.read(cx).value();
@@ -61,9 +68,7 @@ impl ComposerView {
     }
 
     fn composer_scoped_write_allowed(&self) -> bool {
-        if self.composer_domain().selected_mode
-            == pioneer_client::timeline::types::ThreadMode::Message
-        {
+        if !self.composer_domain().mode_policy().uses_model {
             self.can_write_active_thread_presentation()
         } else {
             self.can_start_active_thread_agent_presentation()

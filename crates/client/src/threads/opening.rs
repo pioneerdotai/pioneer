@@ -1042,7 +1042,7 @@ impl ClientCore {
                 {
                     return Some(ComposerReadiness::SetupRequired);
                 }
-                if mode != pioneer_protocol::ThreadMode::Message
+                if mode == pioneer_protocol::ThreadMode::Agent
                     && !input.selected_permission_mode_allowed()
                 {
                     return Some(ComposerReadiness::SetupRequired);

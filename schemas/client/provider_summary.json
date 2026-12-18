@@ -48,12 +48,24 @@
           "type": "boolean",
           "default": false
         },
+        "image_generation": {
+          "type": "boolean",
+          "default": false
+        },
         "self_improvement": {
           "description": "Gateway-authoritative eligibility for the API-only self-improvement\nmodel selectors.",
           "type": "boolean",
           "default": false
         },
+        "speech_generation": {
+          "type": "boolean",
+          "default": false
+        },
         "transcription": {
+          "type": "boolean",
+          "default": false
+        },
+        "video_generation": {
           "type": "boolean",
           "default": false
         }

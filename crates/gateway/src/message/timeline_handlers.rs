@@ -98,6 +98,7 @@ struct UserMessageTimelineBatch {
 
 #[derive(Default)]
 struct AssistantMessageTimelineBatch {
+    outputs: HashMap<(String, String), Vec<pioneer_protocol::ArtifactRef>>,
     statuses: HashMap<(String, String), TurnWorkItemStatus>,
     items: HashMap<(String, String), TurnItem>,
     html: HashMap<(String, String), Vec<pioneer_protocol::HtmlPublication>>,
@@ -1856,6 +1857,9 @@ impl MessageProcessor {
             items.insert((turn_id.clone(), item_id.clone()), item.clone());
         }
 
+        let outputs = self
+            .timeline_assistant_outputs(&rows[0].workspace_id, thread_id, &html_targets)
+            .await?;
         let html = self
             .html_publications_for_agent_responses(&rows[0].workspace_id, thread_id, &html_targets)
             .await?;
@@ -1864,6 +1868,7 @@ impl MessageProcessor {
             .timeline_row_authors(&turns, turn_ids.as_slice())
             .await?;
         Ok(AssistantMessageTimelineBatch {
+            outputs,
             statuses,
             items,
             authors,
@@ -2240,6 +2245,11 @@ impl MessageProcessor {
         let markdown = markdown.or_else(|| Some(markdown::parse_markdown_document(text.as_str())));
 
         Ok(TimelineBlockKind::AssistantMessage {
+            outputs: batch
+                .outputs
+                .get(&(turn_id.to_owned(), item_id.to_owned()))
+                .cloned()
+                .unwrap_or_default(),
             html_publications: batch
                 .html
                 .get(&(turn_id.to_owned(), item_id.to_owned()))
@@ -2706,6 +2716,7 @@ fn user_message_text_and_attachments(input: &[UserInput]) -> (String, Vec<UserMe
                     attachment: attachment.clone(),
                 });
             }
+            UserInput::SpeechVoice { .. } => {}
             UserInput::Mention { name, .. } => {
                 text_parts.push(format!("mention: {name}"));
             }

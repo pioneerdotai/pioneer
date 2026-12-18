@@ -60,6 +60,10 @@ impl ClientCore {
         }
         let mut store = self.composer_store.lock().expect("composer store poisoned");
         let current = store.drafts.get(thread)?.clone();
+        let policy = current.domain().mode_policy();
+        if policy.uses_model && !policy.allows_runtimes {
+            return None;
+        }
         if store.suspended.contains(thread) || retry.is_some_and(|id| id != current.draft_id()) {
             return None;
         }

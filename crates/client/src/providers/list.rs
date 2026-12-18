@@ -15,6 +15,13 @@ use std::collections::{HashMap, HashSet};
 
 pub const CLI_RUNTIME_PROVIDER_PREFIX: &str = "cli_runtime:";
 
+/// Both CLI and ACP use the runtime provider namespace. API availability and
+/// model capabilities come from the workspace Gateway.
+pub(crate) fn is_api_provider_key(key: &str) -> bool {
+    let key = key.trim();
+    !key.is_empty() && !key.starts_with(CLI_RUNTIME_PROVIDER_PREFIX)
+}
+
 pub fn provider_is_selectable(provider: &ProviderSummary) -> bool {
     provider.available.unwrap_or_else(|| {
         provider.api_key_configured || provider.proxy_url.is_some() || provider.name == "local"
@@ -165,6 +172,9 @@ pub struct ProviderModelSelectorState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProviderModelSelectorMode {
     Chat,
+    Image,
+    Video,
+    Speech,
     Compaction,
     /// Chat models used outside the Native turn/compaction execution pipeline.
     AuxiliaryChat,
@@ -317,6 +327,10 @@ impl ProviderModelSelectorState {
         }
     }
 
+    pub fn mode(&self) -> ProviderModelSelectorMode {
+        self.mode
+    }
+
     pub fn providers(&self) -> &[ProviderSummary] {
         &self.providers
     }
@@ -330,6 +344,15 @@ impl ProviderModelSelectorState {
                 ProviderModelSelectorMode::Chat
                 | ProviderModelSelectorMode::Compaction
                 | ProviderModelSelectorMode::AuxiliaryChat => provider.name != "local",
+                ProviderModelSelectorMode::Image => {
+                    provider.capabilities.image_generation && is_api_provider_key(&provider.name)
+                }
+                ProviderModelSelectorMode::Speech => {
+                    provider.capabilities.speech_generation && is_api_provider_key(&provider.name)
+                }
+                ProviderModelSelectorMode::Video => {
+                    provider.capabilities.video_generation && is_api_provider_key(&provider.name)
+                }
                 ProviderModelSelectorMode::SelfImprovement => {
                     provider.capabilities.self_improvement
                 }
@@ -530,6 +553,24 @@ pub fn order_transcription_selector_models(models: &mut [ProviderModelInfo]) {
     });
 }
 
+/// Missing binary metadata is resolved by the gateway at admission.
+pub fn runtime_supports_ask(runtime: &RuntimeSummary) -> bool {
+    match runtime.kind {
+        CLIAgentRuntimeKind::OpenCode => false,
+        CLIAgentRuntimeKind::Acp => pioneer_protocol::AcpAgent::for_instance(
+            &runtime.runtime_id,
+            runtime.binary_path.as_deref(),
+        )
+        .is_some_and(|agent| {
+            matches!(
+                agent,
+                pioneer_protocol::AcpAgent::GROK | pioneer_protocol::AcpAgent::ANTIGRAVITY
+            )
+        }),
+        CLIAgentRuntimeKind::Codex | CLIAgentRuntimeKind::Claude => true,
+    }
+}
+
 pub fn cli_runtime_provider_key(runtime_id: &str) -> String {
     format!("{CLI_RUNTIME_PROVIDER_PREFIX}{runtime_id}")
 }
@@ -709,6 +750,11 @@ fn provider_model_from_runtime_model(
             fine_tuning: None,
             input_modalities: (!model.input_modalities.is_empty())
                 .then_some(model.input_modalities),
+            min_input_images: None,
+            max_input_images: None,
+            video_first_frame: None,
+            speech_voices: vec![],
+            speech_format: None,
             output_modalities: (!model.output_modalities.is_empty())
                 .then_some(model.output_modalities),
         },
@@ -737,6 +783,7 @@ pub fn provider_list_models_params(
     provider: impl Into<String>,
 ) -> ProviderListModelsParams {
     ProviderListModelsParams {
+        purpose: Default::default(),
         workspace_id: workspace_id.into(),
         provider: provider.into(),
     }
@@ -747,6 +794,7 @@ pub fn provider_list_embedding_models_params(
     provider: impl Into<String>,
 ) -> ProviderListModelsParams {
     ProviderListModelsParams {
+        purpose: pioneer_protocol::ModelPurpose::Embeddings,
         workspace_id: workspace_id.into(),
         provider: provider.into(),
     }
@@ -757,6 +805,7 @@ pub fn provider_list_transcription_models_params(
     provider: impl Into<String>,
 ) -> ProviderListModelsParams {
     ProviderListModelsParams {
+        purpose: pioneer_protocol::ModelPurpose::Transcription,
         workspace_id: workspace_id.into(),
         provider: provider.into(),
     }
@@ -810,6 +859,9 @@ mod tests {
             ProviderModelSelectorMode::Chat,
             ProviderModelSelectorMode::Compaction,
             ProviderModelSelectorMode::AuxiliaryChat,
+            ProviderModelSelectorMode::Image,
+            ProviderModelSelectorMode::Video,
+            ProviderModelSelectorMode::Speech,
             ProviderModelSelectorMode::Embeddings,
             ProviderModelSelectorMode::Transcription,
         ] {
@@ -1247,6 +1299,9 @@ mod tests {
                 ProviderSummary {
                     name: "openai".to_owned(),
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
+                        image_generation: false,
+                        video_generation: false,
+                        speech_generation: false,
                         self_improvement: true,
                         ..Default::default()
                     },
@@ -1258,6 +1313,9 @@ mod tests {
                 ProviderSummary {
                     name: "local".to_owned(),
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
+                        image_generation: false,
+                        video_generation: false,
+                        speech_generation: false,
                         self_improvement: false,
                         ..Default::default()
                     },
@@ -1303,6 +1361,9 @@ mod tests {
                 ProviderSummary {
                     name: "openai".to_owned(),
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
+                        image_generation: false,
+                        video_generation: false,
+                        speech_generation: false,
                         embeddings: true,
                         transcription: false,
                         ..Default::default()
@@ -1383,6 +1444,9 @@ mod tests {
                 ProviderSummary {
                     name: "local".to_owned(),
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
+                        image_generation: false,
+                        video_generation: false,
+                        speech_generation: false,
                         embeddings: true,
                         transcription: true,
                         ..Default::default()
@@ -1395,6 +1459,9 @@ mod tests {
                 ProviderSummary {
                     name: "remote-transcription".to_owned(),
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
+                        image_generation: false,
+                        video_generation: false,
+                        speech_generation: false,
                         embeddings: false,
                         transcription: true,
                         ..Default::default()
@@ -1407,6 +1474,9 @@ mod tests {
                 ProviderSummary {
                     name: "openai".to_owned(),
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
+                        image_generation: false,
+                        video_generation: false,
+                        speech_generation: false,
                         embeddings: true,
                         transcription: false,
                         ..Default::default()
@@ -1504,6 +1574,9 @@ mod tests {
             ProviderSummary {
                 name: "openai".to_owned(),
                 capabilities: pioneer_protocol::ProviderSummaryCapabilities {
+                    image_generation: false,
+                    video_generation: false,
+                    speech_generation: false,
                     embeddings: true,
                     transcription: false,
                     ..Default::default()
@@ -1516,6 +1589,9 @@ mod tests {
             ProviderSummary {
                 name: "local".to_owned(),
                 capabilities: pioneer_protocol::ProviderSummaryCapabilities {
+                    image_generation: false,
+                    video_generation: false,
+                    speech_generation: false,
                     embeddings: true,
                     transcription: false,
                     ..Default::default()

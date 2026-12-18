@@ -41,7 +41,7 @@ impl ComposerView {
             return;
         } else if !self.composer_scoped_write_allowed() {
             ComposerReadiness::ReadOnly
-        } else if input.domain().selected_mode != ThreadMode::Message
+        } else if input.domain().selected_mode == ThreadMode::Agent
             && !input.selected_permission_mode_allowed()
         {
             ComposerReadiness::SetupRequired

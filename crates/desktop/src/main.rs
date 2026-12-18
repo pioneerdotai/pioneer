@@ -15,6 +15,7 @@ mod desktop_chrome;
 mod desktop_navigation;
 mod desktop_shell;
 mod file_opener;
+mod file_viewer;
 mod floating_chat;
 mod gateway;
 mod menu;

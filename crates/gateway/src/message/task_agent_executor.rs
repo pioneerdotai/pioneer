@@ -2214,6 +2214,8 @@ impl TaskAgentExecutor {
         };
         pioneer_observability::turn_startup::set_runtime(&child_turn_id, startup_runtime);
         if let Some(launch) = composer_launch.as_mut() {
+            super::message_turn::normalize_tool_free_turn_params(launch)
+                .map_err(anyhow::Error::msg)?;
             if launch
                 .execution_backend
                 .as_ref()
@@ -2282,6 +2284,7 @@ impl TaskAgentExecutor {
         // actor field into FullAccess, because that would manufacture a false
         // conflict with Supervised or AutoAcceptEdits Composer launches.
         let selected_permission_profile = launch_selection
+            .filter(|_| !child_mode.is_tool_free())
             .and_then(|selection| selection.execution.permission_profile.as_ref())
             .map(|selection| pioneer_protocol::resolve_turn_permission_profile(Some(selection)));
         let composer_permission_profile =
@@ -2294,10 +2297,17 @@ impl TaskAgentExecutor {
             bail!("Composer Task permission profile differs from its persisted launch selection");
         }
         let launch_permission_profile = selected_permission_profile.or(composer_permission_profile);
-        let child_permission_profile = effective_task_child_permission_profile(
+        let mut child_permission_profile = effective_task_child_permission_profile(
             agent_spec,
             launch_permission_profile.as_ref(),
         )?;
+        if child_mode.is_tool_free() {
+            child_permission_profile = pioneer_protocol::intersect_turn_permission_profiles(
+                &child_permission_profile,
+                &pioneer_protocol::ask_turn_permission_profile(),
+                TurnPermissionProfileSource::TaskPermissionCap,
+            );
+        }
         let selected_reasoning =
             launch_selection.and_then(|selection| selection.execution.reasoning.clone());
         let composer_reasoning_effort = composer_launch_reasoning_effort(composer_launch.as_ref());
@@ -2320,7 +2330,9 @@ impl TaskAgentExecutor {
             if let Some(reasoning) = selection.execution.reasoning.clone() {
                 launch.reasoning = Some(reasoning);
             }
-            if let Some(permission_profile) = selection.execution.permission_profile.clone() {
+            if !child_mode.is_tool_free()
+                && let Some(permission_profile) = selection.execution.permission_profile.clone()
+            {
                 launch.permission_profile = Some(permission_profile);
             }
         }
@@ -2471,7 +2483,7 @@ impl TaskAgentExecutor {
                 turn_params.context_authority.as_deref(),
                 child_thread_id.as_str(),
                 child_turn_id.as_str(),
-                true,
+                child_mode.uses_text_model(),
             )
             .await
             .context("failed to resolve hidden task execution security")?,
@@ -2528,7 +2540,7 @@ impl TaskAgentExecutor {
             parent.clone(),
             &occurrence_permission_profile,
             &occurrence_authorization,
-            cli_runtime_backend.is_none(),
+            cli_runtime_backend.is_none() && child_mode.uses_text_model(),
         )
         .await?;
         let parent = &resolved_parent;
@@ -2570,7 +2582,7 @@ impl TaskAgentExecutor {
                         turn_params.context_authority.as_deref(),
                         child_thread_id.as_str(),
                         child_turn_id.as_str(),
-                        true,
+                        child_mode.uses_text_model(),
                     )
                     .await?
                 }
@@ -2799,7 +2811,9 @@ impl TaskAgentExecutor {
         )
         .await?;
 
-        if let Some((runtime_id, runtime_kind)) = cli_runtime_backend {
+        if !child_mode.is_tool_free()
+            && let Some((runtime_id, runtime_kind)) = cli_runtime_backend
+        {
             // CLI task-tool projection needs the exact admitted child adapter
             // before provider activation, just as the native path does.
             processor
@@ -3090,20 +3104,21 @@ impl TaskAgentExecutor {
         )
         .await?;
 
-        let action_binding = processor
-            .prepare_agent_action_binding(
-                child_turn_id.clone(),
-                crate::message::agent_action_tools::AgentActionRuntimeBinding::new(
-                    action_adapter,
-                    action_options,
-                    action_capabilities,
-                ),
-            )
-            .await?;
-        processor
-            .register_agent_action_binding(child_turn_id.clone(), action_binding)
-            .await;
-
+        if child_mode == ThreadMode::Agent {
+            let action_binding = processor
+                .prepare_agent_action_binding(
+                    child_turn_id.clone(),
+                    crate::message::agent_action_tools::AgentActionRuntimeBinding::new(
+                        action_adapter,
+                        action_options,
+                        action_capabilities,
+                    ),
+                )
+                .await?;
+            processor
+                .register_agent_action_binding(child_turn_id.clone(), action_binding)
+                .await;
+        }
         let subscription = has_subscription_dispatch_guard(run);
         if !subscription {
             let started_at = now_timestamp_secs();
@@ -3133,21 +3148,26 @@ impl TaskAgentExecutor {
             )
             .await?;
         }
-        let workspace_skill_policies = close_admitted_task_turn_on_error(
-            processor,
-            child_thread_id.as_str(),
-            child_turn_id.as_str(),
-            load_workspace_skill_policies(processor, task.workspace_id.as_str())
-                .await
-                .context("failed to load hidden task workspace skill policies"),
-        )
-        .await?;
+        let workspace_skill_policies = if child_mode.is_tool_free() {
+            std::collections::HashMap::new()
+        } else {
+            close_admitted_task_turn_on_error(
+                processor,
+                child_thread_id.as_str(),
+                child_turn_id.as_str(),
+                load_workspace_skill_policies(processor, task.workspace_id.as_str())
+                    .await
+                    .context("failed to load hidden task workspace skill policies"),
+            )
+            .await?
+        };
         let skill_catalog = close_admitted_task_turn_on_error(
             processor,
             child_thread_id.as_str(),
             child_turn_id.as_str(),
             processor
-                .validate_turn_skill_capabilities(
+                .validate_mode_skill_capabilities(
+                    child_mode,
                     task.workspace_id.as_str(),
                     turn_outcome.materialization.capabilities.as_slice(),
                 )
@@ -3194,6 +3214,9 @@ impl TaskAgentExecutor {
                 )
                 .await
                 .context("failed to resolve hidden task artifact input for provider")?;
+            if child_mode.is_tool_free() {
+                return Ok::<_, anyhow::Error>((resolved, std::collections::HashMap::new()));
+            }
             let environment = processor
                 .create_artifact_output_environment(
                     task.workspace_id.as_str(),
@@ -4648,11 +4671,17 @@ impl TaskAgentExecutor {
                     .authorization_fingerprint()
                     .context("failed to fingerprint restored task child authorization")?;
                 let child_turn_id = child_runtime.task_run_turn.turn_id.as_str();
+                let tool_free = composer_work_launch(&task_response.task)?
+                    .is_some_and(|work| work.mode.is_some_and(|mode| mode.is_tool_free()));
                 if let Some(binding) = processor
                     .crud_store
                     .get_cli_runtime_turn_binding_control(child_turn_id)
                     .await?
                 {
+                    anyhow::ensure!(
+                        !tool_free,
+                        "This mode cannot resume a legacy agent CLI session"
+                    );
                     let parent = resolve_parent_context(processor, &task_response.task).await?;
                     let service_turn = task_response
                         .task
@@ -4862,22 +4891,24 @@ impl TaskAgentExecutor {
                 if graph.queued {
                     return Ok(TaskExecutorStartOutcome::Queued);
                 }
-                let action_binding = processor
-                    .prepare_agent_action_binding(
-                        child_runtime.task_run_turn.turn_id.clone(),
-                        crate::message::agent_action_tools::AgentActionRuntimeBinding::new(
-                            action_adapter,
-                            action_options,
-                            action_capabilities,
-                        ),
-                    )
-                    .await?;
-                processor
-                    .register_agent_action_binding(
-                        child_runtime.task_run_turn.turn_id.clone(),
-                        action_binding,
-                    )
-                    .await;
+                if !tool_free {
+                    let action_binding = processor
+                        .prepare_agent_action_binding(
+                            child_runtime.task_run_turn.turn_id.clone(),
+                            crate::message::agent_action_tools::AgentActionRuntimeBinding::new(
+                                action_adapter,
+                                action_options,
+                                action_capabilities,
+                            ),
+                        )
+                        .await?;
+                    processor
+                        .register_agent_action_binding(
+                            child_runtime.task_run_turn.turn_id.clone(),
+                            action_binding,
+                        )
+                        .await;
+                }
                 self.restart_in_progress_child_turn(
                     processor,
                     task_response,
@@ -4973,10 +5004,15 @@ impl TaskAgentExecutor {
             actor_contract.launch.as_ref(),
         )
         .await?;
-        if !matches!(
-            turn_settings.execution_backend,
-            AgentExecutionBackend::ApiProvider { .. }
-        ) {
+        let child_mode = composer_work_launch(task)?
+            .and_then(|work| work.mode)
+            .unwrap_or(ThreadMode::Agent);
+        if !child_mode.is_tool_free()
+            && !matches!(
+                turn_settings.execution_backend,
+                AgentExecutionBackend::ApiProvider { .. }
+            )
+        {
             bail!("non-API Task execution entered API recovery");
         }
         let effective_model = turn_settings.model.clone();
@@ -5012,7 +5048,7 @@ impl TaskAgentExecutor {
             model: Some(effective_model.model),
             model_provider: Some(effective_model.model_provider),
             sandbox_policy: None,
-            mode: Some(ThreadMode::Agent),
+            mode: Some(child_mode),
             agent_launch: None,
             reply_to_turn_id: None,
             mentioned_principal_ids: Vec::new(),
@@ -5054,20 +5090,21 @@ impl TaskAgentExecutor {
         processor
             .ensure_agent_listener_task(child_thread_id)
             .await?;
-        let action_binding = processor
-            .prepare_agent_action_binding(
-                child_turn_id.to_owned(),
-                crate::message::agent_action_tools::AgentActionRuntimeBinding::new(
-                    action_adapter,
-                    action_options,
-                    action_capabilities,
-                ),
-            )
-            .await?;
-        processor
-            .register_agent_action_binding(child_turn_id.to_owned(), action_binding)
-            .await;
-
+        if child_mode == ThreadMode::Agent {
+            let action_binding = processor
+                .prepare_agent_action_binding(
+                    child_turn_id.to_owned(),
+                    crate::message::agent_action_tools::AgentActionRuntimeBinding::new(
+                        action_adapter,
+                        action_options,
+                        action_capabilities,
+                    ),
+                )
+                .await?;
+            processor
+                .register_agent_action_binding(child_turn_id.to_owned(), action_binding)
+                .await;
+        }
         let subscription = has_subscription_dispatch_guard(run);
         if !subscription
             && (run.status != TaskRunStatus::Running
@@ -5085,12 +5122,16 @@ impl TaskAgentExecutor {
                 .await
                 .context("failed to mark restored task run execution running")?;
         }
-        let workspace_skill_policies =
+        let workspace_skill_policies = if child_mode.is_tool_free() {
+            std::collections::HashMap::new()
+        } else {
             load_workspace_skill_policies(processor, task.workspace_id.as_str())
                 .await
-                .context("failed to load restored task workspace skill policies")?;
+                .context("failed to load restored task workspace skill policies")?
+        };
         let skill_catalog = processor
-            .validate_turn_skill_capabilities(
+            .validate_mode_skill_capabilities(
+                child_mode,
                 task.workspace_id.as_str(),
                 turn_outcome.materialization.capabilities.as_slice(),
             )
@@ -5104,16 +5145,20 @@ impl TaskAgentExecutor {
             )
             .await
             .context("failed to resolve restored task artifact input for provider")?;
-        let runtime_environment = processor
-            .create_artifact_output_environment(
-                task.workspace_id.as_str(),
-                child_thread_id,
-                child_turn_id,
-            )
-            .await
-            .context("failed to prepare restored task artifact output directory")?
-            .into_iter()
-            .collect();
+        let runtime_environment = if child_mode.is_tool_free() {
+            std::collections::HashMap::new()
+        } else {
+            processor
+                .create_artifact_output_environment(
+                    task.workspace_id.as_str(),
+                    child_thread_id,
+                    child_turn_id,
+                )
+                .await
+                .context("failed to prepare restored task artifact output directory")?
+                .into_iter()
+                .collect()
+        };
         let execution_checkpoint_context =
             load_execution_checkpoint_context_for_turn(processor, child_turn_id).await?;
         let runtime_snapshot = processor
@@ -5203,7 +5248,7 @@ impl TaskAgentExecutor {
             .start_turn_with_hook_context_and_execution_checkpoint_permission_profile_security_snapshot_and_agent_skill_overlay(
                 child_thread_id,
                 child_turn_id,
-                ThreadMode::Agent,
+                child_mode,
                 hook_runtime_context,
                 &restored_thread.model,
                 &restored_thread.model_provider,
@@ -8089,7 +8134,11 @@ fn composer_launch_permission_profile(
     launch: Option<&TurnStartParams>,
 ) -> Option<TurnPermissionProfileSnapshot> {
     launch.map(|launch| {
-        pioneer_protocol::resolve_turn_permission_profile(launch.permission_profile.as_ref())
+        if launch.mode.is_some_and(|mode| mode.is_tool_free()) {
+            pioneer_protocol::ask_turn_permission_profile()
+        } else {
+            pioneer_protocol::resolve_turn_permission_profile(launch.permission_profile.as_ref())
+        }
     })
 }
 
@@ -11975,7 +12024,7 @@ async fn resolve_task_child_cli_execution_security_snapshot(
                 }
             }
         };
-        crate::turn_security::resolve_task_child_execution_security_for_backend(
+        let mut snapshot = crate::turn_security::resolve_task_child_execution_security_for_backend(
             workspace_id,
             parent_turn_id,
             &parent_snapshot,
@@ -11985,7 +12034,12 @@ async fn resolve_task_child_cli_execution_security_snapshot(
             child_thread_id.to_owned(),
             child_turn_id.to_owned(),
             now_timestamp_secs().saturating_mul(1000),
-        )
+        )?;
+        if snapshot.permission_profile.denies_all_actions() {
+            snapshot.native_context = parent_snapshot.native_context.clone();
+            snapshot.native_summary = parent_snapshot.native_summary.clone();
+        }
+        Ok(snapshot)
     })
     .await
 }
@@ -12155,13 +12209,17 @@ pub(super) async fn resolve_task_child_execution_authorization_context(
                 },
             ),
         };
-        let mut agent_skill_overlay = if !matches!(
-            execution_backend,
-            Some(AgentExecutionBackend::CLIAgentRuntime { .. })
-                | Some(AgentExecutionBackend::ACPAgentRuntime { .. })
-        ) && processor
-            .native_api_provider_supports_agent_skill_overlay(task.workspace_id.as_str(), provider)
-        {
+        let mut agent_skill_overlay = if !composer_work_launch(task)?
+            .is_some_and(|work| work.mode.is_some_and(|mode| mode.is_tool_free()))
+            && !matches!(
+                execution_backend,
+                Some(AgentExecutionBackend::CLIAgentRuntime { .. })
+                    | Some(AgentExecutionBackend::ACPAgentRuntime { .. })
+            )
+            && processor.native_api_provider_supports_agent_skill_overlay(
+                task.workspace_id.as_str(),
+                provider,
+            ) {
             load_task_agent_skill_overlay(processor, &parent_authorization.context, turn_id).await?
         } else {
             Vec::new()
@@ -13009,19 +13067,14 @@ impl TaskAgentResultExtractor {
         let contract = select_agent_spec(&task_response, task_run_turn.run_id.as_str())
             .and_then(|spec| spec.result_contract);
 
-        let final_message = processor
-            .crud_store
-            .completed_turn_final_answer(
+        let Some(response) = processor
+            .completed_assistant_response(
                 &task_response.task.workspace_id,
                 &task_run_turn.thread_id,
                 &task_run_turn.turn_id,
             )
             .await?
-            .and_then(|item| match item {
-                TurnItem::AgentMessage { id, text, .. } => Some((id, text)),
-                _ => None,
-            });
-        let Some((source_item_id, raw_text)) = final_message else {
+        else {
             return Ok(Err(task_error(
                 "task_agent_result_missing",
                 "child task turn completed without a final agent message".to_owned(),
@@ -13031,12 +13084,13 @@ impl TaskAgentResultExtractor {
         };
 
         match Self::normalize_final_message(
-            raw_text,
-            source_item_id,
+            response.compatible_text(),
+            response.item_id.clone(),
             task_run_turn,
             contract.as_ref(),
         ) {
-            Ok(result) => {
+            Ok(mut result) => {
+                task_artifacts::include_assistant_outputs(task_run_turn, response, &mut result)?;
                 Self::normalize_result_artifacts(
                     processor,
                     &task_response,

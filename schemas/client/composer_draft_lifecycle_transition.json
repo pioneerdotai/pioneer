@@ -530,6 +530,31 @@
           "type": "boolean",
           "default": false
         },
+        "model_selections": {
+          "description": "Inactive selections are scoped to the draft and operation purpose.",
+          "type": "object",
+          "properties": {
+            "chat": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            },
+            "embeddings": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            },
+            "image": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            },
+            "speech": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            },
+            "transcription": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            },
+            "video": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            }
+          },
+          "additionalProperties": false
+        },
         "reply_target": {
           "anyOf": [
             {
@@ -586,13 +611,6 @@
             "null"
           ]
         },
-        "skill_selections": {
-          "type": "array",
-          "default": [],
-          "items": {
-            "$ref": "#/$defs/ComposerSkillSelection"
-          }
-        },
         "selected_service_mode": {
           "anyOf": [
             {
@@ -615,6 +633,19 @@
               "type": "null"
             }
           ]
+        },
+        "selected_speech_voice": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "skill_selections": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ComposerSkillSelection"
+          }
         }
       },
       "additionalProperties": false,
@@ -657,6 +688,72 @@
         "display_name",
         "nickname",
         "text_token"
+      ]
+    },
+    "ComposerModelSelectionState": {
+      "type": "object",
+      "properties": {
+        "manually_selected": {
+          "type": "boolean"
+        },
+        "selected_context_authority": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selected_context_window": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "selected_model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selected_provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selected_reasoning_effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selected_service_mode": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "authority": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "authority"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "manually_selected"
       ]
     },
     "ComposerReplyTarget": {
@@ -729,6 +826,22 @@
         }
       ]
     },
+    "ImageReference": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "revision"
+      ],
+      "description": "Immutable image reference. Gateway inventory exposes a native storage link, never image bytes."
+    },
     "McpScopeKind": {
       "type": "string",
       "enum": [
@@ -760,7 +873,10 @@
           "type": "string",
           "enum": [
             "Message",
-            "Agent"
+            "Agent",
+            "Image",
+            "Video",
+            "Speech"
           ]
         },
         {
@@ -777,22 +893,6 @@
         "auto_accept_edits",
         "supervised"
       ]
-    },
-    "ImageReference": {
-      "type": "object",
-      "properties": {
-        "path": {
-          "type": "string"
-        },
-        "revision": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "path",
-        "revision"
-      ],
-      "description": "Immutable image reference. Gateway inventory exposes a native storage link, never image bytes."
     }
   }
 }

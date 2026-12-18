@@ -135,6 +135,15 @@ pub fn resolve_voice_turn_selection(
 
     let requested_provider = non_empty_string(requested_provider);
     let requested_model = non_empty_string(requested_model);
+    if selected_mode.is_media() {
+        anyhow::ensure!(
+            requested_provider
+                .as_deref()
+                .is_some_and(crate::providers::list::is_api_provider_key)
+                && requested_model.is_some(),
+            "Select a generation model"
+        );
+    }
     let requested_selection = match (requested_provider, requested_model) {
         (Some(provider), Some(model)) => Some(composer_model_selection::ComposerModelSelection {
             provider,
@@ -291,6 +300,15 @@ pub fn resolve_turn_selection(
 
     let requested_provider = non_empty_string(requested_provider);
     let requested_model = non_empty_string(requested_model);
+    if selected_mode.is_media() {
+        anyhow::ensure!(
+            requested_provider
+                .as_deref()
+                .is_some_and(crate::providers::list::is_api_provider_key)
+                && requested_model.is_some(),
+            "Select a generation model"
+        );
+    }
     let requested_selection = match (requested_provider, requested_model) {
         (Some(provider), Some(model)) => Some(composer_model_selection::ComposerModelSelection {
             provider,
@@ -581,6 +599,46 @@ impl ClientCore {
         let thread_id = Some(operation.target_thread_id().to_owned());
         let text = plan.draft.text;
         let domain = plan.draft.domain;
+        let mut speech_voice = domain.selected_speech_voice.clone();
+        if domain.selected_mode == ThreadMode::Speech {
+            anyhow::ensure!(
+                !text.trim().is_empty() && domain.attachments.is_empty() && app_context.is_none(),
+                "Enter only the text to read aloud."
+            );
+        }
+        if domain.selected_mode.is_media() {
+            anyhow::ensure!(
+                domain.selected_mode != ThreadMode::Video || !text.trim().is_empty(),
+                "Describe the video to generate."
+            );
+            anyhow::ensure!(
+                !domain.has_unsupported_attachments() && app_context.is_none(),
+                "Media generation accepts only source images and text."
+            );
+            if let Some(snapshot) = self.composer_snapshot(&operation.thread_id)
+                && snapshot.draft_id() == operation.draft_id
+                && let Some(display) = snapshot.model_display()
+                && Some(&display.key.provider) == domain.selected_provider.as_ref()
+                && Some(&display.key.model) == domain.selected_model.as_ref()
+            {
+                if domain.selected_mode == ThreadMode::Speech {
+                    if speech_voice.is_none() {
+                        speech_voice = display.speech_voices.first().cloned();
+                    }
+                    if let Some(voice) = &speech_voice {
+                        anyhow::ensure!(
+                            display.speech_voices.is_empty()
+                                || display.speech_voices.contains(voice),
+                            "Choose an available voice."
+                        );
+                    }
+                } else if let Some(inputs) = &display.image_inputs {
+                    inputs
+                        .validate_image_inputs(!text.trim().is_empty(), domain.attachments.len())
+                        .map_err(anyhow::Error::msg)?;
+                }
+            }
+        }
         let selected_model = domain.selected_model;
         let selected_provider = domain.selected_provider;
         let selected_service_mode = domain.selected_service_mode;
@@ -714,6 +772,13 @@ impl ClientCore {
                 skill_picker,
             },
         )?;
+        if domain.selected_mode == ThreadMode::Speech
+            && let Some(voice) = speech_voice
+        {
+            prepared
+                .input
+                .push(pioneer_protocol::UserInput::SpeechVoice { voice });
+        }
         if let Some(app_context) = &app_context {
             app_context.attach_to_turn(
                 &operation,
@@ -1037,7 +1102,7 @@ impl ClientCore {
                 )?
                 .execution_backend
             };
-            let capabilities = if message_mode {
+            let capabilities = if selection.selected_mode != ThreadMode::Agent {
                 vec![]
             } else {
                 plan_composer_submission(
@@ -1157,7 +1222,11 @@ impl ClientCore {
                 workspace_id: context.workspace_id,
                 thread_id: identity.target_thread_id().to_owned(),
                 turn_id: context.turn_id,
-                endpoint_kind: context.endpoint_kind,
+                endpoint_kind: if domain.selected_mode.is_tool_free() {
+                    None
+                } else {
+                    context.endpoint_kind
+                },
                 text: plan.draft.text,
                 attachments: domain.attachments,
                 capabilities: submission.capabilities,

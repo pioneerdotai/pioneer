@@ -30,7 +30,7 @@ struct ComposerThreadInputs {
     message_mutation_pending: bool,
     draft_id: DraftId,
     composer_revision: u64,
-    catalog_revision: u64,
+    catalog_revision: Option<u64>,
 }
 
 use pioneer_client::composer::app_context::{AppContextState, PendingAppContext};
@@ -54,12 +54,14 @@ pub(crate) struct ComposerView {
         Option<Arc<pioneer_client::threads::capabilities::ThreadCapabilityPublication>>,
     pub(super) connection_state: GatewayConnectionState,
     pub(super) composer_state: Entity<TextareaState>,
+    placeholder_mode: Option<pioneer_client::timeline::types::ThreadMode>,
     pub(super) composer_editor_draft: Option<DraftId>,
     pub(super) composer_mention_select: MemberPickerState,
     pub(super) composer_mention_items: Vec<ComposerMentionCandidate>,
     pub(super) composer_hovered_mode: Option<pioneer_client::timeline::types::ThreadMode>,
     pub(super) capability_picker: Option<Entity<CapabilityPickerState>>,
-    pub(super) composer_model_picker: Option<Entity<ComposerModelPickerView>>,
+    pub(super) speech_settings_dialog: Option<gpui_kit::component::dialog::DialogId>,
+    pub(super) composer_model_picker: Option<(Entity<ComposerModelPickerView>, Subscription)>,
     pub(crate) api_provider_title: Option<fn(&str) -> Option<String>>,
     pub(super) composer_upload_error: Option<String>,
     pub(super) composer_policy_notice: Option<(DraftId, String)>,
@@ -221,12 +223,7 @@ impl ComposerView {
                 }
             });
             let release = cx.on_release_in(window, |view, window, cx| {
-                if let Some(picker) = view.capability_picker.take() {
-                    picker.update(cx, |picker, cx| picker.close(window, cx));
-                }
-                if let Some(picker) = view.composer_model_picker.take() {
-                    picker.update(cx, |picker, cx| picker.close(window, cx));
-                }
+                view.close_composer_pickers(window, cx);
                 if view
                     .composer_state
                     .read(cx)
@@ -258,11 +255,13 @@ impl ComposerView {
                 thread_capability_input: None,
                 connection_state: GatewayConnectionState::Disconnected,
                 composer_state,
+                placeholder_mode: None,
                 composer_editor_draft: None,
                 composer_mention_select,
                 composer_mention_items: Vec::new(),
                 composer_hovered_mode: None,
                 capability_picker: None,
+                speech_settings_dialog: None,
                 composer_model_picker: None,
                 api_provider_title: None,
                 composer_upload_error: None,
@@ -335,19 +334,24 @@ impl ComposerView {
         let thread = self.client.thread_snapshot(&self.thread_id)?;
         let coordinator = thread.coordinator();
         let input = self.composer_input.as_ref()?;
-        let catalog = self.client.composer_catalog_snapshot(&self.composer_key)?;
-        // Pending creation, missing authorization and stale draft/catalog owners
-        // do not provide a safe baseline for suppressing a notification.
+        // Pending creation, missing authorization and stale draft owners do
+        // not provide a safe baseline for suppressing a notification.
         coordinator.thread()?;
         self.identity_input.as_ref()?.current_auth.as_ref()?;
         input.authorization_fingerprint()?;
-        if coordinator.workspace_id.is_empty()
-            || input.thread_id() != self.composer_key
-            || catalog.thread_id != self.composer_key
-            || catalog.draft_id != input.draft_id()
-        {
+        if coordinator.workspace_id.is_empty() || input.thread_id() != self.composer_key {
             return None;
         }
+        // Only modes that observe the tools catalog need its revision fence.
+        let catalog_revision = if input.domain().mode_policy().allows_tools {
+            let catalog = self.client.composer_catalog_snapshot(&self.composer_key)?;
+            if catalog.thread_id != self.composer_key || catalog.draft_id != input.draft_id() {
+                return None;
+            }
+            Some(catalog.revision)
+        } else {
+            None
+        };
         let is_draft = self
             .client
             .is_thread_draft(&coordinator.workspace_id, &self.thread_id);
@@ -368,7 +372,7 @@ impl ComposerView {
             message_mutation_pending: self.message_mutation_pending(),
             draft_id: input.draft_id(),
             composer_revision: input.revision(),
-            catalog_revision: catalog.revision,
+            catalog_revision,
         })
     }
     pub(super) fn synchronize_inputs(
@@ -429,7 +433,27 @@ impl ComposerView {
             });
             self.composer_input = self.client.composer_snapshot(&self.composer_key);
         }
-        if let Some(input) = &self.composer_input {
+        use pioneer_client::timeline::types::ThreadMode;
+        let mode = self
+            .composer_input
+            .as_ref()
+            .map(|p| p.domain().selected_mode);
+        if mode != self.placeholder_mode {
+            self.placeholder_mode = mode;
+            let placeholder = match mode {
+                Some(ThreadMode::Image) => t!("chat.composer.image_placeholder"),
+                Some(ThreadMode::Video) => t!("chat.composer.video_placeholder"),
+                Some(ThreadMode::Speech) => t!("chat.composer.speech_placeholder"),
+                Some(ThreadMode::Chat) => t!("chat.composer.ask_placeholder"),
+                _ => t!("chat.composer.placeholder"),
+            };
+            self.composer_state.update(cx, |state, cx| {
+                state.set_placeholder(placeholder.to_string(), window, cx)
+            });
+        }
+        if let Some(input) = &self.composer_input
+            && input.domain().mode_policy().allows_tools
+        {
             self.client.composer_catalog_intent(
                 pioneer_client::composer::catalog::ComposerCatalogIntent::Observe {
                     thread_id: self.composer_key.clone(),
@@ -455,12 +479,7 @@ impl ComposerView {
         {
             self.file_task.take();
             self.send_task.take();
-            if let Some(picker) = self.capability_picker.take() {
-                picker.update(cx, |picker, cx| picker.close(window, cx));
-            }
-            if let Some(picker) = self.composer_model_picker.take() {
-                picker.update(cx, |picker, cx| picker.close(window, cx));
-            }
+            self.close_composer_pickers(window, cx);
             self.files.retire_mount(&self.thread_id, self.mount);
         }
         // Compare against the last completed synchronization, never a "before"
@@ -560,14 +579,22 @@ impl ComposerView {
             self.file_task.take();
             self.send_task.take();
             self.files.retire_mount(&self.thread_id, self.mount);
-            if let Some(picker) = self.capability_picker.take() {
-                picker.update(cx, |picker, cx| picker.close(window, cx));
-            }
-            if let Some(picker) = self.composer_model_picker.take() {
-                picker.update(cx, |picker, cx| picker.close(window, cx));
-            }
+            self.close_composer_pickers(window, cx);
         }
     }
+    fn close_composer_pickers(&mut self, window: &mut Window, cx: &mut App) {
+        use gpui_kit::component::WindowExt;
+        if let Some(id) = self.speech_settings_dialog.take() {
+            window.close_dialog_by_id(id, cx);
+        }
+        if let Some(picker) = self.capability_picker.take() {
+            picker.update(cx, |picker, cx| picker.close(window, cx));
+        }
+        if let Some((picker, _)) = self.composer_model_picker.take() {
+            picker.update(cx, |picker, cx| picker.close(window, cx));
+        }
+    }
+
     pub(crate) fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.voice
             .update(cx, |voice, cx| voice.set_window_active(active, cx));
@@ -1513,6 +1540,38 @@ mod tests {
             fixture.update_thread_metadata();
             fixture.deliver_composer_scopes(&[thread]);
             assert_eq!(notifications.get(), 0);
+        }
+
+        #[gpui_kit::test]
+        fn thread_metadata_stays_quiet_across_composer_mode_changes(cx: &mut TestAppContext) {
+            use pioneer_client::composer::state_machine::ComposerDomainAction;
+            let mut fixture = Fixture::new(cx);
+            let (notifications, _observer) = fixture.observe_composer();
+            let thread = ClientScope::Thread {
+                thread_id: "a".into(),
+            };
+            for mode in [
+                ThreadMode::Chat,
+                ThreadMode::Image,
+                ThreadMode::Agent,
+                ThreadMode::Chat,
+            ] {
+                let draft = fixture.client.composer_snapshot("a").unwrap();
+                fixture.client.composer_intent(ComposerIntent::Domain {
+                    thread_id: "a".into(),
+                    draft_id: draft.draft_id(),
+                    action: ComposerDomainAction::SetModeFromUser { mode },
+                });
+                fixture.synchronize();
+                fixture.composer.read_with(fixture.cx, |view, _| {
+                    let inputs = view.thread_inputs().expect("synchronized composer");
+                    assert_eq!(inputs.catalog_revision.is_some(), mode == ThreadMode::Agent);
+                });
+                notifications.set(0);
+                fixture.update_thread_metadata();
+                fixture.deliver_composer_scopes(std::slice::from_ref(&thread));
+                assert_eq!(notifications.get(), 0, "metadata update in {mode:?}");
+            }
         }
 
         #[gpui_kit::test]

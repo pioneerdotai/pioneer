@@ -142,6 +142,37 @@ pub(crate) fn project_item(item: &ItemView) -> TimelineItemPresentation {
         },
         capability_rejections: Vec::new(),
     };
+    if let TurnItem::AgentMessage { phase, .. } = &item.item
+        && phase.is_final_answer()
+    {
+        use pioneer_protocol::{ArtifactKind, ArtifactStatus};
+        for artifact in &item.outputs {
+            if artifact.status != ArtifactStatus::Ready
+                || artifact.version_id.as_deref().is_none_or(str::is_empty)
+            {
+                continue;
+            }
+            let kind = match artifact.kind {
+                ArtifactKind::GeneratedImage | ArtifactKind::Image => TimelineAttachmentKind::Image,
+                ArtifactKind::Audio => TimelineAttachmentKind::Audio,
+                ArtifactKind::Video => TimelineAttachmentKind::Video,
+                _ => TimelineAttachmentKind::Artifact,
+            };
+            result.attachments.push(TimelineAttachment {
+                id: artifact.artifact_id.clone(),
+                kind,
+                title: artifact.display_name.clone(),
+                parent_title: None,
+                artifact: Some(artifact.clone()),
+            });
+        }
+        if !result.attachments.is_empty() {
+            result.task_timeline = false;
+            if result.attachments.len() == 1 && result.text == result.attachments[0].title {
+                result.markdown = None;
+            }
+        }
+    }
     match &item.item {
         TurnItem::CommandExecution {
             command, arguments, ..
@@ -601,6 +632,54 @@ fn project_capability_rejections(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn generated_image_final_answer_projects_the_same_pinned_attachment_on_replay() {
+        let artifact: pioneer_protocol::ArtifactRef = serde_json::from_value(json!({
+            "artifact_id": "art_1", "version_id": "v1", "status":"ready",
+            "display_name":"result.png", "kind":"generated_image",
+            "mime_type":"image/png", "size_bytes":100, "sha256":"a".repeat(64)
+        }))
+        .unwrap();
+        let filename = artifact.display_name.clone();
+        let mut item = ItemView {
+            outputs: vec![artifact.clone()],
+            html_publications: vec![],
+            id: "message".into(),
+            turn_id: "turn".into(),
+            item_type: "agentMessage".into(),
+            status: TimelineEntryStatus::Completed,
+            started_at_unix_ms: None,
+            updated_at_unix_ms: None,
+            completed_at_unix_ms: None,
+            partial_text: String::new(),
+            final_text: Some(filename.clone()),
+            partial_markdown: None,
+            final_markdown: None,
+            item: TurnItem::AgentMessage {
+                id: "message".into(),
+                text: filename,
+                phase: Default::default(),
+                markdown: None,
+                markdown_version: None,
+            },
+            route: None,
+            timeline_origin: None,
+            opaque_meta: None,
+        };
+        let result = project_item(&item);
+        assert_eq!(result.text, "result.png");
+        assert!(result.markdown.is_none());
+        assert_eq!(result.attachments[0].kind, TimelineAttachmentKind::Image);
+        assert_eq!(result.attachments[0].artifact.as_ref(), Some(&artifact));
+        item.outputs.clear();
+        assert!(project_item(&item).attachments.is_empty());
+        item.outputs.push(artifact);
+        if let TurnItem::AgentMessage { phase, .. } = &mut item.item {
+            *phase = pioneer_protocol::AgentMessagePhase::Commentary;
+        }
+        assert!(project_item(&item).attachments.is_empty());
+    }
 
     #[test]
     fn attachments_and_rejections_are_semantic_and_keep_existing_fallbacks() {

@@ -1,5 +1,5 @@
 use super::super::TimelineRowTopSpacing;
-use super::super::layout::TIMELINE_MESSAGE_END_BOTTOM_SPACING;
+use super::super::layout::{TIMELINE_MESSAGE_END_BOTTOM_SPACING, is_standalone_media};
 use super::super::markdown::CodeHighlightPolicy;
 use crate::assets::PioneerIconName;
 use crate::timeline::row_view::RowPresentation;
@@ -12,6 +12,7 @@ use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -32,6 +33,53 @@ impl RowPresentation {
         expanded: bool,
         cx: &mut App,
     ) -> AnyElement {
+        use pioneer_client::timeline::item_presentation::TimelineAttachmentKind;
+        let media_count = content
+            .attachments
+            .iter()
+            .filter(|part| {
+                matches!(
+                    part.kind,
+                    TimelineAttachmentKind::Image
+                        | TimelineAttachmentKind::Video
+                        | TimelineAttachmentKind::Audio
+                )
+            })
+            .count();
+        let media = v_flex()
+            .w_full()
+            .gap_2()
+            .children(self.generated_media.iter().map(|media| {
+                if media.read(cx).is_audio() {
+                    self.audio_frame()
+                        .bg(cx.theme().muted)
+                        .child(media.clone())
+                        .into_any_element()
+                } else if media.read(cx).is_video() {
+                    self.media_placeholder_frame()
+                        .debug_selector(|| "timeline-video-placeholder".into())
+                        .bg(cx.theme().muted)
+                        .child(media.clone())
+                        .into_any_element()
+                } else {
+                    media.clone().into_any_element()
+                }
+            }))
+            .when(media_count > self.generated_media.len(), |this| {
+                this.child(if self.media_access_pending {
+                    t!("artifacts.loading").to_string()
+                } else {
+                    t!("artifacts.action.error.revoked").to_string()
+                })
+            });
+        if is_standalone_media(content) {
+            return self.render_item_row(
+                top_spacing,
+                is_last_row,
+                content_width,
+                media.into_any_element(),
+            );
+        }
         let text = Self::timeline_entry_text(item_view);
         let markdown = content.markdown_presentation.as_ref();
 
@@ -190,6 +238,7 @@ impl RowPresentation {
                         .w_full()
                         .overflow_hidden()
                         .children(self.html_body())
+                        .when(media_count > 0, |this| this.child(media))
                         .child(if let Some(document) = markdown {
                             self.render_markdown_document(
                                 item_view.id.as_str(),

@@ -164,6 +164,9 @@ ready_title = "Reiniciar para actualizar"
 downloading = "Descargando actualización..."
 apply_failed = "No se pudo iniciar el actualizador: %{error}"
 
+[file_viewer]
+close = "Cerrar"
+
 [artifacts]
 created = "Creado"
 empty = "No hay artefactos en este hilo"

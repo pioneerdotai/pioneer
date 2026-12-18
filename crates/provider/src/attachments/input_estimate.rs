@@ -81,13 +81,167 @@ async fn prepare_with_profile(
     )
     .await?;
     super::ensure_no_unrendered_attachments(provider, &prepared)?;
+    pin_and_estimate(provider, request, prepared.attachments).await
+}
+
+/// Isolated CLI processes accept UTF-8 documents as literal conversation text
+/// and selected binary media. Never delegate paths or remote fetches to a CLI.
+pub async fn prepare_ask_cli_input(
+    workspace: &str,
+    runtime_id: &str,
+    provider: &str,
+    capabilities: &crate::ProviderCapabilities,
+    request: ChatRequest,
+) -> Result<PreparedInputBudget> {
+    ensure!(
+        request.tools.is_none()
+            && request.tool_declarations.is_none()
+            && request.tool_choice.is_none(),
+        "Ask does not accept tools"
+    );
+    let adapter = if provider == "openai-codex" {
+        "openai"
+    } else {
+        provider
+    };
+    let request = crate::history::project_request_for_provider(provider, request)?;
+    if !request.messages.iter().any(|m| m.has_attachments()) {
+        return Ok(PreparedInputBudget {
+            request,
+            media: vec![],
+        });
+    }
+    let permit = tokio::time::timeout(
+        super::ATTACHMENT_BLOCKING_QUEUE_TIMEOUT,
+        super::attachment_blocking_governor().acquire_owned(),
+    )
+    .await??;
+    let capabilities = capabilities.clone();
+    let authority = format!("ask:{workspace}:{runtime_id}");
+    let workspace = workspace.to_owned();
+    let name = adapter.to_owned();
+    let admission = super::admission::current();
+    let (request, attachments) = pioneer_observability::work::spawn_blocking(move || {
+        let _permit = permit;
+        super::runtime::with_blocking_authority_scope(authority, || {
+            super::admission::blocking_scope(admission, || {
+                let attachments = resolve_cli_inputs(&workspace, &name, &capabilities, &request)?;
+                Ok::<_, anyhow::Error>((request, attachments))
+            })
+        })
+    })
+    .await
+    .context("Ask attachment worker failed")?
+    .map_err(|error| {
+        if super::media_input_problem(&error).is_some() {
+            error
+        } else {
+            error.context(super::MediaInputRejection(
+                "Check the format and size of your uploaded files or choose another model.",
+            ))
+        }
+    })?;
+    pin_and_estimate(adapter, request, attachments).await.context(super::MediaInputRejection("Ask could not read this file. Check that the image or PDF is valid, or attach UTF-8 text."))
+}
+
+fn resolve_cli_inputs(
+    workspace: &str,
+    adapter: &str,
+    capabilities: &crate::ProviderCapabilities,
+    request: &ChatRequest,
+) -> Result<Vec<PreparedAttachment>> {
+    use super::contracts::{self, MediaInputRejection};
+    let config = super::default_attachment_pipeline_config();
+    let mut binary = Vec::new();
+    let mut text = Vec::new();
+    let mut total = 0;
+    for (mi, message) in request.messages.iter().enumerate() {
+        for (pi, part) in message.content_parts.iter().enumerate() {
+            let (kind, source) = match part {
+                MessageContentPart::Text { .. } => continue,
+                MessageContentPart::Image { image } => (InputContentType::Image, image),
+                MessageContentPart::File { file } => (InputContentType::File, file),
+                _ => return Err(MediaInputRejection("Ask CLI cannot accept audio or video. Choose an API model supporting this format.").into()),
+            };
+            ensure!(
+                message.role == crate::Role::User
+                    && match &source.source {
+                        AttachmentDataSource::Bytes { .. } => true,
+                        AttachmentDataSource::Path { .. } => source.artifact.as_ref().is_some_and(
+                            |a| a.workspace_id == workspace && !a.artifact_id.is_empty()
+                        ),
+                        _ => false,
+                    },
+                "Upload your attachment before sending it to Ask"
+            );
+            ensure!(
+                text.len() + binary.len() < config.max_attachments_per_request,
+                "Too many attachments for Ask"
+            );
+            let file = super::resolve_attachment(
+                adapter,
+                capabilities,
+                mi,
+                pi,
+                kind,
+                source,
+                &config,
+                total,
+            )?;
+            total += file.size_bytes;
+            match (adapter, kind, file.mime_type.as_str()) {
+                (_, InputContentType::File, mime) if mime.starts_with("text/") || matches!(mime, "application/json" | "application/xml") => text.push(file),
+                ("anthropic", InputContentType::File, "application/pdf")
+                | ("anthropic", InputContentType::Image, "image/gif")
+                | ("anthropic" | "openai", InputContentType::Image, "image/png" | "image/jpeg" | "image/webp") => binary.push(file),
+                _ => return Err(MediaInputRejection("Unsupported Ask CLI attachment format. Choose a model supporting this file or attach UTF-8 text.").into()),
+            }
+        }
+    }
+    if !binary.is_empty() {
+        let profile = crate::history::ProjectionProfile::ServiceDefault;
+        let mut messages = request.messages.clone();
+        // Plain files are serialized as text, not as a native file modality.
+        for file in &text {
+            messages[file.message_index].content_parts[file.part_index] =
+                MessageContentPart::text("");
+        }
+        let catalog = crate::catalog::model_catalog()?;
+        let model = super::admission::effective_model(adapter, &request.model, &catalog).context(
+            MediaInputRejection(
+                "Unknown media capabilities. Choose a model with documented attachment support.",
+            ),
+        )?;
+        contracts::validate_effective_model_inputs_for_profile(
+            adapter,
+            capabilities,
+            &messages,
+            Some(&model),
+            profile,
+        )?;
+        contracts::validate_prepared(adapter, &messages, &binary, profile)?;
+        for attachment in &binary {
+            contracts::validate_materialized_constraints(&model, attachment)?;
+        }
+        contracts::validate_model_media_limits(adapter, &model, &binary, profile)?;
+    }
+    binary.extend(text);
+    binary.sort_by_key(|file| (file.message_index, file.part_index));
+    Ok(binary)
+}
+
+async fn pin_and_estimate(
+    provider: &str,
+    mut request: ChatRequest,
+    attachments: Vec<PreparedAttachment>,
+) -> Result<PreparedInputBudget> {
     let admission = super::admission::current();
     let provider = provider.to_owned();
     // Header/document parsing and base64 encoding remain outside async workers
     // and outside every DB scope. The pipeline bounds both count and bytes.
     pioneer_observability::work::spawn_blocking(move || {
-        let mut media = Vec::with_capacity(prepared.attachments.len());
-        for attachment in prepared.attachments {
+        let mut media = Vec::with_capacity(attachments.len());
+        for attachment in attachments {
             let tokens = estimate(&provider, &request.model, &attachment)?;
             let bytes = attachment_bytes(&attachment)?;
             let part = request

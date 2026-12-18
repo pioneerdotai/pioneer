@@ -4088,6 +4088,7 @@ mod tests {
         let response = provider_list_transcription_models(
             &FakeTransport,
             ProviderListModelsParams {
+                purpose: Default::default(),
                 workspace_id: "ws_1".to_owned(),
                 provider: "local".to_owned(),
             },
@@ -4119,6 +4120,7 @@ mod tests {
                 provider_list_models(
                     &PanicTransport,
                     ProviderListModelsParams {
+                        purpose: Default::default(),
                         workspace_id: "ws_1".to_owned(),
                         provider: " ".to_owned(),
                     },
@@ -4133,6 +4135,7 @@ mod tests {
                 provider_list_embedding_models(
                     &PanicTransport,
                     ProviderListModelsParams {
+                        purpose: Default::default(),
                         workspace_id: "ws_1".to_owned(),
                         provider: " ".to_owned(),
                     },
@@ -4147,6 +4150,7 @@ mod tests {
                 provider_list_transcription_models(
                     &PanicTransport,
                     ProviderListModelsParams {
+                        purpose: Default::default(),
                         workspace_id: "ws_1".to_owned(),
                         provider: " ".to_owned(),
                     },

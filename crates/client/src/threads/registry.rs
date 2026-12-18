@@ -6456,6 +6456,7 @@ mod tests {
         block.block_id = format!("result-{ix}");
         block.sort_key = format!("{ix:05}:b");
         block.kind = TimelineBlockKind::AssistantMessage {
+            outputs: Vec::new(),
             html_publications: Vec::new(),
             item_id: format!("task-result-{ix}"),
             text: "child result".into(),
@@ -9086,6 +9087,7 @@ mod tests {
             page.blocks[index].kind = TimelineBlockKind::AssistantMessage {
                 item_id: page.blocks[index].block_id.clone(),
                 text: "Completed answer".into(),
+                outputs: Vec::new(),
                 html_publications: Vec::new(),
                 status: TurnWorkItemStatus::Completed,
                 markdown: None,
@@ -9234,6 +9236,7 @@ mod tests {
         page.blocks[0].kind = TimelineBlockKind::AssistantMessage {
             item_id: "answer".into(),
             text: "Finished".into(),
+            outputs: Vec::new(),
             html_publications: Vec::new(),
             status: TurnWorkItemStatus::Completed,
             markdown: None,
@@ -9309,6 +9312,7 @@ mod tests {
             block.kind = TimelineBlockKind::AssistantMessage {
                 item_id: block.block_id.clone(),
                 text: String::new(),
+                outputs: Vec::new(),
                 html_publications: Vec::new(),
                 status: TurnWorkItemStatus::Completed,
                 markdown: None,
@@ -9446,6 +9450,7 @@ mod tests {
         );
         let mut page = presentation_page(&[("answer", "")]);
         page.blocks[0].kind = TimelineBlockKind::AssistantMessage {
+            outputs: Vec::new(),
             html_publications: Vec::new(),
             item_id: "answer".into(),
             text: String::new(),

@@ -393,7 +393,16 @@ impl CrudStore {
                     event,
                     TurnEventPayload::TurnStarted(started)
                         if started.turn.id == response.turn_id
-                            && started.turn.mode == pioneer_protocol::ThreadMode::Agent
+                            && (started.turn.mode == pioneer_protocol::ThreadMode::Agent
+                                // Composer Ask children have a responding identity for delivery,
+                                // with no grant to use tools. Never accept a message or projection.
+                                || (started.turn.mode.is_tool_free()
+                                    && started.thread.origin_kind == pioneer_protocol::ThreadOriginKind::TaskRun
+                                    && started.work_owner == pioneer_protocol::TurnWorkOwner::Turn
+                                    && started.turn.work_owner == pioneer_protocol::TurnWorkOwner::Turn
+                                    && started.turn.status == pioneer_protocol::TurnStatus::InProgress
+                                    && started.turn.permission_profile.denies_all_actions()
+                                    && !started.input.is_empty()))
                 )
             });
             if !matching_start {

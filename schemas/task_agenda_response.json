@@ -2446,7 +2446,10 @@
           "type": "string",
           "enum": [
             "Message",
-            "Agent"
+            "Agent",
+            "Image",
+            "Video",
+            "Speech"
           ]
         },
         {
@@ -2833,6 +2836,22 @@
     },
     "UserInput": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "speechVoice"
+            },
+            "voice": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "voice"
+          ]
+        },
         {
           "type": "object",
           "properties": {

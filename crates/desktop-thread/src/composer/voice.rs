@@ -262,6 +262,7 @@ impl VoiceInputView {
         );
         self.desktop_voice_operation = Some(operation.clone());
         self.desktop_voice_request = Some(request.clone());
+        crate::audio_player::interrupt(cx);
         let start = self.audio.start_capture(request, cx);
         self.desktop_voice_prepare_task = Some(cx.spawn(async move |view, cx| {
             let result = start.await;

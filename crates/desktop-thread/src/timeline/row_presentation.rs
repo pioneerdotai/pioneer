@@ -99,6 +99,12 @@ impl RowPresentation {
         ));
         match row {
             TimelineRenderRow::Timeline(TimelineRow {
+                kind: TimelineRowKind::RunningTurn(_) | TimelineRowKind::TurnWorkToggle(_),
+                ..
+            }) if self.shows_generation_placeholder() => {
+                self.render_generation_placeholder(top_spacing, is_last_row, content_width, cx)
+            }
+            TimelineRenderRow::Timeline(TimelineRow {
                 author,
                 kind:
                     TimelineRowKind::UserMessage {
@@ -307,6 +313,7 @@ impl RowPresentation {
         let toggle_id = toggle_hasher.finish();
 
         let toggle = div()
+            .debug_selector(|| "turn-work-group-toggle".into())
             .id(("turn-work-group-toggle", toggle_id))
             .w_full()
             .flex()

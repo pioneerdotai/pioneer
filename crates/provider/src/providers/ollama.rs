@@ -261,6 +261,13 @@ fn apply_show_input(model: &mut ProviderModelInfo, response: OllamaShowResponse)
         // The existing /api/show read supplies this closed capability list.
         // /api/tags membership alone says nothing about the /api/chat route.
         model.capabilities.chat = Some(capabilities.iter().any(|v| v == "completion"));
+        // Ollama lists image generation separately from vision (image input).
+        if capabilities
+            .iter()
+            .any(|v| matches!(v.as_str(), "image" | "image_generation"))
+        {
+            model.capabilities.output_modalities = Some(vec!["image".into()]);
+        }
         let vision = capabilities.iter().any(|v| v == "vision");
         model.capabilities.vision = Some(vision);
         // This native Chat renderer accepts text and images; audio products

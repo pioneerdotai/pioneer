@@ -77,6 +77,16 @@ pub struct ModelProviderSelectionUpdate {
 
 impl ComposerModelSelection {
     pub fn from_thread(thread: &Thread) -> Option<Self> {
+        // A child created for a generation may still have its original
+        // operation model and no conversational selection of its own.
+        if thread.mode.model_purpose() != pioneer_protocol::ModelPurpose::Chat
+            && !thread
+                .turns
+                .iter()
+                .any(|turn| turn.mode.updates_conversation_model())
+        {
+            return None;
+        }
         let mut selection = composer_model_selection_from_parts_with_reasoning_effort(
             Some(thread.model_provider.as_str()),
             Some(thread.model.as_str()),
@@ -334,8 +344,15 @@ pub fn default_composer_turn_mode() -> ThreadMode {
     ThreadMode::Message
 }
 
-pub fn composer_turn_mode_options() -> [ThreadMode; 3] {
-    [ThreadMode::Message, ThreadMode::Agent, ThreadMode::Chat]
+pub fn composer_turn_mode_options() -> [ThreadMode; 6] {
+    [
+        ThreadMode::Message,
+        ThreadMode::Agent,
+        ThreadMode::Chat,
+        ThreadMode::Image,
+        ThreadMode::Video,
+        ThreadMode::Speech,
+    ]
 }
 
 pub fn set_composer_turn_mode(current: &mut ThreadMode, mode: ThreadMode) -> bool {
@@ -962,7 +979,14 @@ mod tests {
         assert_eq!(mode, ThreadMode::Agent);
         assert_eq!(
             composer_turn_mode_options(),
-            [ThreadMode::Message, ThreadMode::Agent, ThreadMode::Chat]
+            [
+                ThreadMode::Message,
+                ThreadMode::Agent,
+                ThreadMode::Chat,
+                ThreadMode::Image,
+                ThreadMode::Video,
+                ThreadMode::Speech
+            ]
         );
     }
 

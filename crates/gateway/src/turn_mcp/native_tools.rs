@@ -204,8 +204,8 @@ impl NativeToolFamily {
 
     fn legacy_definitions(self, name: &str) -> impl Iterator<Item = &'static ToolSpec> {
         static TASK_OPTIONS: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
-        static PRE_ACP_TASK_CREATE: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
-        static PRE_ACP_TASK_UPDATE: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
+        static TASK_CREATE_MODES: std::sync::OnceLock<[ToolSpec; 2]> = std::sync::OnceLock::new();
+        static TASK_UPDATE_MODES: std::sync::OnceLock<[ToolSpec; 2]> = std::sync::OnceLock::new();
         static TASK_CREATE: std::sync::OnceLock<[ToolSpec; 3]> = std::sync::OnceLock::new();
         static TASK_UPDATE: std::sync::OnceLock<[ToolSpec; 2]> = std::sync::OnceLock::new();
         static TASK_RESCHEDULE: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
@@ -218,23 +218,34 @@ impl NativeToolFamily {
                 .spec
                 .clone()
         };
-        // Task metadata includes TurnStartParams through composerWork. Its runtime
-        // enum is part of the schema fingerprint for every saved create/update.
-        let pre_acp = match (self, name) {
-            (Self::Tasks, "task_create") => Some(&PRE_ACP_TASK_CREATE),
-            (Self::Tasks, "task_update") => Some(&PRE_ACP_TASK_UPDATE),
+        // composerWork embeds TurnStartParams. Restore its schema in reverse
+        // release order so earlier bindings keep their original fingerprints.
+        let legacy_modes = match (self, name) {
+            (Self::Tasks, "task_create") => Some(&TASK_CREATE_MODES),
+            (Self::Tasks, "task_update") => Some(&TASK_UPDATE_MODES),
             _ => None,
         }
         .map(|slot| {
             slot.get_or_init(|| {
-                let mut spec = current_spec();
-                spec.parameters["$defs"]["CLIAgentRuntimeKind"]["enum"] =
+                let mut pre_media = current_spec();
+                // Chat has its own documented variant in the second branch.
+                pre_media.parameters["$defs"]["ThreadMode"]["oneOf"][0]["enum"] =
+                    serde_json::json!(["Message", "Agent"]);
+                // The same release added an input variant for the speech voice.
+                pre_media.parameters["$defs"]["UserInput"]["oneOf"]
+                    .as_array_mut()
+                    .expect("Task composer input variants")
+                    .retain(|variant| variant["properties"]["type"]["const"] != "speechVoice");
+                let mut pre_acp = pre_media.clone();
+                pre_acp.parameters["$defs"]["CLIAgentRuntimeKind"]["enum"] =
                     serde_json::json!(["codex", "claude", "opencode"]);
-                spec
+                [pre_media, pre_acp]
             })
         });
         let pre_subscription_spec = || {
-            let mut spec = pre_acp.cloned().unwrap_or_else(current_spec);
+            let mut spec = legacy_modes
+                .map(|[_, pre_acp]| pre_acp.clone())
+                .unwrap_or_else(current_spec);
             crate::task_tools::restore_pre_subscription_catalog(&mut spec);
             spec
         };
@@ -286,7 +297,10 @@ impl NativeToolFamily {
             ],
             _ => [None, None, None],
         };
-        definitions.into_iter().flatten().chain(pre_acp)
+        definitions
+            .into_iter()
+            .flatten()
+            .chain(legacy_modes.into_iter().flatten())
     }
 
     pub(crate) fn timeout_ms(self, name: &str) -> u64 {
@@ -555,6 +569,45 @@ mod tests {
     use super::*;
     use crate::turn_mcp::{McpSelectionReason, ResolvedMcpTurnProjection};
     use serde_json::json;
+
+    #[test]
+    fn task_bindings_from_before_media_modes_keep_the_acp_runtime() {
+        let family = NativeToolFamily::Tasks;
+        for name in ["task_create", "task_update"] {
+            let current = &family
+                .catalog()
+                .iter()
+                .find(|s| s.spec.name == name)
+                .unwrap()
+                .spec;
+            let mut previous = current.parameters.clone();
+            let modes = previous["$defs"]["ThreadMode"]["oneOf"][0]["enum"]
+                .as_array_mut()
+                .unwrap();
+            for added in ["Image", "Video", "Speech"] {
+                assert!(modes.iter().any(|mode| mode == added));
+                modes.retain(|mode| mode != added);
+            }
+            let inputs = previous["$defs"]["UserInput"]["oneOf"]
+                .as_array_mut()
+                .unwrap();
+            let voice = inputs
+                .iter()
+                .position(|variant| variant["properties"]["type"]["const"] == "speechVoice")
+                .expect("speech voice in the current schema");
+            inputs.remove(voice);
+            assert_eq!(
+                previous["$defs"]["CLIAgentRuntimeKind"]["enum"],
+                json!(["codex", "claude", "opencode", "acp"])
+            );
+            assert!(
+                family.legacy_definitions(name).any(|spec| {
+                    spec.parameters == previous && spec.description == current.description
+                }),
+                "missing pre-media binding for {name}"
+            );
+        }
+    }
 
     #[test]
     fn frozen_task_bindings_keep_their_original_identities() {

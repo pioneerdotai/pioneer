@@ -8,6 +8,8 @@ mod native_completion;
 pub use native_completion::StopError;
 use native_completion::{NativeRunCompletion, NativeTask};
 mod agent_loop;
+mod execution;
+pub use execution::{AssistantResponse, TurnOutputBytes, TurnOutputKey, TurnOutputStore};
 mod chat;
 pub mod compaction;
 mod hooks;
@@ -2759,7 +2761,18 @@ impl NativeRuntimeDependencyState {
     }
 }
 
+/// An isolated completion transport. Never inserted into the shared API registry.
+pub type AskCliProviderFactory = dyn Fn(
+        &str,
+        &str,
+        &pioneer_protocol::TurnSecurityBackendSnapshot,
+    ) -> anyhow::Result<Arc<dyn pioneer_provider::Provider>>
+    + Send
+    + Sync;
+
 pub(crate) struct NativeRuntimeDependencies {
+    output_store: std::sync::OnceLock<Arc<dyn TurnOutputStore>>,
+    ask_cli: std::sync::OnceLock<Arc<AskCliProviderFactory>>,
     state: RwLock<NativeRuntimeDependencyState>,
     tool_bundle_artifacts: Arc<AgentToolBundleArtifactStore>,
 }
@@ -2771,6 +2784,8 @@ impl NativeRuntimeDependencies {
         memory_provider: Option<Arc<dyn AgentMemoryProvider>>,
     ) -> Self {
         Self {
+            ask_cli: std::sync::OnceLock::new(),
+            output_store: std::sync::OnceLock::new(),
             state: RwLock::new(NativeRuntimeDependencyState {
                 context_controller: None,
                 generation: initial_native_runtime_generation(),
@@ -3181,6 +3196,28 @@ impl AgentManager {
             .await
             .context_controller
             .is_some()
+    }
+
+    pub fn bind_turn_output_store(&self, store: Arc<dyn TurnOutputStore>) {
+        let _ = self.runtime_dependencies.output_store.set(store);
+    }
+
+    pub fn bind_ask_cli(&self, factory: Arc<AskCliProviderFactory>) {
+        let _ = self.runtime_dependencies.ask_cli.set(factory);
+    }
+
+    pub fn ask_cli_provider(
+        &self,
+        workspace: &str,
+        provider: &str,
+        backend: &pioneer_protocol::TurnSecurityBackendSnapshot,
+    ) -> anyhow::Result<Arc<dyn pioneer_provider::Provider>> {
+        let factory = self
+            .runtime_dependencies
+            .ask_cli
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("Isolated Ask CLI service is unavailable"))?;
+        factory(workspace, provider, backend)
     }
 
     pub async fn set_context_controller(

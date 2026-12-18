@@ -171,6 +171,17 @@ impl CrudStore {
             .map_err(Into::into)
     }
 
+    pub async fn assistant_outputs(
+        &self,
+        workspace: &str,
+        keys: &[(String, String, String)],
+    ) -> Result<HashMap<(String, String, String), Vec<pioneer_protocol::ArtifactRef>>> {
+        artifact_repository::ArtifactRepository::new()
+            .assistant_outputs(&self.connection, workspace, keys)
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn html_publication_summaries(
         &self,
         workspace_id: &str,

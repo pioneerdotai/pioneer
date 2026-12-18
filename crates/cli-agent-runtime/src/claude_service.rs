@@ -38,6 +38,9 @@ pub struct ClaudeServiceCompletion {
     pub output_tokens: Option<u64>,
 }
 pub struct ClaudeService {
+    ask: bool,
+    structured_input: bool,
+    deltas: Option<tokio::sync::mpsc::Sender<String>>,
     config: ClaudeServiceConfig,
     attempt: Mutex<Option<Attempt>>,
 }
@@ -54,7 +57,23 @@ impl ClaudeService {
     pub fn new(config: ClaudeServiceConfig) -> Self {
         Self {
             config,
+            ask: false,
+            structured_input: false,
+            deltas: None,
             attempt: Mutex::new(None),
+        }
+    }
+    /// A fresh conversation-only invocation, with external tool configuration disabled.
+    pub fn for_ask(
+        config: ClaudeServiceConfig,
+        structured_input: bool,
+        deltas: Option<tokio::sync::mpsc::Sender<String>>,
+    ) -> Self {
+        Self {
+            ask: true,
+            structured_input,
+            deltas,
+            ..Self::new(config)
         }
     }
     pub async fn summarize(
@@ -118,7 +137,28 @@ impl ClaudeService {
                 "Claude service deadline exceeded"
             );
             let directory = tempfile::tempdir()?;
-            let config = process_config(&self.config, directory.path(), request)?;
+            let mut config = process_config(&self.config, directory.path(), request)?;
+            if self.ask {
+                // Even a non-streaming caller must validate the tool-free init frame.
+                let output_format = config
+                    .args
+                    .iter()
+                    .position(|arg| arg == "--output-format")
+                    .ok_or_else(|| anyhow::anyhow!("Missing Claude output format"))?;
+                config.args[output_format + 1] = "stream-json".into();
+                config.args.push("--include-partial-messages".into());
+                if self.structured_input {
+                    config
+                        .args
+                        .extend(["--input-format".into(), "stream-json".into()]);
+                }
+                config.args.extend([
+                    "--strict-mcp-config".into(),
+                    "--mcp-config".into(),
+                    r#"{"mcpServers":{}}"#.into(),
+                    "--setting-sources=".into(),
+                ]);
+            }
             let mut process = spawn_cli_agent_process(&config)?;
             let (stdout, mut stdin) = process.take_stdio()?;
             *owner = Some(Attempt {
@@ -130,6 +170,9 @@ impl ClaudeService {
                 stdin.shutdown().await
             };
             let read = async {
+                if self.ask {
+                    return read_ask_stream(stdout, cap, self.deltas.as_ref()).await;
+                }
                 let mut output = Vec::new();
                 stdout.take(cap as u64 + 1).read_to_end(&mut output).await?;
                 anyhow::ensure!(
@@ -172,6 +215,81 @@ impl ClaudeService {
         Ok(())
     }
 }
+// Keep only the two frames used for final model and usage verification.
+// Partial text is owned by the caller's stream and never repeated on completion.
+async fn read_ask_stream(
+    stdout: impl tokio::io::AsyncRead + Unpin,
+    cap: usize,
+    deltas: Option<&tokio::sync::mpsc::Sender<String>>,
+) -> Result<Vec<u8>> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut reader = BufReader::new(stdout.take(cap as u64 + 1));
+    let mut frames = Vec::new();
+    let mut line = Vec::new();
+    let mut total = 0;
+    loop {
+        line.clear();
+        let bytes = reader.read_until(b'\n', &mut line).await?;
+        if bytes == 0 {
+            break;
+        }
+        total += bytes;
+        ensure!(total <= cap, "Claude Ask output exceeds capacity");
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let frame: Value = serde_json::from_slice(&line)?;
+        match frame["type"].as_str() {
+            Some("system") if frame["subtype"] == "init" => {
+                ensure!(
+                    frames.is_empty()
+                        && frame["tools"].as_array().is_some_and(Vec::is_empty)
+                        && frame["mcp_servers"].as_array().is_none_or(Vec::is_empty),
+                    "Claude Ask requires a tool-free session"
+                );
+                frames.push(frame);
+            }
+            Some("stream_event") => {
+                ensure!(frames.len() == 1, "Claude Ask delta outside generation");
+                let event = &frame["event"];
+                ensure!(
+                    !matches!(
+                        event["content_block"]["type"].as_str(),
+                        Some("tool_use" | "server_tool_use")
+                    ),
+                    "Unexpected tool call in Ask"
+                );
+                if event["delta"]["type"] == "text_delta"
+                    && let Some(sender) = deltas
+                    && let Some(text) = event["delta"]["text"].as_str()
+                {
+                    sender
+                        .send(text.to_owned())
+                        .await
+                        .map_err(|_| anyhow::anyhow!("Ask cancelled"))?;
+                }
+            }
+            Some("assistant") => {
+                ensure!(
+                    !frame["message"]["content"]
+                        .as_array()
+                        .is_some_and(|blocks| blocks.iter().any(|block| matches!(
+                            block["type"].as_str(),
+                            Some("tool_use" | "server_tool_use")
+                        ))),
+                    "Unexpected tool call in Ask"
+                );
+            }
+            Some("result") => {
+                ensure!(frames.len() == 1, "Invalid Claude Ask result sequence");
+                frames.push(frame);
+            }
+            _ => {}
+        }
+    }
+    Ok(serde_json::to_vec(&frames)?)
+}
+
 fn process_config(
     config: &ClaudeServiceConfig,
     cwd: &Path,
@@ -379,6 +497,34 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::{collections::HashSet, os::unix::fs::PermissionsExt, sync::Arc};
+    #[tokio::test]
+    async fn ask_validates_the_session_before_forwarding_text() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+        let delta =
+            json!({"type":"stream_event", "event":{"delta":{"type":"text_delta","text":"hello"}}});
+        for tools in [json!(["Read"]), json!([])] {
+            let init = json!({"type":"system", "subtype":"init", "tools":tools, "mcp_servers":[]});
+            let result = json!({"type":"result","result":"hello"});
+            let stream = format!(
+                "{init}
+{delta}
+{result}
+"
+            );
+            let parsed = read_ask_stream(stream.as_bytes(), 4096, Some(&sender)).await;
+            if tools == json!([]) {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&parsed.unwrap()).unwrap(),
+                    json!([init, result])
+                );
+                assert_eq!(receiver.try_recv().unwrap(), "hello");
+            } else {
+                assert!(parsed.is_err());
+            }
+            assert!(receiver.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn process_exit_boundary_keeps_terminal_metrics_and_typed_failure_without_secrets() {
         for count in [Some(12_u64), Some(0), None] {

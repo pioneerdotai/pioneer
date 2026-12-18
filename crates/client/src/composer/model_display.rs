@@ -27,11 +27,17 @@ pub struct ComposerModelDisplayPublication {
     pub reasoning_effort: Option<String>,
     pub request: ComposerModelDisplayRequestState,
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speech_voices: Vec<String>,
+    // Keep the selected operation contract locally for pre-upload checks.
+    #[serde(skip)]
+    pub(super) image_inputs: Option<pioneer_protocol::ProviderModelCapabilities>,
     pub reasoning_effort_label: Option<String>,
 }
 
 #[derive(Clone)]
 struct ModelRequest {
+    purpose: pioneer_protocol::ModelPurpose,
     selected_acp_model: Option<String>,
     retry: bool,
     publication: ComposerModelDisplayPublication,
@@ -67,6 +73,68 @@ impl Drop for ComposerModelDisplayController {
 }
 
 impl ClientCore {
+    pub(super) fn apply_picker_model_display(
+        &self,
+        draft: &mut ComposerPublication,
+        picker: &super::model_picker::ComposerModelPickerPublication,
+        workspace: &str,
+    ) {
+        let domain = draft.domain();
+        let key = presentation::provider_model_display_key(
+            Some(workspace),
+            domain.selected_provider.as_deref(),
+            domain.selected_model.as_deref(),
+        );
+        // Runtime catalogs have their own freshness and ACP effort checks.
+        // Only reuse an API row from the completed request for this selection.
+        let selected = key.as_ref().and_then(|key| {
+            if !crate::providers::list::is_api_provider_key(&key.provider)
+                || picker.purpose != domain.selected_mode.model_purpose()
+                || picker.models_request.state != super::catalog::ComposerCatalogRequestState::Ready
+                || picker.selector.selected_provider() != Some(key.provider.as_str())
+                || picker.selector.selected_model() != Some(key.model.as_str())
+            {
+                return None;
+            }
+            picker
+                .selector
+                .models()
+                .iter()
+                .find(|row| row.provider == key.provider && row.id == key.model)
+        });
+        let display = if let (Some(key), Some(row)) = (&key, selected) {
+            Some(ComposerModelDisplayPublication {
+                identity: picker.identity.clone(),
+                key: key.clone(),
+                reasoning_effort: domain.selected_reasoning_effort.clone(),
+                request: ComposerModelDisplayRequestState::Ready,
+                label: Some(presentation::model_selector_model_display_name(row)),
+                speech_voices: row.capabilities.speech_voices.clone(),
+                image_inputs: matches!(
+                    picker.purpose,
+                    pioneer_protocol::ModelPurpose::Image | pioneer_protocol::ModelPurpose::Video
+                )
+                .then(|| row.capabilities.clone()),
+                reasoning_effort_label: picker
+                    .reasoning_rows()
+                    .into_iter()
+                    .find(|row| row.selected)
+                    .map(|row| row.label),
+            })
+        } else {
+            if draft.model_display.as_ref().map(|display| &display.key) == key.as_ref() {
+                return;
+            }
+            None
+        };
+        self.composer_models
+            .lock()
+            .expect("composer models poisoned")
+            .in_flight
+            .remove(draft.thread_id());
+        draft.model_display = display;
+    }
+
     pub(super) fn observe_composer_model_display(
         &self,
         thread_id: &str,
@@ -146,6 +214,8 @@ impl ClientCore {
             reasoning_effort: effort,
             request: ComposerModelDisplayRequestState::Loading,
             label: None,
+            speech_voices: vec![],
+            image_inputs: None,
             reasoning_effort_label: None,
         };
         let selected_acp_model = crate::providers::list::runtime_id_from_cli_runtime_provider_key(
@@ -166,6 +236,7 @@ impl ClientCore {
                 .map(|_| publication.key.model.clone()),
         );
         let request = ModelRequest {
+            purpose: current.domain().selected_mode.model_purpose(),
             selected_acp_model,
             retry: retry.is_some(),
             publication: publication.clone(),
@@ -241,6 +312,7 @@ impl ClientCore {
             )
             && store.drafts.get(&id.thread_id).is_some_and(|p| {
                 p.draft_id() == id.draft_id
+                    && p.domain().selected_mode.model_purpose() == request.purpose
                     && p.domain().selected_provider.as_deref()
                         == Some(request.publication.key.provider.as_str())
                     && p.domain().selected_model.as_deref()
@@ -277,6 +349,7 @@ impl ClientCore {
             .get(&id.thread_id)
             .filter(|p| {
                 p.draft_id() == id.draft_id
+                    && p.domain().selected_mode.model_purpose() == request.purpose
                     && p.domain().selected_provider.as_deref()
                         == Some(request.publication.key.provider.as_str())
                     && p.domain().selected_model.as_deref()
@@ -304,6 +377,21 @@ impl ClientCore {
                     &response,
                 )
                 .label;
+                if request.purpose.is_media() {
+                    let selected = response
+                        .models
+                        .iter()
+                        .find(|model| {
+                            model.provider == display.key.provider && model.id == display.key.model
+                        })
+                        .map(|model| model.capabilities.clone());
+                    if request.purpose == pioneer_protocol::ModelPurpose::Speech {
+                        display.speech_voices =
+                            selected.map(|caps| caps.speech_voices).unwrap_or_default();
+                    } else {
+                        display.image_inputs = selected;
+                    }
+                }
                 display.reasoning_effort_label = response
                     .models
                     .iter()
@@ -458,7 +546,7 @@ impl ClientCore {
                                 crate::providers::store::ProviderCollectionKey::models(
                                     key.workspace_id.clone(),
                                     key.provider.clone(),
-                                    crate::providers::store::ProviderModelKind::Chat,
+                                    request.purpose,
                                 ),
                                 request.retry,
                             );
