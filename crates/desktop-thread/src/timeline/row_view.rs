@@ -1649,7 +1649,7 @@ mod tests {
     }
 
     fn publish_turn_work(
-        client: &ClientCore,
+        client: &Arc<ClientCore>,
         mode: &str,
         presentation: &str,
         state: &str,
@@ -1678,12 +1678,20 @@ mod tests {
                     "text":if state == "running" { "" } else { "Done" }, "status":state}
             }));
         }
-        client.apply_thread_timeline_page(
+        assert!(client.apply_thread_timeline_page(
             serde_json::from_value(serde_json::json!({
                 "workspaceId":"workspace","threadId":"a","projectionVersion":revision,"blocks":blocks,
                 "page":{"hasMoreBefore":false,"hasMoreAfter":false}
             })).unwrap(),
             TopLevelPageMergeMode::Reset,
+        ));
+        // This test client has no presentation worker. A subscription materializes
+        // the new revision synchronously before the binding router delivers it.
+        let _flush = client.subscribe(
+            ClientScope::Timeline {
+                thread_id: "a".into(),
+            },
+            std::num::NonZeroUsize::new(8).unwrap(),
         );
     }
 
@@ -1718,7 +1726,6 @@ mod tests {
             let scope = ClientScope::Timeline {
                 thread_id: "a".into(),
             };
-            let _flush = client.subscribe(scope.clone(), std::num::NonZeroUsize::new(8).unwrap());
             let snapshot = client
                 .snapshot(&scope)
                 .unwrap()
