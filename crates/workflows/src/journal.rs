@@ -3,7 +3,10 @@
 use super::*;
 use anyhow::{Context, ensure};
 
-fn page_size(args: &Value) -> usize {
+pub(super) fn page_size(args: &Value) -> usize {
+    if args["mode"] == "stream" {
+        return args["pageSize"].as_u64().unwrap_or(32).min(64) as usize;
+    }
     args["pageSize"]
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
@@ -90,7 +93,9 @@ impl WorkflowService {
             }
         }
         while through < end
-            && !(gap && (args["mode"] == "events" || args.get("pageSize").is_some()))
+            && !(gap
+                && (matches!(args["mode"].as_str(), Some("events" | "stream"))
+                    || args.get("pageSize").is_some()))
         {
             let rows = self
                 .store
@@ -117,7 +122,9 @@ impl WorkflowService {
             // The view already contains the consistent replacement snapshot.
             // Never invite a reader to apply a partial delta to stale state.
             through = row.version;
-            if args["mode"] == "events" || args.get("pageSize").is_some() {
+            if matches!(args["mode"].as_str(), Some("events" | "stream"))
+                || args.get("pageSize").is_some()
+            {
                 events.clear();
             }
         }

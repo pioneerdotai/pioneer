@@ -647,7 +647,20 @@ mod tests {
             (
                 "workflows",
                 "kcprPhkEf6KnCKygNQGBS",
-                &["tool-schemas.md", "troubleshooting.md"][..],
+                &[
+                    "checkpoints.md",
+                    "control-flow.md",
+                    "history.md",
+                    "iteration.md",
+                    "launch.md",
+                    "observation.md",
+                    "questions-and-approvals.md",
+                    "run-data.md",
+                    "tool-schemas.md",
+                    "tools-and-code.md",
+                    "triggers.md",
+                    "troubleshooting.md",
+                ][..],
             ),
             ("secrets", "S3crEtS5qFk4Vr1Lh8ozN", &["requests.md"][..]),
         ] {

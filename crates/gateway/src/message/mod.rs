@@ -651,6 +651,7 @@ pub struct MessageProcessor {
     execution_leases: Arc<crate::authorization::ExecutionLeaseRegistry>,
     observation_governor: Arc<crate::authorization::ObservationAdmissionGovernor>,
     turn_execution_owner_id: Arc<str>,
+    pub(crate) workflow_stream: Arc<pioneer_workflows::LiveStream>,
     foreground_starts: Arc<turn_handlers::foreground_start::ForegroundStartOwners>,
     pending_delivery_order: Arc<crate::thread::replay::PendingDeliveryOrder>,
     #[cfg(test)]
@@ -1349,6 +1350,7 @@ impl MessageProcessor {
             execution_leases,
             observation_governor,
             turn_execution_owner_id,
+            workflow_stream: Arc::new(Default::default()),
             foreground_starts: Arc::new(Default::default()),
             pending_delivery_order: Arc::default(),
             #[cfg(test)]
@@ -5977,6 +5979,7 @@ impl MessageProcessor {
             execution_leases,
             observation_governor,
             turn_execution_owner_id,
+            workflow_stream: Arc::new(Default::default()),
             foreground_starts: Arc::new(Default::default()),
             pending_delivery_order: Arc::default(),
             #[cfg(test)]

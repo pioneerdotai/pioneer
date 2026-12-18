@@ -122,6 +122,7 @@ fn reject_future_steps_recursive_interpolation_and_duplicate_keys() {
 
 #[derive(Default)]
 struct Fake {
+    stream: Arc<LiveStream>,
     decisions: Mutex<Vec<Value>>,
     code_enabled: bool,
     sandbox: Option<Arc<TestSandbox>>,
@@ -146,6 +147,9 @@ struct Fake {
 }
 #[async_trait]
 impl Host for Fake {
+    fn live_stream(&self) -> Option<Arc<LiveStream>> {
+        Some(self.stream.clone())
+    }
     async fn decision_profile(
         &self,
         _: &Origin,
@@ -2714,6 +2718,8 @@ async fn fork_reuses_two_steps_without_mutating_the_source_or_copying_results() 
     let source = service::load(&h.store, &scope, &id, "run").await.unwrap();
     assert_eq!(source.version, original.version);
     assert_eq!(source.body, original.body);
+    let blocked=h.command("workflow_update",&json!({"workflowId":prior["workflowId"],"expectedRevision":2,"requestId":"delete-linked","deleteRunId":id})).await.unwrap_err();
+    assert_eq!(blocked.to_string(), "history_in_use");
 }
 
 #[pioneer_postgres_test::postgres_test]
@@ -4886,5 +4892,135 @@ async fn nested_guard_preserves_the_cause_in_the_parent_and_its_history() {
             .unwrap()
             .iter()
             .any(|event| event["status"] == "tripwire" && event["tripwire"] == done["tripwire"])
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn run_history_filters_before_pagination_and_cleanup_is_replay_safe() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let doc = json!({"id":"history","inputSchema":true,"outputSchema":true,"graph":[{"id":"pass","type":"mapping","source":{"inputData":true,"path":""}}]});
+    let first=h.command("workflow_create",&json!({"formatVersion":1,"requestId":"first","definition":doc,"start":{"inputData":false,"resourceId":"tag"}})).await.unwrap();
+    let wf = &first["workflowId"];
+    let id = first["runId"].as_str().unwrap();
+    let delete =
+        json!({"workflowId":wf,"expectedRevision":1,"requestId":"delete","deleteRunId":id});
+    assert_eq!(
+        h.command("workflow_update", &delete)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "history_not_ready"
+    );
+    let done = drive_until_parked(&h, id).await;
+    assert!(done["steps"][0]["durationMs"].is_u64());
+    let detail = h
+        .command(
+            "workflow_run_result",
+            &json!({"runId":id,"stepPath":"pass","includeInput":true,"includeUsage":true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail["inputData"], false);
+    assert_eq!(detail["result"], false);
+    assert!(detail["usage"]["totalTokens"].is_null());
+    for i in 0..14 {
+        let r=h.command("workflow_run",&json!({"workflowId":wf,"revision":1,"inputData":i,"resourceId":if i==13{"tag"}else{"other"},"requestId":format!("extra{i}")})).await.unwrap();
+        if i == 13 {
+            drive_until_parked(&h, r["runId"].as_str().unwrap()).await;
+        }
+    }
+    let stats = h
+        .command(
+            "workflow_list",
+            &json!({"view":"stats","resourceId":"tag","fromDate":first["createdAt"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stats["total"], 2);
+    assert_eq!(stats["byStatus"]["succeeded"], 2);
+    let mut args = json!({"workflowId":wf,"pageSize":1,"resourceId":"tag","status":"succeeded","fields":["status"]});
+    let a = h.command("workflow_list", &args).await.unwrap();
+    assert!(a["items"][0].get("title").is_none());
+    args["cursor"] = a["nextCursor"].clone();
+    let b = h.command("workflow_list", &args).await.unwrap();
+    assert_eq!(b["items"][0]["runId"], id);
+    assert!(b["nextCursor"].is_null());
+    let deleted = h.command("workflow_update", &delete).await.unwrap();
+    assert_eq!(deleted["deletedRunIds"], json!([id]));
+    assert_eq!(
+        h.command("workflow_update", &delete).await.unwrap(),
+        deleted
+    );
+    assert!(
+        h.command("workflow_run_get", &json!({"runId":id}))
+            .await
+            .is_err()
+    );
+    let sweep=h.command("workflow_update",&json!({"workflowId":wf,"expectedRevision":1,"requestId":"sweep","pruneBefore":execution::now_ms()+1})).await.unwrap();
+    assert_eq!(sweep["deletedRunIds"].as_array().unwrap().len(), 1);
+    let stats = h
+        .command("workflow_list", &json!({"view":"stats","workflowId":wf}))
+        .await
+        .unwrap();
+    assert_eq!(stats["total"], 13);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn live_parts_reconnect_without_advancing_checkpoints_or_bypassing_permissions() {
+    let (h, host, id) = setup_run(chain(1), json!("start"), &[]).await;
+    let done = drive_until_parked(&h, &id).await;
+    let stream = &host.stream;
+    stream.emit(&id, "s1", 1, 1, json!({"progress":1}));
+    stream.emit(&id, "s1", 1, 1, json!({"progress":2}));
+    let mut args = json!({"runId":id,"afterSequence":done["sequence"],"mode":"stream","pageSize":1,"timeoutMs":0});
+    let a = h.command("workflow_run_wait", &args).await.unwrap();
+    assert_eq!(a["parts"][0]["data"]["value"]["progress"], 1);
+    assert_eq!(a["moreParts"], true);
+    assert_eq!(a["sequence"], done["sequence"]);
+    args["streamCursor"] = a["streamCursor"].clone();
+    let b = h.command("workflow_run_wait", &args).await.unwrap();
+    assert_eq!(b["parts"][0]["data"]["value"]["progress"], 2);
+    assert_eq!(b["moreParts"], false);
+    assert!(b.get("result").is_some());
+    let mut denied = client(
+        &h.store,
+        Fake {
+            hide_tasks: true,
+            stream: host.stream.clone(),
+            ..Default::default()
+        },
+    );
+    denied.origin = h.origin.clone();
+    assert_eq!(
+        denied
+            .command("workflow_run_wait", &args)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "access_denied"
+    );
+    for i in 0..130 {
+        stream.emit(&id, "s1", 1, 1, json!(i));
+    }
+    let lost = h.command("workflow_run_wait", &args).await.unwrap();
+    assert_eq!(lost["streamResetRequired"], true);
+    assert_eq!(lost["throughSequence"], done["sequence"]);
+    assert!(lost["events"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn reject_ambiguous_history_edits_and_invalid_observation_windows() {
+    for bad in [
+        json!({"view":"stats","cursor":"x"}),
+        json!({"pageSize":101}),
+        json!({"fromDate":2,"toDate":1}),
+        json!({"resourceId":" "}),
+    ] {
+        assert!(contract::validate("workflow_list", &bad).is_err());
+    }
+    assert!(contract::validate("workflow_update",&json!({"requestId":"x","workflowId":"w","expectedRevision":1,"archived":true,"deleteRunId":"r"})).is_err());
+    assert!(
+        contract::validate("workflow_run_wait", &json!({"runId":"r","mode":"stream"})).is_err()
     );
 }

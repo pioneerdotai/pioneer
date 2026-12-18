@@ -65,6 +65,8 @@ pub(super) fn uses_tools(nodes: &Value) -> bool {
 pub(super) const UNAVAILABLE: &str = "Workflow code requires a supported MicroSandbox host. On Mac, use Apple silicon and macOS 26 or later. Intel Macs are unsupported.";
 
 pub struct CodeInvocation {
+    pub run_id: String,
+    pub step: String,
     pub iteration: u64,
     pub attempt_no: u64,
     pub scope: Scope,
@@ -390,6 +392,8 @@ impl Jobs {
                 let data = ctx
                     .host
                     .execute_code(CodeInvocation {
+                        run_id: ctx.run_id,
+                        step: ctx.step,
                         iteration,
                         attempt_no: ctx.attempt_no,
                         scope: ctx.scope,

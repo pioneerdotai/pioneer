@@ -2,6 +2,7 @@
 //! without changing the run, the worker or another observer.
 use super::*;
 use crate::contract::InvalidArguments;
+use anyhow::Context;
 use pioneer_crud::{TASK_RUN_HEARTBEAT_SIGNAL, WORKFLOW_SIGNAL};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -17,7 +18,10 @@ struct Wait {
 
 impl Wait {
     fn from_args(args: &Value) -> Result<Self> {
-        let after = if args["mode"] == "progress" || args["mode"] == "events" {
+        let after = if matches!(
+            args["mode"].as_str(),
+            Some("progress" | "events" | "stream")
+        ) {
             Some(args["afterSequence"].as_i64().ok_or_else(|| {
                 InvalidArguments("progress and events require afterSequence".into())
             })?)
@@ -49,6 +53,11 @@ impl WorkflowService {
         activity: Option<&(dyn Fn() + Sync)>,
     ) -> Result<(Run, Record, Value)> {
         let wait = Wait::from_args(args)?;
+        let stream = if args["mode"] == "stream" {
+            Some(self.host.live_stream().context("stream_unavailable")?)
+        } else {
+            None
+        };
         let db = self.store.database_connection();
         let mut changes = db.work_signal(WORKFLOW_SIGNAL).subscribe();
         let mut heartbeats = db.work_signal(TASK_RUN_HEARTBEAT_SIGNAL).subscribe();
@@ -69,7 +78,17 @@ impl WorkflowService {
         loop {
             let row = service::load(&self.store, scope, id, "run").await?;
             let run: Run = serde_json::from_str(&row.body)?;
-            let pending = if args["mode"] == "events" {
+            let mut live = Value::Null;
+            let mut changes_live = stream
+                .as_ref()
+                .map(|s| s.page(id, &run, args, &mut live))
+                .transpose()?;
+            let pending = if stream.is_some() {
+                !run.status.terminal()
+                    && wait.after == Some(row.version)
+                    && live["streamResetRequired"] != true
+                    && live["parts"].as_array().is_some_and(Vec::is_empty)
+            } else if args["mode"] == "events" {
                 // A connected observer can stay attached through user input
                 // or an operator pause. A future cursor requests a reset.
                 !run.status.terminal() && wait.after == Some(row.version)
@@ -78,6 +97,9 @@ impl WorkflowService {
             };
             if !pending || expired || wait.deadline.is_some_and(|end| Instant::now() >= end) {
                 let mut view = run.view(&row);
+                if let Value::Object(fields) = live {
+                    view.as_object_mut().unwrap().extend(fields);
+                }
                 view["waitTimedOut"] = json!(pending);
                 return Ok((run, row, view));
             }
@@ -109,6 +131,9 @@ impl WorkflowService {
                         // Give a concurrently committed result priority over timeout.
                         expired = true;
                         changes.begin_pass(&db).await?;
+                        break;
+                    }
+                    _ = async { if let Some(rx)=changes_live.as_mut(){let _=rx.changed().await;} }, if changes_live.is_some() => {
                         break;
                     }
                     _ = changes.changed() => {

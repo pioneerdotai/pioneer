@@ -89,7 +89,7 @@ impl Run {
             .map(|p| &p.feedback)
     }
 
-    pub(super) fn result_bindings<'a>(
+    pub(super) fn local_bindings<'a>(
         &'a self,
         id: &str,
     ) -> impl Iterator<Item = &'a Binding> + use<'a> {
@@ -98,6 +98,12 @@ impl Run {
             .into_iter()
             .flat_map(|p| p.previous.iter().map(|t| &t.binding))
             .chain(self.bindings.get(id))
+    }
+    pub(super) fn result_bindings<'a>(
+        &'a self,
+        id: &str,
+    ) -> impl Iterator<Item = &'a Binding> + use<'a> {
+        self.local_bindings(id)
             .chain(self.batch.dependencies.get(id).into_iter().flatten())
     }
 

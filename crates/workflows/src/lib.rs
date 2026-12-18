@@ -11,7 +11,12 @@ pub use context::DecisionCall;
 mod execution;
 mod fork;
 mod graph;
+mod history;
 mod journal;
+mod usage;
+pub use usage::UsageScope;
+mod stream;
+pub use stream::LiveStream;
 mod predicate;
 mod program;
 mod repeat;
@@ -60,6 +65,12 @@ pub struct Binding {
 /// or credentials. It is private to the run and never serialized to a tool.
 #[async_trait]
 pub trait Host: Send + Sync {
+    async fn workflow_usage(&self, _scope: &Scope, _query: UsageScope) -> Result<Value> {
+        Ok(json!({"coverage":"missing","totalTokens":null,"costs":[]}))
+    }
+    fn live_stream(&self) -> Option<std::sync::Arc<LiveStream>> {
+        None
+    }
     async fn check_trigger(
         &self,
         _scope: &Scope,
@@ -264,6 +275,10 @@ struct Branch {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Run {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resource_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    step_inputs: BTreeMap<String, execution::SavedInput>,
     #[serde(default)]
     per_step: bool,
     #[serde(default)]
@@ -492,7 +507,7 @@ impl Run {
             })
             .count();
         let stop_reason = self.stop_reason();
-        let mut view = json!({"kind":"run","runId":row.id,"checkpointId":self.outputs.len(),"workflowId":row.workflow_id,"revision":self.revision,
+        let mut view = json!({"kind":"run","runId":row.id,"createdAt":history::created_at(&row.id),"resourceId":self.resource_id,"checkpointId":self.outputs.len(),"workflowId":row.workflow_id,"revision":self.revision,
                "title":self.title,"status":self.status,"sequence":row.version,
                "stepId":if self.status.terminal(){None}else{self.current()},
                "errorStepPath":self.failure_path(),
@@ -882,6 +897,8 @@ impl Plan {
             authority,
             programs: Default::default(),
             decisions: Default::default(),
+            resource_id: None,
+            step_inputs: Default::default(),
             diagnostics: Default::default(),
             loops: self
                 .leaves()

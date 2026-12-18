@@ -166,7 +166,7 @@ impl CrudStore {
             .filter(|(row, _)| {
                 matches!(
                     row.kind.as_str(),
-                    "run" | "workflow" | "trigger" | "outcome"
+                    "run" | "workflow" | "trigger" | "outcome" | "purge"
                 )
             })
             .map(|(row, _)| row.id.clone())

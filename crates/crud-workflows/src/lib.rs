@@ -215,6 +215,60 @@ impl Repository<'_> {
             }
         }
         for (mut row, expected) in writes {
+            // The same capsule lock serializes fork admission and cleanup.
+            // A source that vanished since fork preflight must not be linked.
+            if row.kind == "link"
+                && Entity::find_by_id(&row.workflow_id)
+                    .filter(scope.filter())
+                    .filter(Column::Kind.eq("run"))
+                    .select_only()
+                    .column(Column::Id)
+                    .into_tuple::<String>()
+                    .one(tx)
+                    .await?
+                    .is_none()
+            {
+                return Ok(false);
+            }
+            if row.kind == "purge" {
+                ensure!(expected == Some(row.version), "invalid history version");
+                let linked = Entity::find()
+                    .filter(scope.filter())
+                    .filter(Column::Kind.eq("link"))
+                    .filter(Column::WorkflowId.eq(&row.id))
+                    .select_only()
+                    .column(Column::Id)
+                    .into_tuple::<String>()
+                    .one(tx)
+                    .await?;
+                ensure!(linked.is_none(), "history_in_use");
+                let removed = Entity::delete_many()
+                    .filter(scope.filter())
+                    .filter(Column::Id.eq(&row.id))
+                    .filter(Column::WorkflowId.eq(&row.workflow_id))
+                    .filter(Column::Kind.eq("run"))
+                    .filter(Column::Version.eq(row.version))
+                    .filter(Column::Active.eq(false))
+                    .filter(Column::PendingCard.eq(false))
+                    .exec(tx)
+                    .await?;
+                if removed.rows_affected != 1 {
+                    return Ok(false);
+                }
+                Entity::delete_many()
+                    .filter(scope.filter())
+                    .filter(Column::Kind.eq("event"))
+                    .filter(Column::WorkflowId.eq(&row.id))
+                    .exec(tx)
+                    .await?;
+                Entity::delete_many()
+                    .filter(scope.filter())
+                    .filter(Column::Kind.eq("link"))
+                    .filter(Column::Id.eq(format!("link_{}", row.id)))
+                    .exec(tx)
+                    .await?;
+                continue;
+            }
             if row.kind == "outcome" {
                 // Serialize the per-source event sequence under the capsule
                 // lock above. Completion order can differ from run ID order.

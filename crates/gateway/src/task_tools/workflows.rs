@@ -224,6 +224,16 @@ impl Adapter {
 
 #[async_trait]
 impl Host for Adapter {
+    fn live_stream(&self) -> Option<Arc<pioneer_workflows::LiveStream>> {
+        Some(self.processor.upgrade()?.workflow_stream.clone())
+    }
+    async fn workflow_usage(
+        &self,
+        scope: &WorkflowScope,
+        query: pioneer_workflows::UsageScope,
+    ) -> anyhow::Result<JsonValue> {
+        self.foreground()?.workflow_usage(scope, query).await
+    }
     async fn decision_models(&self, origin: &Origin, provider: &str) -> anyhow::Result<JsonValue> {
         let ctx = self.context(origin)?;
         let p = self.foreground()?;

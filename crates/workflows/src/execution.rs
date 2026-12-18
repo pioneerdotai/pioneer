@@ -3,6 +3,46 @@
 use super::*;
 use pioneer_protocol::TaskRunStatus;
 
+// Refer to immutable checkpoints instead of copying results into every
+// snapshot a second time. Only transient mappings/feedback need their own value.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) enum SavedInput {
+    Initial,
+    Output(usize),
+    Local(Value),
+}
+impl Run {
+    pub(super) fn remember_input(&mut self, step: &graph::Step, mapping_for: Option<&str>) {
+        let value = if let Some(id) = mapping_for {
+            self.feedback(id)
+                .or_else(|| self.override_for(&step.id, "inputData"))
+                .or_else(|| self.block_input())
+                .or_else(|| self.outputs.last())
+                .unwrap_or(&self.input)
+        } else {
+            self.step_argument(step)
+        };
+        let saved = if std::ptr::eq(value, &self.input) {
+            SavedInput::Initial
+        } else if self
+            .outputs
+            .last()
+            .is_some_and(|output| std::ptr::eq(output, value))
+        {
+            SavedInput::Output(self.outputs.len() - 1)
+        } else {
+            SavedInput::Local(value.clone())
+        };
+        self.step_inputs.insert(step.id.clone(), saved);
+    }
+    pub(super) fn saved_input(&self, id: &str) -> Option<&Value> {
+        match self.step_inputs.get(id)? {
+            SavedInput::Initial => Some(&self.input),
+            SavedInput::Output(i) => self.outputs.get(*i),
+            SavedInput::Local(value) => Some(value),
+        }
+    }
+}
 pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -393,6 +433,15 @@ impl Run {
                     item["bindingRestricted"] = json!(true);
                 }
             }
+            item["durationMs"] = json!(
+                item["finishedAt"]
+                    .as_u64()
+                    .zip(item["startedAt"].as_u64())
+                    .map(|(end, start)| end.saturating_sub(start))
+            );
+            item["inputAvailable"] = json!(self.step_inputs.contains_key(id));
+            item["outputAvailable"] =
+                json!(self.result(id).is_ok_and(|v| v.is_some()) && !self.skipped(id));
             steps.push(item);
         }
         (steps, more)

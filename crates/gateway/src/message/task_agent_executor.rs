@@ -2102,6 +2102,19 @@ impl TaskAgentExecutor {
         let task = &task_response.task;
         let now = now_timestamp_secs();
         let task_run_turn = initial_task_run_turn_from_execution(task, run, &execution, now);
+        if processor
+            .workflow_stream
+            .register(
+                &processor.crud_store,
+                &parent.root_thread_id,
+                task,
+                &task_run_turn,
+            )
+            .await
+            .is_err()
+        {
+            tracing::warn!("workflow live stream registration unavailable");
+        }
         let binding =
             task_run_primary_binding_from_turn(task, run, &execution, &task_run_turn, now);
         let mut child_runtime = TaskRunChildRuntime {

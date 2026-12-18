@@ -489,6 +489,11 @@ impl Worker {
         }
         run.start_step(&stage.id);
         run.capture(stage, &*self.host);
+        if matches!(&stage.op, Op::Map(_) | Op::Parallel(_))
+            && !run.step_inputs.contains_key(&stage.id)
+        {
+            run.remember_input(stage, None);
+        }
         if let Op::Map(map) = &stage.op {
             match run.mapped(stage, map) {
                 Ok(v) => complete(run, plan, v),
@@ -991,6 +996,7 @@ impl Worker {
                 anyhow::bail!("expected local mapping")
             };
             run.start_step(&local.id);
+            run.remember_input(local, Some(&step.id));
             run.status = Status::Running;
             match run.mapped_for(local, mapping, &step.id) {
                 Ok(value) => {
@@ -1002,6 +1008,7 @@ impl Worker {
             self.save_tick(scope, row, run).await?;
             return Ok(());
         }
+        run.remember_input(step, None);
         let id = &step.id;
         // An absolute deadline is part of the same CAS as starting the step.
         // No lease, task or VM is held during a sleep. A resumed invocation

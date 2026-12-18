@@ -111,6 +111,17 @@ impl MessageProcessor {
                         call.iteration,
                         call.attempt_no,
                         cancel,
+                        |value| {
+                            if call.secrets.is_empty() {
+                                self.workflow_stream.emit(
+                                    &call.run_id,
+                                    &call.step,
+                                    call.iteration,
+                                    call.attempt_no,
+                                    value,
+                                );
+                            }
+                        },
                     )
                     .await
                     .map_err(|error| match error.to_string().as_str() {
@@ -272,7 +283,8 @@ mod tests {
                 });
             }
             let payload = serde_json::to_vec(&json!({"input":41,"source":source,"urls":{}}))?;
-            let result = guest::execute(&vm, environment.name(), payload, 3, 2, &token).await;
+            let result =
+                guest::execute(&vm, environment.name(), payload, 3, 2, &token, |_| {}).await;
             vm.destroy_with(microsandbox::sandbox::DestroyOptions {
                 force: true,
                 timeout: provision::CLEANUP_BUDGET,

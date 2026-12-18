@@ -1,6 +1,6 @@
 use super::*;
 use anyhow::{Context, bail, ensure};
-use pioneer_crud::{CrudStore, WORKFLOW_PAGE};
+use pioneer_crud::CrudStore;
 use std::sync::Arc;
 
 pub(super) fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -233,24 +233,59 @@ impl WorkflowService {
         let mut response = if name == "workflow_run_wait" {
             let scope = self.host.authorize(&self.origin, name).await?;
             let id = string(args, "runId")?;
-            if args["mode"] == "events" {
+            if matches!(args["mode"].as_str(), Some("events" | "stream")) {
                 self.require_read(&scope, "workflow_run_get").await?;
+            }
+            if args["mode"] == "stream" || args["includeUsage"] == true {
+                self.require_read(&scope, "workflow_run_result").await?;
             }
             let (run, row, mut view) = self.wait_for_run(&scope, id, args, activity).await?;
             ensure!(
                 self.host.authorize(&self.origin, name).await? == scope,
                 "access_denied"
             );
-            if args["mode"] == "events" {
+            if matches!(args["mode"].as_str(), Some("events" | "stream")) {
                 self.require_read(&scope, "workflow_run_get").await?;
                 self.event_page(&scope, &row, &run, id, args, &mut view)
                     .await?;
+            }
+            if args["mode"] == "stream" || args["includeUsage"] == true {
+                self.require_read(&scope, "workflow_run_result").await?;
+                if args["includeUsage"] == true {
+                    view["usage"] = self.usage(&scope, &run, id, id).await?;
+                } else {
+                    self.authorize_tree(&run).await?;
+                }
+                if args["mode"] == "stream" && run.status == Status::Succeeded {
+                    let mut hydrated = run.clone();
+                    hydrated
+                        .hydrate(&self.store, &scope, &row.workflow_id)
+                        .await?;
+                    view["result"] = hydrated.outputs.last().context("missing output")?.clone();
+                }
             }
             self.filter_task_actions(&run, &mut view).await;
             view
         } else {
             self.authorized_command(name, args).await?
         };
+        if matches!(
+            name,
+            "workflow_create" | "workflow_run" | "workflow_run_resume" | "workflow_run_fork"
+        ) && response["runId"].is_string()
+            && args["preview"] != true
+            && [
+                "workflow_run_wait",
+                "workflow_run_get",
+                "workflow_run_result",
+            ]
+            .iter()
+            .all(|op| self.allowed.iter().any(|a| a.as_str() == *op))
+            && self.host.live_stream().is_some()
+        {
+            response["stream"] =
+                json!({"runId":response["runId"],"mode":"stream","afterSequence":0});
+        }
         self.project(&mut response);
         Ok(response)
     }
@@ -476,58 +511,7 @@ impl WorkflowService {
                 }
                 return Ok(result);
             }
-            "workflow_list" => {
-                let wf = args.get("workflowId").and_then(Value::as_str);
-                let mut cursor = args["cursor"].as_str().unwrap_or("").to_owned();
-                let mut items = Vec::new();
-                loop {
-                    let rows = self
-                        .store
-                        .workflow_history(
-                            &scope,
-                            if wf.is_some() { "run" } else { "workflow" },
-                            wf,
-                            &cursor,
-                        )
-                        .await?;
-                    let mut latest = std::collections::BTreeMap::new();
-                    if wf.is_none() {
-                        let ids = rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
-                        for row in self.store.workflow_latest_runs(&scope, &ids).await? {
-                            latest.insert(
-                                row.workflow_id.clone(),
-                                serde_json::from_str::<Run>(&row.body)?.view(&row),
-                            );
-                        }
-                    }
-                    for row in &rows {
-                        let item = if wf.is_some() {
-                            serde_json::from_str::<Run>(&row.body)?.view(row)
-                        } else {
-                            let mut head = serde_json::from_str::<Head>(&row.body)?.view(row);
-                            head["lastRun"] = latest.remove(&row.id).unwrap_or(Value::Null);
-                            head["status"] = if head["archived"] == true {
-                                "archived"
-                            } else {
-                                "active"
-                            }
-                            .into();
-                            head
-                        };
-                        if args
-                            .get("status")
-                            .is_none_or(|status| item["status"] == *status)
-                        {
-                            items.push(item)
-                        }
-                    }
-                    if rows.len() < WORKFLOW_PAGE as usize {
-                        break;
-                    }
-                    cursor = rows.last().context("empty batch")?.id.clone();
-                }
-                return Ok(json!({"items":items,"nextCursor":null}));
-            }
+            "workflow_list" => return self.history(&scope, args).await,
             "workflow_get" => {
                 let id = string(args, "workflowId")?;
                 let row = load(&self.store, &scope, id, "workflow").await?;
@@ -703,12 +687,25 @@ impl WorkflowService {
                             &mut actions,
                         )
                         .await?;
+                    run.resource_id = start["resourceId"].as_str().map(str::to_owned);
                     run.per_step = start["perStep"] == true;
                     run.data.configure(&plan, start, None)?;
                     add_run(&scope, &id, run, &mut writes)?
                 } else {
                     head.view(&writes[root_position].0)
                 }
+            }
+            "workflow_update"
+                if args.get("deleteRunId").is_some() || args.get("pruneBefore").is_some() =>
+            {
+                let wf = string(args, "workflowId")?;
+                guard = Some((
+                    wf,
+                    args["expectedRevision"]
+                        .as_i64()
+                        .context("revision_conflict")?,
+                ));
+                self.prune(&scope, wf, args, &mut writes).await?
             }
             "workflow_update" => {
                 let id = string(args, "workflowId")?;
@@ -811,6 +808,19 @@ impl WorkflowService {
                 let prepared = Box::pin(self.prepare_fork(&scope, args, &mut actions)).await?;
                 fork_workflow = prepared.workflow;
                 guard = Some((fork_workflow.as_str(), prepared.head_version));
+                let source = string(args, "sourceRunId")?;
+                writes.push((
+                    record(
+                        &scope,
+                        "link",
+                        &format!("link_{}", prepared.run_id),
+                        source,
+                        1,
+                        String::new(),
+                        false,
+                    ),
+                    None,
+                ));
                 let mut view = publish_run(
                     &scope,
                     &fork_workflow,
@@ -841,6 +851,7 @@ impl WorkflowService {
                     )
                     .await?;
                 guard = Some((id, row.version));
+                run.resource_id = args["resourceId"].as_str().map(str::to_owned);
                 run.per_step = args["perStep"] == true;
                 run.data.configure(&plan, args, None)?;
                 add_run(&scope, id, run, &mut writes)?
@@ -952,6 +963,13 @@ impl WorkflowService {
                 .receipt(&scope, &key, &signature)
                 .await?
                 .context("revision_conflict");
+        }
+        if let Some(ids) = result["deletedRunIds"].as_array()
+            && let Some(stream) = self.host.live_stream()
+        {
+            for id in ids.iter().filter_map(Value::as_str) {
+                stream.forget(id);
+            }
         }
         Ok(result)
     }
@@ -1092,11 +1110,13 @@ impl WorkflowService {
             v["workflowId"] = json!(addr.workflow_id);
         }
 
-        let include_state = args["includeState"] == true;
-        if include_state && name != "workflow_run_result" {
+        let full_access_required = args["includeState"] == true
+            || args["includeUsage"] == true
+            || args["includeInput"] == true;
+        if full_access_required && name != "workflow_run_result" {
             self.require_read(scope, "workflow_run_result").await?;
         }
-        if name == "workflow_run_result" || include_state {
+        if name == "workflow_run_result" || full_access_required {
             if requested != id {
                 // A descendant may consume earlier Task results through any
                 // ancestor's input. Recheck that chain for this reader.
@@ -1128,14 +1148,23 @@ impl WorkflowService {
             }
             self.authorize_result(
                 run,
-                if include_state {
+                if full_access_required {
                     None
                 } else {
                     args["stepPath"].as_str()
                 },
             )
             .await?;
-            if include_state {
+            if args["includeInput"] == true {
+                v["inputData"] = match args["stepPath"].as_str() {
+                    None => run.input.clone(),
+                    Some(path) => run.saved_input(path).context("input_unavailable")?.clone(),
+                };
+            }
+            if args["includeUsage"] == true {
+                v["usage"] = self.usage(scope, &tree, id, requested).await?;
+            }
+            if args["includeState"] == true {
                 v["state"] = run.data.state.clone();
             }
         }
@@ -1320,6 +1349,7 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
         .collect::<Vec<_>>();
     let mut out = json!({"formatVersion":1,"steps":["bail","tripwire","agent","classifier","state","mapping","parallel","tool","code","conditional","input","loop","workflow","foreach","sleep","sleepUntil"],
         "guards":"Top-level bail and tripwire steps take id and predicate. On true bail returns inputData as the checked final output, tripwire returns status tripwire with reason, retry hint, processorId and metadata. Otherwise input passes through.",
+        "observation":"Use workflow_list view=runs or stats with optional status, resourceId, fromDate/toDate in Unix milliseconds. Use workflow_run_wait mode=stream with afterSequence=0, then throughSequence and streamCursor. Read includeUsage or workflow_run_result includeInput for authorized details.",
         "inspection":"Workflow and step metadata accept objects. Validate to inspect stepOutputs and finalOutput. Pass includeState=true to workflow_run_result or workflow_run_get for committed state. Input steps may set resumeLabel. Resume with resumeData and one unique pending label or suspensionId.",
         "progress":"Start with perStep=true to pause after each stage. Resume with expectedSequence and optional perStep. Use workflow_run_wait mode=events with afterSequence, advance from throughSequence. On resetRequired replace local state with this snapshot. Step cursors are snapshot-specific.",
         "versions":"Use workflow_get view=compare with revision and otherRevision, or view=export to get a bundle. Run workflow_validate in the destination before workflow_create. cloneFrom copies the entire pinned graph without schedules or runs.",
@@ -1340,7 +1370,7 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
         "mapping":["requestContextPath","systemContextPath","statePath","value","initData + path","inputData + path","step + path","An ordered step array selects the first non-null completed output before applying path. In templates null becomes empty text. Use dollar braces.","Use source for a whole value. Paths accept JSON Pointer, dot notation or an array of exact keys. Empty path selects the root.","template: ${initData.field}, ${inputData.field}, ${stepResults.id.field}"],
         "examples":["product","group-issues","manifest","github","input","classify","recheck","batch"],"commands":pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES,"nextCursor":null});
     let available = host.code_available();
-    out["code"] = json!({"available":available,"runtime":"microsandbox","languages":["python","node"],"cpus":1,"memoryMiB":512,"input":"input_data","output":"Python last expression or Node.js async function body with return","secrets":"Use secret_urls[NAME] as the base URL. Declare computed names in secrets."});
+    out["code"] = json!({"available":available,"runtime":"microsandbox","languages":["python","node"],"cpus":1,"memoryMiB":512,"input":"input_data","events":"Use emit(JSON value) in steps without secrets. Read via workflow_run_wait mode=stream.","output":"Python last expression or Node.js async function body with return","secrets":"Use secret_urls[NAME] as the base URL. Declare computed names in secrets."});
     if !available {
         out["steps"].as_array_mut().unwrap().retain(|v| v != "code");
         out["code"]["reason"] = json!(program::UNAVAILABLE);

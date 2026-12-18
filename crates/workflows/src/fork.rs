@@ -1448,6 +1448,7 @@ impl WorkflowService {
             )
             .await?
         };
+        run.resource_id = source.resource_id.clone();
         let fork = run.fork.as_ref().context("missing fork")?;
         for launch in run.launches.iter().filter(|l| fork.inherits(&l.step)) {
             let resolved = digest(&executor(&launch.ticket));

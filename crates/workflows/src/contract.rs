@@ -14,7 +14,7 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "definition definitionRef bundle inputData workflowId expectedRevision requestContext initialState",
         ),
         "workflow_create" => (
-            "Save a new workflow from definition, definitionRef or an atomic bundle. A fresh requestId creates an independent workflow even for an identical definition. Or use cloneFrom {workflowId,revision} for a deep copy. Optional start accepts inputData and perStep.",
+            "Save a new workflow from definition, definitionRef or an atomic bundle. A fresh requestId creates an independent workflow even for an identical definition. Or use cloneFrom {workflowId,revision} for a deep copy. Optional start accepts inputData, resourceId and perStep.",
             "formatVersion requestId",
             "definition definitionRef bundle start cloneFrom",
         ),
@@ -24,19 +24,19 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "revision view cursor otherRevision",
         ),
         "workflow_list" => (
-            "List accessible workflows, or runs for one workflow.",
+            "List workflows, or select workflowId or view=runs for runs. view=stats counts matching runs by status. Use fromDate/toDate (inclusive Unix milliseconds), resourceId, status, pageSize (1..100), cursor and optional fields.",
             "",
-            "workflowId status cursor",
+            "workflowId status cursor view fromDate toDate resourceId pageSize fields",
         ),
         "workflow_update" => (
-            "Publish a complete new definition with its formatVersion, or set archived. Current runs keep their revisions.",
+            "Publish a complete new definition with its formatVersion, or set archived. Current runs keep their revisions. For explicit history cleanup pass only deleteRunId or pruneBefore (Unix ms, up to 12 terminal runs per command).",
             "workflowId expectedRevision requestId",
-            "formatVersion definition definitionRef bundle archived",
+            "formatVersion definition definitionRef bundle archived deleteRunId pruneBefore",
         ),
         "workflow_run" => (
-            "Start a pinned revision. perStep=true pauses after each top-level stage.",
+            "Start a pinned revision. Optional resourceId groups runs for history. perStep=true pauses after each top-level stage.",
             "workflowId revision inputData requestId",
-            "requestContext initialState perStep",
+            "requestContext initialState perStep resourceId",
         ),
         "workflow_schedule_list" => (
             "List triggers, optionally by workflowId. Pass scheduleId for detail including a private webhook URL when authorized. With scheduleId and view=history read paginated occurrences. Published means admitted, inspect runId for final status.",
@@ -54,19 +54,19 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "preview previewHash overrides itemIndex childRunId perStep",
         ),
         "workflow_run_get" => (
-            "Read status, progress and available actions. Use view=steps for execution outcomes and checkpoints or view=events for changes after a sequence. Both accept pageSize and nextCursor as cursor. Use view=diagnostics for safe execution details.",
+            "Read status, progress and available actions. Use view=steps for execution outcomes and checkpoints or view=events for changes after a sequence. Both accept pageSize and nextCursor as cursor. Use view=diagnostics for timing and errors. includeUsage adds provider totals.",
             "runId",
-            "view afterSequence cursor pageSize includeState",
+            "view afterSequence cursor pageSize includeState includeUsage",
         ),
         "workflow_run_wait" => (
-            "Call once with runId to wait until the run finishes, suspends for input, pauses or becomes blocked. No default timeout. For the next change only, set mode=progress and pass afterSequence. For a resumable stream use mode=events with afterSequence, then continue from throughSequence. timeoutMs ends only this wait.",
+            "Call once with runId to wait until the run finishes, suspends for input, pauses or becomes blocked. No default timeout. For the next change only, set mode=progress and pass afterSequence. For live agent and code parts use mode=stream with afterSequence and continue with throughSequence and streamCursor. For durable events use mode=events with afterSequence, then continue from throughSequence. timeoutMs ends only this wait.",
             "runId",
-            "mode afterSequence timeoutMs pageSize",
+            "mode afterSequence timeoutMs pageSize streamCursor includeUsage",
         ),
         "workflow_run_result" => (
-            "Read the run result or one completed step or branch by ID. includeState returns the current committed state of this run.",
+            "Read the run result or one completed step or branch by ID. includeState returns committed state. includeInput adds run or step input, includeUsage adds provider totals.",
             "runId",
-            "stepPath cursor includeState",
+            "stepPath cursor includeState includeInput includeUsage",
         ),
         "workflow_run_pause" => (
             "Stop before dispatching the next step. Already accepted work can finish.",
@@ -97,10 +97,19 @@ pub(crate) fn schema(name: &str) -> Value {
             "cloneFrom" => {
                 json!({"type":"object","required":["workflowId","revision"],"properties":{"workflowId":{"type":"string"},"revision":{"type":"integer","minimum":1}},"additionalProperties":false})
             }
+            "pageSize" if name == "workflow_list" => {
+                json!({"type":"integer","minimum":1,"maximum":100,"default":50})
+            }
+            "view" if name == "workflow_list" => json!({"type":"string","enum":["runs","stats"]}),
             "pageSize" | "otherRevision" | "expectedSequence" => {
                 json!({"type":"integer","minimum":1})
             }
-            "includeState" | "perStep" | "archived" | "preview" => json!({"type":"boolean"}),
+            "includeUsage" => {
+                json!({"type":"boolean","description":"Read current provider totals by step and purpose. Background work can add charges after completion. Report externalUsage.samples separately as non-additive CLI counters."})
+            }
+            "includeInput" | "includeState" | "perStep" | "archived" | "preview" => {
+                json!({"type":"boolean"})
+            }
             "itemIndex" => {
                 json!({"type":"integer","minimum":0,"description":"Zero-based foreach element to rerun. Keep the other compatible completed items."})
             }
@@ -131,9 +140,11 @@ pub(crate) fn schema(name: &str) -> Value {
                 json!({"type":"integer","minimum":1})
             }
             "mode" => {
-                json!({"type":"string","enum":["completion","progress","events"],"default":"completion"})
+                json!({"type":"string","enum":["completion","progress","events","stream"],"default":"completion"})
             }
-            "afterSequence" => json!({"type":"integer","minimum":0}),
+            "fromDate" | "toDate" | "pruneBefore" | "afterSequence" => {
+                json!({"type":"integer","minimum":0})
+            }
             "timeoutMs" => {
                 json!({"type":"integer","minimum":0,"description":"Optional observation window in milliseconds. Omit to keep waiting. Zero returns immediately."})
             }
@@ -151,9 +162,9 @@ pub(crate) fn schema(name: &str) -> Value {
             }
             "inputData" | "resumeData" | "requestContext" | "initialState" => json!({}),
             "start" => {
-                json!({"type":"object","properties":{"perStep":{"type":"boolean"},"inputData":{},"initialState":{},"requestContext":{}},"required":["inputData"],"additionalProperties":false})
+                json!({"type":"object","properties":{"resourceId":{"type":"string"},"perStep":{"type":"boolean"},"inputData":{},"initialState":{},"requestContext":{}},"required":["inputData"],"additionalProperties":false})
             }
-            "ids" => json!({"type":"array","items":{"type":"string"}}),
+            "fields" | "ids" => json!({"type":"array","items":{"type":"string"}}),
             "requestId" => {
                 json!({"type":"string","description":"Unique per logical command. Reuse only for an identical retry."})
             }
@@ -306,11 +317,15 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
     if name == "workflow_run_wait" {
         match args.get("mode").and_then(Value::as_str) {
             None | Some("completion") => {}
-            Some("progress" | "events") if args.contains_key("afterSequence") => {}
-            Some("progress" | "events") => {
-                return Err(invalid("progress and events require afterSequence"));
+            Some("progress" | "events" | "stream") if args.contains_key("afterSequence") => {}
+            Some("progress" | "events" | "stream") => {
+                return Err(invalid("progress, events and stream require afterSequence"));
             }
-            _ => return Err(invalid("mode must be completion, progress or events")),
+            _ => {
+                return Err(invalid(
+                    "mode must be completion, progress, events or stream",
+                ));
+            }
         }
     }
     if let Some(clone) = args.get("cloneFrom")
@@ -337,13 +352,56 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
             o.keys().all(|k| {
                 matches!(
                     k.as_str(),
-                    "inputData" | "requestContext" | "initialState" | "perStep"
+                    "inputData" | "requestContext" | "initialState" | "perStep" | "resourceId"
                 )
             })
         }) || start.get("perStep").is_some_and(|v| !v.is_boolean())
             || start.get("inputData").is_none())
     {
         return Err(invalid("start requires inputData"));
+    }
+    if let Some(tag) = args
+        .get("resourceId")
+        .or_else(|| args.get("start")?.get("resourceId"))
+        && !tag.as_str().is_some_and(|t| {
+            !t.trim().is_empty() && t.len() <= 256 && !t.chars().any(char::is_control)
+        })
+    {
+        return Err(invalid("invalid resourceId"));
+    }
+    if name == "workflow_update"
+        && (args.contains_key("deleteRunId") || args.contains_key("pruneBefore"))
+        && args.len() != 4
+    {
+        return Err(invalid(
+            "history cleanup requires exactly one selection and no edits",
+        ));
+    }
+    if name == "workflow_list"
+        && (args
+            .get("view")
+            .is_some_and(|v| v != "runs" && v != "stats")
+            || args
+                .get("pageSize")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > 100)
+            || args.get("fromDate").and_then(Value::as_u64).unwrap_or(0)
+                > args
+                    .get("toDate")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::MAX)
+            || (args.get("view").is_some_and(|v| v == "stats")
+                && ["fields", "cursor", "pageSize"]
+                    .iter()
+                    .any(|k| args.contains_key(*k))))
+    {
+        return Err(invalid("invalid history window or view"));
+    }
+    if name == "workflow_run_wait"
+        && args.contains_key("streamCursor")
+        && !args.get("mode").is_some_and(|v| v == "stream")
+    {
+        return Err(invalid("streamCursor requires mode=stream"));
     }
     if let Some(reference) = args.get("definitionRef")
         && (reference.as_object().map(|o| o.len()) != Some(2)
