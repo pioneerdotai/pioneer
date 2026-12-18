@@ -195,7 +195,7 @@ impl NativeToolFamily {
                 .spec
                 .clone()
         };
-        // composerWork embeds TurnStartParams. Restore its enums in reverse
+        // composerWork embeds TurnStartParams. Restore its schema in reverse
         // release order so earlier bindings keep their original fingerprints.
         let legacy_modes = match (self, name) {
             (Self::Tasks, "task_create") => Some(&TASK_CREATE_MODES),
@@ -204,14 +204,19 @@ impl NativeToolFamily {
         }
         .map(|slot| {
             slot.get_or_init(|| {
-                let mut pre_image = current_spec();
+                let mut pre_media = current_spec();
                 // Chat has its own documented variant in the second branch.
-                pre_image.parameters["$defs"]["ThreadMode"]["oneOf"][0]["enum"] =
+                pre_media.parameters["$defs"]["ThreadMode"]["oneOf"][0]["enum"] =
                     serde_json::json!(["Message", "Agent"]);
-                let mut pre_acp = pre_image.clone();
+                // The same release added an input variant for the speech voice.
+                pre_media.parameters["$defs"]["UserInput"]["oneOf"]
+                    .as_array_mut()
+                    .expect("Task composer input variants")
+                    .retain(|variant| variant["properties"]["type"]["const"] != "speechVoice");
+                let mut pre_acp = pre_media.clone();
                 pre_acp.parameters["$defs"]["CLIAgentRuntimeKind"]["enum"] =
                     serde_json::json!(["codex", "claude", "opencode"]);
-                [pre_image, pre_acp]
+                [pre_media, pre_acp]
             })
         });
         let pre_subscription_spec = || {
@@ -530,7 +535,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn task_bindings_from_before_image_mode_keep_the_acp_runtime() {
+    fn task_bindings_from_before_media_modes_keep_the_acp_runtime() {
         let family = NativeToolFamily::Tasks;
         for name in ["task_create", "task_update"] {
             let current = &family
@@ -543,13 +548,27 @@ mod tests {
             let modes = previous["$defs"]["ThreadMode"]["oneOf"][0]["enum"]
                 .as_array_mut()
                 .unwrap();
-            assert!(modes.iter().any(|mode| mode == "Image"));
-            modes.retain(|mode| mode != "Image");
+            for added in ["Image", "Video", "Speech"] {
+                assert!(modes.iter().any(|mode| mode == added));
+                modes.retain(|mode| mode != added);
+            }
+            let inputs = previous["$defs"]["UserInput"]["oneOf"]
+                .as_array_mut()
+                .unwrap();
+            let voice = inputs
+                .iter()
+                .position(|variant| variant["properties"]["type"]["const"] == "speechVoice")
+                .expect("speech voice in the current schema");
+            inputs.remove(voice);
+            assert_eq!(
+                previous["$defs"]["CLIAgentRuntimeKind"]["enum"],
+                json!(["codex", "claude", "opencode", "acp"])
+            );
             assert!(
                 family.legacy_definitions(name).any(|spec| {
                     spec.parameters == previous && spec.description == current.description
                 }),
-                "missing pre-Image binding for {name}"
+                "missing pre-media binding for {name}"
             );
         }
     }
