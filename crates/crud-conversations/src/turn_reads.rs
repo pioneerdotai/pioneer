@@ -566,7 +566,7 @@ pub async fn find_latest_conversation_turn_for_thread<C: ConnectionTrait>(
         .filter(
             Condition::any()
                 .add(turn::Column::SendMode.is_null())
-                .add(turn::Column::SendMode.is_not_in(["image", "video"])),
+                .add(turn::Column::SendMode.is_not_in(["image", "video", "speech"])),
         )
         .order_by_desc(turn::Column::CreatedAt)
         .order_by_desc(turn::Column::Id)

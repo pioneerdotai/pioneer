@@ -157,6 +157,18 @@
             }
           ]
         },
+        "speech_format": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "speech_voices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "streaming": {
           "type": [
             "boolean",

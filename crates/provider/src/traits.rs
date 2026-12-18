@@ -259,6 +259,26 @@ pub trait Provider: Send + Sync {
         anyhow::bail!("This provider does not support polling image generation")
     }
 
+    fn supports_speech_generation(&self) -> bool {
+        false
+    }
+    async fn list_speech_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        Ok(Vec::new())
+    }
+    fn speech_usage_profile(&self) -> crate::ProviderUsageProfile {
+        crate::ProviderUsageProfile {
+            api: "speech_generation".into(),
+            api_version: None,
+            route: None,
+        }
+    }
+    async fn generate_speech(
+        &self,
+        _request: crate::SpeechGenerationRequest,
+    ) -> Result<crate::SpeechGenerationResponse> {
+        anyhow::bail!("This provider does not offer speech generation")
+    }
+
     fn supports_video_generation(&self) -> bool {
         false
     }
@@ -309,6 +329,8 @@ pub trait Provider: Send + Sync {
             ModelPurpose::Chat => self.list_models().await?,
             ModelPurpose::Image if !self.supports_image_generation() => return Ok(Vec::new()),
             ModelPurpose::Image => self.list_image_models().await?,
+            ModelPurpose::Speech if !self.supports_speech_generation() => return Ok(Vec::new()),
+            ModelPurpose::Speech => self.list_speech_models().await?,
             ModelPurpose::Video if !self.supports_video_generation() => return Ok(Vec::new()),
             ModelPurpose::Video => self.list_video_models().await?,
             ModelPurpose::Embeddings => self.list_embedding_models().await?,

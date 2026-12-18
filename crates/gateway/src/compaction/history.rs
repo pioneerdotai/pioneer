@@ -941,6 +941,7 @@ pub(crate) fn input_message(inputs: &[pioneer_protocol::UserInput]) -> Result<Ch
             ),
             // Exact artifact kind and version are captured by the durable
             // UserMessage attachment event, not inferred from this launch ID.
+            pioneer_protocol::UserInput::SpeechVoice { .. } => {}
             pioneer_protocol::UserInput::AppContext { attachment } => {
                 parts.push(MessageContentPart::text(attachment.user_content()));
             }

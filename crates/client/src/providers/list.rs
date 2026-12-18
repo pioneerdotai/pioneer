@@ -174,6 +174,7 @@ pub enum ProviderModelSelectorMode {
     Chat,
     Image,
     Video,
+    Speech,
     Compaction,
     /// Chat models used outside the Native turn/compaction execution pipeline.
     AuxiliaryChat,
@@ -345,6 +346,9 @@ impl ProviderModelSelectorState {
                 | ProviderModelSelectorMode::AuxiliaryChat => provider.name != "local",
                 ProviderModelSelectorMode::Image => {
                     provider.capabilities.image_generation && is_api_provider_key(&provider.name)
+                }
+                ProviderModelSelectorMode::Speech => {
+                    provider.capabilities.speech_generation && is_api_provider_key(&provider.name)
                 }
                 ProviderModelSelectorMode::Video => {
                     provider.capabilities.video_generation && is_api_provider_key(&provider.name)
@@ -749,6 +753,8 @@ fn provider_model_from_runtime_model(
             min_input_images: None,
             max_input_images: None,
             video_first_frame: None,
+            speech_voices: vec![],
+            speech_format: None,
             output_modalities: (!model.output_modalities.is_empty())
                 .then_some(model.output_modalities),
         },
@@ -855,6 +861,7 @@ mod tests {
             ProviderModelSelectorMode::AuxiliaryChat,
             ProviderModelSelectorMode::Image,
             ProviderModelSelectorMode::Video,
+            ProviderModelSelectorMode::Speech,
             ProviderModelSelectorMode::Embeddings,
             ProviderModelSelectorMode::Transcription,
         ] {
@@ -1294,6 +1301,7 @@ mod tests {
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
                         image_generation: false,
                         video_generation: false,
+                        speech_generation: false,
                         self_improvement: true,
                         ..Default::default()
                     },
@@ -1307,6 +1315,7 @@ mod tests {
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
                         image_generation: false,
                         video_generation: false,
+                        speech_generation: false,
                         self_improvement: false,
                         ..Default::default()
                     },
@@ -1354,6 +1363,7 @@ mod tests {
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
                         image_generation: false,
                         video_generation: false,
+                        speech_generation: false,
                         embeddings: true,
                         transcription: false,
                         ..Default::default()
@@ -1436,6 +1446,7 @@ mod tests {
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
                         image_generation: false,
                         video_generation: false,
+                        speech_generation: false,
                         embeddings: true,
                         transcription: true,
                         ..Default::default()
@@ -1450,6 +1461,7 @@ mod tests {
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
                         image_generation: false,
                         video_generation: false,
+                        speech_generation: false,
                         embeddings: false,
                         transcription: true,
                         ..Default::default()
@@ -1464,6 +1476,7 @@ mod tests {
                     capabilities: pioneer_protocol::ProviderSummaryCapabilities {
                         image_generation: false,
                         video_generation: false,
+                        speech_generation: false,
                         embeddings: true,
                         transcription: false,
                         ..Default::default()
@@ -1563,6 +1576,7 @@ mod tests {
                 capabilities: pioneer_protocol::ProviderSummaryCapabilities {
                     image_generation: false,
                     video_generation: false,
+                    speech_generation: false,
                     embeddings: true,
                     transcription: false,
                     ..Default::default()
@@ -1577,6 +1591,7 @@ mod tests {
                 capabilities: pioneer_protocol::ProviderSummaryCapabilities {
                     image_generation: false,
                     video_generation: false,
+                    speech_generation: false,
                     embeddings: true,
                     transcription: false,
                     ..Default::default()

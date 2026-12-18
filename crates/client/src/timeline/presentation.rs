@@ -61,7 +61,7 @@ pub struct TimelineRowSnapshot {
     // Live turn metadata can arrive before the corresponding user message.
     #[serde(skip)]
     #[cfg_attr(any(feature = "schema", test), schemars(skip))]
-    running_media: bool,
+    running_media: Option<pioneer_protocol::ThreadMode>,
     item: Option<ItemView>,
     content: Option<super::item_presentation::TimelineItemPresentation>,
     turn_id: Option<String>,
@@ -82,7 +82,10 @@ impl TimelineRowSnapshot {
         self.content_revision
     }
     pub fn is_running_media(&self) -> bool {
-        self.running_media
+        self.running_media.is_some()
+    }
+    pub fn is_running_speech(&self) -> bool {
+        self.running_media == Some(pioneer_protocol::ThreadMode::Speech)
     }
     pub fn value(&self) -> &TimelineRenderRow {
         &self.value
@@ -532,13 +535,13 @@ pub(crate) fn project(
                 }) => group.state,
                 _ => None,
             };
-            let running_media = matches!(
-                work_state,
-                Some(TurnWorkState::Starting | TurnWorkState::Running)
-            ) && turn_id
-                .as_deref()
-                .and_then(&turn_mode)
-                .is_some_and(|mode| mode.is_media());
+            let running_media = turn_id.as_deref().and_then(&turn_mode).filter(|mode| {
+                mode.is_media()
+                    && matches!(
+                        work_state,
+                        Some(TurnWorkState::Starting | TurnWorkState::Running)
+                    )
+            });
             let mut row = TimelineRowSnapshot {
                 running_media,
                 content,

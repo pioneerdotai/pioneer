@@ -1585,6 +1585,38 @@ impl crate::traits::Provider for OpenAiProvider {
         adapter.execute_stream(prepared).await
     }
 
+    fn supports_speech_generation(&self) -> bool {
+        true
+    }
+
+    fn speech_usage_profile(&self) -> crate::ProviderUsageProfile {
+        crate::ProviderUsageProfile {
+            api: "speech_generation".into(),
+            api_version: None,
+            route: crate::usage::route(&self.base_url, "/audio/speech"),
+        }
+    }
+    async fn list_speech_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        let request = self
+            .client
+            .get(self.models_url())
+            .bearer_auth(&self.api_key);
+        crate::speech_generation::list(request, self.timeout_policy, self.name()).await
+    }
+    async fn generate_speech(
+        &self,
+        speech: crate::SpeechGenerationRequest,
+    ) -> Result<crate::SpeechGenerationResponse> {
+        let request = self
+            .client
+            .post(format!(
+                "{}/audio/speech",
+                self.base_url.trim_end_matches('/')
+            ))
+            .bearer_auth(&self.api_key);
+        crate::speech_generation::generate(request, self.timeout_policy, self.name(), speech).await
+    }
+
     fn video_usage_profile(&self, _image_count: usize) -> crate::ProviderUsageProfile {
         crate::ProviderUsageProfile {
             api: "video_generation".into(),

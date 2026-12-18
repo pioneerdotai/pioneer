@@ -4118,7 +4118,7 @@ pub(super) async fn execute_chat_turn_flow(
             )
             .await
         }
-        ThreadMode::Image | ThreadMode::Video => {
+        ThreadMode::Image | ThreadMode::Video | ThreadMode::Speech => {
             unreachable!("media operations have their own executor")
         }
         ThreadMode::Chat => {
@@ -8610,7 +8610,7 @@ fn build_user_message(
             UserInput::AppContext { attachment } => message
                 .content_parts
                 .push(MessageContentPart::text(attachment.user_content())),
-            UserInput::Text { .. } | UserInput::Mention { .. } => {}
+            UserInput::SpeechVoice { .. } | UserInput::Text { .. } | UserInput::Mention { .. } => {}
         }
     }
 

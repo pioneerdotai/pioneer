@@ -14,6 +14,7 @@ fn request_parts(
     for part in input {
         match part {
             UserInput::Text { text: value, .. } => text.push(value.as_str()),
+            UserInput::SpeechVoice { .. } => {}
             UserInput::Artifact {
                 artifact_id,
                 version_id: Some(version),
@@ -67,7 +68,37 @@ pub(crate) async fn execute(
                 .find(|m| m.id == context.model)
                 .context("Choose an available API model for this generation mode")
         };
-        let (name, kind, bytes, mime, extension) = if purpose == ModelPurpose::Video {
+        let mut voices = input.iter().filter_map(|part| match part {
+            UserInput::SpeechVoice { voice } => Some(voice.as_str()),
+            _ => None,
+        });
+        let voice = voices.next();
+        ensure!(
+            voices.next().is_none() && (voice.is_none() || purpose == ModelPurpose::Speech),
+            "Invalid voice selection"
+        );
+        let (name, kind, bytes, mime, extension) = if purpose == ModelPurpose::Speech {
+            ensure!(images.is_empty(), "Speech only accepts text");
+            let request =
+                pioneer_provider::SpeechGenerationRequest::prepare(model.await?, prompt, voice)?;
+            let speech = crate::chat::observe_operation(
+                provider,
+                &context.model,
+                provider.speech_usage_profile(),
+                &context.key,
+                &context.events,
+                provider.generate_speech(request),
+                |_| None,
+            )
+            .await?;
+            (
+                "speech",
+                ArtifactKind::Audio,
+                speech.bytes,
+                speech.mime,
+                speech.extension,
+            )
+        } else if purpose == ModelPurpose::Video {
             let submit = async {
                 let request =
                     VideoGenerationRequest::prepare(provider.name(), model.await?, prompt, images)

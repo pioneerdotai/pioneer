@@ -5633,6 +5633,7 @@ impl MessageProcessor {
                         attachment: attachment.clone(),
                     });
                 }
+                pioneer_protocol::UserInput::SpeechVoice { .. } => {}
                 pioneer_protocol::UserInput::Mention { name, .. } => {
                     text_parts.push(format!("mention: {name}"));
                 }

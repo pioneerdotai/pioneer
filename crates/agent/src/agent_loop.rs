@@ -307,6 +307,7 @@ fn resolve_turn_executor(
                 && request.input.iter().all(|input| matches!(
                     input,
                     pioneer_protocol::UserInput::Text { .. }
+                        | pioneer_protocol::UserInput::SpeechVoice { .. }
                         | pioneer_protocol::UserInput::Artifact {
                             version_id: Some(_),
                             ..
@@ -2216,7 +2217,10 @@ async fn execute_turn_flow(
             )),
             post_turn_dispatch: None,
         },
-        (ThreadMode::Image | ThreadMode::Video, TurnExecutor::Media { provider, outputs }) => {
+        (
+            ThreadMode::Image | ThreadMode::Video | ThreadMode::Speech,
+            TurnExecutor::Media { provider, outputs },
+        ) => {
             let context = OperationContext::new(
                 workspace_id,
                 thread_id,

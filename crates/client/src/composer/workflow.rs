@@ -599,6 +599,13 @@ impl ClientCore {
         let thread_id = Some(operation.target_thread_id().to_owned());
         let text = plan.draft.text;
         let domain = plan.draft.domain;
+        let mut speech_voice = domain.selected_speech_voice.clone();
+        if domain.selected_mode == ThreadMode::Speech {
+            anyhow::ensure!(
+                !text.trim().is_empty() && domain.attachments.is_empty() && app_context.is_none(),
+                "Enter only the text to read aloud."
+            );
+        }
         if domain.selected_mode.is_media() {
             anyhow::ensure!(
                 domain.selected_mode != ThreadMode::Video || !text.trim().is_empty(),
@@ -613,11 +620,23 @@ impl ClientCore {
                 && let Some(display) = snapshot.model_display()
                 && Some(&display.key.provider) == domain.selected_provider.as_ref()
                 && Some(&display.key.model) == domain.selected_model.as_ref()
-                && let Some(inputs) = &display.image_inputs
             {
-                inputs
-                    .validate_image_inputs(!text.trim().is_empty(), domain.attachments.len())
-                    .map_err(anyhow::Error::msg)?;
+                if domain.selected_mode == ThreadMode::Speech {
+                    if speech_voice.is_none() {
+                        speech_voice = display.speech_voices.first().cloned();
+                    }
+                    if let Some(voice) = &speech_voice {
+                        anyhow::ensure!(
+                            display.speech_voices.is_empty()
+                                || display.speech_voices.contains(voice),
+                            "Choose an available voice."
+                        );
+                    }
+                } else if let Some(inputs) = &display.image_inputs {
+                    inputs
+                        .validate_image_inputs(!text.trim().is_empty(), domain.attachments.len())
+                        .map_err(anyhow::Error::msg)?;
+                }
             }
         }
         let selected_model = domain.selected_model;
@@ -753,6 +772,13 @@ impl ClientCore {
                 skill_picker,
             },
         )?;
+        if domain.selected_mode == ThreadMode::Speech
+            && let Some(voice) = speech_voice
+        {
+            prepared
+                .input
+                .push(pioneer_protocol::UserInput::SpeechVoice { voice });
+        }
         if let Some(app_context) = &app_context {
             app_context.attach_to_turn(
                 &operation,

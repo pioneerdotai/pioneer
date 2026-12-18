@@ -1,4 +1,5 @@
 //! Version-pinned media tiles and file viewer content.
+use crate::audio_player::{AudioPlayer, Clip};
 use crate::screen::{ThreadScreenEvent, TimelineView};
 use crate::video_player::{PlayerEvent, VideoPlayer};
 use gpui_kit::{
@@ -154,6 +155,7 @@ pub(crate) struct ArtifactMedia {
     download: Option<Task<()>>,
     path: Option<PathBuf>,
     video_file: Option<std::fs::File>,
+    audio: Option<Entity<AudioPlayer>>,
     player: Option<VideoPlayer>,
     player_events: Option<Task<()>>,
     error: Option<String>,
@@ -179,6 +181,7 @@ impl ArtifactMedia {
             download: None,
             path: None,
             video_file: None,
+            audio: None,
             player: None,
             player_events: None,
             error: None,
@@ -195,6 +198,9 @@ impl ArtifactMedia {
             && self.artifact.size_bytes == artifact.size_bytes
     }
 
+    pub(crate) fn is_audio(&self) -> bool {
+        self.artifact.kind == ArtifactKind::Audio
+    }
     pub(crate) fn is_video(&self) -> bool {
         self.artifact.kind == ArtifactKind::Video
     }
@@ -207,6 +213,10 @@ impl ArtifactMedia {
             return;
         }
         if !visible {
+            if let Some(audio) = self.audio.take() {
+                audio.update(cx, |player, _| player.pause());
+                self.path = None;
+            }
             self.cancel();
             if self.error.as_deref() == Some("cancelled") {
                 self.error = None;
@@ -236,6 +246,7 @@ impl ArtifactMedia {
             "video/mp4"
         };
         let label = controls.read(cx).close_label.clone();
+        crate::audio_player::interrupt(cx);
         let (player, events) = VideoPlayer::new(file, mime, &label, window, cx)?;
         self.player = Some(player);
         self.listen_to_player(controls, events, cx);
@@ -348,6 +359,7 @@ impl ArtifactMedia {
             let worker = client.clone();
             let operation = identity.clone();
             let video = artifact.kind == ArtifactKind::Video;
+            let audio = artifact.kind == ArtifactKind::Audio;
             let downloaded = cx
                 .background_spawn(async move {
                     let (_, result) = worker
@@ -355,7 +367,13 @@ impl ArtifactMedia {
                             &operation,
                             format!(
                                 "{}-{}",
-                                if video { "video" } else { "image" },
+                                if video {
+                                    "video"
+                                } else if audio {
+                                    "audio"
+                                } else {
+                                    "image"
+                                },
                                 operation.generation
                             ),
                             runtime,
@@ -365,7 +383,15 @@ impl ArtifactMedia {
                         || Some(&result.version_id) != artifact.version_id.as_ref()
                         || Some(&result.sha256) != artifact.sha256.as_ref()
                         || Some(result.size_bytes) != artifact.size_bytes
-                        || result.size_bytes > (if video { 128 } else { 24 }) * 1024 * 1024
+                        || result.size_bytes
+                            > (if video {
+                                128
+                            } else if audio {
+                                32
+                            } else {
+                                24
+                            }) * 1024
+                                * 1024
                     {
                         return Err("integrity_failed".to_string());
                     }
@@ -378,7 +404,18 @@ impl ArtifactMedia {
                     } else {
                         None
                     };
-                    Ok((path, file))
+                    let clip = if audio {
+                        Some(
+                            std::fs::File::open(&path)
+                                .map_err(|_| "local_copy_invalid".to_owned())
+                                .and_then(|f| {
+                                    Clip::decode(f).map_err(|_| "viewer_failed".to_owned())
+                                })?,
+                        )
+                    } else {
+                        None
+                    };
+                    Ok((path, file, clip))
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
@@ -386,10 +423,11 @@ impl ArtifactMedia {
                     return;
                 }
                 match downloaded {
-                    Ok((path, file))
+                    Ok((path, file, clip))
                         if client.claim_artifact_presentation(&identity)
                             && client.complete_artifact_presentation(&identity, None) =>
                     {
+                        view.audio = clip.map(|clip| cx.new(|_| AudioPlayer::new(clip)));
                         view.video_file = file;
                         view.path = Some(path);
                     }
@@ -427,7 +465,12 @@ impl Render for ArtifactMedia {
             .items_center();
         let container = match &self.placement {
             MediaPlacement::Timeline(owner) => {
-                if self.is_video() {
+                if self.is_audio() {
+                    if let Some(audio) = &self.audio {
+                        return container.h_full().child(audio.clone()).into_any_element();
+                    }
+                    container.h_full()
+                } else if self.is_video() {
                     let owner = owner.clone();
                     let artifact = self.artifact.clone();
                     let generation = self.generation;
@@ -459,45 +502,46 @@ impl Render for ArtifactMedia {
                         ))
                         .on_click(play)
                         .into_any_element();
+                } else {
+                    let height = px(360.);
+                    let tile = container.max_w(px(560.)).h(height);
+                    if let Some(path) = self.path.clone() {
+                        let owner = owner.clone();
+                        let artifact = self.artifact.clone();
+                        let generation = self.generation;
+                        // Auto width keeps the visible image at the start of the message.
+                        return tile
+                            .justify_start()
+                            .child(
+                                img(path.clone())
+                                    .id("generated-image-preview")
+                                    .h(height)
+                                    .min_w_0()
+                                    .max_w(relative(1.))
+                                    .rounded_2xl()
+                                    .object_fit(ObjectFit::Contain)
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = owner.update(cx, |screen, cx| {
+                                            if screen.client.authorization_connection_generation()
+                                                == generation
+                                            {
+                                                screen.preview_media(
+                                                    MediaPreview::Artifact {
+                                                        artifact: artifact.clone(),
+                                                        verified_path: Some(path.clone()),
+                                                    },
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    }),
+                            )
+                            .into_any_element();
+                    }
+                    tile
                 }
-                let height = px(360.);
-                let tile = container.max_w(px(560.)).h(height);
-                if let Some(path) = self.path.clone() {
-                    let owner = owner.clone();
-                    let artifact = self.artifact.clone();
-                    let generation = self.generation;
-                    // Auto width keeps the visible image at the start of the message.
-                    return tile
-                        .justify_start()
-                        .child(
-                            img(path.clone())
-                                .id("generated-image-preview")
-                                .h(height)
-                                .min_w_0()
-                                .max_w(relative(1.))
-                                .rounded_2xl()
-                                .object_fit(ObjectFit::Contain)
-                                .cursor_pointer()
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    let _ = owner.update(cx, |screen, cx| {
-                                        if screen.client.authorization_connection_generation()
-                                            == generation
-                                        {
-                                            screen.preview_media(
-                                                MediaPreview::Artifact {
-                                                    artifact: artifact.clone(),
-                                                    verified_path: Some(path.clone()),
-                                                },
-                                                cx,
-                                            );
-                                        }
-                                    });
-                                }),
-                        )
-                        .into_any_element();
-                }
-                tile
             }
             MediaPlacement::Viewer(controls) => {
                 if self.is_video() {

@@ -27,6 +27,8 @@ pub struct ComposerModelDisplayPublication {
     pub reasoning_effort: Option<String>,
     pub request: ComposerModelDisplayRequestState,
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speech_voices: Vec<String>,
     // Keep the selected operation contract locally for pre-upload checks.
     #[serde(skip)]
     pub(super) image_inputs: Option<pioneer_protocol::ProviderModelCapabilities>,
@@ -107,7 +109,12 @@ impl ClientCore {
                 reasoning_effort: domain.selected_reasoning_effort.clone(),
                 request: ComposerModelDisplayRequestState::Ready,
                 label: Some(presentation::model_selector_model_display_name(row)),
-                image_inputs: picker.purpose.is_media().then(|| row.capabilities.clone()),
+                speech_voices: row.capabilities.speech_voices.clone(),
+                image_inputs: matches!(
+                    picker.purpose,
+                    pioneer_protocol::ModelPurpose::Image | pioneer_protocol::ModelPurpose::Video
+                )
+                .then(|| row.capabilities.clone()),
                 reasoning_effort_label: picker
                     .reasoning_rows()
                     .into_iter()
@@ -207,6 +214,7 @@ impl ClientCore {
             reasoning_effort: effort,
             request: ComposerModelDisplayRequestState::Loading,
             label: None,
+            speech_voices: vec![],
             image_inputs: None,
             reasoning_effort_label: None,
         };
@@ -370,13 +378,19 @@ impl ClientCore {
                 )
                 .label;
                 if request.purpose.is_media() {
-                    display.image_inputs = response
+                    let selected = response
                         .models
                         .iter()
                         .find(|model| {
                             model.provider == display.key.provider && model.id == display.key.model
                         })
                         .map(|model| model.capabilities.clone());
+                    if request.purpose == pioneer_protocol::ModelPurpose::Speech {
+                        display.speech_voices =
+                            selected.map(|caps| caps.speech_voices).unwrap_or_default();
+                    } else {
+                        display.image_inputs = selected;
+                    }
                 }
                 display.reasoning_effort_label = response
                     .models

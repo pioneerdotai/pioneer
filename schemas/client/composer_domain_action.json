@@ -380,6 +380,26 @@
     {
       "type": "object",
       "properties": {
+        "SetSpeechVoice": {
+          "type": "object",
+          "properties": {
+            "voice": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "voice"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "SetSpeechVoice"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "SetModeFromUser": {
           "type": "object",
           "properties": {
@@ -1178,7 +1198,13 @@
             "image": {
               "$ref": "#/$defs/ComposerModelSelectionState"
             },
+            "speech": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            },
             "transcription": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            },
+            "video": {
               "$ref": "#/$defs/ComposerModelSelectionState"
             }
           },
@@ -1261,6 +1287,12 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "selected_speech_voice": {
+          "type": [
+            "string",
+            "null"
           ]
         },
         "skill_selections": {
@@ -1791,7 +1823,9 @@
           "enum": [
             "Message",
             "Agent",
-            "Image"
+            "Image",
+            "Video",
+            "Speech"
           ]
         },
         {

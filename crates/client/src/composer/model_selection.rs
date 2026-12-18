@@ -344,13 +344,14 @@ pub fn default_composer_turn_mode() -> ThreadMode {
     ThreadMode::Message
 }
 
-pub fn composer_turn_mode_options() -> [ThreadMode; 5] {
+pub fn composer_turn_mode_options() -> [ThreadMode; 6] {
     [
         ThreadMode::Message,
         ThreadMode::Agent,
         ThreadMode::Chat,
         ThreadMode::Image,
         ThreadMode::Video,
+        ThreadMode::Speech,
     ]
 }
 
@@ -983,7 +984,8 @@ mod tests {
                 ThreadMode::Agent,
                 ThreadMode::Chat,
                 ThreadMode::Image,
-                ThreadMode::Video
+                ThreadMode::Video,
+                ThreadMode::Speech
             ]
         );
     }

@@ -138,6 +138,7 @@ pub fn input_type_and_text(item: &UserInput) -> (&'static str, Option<String>) {
         UserInput::LocalVideo { .. } => ("local_video", None),
         UserInput::Artifact { .. } => ("artifact", None),
         UserInput::AppContext { .. } => (APP_CONTEXT_INPUT_TYPE, None),
+        UserInput::SpeechVoice { .. } => ("speech_voice", None),
         UserInput::Mention { .. } => ("mention", None),
     }
 }

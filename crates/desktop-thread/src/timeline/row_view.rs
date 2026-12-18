@@ -53,7 +53,7 @@ pub(crate) struct RowPresentation {
     spinner: Option<Entity<super::running_indicator::ActivityIndicatorView>>,
     assets: Arc<super::running_indicator::RunningDinoAssetLoader>,
     elapsed: Option<Entity<super::running_indicator::RunningElapsedView>>,
-    snapshot: Arc<pioneer_client::timeline::presentation::TimelineRowSnapshot>,
+    pub(super) snapshot: Arc<pioneer_client::timeline::presentation::TimelineRowSnapshot>,
     projection: pioneer_client::conversation::ConversationViewState,
     content: super::TimelineItemPresentations,
     terminal: Option<super::terminal_registry::TerminalPresentation>,
@@ -879,6 +879,10 @@ impl RowPresentation {
     pub(super) fn shows_generation_placeholder(&self) -> bool {
         self.activity_input().media_placeholder
     }
+    pub(super) fn audio_frame(&self) -> Div {
+        let width = layout::media_placeholder_size(self.key.content_width, self.body_width()).width;
+        div().w(width).h(px(72.)).rounded_2xl().flex_none()
+    }
     pub(super) fn media_placeholder_frame(&self) -> Div {
         let size = layout::media_placeholder_size(self.key.content_width, self.body_width());
         div().w(size.width).h(size.height).flex_none().rounded_2xl()
@@ -1145,7 +1149,9 @@ fn generated_media_refs(
         .filter(|part| {
             matches!(
                 part.kind,
-                TimelineAttachmentKind::Image | TimelineAttachmentKind::Video
+                TimelineAttachmentKind::Image
+                    | TimelineAttachmentKind::Video
+                    | TimelineAttachmentKind::Audio
             )
         })
         .filter_map(|part| part.artifact.as_ref())
@@ -1686,6 +1692,9 @@ mod tests {
         for (mode, state, presentation, placeholder) in [
             ("Image", "starting", "expanded_live", true),
             ("Video", "running", "expanded_live", true),
+            ("Speech", "running", "expanded_live", true),
+            ("Speech", "starting", "collapsed_after_final", true),
+            ("Speech", "completed", "collapsed_after_final", false),
             ("Video", "stalled", "expanded_live", false),
             ("Agent", "running", "expanded_live", false),
             ("Chat", "running", "expanded_live", false),
@@ -1740,6 +1749,7 @@ mod tests {
                 })
                 .expect("expected work indicator");
             let child = RowActivityInput::for_row(row, true);
+            assert_eq!(row.is_running_speech(), mode == "Speech" && placeholder);
             assert_eq!(
                 child.media_placeholder, placeholder,
                 "{mode} {state} {presentation}"

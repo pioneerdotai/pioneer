@@ -994,7 +994,8 @@ impl ClientCore {
                                     }
                                     ProviderModelKind::Chat
                                     | ProviderModelKind::Image
-                                    | ProviderModelKind::Video => {
+                                    | ProviderModelKind::Video
+                                    | ProviderModelKind::Speech => {
                                         sender.provider_list_models(params)
                                     }
                                 }

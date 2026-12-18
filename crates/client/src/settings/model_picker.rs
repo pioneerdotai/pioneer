@@ -894,6 +894,7 @@ fn model_work(session: &Session, provider: String, selector: &ProviderModelSelec
     let kind = match session.mode {
         ProviderModelSelectorMode::Image => ProviderModelKind::Image,
         ProviderModelSelectorMode::Video => ProviderModelKind::Video,
+        ProviderModelSelectorMode::Speech => ProviderModelKind::Speech,
         ProviderModelSelectorMode::Embeddings => ProviderModelKind::Embeddings,
         ProviderModelSelectorMode::Transcription => ProviderModelKind::Transcription,
         _ => ProviderModelKind::Chat,

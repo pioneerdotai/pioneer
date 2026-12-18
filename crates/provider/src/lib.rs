@@ -20,6 +20,8 @@ pub use operation::{GenerationResult, ProviderOperationHandle};
 pub mod image_generation;
 mod media;
 pub use image_generation::{ImageGenerationRequest, ImageGenerationResponse};
+mod speech_generation;
+pub use speech_generation::{SpeechGenerationRequest, SpeechGenerationResponse};
 mod video_generation;
 pub use video_generation::{VideoGenerationRequest, VideoGenerationResponse};
 pub mod messages;

@@ -392,7 +392,9 @@ impl ClientCore {
             };
             let purpose = draft.domain().selected_mode.model_purpose();
             // Loading and rendering must use the same sources as discovery.
-            let mode = if purpose == pioneer_protocol::ModelPurpose::Video {
+            let mode = if purpose == pioneer_protocol::ModelPurpose::Speech {
+                list::ProviderModelSelectorMode::Speech
+            } else if purpose == pioneer_protocol::ModelPurpose::Video {
                 list::ProviderModelSelectorMode::Video
             } else if purpose == pioneer_protocol::ModelPurpose::Image {
                 list::ProviderModelSelectorMode::Image
@@ -761,7 +763,9 @@ impl ClientCore {
                     Ok(mut response) => {
                         if next.purpose.is_media() {
                             response.providers.retain(|provider| {
-                                (if next.purpose == pioneer_protocol::ModelPurpose::Video {
+                                (if next.purpose == pioneer_protocol::ModelPurpose::Speech {
+                                    provider.capabilities.speech_generation
+                                } else if next.purpose == pioneer_protocol::ModelPurpose::Video {
                                     provider.capabilities.video_generation
                                 } else {
                                     provider.capabilities.image_generation

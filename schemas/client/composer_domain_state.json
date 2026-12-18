@@ -41,7 +41,13 @@
         "image": {
           "$ref": "#/$defs/ComposerModelSelectionState"
         },
+        "speech": {
+          "$ref": "#/$defs/ComposerModelSelectionState"
+        },
         "transcription": {
+          "$ref": "#/$defs/ComposerModelSelectionState"
+        },
+        "video": {
           "$ref": "#/$defs/ComposerModelSelectionState"
         }
       },
@@ -124,6 +130,12 @@
         {
           "type": "null"
         }
+      ]
+    },
+    "selected_speech_voice": {
+      "type": [
+        "string",
+        "null"
       ]
     },
     "skill_selections": {
@@ -806,7 +818,9 @@
           "enum": [
             "Message",
             "Agent",
-            "Image"
+            "Image",
+            "Video",
+            "Speech"
           ]
         },
         {

@@ -1,7 +1,7 @@
 //! Shared controls. Catalog sessions and persistence belong to the caller.
 use gpui_kit::component::{
     form::{field, v_form},
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     popover::{Popover, PopoverState},
     scroll::Scrollbar,
     separator::Separator,
@@ -28,7 +28,7 @@ const MODEL_LIST_HEIGHT: f32 = 260.0;
 
 pub type ApiProviderTitle = fn(&str) -> Option<String>;
 type Translate = fn(&str) -> String;
-type OnChange = Rc<dyn Fn(ModelPickerChange, &mut App)>;
+type OnChange<T = ModelPickerChange> = Rc<dyn Fn(T, &mut App)>;
 
 #[derive(Clone)]
 pub enum ModelPickerChange {
@@ -304,7 +304,9 @@ impl ModelPicker {
         let transcription = self.mode == ProviderModelSelectorMode::Transcription;
         let media = matches!(
             self.mode,
-            ProviderModelSelectorMode::Image | ProviderModelSelectorMode::Video
+            ProviderModelSelectorMode::Image
+                | ProviderModelSelectorMode::Video
+                | ProviderModelSelectorMode::Speech
         );
         let row = move |index, model: &ProviderModelInfo| {
             let from_model = transcription
@@ -462,11 +464,11 @@ fn api_title(lookup: Option<ApiProviderTitle>, id: &str) -> Option<String> {
     lookup?(id)
 }
 
-struct Choice {
+struct Choice<T = ModelPickerChange> {
     label: String,
     selected: bool,
     available: bool,
-    change: ModelPickerChange,
+    change: T,
 }
 
 #[derive(Clone)]
@@ -554,11 +556,11 @@ impl ChoicePopover {
             )
     }
 
-    fn rows(
+    fn rows<T: Clone + 'static>(
         &self,
-        rows: Vec<Choice>,
+        rows: Vec<Choice<T>>,
         empty: Option<String>,
-        change: &OnChange,
+        change: &OnChange<T>,
         cx: &mut Context<PopoverState>,
     ) -> AnyElement {
         if let Some(empty) = empty.filter(|_| rows.is_empty()) {
@@ -596,6 +598,67 @@ impl ChoicePopover {
                     .child(Scrollbar::vertical(&self.scroll)),
             )
             .into_any_element()
+    }
+}
+
+/// A searchable list of named options using the same popover as the provider field.
+pub struct SearchablePicker {
+    popover: ChoicePopover,
+    search: Entity<InputState>,
+    options: Rc<[String]>,
+    empty: String,
+    _search_changes: Subscription,
+}
+
+impl SearchablePicker {
+    pub fn new(
+        id: &'static str,
+        options: Vec<String>,
+        placeholder: String,
+        empty: String,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let popover = ChoicePopover::new(id);
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let scroll = popover.scroll.clone();
+        let changes = window.subscribe(&search, cx, move |_, event: &InputEvent, window, _| {
+            if matches!(event, InputEvent::Change) {
+                scroll.set_offset(point(px(0.), px(0.)));
+                window.refresh();
+            }
+        });
+        Self {
+            popover,
+            search,
+            options: options.into(),
+            empty,
+            _search_changes: changes,
+        }
+    }
+
+    pub fn render(&self, selected: String, on_change: impl Fn(String, &mut App) + 'static) -> Div {
+        let search = self.search.clone();
+        let list = self.popover.clone();
+        let options = self.options.clone();
+        let empty = self.empty.clone();
+        let change: OnChange<String> = Rc::new(on_change);
+        self.popover.render(selected.clone(), false, move |_, cx| {
+            let query = search.read(cx).value().trim().to_lowercase();
+            let rows = options
+                .iter()
+                .filter(|label| query.is_empty() || label.to_lowercase().contains(query.as_str()))
+                .map(|label| Choice {
+                    label: label.clone(),
+                    selected: label == &selected,
+                    available: true,
+                    change: label.clone(),
+                })
+                .collect();
+            search_panel(&search)
+                .child(list.rows(rows, Some(empty.clone()), &change, cx))
+                .into_any_element()
+        })
     }
 }
 
@@ -646,11 +709,11 @@ impl RowColors {
     }
 }
 
-fn option_row(
+fn option_row<T: Clone + 'static>(
     id: String,
     selected: bool,
-    change: Option<ModelPickerChange>,
-    on_change: OnChange,
+    change: Option<T>,
+    on_change: OnChange<T>,
     popover: Entity<PopoverState>,
     colors: RowColors,
 ) -> Stateful<Div> {

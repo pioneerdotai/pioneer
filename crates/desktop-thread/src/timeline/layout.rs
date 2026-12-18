@@ -41,7 +41,7 @@ pub(super) fn media_placeholder_size(content_width: Pixels, body_width: Pixels) 
 pub(super) fn is_standalone_media(content: &TimelineItemPresentation) -> bool {
     matches!(content.kind, TimelineItemKind::AgentMessage)
         && matches!(content.attachments.as_slice(), [part]
-            if matches!(part.kind, TimelineAttachmentKind::Image | TimelineAttachmentKind::Video)
+            if matches!(part.kind, TimelineAttachmentKind::Image | TimelineAttachmentKind::Video | TimelineAttachmentKind::Audio)
                 && content.text == part.title)
         && content.html_publications.is_empty()
 }

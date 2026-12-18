@@ -948,6 +948,28 @@ impl Provider for AuthorityBoundProvider {
         Ok(result)
     }
 
+    fn supports_speech_generation(&self) -> bool {
+        self.inner.supports_speech_generation()
+    }
+    fn speech_usage_profile(&self) -> crate::ProviderUsageProfile {
+        self.inner.speech_usage_profile()
+    }
+    async fn list_speech_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        self.ensure_not_revoked()?;
+        let models = self.public_result(self.inner.list_speech_models().await)?;
+        self.ensure_not_revoked()?;
+        Ok(models)
+    }
+    async fn generate_speech(
+        &self,
+        request: crate::SpeechGenerationRequest,
+    ) -> Result<crate::SpeechGenerationResponse> {
+        self.ensure_not_revoked()?;
+        let audio = self.public_result(self.inner.generate_speech(request).await)?;
+        self.ensure_not_revoked()?;
+        Ok(audio)
+    }
+
     fn supports_video_generation(&self) -> bool {
         self.inner.supports_video_generation()
     }
@@ -1017,6 +1039,7 @@ impl Provider for AuthorityBoundProvider {
             ModelPurpose::Chat => self.inner.list_models().await,
             ModelPurpose::Image => self.list_image_models().await,
             ModelPurpose::Video => self.list_video_models().await,
+            ModelPurpose::Speech => self.list_speech_models().await,
             ModelPurpose::Embeddings => self.inner.list_embedding_models().await,
             ModelPurpose::Transcription => self.inner.list_transcription_models().await,
         })?;

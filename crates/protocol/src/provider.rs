@@ -57,6 +57,8 @@ pub struct ProviderSummaryCapabilities {
     #[serde(default)]
     pub video_generation: bool,
     #[serde(default)]
+    pub speech_generation: bool,
+    #[serde(default)]
     pub embeddings: bool,
     #[serde(default)]
     pub transcription: bool,
@@ -89,6 +91,7 @@ pub enum ModelPurpose {
     Chat,
     Image,
     Video,
+    Speech,
     Embeddings,
     Transcription,
 }
@@ -98,6 +101,7 @@ impl ModelPurpose {
         match self {
             Self::Image => Some("image"),
             Self::Video => Some("video"),
+            Self::Speech => Some("speech"),
             Self::Chat | Self::Embeddings | Self::Transcription => None,
         }
     }
@@ -219,6 +223,10 @@ pub struct ProviderModelCapabilities {
     /// A single source photo can anchor the opening frame of a video.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_first_frame: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speech_voices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_format: Option<String>,
 }
 
 impl ProviderModelCapabilities {

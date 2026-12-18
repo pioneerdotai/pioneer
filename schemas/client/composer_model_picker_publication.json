@@ -360,6 +360,8 @@
       "enum": [
         "chat",
         "image",
+        "video",
+        "speech",
         "embeddings",
         "transcription"
       ]
@@ -495,6 +497,18 @@
             }
           ]
         },
+        "speech_format": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "speech_voices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "streaming": {
           "type": [
             "boolean",
@@ -514,6 +528,13 @@
           ]
         },
         "transcription": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "video_first_frame": {
+          "description": "A single source photo can anchor the opening frame of a video.",
           "type": [
             "boolean",
             "null"
@@ -991,6 +1012,8 @@
       "enum": [
         "Chat",
         "Image",
+        "Video",
+        "Speech",
         "Compaction",
         "AuxiliaryChat",
         "SelfImprovement",
@@ -1117,7 +1140,15 @@
           "type": "boolean",
           "default": false
         },
+        "speech_generation": {
+          "type": "boolean",
+          "default": false
+        },
         "transcription": {
+          "type": "boolean",
+          "default": false
+        },
+        "video_generation": {
           "type": "boolean",
           "default": false
         }

@@ -2716,6 +2716,7 @@ fn user_message_text_and_attachments(input: &[UserInput]) -> (String, Vec<UserMe
                     attachment: attachment.clone(),
                 });
             }
+            UserInput::SpeechVoice { .. } => {}
             UserInput::Mention { name, .. } => {
                 text_parts.push(format!("mention: {name}"));
             }

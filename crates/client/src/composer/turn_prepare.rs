@@ -863,7 +863,10 @@ pub fn composer_submission_prerequisites_met(input: ComposerSubmissionPrerequisi
 }
 
 pub fn can_submit_composer_message(input: ComposerSubmitAvailabilityInput<'_>) -> bool {
-    if input.selected_mode == ThreadMode::Video && input.text.trim().is_empty() {
+    if (input.selected_mode == ThreadMode::Speech && input.has_attachments)
+        || (matches!(input.selected_mode, ThreadMode::Video | ThreadMode::Speech)
+            && input.text.trim().is_empty())
+    {
         return false;
     }
     let policy = super::state_machine::ComposerModePolicy::for_mode(input.selected_mode);

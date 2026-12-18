@@ -60,6 +60,7 @@ pub(crate) struct ComposerView {
     pub(super) composer_mention_items: Vec<ComposerMentionCandidate>,
     pub(super) composer_hovered_mode: Option<pioneer_client::timeline::types::ThreadMode>,
     pub(super) capability_picker: Option<Entity<CapabilityPickerState>>,
+    pub(super) speech_settings_dialog: Option<gpui_kit::component::dialog::DialogId>,
     pub(super) composer_model_picker: Option<(Entity<ComposerModelPickerView>, Subscription)>,
     pub(crate) api_provider_title: Option<fn(&str) -> Option<String>>,
     pub(super) composer_upload_error: Option<String>,
@@ -222,12 +223,7 @@ impl ComposerView {
                 }
             });
             let release = cx.on_release_in(window, |view, window, cx| {
-                if let Some(picker) = view.capability_picker.take() {
-                    picker.update(cx, |picker, cx| picker.close(window, cx));
-                }
-                if let Some((picker, _)) = view.composer_model_picker.take() {
-                    picker.update(cx, |picker, cx| picker.close(window, cx));
-                }
+                view.close_composer_pickers(window, cx);
                 if view
                     .composer_state
                     .read(cx)
@@ -265,6 +261,7 @@ impl ComposerView {
                 composer_mention_items: Vec::new(),
                 composer_hovered_mode: None,
                 capability_picker: None,
+                speech_settings_dialog: None,
                 composer_model_picker: None,
                 api_provider_title: None,
                 composer_upload_error: None,
@@ -446,6 +443,7 @@ impl ComposerView {
             let placeholder = match mode {
                 Some(ThreadMode::Image) => t!("chat.composer.image_placeholder"),
                 Some(ThreadMode::Video) => t!("chat.composer.video_placeholder"),
+                Some(ThreadMode::Speech) => t!("chat.composer.speech_placeholder"),
                 Some(ThreadMode::Chat) => t!("chat.composer.ask_placeholder"),
                 _ => t!("chat.composer.placeholder"),
             };
@@ -481,12 +479,7 @@ impl ComposerView {
         {
             self.file_task.take();
             self.send_task.take();
-            if let Some(picker) = self.capability_picker.take() {
-                picker.update(cx, |picker, cx| picker.close(window, cx));
-            }
-            if let Some((picker, _)) = self.composer_model_picker.take() {
-                picker.update(cx, |picker, cx| picker.close(window, cx));
-            }
+            self.close_composer_pickers(window, cx);
             self.files.retire_mount(&self.thread_id, self.mount);
         }
         // Compare against the last completed synchronization, never a "before"
@@ -586,14 +579,22 @@ impl ComposerView {
             self.file_task.take();
             self.send_task.take();
             self.files.retire_mount(&self.thread_id, self.mount);
-            if let Some(picker) = self.capability_picker.take() {
-                picker.update(cx, |picker, cx| picker.close(window, cx));
-            }
-            if let Some((picker, _)) = self.composer_model_picker.take() {
-                picker.update(cx, |picker, cx| picker.close(window, cx));
-            }
+            self.close_composer_pickers(window, cx);
         }
     }
+    fn close_composer_pickers(&mut self, window: &mut Window, cx: &mut App) {
+        use gpui_kit::component::WindowExt;
+        if let Some(id) = self.speech_settings_dialog.take() {
+            window.close_dialog_by_id(id, cx);
+        }
+        if let Some(picker) = self.capability_picker.take() {
+            picker.update(cx, |picker, cx| picker.close(window, cx));
+        }
+        if let Some((picker, _)) = self.composer_model_picker.take() {
+            picker.update(cx, |picker, cx| picker.close(window, cx));
+        }
+    }
+
     pub(crate) fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.voice
             .update(cx, |voice, cx| voice.set_window_active(active, cx));

@@ -3659,6 +3659,26 @@
         {
           "type": "object",
           "properties": {
+            "SetSpeechVoice": {
+              "type": "object",
+              "properties": {
+                "voice": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "voice"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "SetSpeechVoice"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "SetModeFromUser": {
               "type": "object",
               "properties": {
@@ -3998,7 +4018,13 @@
             "image": {
               "$ref": "#/$defs/ComposerModelSelectionState"
             },
+            "speech": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            },
             "transcription": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            },
+            "video": {
               "$ref": "#/$defs/ComposerModelSelectionState"
             }
           },
@@ -4081,6 +4107,12 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "selected_speech_voice": {
+          "type": [
+            "string",
+            "null"
           ]
         },
         "skill_selections": {
@@ -6710,6 +6742,8 @@
       "enum": [
         "chat",
         "image",
+        "video",
+        "speech",
         "embeddings",
         "transcription"
       ]
@@ -8348,6 +8382,8 @@
       "enum": [
         "Chat",
         "Image",
+        "Video",
+        "Speech",
         "Compaction",
         "AuxiliaryChat",
         "SelfImprovement",
@@ -9978,7 +10014,9 @@
           "enum": [
             "Message",
             "Agent",
-            "Image"
+            "Image",
+            "Video",
+            "Speech"
           ]
         },
         {
@@ -10493,6 +10531,22 @@
     },
     "UserInput": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "speechVoice"
+            },
+            "voice": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "voice"
+          ]
+        },
         {
           "type": "object",
           "properties": {

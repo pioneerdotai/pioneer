@@ -7,6 +7,7 @@ mod commands;
 mod owner;
 mod permission_selector;
 mod queries;
+mod speech_settings;
 mod startup;
 mod view;
 mod voice;

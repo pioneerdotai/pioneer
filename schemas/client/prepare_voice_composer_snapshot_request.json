@@ -886,7 +886,9 @@
           "enum": [
             "Message",
             "Agent",
-            "Image"
+            "Image",
+            "Video",
+            "Speech"
           ]
         },
         {

@@ -114,6 +114,7 @@ impl ComposerView {
         let capabilities = self.effective_composer_capabilities();
         let skill_chips = self.composer_skill_chips();
         let policy = self.composer_domain().mode_policy();
+        let speech_voice = self.speech_voice_picker(cx);
         let app_context = self.app_context_state();
         let unsupported_image_input = self.composer_domain().has_unsupported_attachments()
             || (policy.mode.is_media() && app_context.attachment().is_some());
@@ -133,7 +134,13 @@ impl ComposerView {
                 ask_unavailable.then(|| t!("chat.composer.ask_runtime_unavailable").to_string())
             })
             .or_else(|| {
-                unsupported_image_input.then(|| t!("chat.composer.image_files_only").to_string())
+                unsupported_image_input.then(|| {
+                    if !policy.allows_attachments {
+                        t!("chat.composer.speech_text_only").to_string()
+                    } else {
+                        t!("chat.composer.image_files_only").to_string()
+                    }
+                })
             })
             .or_else(|| self.composer_upload_error.clone());
         let microphone_error = self.desktop_microphone_error_message(cx);
@@ -191,7 +198,8 @@ impl ComposerView {
         let desktop_voice_context_locked = self.desktop_voice_context_locked();
         let desktop_voice_hold_ui_active = self.voice.read(cx).desktop_voice_hold_ui_active();
         let desktop_voice_send_processing = self.voice.read(cx).desktop_voice_send_processing();
-        let voice_entry_availability = if unsupported_image_input
+        let voice_entry_availability = if !policy.allows_attachments
+            || unsupported_image_input
             || (policy.mode.is_media() && !attachments.is_empty())
             || ask_unavailable
             || show_app_context
@@ -374,7 +382,8 @@ impl ComposerView {
                                             })
                                             .when(!message_mode, |this| {
                                                 this.child(self.render_composer_model_selector(cx))
-                                            }),
+                                            })
+                                            .when_some(speech_voice, |this, voice| this.child(voice)),
                                     )
                                     .child(
                                         h_flex()

@@ -23,6 +23,8 @@
       "enum": [
         "chat",
         "image",
+        "video",
+        "speech",
         "embeddings",
         "transcription"
       ]

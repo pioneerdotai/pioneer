@@ -204,9 +204,17 @@ pub(super) fn normalize_tool_free_turn_params(
         params.execution_backend =
             Some(pioneer_protocol::AgentExecutionBackend::ApiProvider { provider });
         let mut has_content = false;
+        let speech = params.mode == Some(pioneer_protocol::ThreadMode::Speech);
+        let mut voice_seen = false;
         for part in &params.input {
             match part {
                 UserInput::Text { text, .. } => has_content |= !text.trim().is_empty(),
+                UserInput::SpeechVoice { voice }
+                    if speech && !voice_seen && !voice.trim().is_empty() =>
+                {
+                    voice_seen = true
+                }
+                _ if speech => return Err("Speech takes text and one voice only."),
                 UserInput::Artifact {
                     artifact_id,
                     version_id: Some(version),
@@ -215,6 +223,9 @@ pub(super) fn normalize_tool_free_turn_params(
                 }
                 _ => return Err("Media generation accepts text and uploaded source images only."),
             }
+        }
+        if speech && !has_content {
+            return Err("Enter text to read aloud.");
         }
         if params.mode == Some(pioneer_protocol::ThreadMode::Video)
             && !params
@@ -247,6 +258,8 @@ pub(super) fn normalize_tool_free_turn_params(
     }
     for input in &params.input {
         match input {
+            UserInput::SpeechVoice { .. }
+                if params.mode == Some(pioneer_protocol::ThreadMode::Speech) => {}
             UserInput::AppContext { .. } | UserInput::Text { .. } | UserInput::Artifact { .. } => {}
             UserInput::Image { url }
             | UserInput::Audio { url }
@@ -698,6 +711,29 @@ mod tests {
             permission_profile: None,
             cli_runtime_options: None,
         }
+    }
+
+    #[test]
+    fn speech_accepts_one_voice_and_requires_text_without_attachments() {
+        let mut params = message_params();
+        params.mode = Some(ThreadMode::Speech);
+        params.model_provider = Some("openrouter".into());
+        params.model = Some("tts".into());
+        let voice = UserInput::SpeechVoice {
+            voice: "Kore".into(),
+        };
+        params.input.push(voice.clone());
+        super::normalize_tool_free_turn_params(&mut params).unwrap();
+        params.input.push(voice.clone());
+        assert!(super::normalize_tool_free_turn_params(&mut params).is_err());
+        params.input.pop();
+        params.input.push(UserInput::Artifact {
+            artifact_id: "photo".into(),
+            version_id: Some("v1".into()),
+        });
+        assert!(super::normalize_tool_free_turn_params(&mut params).is_err());
+        params.input = vec![voice];
+        assert!(super::normalize_tool_free_turn_params(&mut params).is_err());
     }
 
     #[test]

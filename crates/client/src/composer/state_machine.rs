@@ -83,6 +83,8 @@ pub struct ComposerDomainState {
     pub skill_selections: Vec<ComposerSkillSelection>,
     #[serde(default = "default_composer_turn_mode")]
     pub selected_mode: ThreadMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_speech_voice: Option<String>,
     #[serde(default)]
     pub mode_manually_selected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,6 +118,7 @@ impl Default for ComposerDomainState {
             capabilities: Vec::new(),
             skill_selections: Vec::new(),
             selected_mode: default_composer_turn_mode(),
+            selected_speech_voice: None,
             mode_manually_selected: false,
             selected_provider: None,
             capability_target: ComposerCapabilityTarget::native(),
@@ -158,7 +161,7 @@ impl ComposerModePolicy {
             uses_model: !matches!(mode, ThreadMode::Message),
             shows_permissions: agent,
             allows_tools: agent,
-            allows_attachments: true,
+            allows_attachments: !matches!(mode, ThreadMode::Speech),
             allows_runtimes: conversational,
             allows_reasoning: conversational,
             allows_steering: !mode.is_tool_free(),
@@ -174,10 +177,11 @@ impl Default for ComposerModePolicy {
 
 impl ComposerDomainState {
     pub fn has_unsupported_attachments(&self) -> bool {
-        self.selected_mode.is_media()
-            && self.attachments.iter().any(|attachment| {
-                attachment.kind != super::attachments::ComposerAttachmentKind::Image
-            })
+        (self.selected_mode == ThreadMode::Speech && !self.attachments.is_empty())
+            || self.selected_mode.is_media()
+                && self.attachments.iter().any(|attachment| {
+                    attachment.kind != super::attachments::ComposerAttachmentKind::Image
+                })
     }
 
     pub fn mode_policy(&self) -> ComposerModePolicy {
@@ -264,6 +268,9 @@ pub enum ComposerDomainAction {
     ToggleSkillSelection {
         picker: ComposerSkillPickerProjection,
         selection: ComposerSkillSelection,
+    },
+    SetSpeechVoice {
+        voice: String,
     },
     SetModeFromUser {
         mode: ThreadMode,
@@ -431,6 +438,11 @@ pub fn reduce_composer_domain_state(
             )
             .selections;
         }
+        ComposerDomainAction::SetSpeechVoice { voice } => {
+            if next.selected_mode == ThreadMode::Speech && !voice.trim().is_empty() {
+                next.selected_speech_voice = Some(voice);
+            }
+        }
         ComposerDomainAction::SetModeFromUser { mode } => {
             if mode.is_tool_free() {
                 next.selected_mentions.clear();
@@ -591,6 +603,12 @@ pub fn reduce_composer_domain_state(
                 capability_target_for_selection(state, next.selected_provider.as_deref(), None);
         }
     }
+    if next.selected_mode != ThreadMode::Speech
+        || next.selected_provider != state.selected_provider
+        || next.selected_model != state.selected_model
+    {
+        next.selected_speech_voice = None;
+    }
     if next.selected_mode.is_media() {
         next.selected_mentions.clear();
         next.selected_context_authority = None;
@@ -600,7 +618,7 @@ pub fn reduce_composer_domain_state(
     }
     match next.selected_mode {
         ThreadMode::Message => clear_execution_only_state(&mut next),
-        ThreadMode::Chat | ThreadMode::Image | ThreadMode::Video => {
+        ThreadMode::Chat | ThreadMode::Image | ThreadMode::Video | ThreadMode::Speech => {
             // Keep the model, attachments and the Agent preference for the next switch.
             next.capabilities.clear();
             next.skill_selections.clear();
@@ -608,7 +626,8 @@ pub fn reduce_composer_domain_state(
         ThreadMode::Agent => {}
     }
 
-    let payload_changed = next.attachments != state.attachments
+    let payload_changed = next.selected_speech_voice != state.selected_speech_voice
+        || next.attachments != state.attachments
         || next.capabilities != state.capabilities
         || next.skill_selections != state.skill_selections
         || next.reply_target != state.reply_target
@@ -1058,6 +1077,38 @@ mod tests {
             cleared.state.selected_permission_mode,
             default_composer_permission_mode()
         );
+    }
+
+    #[test]
+    fn speech_voice_belongs_to_one_provider_and_model() {
+        let initial = ComposerDomainState {
+            selected_mode: ThreadMode::Speech,
+            selected_provider: Some("openrouter".into()),
+            selected_model: Some("first".into()),
+            ..Default::default()
+        };
+        let selected = reduce_composer_domain_state(
+            &initial,
+            ComposerDomainAction::SetSpeechVoice {
+                voice: "Kore".into(),
+            },
+        )
+        .state;
+        assert_eq!(selected.selected_speech_voice.as_deref(), Some("Kore"));
+        assert!(!selected.mode_policy().allows_attachments);
+        for action in [
+            ComposerDomainAction::SetModelSelectionFromUser {
+                provider: Some("openrouter".into()),
+                model: Some("other".into()),
+                capability_target: None,
+            },
+            ComposerDomainAction::SetModeFromUser {
+                mode: ThreadMode::Video,
+            },
+        ] {
+            let changed = reduce_composer_domain_state(&selected, action).state;
+            assert!(changed.selected_speech_voice.is_none());
+        }
     }
 
     #[test]

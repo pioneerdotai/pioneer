@@ -93,7 +93,13 @@ pub fn turn_start_params_from_plan(plan: TurnStartParamsPlan) -> TurnStartParams
     let omit_text_options = is_message || plan.mode.is_some_and(ThreadMode::is_media);
     let agent = !matches!(
         plan.mode,
-        Some(ThreadMode::Message | ThreadMode::Chat | ThreadMode::Image | ThreadMode::Video)
+        Some(
+            ThreadMode::Message
+                | ThreadMode::Chat
+                | ThreadMode::Image
+                | ThreadMode::Video
+                | ThreadMode::Speech
+        )
     );
     TurnStartParams {
         service_mode: if omit_text_options

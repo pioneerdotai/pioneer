@@ -709,9 +709,12 @@ impl super::row_view::RowPresentation {
             TimelineRowTopSpacing::Compact => TimelineRowTopSpacing::Standard,
             other => other,
         };
-        let tile = self
-            .media_placeholder_frame()
-            .debug_selector(|| "media-generation-placeholder".into());
+        let tile = if self.snapshot.is_running_speech() {
+            self.audio_frame()
+        } else {
+            self.media_placeholder_frame()
+        }
+        .debug_selector(|| "media-generation-placeholder".into());
         let tile = if cx.reduce_motion() {
             tile.bg(cx.theme().muted)
         } else {

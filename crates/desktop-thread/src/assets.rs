@@ -11,6 +11,8 @@ pub(crate) enum PioneerIconName {
     Infinity,
     Image,
     Video,
+    Speech,
+    Pause,
     Lightbulb,
     LayoutGridCircles,
     Mcp,
@@ -38,6 +40,8 @@ impl IconNamed for PioneerIconName {
         match self {
             Self::Image => "icons/image.svg",
             Self::Video => "icons/video.svg",
+            Self::Speech => "icons/speech.svg",
+            Self::Pause => "icons/pause.svg",
             Self::AtSign => "icons/at-sign.svg",
             Self::Clock => "icons/clock.svg",
             Self::Copy => "icons/copy.svg",

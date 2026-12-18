@@ -979,7 +979,13 @@
             "image": {
               "$ref": "#/$defs/ComposerModelSelectionState"
             },
+            "speech": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            },
             "transcription": {
+              "$ref": "#/$defs/ComposerModelSelectionState"
+            },
+            "video": {
               "$ref": "#/$defs/ComposerModelSelectionState"
             }
           },
@@ -1062,6 +1068,12 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "selected_speech_voice": {
+          "type": [
+            "string",
+            "null"
           ]
         },
         "skill_selections": {
@@ -1203,6 +1215,12 @@
         },
         "request": {
           "$ref": "#/$defs/ComposerModelDisplayRequestState"
+        },
+        "speech_voices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
@@ -1982,6 +2000,8 @@
       "enum": [
         "chat",
         "image",
+        "video",
+        "speech",
         "embeddings",
         "transcription"
       ]
@@ -2208,7 +2228,9 @@
           "enum": [
             "Message",
             "Agent",
-            "Image"
+            "Image",
+            "Video",
+            "Speech"
           ]
         },
         {
@@ -2693,6 +2715,22 @@
     },
     "UserInput": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "speechVoice"
+            },
+            "voice": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "voice"
+          ]
+        },
         {
           "type": "object",
           "properties": {

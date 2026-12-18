@@ -107,6 +107,10 @@
           "type": "boolean",
           "default": false
         },
+        "speech_generation": {
+          "type": "boolean",
+          "default": false
+        },
         "transcription": {
           "type": "boolean",
           "default": false

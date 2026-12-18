@@ -40,7 +40,9 @@ impl RowPresentation {
             .filter(|part| {
                 matches!(
                     part.kind,
-                    TimelineAttachmentKind::Image | TimelineAttachmentKind::Video
+                    TimelineAttachmentKind::Image
+                        | TimelineAttachmentKind::Video
+                        | TimelineAttachmentKind::Audio
                 )
             })
             .count();
@@ -48,7 +50,12 @@ impl RowPresentation {
             .w_full()
             .gap_2()
             .children(self.generated_media.iter().map(|media| {
-                if media.read(cx).is_video() {
+                if media.read(cx).is_audio() {
+                    self.audio_frame()
+                        .bg(cx.theme().muted)
+                        .child(media.clone())
+                        .into_any_element()
+                } else if media.read(cx).is_video() {
                     self.media_placeholder_frame()
                         .debug_selector(|| "timeline-video-placeholder".into())
                         .bg(cx.theme().muted)

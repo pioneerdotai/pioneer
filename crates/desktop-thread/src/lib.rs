@@ -5,6 +5,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 mod approvals;
 mod artifacts;
 mod assets;
+mod audio_player;
 mod avatar;
 mod binding;
 mod buttons;

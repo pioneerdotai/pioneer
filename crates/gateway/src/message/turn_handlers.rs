@@ -1220,6 +1220,7 @@ impl TurnStartSuccessResponse {
 
 fn cli_runtime_forbidden_input_kind(input: &UserInput) -> Option<&'static str> {
     match input {
+        UserInput::SpeechVoice { .. } => Some("speech_voice"),
         UserInput::Text { .. } | UserInput::AppContext { .. } => None,
         UserInput::Image { .. }
         | UserInput::LocalImage { .. }
@@ -15487,6 +15488,8 @@ pub(super) fn provider_model_from_runtime_model_for_reasoning_lookup(
             min_input_images: None,
             max_input_images: None,
             video_first_frame: None,
+            speech_voices: vec![],
+            speech_format: None,
             output_modalities: (!model.output_modalities.is_empty())
                 .then_some(model.output_modalities),
         },
@@ -16496,6 +16499,8 @@ mod tests {
                 min_input_images: None,
                 max_input_images: None,
                 video_first_frame: None,
+                speech_voices: vec![],
+                speech_format: None,
                 output_modalities: None,
                 transcription: None,
             },

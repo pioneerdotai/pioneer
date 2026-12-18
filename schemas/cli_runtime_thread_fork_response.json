@@ -522,7 +522,8 @@
             "Message",
             "Agent",
             "Image",
-            "Video"
+            "Video",
+            "Speech"
           ]
         },
         {
