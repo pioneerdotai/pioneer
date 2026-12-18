@@ -19,6 +19,8 @@ pub(super) struct Execution {
     pub(super) resolution: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) program: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) tripwire: Option<Value>,
     attempt_no: u64,
     status: Status,
     started_at: Option<u64>,
@@ -53,6 +55,7 @@ impl Execution {
             suspension_id: None,
             resolution: None,
             program: None,
+            tripwire: None,
             attempt_no: 1,
             status: Status::Running,
             started_at,
@@ -112,6 +115,14 @@ impl Run {
             .transition(status, error);
         self.changed_step = Some(id.to_owned());
     }
+
+    pub(super) fn stop_at_guard(&mut self, id: &str, cause: Value) {
+        self.executions
+            .entry(id.to_owned())
+            .or_insert_with(|| Execution::new(None))
+            .tripwire = Some(cause);
+        self.reject(id, Status::Tripwire, "tripwire");
+    }
     pub(super) fn success(&self, id: &str) -> bool {
         !self.pending_next(id)
             && self
@@ -147,6 +158,13 @@ impl Run {
                 })
         })
     }
+    pub(super) fn tripwire(&self) -> Option<&Value> {
+        if self.status != Status::Tripwire {
+            return None;
+        }
+        self.executions.get(self.failure_path()?)?.tripwire.as_ref()
+    }
+
     pub(super) fn failure_path(&self) -> Option<&str> {
         self.error.as_ref()?;
         if self.reconcile_to.is_some() {
@@ -193,6 +211,12 @@ impl Run {
         } else {
             "control"
         });
+        if let Some(cause) = self
+            .tripwire()
+            .or_else(|| exec.and_then(|e| e.tripwire.as_ref()))
+        {
+            event["tripwire"] = cause.clone();
+        }
         if let Some(reason) = self.stop_reason() {
             event["stopReason"] = json!(reason);
         }
@@ -294,6 +318,9 @@ impl Run {
                 "completed":done,"checkpoint":if parent.is_some(){exec.and_then(|e|e.checkpoint)}else{done.then_some((i+1) as i64)},
                 "error":error.map(|code|json!({"code":code,"stepPath":id})),
             });
+            if let Some(cause) = exec.and_then(|e| e.tripwire.as_ref()) {
+                item["tripwire"] = cause.clone();
+            }
             if let Some(attempt) = self.data.attempts.get(id) {
                 item["time"] = attempt["time"].clone();
             }

@@ -15,6 +15,8 @@ pub struct Approval {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Prompt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_label: Option<String>,
     question: String,
     description: Option<String>,
     control: String,
@@ -62,6 +64,7 @@ impl Prompt {
             .step(id)
         );
         Ok(Self {
+            resume_label: None,
             question,
             description: description.map(str::to_owned),
             control,
@@ -84,6 +87,7 @@ impl Prompt {
     }
     pub fn for_action(approval: &Approval) -> Self {
         Self {
+            resume_label: None,
             question: approval.question.clone(),
             description: approval.description.clone(),
             control: "approval".into(),
@@ -390,6 +394,14 @@ impl Run {
         }
         self.reject(&step, Status::TimedOut, "suspension_expired");
         true
+    }
+    pub(super) fn suspension_by_label(&self, label: &str) -> Result<String> {
+        let mut matches = self.all_runs().flat_map(|r| &r.waits).filter(|w| {
+            w.pending() && !w.approval() && w.prompt.resume_label.as_deref() == Some(label)
+        });
+        let selected = matches.next().context("suspension_not_found")?;
+        ensure!(matches.next().is_none(), "ambiguous_resume_label");
+        Ok(selected.id.clone())
     }
     pub(super) fn answer(&mut self, id: &str, reply: Reply, form: Option<&str>) -> Result<()> {
         ensure!(self.can_answer(), "invalid_transition");

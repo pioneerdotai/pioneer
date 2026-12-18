@@ -175,6 +175,7 @@ mod tests {
             Status::Declined,
             Status::Failed,
             Status::TimedOut,
+            Status::Tripwire,
             Status::Succeeded,
         ] {
             assert!(!completion.pending(status, 9));

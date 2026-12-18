@@ -4,6 +4,10 @@ An agent can save a review procedure once, run it on several changes and retriev
 
 ## Timers and triggers
 
+An interval or cron may set `trigger.endAt` in Unix seconds. The last eligible slot is inclusive. Recovery uses the original catch-up policy within that window. When no eligible slot remains the binding becomes `finished` and clears `nextFireAt`. Optional schedule `metadata` is a descriptive JSON object on the binding.
+
+Use `workflow_schedule_set` with `action=run_now`, `workflowId`, `scheduleId` and a fresh `requestId` for an extra invocation of an active calendar trigger. The receipt, occurrence and run commit together. The run records `trigger.kind=manual` and the schedule ID. The public generation and next calendar deadline stay unchanged.
+
 [Timers](examples/timers.json) pass the input through an elapsed absolute date and a relative delay. A running step persists its absolute deadline in milliseconds. The worker wakes at the earliest deadline or a database change. It can still dispatch other branches and release its process between passes. Pausing a run preserves the deadline.
 
 See [automatic starts](../../resources/skills/pioneer/workflows/references/tool-schemas.md#automatic-starts) for the command contract. The [shared scheduler](../triggers/src/lib.rs) computes deadlines and handles missed occurrences for both engines. The [HTTP adapter](../gateway/src/transport/http/webhooks.rs) authenticates incoming POSTs for both endpoint families before reading the body. The existing Tasks route and keystore namespace are stable. Workflow credentials have independent references. Only the reference is stored in the trigger.
@@ -40,7 +44,7 @@ The [input example](examples/input.json) collects three answers in parallel. Eac
 
 Each outstanding question has its own `suspensionId`, `stepPath`, kind, answer schema, optional deadline and available actions in `suspensions`. A run can have pending questions while other branches still execute. Once only questions remain, the run is `suspended`. The run snapshot is the durable source. The Gateway projects one pending questionnaire per open group in a run, including in eligible ancestor threads. New siblings append to that card. The clients keep local drafts by suspension ID while the form is open. Reopening a chat restores unanswered questions. Unsent text stays local.
 
-A client can submit one data answer with `workflow_run_resume`, `runId`, `requestId`, `suspensionId` and `resumeData`. A human can answer or decline in the questionnaire. Each accepted reply is committed against the current run version. Only its addressed branch continues. A declined or expired branch cannot perform its action. Other open decisions remain independent.
+A client can submit one data answer with `workflow_run_resume`, `runId`, `requestId`, `suspensionId` and `resumeData`. An input can declare a nonempty `resumeLabel`. A caller can replace `suspensionId` with that label when exactly one pending input matches across the entire tree. If several items share the label, use the exact ID. A label cannot answer a protected approval. A human can answer or decline in the questionnaire. Each accepted reply is committed against the current run version. Only its addressed branch continues. A declined or expired branch cannot perform its action. Other open decisions remain independent.
 
 When the user declines a question or an approval, the step records `declined` as its status and resolution. The run ends with `status` and `stopReason` set to `declined`. Both `error` and `errorStepPath` stay null. A parallel block waits for outstanding decisions and work already in flight. If another branch fails, the run reports that failure and keeps the declined step's own status. Completed branch results remain available by `stepPath`.
 
@@ -64,7 +68,7 @@ Read `workflow_run_get` with `view=diagnostics` for checkpoints, pending work, r
 
 Set `perStep=true` on `workflow_run`, `workflow_run_fork` or inside `workflow_create.start`. The worker pauses at the next completed top-level stage with `stopReason=per_step`. A parallel block joins before this pause. The last stage finishes normally. Send `workflow_run_resume` with `runId`, a fresh `requestId`, the paused `sequence` as `expectedSequence` and `perStep=true` to advance one more stage. Use `perStep=false` to continue automatically. On `sequence_conflict` inspect the current snapshot before deciding whether to advance. Answering an input is a separate operation.
 
-A top-level `{"type":"bail","id":"cached","predicate":{"op":"truthy","value":{"path":"inputData.cached"}}}` ends the current workflow successfully when its predicate matches and its input satisfies the final output schema. Use `type=tripwire` to fail with reason `tripwire` when the guard matches. A false predicate passes the input through. Neither guard undoes earlier effects.
+A top-level `{"type":"bail","id":"cached","predicate":{"op":"truthy","value":{"path":"inputData.cached"}}}` ends the current workflow successfully when its predicate matches and its input satisfies the final output schema. A matching `type=tripwire` returns terminal status `tripwire` and a structured cause with `stepId`, `reason`, `processorId`, `metadata` and a `retry` hint. The hint never schedules another attempt. The cause follows the selected child through a join and is available in run views and the event journal. A false predicate passes the input through. Neither guard undoes earlier effects.
 
 ## Collections and nested calls
 
@@ -85,6 +89,12 @@ Automatic retries default to zero. Workflow `retryConfig` accepts `attempts` (ex
 Run summaries expose `repetitions` and step views and events carry `repetition`. A loop address is `[loopId, iteration, bodyId]`. `attemptNo` identifies the technical attempt. The last decision includes `predicateResult`, zero-based `matchedConditions` for immediate compound terms and `exitReason`. `retryAt` is an absolute Unix timestamp in milliseconds. The worker commits the decision with the next input or retry deadline before claiming a new invocation. A restart resumes from that decision. Each cycle keeps one graph position and the final result advances the checkpoint. A manual fork targeting the loop starts its first iteration again.
 
 ## Execution
+
+Definitions and graph steps accept an optional `metadata` object. It survives revision reads and bundle export. Keep it free of secrets. Validation reports independent errors with paths and repair suggestions. Successful plans expose `stepMetadata` and `stepOutputs` keyed by ID and `finalOutput` for the final stage.
+
+A mapping source such as `{"step":["fast","backup"],"path":"value"}` uses the first completed non-null output in the listed order, then reads the path. A missing path in that output or no selected branch produces a mapping error. Zero, false, empty strings and empty objects are valid selections. A template interpolates null as empty text. Double-brace placeholders are invalid.
+
+Pass `includeState=true` to `workflow_run_result` or `workflow_run_get` for the selected run's current committed state. This requires full result access even when requesting an early step. It excludes pending branch updates. Ordinary reads omit state.
 
 The graph accepts ordered `input`, `agent`, `mapping`, `classifier`, `state`, `tool`, `code` and `workflow` steps, with `parallel`, `conditional`, `foreach` and `loop` blocks. A graph can consist entirely of mappings. The [two-block example](examples/product.json) compares three options, chooses one and runs two independent checks. The [backlog example](examples/branches.json) gives one branch the first issue and its sibling the original input. The [design example](examples/theme.json) reads both results by branch ID.
 
@@ -148,7 +158,7 @@ Use `view=events` for all available events or pass `afterSequence` for changes. 
 
 Use `workflow_catalog` with `kind=example` and `query=classify` for a [complete triage graph](examples/classify.json). Its sample start includes `inputData.message`, `requestContext.project` and an empty `initialState.reviews` array. It selects the message and project, asks three questions and appends the accepted response to the array.
 
-A `classifier` step uses Decision Models. Authors can define questions inside a workflow revision or reference a reusable, versioned classifier. A single call evaluates all named questions against the selected input and returns `{answers, usage}`. A subsequent `conditional` decides how to act.
+A `classifier` step uses Decision Models. Authors can define questions inside a workflow revision or reference a reusable, versioned classifier. Each question can omit `instructions`. Choice descriptions and score levels may be null. Boolean criteria can describe `true` and `false` independently. Usage is null when unavailable. A single call evaluates all named questions against the selected input and returns `{answers, usage}`. A subsequent `conditional` decides how to act.
 
 | Question | Answer |
 |---|---|

@@ -5682,7 +5682,7 @@ pub fn system_event_lifecycle_status(
             "paused" | "suspended" | "blocked" => Blocked,
             "succeeded" => Completed,
             "failed" | "timed_out" => Failed,
-            "cancelled" | "declined" => Cancelled,
+            "cancelled" | "declined" | "tripwire" => Cancelled,
             _ => return None,
         }),
         _ => context_compaction_status(code, details),
@@ -6715,6 +6715,7 @@ mod tests {
         for (status, expected) in [
             ("suspended", Blocked),
             ("declined", Cancelled),
+            ("tripwire", Cancelled),
             ("failed", Failed),
         ] {
             let details = serde_json::json!({"status":status});

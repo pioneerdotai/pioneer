@@ -353,6 +353,7 @@
 "timeline.workflow.declined" = "却下済み"
 "timeline.workflow.paused" = "一時停止済み"
 "timeline.workflow.cancelling" = "キャンセル中"
+"timeline.workflow.tripwire" = "保護ルールにより停止"
 "timeline.workflow.timed_out" = "タイムアウト"
 "timeline.task.status.blocked" = "ブロック済み"
 "timeline.task.status.cancelled" = "キャンセル済み"

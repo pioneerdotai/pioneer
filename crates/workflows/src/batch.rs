@@ -102,10 +102,12 @@ impl State {
             let mut failed_indices = vec![];
             let mut completed = 0usize;
             let mut failed = 0usize;
+            let mut tripwires = 0usize;
             let mut active = 0usize;
             for child in frames {
                 match child.status {
                     Status::Succeeded => completed += 1,
+                    Status::Tripwire => tripwires += 1,
                     Status::Failed | Status::TimedOut => {
                         failed += 1;
                         if let Some(i) = child.batch.address.as_ref().and_then(|a| a.index) {
@@ -118,6 +120,9 @@ impl State {
             }
             let mut summary = json!({"stepId":id,"type":if g.each{"foreach"}else{"workflow"},"concurrency":g.concurrency,
                 "completed":completed,"failed":failed,"active":active,"total":g.items.len()});
+            if tripwires > 0 {
+                summary["tripwires"] = json!(tripwires);
+            }
             if !failed_indices.is_empty() {
                 summary["failedIndices"] = json!(failed_indices);
             }
@@ -283,7 +288,7 @@ impl Run {
             };
             items.push(json!({
                 "index":index, "childRunId":rid, "address":child.batch.address,
-                "status":child.status, "stepId":child.current(), "error":child.error,
+                "status":child.status, "stepId":child.current(), "error":child.error, "tripwire":child.tripwire(),
                 "errorStepPath":child.failure_path(), "completed":child.outputs.len(),
                 "total":child.ids.len()
             }));
@@ -375,9 +380,10 @@ impl Tick<'_> {
                     // A failed operation takes precedence over a simultaneous
                     // decline, just as it does at a parallel join.
                     if failure.is_none()
-                        || (matches!(failure, Some((Status::Declined, _))) && s != Status::Declined)
+                        || (matches!(failure, Some((Status::Declined, _, _)))
+                            && s != Status::Declined)
                     {
-                        failure = Some((s, child.error.clone()));
+                        failure = Some((s, child.error.clone(), child.tripwire().cloned()));
                     }
                 }
                 Status::Paused => waiting = true,
@@ -520,8 +526,10 @@ impl Tick<'_> {
                 run.status = Status::Cancelled;
                 run.error = None;
             }
-        } else if let Some((status, code)) = failure {
-            if status == Status::Declined {
+        } else if let Some((status, code, tripwire)) = failure {
+            if let Some(cause) = tripwire {
+                run.stop_at_guard(id, cause);
+            } else if status == Status::Declined {
                 run.transition_at(id, Status::Declined, None);
                 if run.branches().is_none() {
                     run.status = Status::Declined;

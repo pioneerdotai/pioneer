@@ -353,6 +353,7 @@
 "timeline.workflow.declined" = "Refusé"
 "timeline.workflow.paused" = "En pause"
 "timeline.workflow.cancelling" = "Annulation en cours"
+"timeline.workflow.tripwire" = "Arrêt par mesure de protection"
 "timeline.workflow.timed_out" = "Délai dépassé"
 "timeline.task.status.blocked" = "Bloquée"
 "timeline.task.status.cancelled" = "Annulée"

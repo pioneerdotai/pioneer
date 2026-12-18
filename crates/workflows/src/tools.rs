@@ -57,6 +57,7 @@ pub fn public_failure(label: &str) -> String {
         | "request_conflict"
         | "sequence_conflict"
         | "revision_conflict"
+        | "ambiguous_resume_label"
         | "suspension_not_found"
         | "suspension_expired"
         | "invalid_resume_data"

@@ -50,11 +50,15 @@ enum Spec {
         catch_up_policy: Option<CatchUpPolicy>,
     },
     Interval {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_at: Option<i64>,
         interval_seconds: i64,
         interval_anchor_at: Option<i64>,
         catch_up_policy: Option<CatchUpPolicy>,
     },
     Cron {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_at: Option<i64>,
         cron_expr: String,
         timezone: String,
         catch_up_policy: Option<CatchUpPolicy>,
@@ -73,6 +77,12 @@ enum Spec {
 }
 
 impl Spec {
+    fn end_at(&self) -> Option<i64> {
+        match self {
+            Self::Interval { end_at, .. } | Self::Cron { end_at, .. } => *end_at,
+            _ => None,
+        }
+    }
     fn timer(&self) -> Option<TriggerSpec> {
         match self {
             Self::ScheduledAt {
@@ -88,6 +98,7 @@ impl Spec {
                 interval_seconds,
                 interval_anchor_at,
                 catch_up_policy,
+                ..
             } => Some(TriggerSpec::Interval {
                 interval_seconds: *interval_seconds,
                 interval_anchor_at: *interval_anchor_at,
@@ -97,6 +108,7 @@ impl Spec {
                 cron_expr,
                 timezone,
                 catch_up_policy,
+                ..
             } => Some(TriggerSpec::Cron {
                 cron_expr: cron_expr.clone(),
                 timezone: timezone.clone(),
@@ -162,6 +174,7 @@ impl Spec {
             Self::External { source } => ensure!(source == "webhook", "invalid_trigger"),
             _ => {}
         }
+        ensure!(self.end_at().is_none_or(|end| end >= 0), "invalid_trigger");
         if let Some(spec) = self.timer() {
             Scheduler::validate(&spec).map_err(|_| {
                 Issue::new(
@@ -186,6 +199,8 @@ enum State {
 #[derive(Serialize, Deserialize)]
 struct Trigger {
     spec: Spec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata: Option<serde_json::Map<String, Value>>,
     state: State,
     generation: i64,
     next: Option<i64>,
@@ -204,9 +219,19 @@ fn trigger_id(key: &str) -> String {
     hash(&["workflow-trigger", key])[..21].to_owned()
 }
 impl Trigger {
+    fn enforce_end(&mut self) {
+        if self
+            .next
+            .zip(self.spec.end_at())
+            .is_some_and(|(next, end)| next > end)
+        {
+            self.next = None;
+            self.state = State::Finished;
+        }
+    }
     fn view(&self, row: &Record) -> Value {
         json!({"scheduleId":row.id,"workflowId":row.workflow_id,"revision":self.template.revision,
-            "generation":self.generation,"state":self.state,"trigger":self.spec,
+            "generation":self.generation,"state":self.state,"trigger":self.spec,"metadata":self.metadata,
             "nextFireAt":self.next,"lastOccurrence":self.last,"runCount":self.count})
     }
     fn row(&self, scope: &Scope, id: &str, wf: &str, version: i64) -> Result<Record> {
@@ -433,13 +458,43 @@ impl WorkflowService {
             (None, None)
         } else {
             let row = load(&self.store, scope, &id, "trigger").await?;
-            let prior: Trigger = serde_json::from_str(&row.body)?;
+            let mut prior: Trigger = serde_json::from_str(&row.body)?;
             ensure!(
                 row.workflow_id == wf && prior.state != State::Deleted,
                 "not_found"
             );
             if let Some(g) = args["expectedGeneration"].as_i64() {
                 ensure!(g == prior.generation, "revision_conflict");
+            }
+            if action == "run_now" {
+                ensure!(
+                    prior.state == State::Active
+                        && prior.spec.timer().is_some()
+                        && !prior.spec.events()
+                        && prior.spec.end_at().is_none_or(|end| now() <= end),
+                    "invalid_transition"
+                );
+                let fire = Fire {
+                    origin: json!({"kind":"manual"}),
+                    data: None,
+                    via: vec![],
+                };
+                // Preserve the armed deadline, cursor and public generation. The
+                // receipt and occurrence must commit with the new run.
+                let ids = prior
+                    .dispatch(
+                        &self.store,
+                        &*self.host,
+                        &row,
+                        vec![fire],
+                        vec![],
+                        Some((&key, &signature)),
+                    )
+                    .await?;
+                if let Some(ids) = ids {
+                    return prior.manual_result(&row, &ids);
+                }
+                return Err(ConcurrentFire.into());
             }
             (Some(prior), Some(row.version))
         };
@@ -500,6 +555,10 @@ impl WorkflowService {
                 };
                 let mut t = Trigger {
                     spec,
+                    metadata: args["metadata"]
+                        .as_object()
+                        .cloned()
+                        .or_else(|| prior.as_ref().and_then(|t| t.metadata.clone())),
                     template,
                     admission,
                     key: secret,
@@ -568,6 +627,7 @@ impl WorkflowService {
             }
             _ => bail!("invalid_trigger"),
         };
+        t.enforce_end();
         t.generation = generation;
         let row = t.row(scope, &id, wf, expected.unwrap_or(0) + 1)?;
         let result = t.view(&row);
@@ -726,6 +786,11 @@ impl Trigger {
         ));
         self.last = Some(origin);
     }
+    fn manual_result(&self, row: &Record, ids: &[String]) -> Result<Value> {
+        let mut result = self.view(row);
+        result["runId"] = json!(ids.first().context("missing manual run")?);
+        Ok(result)
+    }
     async fn dispatch(
         &mut self,
         store: &CrudStore,
@@ -733,6 +798,7 @@ impl Trigger {
         row: &Record,
         fires: Vec<Fire>,
         mut writes: Writes,
+        receipt: Option<(&str, &str)>,
     ) -> Result<Option<Vec<String>>> {
         let scope = Scope::of(row);
         let wf = &row.workflow_id;
@@ -776,7 +842,7 @@ impl Trigger {
                         .is_err()
                         .then_some("input_schema_failed")
                 }) {
-                    if self.spec.webhook() {
+                    if self.spec.webhook() || receipt.is_some() {
                         bail!(code)
                     }
                     if code == "access_denied" {
@@ -817,7 +883,7 @@ impl Trigger {
                 }
                 .await;
                 if refresh.is_err() {
-                    if self.spec.webhook() {
+                    if self.spec.webhook() || receipt.is_some() {
                         bail!("decision_unavailable")
                     }
                     self.log(row, fire.origin, "decision_unavailable", None, &mut writes);
@@ -829,6 +895,21 @@ impl Trigger {
                 self.log(row, fire.origin, "published", Some(rid), &mut writes);
                 run_ids.push(rid.to_owned());
             }
+        }
+        if let Some((key, signature)) = receipt {
+            let result = self.manual_result(row, &run_ids)?;
+            writes.push((
+                record(
+                    &scope,
+                    "receipt",
+                    key,
+                    wf,
+                    1,
+                    json!({"signature":signature,"result":result}).to_string(),
+                    false,
+                ),
+                None,
+            ));
         }
         let mut changed = self.row(&scope, &row.id, wf, row.version + 1)?;
         changed.pending_card = visible || row.pending_card;
@@ -861,7 +942,14 @@ pub(super) async fn advance(
             *deadline = Some(deadline.map_or(ms, |v| v.min(ms)));
         } else {
             let spec = t.spec.timer().context("missing timer")?;
-            let due = Scheduler::due(&spec, at, now, armed, WORKFLOW_PAGE as usize)?;
+            let due = Scheduler::due_until(
+                &spec,
+                at,
+                now,
+                armed,
+                WORKFLOW_PAGE as usize,
+                t.spec.end_at(),
+            )?;
             t.next = due.next_fire_at;
             if due.exhausted && !t.spec.events() {
                 t.state = State::Finished;
@@ -886,7 +974,7 @@ pub(super) async fn advance(
     }
     let moved = t.collect(store, &Scope::of(row), &mut fires).await?;
     if moved || !fires.is_empty() || !writes.is_empty() {
-        t.dispatch(store, host, row, fires, writes).await?;
+        t.dispatch(store, host, row, fires, writes, None).await?;
     }
     Ok(())
 }
@@ -932,7 +1020,10 @@ pub async fn accept_webhook(
             via: vec![],
             data: Some(("webhook", payload.clone())),
         };
-        if let Some(mut runs) = t.dispatch(store, host, &row, vec![fire], vec![]).await? {
+        if let Some(mut runs) = t
+            .dispatch(store, host, &row, vec![fire], vec![], None)
+            .await?
+        {
             return runs.pop().context("missing webhook run");
         }
         tokio::task::yield_now().await;

@@ -301,6 +301,9 @@ fn normalized(node: &Value) -> Value {
     let mut v = node.clone();
     if let Some(obj) = v.as_object_mut() {
         obj.remove("description");
+        if obj.get("type").and_then(Value::as_str) != Some("tripwire") {
+            obj.remove("metadata");
+        }
         if let Some(body) = obj.get_mut("step") {
             *body = normalized(body);
         }

@@ -15,6 +15,8 @@ pub struct Definition {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Map<String, Value>>,
     pub input_schema: Schema,
     pub output_schema: Schema,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +99,10 @@ enum Node {
     },
     Tripwire {
         predicate: Value,
+        reason: Option<String>,
+        retry: Option<bool>,
+        #[serde(rename = "processorId")]
+        processor_id: Option<String>,
     },
     Classifier {
         questions: Option<Value>,
@@ -157,6 +163,8 @@ enum Node {
         _predicates: Vec<Value>,
     },
     Input {
+        #[serde(rename = "resumeLabel")]
+        label: Option<String>,
         question: String,
         #[serde(default)]
         control: Option<String>,
@@ -216,6 +224,10 @@ enum Source {
         input: bool,
         path: Value,
     },
+    First {
+        step: Vec<String>,
+        path: Value,
+    },
     Step {
         step: String,
         path: Value,
@@ -230,6 +242,12 @@ struct Reference {
     keys: Vec<String>,
 }
 #[derive(Debug)]
+struct Candidate {
+    index: usize,
+    branch: Option<String>,
+}
+
+#[derive(Debug)]
 enum Part {
     Text(String),
     Ref(Reference),
@@ -239,6 +257,7 @@ enum Expr {
     Literal(Value),
     Ref(Reference),
     Template(Vec<Part>),
+    First(Vec<Candidate>, Vec<String>),
 }
 #[derive(Debug)]
 pub struct Mapping(Vec<(Option<String>, Expr)>);
@@ -291,7 +310,7 @@ impl Timer {
 #[derive(Debug)]
 pub enum Op {
     Bail(Value),
-    Tripwire(Value),
+    Tripwire(Value, Value),
     Classifier(Value),
     State {
         action: String,
@@ -341,6 +360,7 @@ pub struct Plan {
     pub pins: crate::bundle::Pins,
     // Flat registry of immutable dependencies, populated only on the root.
     pub children: BTreeMap<String, Plan>,
+    outputs: BTreeMap<String, Value>,
     connections: Vec<Value>,
 }
 fn source(id: Option<&str>, path: &Value, via: &str) -> Value {
@@ -361,6 +381,7 @@ struct Compiler {
     optional: BTreeSet<String>,
     seen: BTreeSet<String>,
     prior: BTreeMap<String, Location>,
+    outputs: BTreeMap<String, Value>,
     connections: Vec<Value>,
 }
 struct Input<'a> {
@@ -425,7 +446,7 @@ impl Compiler {
                 && (self.optional.contains(name)
                     || (self.conditional.contains(name) && !keys.is_empty()))
             {
-                return Err(Issue::new("optional-branch",path,"The branch can be skipped. Pass the joined object and check for the key before reading it.").step(id).reference(label).into());
+                return Err(Issue::new("optional-branch",path,"Use an ordered step array for alternatives or check the joined object for the branch key.").step(id).reference(label).into());
             }
             if let Some(name) = step
                 && loc.is_some_and(|l| l.branch)
@@ -479,7 +500,48 @@ impl Compiler {
                 let (r, s) = resolve("step", Some(&step), key, &label)?;
                 (Expr::Ref(r), s, "step")
             }
+            Source::First { step, path: key } => {
+                ensure!(!step.is_empty(), invalid());
+                let (keys, _) = select(&Value::Bool(true), &key).ok_or_else(invalid)?;
+                let mut shapes = Vec::new();
+                let mut refs = Vec::new();
+                for name in step {
+                    let loc = self
+                        .prior
+                        .get(&name)
+                        .ok_or_else(|| invalid().reference(&name))?;
+                    let (_, shape) =
+                        select(&loc.schema, &key).ok_or_else(|| invalid().reference(&name))?;
+                    if !shapes.contains(&shape) {
+                        shapes.push(shape);
+                    }
+                    sources.push(source(Some(&name), &key, "first"));
+                    refs.push(Candidate {
+                        index: loc.index,
+                        branch: loc.branch.then_some(name),
+                    });
+                }
+                let shape = if shapes.len() == 1 {
+                    shapes.remove(0)
+                } else {
+                    json!({"anyOf":shapes})
+                };
+                (Expr::First(refs, keys), shape, "first")
+            }
             Source::Template { template } => {
+                if template.split("{{").skip(1).any(|s| {
+                    s.split_once("}}").is_some_and(|(token, _)| {
+                        !token.trim().is_empty() && !token.contains(['{', '}'])
+                    })
+                }) {
+                    return Err(Issue::new(
+                        "invalid-template",
+                        path,
+                        "Use ${inputData.field} or ${stepResults.id.field} for interpolation.",
+                    )
+                    .step(id)
+                    .into());
+                }
                 let mut parts = Vec::new();
                 let mut tail = template.as_str();
                 while let Some((literal, rest)) = tail.split_once("${") {
@@ -508,6 +570,18 @@ impl Compiler {
     }
 
     fn step(
+        &mut self,
+        raw: &mut Value,
+        path: String,
+        input: &Input<'_>,
+        expected: Option<&str>,
+    ) -> Result<(Step, Value)> {
+        let (step, shape) = self.compile_step(raw, path, input, expected)?;
+        self.outputs.insert(step.id.clone(), shape.clone());
+        Ok((step, shape))
+    }
+
+    fn compile_step(
         &mut self,
         raw: &mut Value,
         path: String,
@@ -585,6 +659,7 @@ impl Compiler {
         };
         ensure!(
             raw.get("description").is_none_or(Value::is_string)
+                && raw.get("metadata").is_none_or(Value::is_object)
                 && raw
                     .as_object()
                     .is_some_and(|obj| obj.values().all(|v| !v.is_null())),
@@ -606,7 +681,7 @@ impl Compiler {
             ensure!(
                 raw.as_object().is_some_and(|o| o.keys().all(|k| matches!(
                     k.as_str(),
-                    "id" | "type" | "description" | "step" | "opts"
+                    "id" | "type" | "description" | "metadata" | "step" | "opts"
                 ))),
                 bad()
             );
@@ -645,12 +720,14 @@ impl Compiler {
             self.connections.push(json!({"target":{"stepId":step.id,"path":""},"kind":"foreach","sources":[source(input.previous,&json!(""),"inputData")]}));
             self.connections.push(json!({"target":{"stepId":id,"path":""},"kind":"collect","sources":[source(Some(&step.id),&json!(""),"step")]}));
             let shape = json!({"type":"array","items":output});
+            let outputs = BTreeMap::from([(step.id.clone(), output)]);
             // Inline items use the same execution path as a one-step definition.
             // The executable checks its own schema, including local $refs.
             let body = Box::new(Plan {
                 doc: Definition {
                     id: step.id.clone(),
                     description: None,
+                    metadata: None,
                     input_schema: Schema(json!(true)),
                     output_schema: Schema(json!(true)),
                     retry_config: None,
@@ -659,6 +736,7 @@ impl Compiler {
                     graph: vec![raw["step"].clone()],
                 },
                 steps: vec![step],
+                outputs,
                 connections: vec![],
                 tools: vec![],
                 pins: Default::default(),
@@ -683,7 +761,13 @@ impl Compiler {
             ensure!(
                 raw.as_object().is_some_and(|o| o.keys().all(|k| matches!(
                     k.as_str(),
-                    "id" | "description" | "type" | "loopType" | "step" | "predicate" | "retries"
+                    "id" | "description"
+                        | "metadata"
+                        | "type"
+                        | "loopType"
+                        | "step"
+                        | "predicate"
+                        | "retries"
                 ))),
                 bad()
             );
@@ -738,6 +822,7 @@ impl Compiler {
         obj.remove("retries");
         obj.remove("id");
         obj.remove("description");
+        obj.remove("metadata");
         let node: Node = serde_json::from_value(data).map_err(|_| bad())?;
         let mut local = None;
         let mut child_context = None;
@@ -776,6 +861,17 @@ impl Compiler {
             constraint.validate(&format!("{path}.inputSchema"))?;
             compatible(&constraint.0, &incoming, &path, Some(&id))
         };
+        if let Node::Bail { predicate } | Node::Tripwire { predicate, .. } = &node {
+            ensure!(
+                predicate::valid(predicate, &|s| self.prior.contains_key(s)),
+                Issue::new(
+                    "invalid-predicate",
+                    format!("{path}.predicate"),
+                    "Use the current input, context or a previous step."
+                )
+                .step(&id)
+            );
+        }
         let mut approval = None;
         let (op, shape) = match node {
             Node::Classifier {
@@ -810,7 +906,7 @@ impl Compiler {
                 if let Some(o) = options {
                     config["options"] = o
                 }
-                crate::context::validate_classifier(&config).map_err(|_| {
+                let output = crate::context::classifier_output(&config).map_err(|_| {
                     Issue::new(
                         "invalid-classifier",
                         &path,
@@ -819,10 +915,7 @@ impl Compiler {
                     .step(&id)
                 })?;
                 self.connections.push(json!({"target":{"stepId":id,"path":""},"kind":"classifier","sources":[source(previous,&json!(""),"inputData")]}));
-                (
-                    Op::Classifier(config),
-                    json!({"type":"object","properties":{"answers":{"type":"object"},"usage":{"type":"object"}},"required":["answers","usage"]}),
-                )
+                (Op::Classifier(config), output)
             }
             Node::State {
                 action, path: key, ..
@@ -834,25 +927,26 @@ impl Compiler {
                 let (keys, _) = select(&json!(true), &key.unwrap_or(json!(""))).ok_or_else(bad)?;
                 (Op::State { action, path: keys }, incoming.clone())
             }
-            Node::Bail { predicate } | Node::Tripwire { predicate } => {
+            Node::Bail { predicate } => {
+                if let Some((output, _)) = &self.variant {
+                    check(output)?;
+                }
+                (Op::Bail(predicate), incoming.clone())
+            }
+            Node::Tripwire {
+                predicate,
+                reason,
+                retry,
+                processor_id,
+            } => {
                 ensure!(
-                    predicate::valid(&predicate, &|s| self.prior.contains_key(s)),
-                    Issue::new(
-                        "invalid-predicate",
-                        format!("{path}.predicate"),
-                        "Use the current input, context or a previous step."
-                    )
-                    .step(&id)
+                    reason.as_ref().is_none_or(|s| !s.trim().is_empty())
+                        && processor_id.as_ref().is_none_or(|s| !s.trim().is_empty()),
+                    bad()
                 );
-                let op = if raw["type"] == "bail" {
-                    if let Some((output, _)) = &self.variant {
-                        check(output)?;
-                    }
-                    Op::Bail(predicate)
-                } else {
-                    Op::Tripwire(predicate)
-                };
-                (op, incoming.clone())
+                let details = json!({"stepId":id,"reason":reason.as_deref().unwrap_or("tripwire"),
+                    "metadata":raw["metadata"],"retry":retry.unwrap_or(false),"processorId":processor_id});
+                (Op::Tripwire(predicate, details), incoming.clone())
             }
             Node::Sleep { duration } => (Op::Timer(Timer::Delay(duration)), incoming.clone()),
             Node::SleepUntil { date } => {
@@ -926,6 +1020,7 @@ impl Compiler {
                     _ => return Err(bad().into()),
                 };
                 let mut expressions = vec![];
+                let mut issues = vec![];
                 let mut props = BTreeMap::new();
                 let mut single = None;
                 for (key, src) in entries {
@@ -934,7 +1029,13 @@ impl Compiler {
                         |k| format!("{path}.mapConfig.{k}"),
                     );
                     let (expr, shape, kind, sources) =
-                        self.expression(src, input, &id, &address)?;
+                        match self.expression(src, input, &id, &address) {
+                            Ok(parts) => parts,
+                            Err(error) => {
+                                issues.push(Issue::from_error(&error));
+                                continue;
+                            }
+                        };
                     self.connections.push(json!({"target":{"stepId":id,"path":key.as_deref().unwrap_or("")},"kind":kind,"sources":sources}));
                     if let Some(k) = &key {
                         props.insert(k.clone(), shape);
@@ -943,6 +1044,7 @@ impl Compiler {
                     }
                     expressions.push((key, expr));
                 }
+                Issue::check(issues)?;
                 (
                     Op::Map(Mapping(expressions)),
                     single.unwrap_or_else(|| crate::schema::object(props)),
@@ -995,12 +1097,13 @@ impl Compiler {
                 )
             }
             Node::Input {
+                label,
                 question,
                 control,
                 schema,
                 expires,
             } => {
-                let prompt = crate::suspension::Prompt::new(
+                let mut prompt = crate::suspension::Prompt::new(
                     question,
                     raw["description"].as_str(),
                     control,
@@ -1009,6 +1112,16 @@ impl Compiler {
                     &path,
                     &id,
                 )?;
+                ensure!(
+                    label.as_ref().is_none_or(|s| !s.trim().is_empty()),
+                    Issue::new(
+                        "invalid-label",
+                        format!("{path}.resumeLabel"),
+                        "Use a nonempty suspension label."
+                    )
+                    .step(&id)
+                );
+                prompt.resume_label = label;
                 let shape = prompt.schema.0.clone();
                 (Op::Input(prompt), shape)
             }
@@ -1195,14 +1308,20 @@ impl Plan {
             !doc.graph.is_empty(),
             Issue::new("invalid-graph", "graph", "Expected a nonempty graph.")
         );
-        if let Some(schema) = &doc.request_context_schema {
-            schema.validate("requestContextSchema")?;
-        }
-        if let Some(schema) = &doc.state_schema {
-            schema.validate("stateSchema")?;
-        }
-        doc.input_schema.validate("inputSchema")?;
-        doc.output_schema.validate("outputSchema")?;
+        let schemas = [
+            ("requestContextSchema", doc.request_context_schema.as_ref()),
+            ("stateSchema", doc.state_schema.as_ref()),
+            ("inputSchema", Some(&doc.input_schema)),
+            ("outputSchema", Some(&doc.output_schema)),
+        ];
+        Issue::check(
+            schemas
+                .into_iter()
+                .filter_map(|(path, schema)| {
+                    schema?.validate(path).err().map(|e| Issue::from_error(&e))
+                })
+                .collect(),
+        )?;
         let mut compiler = Compiler {
             pins,
             retry: doc.retry_config.unwrap_or_default(),
@@ -1215,6 +1334,7 @@ impl Plan {
         };
         let mut shape = doc.input_schema.0.clone();
         let mut steps: Vec<Step> = Vec::new();
+        let mut errors = Vec::new();
         for (index, node) in doc.graph.iter_mut().enumerate() {
             let input = Input {
                 index,
@@ -1222,7 +1342,29 @@ impl Plan {
                 initial: &doc.input_schema.0,
                 previous: steps.last().map(|s| s.id.as_str()),
             };
-            let (step, next) = compiler.step(node, format!("graph.{index}"), &input, None)?;
+            let (step, next) = match compiler.step(node, format!("graph.{index}"), &input, None) {
+                Ok(result) => result,
+                Err(error) => {
+                    if error.downcast_ref::<Issue>().is_none() {
+                        return Err(error);
+                    }
+                    errors.extend(Issue::from_error(&error).all());
+                    // Continue with an unknown output so a bad step doesn't
+                    // produce spurious type mismatches in the next stage.
+                    shape = Value::Bool(true);
+                    if let Some(id) = node["id"].as_str() {
+                        compiler
+                            .prior
+                            .entry(id.to_owned())
+                            .or_insert_with(|| Location {
+                                index,
+                                branch: false,
+                                schema: shape.clone(),
+                            });
+                    }
+                    continue;
+                }
+            };
             shape = next;
             compiler.prior.insert(
                 step.id.clone(),
@@ -1234,6 +1376,7 @@ impl Plan {
             );
             steps.push(step);
         }
+        Issue::check(errors)?;
         compatible(&doc.output_schema.0, &shape, "outputSchema", None)?;
         let last = steps.last().map(|s| s.id.as_str());
         let mut keys = doc.output_schema.0["properties"]
@@ -1250,6 +1393,7 @@ impl Plan {
         Ok(Self {
             doc,
             steps,
+            outputs: compiler.outputs,
             connections: compiler.connections,
             tools: compiler.tools,
             pins: compiler.pins,
@@ -1269,7 +1413,7 @@ impl Plan {
             Op::Classifier(_)
             | Op::State { .. }
             | Op::Bail(_)
-            | Op::Tripwire(_)
+            | Op::Tripwire(..)
             | Op::Timer(_)
             | Op::Workflow(_)
             | Op::Foreach { .. }
@@ -1301,10 +1445,7 @@ impl Plan {
             .collect()
     }
     pub fn require_resources(&self, host: &dyn crate::Host) -> Result<()> {
-        if let Some(issue) = self.resource_issues(host).into_iter().next() {
-            return Err(issue.into());
-        }
-        Ok(())
+        Issue::check(self.resource_issues(host))
     }
     pub fn agent_count(&self) -> usize {
         self.agents().count()
@@ -1316,6 +1457,24 @@ impl Plan {
                 .sum::<usize>()
     }
     pub fn summary(&self) -> Value {
+        fn collect_metadata<'a>(step: &'a Value, fields: &mut BTreeMap<&'a str, &'a Value>) {
+            if let (Some(id), Some(metadata)) = (step["id"].as_str(), step.get("metadata")) {
+                fields.insert(id, metadata);
+            }
+            for child in step["steps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(step.get("step"))
+                .chain(step.get("inputMapping"))
+            {
+                collect_metadata(child, fields);
+            }
+        }
+        let mut metadata = BTreeMap::new();
+        for step in &self.doc.graph {
+            collect_metadata(step, &mut metadata);
+        }
         let mut blocks = Vec::new();
         let mut branches = 0;
         for (index, step) in self.steps.iter().enumerate() {
@@ -1339,7 +1498,7 @@ impl Plan {
                 Op::Classifier(c)=>Some(json!({"stepId":s.id,"effect":"decision","classifierId":c["classifierId"],"revision":c["revision"],"model":c["model"]})),
                 Op::State{action,path}=>Some(json!({"stepId":s.id,"effect":"state","action":action,"path":path})),
                 Op::Workflow(pin)=>Some(json!({"stepId":s.id,"workflowId":pin.workflow_id,"revision":pin.revision,"effect":"workflow"})),
-                Op::Input(p)=>Some(json!({"stepId":s.id,"effect":"input","resumeSchema":p.schema})),
+                Op::Input(p)=>Some(json!({"stepId":s.id,"effect":"input","resumeSchema":p.schema,"resumeLabel":p.resume_label})),
                 Op::Tool(spec)=>Some(json!({"stepId":s.id,"requiresApproval":s.approval.is_some(),"toolId":spec.id,"version":spec.version,"effect":spec.effect})),
                 Op::Code{language,..}=>Some(json!({"stepId":s.id,"runtime":"microsandbox","language":language})),
                 Op::Agent { agent, .. } => {
@@ -1349,6 +1508,8 @@ impl Plan {
             })
             .collect::<Vec<_>>();
         json!({
+            "metadata":self.doc.metadata,"stepMetadata":metadata,"stepOutputs":self.outputs,
+            "finalOutput":self.steps.last().and_then(|s|self.outputs.get(&s.id)),
             "steps":self.steps.iter().map(|s|&s.id).collect::<Vec<_>>(),
             "foreach":self.leaves().filter_map(|s| match &s.op{Op::Foreach{body,concurrency}=>Some(json!({"id":s.id,"bodyId":body.steps[0].id,"bodyType":body.steps[0].kind(),"concurrency":concurrency})),_=>None}).collect::<Vec<_>>(),
             "parallel":blocks, "branches":branches,
@@ -1379,8 +1540,19 @@ pub fn map_context(
     current: Option<&Value>,
     context: Option<&Value>,
 ) -> Result<Value> {
+    fn descend<'a>(mut v: &'a Value, keys: &[String]) -> Result<&'a Value> {
+        for key in keys {
+            v = if v.is_array() {
+                v.get(key.parse::<usize>()?)
+            } else {
+                v.get(key)
+            }
+            .context("invalid-map-reference")?;
+        }
+        Ok(v)
+    }
     let get = |r: &Reference| -> Result<&Value> {
-        let mut v = if let Some(key) = r.context {
+        let v = if let Some(key) = r.context {
             context
                 .and_then(|v| v.get(key))
                 .context("context_unavailable")?
@@ -1391,27 +1563,38 @@ pub fn map_context(
                 (_, _, None) => initial,
             }
         };
-        for key in &r.keys {
-            v = if v.is_array() {
-                v.get(key.parse::<usize>()?)
-            } else {
-                v.get(key)
-            }
-            .context("invalid-map-reference")?;
-        }
-        Ok(v)
+        descend(v, &r.keys)
     };
     let mut result = serde_json::Map::new();
     for (key, expr) in &map.0 {
         let value = match expr {
             Expr::Literal(v) => v.clone(),
             Expr::Ref(r) => get(r)?.clone(),
+            Expr::First(candidates, keys) => {
+                // Select the branch before reading its path. Missing fields in a
+                // selected result are mapping errors, not a reason to switch.
+                let mut selected = None;
+                for candidate in candidates {
+                    let output = outputs.get(candidate.index).context("missing step")?;
+                    let value = match &candidate.branch {
+                        Some(id) => output.get(id),
+                        None => Some(output),
+                    };
+                    if let Some(v) = value.filter(|v| !v.is_null()) {
+                        selected = Some(v);
+                        break;
+                    }
+                }
+                let selected = selected.context("invalid-map-reference")?;
+                descend(selected, keys)?.clone()
+            }
             Expr::Template(parts) => {
                 let mut text = String::new();
                 for part in parts {
                     match part {
                         Part::Text(s) => text.push_str(s),
                         Part::Ref(r) => match get(r)? {
+                            Value::Null => {}
                             Value::String(s) => text.push_str(s),
                             value => text.push_str(&value.to_string()),
                         },
@@ -1499,7 +1682,7 @@ impl Plan {
                 Op::Classifier(_)
                 | Op::State { .. }
                 | Op::Bail(_)
-                | Op::Tripwire(_)
+                | Op::Tripwire(..)
                 | Op::Timer(_)
                 | Op::Workflow(_)
                 | Op::Foreach { .. }
@@ -1560,7 +1743,7 @@ impl Step {
         if let Some(map) = &self.child_context {
             map.context_paths(&mut paths);
         }
-        if let Op::Bail(p) | Op::Tripwire(p) = &self.op {
+        if let Op::Bail(p) | Op::Tripwire(p, _) = &self.op {
             predicate::context_paths(p, &mut paths);
         }
         if let Some(spec) = &self.repeat {
@@ -1638,7 +1821,7 @@ impl Step {
     pub fn kind(&self) -> &'static str {
         match &self.op {
             Op::Bail(_) => "bail",
-            Op::Tripwire(_) => "tripwire",
+            Op::Tripwire(..) => "tripwire",
             Op::Timer(Timer::Delay(_)) => "sleep",
             Op::Timer(Timer::Until(_)) => "sleepUntil",
             Op::Workflow(_) => "workflow",

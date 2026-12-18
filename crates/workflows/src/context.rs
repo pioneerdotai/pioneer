@@ -14,8 +14,7 @@ pub struct DecisionCall {
     pub cancellation: tokio_util::sync::CancellationToken,
 }
 
-pub(super) fn validate_classifier(config: &Value) -> Result<()> {
-    pioneer_provider::decision::answer_schema(&config["questions"])?;
+pub(super) fn classifier_output(config: &Value) -> Result<Value> {
     if let Some(m) = config.get("model") {
         ensure!(m.as_object().is_some_and(|o| o.len() == 2), "invalid_model");
         for k in ["provider", "model"] {
@@ -36,7 +35,13 @@ pub(super) fn validate_classifier(config: &Value) -> Result<()> {
             "invalid_options"
         );
     }
-    Ok(())
+    let answers = pioneer_provider::decision::result_schema(&config["questions"])?;
+    let usage =
+        json!({"type":["object","null"],"additionalProperties":{"type":["integer","null"]}});
+    Ok(crate::schema::object(BTreeMap::from([
+        ("answers".into(), answers),
+        ("usage".into(), usage),
+    ])))
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

@@ -292,13 +292,30 @@ fn labels(question: &Value) -> Result<Vec<String>> {
     );
     let criteria = &question["criteria"];
     let text = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
-    ensure!(text(&question["instructions"]), "invalid_instructions");
+    ensure!(
+        question.get("instructions").is_none_or(text),
+        "invalid_instructions"
+    );
+    let criterion = |v: &Value| v.is_null() || text(v);
     match question["type"].as_str() {
-        Some("boolean") if question.get("criteria").is_none() => Ok(vec![]),
+        Some("boolean") => {
+            ensure!(
+                question
+                    .get("criteria")
+                    .is_none_or(|c| c.as_object().is_some_and(|o| o
+                        .iter()
+                        .all(|(k, v)| matches!(k.as_str(), "true" | "false") && criterion(v)))),
+                "invalid_boolean_criteria"
+            );
+            Ok(vec![])
+        }
         Some("choice") => {
             let values = criteria.as_object().context("invalid_choices")?;
             ensure!(
-                !values.is_empty() && values.iter().all(|(k, v)| !k.trim().is_empty() && text(v)),
+                !values.is_empty()
+                    && values
+                        .iter()
+                        .all(|(k, v)| !k.trim().is_empty() && criterion(v)),
                 "invalid_choices"
             );
             Ok(values.keys().cloned().collect())
@@ -306,7 +323,7 @@ fn labels(question: &Value) -> Result<Vec<String>> {
         Some("score") => {
             let values = criteria.as_array().context("invalid_scale")?;
             ensure!(
-                !values.is_empty() && values.iter().all(text),
+                !values.is_empty() && values.iter().all(criterion),
                 "invalid_scale"
             );
             Ok((0..values.len()).map(|i| i.to_string()).collect())
@@ -316,6 +333,16 @@ fn labels(question: &Value) -> Result<Vec<String>> {
 }
 
 pub fn answer_schema(questions: &Value) -> Result<Value> {
+    schema_for_answers(questions, false)
+}
+
+/// Persisted scores always include the mean, even when a model only
+/// supplied a distribution. Keep transport constraints out of readers.
+pub fn result_schema(questions: &Value) -> Result<Value> {
+    schema_for_answers(questions, true)
+}
+
+fn schema_for_answers(questions: &Value, normalized: bool) -> Result<Value> {
     let questions = questions
         .as_object()
         .filter(|o| !o.is_empty())
@@ -348,7 +375,7 @@ pub fn answer_schema(questions: &Value) -> Result<Value> {
             fields["probabilities"] = object(Value::Object(dist), json!(keys));
             // Keep every property required within its own variant for strict
             // tool schemas. The decoder also accepts a redundant scalar.
-            if kind == "score" {
+            if kind == "score" && !normalized {
                 variants.push(object(
                     json!({"type":fields["type"],"probabilities":fields["probabilities"]}),
                     json!(["type", "probabilities"]),

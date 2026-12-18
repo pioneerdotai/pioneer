@@ -353,6 +353,7 @@
 "timeline.workflow.declined" = "Abgelehnt"
 "timeline.workflow.paused" = "Pausiert"
 "timeline.workflow.cancelling" = "Wird abgebrochen"
+"timeline.workflow.tripwire" = "Durch Schutzregel gestoppt"
 "timeline.workflow.timed_out" = "Zeit abgelaufen"
 "timeline.task.status.blocked" = "Blockiert"
 "timeline.task.status.cancelled" = "Abgebrochen"

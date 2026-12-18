@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Issue {
+    #[serde(skip)]
+    related: Vec<Issue>,
     #[serde(flatten)]
     pub diagnostic: BTreeMap<String, serde_json::Value>,
     pub code: &'static str,
@@ -26,8 +28,31 @@ pub struct Issue {
 
 impl Issue {
     pub(crate) fn new(code: &'static str, path: impl Into<String>, message: &'static str) -> Self {
+        let suggestion = match code {
+            "invalid-map-reference" | "optional-branch" => Some(
+                "Check the earlier step ID and output path. Use an ordered step array for optional branches.",
+            ),
+            "duplicate-step-id" => Some("Rename the duplicate and update downstream references."),
+            "incompatible-schema" => Some(
+                "Compare required fields and types with the previous output or insert a mapping.",
+            ),
+            "invalid-template" => Some("Replace double braces with a dollar-brace reference."),
+            "invalid-predicate" => {
+                Some("Check the operand roots and operator in workflow_catalog.")
+            }
+            "invalid-step" | "invalid_definition" | "invalid-schema" => {
+                Some("Check the indicated path against workflow_catalog kind=schema.")
+            }
+            "invalid-label" => Some("Use a nonempty resumeLabel or omit the field."),
+            _ => None,
+        };
+        let mut diagnostic = BTreeMap::new();
+        if let Some(hint) = suggestion {
+            diagnostic.insert("suggestion".into(), hint.into());
+        }
         Self {
-            diagnostic: Default::default(),
+            related: vec![],
+            diagnostic,
             code,
             path: path.into(),
             message,
@@ -60,6 +85,18 @@ impl Issue {
         self.expected_types = Some(expected.clone());
         self.actual_types = Some(actual.clone());
         self
+    }
+    pub(crate) fn check(issues: Vec<Self>) -> anyhow::Result<()> {
+        let mut issues = issues.into_iter();
+        if let Some(mut first) = issues.next() {
+            first.related.extend(issues);
+            return Err(first.into());
+        }
+        Ok(())
+    }
+    pub(crate) fn all(mut self) -> Vec<Self> {
+        let related = std::mem::take(&mut self.related);
+        std::iter::once(self).chain(related).collect()
     }
     pub(crate) fn from_error(error: &anyhow::Error) -> Self {
         error.downcast_ref::<Self>().cloned().unwrap_or_else(|| {

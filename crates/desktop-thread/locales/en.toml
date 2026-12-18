@@ -351,6 +351,7 @@
 "timeline.workflow.declined" = "Declined"
 "timeline.workflow.paused" = "Paused"
 "timeline.workflow.cancelling" = "Cancelling"
+"timeline.workflow.tripwire" = "Stopped by guard"
 "timeline.workflow.timed_out" = "Timed out"
 "timeline.task.status.blocked" = "Blocked"
 "timeline.task.status.cancelled" = "Cancelled"

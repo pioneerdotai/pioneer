@@ -97,6 +97,47 @@ fn encode(wire: Wire, request: &DecisionRequest) -> Result<Value> {
     crate::decision::answer_schema(&request.questions)?;
     let mut questions = request.questions.clone();
     let map = questions.as_object_mut().context("invalid_questions")?;
+    // Native endpoints require text even for an unnamed scale level.
+    // Keep keys and indices unchanged for decoding and usage attribution.
+    for (name, q) in map.iter_mut() {
+        if q.get("instructions").is_none() {
+            q["instructions"] = json!(name);
+        }
+        match q["type"].as_str() {
+            Some("boolean") if q.get("criteria").is_some() => {
+                let criteria = q
+                    .as_object_mut()
+                    .context("invalid_question")?
+                    .remove("criteria")
+                    .context("invalid_question")?;
+                q["instructions"] = json!(format!(
+                    "{}\nBoolean criteria: {}",
+                    q["instructions"].as_str().context("invalid_instructions")?,
+                    criteria
+                ));
+            }
+            Some("score") => {
+                for (i, label) in q["criteria"]
+                    .as_array_mut()
+                    .context("invalid_scale")?
+                    .iter_mut()
+                    .enumerate()
+                {
+                    if label.is_null() {
+                        *label = json!(i.to_string());
+                    }
+                }
+            }
+            Some("choice") => {
+                for (key, desc) in q["criteria"].as_object_mut().context("invalid_choices")? {
+                    if desc.is_null() {
+                        *desc = json!(key);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     if wire == Wire::OpenAi {
         let mut named = Vec::with_capacity(map.len());
         for (name, q) in map {
@@ -247,10 +288,12 @@ fn decode(
                             .context(Rejection("invalid_legend"))?;
                         ensure!(
                             legend.as_object().is_some_and(|o| o.len() == labels.len())
-                                && labels
-                                    .iter()
-                                    .enumerate()
-                                    .all(|(i, label)| legend.get(i.to_string()) == Some(label)),
+                                && labels.iter().enumerate().all(|(i, label)| {
+                                    let actual = legend.get(i.to_string());
+                                    actual == Some(label)
+                                        || (label.is_null()
+                                            && actual == Some(&json!(i.to_string())))
+                                }),
                             Rejection("invalid_legend")
                         );
                     }
@@ -308,6 +351,25 @@ mod tests {
             crate::usage::error_usage(&error).unwrap().output_tokens,
             Some(2)
         );
+    }
+
+    #[test]
+    fn optional_question_text_is_normalized_only_on_the_wire() {
+        let mut request = fixture();
+        request.questions = json!({"ok":{"type":"boolean","criteria":{"true":"allowed","false":null}},
+            "scale":{"type":"score","criteria":[null,"high"]},"group":{"type":"choice","criteria":{"A":null}}});
+        let encoded = encode(Wire::SystemOne, &request).unwrap();
+        assert_eq!(encoded["questions"]["scale"]["criteria"][0], "0");
+        assert_eq!(encoded["questions"]["group"]["criteria"]["A"], "A");
+        assert!(
+            encoded["questions"]["ok"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("allowed")
+        );
+        assert!(request.questions["scale"]["criteria"][0].is_null());
+        request.questions["ok"]["criteria"]["unknown"] = json!("invalid");
+        assert!(encode(Wire::OpenAi, &request).is_err());
     }
 
     fn fixture() -> DecisionRequest {

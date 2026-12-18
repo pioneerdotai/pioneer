@@ -4467,7 +4467,7 @@ async fn one_resume_wins_a_step_boundary_and_a_stale_worker_cannot_replace_it() 
 async fn guards_stop_before_side_effects_and_bail_returns_the_checked_input() {
     for (kind, hit, expected) in [
         ("bail", true, "succeeded"),
-        ("tripwire", true, "failed"),
+        ("tripwire", true, "tripwire"),
         ("tripwire", false, "suspended"),
     ] {
         let doc = json!({"id":"guard","inputSchema":true,"outputSchema":true,"graph":[
@@ -4646,4 +4646,245 @@ async fn nested_replay_preserves_a_completed_item_and_replaces_only_the_selected
         .unwrap();
     assert_eq!(unchanged["sequence"], v["sequence"]);
     assert_eq!(unchanged["suspensions"], v["suspensions"]);
+}
+
+#[test]
+fn ordered_mapping_selects_a_whole_branch_before_reading_the_path() {
+    let mut doc = json!({"id":"first","metadata":{"team":"ops"},"inputSchema":true,"outputSchema":true,"graph":[
+        {"id":"gate","type":"conditional","steps":[
+            {"id":"a","type":"sleep","duration":0},{"id":"b","type":"sleep","duration":0}
+        ],"predicates":[{"op":"exists","path":"inputData.a"},{"op":"exists","path":"inputData.b"}]},
+        {"id":"read","type":"mapping","metadata":{"v":1},"mapConfig":{
+            "pick":{"step":["b","a"],"path":""},"text":{"template":"A${initData.note}B"}}}
+    ]});
+    let plan = Plan::parse(doc.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&plan.doc).unwrap(), doc);
+    assert_eq!(plan.summary()["metadata"]["team"], "ops");
+    assert_eq!(plan.summary()["stepMetadata"]["read"]["v"], 1);
+    assert_eq!(
+        plan.summary()["finalOutput"],
+        plan.summary()["stepOutputs"]["read"]
+    );
+    let Op::Map(map) = &plan.steps[1].op else {
+        panic!()
+    };
+    for v in [json!(false), json!(0), json!(""), json!({})] {
+        let value = graph::mapping(map, &json!({"note":null}), &[json!({"a":42,"b":v})]).unwrap();
+        assert_eq!(value, json!({"pick":v,"text":"AB"}));
+    }
+    for joined in [json!({"a":1}), json!({"a":1,"b":null})] {
+        assert_eq!(
+            graph::mapping(map, &json!({"note":null}), &[joined]).unwrap()["pick"],
+            1
+        );
+    }
+    assert!(graph::mapping(map, &json!({"note":null}), &[json!({})]).is_err());
+    doc["graph"][1]["mapConfig"]["pick"]["path"] = json!("key");
+    let plan = Plan::parse(doc.clone()).unwrap();
+    let Op::Map(map) = &plan.steps[1].op else {
+        panic!()
+    };
+    assert!(
+        graph::mapping(
+            map,
+            &json!({"note":null}),
+            &[json!({"a":{"key":42},"b":{}})]
+        )
+        .is_err()
+    );
+    for invalid in [json!([]), json!(["b", "later"]), json!("b")] {
+        doc["graph"][1]["mapConfig"]["pick"]["step"] = invalid;
+        assert!(Plan::parse(doc.clone()).is_err());
+    }
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn draft_reports_independent_issues_without_echoing_template_text() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let result = h
+        .command(
+            "workflow_validate",
+            &json!({"formatVersion":1,"definition":{
+            "id":"invalid","inputSchema":true,"outputSchema":true,"graph":[
+              {"id":"bad","type":"mapping","source":{"template":"private {{inputData.note}}"}},
+              {"id":"later","type":"input","question":"Answer","resumeLabel":"  "}
+            ]}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["valid"], false);
+    assert_eq!(result["issues"][0]["code"], "invalid-template");
+    assert!(result["issues"][0]["suggestion"].is_string());
+    assert_eq!(result["issues"][1]["path"], "graph.1.resumeLabel");
+    assert!(!result.to_string().contains("private"));
+    assert!(store.workflow_frontier().await.unwrap().is_none());
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn labeled_resume_preserves_committed_state_and_tripwire_details() {
+    let doc = json!({"id":"gate","inputSchema":true,"outputSchema":true,"graph":[
+        {"type":"state","id":"save","action":"set","path":"saved"},
+        {"type":"input","id":"confirm","question":"Stop?","resumeLabel":"decision","resumeSchema":{"type":"boolean"}},
+        {"type":"tripwire","id":"stop","reason":"limit","processorId":"guard","retry":true,"metadata":{"n":2},
+            "predicate":{"op":"truthy","value":{"path":"inputData"}}},
+        {"type":"input","id":"never","question":"Should not run"}
+    ]});
+    let (h, _, id) = setup_run(doc, json!(42), &[]).await;
+    let parked = drive_until_parked(&h, &id).await;
+    assert_eq!(parked["suspensions"][0]["resumeLabel"], "decision");
+    assert!(parked.get("state").is_none());
+    let read = json!({"runId":id,"includeState":true});
+    assert_eq!(
+        h.command("workflow_run_get", &read).await.unwrap()["state"]["saved"],
+        42
+    );
+    let mut limited = client(&h.store, Fake::default());
+    limited.allowed.retain(|op| op != "workflow_run_result");
+    assert!(limited.command("workflow_run_get", &read).await.is_err());
+    let args =
+        json!({"runId":id,"requestId":"decision","resumeLabel":"decision","resumeData":true});
+    let mut both = args.clone();
+    both["suspensionId"] = parked["suspensions"][0]["suspensionId"].clone();
+    assert!(h.command("workflow_run_resume", &both).await.is_err());
+    h.command("workflow_run_resume", &args).await.unwrap();
+    let done = drive_until_parked(&h, &id).await;
+    assert_eq!(done["status"], "tripwire");
+    assert_eq!(
+        done["tripwire"],
+        json!({"reason":"limit","stepId":"stop","processorId":"guard","retry":true,"metadata":{"n":2}})
+    );
+    assert_eq!(done["steps"][2]["tripwire"], done["tripwire"]);
+    assert!(done["suspensions"].as_array().unwrap().is_empty());
+    let result = h.command("workflow_run_result", &read).await.unwrap();
+    assert_eq!(result["state"], json!({"saved":42}));
+    assert_eq!(result["tripwire"], done["tripwire"]);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn shared_labels_across_items_require_an_exact_suspension() {
+    let doc = foreach_doc(
+        json!({"type":"input","id":"answer","question":"Answer","resumeLabel":"same"}),
+        2,
+    );
+    let (h, _, id) = setup_run(doc, json!(["x", "y"]), &[]).await;
+    let before = drive_until_parked(&h, &id).await;
+    let reply = json!({"runId":id,"requestId":"ambiguous","resumeLabel":"same","resumeData":"ok"});
+    assert_eq!(
+        h.command("workflow_run_resume", &reply)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "ambiguous_resume_label"
+    );
+    let after = h
+        .command("workflow_run_get", &json!({"runId":id}))
+        .await
+        .unwrap();
+    assert_eq!(after["sequence"], before["sequence"]);
+    assert_eq!(after["suspensions"].as_array().unwrap().len(), 2);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn run_now_is_idempotent_and_never_consumes_a_scheduled_slot() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let wf = timer_workflow(
+        &h,
+        "manual-timer",
+        json!({"type":"sleep","id":"copy","duration":0}),
+    )
+    .await;
+    let at = execution::now_ms() / 1000 + 3600;
+    let create = json!({"workflowId":wf,"revision":1,"action":"create","requestId":"timer","metadata":{"tag":"demo"},"inputData":{"v":1},
+        "trigger":{"kind":"interval","intervalSeconds":60,"intervalAnchorAt":at,"endAt":at}});
+    let scheduled = h.command("workflow_schedule_set", &create).await.unwrap();
+    assert_eq!(scheduled["nextFireAt"], at);
+    let sid = &scheduled["scheduleId"];
+    let cmd = json!({"workflowId":wf,"scheduleId":sid,"action":"run_now","requestId":"fire","expectedGeneration":1});
+    let a = h.command("workflow_schedule_set", &cmd).await.unwrap();
+    assert_eq!(a, h.command("workflow_schedule_set", &cmd).await.unwrap());
+    assert_eq!(a["generation"], 1);
+    assert_eq!(a["nextFireAt"], at);
+    assert_eq!(a["metadata"], create["metadata"]);
+    let run = drive_until_parked(&h, a["runId"].as_str().unwrap()).await;
+    assert_eq!(run["status"], "succeeded");
+    assert_eq!(run["trigger"]["kind"], "manual");
+    let history = h
+        .command(
+            "workflow_schedule_list",
+            &json!({"scheduleId":sid,"view":"history"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(history["items"].as_array().unwrap().len(), 1);
+    assert_eq!(history["items"][0]["runId"], a["runId"]);
+    let mut update = json!({"action":"update","workflowId":wf,"scheduleId":sid,"requestId":"end","trigger":create["trigger"]});
+    update["trigger"]["endAt"] = json!(at - 1);
+    let finished = h.command("workflow_schedule_set", &update).await.unwrap();
+    assert_eq!(finished["state"], "finished");
+    assert!(finished["nextFireAt"].is_null());
+    assert!(
+        h.command(
+            "workflow_schedule_set",
+            &json!({"action":"run_now","workflowId":wf,"scheduleId":sid,"requestId":"late"})
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[test]
+fn classifier_inspection_describes_canonical_scores_and_nullable_usage() {
+    let doc = json!({"id":"classify","inputSchema":true,"outputSchema":true,"graph":[
+    {"id":"ask","type":"classifier","questions":{
+        "ok":{"type":"boolean","criteria":{"true":"yes","false":null}},
+        "risk":{"type":"score","criteria":[null,"high"]},"area":{"type":"choice","criteria":{"other":null}}
+    }}]});
+    let summary = Plan::parse(doc).unwrap().summary();
+    let schema = jsonschema::validator_for(&summary["finalOutput"]).unwrap();
+    let mut data = json!({"usage":null,"answers":{"ok":{"type":"boolean","probability":0.9},
+        "risk":{"type":"score","score":0.75,"probabilities":{"0":0.25,"1":0.75}},"area":{"type":"refusal"}}});
+    assert!(schema.is_valid(&data));
+    data["answers"]["risk"]
+        .as_object_mut()
+        .unwrap()
+        .remove("score");
+    assert!(!schema.is_valid(&data));
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn nested_guard_preserves_the_cause_in_the_parent_and_its_history() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let bundle = json!({
+        "root":{"id":"outer","inputSchema":true,"outputSchema":true,"graph":[
+            {"type":"workflow","id":"call","workflowId":"inner"},
+            {"type":"input","id":"later","question":"Must stay closed"}
+        ]},
+        "workflows":[{"id":"inner","inputSchema":true,"outputSchema":true,"graph":[
+            {"type":"tripwire","id":"guard","reason":"stop here","metadata":{"rule":"demo"},
+             "predicate":{"op":"truthy","value":{"path":"inputData.stop"}}}
+        ]}]
+    });
+    let saved=h.command("workflow_create",&json!({"formatVersion":1,"requestId":"nested","bundle":bundle,"start":{"inputData":{"stop":true}}})).await.unwrap();
+    let id = saved["runId"].as_str().unwrap();
+    let done = drive_until_parked(&h, id).await;
+    assert_eq!(done["status"], "tripwire");
+    assert_eq!(done["tripwire"]["stepId"], "guard");
+    assert_eq!(done["tripwire"]["metadata"]["rule"], "demo");
+    assert_eq!(done["calls"][0]["tripwires"], 1);
+    assert_eq!(done["calls"][0]["failed"], 0);
+    assert!(done["suspensions"].as_array().unwrap().is_empty());
+    let journal = h
+        .command("workflow_run_get", &json!({"runId":id,"view":"events"}))
+        .await
+        .unwrap();
+    assert!(
+        journal["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["status"] == "tripwire" && event["tripwire"] == done["tripwire"])
+    );
 }

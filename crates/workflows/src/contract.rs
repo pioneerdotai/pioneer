@@ -44,9 +44,9 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "workflowId scheduleId view cursor",
         ),
         "workflow_schedule_set" => (
-            "Manage one independent trigger. Create with workflowId, revision, trigger and optional inputData. Other actions require scheduleId. Update preserves omitted fields and pins the selected revision. Pause/finish/delete leave admitted runs intact. Times are Unix seconds. See workflow_catalog kind=triggers.",
+            "Manage one independent trigger. Create with workflowId, revision, trigger and optional inputData. Other actions require scheduleId. Update preserves omitted fields and pins the selected revision. run_now starts an active timer once without changing nextFireAt. Pause/finish/delete leave admitted runs intact. Times are Unix seconds. See workflow_catalog kind=triggers.",
             "workflowId action requestId",
-            "revision trigger inputData scheduleId expectedGeneration requestContext initialState",
+            "revision trigger inputData scheduleId expectedGeneration requestContext initialState metadata",
         ),
         "workflow_run_fork" => (
             "Continue from a step on the same or a compatible revision. Get beforeCheckpointId from workflow_run_get view=steps and pass it as checkpointId. For nested replay supply childRunId, its local targetPath and checkpointId, and the source root revision. For a foreach target, pass itemIndex to retain other completed items. Preview first with preview=true (no writes). Review reusedSteps, repeatedSteps, approvals and issues. Omit preview and send requestId and the returned previewHash to create a linked run.",
@@ -56,7 +56,7 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
         "workflow_run_get" => (
             "Read status, progress and available actions. Use view=steps for execution outcomes and checkpoints or view=events for changes after a sequence. Both accept pageSize and nextCursor as cursor. Use view=diagnostics for safe execution details.",
             "runId",
-            "view afterSequence cursor pageSize",
+            "view afterSequence cursor pageSize includeState",
         ),
         "workflow_run_wait" => (
             "Call once with runId to wait until the run finishes, suspends for input, pauses or becomes blocked. No default timeout. For the next change only, set mode=progress and pass afterSequence. For a resumable stream use mode=events with afterSequence, then continue from throughSequence. timeoutMs ends only this wait.",
@@ -64,9 +64,9 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "mode afterSequence timeoutMs pageSize",
         ),
         "workflow_run_result" => (
-            "Read the run result or one completed step or branch by ID.",
+            "Read the run result or one completed step or branch by ID. includeState returns the current committed state of this run.",
             "runId",
-            "stepPath cursor",
+            "stepPath cursor includeState",
         ),
         "workflow_run_pause" => (
             "Stop before dispatching the next step. Already accepted work can finish.",
@@ -74,9 +74,9 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "",
         ),
         "workflow_run_resume" => (
-            "Resume a pause. Pass expectedSequence for conditional resume, required in per-step mode. With expectedSequence, perStep=true advances one stage and pauses again, false continues automatically. To answer one data question add suspensionId and resumeData matching its schema. Only the user can approve a protected action.",
+            "Resume a pause. Pass expectedSequence for conditional resume, required in per-step mode. With expectedSequence, perStep=true advances one stage and pauses again, false continues automatically. To answer one data question add either suspensionId or a unique resumeLabel, plus resumeData matching its schema. Only the user can approve a protected action.",
             "runId requestId",
-            "suspensionId resumeData expectedSequence perStep",
+            "suspensionId resumeLabel resumeData expectedSequence perStep",
         ),
         "workflow_run_cancel" => (
             "Cancel one run and ask Tasks to cancel all its active Tasks. External effects are not rolled back.",
@@ -100,7 +100,7 @@ pub(crate) fn schema(name: &str) -> Value {
             "pageSize" | "otherRevision" | "expectedSequence" => {
                 json!({"type":"integer","minimum":1})
             }
-            "perStep" | "archived" | "preview" => json!({"type":"boolean"}),
+            "includeState" | "perStep" | "archived" | "preview" => json!({"type":"boolean"}),
             "itemIndex" => {
                 json!({"type":"integer","minimum":0,"description":"Zero-based foreach element to rerun. Keep the other compatible completed items."})
             }
@@ -117,14 +117,15 @@ pub(crate) fn schema(name: &str) -> Value {
             "trigger" => {
                 json!({"type":"object","required":["kind"],"description":"Use a scheduled_at, interval, cron, external webhook, dependency task_events or workflow_events trigger. See workflow_catalog kind=triggers.","properties":{
                 "kind":{"enum":["scheduled_at","interval","cron","external","dependency","workflow_events"]},
-                "scheduledAt":{"type":"integer"},"intervalSeconds":{"type":"integer"},"intervalAnchorAt":{"type":"integer"},"timezone":{"type":"string"},"cronExpr":{"type":"string"},
+                "endAt":{"type":"integer","minimum":0,"description":"Inclusive Unix seconds for interval and cron."},"scheduledAt":{"type":"integer"},"intervalSeconds":{"type":"integer"},"intervalAnchorAt":{"type":"integer"},"timezone":{"type":"string"},"cronExpr":{"type":"string"},
                 "catchUpPolicy":{"type":"object","properties":{"mode":{"enum":["skip_missed","run_once_for_latest_missed","run_all_missed"]},"maxCount":{"type":"integer"}}},
                 "source":{"const":"webhook"},"policy":{"type":"object","description":"mode=task_events, dependsOnTaskIds, events and optional schedule"},
                 "workflowIds":{"type":"array","items":{"type":"string"}},"events":{"type":"array","items":{"type":"string"}},"schedule":{"type":"object"}
             },"additionalProperties":false})
             }
+            "metadata" => json!({"type":"object"}),
             "action" => {
-                json!({"type":"string","enum":["create","update","pause","resume","finish","delete"]})
+                json!({"type":"string","enum":["create","update","pause","resume","finish","delete","run_now"]})
             }
             "expectedGeneration" | "expectedRevision" | "revision" => {
                 json!({"type":"integer","minimum":1})
@@ -169,7 +170,8 @@ pub(crate) fn schema(name: &str) -> Value {
             json!({"workflowId":["expectedRevision"],"expectedRevision":["workflowId"]});
     }
     if name == "workflow_run_resume" {
-        shape["dependentRequired"] = json!({"suspensionId":["resumeData"],"resumeData":["suspensionId"],"perStep":["expectedSequence"]});
+        shape["dependentRequired"] = json!({"suspensionId":["resumeData"],"resumeLabel":["resumeData"],"perStep":["expectedSequence"]});
+        shape["oneOf"] = json!([{"not":{"required":["resumeData"]}},{"required":["suspensionId"],"not":{"required":["perStep"]}},{"required":["resumeLabel"],"not":{"required":["perStep"]}}]);
     }
     shape
 }
@@ -226,13 +228,17 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
         ));
     }
     if name == "workflow_run_resume"
-        && args.contains_key("suspensionId") != args.contains_key("resumeData")
+        && usize::from(args.contains_key("suspensionId"))
+            + usize::from(args.contains_key("resumeLabel"))
+            != usize::from(args.contains_key("resumeData"))
     {
-        return Err(invalid("provide both suspensionId and resumeData"));
+        return Err(invalid(
+            "provide resumeData with exactly one suspensionId or resumeLabel",
+        ));
     }
     if name == "workflow_run_resume"
         && args.contains_key("perStep")
-        && (!args.contains_key("expectedSequence") || args.contains_key("suspensionId"))
+        && (!args.contains_key("expectedSequence") || args.contains_key("resumeData"))
     {
         return Err(invalid(
             "perStep requires expectedSequence and an operator pause",
@@ -256,6 +262,24 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
         return Err(invalid("unknown fork override"));
     }
     if name == "workflow_schedule_set" {
+        if !matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("create" | "update")
+        ) && [
+            "trigger",
+            "inputData",
+            "requestContext",
+            "initialState",
+            "revision",
+            "metadata",
+        ]
+        .iter()
+        .any(|k| args.contains_key(*k))
+        {
+            return Err(invalid(
+                "only create and update accept schedule configuration",
+            ));
+        }
         match args.get("action").and_then(Value::as_str) {
             Some("create")
                 if args.contains_key("revision")
@@ -267,7 +291,7 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
                     "create requires revision and trigger and assigns its own scheduleId",
                 ));
             }
-            Some("update" | "pause" | "resume" | "finish" | "delete")
+            Some("update" | "pause" | "resume" | "finish" | "delete" | "run_now")
                 if args.contains_key("scheduleId") => {}
             _ => return Err(invalid("specify a supported action and scheduleId")),
         }

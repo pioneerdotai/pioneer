@@ -2,6 +2,10 @@
 
 ## A request failed
 
+- For `ambiguous_resume_label`, read the root run and select one pending `suspensionId` by step and child address. Send only that selector with the authorized data answer.
+- For `invalid-template`, replace double braces with `${inputData.field}`. A mapping with a step array reads the first available non-null result before resolving the requested path.
+- A `tripwire` is a deliberate stop. Check `tripwire.reason`, `stepId` and `metadata`. The retry flag is informational.
+
 - For validation errors, use `issues[].code`, `path` and any `stepId`, `reference`, `expected` and `actual` fields. Match the validation to the submitted draft. A position such as `graph.2` can change after an edit. Fix the document, then validate again.
 - For `revision_conflict` on an edit, fetch the new head and reconcile the intended edit with the intervening changes. Never advance `expectedRevision` blindly. Use a new request ID for the revised command.
 - For `request_conflict`, the ID already identifies different arguments. Recover the original receipt by repeating the original call unchanged. Check existing runs before deciding whether a separate launch is appropriate.

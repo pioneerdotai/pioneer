@@ -652,7 +652,16 @@ impl Worker {
                     return Ok(());
                 }
                 if let Some(code) = failure {
-                    fail(run, Status::Failed, &code);
+                    let status = if run
+                        .first_failure()
+                        .and_then(|(id, _)| run.executions.get(id))
+                        .is_some_and(|e| e.tripwire.is_some())
+                    {
+                        Status::Tripwire
+                    } else {
+                        Status::Failed
+                    };
+                    fail(run, status, &code);
                 } else {
                     run.transition(Status::Declined, None);
                     run.status = Status::Declined;
@@ -1028,15 +1037,15 @@ impl Worker {
             self.save_tick(scope, row, run).await?;
             return Ok(());
         }
-        if let Op::Bail(predicate) | Op::Tripwire(predicate) = &step.op {
+        if let Op::Bail(predicate) | Op::Tripwire(predicate, _) = &step.op {
             let input = value.clone();
             let extra = run.data.lookup(id);
             let mut ctx = plan.predicate_context(&run.input, &run.outputs, Some(&input));
             ctx.extra = Some(&extra);
             if !ctx.matches(predicate) {
                 complete(run, plan, input);
-            } else if matches!(step.op, Op::Tripwire(_)) {
-                fail(run, Status::Failed, "tripwire");
+            } else if let Op::Tripwire(_, details) = &step.op {
+                run.stop_at_guard(id, details.clone());
             } else if plan.doc.output_schema.check(&input).is_err() {
                 fail(run, Status::Failed, "output_schema_failed");
             } else {

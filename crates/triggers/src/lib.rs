@@ -60,17 +60,48 @@ impl Scheduler {
         armed: bool,
         batch_size: usize,
     ) -> Result<DuePlan> {
-        Self::due_clock(
-            &Clock {
-                id: "schedule",
-                spec,
-                next_fire_at: Some(next),
+        Self::due_until(spec, next, now, armed, batch_size, None)
+    }
+
+    /// Limit recovery to eligible slots without turning a missed last slot
+    /// into an on-time firing for skip_missed.
+    pub fn due_until(
+        spec: &TriggerSpec,
+        next: i64,
+        now: i64,
+        armed: bool,
+        batch_size: usize,
+        end: Option<i64>,
+    ) -> Result<DuePlan> {
+        let clock = Clock {
+            id: "schedule",
+            spec,
+            next_fire_at: Some(next),
+            last_fire_at: None,
+            batch_size: batch_size.max(1),
+        };
+        let Some(end) = end else {
+            return Self::due_clock(&clock, now, armed);
+        };
+        Self::validate(spec)?;
+        if next > end {
+            return Ok(DuePlan {
+                fire_times: vec![],
+                next_fire_at: None,
                 last_fire_at: None,
-                batch_size: batch_size.max(1),
-            },
-            now,
-            armed,
-        )
+                exhausted: true,
+            });
+        }
+        let mut due = if !armed && now > end {
+            Self::recover(&clock, end)?
+        } else {
+            Self::due_clock(&clock, now.min(end), armed)?
+        };
+        if due.next_fire_at.is_some_and(|at| at > end) {
+            due.next_fire_at = None;
+            due.exhausted = true;
+        }
+        Ok(due)
     }
     pub fn next_after_fire(trigger: &TaskTrigger, fired_at: i64) -> Result<Option<i64>> {
         Self::next(&trigger.into(), fired_at)
@@ -647,6 +678,37 @@ mod tests {
             .single()
             .unwrap()
             .timestamp()
+    }
+
+    #[test]
+    fn inclusive_end_limits_recovery_and_preserves_skip_missed() {
+        let at = utc(2026, 1, 1, 0, 0);
+        for policy in [
+            CatchUpPolicy::skip_missed(),
+            CatchUpPolicy::run_all_missed(2),
+        ] {
+            for spec in [
+                TriggerSpec::Interval {
+                    interval_seconds: 60,
+                    interval_anchor_at: Some(at),
+                    catch_up_policy: Some(policy),
+                },
+                cron_trigger("* * * * *", "UTC", at, Some(policy)).spec,
+            ] {
+                let live = Scheduler::due_until(&spec, at, at, true, 10, Some(at)).unwrap();
+                assert_eq!(live.fire_times, vec![at]);
+                assert!(live.exhausted && live.next_fire_at.is_none());
+                let missed =
+                    Scheduler::due_until(&spec, at, at + 600, false, 10, Some(at)).unwrap();
+                assert_eq!(
+                    missed.fire_times.is_empty(),
+                    policy.mode == TaskTriggerCatchUpMode::SkipMissed
+                );
+                assert!(missed.exhausted && missed.next_fire_at.is_none());
+                let past = Scheduler::due_until(&spec, at, at, true, 10, Some(at - 1)).unwrap();
+                assert!(past.exhausted && past.fire_times.is_empty());
+            }
+        }
     }
 
     #[test]

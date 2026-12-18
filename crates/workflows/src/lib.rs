@@ -227,6 +227,7 @@ enum Status {
     Cancelled,
     Declined,
     Failed,
+    Tripwire,
     Succeeded,
     Blocked,
     TimedOut,
@@ -241,7 +242,12 @@ impl Status {
     fn terminal(self) -> bool {
         matches!(
             self,
-            Self::Cancelled | Self::Declined | Self::Failed | Self::Succeeded | Self::TimedOut
+            Self::Cancelled
+                | Self::Declined
+                | Self::Failed
+                | Self::Tripwire
+                | Self::Succeeded
+                | Self::TimedOut
         )
     }
 }
@@ -498,6 +504,9 @@ impl Run {
                "parallel":self.block_view(),"activeStepIds":self.active_ids(),
                "error":self.error,"cancelRequested":self.cancel_requested || self.status==Cancelling || self.reconcile_to==Some(Cancelling),
                "availableActions":actions});
+        if let Some(cause) = self.tripwire() {
+            view["tripwire"] = cause.clone();
+        }
         self.batch.project(&mut view, &self.batch);
         if let Some(trigger) = &self.trigger {
             view["trigger"] = trigger.clone();

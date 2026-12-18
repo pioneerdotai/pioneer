@@ -5,7 +5,7 @@
   "required": ["id", "inputSchema", "outputSchema", "graph"],
   "properties": {
     "id": { "$ref": "#/$defs/id" },
-    "description": { "type": "string" },
+    "description": { "type": "string" }, "metadata": { "type": "object" },
     "inputSchema": { "$ref": "#/$defs/schema" },
     "outputSchema": { "$ref": "#/$defs/schema" },
     "stateSchema": { "$ref": "#/$defs/schema" },
@@ -35,15 +35,16 @@
     "id": { "type": "string", "pattern": "\\S" },
     "schema": { "type": ["object", "boolean"], "description": "JSON Schema for the complete value, including scalar and null roots." },
     "retries": { "type": "integer", "minimum": 0, "description": "Extra attempts after a transient failure. Zero disables retries." },
+    "criterion": { "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] },
     "classifierQuestion": {
-      "type": "object", "required": ["instructions", "type"], "additionalProperties": false,
+      "type": "object", "required": ["type"], "additionalProperties": false,
       "properties": {
         "instructions": { "$ref": "#/$defs/id" }, "type": { "enum": ["choice", "score", "boolean"] }, "criteria": {}
       },
       "oneOf": [
-        { "properties": { "type": { "const": "boolean" } }, "not": { "required": ["criteria"] } },
-        { "required": ["criteria"], "properties": { "type": { "const": "choice" }, "criteria": { "type": "object", "minProperties": 1, "propertyNames": { "$ref": "#/$defs/id" }, "additionalProperties": { "$ref": "#/$defs/id" } } } },
-        { "required": ["criteria"], "properties": { "type": { "const": "score" }, "criteria": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/id" } } } }
+        { "properties": { "type": { "const": "boolean" }, "criteria": { "type": "object", "additionalProperties": false, "properties": { "true": { "$ref": "#/$defs/criterion" }, "false": { "$ref": "#/$defs/criterion" } } } } },
+        { "required": ["criteria"], "properties": { "type": { "const": "choice" }, "criteria": { "type": "object", "minProperties": 1, "propertyNames": { "$ref": "#/$defs/id" }, "additionalProperties": { "$ref": "#/$defs/criterion" } } } },
+        { "required": ["criteria"], "properties": { "type": { "const": "score" }, "criteria": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/criterion" } } } }
       ]
     },
     "classifier": {
@@ -51,7 +52,7 @@
       "oneOf": [{ "required": ["questions"], "not": { "required": ["revision"] } }, { "required": ["classifierId"] }],
       "not": { "required": ["questions", "classifierId"] },
       "properties": {
-        "type": { "const": "classifier" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "type": { "const": "classifier" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
         "inputMapping": { "$ref": "#/$defs/mapping" }, "retries": { "$ref": "#/$defs/retries" },
         "classifierId": { "$ref": "#/$defs/id" }, "revision": { "type": "integer", "minimum": 1 },
         "questions": { "type": "object", "minProperties": 1, "propertyNames": { "$ref": "#/$defs/id" }, "additionalProperties": { "$ref": "#/$defs/classifierQuestion" } },
@@ -64,7 +65,7 @@
     "state": {
       "type": "object", "additionalProperties": false, "required": ["type", "id", "action"],
       "properties": {
-        "type": { "const": "state" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "type": { "const": "state" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
         "action": { "enum": ["set", "merge", "append", "increment"] }, "path": { "$ref": "#/$defs/path" },
         "inputMapping": { "$ref": "#/$defs/mapping" }
       }
@@ -73,7 +74,7 @@
       "type": "object", "additionalProperties": false,
       "required": ["type", "id", "workflowId"],
       "properties": {
-        "type": { "const": "workflow" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "type": { "const": "workflow" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
         "workflowId": { "$ref": "#/$defs/id", "description": "A local bundle key or a saved workflow ID." },
         "revision": { "type": "integer", "minimum": 1, "description": "Omit to pin the resolved version at publication." },
         "requestContext": { "$ref": "#/$defs/source" },
@@ -85,7 +86,7 @@
       "type": "object", "additionalProperties": false,
       "required": ["type", "id", "step"],
       "properties": {
-        "type": { "const": "foreach" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "type": { "const": "foreach" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
         "step": { "$ref": "#/$defs/executable" },
         "opts": {
           "type": "object", "additionalProperties": false,
@@ -97,7 +98,7 @@
       "type": "object", "additionalProperties": false,
       "required": ["type", "id", "loopType", "step", "predicate"],
       "properties": {
-        "type": { "const": "loop" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "type": { "const": "loop" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
         "loopType": { "enum": ["dowhile", "dountil"] },
         "step": { "$ref": "#/$defs/executable" },
         "predicate": { "$ref": "#/$defs/predicate", "description": "Evaluated after each execution against inputData (body output), initData and stepResults." },
@@ -110,7 +111,7 @@
         "retries": { "$ref": "#/$defs/retries" },
         "type": { "const": "agent" },
         "id": { "$ref": "#/$defs/id" },
-        "description": { "type": "string" },
+        "description": { "type": "string" }, "metadata": { "type": "object" },
         "agentId": { "$ref": "#/$defs/id", "description": "Free-form specialization, independent of launch permissions." },
         "launch": { "$ref": "../../schemas/agent_tool_launch_selection.json" },
         "inputSchema": { "$ref": "#/$defs/schema" },
@@ -122,8 +123,9 @@
       "type": "object", "additionalProperties": false, "required": ["type", "id", "question"],
       "properties": {
         "type": { "const": "input" }, "id": { "$ref": "#/$defs/id" },
-        "question": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "question": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
         "control": { "enum": ["input", "textarea", "select"] },
+        "resumeLabel": { "$ref": "#/$defs/id" },
         "resumeSchema": { "$ref": "#/$defs/schema", "description": "Schema of the answer and step output. Defaults to a string. An enum supplies choices." },
         "expiresAt": { "type": "integer", "minimum": 0, "description": "Unix time in milliseconds." }
       }
@@ -139,7 +141,7 @@
       "type": "object", "additionalProperties": false, "required": ["type", "id", "toolId"],
       "properties": {
         "retries": { "$ref": "#/$defs/retries" },
-        "type": { "const": "tool" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "type": { "const": "tool" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
         "approval": { "$ref": "#/$defs/approval" },
         "toolId": { "$ref": "#/$defs/id", "description": "Use an authorized ID from workflow_catalog. The step input supplies all tool arguments." },
         "inputMapping": { "$ref": "#/$defs/mapping" }
@@ -149,7 +151,7 @@
       "type": "object", "additionalProperties": false, "required": ["type", "id", "language", "source", "inputSchema", "outputSchema"],
       "properties": {
         "retries": { "$ref": "#/$defs/retries" },
-        "type": { "const": "code" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "type": { "const": "code" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
         "language": { "enum": ["python", "node"] }, "secrets": {"type":"array","items":{"$ref":"#/$defs/id"},"description":"Additional saved names for dynamic secret_urls lookups."}, "source": { "$ref": "#/$defs/id", "description": "Read input_data. Python returns the last expression. Node.js uses an async function body with an explicit return." },
         "inputSchema": { "$ref": "#/$defs/schema" }, "outputSchema": { "$ref": "#/$defs/schema" },
         "inputMapping": { "$ref": "#/$defs/mapping" }
@@ -159,18 +161,21 @@
     "guard": {
       "type": "object", "additionalProperties": false,
       "required": ["type", "id", "predicate"],
+      "if": { "properties": { "type": { "const": "bail" } } },
+      "then": { "properties": { "reason": false, "retry": false, "processorId": false } },
       "properties": {
+        "reason": { "$ref": "#/$defs/id" }, "retry": { "type": "boolean" }, "processorId": { "$ref": "#/$defs/id" },
         "type": { "enum": ["bail", "tripwire"] }, "id": { "$ref": "#/$defs/id" },
-        "description": { "type": "string" }, "predicate": { "$ref": "#/$defs/predicate" }
+        "description": { "type": "string" }, "metadata": { "type": "object" }, "predicate": { "$ref": "#/$defs/predicate" }
       }
     },
     "sleep": {
       "type": "object", "additionalProperties": false, "required": ["type", "id", "duration"],
-      "properties": { "type": { "const": "sleep" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "duration": { "type": "integer", "minimum": 0, "description": "Milliseconds" } }
+      "properties": { "type": { "const": "sleep" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" }, "duration": { "type": "integer", "minimum": 0, "description": "Milliseconds" } }
     },
     "sleepUntil": {
       "type": "object", "additionalProperties": false, "required": ["type", "id", "date"],
-      "properties": { "type": { "const": "sleepUntil" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "date": { "type": "string", "format": "date-time" } }
+      "properties": { "type": { "const": "sleepUntil" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" }, "date": { "type": "string", "format": "date-time" } }
     },
     "executable": { "oneOf": [{ "$ref": "#/$defs/classifier" }, { "$ref": "#/$defs/state" }, { "$ref": "#/$defs/sleep" }, { "$ref": "#/$defs/sleepUntil" }, { "$ref": "#/$defs/input" }, { "$ref": "#/$defs/agent" }, { "$ref": "#/$defs/tool" }, { "$ref": "#/$defs/code" }, { "$ref": "#/$defs/workflow" }] },
     "scalar": { "type": ["string", "number", "boolean", "null"] },
@@ -195,7 +200,7 @@
     "conditional": {
       "type": "object", "additionalProperties": false, "required": ["type", "id", "steps", "predicates"],
       "properties": {
-        "type": { "const": "conditional" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "type": { "const": "conditional" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
         "predicates": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/predicate" }, "description": "One predicate per branch in steps order. Paths start with initData, inputData, requestContext, systemContext, state or stepResults.<stepId>." },
         "steps": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/branch" } }
       }
@@ -205,7 +210,7 @@
       "properties": {
         "type": { "const": "parallel" },
         "id": { "$ref": "#/$defs/id" },
-        "description": { "type": "string" },
+        "description": { "type": "string" }, "metadata": { "type": "object" },
         "steps": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/branch" } }
       }
     },
@@ -215,7 +220,7 @@
       "properties": {
         "type": { "const": "mapping" },
         "id": { "$ref": "#/$defs/id" },
-        "description": { "type": "string" },
+        "description": { "type": "string" }, "metadata": { "type": "object" },
         "source": { "$ref": "#/$defs/source" },
         "mapConfig": {
           "oneOf": [
@@ -254,7 +259,7 @@
         },
         {
           "type": "object", "additionalProperties": false, "required": ["step", "path"],
-          "properties": { "step": { "$ref": "#/$defs/id" }, "path": { "$ref": "#/$defs/path" } }
+          "properties": { "step": { "oneOf": [{ "$ref": "#/$defs/id" }, { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/id" } }] }, "path": { "$ref": "#/$defs/path" } }
         }
       ]
     }

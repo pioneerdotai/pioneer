@@ -353,6 +353,7 @@
 "timeline.workflow.declined" = "अस्वीकृत"
 "timeline.workflow.paused" = "रुका हुआ"
 "timeline.workflow.cancelling" = "रद्द कर रहे हैं"
+"timeline.workflow.tripwire" = "सुरक्षा नियम ने रोका"
 "timeline.workflow.timed_out" = "समय समाप्त"
 "timeline.task.status.blocked" = "ब्लॉक किया गया"
 "timeline.task.status.cancelled" = "रद्द"

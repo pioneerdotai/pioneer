@@ -65,6 +65,7 @@ fn workflow_timers(details: &JsonValue) -> Vec<String> {
             Some("published") => match item["lastStatus"].as_str() {
                 Some("succeeded") => Some(t!("timeline.workflow.trigger.succeeded")),
                 Some("queued" | "running") => Some(t!("timeline.workflow.trigger.running")),
+                Some("tripwire") => Some(t!("timeline.workflow.tripwire")),
                 Some("cancelled" | "declined") => Some(t!("timeline.workflow.trigger.cancelled")),
                 Some("suspended") => Some(t!("timeline.workflow.trigger.waiting")),
                 Some("paused" | "pausing") => Some(t!("timeline.workflow.trigger.paused")),
@@ -361,6 +362,7 @@ impl RowPresentation {
                 Some("paused") => t!("timeline.workflow.paused"),
                 Some("cancelling") => t!("timeline.workflow.cancelling"),
                 Some("timed_out") => t!("timeline.workflow.timed_out"),
+                Some("tripwire") => t!("timeline.workflow.tripwire"),
                 _ if details["archived"] == true => t!("timeline.workflow.archived"),
                 _ => t!("timeline.workflow.created"),
             };
@@ -381,7 +383,10 @@ impl RowPresentation {
                 } else if let Some(step) = details["stepId"].as_str() {
                     meta.push_str(&format!(" · {step}"));
                 }
-                if let Some(reason) = details["error"].as_str() {
+                if let Some(reason) = details["tripwire"]["reason"]
+                    .as_str()
+                    .or_else(|| details["error"].as_str())
+                {
                     if let Some(step) = details["errorStepPath"].as_str()
                         && details["parallel"].is_object()
                     {
@@ -396,7 +401,7 @@ impl RowPresentation {
             }
             let tone = match status {
                 Some("failed" | "timed_out") => cx.theme().danger,
-                Some("blocked" | "paused") => cx.theme().warning,
+                Some("blocked" | "paused" | "tripwire") => cx.theme().warning,
                 _ => cx.theme().foreground,
             };
             let fork = &details["fork"];

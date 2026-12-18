@@ -353,6 +353,7 @@
 "timeline.workflow.declined" = "已拒绝"
 "timeline.workflow.paused" = "已暂停"
 "timeline.workflow.cancelling" = "正在取消"
+"timeline.workflow.tripwire" = "已被保护规则停止"
 "timeline.workflow.timed_out" = "已超时"
 "timeline.task.status.blocked" = "已阻止"
 "timeline.task.status.cancelled" = "已取消"
