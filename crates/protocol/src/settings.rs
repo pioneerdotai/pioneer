@@ -942,16 +942,22 @@ mod tests {
             keys,
             std::collections::BTreeSet::from([
                 "compaction_model",
+                "decision_model",
                 "keepawake",
                 "telemetry_enabled",
                 "model_catalog"
             ])
         );
-        let update: GatewayGeneralSettingsUpdate = serde_json::from_value(
-            serde_json::json!({"compaction_model": crate::GatewayModelSelection::Inherit}),
-        )
+        let update: GatewayGeneralSettingsUpdate = serde_json::from_value(serde_json::json!({
+            "compaction_model": crate::GatewayModelSelection::Inherit,
+            "decision_model": crate::GatewayModelSelection::Inherit,
+        }))
         .unwrap();
         assert!(update.compaction_model.is_some());
+        assert_eq!(
+            update.decision_model,
+            Some(crate::GatewayModelSelection::Inherit)
+        );
     }
 
     #[test]
