@@ -430,7 +430,6 @@ section_ids:
 
 ## Hidden Tool Domains
 Call request_tools to open a domain.
-Open shared tools through any listed domain.
 
 - threads: threads_tools_result_read threads_list threads_history_read threads_search threads_children_list threads_start_options threads_identity_models_list thread_message_send thread_create threads_turn_start.
 - memory: memory_search memory_list memory_get memory_remember memory_forget.
@@ -497,7 +496,6 @@ section_ids:
 
 ## Hidden Tool Domains
 Call request_tools to open a domain.
-Open shared tools through any listed domain.
 
 - threads: threads_tools_result_read threads_list threads_history_read threads_search threads_children_list threads_start_options threads_identity_models_list thread_message_send thread_create threads_turn_start.
 - memory: memory_search memory_list memory_get memory_remember memory_forget.

@@ -6,7 +6,6 @@ pub const REQUEST_TOOLS_HIDDEN_DOMAIN_SECTION_TITLE: &str = "Hidden Tool Domains
 pub fn render_request_tools_hidden_domain_catalog_prompt(computer_use_available: bool) -> String {
     let mut lines = vec![
         "Call request_tools to open a domain.".to_owned(),
-        "Open shared tools through any listed domain.".to_owned(),
         String::new(),
     ];
 
@@ -111,9 +110,10 @@ mod tests {
         // Share names, keeping argument schemas out of the discovery prompt.
         const HIDDEN_DOMAIN_CATALOG_CHAR_LIMIT: usize = 1_500;
 
+        let chars = catalog.chars().count();
         assert!(
-            catalog.chars().count() <= HIDDEN_DOMAIN_CATALOG_CHAR_LIMIT,
-            "request_tools catalog should list domain tool names only; full schemas belong in provider tool definitions after explicit visibility expansion"
+            chars <= HIDDEN_DOMAIN_CATALOG_CHAR_LIMIT,
+            "request_tools catalog uses {chars} characters (limit {HIDDEN_DOMAIN_CATALOG_CHAR_LIMIT})"
         );
         assert!(catalog.contains("request_tools"));
         assert!(catalog.contains("memory_search"));
