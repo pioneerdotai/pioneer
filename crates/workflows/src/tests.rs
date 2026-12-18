@@ -4848,6 +4848,8 @@ fn classifier_inspection_describes_canonical_scores_and_nullable_usage() {
         "risk":{"type":"score","criteria":[null,"high"]},"area":{"type":"choice","criteria":{"other":null}}
     }}]});
     let summary = Plan::parse(doc).unwrap().summary();
+    assert_eq!(summary["scorers"][0]["stepId"], "ask");
+    assert_eq!(summary["scorers"][0]["question"], "risk");
     let schema = jsonschema::validator_for(&summary["finalOutput"]).unwrap();
     let mut data = json!({"usage":null,"answers":{"ok":{"type":"boolean","probability":0.9},
         "risk":{"type":"score","score":0.75,"probabilities":{"0":0.25,"1":0.75}},"area":{"type":"refusal"}}});
@@ -5023,4 +5025,251 @@ fn reject_ambiguous_history_edits_and_invalid_observation_windows() {
     assert!(
         contract::validate("workflow_run_wait", &json!({"runId":"r","mode":"stream"})).is_err()
     );
+}
+
+#[test]
+fn recovery_and_projection_require_explicit_unambiguous_selectors() {
+    for args in [
+        json!({"requestId":"a"}),
+        json!({"requestId":"a","runId":"r","workflowId":"wf","recover":true}),
+        json!({"requestId":"a","workflowId":"wf"}),
+        json!({"requestId":"a","runId":"r","recover":true,"resumeData":1,"resumeLabel":"x"}),
+        json!({"requestId":"a","workflowId":"wf","recover":true,"expectedSequence":3}),
+    ] {
+        assert!(contract::validate("workflow_run_resume", &args).is_err());
+    }
+    assert!(
+        contract::validate("workflow_run_get", &json!({"runId":"r","stateKeys":["x"]})).is_err()
+    );
+    let invalid = json!({"id":"bad","inputSchema":true,"outputSchema":true,"graph":[
+        {"type":"input","id":"ask","question":"Proceed?","suspendSchema":{"type":"object"},"suspendData":false}]});
+    let err = Plan::parse(invalid).unwrap_err();
+    assert_eq!(Issue::from_error(&err).code, "invalid-suspend-data");
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn recovery_preserves_identity_and_fences_duplicate_commands_and_pauses() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let wf = timer_workflow(
+        &h,
+        "recover",
+        json!({"type":"sleep","id":"timer","duration":{"requestContextPath":"ms"}}),
+    )
+    .await;
+    let start = |key: &str, paused: bool| {
+        json!({"requestId":key,"workflowId":wf,"revision":1,
+        "startPaused":paused,"inputData":{"n":1},"requestContext":{"ms":0}})
+    };
+    let a = h
+        .command("workflow_run", &start("one", true))
+        .await
+        .unwrap();
+    let b = h
+        .command("workflow_run", &start("two", false))
+        .await
+        .unwrap();
+    let paused = a["runId"].as_str().unwrap();
+    let active = b["runId"].as_str().unwrap();
+    assert_eq!(a["status"], "paused");
+    let bulk = json!({"workflowId":wf,"requestId":"recover-all","recover":true});
+    let first = h.command("workflow_run_resume", &bulk).await.unwrap();
+    assert_eq!(
+        first,
+        h.command("workflow_run_resume", &bulk).await.unwrap()
+    );
+    let items = first["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(
+        items
+            .iter()
+            .any(|i| i["runId"] == paused && i["recoveryRequested"] == false)
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i["runId"] == active && i["recoveryRequested"] == true)
+    );
+    let slim = h
+        .command(
+            "workflow_run_get",
+            &json!({"runId":active,"fields":["status"]}),
+        )
+        .await
+        .unwrap();
+    assert!(slim.get("suspensions").is_none());
+    assert_eq!(slim["sequence"], 2);
+    let stale = json!({"requestId":"stale","runId":active,"expectedSequence":1,"recover":true});
+    assert!(h.command("workflow_run_resume", &stale).await.is_err());
+    let cmd = json!({"requestId":"single","runId":active,"expectedSequence":2,"recover":true});
+    let (x, y) = tokio::join!(
+        h.command("workflow_run_resume", &cmd),
+        h.command("workflow_run_resume", &cmd)
+    );
+    assert_eq!(x.unwrap(), y.unwrap());
+    assert_eq!(drive_until_parked(&h, active).await["status"], "succeeded");
+    assert_eq!(drive_until_parked(&h, paused).await["sequence"], 1);
+    let events = h
+        .command(
+            "workflow_run_get",
+            &json!({"runId":active,"view":"events","afterSequence":0}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "recoveryRequested")
+            .count(),
+        2
+    );
+    let mut limited = client(&store, Fake::default());
+    limited.allowed.retain(|op| op != "workflow_list");
+    assert!(limited.command("workflow_run_resume", &bulk).await.is_err());
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn nested_boundary_pauses_parent_and_resumes_the_same_frame() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let mut bundle = parse_json(include_bytes!("../examples/batch.json")).unwrap();
+    bundle["root"]["graph"][0]["opts"]["concurrency"] = json!({"requestContextPath":"width"});
+    let created = h
+        .command(
+            "workflow_create",
+            &json!({"requestId":"batch","formatVersion":1,"bundle":bundle,
+        "start":{"inputData":[42],"requestContext":{"width":1},"perStep":true,"startPaused":true}}),
+        )
+        .await
+        .unwrap();
+    let id = created["runId"].as_str().unwrap();
+    let resume = |key: &str, seq: &Value, mode: bool| json!({"runId":id,"requestId":key,"expectedSequence":seq,"perStep":mode});
+    h.command(
+        "workflow_run_resume",
+        &resume("begin", &created["sequence"], true),
+    )
+    .await
+    .unwrap();
+    let pause = drive_until_parked(&h, id).await;
+    assert_eq!(pause["stopReason"], "per_step");
+    let query = json!({"runId":id,"withNestedWorkflows":true,"fields":["nestedWorkflows"]});
+    let before = h.command("workflow_run_get", &query).await.unwrap();
+    let frame = &before["nestedWorkflows"][0];
+    assert_eq!(frame["checkpointId"], 1);
+    assert_eq!(frame["status"], "paused");
+    h.command(
+        "workflow_run_resume",
+        &resume("finish", &pause["sequence"], false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(drive_until_parked(&h, id).await["status"], "succeeded");
+    let after = h.command("workflow_run_get", &query).await.unwrap();
+    assert_eq!(after["nestedWorkflows"][0]["runId"], frame["runId"]);
+    assert_eq!(after["nestedWorkflows"][0]["status"], "succeeded");
+    let result = h
+        .command("workflow_run_result", &json!({"runId":id}))
+        .await
+        .unwrap();
+    assert_eq!(result["result"], json!([{"label":"Request #42"}]));
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn suspended_payload_is_separate_from_the_answer_and_exit_value() {
+    let doc = json!({"id":"question","inputSchema":true,"outputSchema":true,"graph":[
+        {"type":"state","id":"store","action":"set","path":"n"},
+        {"type":"input","id":"ask","question":"Continue?","resumeLabel":"ok","resumeSchema":{"type":"boolean"},
+          "stateSchema":{"required":["n"]},"suspendData":{"tag":"demo"},"suspendSchema":{"required":["tag"]}},
+        {"type":"bail","id":"done","predicate":{"op":"truthy","value":{"path":"inputData"}},"output":{"statePath":"n"}},
+        {"type":"input","id":"never","question":"Again?"}
+    ]});
+    let (h, _, id) = setup_run(doc, json!(42), &[]).await;
+    let wait = drive_until_parked(&h, &id).await;
+    assert_eq!(wait["suspensions"][0]["suspendData"], json!({"tag":"demo"}));
+    let answer = json!({"runId":id,"resumeLabel":"ok","resumeData":true,"requestId":"reply"});
+    let (a, b) = tokio::join!(
+        h.command("workflow_run_resume", &answer),
+        h.command("workflow_run_resume", &answer)
+    );
+    assert_eq!(a.unwrap(), b.unwrap());
+    let done = drive_until_parked(&h, &id).await;
+    assert_eq!(done["stopReason"], "bail");
+    let result = h
+        .command(
+            "workflow_run_result",
+            &json!({"runId":id,"includeState":true,"stateKeys":["missing"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["state"], json!({}));
+    assert_eq!(result["result"], 42);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn invalid_runtime_settings_stop_before_opening_a_timer_or_batch() {
+    for (step, input, code) in [
+        (
+            json!({"type":"sleepUntil","id":"wait","date":{"requestContextPath":"missing"}}),
+            json!({}),
+            "invalid_timer",
+        ),
+        (
+            json!({"type":"sleep","id":"wait","duration":0,"requestContextSchema":{"required":["required"]}}),
+            json!({}),
+            "step_context_failed",
+        ),
+        (
+            json!({"type":"foreach","id":"batch","opts":{"concurrency":{"requestContextPath":"missing"}},
+            "step":{"type":"input","id":"ask","question":"Continue?"}}),
+            json!([1]),
+            "invalid_batch_input",
+        ),
+    ] {
+        let (h, _, id) = setup_run(
+            json!({"id":"invalid","inputSchema":true,"outputSchema":true,"graph":[step]}),
+            input,
+            &[],
+        )
+        .await;
+        let view = drive_until_parked(&h, &id).await;
+        assert_eq!(view["status"], "failed");
+        assert_eq!(view["error"], code);
+        assert_eq!(view["suspensions"], json!([]));
+    }
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn schedule_keys_are_insert_only_within_the_selected_workflow() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let step = json!({"type":"sleep","id":"copy","duration":0});
+    let first = timer_workflow(&h, "first", step.clone()).await;
+    let other = timer_workflow(&h, "other", step).await;
+    let create = |wf: &str, req: &str| {
+        json!({"workflowId":wf,"requestId":req,"revision":1,
+        "action":"create","scheduleKey":"weekday","inputData":{},
+        "trigger":{"kind":"cron","cronExpr":"0 9 * * MON-FRI","timezone":"UTC"}})
+    };
+    let a = h
+        .command("workflow_schedule_set", &create(&first, "one"))
+        .await
+        .unwrap();
+    assert_eq!(
+        a,
+        h.command("workflow_schedule_set", &create(&first, "one"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        h.command("workflow_schedule_set", &create(&first, "two"))
+            .await
+            .is_err()
+    );
+    let b = h
+        .command("workflow_schedule_set", &create(&other, "three"))
+        .await
+        .unwrap();
+    assert_ne!(a["scheduleId"], b["scheduleId"]);
 }

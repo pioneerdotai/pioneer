@@ -273,6 +273,8 @@ impl WorkflowService {
             name,
             "workflow_create" | "workflow_run" | "workflow_run_resume" | "workflow_run_fork"
         ) && response["runId"].is_string()
+            && args["recover"] != true
+            && response["status"] != "paused"
             && args["preview"] != true
             && [
                 "workflow_run_wait",
@@ -287,6 +289,25 @@ impl WorkflowService {
                 json!({"runId":response["runId"],"mode":"stream","afterSequence":0});
         }
         self.project(&mut response);
+        if name == "workflow_run_get"
+            && let Some(fields) = args["fields"].as_array()
+        {
+            response
+                .as_object_mut()
+                .context("invalid run view")?
+                .retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "runId"
+                            | "rootRunId"
+                            | "workflowId"
+                            | "sequence"
+                            | "nextCursor"
+                            | "resetRequired"
+                            | "throughSequence"
+                    ) || fields.iter().any(|field| field == k.as_str())
+                });
+        }
         Ok(response)
     }
 
@@ -377,26 +398,38 @@ impl WorkflowService {
 
     async fn authorized_command(&self, name: &str, args: &Value) -> Result<Value> {
         let scope = self.host.authorize(&self.origin, name).await?;
-        // A command can race the worker between observing a step and saving its
-        // pause/cancel request. Re-read the durable receipt before retrying.
-        // A label can be reused by another iteration. Never silently resolve
-        // it a second time after losing a CAS to a different answer.
-        if args.get("resumeLabel").is_none()
-            && matches!(
-                name,
-                "workflow_run_pause" | "workflow_run_cancel" | "workflow_run_resume"
-            )
-        {
-            loop {
-                match self.execute(name, args, scope.clone()).await {
-                    Err(err) if err.to_string() == "revision_conflict" => {
-                        tokio::task::yield_now().await
-                    }
-                    result => return result,
-                }
+        if name == "workflow_run_resume" && args["recover"] == true {
+            self.require_read(&scope, "workflow_run_get").await?;
+            if args.get("workflowId").is_some() {
+                self.require_read(&scope, "workflow_list").await?;
             }
         }
-        self.execute(name, args, scope).await
+        // Only unaddressed controls can rebase. An answer must never be
+        // retargeted to a subsequent invocation sharing the same label.
+        let control = matches!(
+            name,
+            "workflow_run_pause" | "workflow_run_cancel" | "workflow_run_resume"
+        );
+        let rebase =
+            control && args.get("resumeData").is_none() && args.get("expectedSequence").is_none();
+        let mut retries_left = 2;
+        loop {
+            match self.execute(name, args, scope.clone()).await {
+                Err(err)
+                    if rebase && retries_left > 0 && err.to_string() == "revision_conflict" =>
+                {
+                    retries_left -= 1;
+                    tokio::task::yield_now().await
+                }
+                Err(err) if control => {
+                    // A winner may commit after the first receipt lookup but
+                    // before validation of the now closed suspension.
+                    let (key, signature) = request_identity(&scope, name, args)?;
+                    return self.receipt(&scope, &key, &signature).await?.ok_or(err);
+                }
+                result => return result,
+            }
+        }
     }
 
     async fn execute(&self, name: &str, args: &Value, scope: Scope) -> Result<Value> {
@@ -591,14 +624,7 @@ impl WorkflowService {
                 Err(error) => Err(error),
             };
         }
-        let request = string(args, "requestId")?;
-        let key = format!(
-            "req_{}",
-            hash(&[&scope.workspace, &scope.root, &scope.owner, request])
-        );
-        let mut canonical = args.clone();
-        canonical.sort_all_objects();
-        let signature = hash(&[name, &serde_json::to_string(&canonical)?]);
+        let (key, signature) = request_identity(&scope, name, args)?;
         if let Some(result) = self.receipt(&scope, &key, &signature).await? {
             return Ok(result);
         }
@@ -689,6 +715,9 @@ impl WorkflowService {
                         .await?;
                     run.resource_id = start["resourceId"].as_str().map(str::to_owned);
                     run.per_step = start["perStep"] == true;
+                    if start["startPaused"] == true {
+                        run.status = Status::Paused;
+                    }
                     run.data.configure(&plan, start, None)?;
                     add_run(&scope, &id, run, &mut writes)?
                 } else {
@@ -853,8 +882,14 @@ impl WorkflowService {
                 guard = Some((id, row.version));
                 run.resource_id = args["resourceId"].as_str().map(str::to_owned);
                 run.per_step = args["perStep"] == true;
+                if args["startPaused"] == true {
+                    run.status = Status::Paused;
+                }
                 run.data.configure(&plan, args, None)?;
                 add_run(&scope, id, run, &mut writes)?
+            }
+            "workflow_run_resume" if args["recover"] == true => {
+                self.recover(&scope, args, &mut writes).await?
             }
             "workflow_run_pause" | "workflow_run_resume" | "workflow_run_cancel" => {
                 let row = load(&self.store, &scope, string(args, "runId")?, "run").await?;
@@ -1078,9 +1113,20 @@ impl WorkflowService {
             .split_once(':')
             .map_or(requested, |(root, _)| root);
         let row = load(&self.store, scope, id, "run").await?;
+        if name == "workflow_run_get"
+            && requested == id
+            && args.get("view").is_none()
+            && args["includeState"] != true
+            && args["includeUsage"] != true
+            && args["withNestedWorkflows"] != true
+            && history::header_only(args)
+        {
+            return history::header(&row);
+        }
         let mut tree: Run = serde_json::from_str(&row.body)?;
         if name == "workflow_run_result" && requested == id {
-            tree.hydrate(&self.store, scope, &row.workflow_id).await?;
+            tree.hydrate_result(&self.store, scope, &row.workflow_id, args)
+                .await?;
         }
         if name == "workflow_run_result" && requested != id {
             let child = tree.batch.frames.get_mut(requested).context("not_found")?;
@@ -1091,7 +1137,7 @@ impl WorkflowService {
                 .context("not_found")?
                 .workflow_id
                 .clone();
-            child.hydrate(&self.store, scope, &wf).await?;
+            child.hydrate_result(&self.store, scope, &wf, args).await?;
         }
         let run = if requested == id {
             &tree
@@ -1165,7 +1211,17 @@ impl WorkflowService {
                 v["usage"] = self.usage(scope, &tree, id, requested).await?;
             }
             if args["includeState"] == true {
-                v["state"] = run.data.state.clone();
+                v["state"] = if let Some(keys) = args["stateKeys"].as_array() {
+                    let mut selected = json!({});
+                    for key in keys.iter().filter_map(Value::as_str) {
+                        if let Some(value) = run.data.state.get(key) {
+                            selected[key] = value.clone();
+                        }
+                    }
+                    selected
+                } else {
+                    run.data.state.clone()
+                };
             }
         }
         if name == "workflow_run_result" {
@@ -1184,6 +1240,9 @@ impl WorkflowService {
         }
         if name == "workflow_run_get" {
             self.filter_task_actions(run, &mut v).await;
+            if args["withNestedWorkflows"] == true {
+                v["nestedWorkflows"] = tree.batch.children_of(requested);
+            }
         }
         if name == "workflow_run_get" && args["view"] == "events" {
             self.event_page(scope, &row, &tree, requested, args, &mut v)
@@ -1204,6 +1263,8 @@ impl WorkflowService {
             };
             if args["view"] == "diagnostics" {
                 v["diagnostics"] = run.diagnostic_summary();
+                v["diagnostics"]["trace"] = json!({"rootRunId":id,"runId":requested,"address":run.batch.address,"sequence":row.version,
+                    "failedStep":run.failure_path(),"error":run.error});
             }
             for s in &mut steps {
                 if let Some(group) = s["id"]
@@ -1219,6 +1280,22 @@ impl WorkflowService {
         Ok(v)
     }
 }
+pub(super) fn request_identity(
+    scope: &Scope,
+    name: &str,
+    args: &Value,
+) -> Result<(String, String)> {
+    let request = string(args, "requestId")?;
+    let key = format!(
+        "req_{}",
+        hash(&[&scope.workspace, &scope.root, &scope.owner, request])
+    );
+    let mut canonical = args.clone();
+    canonical.sort_all_objects();
+    let signature = hash(&[name, &serde_json::to_string(&canonical)?]);
+    Ok((key, signature))
+}
+
 pub(super) fn add_run(
     scope: &Scope,
     id: &str,
@@ -1348,15 +1425,15 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
         })
         .collect::<Vec<_>>();
     let mut out = json!({"formatVersion":1,"steps":["bail","tripwire","agent","classifier","state","mapping","parallel","tool","code","conditional","input","loop","workflow","foreach","sleep","sleepUntil"],
-        "guards":"Top-level bail and tripwire steps take id and predicate. On true bail returns inputData as the checked final output, tripwire returns status tripwire with reason, retry hint, processorId and metadata. Otherwise input passes through.",
+        "guards":"Top-level bail and tripwire steps take id and predicate. On true bail returns the optional output mapping source or inputData, checked against outputSchema, tripwire returns status tripwire with reason, retry hint, processorId and metadata. Otherwise input passes through.",
         "observation":"Use workflow_list view=runs or stats with optional status, resourceId, fromDate/toDate in Unix milliseconds. Use workflow_run_wait mode=stream with afterSequence=0, then throughSequence and streamCursor. Read includeUsage or workflow_run_result includeInput for authorized details.",
-        "inspection":"Workflow and step metadata accept objects. Validate to inspect stepOutputs and finalOutput. Pass includeState=true to workflow_run_result or workflow_run_get for committed state. Input steps may set resumeLabel. Resume with resumeData and one unique pending label or suspensionId.",
-        "progress":"Start with perStep=true to pause after each stage. Resume with expectedSequence and optional perStep. Use workflow_run_wait mode=events with afterSequence, advance from throughSequence. On resetRequired replace local state with this snapshot. Step cursors are snapshot-specific.",
+        "inspection":"Workflow and step metadata accept objects. Validate to inspect stepOutputs and finalOutput. Pass includeState=true to workflow_run_result or workflow_run_get for committed state. Input steps may set resumeLabel, public suspendData and suspendSchema. Use fields and withNestedWorkflows on workflow_run_get. stateKeys selects included state keys. Resume with resumeData and one unique pending label or suspensionId.",
+        "progress":"Use startPaused=true for deferred dispatch. perStep=true pauses at root and nested boundaries. workflow_run_resume recover=true rechecks active work by runId or by workflowId with cursor. Resume with expectedSequence and optional perStep. Use workflow_run_wait mode=events with afterSequence, advance from throughSequence. On resetRequired replace local state with this snapshot. Step cursors are snapshot-specific.",
         "versions":"Use workflow_get view=compare with revision and otherRevision, or view=export to get a bundle. Run workflow_validate in the destination before workflow_create. cloneFrom copies the entire pinned graph without schedules or runs.",
-        "timers":"sleep uses duration in milliseconds. sleepUntil uses date as RFC 3339. Both return the incoming value and persist the absolute wakeAtMs.",
+        "timers":"sleep uses duration in milliseconds. sleepUntil uses date as RFC 3339. Both accept mapping paths and persist the resolved absolute deadline. Both return the incoming value.",
         "triggers":"Use workflow_schedule_set and workflow_schedule_list. See kind=triggers.",
         "workflow":"Use workflowId and revision from kind=workflows or a local key from bundle.workflows. Supply bundle {root, workflows} instead of definition for atomic publication.",
-        "foreach":"Receives an array. Set step to an agent, input, code, tool or workflow. opts.concurrency defaults to 1. Results follow input order. See example batch.",
+        "foreach":"Receives an array. Set step to an agent, input, code, tool or workflow. opts.concurrency is a positive integer or mapping path, default 1. Results follow input order. See example batch.",
         "loop":"Run step once, then evaluate predicate against the body result (inputData). dountil exits on true, dowhile on false. A continuation feeds the result back into the same step. Use the outer id downstream. See example recheck.",
         "retry":"Defaults to zero. retryConfig.attempts sets extra attempts for transient failures, delay is milliseconds and backoff is fixed or exponential. A step's retries overrides its loop and workflow, including zero.",
         "fork":"Pass sourceRunId, targetPath, its beforeCheckpointId as checkpointId, revision and preview=true to workflow_run_fork. Check reusedSteps, repeatedSteps, conditionalSteps and approvals. Execute with a fresh requestId and previewHash. The source run is unchanged.",
@@ -1365,7 +1442,7 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
         "limits":limits(),
         "schema":"Use JSON Schema, including arrays, nested values, optional fields and null. Use kind=schema for the full document and kind=example for a graph.",
         "classifier":"Use questions keyed by name. Each question has optional instructions and type choice (criteria object), score (zero-based array), or boolean (optional true/false criteria). Criteria descriptions may be null. Optional model {provider,model}. Or use classifierId and revision of a saved single-classifier workflow. Use kind=decisions with provider to inspect native, nativeProtocol and question types per model. Use kind=classifiers for saved classifiers. Output {answers,usage}, including per-question refusal. Usage may be null.",
-        "state":"Pass requestContext and initialState when starting. Optional requestContextSchema and stateSchema. State step {type:state,id,action,path} uses its mapped input for set, merge, append or increment. Joins apply changes in graph/item order. Nested workflow fields requestContext and initialState take mapping sources.",
+        "state":"Pass requestContext and initialState when starting. Optional requestContextSchema and stateSchema on the workflow and individual steps. State step {type:state,id,action,path} uses its mapped input for set, merge, append or increment. Joins apply changes in graph/item order. Nested workflow fields requestContext and initialState take mapping sources.",
         "context":"Use requestContextPath, systemContextPath or statePath. System fields workspace, conversation, workflow, run, trigger, step, execution, time are read-only. Select only fields needed by each step. Use inputMapping on agent, classifier, code, tool, workflow and state steps.",
         "mapping":["requestContextPath","systemContextPath","statePath","value","initData + path","inputData + path","step + path","An ordered step array selects the first non-null completed output before applying path. In templates null becomes empty text. Use dollar braces.","Use source for a whole value. Paths accept JSON Pointer, dot notation or an array of exact keys. Empty path selects the root.","template: ${initData.field}, ${inputData.field}, ${stepResults.id.field}"],
         "examples":["product","group-issues","manifest","github","input","classify","recheck","batch"],"commands":pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES,"nextCursor":null});
@@ -1384,7 +1461,8 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
                   {"kind":"workflow_events","workflowIds":["WORKFLOW_ID"],"events":["succeeded","failed","cancelled","blocked","declined","timed_out","tripwire"]}],
                "input":"Scheduled runs receive inputData. Event runs add event (IDs and status). HTTP POST adds webhook {body, encoding, contentType?, json?}. Non-object defaults are wrapped as inputData. Use the trigger field in run views to identify provenance.",
                "delivery":"Every accepted POST starts a separate run. Empty bodies are allowed. Protect webhookUrl as a credential. Event subscriptions start from activation, including after a resume.",
-               "time":"Unix seconds for scheduledAt, intervalAnchorAt and inclusive endAt on interval/cron. Recurring interval (at least 10 seconds, as in Tasks) or five-field cron in an IANA timezone. Optional catchUpPolicy.mode: skip_missed, run_once_for_latest_missed (default), run_all_missed. Optional schedule on either event subscription.",
+               "scheduleKey":"Optional stable key on create, scoped to this workflow. Use the resulting scheduleId for edits.",
+               "time":"Cron supports named months and weekdays, @hourly, @daily, @weekly, @monthly and @yearly. Unix seconds for scheduledAt, intervalAnchorAt and inclusive endAt on interval/cron. Recurring interval (at least 10 seconds, as in Tasks) or five-field cron in an IANA timezone. Optional catchUpPolicy.mode: skip_missed, run_once_for_latest_missed (default), run_all_missed. Optional schedule on either event subscription.",
                "manual":"Use run_now on an active timer with a fresh requestId. nextFireAt and generation are preserved. Optional schedule metadata is descriptive.",
                "actions":["create","update","pause","resume","finish","delete","run_now"]
             });

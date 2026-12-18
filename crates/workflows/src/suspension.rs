@@ -17,6 +17,8 @@ pub struct Approval {
 pub struct Prompt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspend_data: Option<Value>,
     question: String,
     description: Option<String>,
     control: String,
@@ -65,6 +67,7 @@ impl Prompt {
         );
         Ok(Self {
             resume_label: None,
+            suspend_data: None,
             question,
             description: description.map(str::to_owned),
             control,
@@ -88,6 +91,7 @@ impl Prompt {
     pub fn for_action(approval: &Approval) -> Self {
         Self {
             resume_label: None,
+            suspend_data: None,
             question: approval.question.clone(),
             description: approval.description.clone(),
             control: "approval".into(),

@@ -420,27 +420,31 @@ impl WorkflowService {
     pub(super) async fn set_schedule(&self, scope: &Scope, args: &Value) -> Result<Value> {
         // The dispatcher increments the storage version, never the user's
         // generation. Re-read an intervening firing before applying an edit.
+        let mut retries_left = 2;
         loop {
             match self.try_set_schedule(scope, args).await {
-                Err(e) if e.is::<ConcurrentFire>() => tokio::task::yield_now().await,
+                Err(e) if e.is::<ConcurrentFire>() && retries_left > 0 => {
+                    retries_left -= 1;
+                    tokio::task::yield_now().await;
+                }
+                Err(e) => {
+                    let (key, signature) =
+                        service::request_identity(scope, "workflow_schedule_set", args)?;
+                    if let Some(view) = self.receipt(scope, &key, &signature).await? {
+                        return self.endpoint(scope, view).await;
+                    }
+                    if e.is::<ConcurrentFire>() {
+                        bail!("revision_conflict");
+                    }
+                    return Err(e);
+                }
                 other => return other,
             }
         }
     }
     async fn try_set_schedule(&self, scope: &Scope, args: &Value) -> Result<Value> {
         let wf = string(args, "workflowId")?;
-        let key = format!(
-            "req_{}",
-            hash(&[
-                &scope.workspace,
-                &scope.root,
-                &scope.owner,
-                string(args, "requestId")?
-            ])
-        );
-        let mut canonical = args.clone();
-        canonical.sort_all_objects();
-        let signature = hash(&["workflow_schedule_set", &serde_json::to_string(&canonical)?]);
+        let (key, signature) = service::request_identity(scope, "workflow_schedule_set", args)?;
         if let Some(view) = self.receipt(scope, &key, &signature).await? {
             return self.endpoint(scope, view).await;
         }
@@ -450,7 +454,17 @@ impl WorkflowService {
         let mut grants = vec![];
         let id = if action == "create" {
             ensure!(args.get("scheduleId").is_none(), "invalid_trigger");
-            trigger_id(&key)
+            match args["scheduleKey"].as_str() {
+                Some(stable) => trigger_id(&hash(&[
+                    "schedule-key",
+                    &scope.workspace,
+                    &scope.root,
+                    &scope.owner,
+                    wf,
+                    stable,
+                ])),
+                None => trigger_id(&key),
+            }
         } else {
             string(args, "scheduleId")?.to_owned()
         };

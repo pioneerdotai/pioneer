@@ -23,3 +23,5 @@ Pass `{"patch":"…"}` as the input to a tool step such as the one below. Check 
 ```json
 {"type":"tool","id":"apply","toolId":"apply_patch","approval":{"question":"Apply the reviewed theme change?","description":"Check the exact edits below."}}
 ```
+
+Input steps may include public `suspendData` and an optional `suspendSchema` checked on save. The payload appears in the suspension. Keep secrets out. Only `resumeSchema` governs the answer.

@@ -96,6 +96,7 @@ fn compile_launch(raw: &Value, path: &str, id: &str) -> Result<Box<AgentToolLaun
 enum Node {
     Bail {
         predicate: Value,
+        output: Option<Source>,
     },
     Tripwire {
         predicate: Value,
@@ -121,11 +122,11 @@ enum Node {
         local: Option<Value>,
     },
     Sleep {
-        duration: u64,
+        duration: Value,
     },
     #[serde(rename = "sleepUntil")]
     SleepUntil {
-        date: String,
+        date: Value,
     },
     Agent {
         #[serde(rename = "agentId")]
@@ -165,6 +166,10 @@ enum Node {
     Input {
         #[serde(rename = "resumeLabel")]
         label: Option<String>,
+        #[serde(rename = "suspendData")]
+        suspend_data: Option<Value>,
+        #[serde(rename = "suspendSchema")]
+        suspend_schema: Option<Schema>,
         question: String,
         #[serde(default)]
         control: Option<String>,
@@ -294,22 +299,53 @@ impl Mapping {
         })
     }
 }
-#[derive(Debug, Clone, Copy)]
+/// Reuse mapping resolution and dependency tracking. Evaluate once when a
+/// timer or batch opens. Its persisted deadline or width wins after recovery.
+#[derive(Debug)]
+pub struct Setting {
+    raw: Value,
+    mapping: Option<Mapping>,
+}
+impl Setting {
+    fn resolve(&self, run: &crate::Run, step: &Step) -> Result<Value> {
+        match &self.mapping {
+            Some(map) => run.mapped(step, map),
+            None => Ok(self.raw.clone()),
+        }
+    }
+    pub(super) fn width(&self, run: &crate::Run, step: &Step) -> Result<u64> {
+        self.resolve(run, step)?
+            .as_u64()
+            .filter(|n| *n > 0)
+            .context("invalid_concurrency")
+    }
+}
+fn timestamp(value: &Value) -> Option<u64> {
+    Some(
+        chrono::DateTime::parse_from_rfc3339(value.as_str()?)
+            .ok()?
+            .timestamp_millis()
+            .max(0) as u64,
+    )
+}
+#[derive(Debug)]
 pub enum Timer {
-    Delay(u64),
-    Until(u64),
+    Delay(Setting),
+    Until(Setting),
 }
 impl Timer {
-    pub fn deadline(self, now: u64) -> u64 {
+    pub(super) fn deadline(&self, now: u64, run: &crate::Run, step: &Step) -> Result<u64> {
         match self {
-            Self::Delay(ms) => now.saturating_add(ms),
-            Self::Until(at) => at,
+            Self::Delay(v) => now
+                .checked_add(v.resolve(run, step)?.as_u64().context("invalid_duration")?)
+                .context("invalid_duration"),
+            Self::Until(v) => timestamp(&v.resolve(run, step)?).context("invalid_date"),
         }
     }
 }
 #[derive(Debug)]
 pub enum Op {
-    Bail(Value),
+    Bail(Value, Option<Mapping>),
     Tripwire(Value, Value),
     Classifier(Value),
     State {
@@ -320,7 +356,7 @@ pub enum Op {
     Workflow(crate::bundle::Pin),
     Foreach {
         body: Box<Plan>,
-        concurrency: u64,
+        concurrency: Setting,
     },
     Map(Mapping),
     Agent {
@@ -351,6 +387,8 @@ pub struct Step {
     pub predicates: Option<Vec<Value>>,
     pub local: Option<Box<Step>>,
     pub child_context: Option<Mapping>,
+    state_schema: Option<Schema>,
+    request_schema: Option<Schema>,
 }
 #[derive(Debug)]
 pub struct Plan {
@@ -391,6 +429,49 @@ struct Input<'a> {
     index: usize,
 }
 impl Compiler {
+    fn setting(
+        &mut self,
+        raw: Value,
+        input: &Input<'_>,
+        id: &str,
+        path: &str,
+        field: &str,
+    ) -> Result<Setting> {
+        let key = format!("{path}.{field}");
+        let error = || {
+            let (code, hint) = match field {
+                "date" => ("invalid-date", "Use an RFC 3339 date or a mapping source."),
+                "duration" => ("invalid-duration", "Use milliseconds or a mapping source."),
+                _ => (
+                    "invalid-concurrency",
+                    "Supply a positive integer or a mapping source.",
+                ),
+            };
+            Issue::new(code, &key, hint).step(id)
+        };
+        let mapping = if raw.is_object() {
+            let src: Source = serde_json::from_value(raw.clone()).map_err(|_| error())?;
+            ensure!(
+                !matches!(src, Source::Literal { .. } | Source::Template { .. }),
+                error()
+            );
+            let (expr, _, kind, sources) = self.expression(src, input, id, &key)?;
+            self.connections
+                .push(json!({"target":{"stepId":id,"path":field},"kind":kind,"sources":sources}));
+            Some(Mapping(vec![(None, expr)]))
+        } else {
+            ensure!(
+                match field {
+                    "date" => timestamp(&raw).is_some(),
+                    "duration" => raw.is_u64(),
+                    _ => raw.as_u64().is_some_and(|n| n > 0),
+                },
+                error()
+            );
+            None
+        };
+        Ok(Setting { raw, mapping })
+    }
     fn expression(
         &self,
         src: Source,
@@ -669,6 +750,17 @@ impl Compiler {
             raw.get("inputMapping").is_none() || expected != Some("mapping"),
             bad()
         );
+        let read_schema = |name: &str| -> Result<Option<Schema>> {
+            let Some(value) = raw.get(name) else {
+                return Ok(None);
+            };
+            ensure!(ty != "loop", bad());
+            let schema = Schema(value.clone());
+            schema.validate(&format!("{path}.{name}"))?;
+            Ok(Some(schema))
+        };
+        let state_schema = read_schema("stateSchema")?;
+        let request_schema = read_schema("requestContextSchema")?;
         let mut retry = self.retry;
         if let Some(count) = raw.get("retries") {
             ensure!(
@@ -681,7 +773,13 @@ impl Compiler {
             ensure!(
                 raw.as_object().is_some_and(|o| o.keys().all(|k| matches!(
                     k.as_str(),
-                    "id" | "type" | "description" | "metadata" | "step" | "opts"
+                    "id" | "type"
+                        | "description"
+                        | "metadata"
+                        | "step"
+                        | "opts"
+                        | "requestContextSchema"
+                        | "stateSchema"
                 ))),
                 bad()
             );
@@ -692,17 +790,13 @@ impl Compiler {
                     bad()
                 );
             }
-            let concurrency = match raw["opts"].get("concurrency") {
-                None => 1,
-                Some(v) => v.as_u64().filter(|n| *n > 0).ok_or_else(|| {
-                    Issue::new(
-                        "invalid-concurrency",
-                        format!("{path}.opts.concurrency"),
-                        "Supply a positive integer.",
-                    )
-                    .step(&id)
-                })?,
-            };
+            let concurrency = self.setting(
+                raw["opts"].get("concurrency").cloned().unwrap_or(json!(1)),
+                input,
+                &id,
+                &path,
+                "opts.concurrency",
+            )?;
             compatible(&json!({"type":"array"}), input.shape, &path, Some(&id))?;
             let item = input.shape.get("items").cloned().unwrap_or(json!(true));
             let argument = Input {
@@ -749,6 +843,8 @@ impl Compiler {
                     op: Op::Foreach { body, concurrency },
                     local: None,
                     child_context: None,
+                    state_schema,
+                    request_schema,
                     approval: None,
                     predicates: None,
                     repeat: None,
@@ -823,6 +919,8 @@ impl Compiler {
         obj.remove("id");
         obj.remove("description");
         obj.remove("metadata");
+        obj.remove("stateSchema");
+        obj.remove("requestContextSchema");
         let node: Node = serde_json::from_value(data).map_err(|_| bad())?;
         let mut local = None;
         let mut child_context = None;
@@ -861,7 +959,7 @@ impl Compiler {
             constraint.validate(&format!("{path}.inputSchema"))?;
             compatible(&constraint.0, &incoming, &path, Some(&id))
         };
-        if let Node::Bail { predicate } | Node::Tripwire { predicate, .. } = &node {
+        if let Node::Bail { predicate, .. } | Node::Tripwire { predicate, .. } = &node {
             ensure!(
                 predicate::valid(predicate, &|s| self.prior.contains_key(s)),
                 Issue::new(
@@ -927,11 +1025,22 @@ impl Compiler {
                 let (keys, _) = select(&json!(true), &key.unwrap_or(json!(""))).ok_or_else(bad)?;
                 (Op::State { action, path: keys }, incoming.clone())
             }
-            Node::Bail { predicate } => {
-                if let Some((output, _)) = &self.variant {
-                    check(output)?;
-                }
-                (Op::Bail(predicate), incoming.clone())
+            Node::Bail { predicate, output } => {
+                let map = if let Some(src) = output {
+                    let (expr, shape, kind, sources) =
+                        self.expression(src, input, &id, &format!("{path}.output"))?;
+                    if let Some((schema, _)) = &self.variant {
+                        compatible(&schema.0, &shape, &format!("{path}.output"), Some(&id))?;
+                    }
+                    self.connections.push(json!({"target":{"stepId":id,"path":"output"},"kind":kind,"sources":sources}));
+                    Some(Mapping(vec![(None, expr)]))
+                } else {
+                    if let Some((output, _)) = &self.variant {
+                        check(output)?;
+                    }
+                    None
+                };
+                (Op::Bail(predicate, map), incoming.clone())
             }
             Node::Tripwire {
                 predicate,
@@ -948,21 +1057,16 @@ impl Compiler {
                     "metadata":raw["metadata"],"retry":retry.unwrap_or(false),"processorId":processor_id});
                 (Op::Tripwire(predicate, details), incoming.clone())
             }
-            Node::Sleep { duration } => (Op::Timer(Timer::Delay(duration)), incoming.clone()),
-            Node::SleepUntil { date } => {
-                let date = chrono::DateTime::parse_from_rfc3339(&date).map_err(|_| {
-                    Issue::new(
-                        "invalid-date",
-                        format!("{path}.date"),
-                        "Use an RFC 3339 timestamp with a time zone.",
-                    )
-                    .step(&id)
-                })?;
-                (
-                    Op::Timer(Timer::Until(date.timestamp_millis().max(0) as u64)),
-                    incoming.clone(),
-                )
-            }
+            Node::Sleep { duration } => (
+                Op::Timer(Timer::Delay(
+                    self.setting(duration, input, &id, &path, "duration")?,
+                )),
+                incoming.clone(),
+            ),
+            Node::SleepUntil { date } => (
+                Op::Timer(Timer::Until(self.setting(date, input, &id, &path, "date")?)),
+                incoming.clone(),
+            ),
             Node::Workflow {
                 workflow,
                 revision,
@@ -1098,6 +1202,8 @@ impl Compiler {
             }
             Node::Input {
                 label,
+                suspend_data,
+                suspend_schema,
                 question,
                 control,
                 schema,
@@ -1121,6 +1227,21 @@ impl Compiler {
                     )
                     .step(&id)
                 );
+                if let Some(schema) = suspend_schema {
+                    schema.validate(&format!("{path}.suspendSchema"))?;
+                    ensure!(
+                        suspend_data
+                            .as_ref()
+                            .is_some_and(|data| schema.check(data).is_ok()),
+                        Issue::new(
+                            "invalid-suspend-data",
+                            format!("{path}.suspendData"),
+                            "Supply suspendData matching suspendSchema."
+                        )
+                        .step(&id)
+                    );
+                }
+                prompt.suspend_data = suspend_data;
                 prompt.resume_label = label;
                 let shape = prompt.schema.0.clone();
                 (Op::Input(prompt), shape)
@@ -1271,6 +1392,8 @@ impl Compiler {
                 predicates,
                 local,
                 child_context,
+                state_schema,
+                request_schema,
             },
             shape,
         ))
@@ -1412,7 +1535,7 @@ impl Plan {
             Op::Parallel(children) => children.as_slice(),
             Op::Classifier(_)
             | Op::State { .. }
-            | Op::Bail(_)
+            | Op::Bail(..)
             | Op::Tripwire(..)
             | Op::Timer(_)
             | Op::Workflow(_)
@@ -1491,6 +1614,29 @@ impl Plan {
                 }));
             }
         }
+        // Scores are explicit Decision steps. Expose the resolved inputs
+        // alongside the scorer so editors can list them without another call.
+        let mut scorers = Vec::new();
+        for step in self.executables() {
+            let Op::Classifier(config) = &step.op else {
+                continue;
+            };
+            let Some(questions) = config["questions"].as_object() else {
+                continue;
+            };
+            let source_id = step.local.as_deref().unwrap_or(step).id.as_str();
+            let inputs = self
+                .connections
+                .iter()
+                .filter(|link| link["target"]["stepId"] == source_id)
+                .flat_map(|link| link["sources"].as_array().into_iter().flatten())
+                .collect::<Vec<_>>();
+            for (key, question) in questions {
+                if question["type"] == "score" {
+                    scorers.push(json!({"stepId":step.id,"question":key,"sources":inputs}));
+                }
+            }
+        }
         let agents = self.agent_count();
         let dependencies = self
             .executables()
@@ -1511,13 +1657,13 @@ impl Plan {
             "metadata":self.doc.metadata,"stepMetadata":metadata,"stepOutputs":self.outputs,
             "finalOutput":self.steps.last().and_then(|s|self.outputs.get(&s.id)),
             "steps":self.steps.iter().map(|s|&s.id).collect::<Vec<_>>(),
-            "foreach":self.leaves().filter_map(|s| match &s.op{Op::Foreach{body,concurrency}=>Some(json!({"id":s.id,"bodyId":body.steps[0].id,"bodyType":body.steps[0].kind(),"concurrency":concurrency})),_=>None}).collect::<Vec<_>>(),
+            "foreach":self.leaves().filter_map(|s| match &s.op{Op::Foreach{body,concurrency}=>Some(json!({"id":s.id,"bodyId":body.steps[0].id,"bodyType":body.steps[0].kind(),"concurrency":concurrency.raw})),_=>None}).collect::<Vec<_>>(),
             "parallel":blocks, "branches":branches,
             "loops": self.leaves().filter_map(|s| s.repeat.as_ref().map(|r|json!({"id":s.id,"bodyType":s.kind(),"loop":r}))).collect::<Vec<_>>(),
             "retryPolicies": self.leaves().filter(|s|s.retry.attempts.is_some() && !matches!(s.op,Op::Input(_))).map(|s|json!({"stepId":s.id,"retryConfig":s.retry})).collect::<Vec<_>>(),
             "nodes":self.steps.len()+branches+self.leaves().filter(|s|s.local.is_some() || s.repeat.is_some() || matches!(s.op, Op::Foreach{..})).count(),
             "requires":if agents>0{vec!["task_create","task_schedule_manage"]}else{vec![]},
-            "agents":agents, "connections":self.connections, "dependencies":dependencies
+            "agents":agents,"scorers":scorers, "connections":self.connections, "dependencies":dependencies
         })
     }
 }
@@ -1681,7 +1827,7 @@ impl Plan {
                 Op::Map(map) => outputs.push(evaluate(step, map, input, &outputs, None)?),
                 Op::Classifier(_)
                 | Op::State { .. }
-                | Op::Bail(_)
+                | Op::Bail(..)
                 | Op::Tripwire(..)
                 | Op::Timer(_)
                 | Op::Workflow(_)
@@ -1730,20 +1876,58 @@ pub fn evaluate(
     })
 }
 impl Step {
+    pub(super) fn check_context(&self, run: &crate::Run) -> Result<()> {
+        if let Some(local) = &self.local {
+            local.check_context(run)?;
+        }
+        if let Op::Foreach { body, .. } = &self.op
+            && matches!(&body.steps[0].op, Op::Workflow(_))
+        {
+            body.steps[0].check_context(run)?;
+        }
+        if let Some(schema) = &self.request_schema {
+            schema.check(&run.data.request)?;
+        }
+        if let Some(schema) = &self.state_schema {
+            schema.check(&run.data.lookup(&self.id)["state"])?;
+        }
+        Ok(())
+    }
     pub(super) fn context_paths(&self) -> BTreeSet<Vec<String>> {
         let mut paths = BTreeSet::new();
+        if self.state_schema.is_some() {
+            paths.insert(vec!["state".into()]);
+        }
+        if self.request_schema.is_some() {
+            paths.insert(vec!["requestContext".into()]);
+        }
+        if let Op::Timer(Timer::Delay(setting) | Timer::Until(setting))
+        | Op::Foreach {
+            concurrency: setting,
+            ..
+        } = &self.op
+            && let Some(map) = &setting.mapping
+        {
+            map.context_paths(&mut paths);
+        }
         if let Op::Map(map) = &self.op {
             map.context_paths(&mut paths);
         }
-        if let Some(local) = &self.local
-            && let Op::Map(map) = &local.op
+        if let Some(local) = &self.local {
+            paths.extend(local.context_paths());
+        }
+        if let Op::Foreach { body, .. } = &self.op
+            && matches!(&body.steps[0].op, Op::Workflow(_))
         {
-            map.context_paths(&mut paths);
+            paths.extend(body.steps[0].context_paths());
         }
         if let Some(map) = &self.child_context {
             map.context_paths(&mut paths);
         }
-        if let Op::Bail(p) | Op::Tripwire(p, _) = &self.op {
+        if let Op::Bail(_, Some(map)) = &self.op {
+            map.context_paths(&mut paths);
+        }
+        if let Op::Bail(p, _) | Op::Tripwire(p, _) = &self.op {
             predicate::context_paths(p, &mut paths);
         }
         if let Some(spec) = &self.repeat {
@@ -1820,7 +2004,7 @@ impl Step {
     }
     pub fn kind(&self) -> &'static str {
         match &self.op {
-            Op::Bail(_) => "bail",
+            Op::Bail(..) => "bail",
             Op::Tripwire(..) => "tripwire",
             Op::Timer(Timer::Delay(_)) => "sleep",
             Op::Timer(Timer::Until(_)) => "sleepUntil",

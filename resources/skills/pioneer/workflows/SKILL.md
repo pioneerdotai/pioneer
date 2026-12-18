@@ -22,7 +22,7 @@ In native Pioneer, use `read_skill` with the exact `skill:<id>` from Internal Sk
 
 1. Find saved workflows with `workflow_list` or `workflow_get`. Reuse the selected `workflowId` and `revision` when only input changes.
 2. For new graphs, consult `workflow_catalog` (`kind=example` or `kind=schema`). Agents receive no parent chat or attachments. Map required inputs explicitly. Run `workflow_validate` and resolve issues.
-3. Use `workflow_create` to save. Include `start.inputData` only for an immediate run. Use `workflow_run` for a saved revision. For edits, preserve step IDs and send the full definition with `expectedRevision` to `workflow_update`.
+3. Use `workflow_create` to save. Include `start.inputData` to create a run. Add `start.startPaused=true` to defer dispatch. Use `workflow_run` for a saved revision. For edits, preserve step IDs and send the full definition with `expectedRevision` to `workflow_update`.
 4. Give every mutation a fresh `requestId`. Reuse it only to retry the identical request. Report confirmed IDs.
 5. For background work return the `runId` and status. For a requested result call `workflow_run_wait` once with just `runId`, without polling. On success read `workflow_run_result`. A wait timeout leaves the run active. Only the human can approve actions. Never retry a decline or tripwire automatically.
 

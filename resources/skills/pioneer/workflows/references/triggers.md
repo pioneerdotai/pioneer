@@ -47,3 +47,5 @@ Use `workflow_schedule_list` with an optional `workflowId` and `cursor`. Pass `s
 To edit, send `workflowId`, `scheduleId`, a new `requestId` and `action` of `update`, `pause`, `resume`, `finish` or `delete`. Include `expectedGeneration` to detect a concurrent edit. Only `update` accepts replacement `trigger`, `inputData` or `revision`. A paused trigger stays paused on update. Finishing retires a trigger. Deletion hides it from the list. Previously admitted runs continue independently.
 
 Pause a binding to hold future starts. Use `workflow_run_cancel` for an active run and `workflow_run` for an independent one-off start.
+
+Use an optional `scheduleKey` on create for a deterministic binding ID within a workflow. Keep the same request ID for retries. Use the returned `scheduleId` to edit. Cron accepts three-letter names such as `MON-FRI` and `JAN`, plus `@hourly`, `@daily`, `@midnight`, `@weekly`, `@monthly`, `@yearly` and `@annually`.

@@ -137,11 +137,75 @@ impl Run {
         scope: &Scope,
         workflow: &str,
     ) -> Result<()> {
+        self.hydrate_selected(store, scope, workflow, None).await
+    }
+
+    /// Reads need only the selected result and possibly the checkpoint
+    /// referenced by its saved input. Worker/replay paths hydrate all slots.
+    pub(super) async fn hydrate_result(
+        &mut self,
+        store: &CrudStore,
+        scope: &Scope,
+        workflow: &str,
+        args: &Value,
+    ) -> Result<()> {
+        if self.fork.is_none() {
+            return Ok(());
+        }
+        let mut paths = BTreeSet::new();
+        if let Some(path) = args["stepPath"].as_str() {
+            paths.insert(path.to_owned());
+            if args["includeInput"] == true
+                && let Some(execution::SavedInput::Output(index)) = self.step_inputs.get(path)
+            {
+                paths.insert(
+                    self.ids
+                        .get(*index)
+                        .context("checkpoint_unavailable")?
+                        .clone(),
+                );
+            }
+        } else if self.status == Status::Succeeded {
+            let index = self
+                .outputs
+                .len()
+                .checked_sub(1)
+                .context("missing output")?;
+            paths.insert(
+                self.ids
+                    .get(index)
+                    .context("checkpoint_unavailable")?
+                    .clone(),
+            );
+        }
+        // A block may be inherited whole or assembled from inherited leaves.
+        let mut selected = paths.clone();
+        for (block, branches) in &self.blocks {
+            if paths.contains(block) {
+                selected.extend(branches.iter().map(|b| b.id.clone()));
+            } else if branches.iter().any(|b| paths.contains(&b.id)) {
+                selected.insert(block.clone());
+            }
+        }
+        self.hydrate_selected(store, scope, workflow, Some(&selected))
+            .await
+    }
+
+    async fn hydrate_selected(
+        &mut self,
+        store: &CrudStore,
+        scope: &Scope,
+        workflow: &str,
+        selected: Option<&BTreeSet<String>>,
+    ) -> Result<()> {
         let Some(fork) = &self.fork else {
             return Ok(());
         };
         let mut grouped = BTreeMap::<&str, Vec<(&str, &str)>>::new();
         for (id, reference) in &fork.values {
+            if selected.is_some_and(|paths| !paths.contains(id)) {
+                continue;
+            }
             grouped
                 .entry(&reference.run_id)
                 .or_default()
@@ -1178,6 +1242,14 @@ impl WorkflowService {
             run.batch.changed = Some(parent_id);
         }
         run.per_step = args["perStep"] == true;
+        for child in run
+            .batch
+            .frames
+            .values_mut()
+            .filter(|child| !child.status.terminal())
+        {
+            child.per_step = run.per_step;
+        }
         preview["perStep"] = json!(run.per_step);
         if run.per_step {
             preview["previewHash"] = json!(digest(&json!([preview["previewHash"], "perStep"])));
@@ -1616,9 +1688,10 @@ impl WorkflowService {
             run.batch.frames.extend(inherited_frames);
             run.start_step(target);
             run.status = Status::Running;
+            let width = concurrency.width(&run, step)?;
             run.batch
                 .groups
-                .insert(target.into(), batch::Group::new(step, *concurrency, items));
+                .insert(target.into(), batch::Group::new(step, width, items));
         }
         let mut preview = run.preview(plan, admission.registry)?;
         preview["workflowId"] = json!(wf);

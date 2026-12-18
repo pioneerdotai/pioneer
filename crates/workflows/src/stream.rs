@@ -129,6 +129,36 @@ impl LiveStream {
         });
         Ok(())
     }
+    /// Only the lifecycle envelope is safe for the live channel. Arguments,
+    /// outputs and provider storage stay behind the tool result policy.
+    pub fn tool_event(
+        &self,
+        thread: &str,
+        turn: &str,
+        item: &str,
+        tool: &str,
+        status: pioneer_protocol::ToolCallStatus,
+    ) {
+        if item.len().saturating_add(tool.len()) > BYTES {
+            return;
+        }
+        let mut buffers = self.0.lock().unwrap();
+        let Some(route) = buffers
+            .routes
+            .iter()
+            .rev()
+            .find(|r| r.thread == thread && r.turn == turn)
+        else {
+            return;
+        };
+        let frame = route.frame.clone();
+        let step = route.step.clone();
+        let task = (route.task.clone(), route.occurrence.clone());
+        let data = json!({"itemId":item,"toolName":tool,"status":status});
+        if data.to_string().len() <= BYTES {
+            buffers.push(&frame, &step, Some(task), "toolCall", data);
+        }
+    }
     pub fn delta(&self, thread: &str, turn: &str, item: &str, tool: bool, text: &str) {
         if text.is_empty() {
             return;
@@ -261,11 +291,30 @@ mod tests {
         let text = "月".repeat(1600);
         live.delta("child", "turn", "item", false, &text);
         live.delta("child", "turn", "tool", true, "progress");
+        live.tool_event(
+            "other",
+            "turn",
+            "call",
+            "read",
+            pioneer_protocol::ToolCallStatus::Failed,
+        );
+        live.tool_event(
+            "child",
+            "turn",
+            "call",
+            "read",
+            pioneer_protocol::ToolCallStatus::Completed,
+        );
         {
             let guard = live.0.lock().unwrap();
             let c = guard.channels.front().unwrap();
             assert_eq!(c.root, "root");
-            assert_eq!(c.parts.len(), 3);
+            assert_eq!(c.parts.len(), 4);
+            assert_eq!(c.parts[3].data["kind"], "toolCall");
+            assert_eq!(
+                c.parts[3].data["data"],
+                json!({"itemId":"call","toolName":"read","status":"completed"})
+            );
             assert_eq!(c.parts[2].data["kind"], "toolProgress");
             let rebuilt = c
                 .parts

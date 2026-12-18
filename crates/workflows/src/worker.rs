@@ -438,8 +438,8 @@ impl Worker {
         // has a Task, VM, claim or retry that can make independent progress.
         if root.all_runs().any(|r| {
             r.locally_accepted()
-                || r.retry_deadline().is_some()
-                || (r.status == Status::Running && !r.wake_at.is_empty())
+                || (r.status == Status::Running
+                    && (r.retry_deadline().is_some() || !r.wake_at.is_empty()))
         }) {
             return Ok(());
         }
@@ -488,6 +488,15 @@ impl Worker {
             return Ok(());
         }
         run.start_step(&stage.id);
+        if matches!(&stage.op, Op::Map(_) | Op::Parallel(_))
+            && !run.accepted()
+            && !run.cancelling()
+            && stage.check_context(run).is_err()
+        {
+            fail(run, Status::Failed, "step_context_failed");
+            self.save_tick(scope, row, run).await?;
+            return Ok(());
+        }
         run.capture(stage, &*self.host);
         if matches!(&stage.op, Op::Map(_) | Op::Parallel(_))
             && !run.step_inputs.contains_key(&stage.id)
@@ -979,6 +988,12 @@ impl Worker {
                 && (run.error.is_none() || run.answered(&step.id)),
             "closed admission"
         );
+        if step.check_context(run).is_err() {
+            run.start_step(&step.id);
+            run.reject(&step.id, Status::Failed, "step_context_failed");
+            self.save_tick(scope, row, run).await?;
+            return Ok(());
+        }
         run.begin_invocation(step);
         // A restored classifier must use the admitted binding. A missing
         // profile cannot be reconstructed from today's workspace default.
@@ -1017,7 +1032,11 @@ impl Worker {
             let now = execution::now_ms();
             if !run.wake_at.contains_key(id) {
                 run.start_step(id);
-                let at = timer.deadline(now);
+                let Ok(at) = timer.deadline(now, run, step) else {
+                    run.reject(id, Status::Failed, "invalid_timer");
+                    self.save_tick(scope, row, run).await?;
+                    return Ok(());
+                };
                 if at > now {
                     run.wake_at.insert(id.clone(), at);
                     run.status = Status::Running;
@@ -1044,7 +1063,7 @@ impl Worker {
             self.save_tick(scope, row, run).await?;
             return Ok(());
         }
-        if let Op::Bail(predicate) | Op::Tripwire(predicate, _) = &step.op {
+        if let Op::Bail(predicate, _) | Op::Tripwire(predicate, _) = &step.op {
             let input = value.clone();
             let extra = run.data.lookup(id);
             let mut ctx = plan.predicate_context(&run.input, &run.outputs, Some(&input));
@@ -1053,10 +1072,22 @@ impl Worker {
                 complete(run, plan, input);
             } else if let Op::Tripwire(_, details) = &step.op {
                 run.stop_at_guard(id, details.clone());
-            } else if plan.doc.output_schema.check(&input).is_err() {
-                fail(run, Status::Failed, "output_schema_failed");
             } else {
-                run.checkpoint(input);
+                let result = match &step.op {
+                    Op::Bail(_, Some(map)) => run.mapped(step, map),
+                    _ => Ok(input),
+                };
+                let Ok(result) = result else {
+                    fail(run, Status::Failed, "mapping_failed");
+                    self.save_tick(scope, row, run).await?;
+                    return Ok(());
+                };
+                if plan.doc.output_schema.check(&result).is_err() {
+                    fail(run, Status::Failed, "output_schema_failed");
+                    self.save_tick(scope, row, run).await?;
+                    return Ok(());
+                }
+                run.checkpoint(result);
                 run.status = Status::Succeeded;
                 run.step_boundary = false;
                 run.early_exit = Some("bail".into());
@@ -1099,7 +1130,9 @@ impl Worker {
             return Ok(());
         }
         if matches!(step.op, Op::Workflow(_) | Op::Foreach { .. }) {
-            run.open_group(step)?;
+            if run.open_group(step).is_err() {
+                run.reject(id, Status::Failed, "invalid_batch_input");
+            }
             self.save_tick(scope, row, run).await?;
             return Ok(());
         }

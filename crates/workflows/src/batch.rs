@@ -84,6 +84,15 @@ impl State {
     pub fn open(&self, id: &str) -> bool {
         self.groups.get(id).is_some_and(|g| !g.joined)
     }
+    // Immediate descendants only. Follow a child ID for the next level.
+    // Do not inline results, prompts, task grants, or sibling subtrees.
+    pub(super) fn children_of(&self, parent: &str) -> Value {
+        Value::Array(self.frames.iter().filter_map(|(id, child)| {
+            let address = child.batch.address.as_ref()?;
+            (address.parent_run_id == parent).then(|| json!({"runId":id,"address":address,
+                "status":child.status,"checkpointId":child.outputs.len(),"errorStepPath":child.failure_path(),"error":child.error}))
+        }).collect())
+    }
     pub fn project(&self, v: &mut Value, tree: &State) {
         if let Some(addr) = &self.address {
             v["address"] = json!(addr);
@@ -237,6 +246,7 @@ impl Run {
                 .cloned()
                 .context("missing launch template")?,
         };
+        child.per_step = self.per_step;
         for launch in &mut child.launches {
             launch.nonce = uuid::Uuid::new_v4().simple().to_string();
         }
@@ -271,6 +281,9 @@ impl Run {
                 "workflow_run_cancel" => !child.cancel_requested,
                 _ => false,
             };
+            if name == "workflow_run_resume" {
+                child.per_step = self.per_step;
+            }
             if applies {
                 child.control(name, reason.clone())?;
             }
@@ -304,7 +317,7 @@ impl Run {
         let (concurrency, len) = match &step.op {
             Op::Workflow(_) => (1, 1),
             Op::Foreach { concurrency, .. } => (
-                *concurrency,
+                concurrency.width(self, step)?,
                 self.step_argument(step)
                     .as_array()
                     .context("invalid collection")?
@@ -349,6 +362,16 @@ impl Tick<'_> {
             root.batch.frames.insert(id.clone(), run.clone());
             root.batch.cursor = Some(id.clone());
             root.batch.changed = Some(changed);
+            // A nested checkpoint is a pause barrier for the entire tree.
+            // Drain already accepted work via the normal pause path.
+            if run.status == Status::Paused
+                && run.step_boundary
+                && root.per_step
+                && root.status == Status::Running
+            {
+                root.tree_control("workflow_run_pause", None)?;
+                root.step_boundary = true;
+            }
             root
         } else {
             run.batch.cursor = None;

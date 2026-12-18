@@ -553,6 +553,14 @@ struct CronSpec {
 
 impl CronSpec {
     fn parse(expr: &str) -> Result<Self> {
+        let expr = match expr.trim() {
+            "@hourly" => "0 * * * *",
+            "@daily" | "@midnight" => "0 0 * * *",
+            "@weekly" => "0 0 * * SUN",
+            "@monthly" => "0 0 1 * *",
+            "@yearly" | "@annually" => "0 0 1 JAN *",
+            other => other,
+        };
         let parts = expr.split_whitespace().collect::<Vec<_>>();
         if parts.len() != 5 {
             bail!("cron expression must have five fields");
@@ -636,6 +644,19 @@ fn parse_cron_part(part: &str, min: i64, max: i64, values: &mut Vec<i64>) -> Res
 }
 
 fn parse_cron_value(value: &str, min: i64, max: i64) -> Result<i64> {
+    let names: &[&str] = match (min, max) {
+        (1, 12) => &[
+            "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+        ],
+        (0, 7) => &["sun", "mon", "tue", "wed", "thu", "fri", "sat"],
+        _ => &[],
+    };
+    if let Some(index) = names
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(value))
+    {
+        return Ok(min + index as i64);
+    }
     let parsed = value
         .parse::<i64>()
         .with_context(|| format!("invalid cron value `{value}`"))?;
@@ -649,6 +670,24 @@ fn parse_cron_value(value: &str, min: i64, max: i64) -> Result<i64> {
 mod tests {
     use super::*;
     use pioneer_protocol::TaskTriggerStatus;
+
+    #[test]
+    fn calendar_names_and_macros_use_the_same_forward_and_recovery_clock() {
+        for (named, numeric) in [
+            ("@weekly", "0 0 * * 0"),
+            ("15 8 * Jan-Mar,May mon-FRI", "15 8 * 1-3,5 1-5"),
+        ] {
+            let start = 1_700_000_000;
+            let first = next_cron_fire(named, "UTC", start).unwrap();
+            assert_eq!(first, next_cron_fire(numeric, "UTC", start).unwrap());
+            assert_eq!(
+                latest_cron_fire(named, "UTC", first, first + 86400 * 9).unwrap(),
+                latest_cron_fire(numeric, "UTC", first, first + 86400 * 9).unwrap()
+            );
+        }
+        assert!(CronSpec::parse("MON 0 * * *").is_err());
+        assert!(CronSpec::parse("0 0 * FOO *").is_err());
+    }
 
     fn cron_trigger(
         expr: &str,

@@ -44,6 +44,15 @@ impl Issue {
                 Some("Check the indicated path against workflow_catalog kind=schema.")
             }
             "invalid-label" => Some("Use a nonempty resumeLabel or omit the field."),
+            "missing-workflow" => {
+                Some("Publish the dependency first or include its local key in the bundle.")
+            }
+            "invalid-suspend-data" => {
+                Some("Check the payload against suspendSchema. Only the answer uses resumeSchema.")
+            }
+            "invalid-date" | "invalid-duration" | "invalid-concurrency" => {
+                Some("Use a constant or a single mapping path, for example requestContextPath.")
+            }
             _ => None,
         };
         let mut diagnostic = BTreeMap::new();

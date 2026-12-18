@@ -53,3 +53,5 @@ Start with `{"count":0,"passAt":2}`. The same body receives its own last result 
 For temporary failures, set workflow `"retryConfig":{"attempts":2,"delay":1000,"backoff":"exponential"}` for up to two additional attempts after one and two seconds. The default delay is zero and backoff is fixed. `retries` on the body overrides the loop setting, which overrides the workflow count. Set `retries: 0` on a step to disable retries. Only retry actions that can safely be repeated. For transient script errors, Python can use `sys.exit(75)` and Node.js can use `process.exit(75)`. The VM exposes one-based `PIONEER_WORKFLOW_ITERATION` and `PIONEER_WORKFLOW_ATTEMPT` environment variables.
 
 Inspect `repetition.address`, `attemptNo`, `predicateResult`, `matchedConditions`, `retryAt` and `exitReason` in step history. A loop contributes one completed step after exit. A manual fork at its outer ID starts the loop again. Reusing a completed loop preserves the original result and its access checks.
+
+A positive integer from a mapping path such as `{"opts":{"concurrency":{"requestContextPath":"width"}}}` can set the batch width. It stays fixed for the open batch.

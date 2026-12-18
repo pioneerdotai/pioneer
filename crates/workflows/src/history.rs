@@ -36,7 +36,95 @@ struct Link {
     source_run_id: String,
 }
 
+pub(super) fn header_only(args: &Value) -> bool {
+    args["fields"].as_array().is_some_and(|fields| {
+        fields.iter().all(|f| {
+            matches!(
+                f.as_str(),
+                Some("runId" | "workflowId" | "status" | "sequence" | "createdAt" | "resourceId")
+            )
+        })
+    })
+}
+
+pub(super) fn header(row: &Record) -> Result<Value> {
+    let run: RunHeader = serde_json::from_str(&row.body)?;
+    Ok(
+        json!({"runId":row.id,"workflowId":row.workflow_id,"sequence":row.version,
+        "status":run.status,"resourceId":run.resource_id,"createdAt":created_at(&row.id)}),
+    )
+}
+
 impl WorkflowService {
+    /// A recovery request re-arms the original root atomically with its
+    /// journal and command receipt. Never reset an in-flight effect, deadline,
+    /// approval or the parent cursor. Only the normal worker may advance it.
+    pub(super) async fn recover(
+        &self,
+        scope: &Scope,
+        args: &Value,
+        writes: &mut Vec<(Record, Option<i64>)>,
+    ) -> Result<Value> {
+        let mut next = None;
+        let (workflow, rows) = if let Some(id) = args["runId"].as_str() {
+            let row = service::load(&self.store, scope, id, "run").await?;
+            ensure!(
+                args["expectedSequence"]
+                    .as_i64()
+                    .is_none_or(|n| n == row.version),
+                "sequence_conflict"
+            );
+            (row.workflow_id.clone(), vec![row])
+        } else {
+            let wf = service::string(args, "workflowId")?;
+            service::load(&self.store, scope, wf, "workflow").await?;
+            let rows = self
+                .store
+                .workflow_history(
+                    scope,
+                    "run",
+                    Some(wf),
+                    args["cursor"].as_str().unwrap_or_default(),
+                )
+                .await?;
+            if rows.len() == WORKFLOW_PAGE as usize {
+                next = rows.last().map(|row| row.id.clone());
+            }
+            (wf.to_owned(), rows)
+        };
+        let mut items = vec![];
+        for mut row in rows {
+            let header: RunHeader = serde_json::from_str(&row.body)?;
+            let eligible = header.status.active();
+            let sequence = if eligible {
+                row.version.checked_add(1).context("sequence_conflict")?
+            } else {
+                row.version
+            };
+            items.push(json!({"runId":row.id,"sequence":sequence,"status":header.status,"recoveryRequested":eligible}));
+            if eligible {
+                let previous = row.version;
+                row.version = sequence;
+                row.active = true;
+                let journal = json!({"kind":"recoveryRequested","sequence":row.version,"runId":row.id,
+                    "status":header.status,"timestamp":execution::now_ms()});
+                writes.push((
+                    record(
+                        scope,
+                        "event",
+                        &format!("event_{}_{:020}", row.id, row.version),
+                        &row.id,
+                        row.version,
+                        journal.to_string(),
+                        false,
+                    ),
+                    None,
+                ));
+                writes.push((row, Some(previous)));
+            }
+        }
+        Ok(json!({"workflowId":workflow,"items":items,"nextCursor":next}))
+    }
     pub(super) async fn history(&self, scope: &Scope, args: &Value) -> Result<Value> {
         let wf = args["workflowId"].as_str();
         let stats = args["view"] == "stats";
@@ -69,8 +157,7 @@ impl WorkflowService {
             }
             for row in &rows {
                 let mut item = if runs {
-                    let run: RunHeader = serde_json::from_str(&row.body)?;
-                    json!({"status":run.status,"createdAt":created_at(&row.id),"resourceId":run.resource_id})
+                    header(row)?
                 } else {
                     let mut head = serde_json::from_str::<Head>(&row.body)?.view(row);
                     head["lastRun"] = latest.remove(&row.id).unwrap_or(Value::Null);
@@ -93,7 +180,7 @@ impl WorkflowService {
                 if items.len() == limit {
                     return Ok(json!({"items":items,"nextCursor":last}));
                 }
-                if runs {
+                if runs && !header_only(args) {
                     item = serde_json::from_str::<Run>(&row.body)?.view(row);
                 }
                 if let Some(fields) = args["fields"].as_array() {

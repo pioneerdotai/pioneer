@@ -31,3 +31,5 @@ Use `includeState=true` with `workflow_run_get` or `workflow_run_result` to read
 ```
 
 A state step applies its input to the target and passes that input on. Use `set` to replace, `merge` for object fields, `append` for one item and `increment` for numbers. Select a value with `inputMapping` when needed. At the join, updates apply in branch declaration order or item index order.
+
+Individual steps can declare `stateSchema` and `requestContextSchema` to check context at entry. For a loop put them on its body. To score an earlier output explicitly map it into a classifier with a score question. The graph summary lists `scorers` with their sources.
