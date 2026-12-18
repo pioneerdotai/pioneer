@@ -1,5 +1,6 @@
 //! Headless Workflows. The Gateway supplies authenticated ports; this crate
 //! owns the graph, command protocol, run lifecycle and recovery.
+mod transfer;
 mod triggers;
 pub use triggers::{accept_webhook, webhook_binding};
 mod batch;
@@ -10,6 +11,7 @@ pub use context::DecisionCall;
 mod execution;
 mod fork;
 mod graph;
+mod journal;
 mod predicate;
 mod program;
 mod repeat;
@@ -257,6 +259,12 @@ struct Branch {
 #[derive(Clone, Serialize, Deserialize)]
 struct Run {
     #[serde(default)]
+    per_step: bool,
+    #[serde(default)]
+    step_boundary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    early_exit: Option<String>,
+    #[serde(default)]
     data: context::RunData,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     wake_at: BTreeMap<String, u64>,
@@ -405,6 +413,18 @@ impl Run {
             json!({"id":self.current(),"total":branches.len(),"skipped":branches.iter().filter(|b|self.skipped(&b.id)).count(),"completed":branches.iter().filter(|b|self.success(&b.id)).count()}),
         )
     }
+    fn stop_reason(&self) -> Option<&str> {
+        self.error
+            .as_deref()
+            .or(self.early_exit.as_deref())
+            .or(match self.status {
+                Status::Paused if self.step_boundary => Some("per_step"),
+                Status::Paused => Some("operator_pause"),
+                Status::Declined => Some("declined"),
+                Status::Cancelled => Some("cancelled_by_request"),
+                _ => None,
+            })
+    }
     fn view(&self, row: &Record) -> Value {
         let mut actions = vec!["get", "result", "fork"];
         use Status::*;
@@ -448,6 +468,8 @@ impl Run {
                             | "workflow"
                             | "foreach"
                             | "sleep"
+                            | "bail"
+                            | "tripwire"
                             | "sleepUntil"
                     )
                 })
@@ -463,16 +485,12 @@ impl Run {
                         && self.ids.iter().take(self.outputs.len()).any(|s| s == id))
             })
             .count();
-        let stop_reason = self.error.as_deref().or(match self.status {
-            Declined => Some("declined"),
-            Cancelled => Some("cancelled_by_request"),
-            _ => None,
-        });
+        let stop_reason = self.stop_reason();
         let mut view = json!({"kind":"run","runId":row.id,"checkpointId":self.outputs.len(),"workflowId":row.workflow_id,"revision":self.revision,
                "title":self.title,"status":self.status,"sequence":row.version,
                "stepId":if self.status.terminal(){None}else{self.current()},
                "errorStepPath":self.failure_path(),
-               "stopReason":stop_reason,
+               "stopReason":stop_reason,"perStep":self.per_step,
                "pauseRequested":!self.cancel_requested && (self.status==Pausing || self.reconcile_to==Some(Pausing)||self.blocked_from==Some(Pausing)),
                "completed":if work.is_empty(){self.outputs.len()}else{completed},
                "total":if work.is_empty(){self.ids.len()}else{work.len()},
@@ -505,6 +523,7 @@ impl Run {
     }
     fn control(&mut self, name: &str, reason: Option<String>) -> Result<()> {
         use Status::*;
+        self.step_boundary = false;
         self.status = match (name, self.status) {
             ("workflow_run_pause", Queued | Running | Suspended) => {
                 if self.accepted()
@@ -566,6 +585,7 @@ impl Run {
             }
         }
         let mut journal = self.event(sequence);
+        journal["runId"] = json!(id);
         if self.emitted != Some(self.status)
             && (self.status.terminal() || self.status == Status::Blocked)
         {
@@ -626,7 +646,8 @@ impl Run {
             Status::Cancelled
         } else if self.current().is_none() {
             Status::Succeeded
-        } else if self.status == Status::Pausing {
+        } else if self.status == Status::Pausing || self.per_step {
+            self.step_boundary = self.status != Status::Pausing;
             Status::Paused
         } else {
             Status::Running
@@ -836,6 +857,9 @@ impl Plan {
             })
             .collect();
         Run {
+            per_step: false,
+            step_boundary: false,
+            early_exit: None,
             data: context::RunData::new(&self.doc.id),
             wake_at: Default::default(),
             trigger: None,

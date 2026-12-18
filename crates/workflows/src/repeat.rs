@@ -51,6 +51,13 @@ impl Progress {
         }
     }
 
+    pub(super) fn replay(step: &Step, iteration: u64, feedback: Value) -> Self {
+        Self {
+            iteration,
+            feedback,
+            ..Self::new(step)
+        }
+    }
     pub(super) fn view(&self, id: &str) -> Value {
         let mut v = json!({"stepId":id,"attemptNo":self.attempt,"exitReason":self.exit_reason});
         if let Some((body, mode)) = &self.body {

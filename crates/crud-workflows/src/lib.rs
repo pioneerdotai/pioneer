@@ -63,6 +63,39 @@ impl Repository<'_> {
         }
         Ok(q.order_by_desc(Column::Id).limit(PAGE).all(self.0).await?)
     }
+    pub async fn oldest_event_sequence(&self, scope: &Scope, root: &str) -> Result<Option<i64>> {
+        Ok(Entity::find()
+            .select_only()
+            .column(Column::Version)
+            .filter(scope.filter())
+            .filter(Column::Kind.eq("event"))
+            .filter(Column::WorkflowId.eq(root))
+            .order_by_asc(Column::Id)
+            .into_tuple::<i64>()
+            .one(self.0)
+            .await?)
+    }
+
+    // The key includes the zero-padded root sequence. Restrict both ends
+    // to the captured snapshot so a concurrent transition cannot leak in.
+    pub async fn events(
+        &self,
+        scope: &Scope,
+        root: &str,
+        after: i64,
+        through: i64,
+    ) -> Result<Vec<Record>> {
+        Ok(Entity::find()
+            .filter(scope.filter())
+            .filter(Column::Kind.eq("event"))
+            .filter(Column::WorkflowId.eq(root))
+            .filter(Column::Id.gt(format!("event_{root}_{after:020}")))
+            .filter(Column::Id.lte(format!("event_{root}_{through:020}")))
+            .order_by_asc(Column::Id)
+            .limit(PAGE)
+            .all(self.0)
+            .await?)
+    }
     pub async fn latest(&self, scope: &Scope, ids: &[String]) -> Result<Vec<Record>> {
         let mut results = Vec::new();
         for batch in ids.chunks(PAGE as usize) {

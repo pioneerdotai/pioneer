@@ -84,6 +84,32 @@ async fn conflicting_batch_rolls_back_and_stale_ack_cannot_hide_progress() {
         repo.latest(&scope, &["wf".to_string()]).await.unwrap(),
         vec![snapshot("c", 1)]
     );
+    let events = [3, 1, 2]
+        .into_iter()
+        .map(|n| {
+            let mut row = snapshot(&format!("event_a_{n:020}"), n);
+            row.workflow_id = "a".into();
+            row.kind = "event".into();
+            row.pending_card = false;
+            (row, None)
+        })
+        .collect();
+    let tx = db.begin().await.unwrap();
+    assert!(repo.apply(&tx, &scope, None, events).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(repo.oldest_event_sequence(&other, "a").await.unwrap(), None);
+    assert_eq!(
+        repo.oldest_event_sequence(&scope, "a").await.unwrap(),
+        Some(1)
+    );
+    assert!(repo.events(&other, "a", 0, 3).await.unwrap().is_empty());
+    assert!(repo.events(&scope, "c", 0, 3).await.unwrap().is_empty());
+    let page = repo.events(&scope, "a", 1, 3).await.unwrap();
+    assert_eq!(
+        page.iter().map(|e| e.version).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+    assert_eq!(repo.events(&scope, "a", 0, 1).await.unwrap().len(), 1);
     db.execute_unprepared("DELETE FROM thread WHERE id='thread'")
         .await
         .unwrap();

@@ -5,6 +5,11 @@ use super::*;
 use anyhow::Context;
 use graph::Step;
 
+pub(super) enum ChildSource<'a> {
+    Inline(&'a Plan),
+    Pinned(String),
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Address {
@@ -196,6 +201,43 @@ impl Run {
         Ok((mapped, args))
     }
 
+    // Normal admission and replay share the same authority and launch
+    // template. A new execution never inherits a producer's dispatch nonce.
+    pub(super) fn instantiate_child(&self, tree: &State, source: ChildSource<'_>) -> Result<Run> {
+        let mut child = match source {
+            ChildSource::Inline(body) => {
+                let id = &body.steps[0].id;
+                let launches = self
+                    .launches
+                    .iter()
+                    .filter(|l| l.step == *id)
+                    .cloned()
+                    .collect();
+                let mut item = body.new_run(
+                    &self.origin,
+                    self.revision,
+                    id.clone(),
+                    Value::Null,
+                    launches,
+                    self.authority.clone(),
+                    None,
+                );
+                item.data.profiles = self.data.profiles.clone();
+                item.data.key = self.data.key.clone();
+                item
+            }
+            ChildSource::Pinned(slot) => tree
+                .templates
+                .get(&slot)
+                .cloned()
+                .context("missing launch template")?,
+        };
+        for launch in &mut child.launches {
+            launch.nonce = uuid::Uuid::new_v4().simple().to_string();
+        }
+        Ok(child)
+    }
+
     pub fn all_runs(&self) -> impl Iterator<Item = &Run> {
         std::iter::once(self).chain(self.batch.frames.values())
     }
@@ -364,43 +406,22 @@ impl Tick<'_> {
             };
             let body = step.executable();
             let (mut child, workflow_id, inline) = if let Op::Workflow(pin) = &body.op {
-                let template = tree
-                    .templates
-                    .get(&pin.slot())
-                    .context("missing launch template")?;
-                (template.clone(), pin.workflow_id.clone(), false)
+                (
+                    run.instantiate_child(tree, ChildSource::Pinned(pin.slot()))?,
+                    pin.workflow_id.clone(),
+                    false,
+                )
             } else {
                 let Op::Foreach { body: inner, .. } = &step.op else {
                     unreachable!()
                 };
-                let launches = run
-                    .launches
-                    .iter()
-                    .filter(|l| l.step == body.id)
-                    .cloned()
-                    .collect();
                 (
-                    inner.new_run(
-                        &run.origin,
-                        run.revision,
-                        body.id.clone(),
-                        Value::Null,
-                        launches,
-                        run.authority.clone(),
-                        None,
-                    ),
+                    run.instantiate_child(tree, ChildSource::Inline(inner))?,
                     self.workflow_id.clone(),
                     true,
                 )
             };
-            for launch in &mut child.launches {
-                launch.nonce = uuid::Uuid::new_v4().simple().to_string();
-            }
             let args = run.child_arguments(step, &input, each.then_some(i), None);
-            if inline {
-                child.data.profiles = run.data.profiles.clone();
-                child.data.key = run.data.key.clone();
-            }
             child.batch.address = Some(Address {
                 parent_run_id: self.id.clone(),
                 step_id: id.clone(),

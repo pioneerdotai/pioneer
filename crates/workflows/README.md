@@ -22,11 +22,17 @@ The trigger, its launch template and cursors are scoped to the owning workspace,
 
 Each `workflow_create` with a fresh `requestId` assigns a new `workflowId` and starts at revision 1. Copies can share the entire definition, including `definition.id` and the title. Each has its own revisions and run history. Repeating the identical request with the original `requestId` returns the saved receipt. Use `workflow_run` to add another run to a specific copy.
 
+To copy a pinned graph, call `workflow_create` with `formatVersion: 1`, a new `requestId` and `cloneFrom: {"workflowId":"…","revision":1}`. The package compiler assigns new workflow IDs and rewrites shared dependencies once per pinned version. For transfer, read `workflow_get` with `view=export` and the revision. Pass its `formatVersion` and `bundle` to `workflow_validate` in the destination. Resolve schema, dependency and resource issues before submitting those fields to `workflow_create` with a fresh request ID. The package contains authored definitions, including literals and code. Runs, credentials from launch tickets, grants and schedules stay in the source workspace.
+
+Use `workflow_get` with `view=compare`, `revision` and `otherRevision` to inspect changed JSON Pointer paths and dependency pins within one workflow.
+
 ## Continue from a checkpoint
 
 `workflow_run_fork` starts a linked run on the same workflow and a chosen immutable revision. Read `beforeCheckpointId` and `stepPath` from `workflow_run_get` with `view=steps`. Send them as `checkpointId` and `targetPath` together with `sourceRunId`, `revision` and `preview=true`. The preview reports reusable results, possible executions, known skips, effects and approvals without publishing anything. To proceed omit `preview` and include `requestId` and the returned `previewHash`. The command rechecks compatibility and access before atomic publication. See the [agent contract](../../resources/skills/pioneer/workflows/references/tool-schemas.md#continuing-from-a-checkpoint) for overrides.
 
 A checkpoint counts completed top-level steps. A branch target can also retain compatible successful siblings, including partial results from a failed block. A block target repeats the whole block. Dependencies before the boundary must agree on initial input, schemas, executable graph and resolved executors. Referenced artifact versions and Task results must still be accessible. New code steps record the image digest from the same runtime catalog used to start the VM. A changed image invalidates reuse. A preview lists older results without a recorded image in `unverifiedRuntimeSteps`. Each stored reference points directly to its producing run and includes a content digest. The worker resolves those references when restoring the run. Inherited steps have `attemptNo=0` and `inheritedFrom`. The source event history and results remain unchanged by the fork. New dispatches use fresh claims, suspensions and approvals. External effects of the source remain in place.
+
+For a target inside a child, keep the original root `sourceRunId` and root `revision`. Supply `childRunId` from the addressed suspension or call item, then use the child's local `stepPath` and `beforeCheckpointId`. Review the root preview and each entry in `nested` before confirming. The service reconstructs the call chain, retains compatible completed siblings and checks access to inherited results. An incompatible sibling with work already dispatched can prevent isolated replay. `overrides.resumeData` can answer an input in the new run. The original question remains with the source run.
 
 ## Asking the user
 
@@ -46,9 +52,19 @@ A `tool` step may include `approval` with a required `question` and optional `de
 
 - `completion` is the default. One call waits across steps and returns on success, refusal, failure, cancellation, run timeout, suspension, pause or blockage. The run card continues to update independently.
 - `progress` requires `afterSequence` and returns once the run advances past that sequence or stops being active. Use `workflow_run_get` with `view=steps` or `view=events` for details.
-- Neither mode sets a workflow wait deadline by default. An explicit `timeoutMs` bounds just that observation. Zero reads the current state immediately. A response with `waitTimedOut=true` means the run is still active. Dropping the wait leaves the run intact.
+- `events` reads ordered changes on the root run after `afterSequence`, starting at zero for the entire journal. When caught up it waits for a new event or a terminal status, including across operator pauses and questions. Use a positive `pageSize` to bound each response. After processing a page, persist `throughSequence` and send it as `afterSequence` on reconnect. The snapshot's `sequence` can be ahead of that page. Drain remaining pages even after the run ends. Deduplicate by root run ID and event sequence.
+- When `resetRequired` is true, replace local state with the returned snapshot and resume at `throughSequence`. A child event view filters the root sequence and can advance over an empty page.
+- No mode sets a workflow wait deadline by default. An explicit `timeoutMs` bounds just that observation. Zero reads the current state immediately. A response with `waitTimedOut=true` means the run is still active. Dropping the wait leaves the run intact.
 
 The Gateway uses the existing `DurableWait` policy. Committed changes to this run and confirmed heartbeats from any active Task execution can renew the tool attempt. Provider transport limits and Task execution policies still apply. After a disconnect, use the original `runId` to resume observation.
+
+## Inspect and advance one stage
+
+Read `workflow_run_get` with `view=diagnostics` for checkpoints, pending work, retry timing and step details. For `steps`, `diagnostics` or `events` choose a positive `pageSize` and pass `nextCursor` back as `cursor`. A step cursor belongs to a snapshot. If the snapshot changes, discard the previous pages and use the returned first page when `resetRequired` is true.
+
+Set `perStep=true` on `workflow_run`, `workflow_run_fork` or inside `workflow_create.start`. The worker pauses at the next completed top-level stage with `stopReason=per_step`. A parallel block joins before this pause. The last stage finishes normally. Send `workflow_run_resume` with `runId`, a fresh `requestId`, the paused `sequence` as `expectedSequence` and `perStep=true` to advance one more stage. Use `perStep=false` to continue automatically. On `sequence_conflict` inspect the current snapshot before deciding whether to advance. Answering an input is a separate operation.
+
+A top-level `{"type":"bail","id":"cached","predicate":{"op":"truthy","value":{"path":"inputData.cached"}}}` ends the current workflow successfully when its predicate matches and its input satisfies the final output schema. Use `type=tripwire` to fail with reason `tripwire` when the guard matches. A false predicate passes the input through. Neither guard undoes earlier effects.
 
 ## Collections and nested calls
 

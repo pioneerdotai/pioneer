@@ -17,12 +17,10 @@ struct Wait {
 
 impl Wait {
     fn from_args(args: &Value) -> Result<Self> {
-        let after = if args["mode"] == "progress" {
-            Some(
-                args["afterSequence"]
-                    .as_i64()
-                    .ok_or_else(|| InvalidArguments("progress requires afterSequence".into()))?,
-            )
+        let after = if args["mode"] == "progress" || args["mode"] == "events" {
+            Some(args["afterSequence"].as_i64().ok_or_else(|| {
+                InvalidArguments("progress and events require afterSequence".into())
+            })?)
         } else {
             None
         };
@@ -49,7 +47,7 @@ impl WorkflowService {
         id: &str,
         args: &Value,
         activity: Option<&(dyn Fn() + Sync)>,
-    ) -> Result<(Run, Value)> {
+    ) -> Result<(Run, Record, Value)> {
         let wait = Wait::from_args(args)?;
         let db = self.store.database_connection();
         let mut changes = db.work_signal(WORKFLOW_SIGNAL).subscribe();
@@ -71,11 +69,17 @@ impl WorkflowService {
         loop {
             let row = service::load(&self.store, scope, id, "run").await?;
             let run: Run = serde_json::from_str(&row.body)?;
-            let pending = wait.pending(run.status, row.version);
+            let pending = if args["mode"] == "events" {
+                // A connected observer can stay attached through user input
+                // or an operator pause. A future cursor requests a reset.
+                !run.status.terminal() && wait.after == Some(row.version)
+            } else {
+                wait.pending(run.status, row.version)
+            };
             if !pending || expired || wait.deadline.is_some_and(|end| Instant::now() >= end) {
                 let mut view = run.view(&row);
                 view["waitTimedOut"] = json!(pending);
-                return Ok((run, view));
+                return Ok((run, row, view));
             }
 
             let advanced = sequence

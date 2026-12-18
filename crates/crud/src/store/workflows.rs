@@ -30,6 +30,27 @@ impl CrudStore {
             .list(scope, kind, workflow, after)
             .await
     }
+    pub async fn workflow_oldest_event_sequence(
+        &self,
+        scope: &WorkflowScope,
+        root: &str,
+    ) -> Result<Option<i64>> {
+        Repository(&self.connection)
+            .oldest_event_sequence(scope, root)
+            .await
+    }
+
+    pub async fn workflow_events(
+        &self,
+        scope: &WorkflowScope,
+        root: &str,
+        after: i64,
+        through: i64,
+    ) -> Result<Vec<WorkflowRecord>> {
+        Repository(&self.connection)
+            .events(scope, root, after, through)
+            .await
+    }
     pub async fn workflow_latest_runs(
         &self,
         scope: &WorkflowScope,

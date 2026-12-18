@@ -1028,6 +1028,39 @@ impl Worker {
             self.save_tick(scope, row, run).await?;
             return Ok(());
         }
+        if let Op::Bail(predicate) | Op::Tripwire(predicate) = &step.op {
+            let input = value.clone();
+            let extra = run.data.lookup(id);
+            let mut ctx = plan.predicate_context(&run.input, &run.outputs, Some(&input));
+            ctx.extra = Some(&extra);
+            if !ctx.matches(predicate) {
+                complete(run, plan, input);
+            } else if matches!(step.op, Op::Tripwire(_)) {
+                fail(run, Status::Failed, "tripwire");
+            } else if plan.doc.output_schema.check(&input).is_err() {
+                fail(run, Status::Failed, "output_schema_failed");
+            } else {
+                run.checkpoint(input);
+                run.status = Status::Succeeded;
+                run.step_boundary = false;
+                run.early_exit = Some("bail".into());
+                let tail = plan
+                    .steps
+                    .iter()
+                    .skip(run.outputs.len())
+                    .flat_map(|s| {
+                        let branches = match &s.op {
+                            Op::Parallel(children) => children.as_slice(),
+                            _ => &[],
+                        };
+                        std::iter::once(s.id.clone()).chain(branches.iter().map(|b| b.id.clone()))
+                    })
+                    .collect();
+                run.decisions.insert(id.clone(), tail);
+            }
+            self.save_tick(scope, row, run).await?;
+            return Ok(());
+        }
         if let Op::State { action, path } = &step.op {
             let input = value.clone();
             let update = context::Change {

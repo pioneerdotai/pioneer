@@ -92,6 +92,12 @@ fn compile_launch(raw: &Value, path: &str, id: &str) -> Result<Box<AgentToolLaun
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum Node {
+    Bail {
+        predicate: Value,
+    },
+    Tripwire {
+        predicate: Value,
+    },
     Classifier {
         questions: Option<Value>,
         #[serde(rename = "classifierId")]
@@ -284,6 +290,8 @@ impl Timer {
 }
 #[derive(Debug)]
 pub enum Op {
+    Bail(Value),
+    Tripwire(Value),
     Classifier(Value),
     State {
         action: String,
@@ -530,6 +538,8 @@ impl Compiler {
             matches!(
                 ty,
                 "input"
+                    | "bail"
+                    | "tripwire"
                     | "sleep"
                     | "sleepUntil"
                     | "agent"
@@ -755,6 +765,8 @@ impl Compiler {
             Node::State { .. }
                 | Node::Tool { .. }
                 | Node::Code { .. }
+                | Node::Bail { .. }
+                | Node::Tripwire { .. }
                 | Node::Sleep { .. }
                 | Node::SleepUntil { .. }
         ) {
@@ -821,6 +833,26 @@ impl Compiler {
                 );
                 let (keys, _) = select(&json!(true), &key.unwrap_or(json!(""))).ok_or_else(bad)?;
                 (Op::State { action, path: keys }, incoming.clone())
+            }
+            Node::Bail { predicate } | Node::Tripwire { predicate } => {
+                ensure!(
+                    predicate::valid(&predicate, &|s| self.prior.contains_key(s)),
+                    Issue::new(
+                        "invalid-predicate",
+                        format!("{path}.predicate"),
+                        "Use the current input, context or a previous step."
+                    )
+                    .step(&id)
+                );
+                let op = if raw["type"] == "bail" {
+                    if let Some((output, _)) = &self.variant {
+                        check(output)?;
+                    }
+                    Op::Bail(predicate)
+                } else {
+                    Op::Tripwire(predicate)
+                };
+                (op, incoming.clone())
             }
             Node::Sleep { duration } => (Op::Timer(Timer::Delay(duration)), incoming.clone()),
             Node::SleepUntil { date } => {
@@ -1236,6 +1268,8 @@ impl Plan {
             Op::Parallel(children) => children.as_slice(),
             Op::Classifier(_)
             | Op::State { .. }
+            | Op::Bail(_)
+            | Op::Tripwire(_)
             | Op::Timer(_)
             | Op::Workflow(_)
             | Op::Foreach { .. }
@@ -1464,6 +1498,8 @@ impl Plan {
                 Op::Map(map) => outputs.push(evaluate(step, map, input, &outputs, None)?),
                 Op::Classifier(_)
                 | Op::State { .. }
+                | Op::Bail(_)
+                | Op::Tripwire(_)
                 | Op::Timer(_)
                 | Op::Workflow(_)
                 | Op::Foreach { .. }
@@ -1523,6 +1559,9 @@ impl Step {
         }
         if let Some(map) = &self.child_context {
             map.context_paths(&mut paths);
+        }
+        if let Op::Bail(p) | Op::Tripwire(p) = &self.op {
+            predicate::context_paths(p, &mut paths);
         }
         if let Some(spec) = &self.repeat {
             predicate::context_paths(&spec.predicate, &mut paths);
@@ -1598,6 +1637,8 @@ impl Step {
     }
     pub fn kind(&self) -> &'static str {
         match &self.op {
+            Op::Bail(_) => "bail",
+            Op::Tripwire(_) => "tripwire",
             Op::Timer(Timer::Delay(_)) => "sleep",
             Op::Timer(Timer::Until(_)) => "sleepUntil",
             Op::Workflow(_) => "workflow",

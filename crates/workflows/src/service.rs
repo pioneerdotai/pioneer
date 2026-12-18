@@ -229,11 +229,19 @@ impl WorkflowService {
         let mut response = if name == "workflow_run_wait" {
             let scope = self.host.authorize(&self.origin, name).await?;
             let id = string(args, "runId")?;
-            let (run, mut view) = self.wait_for_run(&scope, id, args, activity).await?;
+            if args["mode"] == "events" {
+                self.require_read(&scope, "workflow_run_get").await?;
+            }
+            let (run, row, mut view) = self.wait_for_run(&scope, id, args, activity).await?;
             ensure!(
                 self.host.authorize(&self.origin, name).await? == scope,
                 "access_denied"
             );
+            if args["mode"] == "events" {
+                self.require_read(&scope, "workflow_run_get").await?;
+                self.event_page(&scope, &row, &run, id, args, &mut view)
+                    .await?;
+            }
             self.filter_task_actions(&run, &mut view).await;
             view
         } else {
@@ -442,10 +450,7 @@ impl WorkflowService {
                     {
                         context::RunData::default().configure(&p, args, None)?;
                     }
-                    let slots = p.invoked_slots(None);
-                    for plan in std::iter::once(&p)
-                        .chain(slots.iter().filter_map(|slot| p.children.get(slot)))
-                    {
+                    for plan in std::iter::once(&p).chain(p.children.values()) {
                         plan.decision_profiles(&*self.host, &self.origin, None)
                             .await?;
                     }
@@ -536,6 +541,35 @@ impl WorkflowService {
                             .describe(&mut v, &*self.host, &self.store, &scope, id)
                             .await?;
                     }
+                    "export" | "compare" => {
+                        let rev = args["revision"].as_i64().unwrap_or(row.version);
+                        v["headRevision"] = json!(row.version);
+                        v["revision"] = json!(rev);
+                        let saved = Revision::decode(
+                            &load(&self.store, &scope, &revision_key(id, rev), "revision").await?,
+                        )?;
+                        v["hash"] = json!(saved.digest);
+                        if args["view"] == "export" {
+                            v["formatVersion"] = json!(saved.format_version);
+                            v["bundle"] = self.export_bundle(&scope, id, rev).await?;
+                        } else {
+                            let other = args["otherRevision"]
+                                .as_i64()
+                                .context("invalid otherRevision")?;
+                            let right = Revision::decode(
+                                &load(&self.store, &scope, &revision_key(id, other), "revision")
+                                    .await?,
+                            )?;
+                            v["otherRevision"] = json!(other);
+                            v["otherHash"] = json!(right.digest);
+                            v["comparison"] = transfer::compare(
+                                &serde_json::from_str::<Value>(&saved.document)?,
+                                &serde_json::from_str::<Value>(&right.document)?,
+                                &saved.pins,
+                                &right.pins,
+                            );
+                        }
+                    }
                     "history" => {
                         let before = args["cursor"]
                             .as_str()
@@ -558,7 +592,7 @@ impl WorkflowService {
         }
         if name == "workflow_run_fork" && args["preview"] == true {
             // No run, action commits, receipts or notifications on a preview.
-            return match self.prepare_fork(&scope, args, &mut vec![]).await {
+            return match Box::pin(self.prepare_fork(&scope, args, &mut vec![])).await {
                 Ok(prepared) => Ok(prepared.preview),
                 Err(error) if error.is::<Issue>() => Ok(json!({"preview":true,"valid":false,
                     "issues":[Issue::from_error(&error)]})),
@@ -576,6 +610,23 @@ impl WorkflowService {
         if let Some(result) = self.receipt(&scope, &key, &signature).await? {
             return Ok(result);
         }
+        // The receipt is keyed by the submitted command, never by allocated
+        // dependency ids. Expansion and validation precede atomic publication.
+        let mut expanded;
+        let args = if let Some(source) = args.get("cloneFrom") {
+            self.require_read(&scope, "workflow_get").await?;
+            expanded = args.clone();
+            expanded["bundle"] = self
+                .export_bundle(
+                    &scope,
+                    string(source, "workflowId")?,
+                    source["revision"].as_i64().context("invalid revision")?,
+                )
+                .await?;
+            &expanded
+        } else {
+            args
+        };
         let mut writes = vec![];
         let fork_workflow;
         let mut guard = None;
@@ -584,6 +635,12 @@ impl WorkflowService {
         let mut result = match name {
             "workflow_create" => {
                 let plan = self.parse(&scope, args, None, &mut writes).await?;
+                if args.get("bundle").is_some() {
+                    for dep in std::iter::once(&plan).chain(plan.children.values()) {
+                        dep.decision_profiles(&*self.host, &self.origin, None)
+                            .await?;
+                    }
+                }
                 preflight = Some(plan.preflight(&*self.host, &self.origin).await?);
                 // Each create owns its revision history, even for identical definitions.
                 // The request receipt handles retries of the same create.
@@ -638,6 +695,7 @@ impl WorkflowService {
                             &mut actions,
                         )
                         .await?;
+                    run.per_step = start["perStep"] == true;
                     run.data.configure(&plan, start, None)?;
                     add_run(&scope, &id, run, &mut writes)?
                 } else {
@@ -742,10 +800,16 @@ impl WorkflowService {
                 // Source outputs are immutable once checkpointed. Re-read
                 // permissions, dependencies and exact versions on admission.
                 // The existing head guard fences archive and revision races.
-                let prepared = self.prepare_fork(&scope, args, &mut actions).await?;
+                let prepared = Box::pin(self.prepare_fork(&scope, args, &mut actions)).await?;
                 fork_workflow = prepared.workflow;
                 guard = Some((fork_workflow.as_str(), prepared.head_version));
-                let mut view = add_run(&scope, &fork_workflow, prepared.run, &mut writes)?;
+                let mut view = publish_run(
+                    &scope,
+                    &fork_workflow,
+                    prepared.run,
+                    &mut writes,
+                    prepared.run_id,
+                )?;
                 view["previewHash"] = prepared.preview["previewHash"].clone();
                 view
             }
@@ -769,12 +833,38 @@ impl WorkflowService {
                     )
                     .await?;
                 guard = Some((id, row.version));
+                run.per_step = args["perStep"] == true;
                 run.data.configure(&plan, args, None)?;
                 add_run(&scope, id, run, &mut writes)?
             }
             "workflow_run_pause" | "workflow_run_resume" | "workflow_run_cancel" => {
                 let row = load(&self.store, &scope, string(args, "runId")?, "run").await?;
                 let mut run: Run = serde_json::from_str(&row.body)?;
+                if let Some(expected) = args["expectedSequence"].as_i64()
+                    && row.version != expected
+                {
+                    // An identical concurrent submission can have committed
+                    // between the initial receipt lookup and this snapshot.
+                    return self
+                        .receipt(&scope, &key, &signature)
+                        .await?
+                        .context("sequence_conflict");
+                }
+                if name == "workflow_run_resume"
+                    && run.per_step
+                    && args.get("suspensionId").is_none()
+                {
+                    ensure!(args.get("expectedSequence").is_some(), "sequence_conflict");
+                }
+                if let Some(mode) = args["perStep"].as_bool() {
+                    ensure!(
+                        run.status == Status::Paused
+                            && args.get("suspensionId").is_none()
+                            && args.get("expectedSequence").is_some(),
+                        "invalid_transition"
+                    );
+                    run.per_step = mode;
+                }
                 let addressed = name == "workflow_run_resume" && args.get("suspensionId").is_some();
                 let already_requested = matches!(
                     (name, run.status),
@@ -964,6 +1054,17 @@ impl WorkflowService {
         if name == "workflow_run_result" && requested == id {
             tree.hydrate(&self.store, scope, &row.workflow_id).await?;
         }
+        if name == "workflow_run_result" && requested != id {
+            let child = tree.batch.frames.get_mut(requested).context("not_found")?;
+            let wf = child
+                .batch
+                .address
+                .as_ref()
+                .context("not_found")?
+                .workflow_id
+                .clone();
+            child.hydrate(&self.store, scope, &wf).await?;
+        }
         let run = if requested == id {
             &tree
         } else {
@@ -980,7 +1081,7 @@ impl WorkflowService {
             v["rootRunId"] = json!(id);
             v["workflowId"] = json!(addr.workflow_id);
         }
-        let after = args["afterSequence"].as_i64().unwrap_or(0);
+
         if name == "workflow_run_result" {
             if requested != id {
                 // A descendant may consume earlier Task results through any
@@ -1030,66 +1131,25 @@ impl WorkflowService {
             self.filter_task_actions(run, &mut v).await;
         }
         if name == "workflow_run_get" && args["view"] == "events" {
-            let cursor = args["cursor"]
-                .as_str()
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(after);
-            // Legacy rows may contain a shortened prefix. New transitions live
-            // in immutable rows and are read only on explicit history requests.
-            let oldest = run
-                .events
-                .first()
-                .and_then(|e| e["sequence"].as_i64())
-                .unwrap_or(1);
-            let mut events = run
-                .events
-                .iter()
-                .cloned()
-                .filter(|e| e["sequence"].as_i64().is_some_and(|n| n > cursor))
-                .collect::<Vec<_>>();
-            let mut recent = Vec::new();
-            let mut before = format!("event_{id}_{:020}", row.version.saturating_add(1));
-            if cursor < row.version {
-                // Freeze the high-water mark at the snapshot we just read.
-                // Never fetch a transition from a newer version of this run.
-                'pages: loop {
-                    let rows = self
-                        .store
-                        .workflow_history(scope, "event", Some(id), &before)
-                        .await?;
-                    let full = rows.len() == WORKFLOW_PAGE as usize;
-                    for event in rows {
-                        if event.version <= cursor {
-                            break 'pages;
-                        }
-                        before = event.id;
-                        recent.push(serde_json::from_str::<Value>(&event.body)?);
-                        if event.version == cursor + 1 {
-                            break 'pages;
-                        }
-                    }
-                    if !full {
-                        break;
-                    }
-                }
-            }
-            events.extend(recent.into_iter().rev());
-            v["nextCursor"] = Value::Null;
-            v["oldestSequence"] = json!(oldest);
-            v["historyTruncated"] = json!(cursor < oldest - 1);
-            if requested != id {
-                events = events
-                    .into_iter()
-                    .filter_map(|mut e| {
-                        (e["child"]["childRunId"] == requested).then(|| e["child"].take())
-                    })
-                    .collect();
-            }
-            v["events"] = Value::Array(events);
+            self.event_page(scope, &row, &tree, requested, args, &mut v)
+                .await?;
             return Ok(v);
         }
-        if name == "workflow_run_get" && args["view"] == "steps" {
-            let mut steps = run.step_views(&*self.host, &self.origin).await;
+        if name == "workflow_run_get"
+            && matches!(args["view"].as_str(), Some("steps" | "diagnostics"))
+        {
+            let (offset, limit) = journal::step_window(args, row.version, &mut v)?;
+            let (mut steps, more) = run
+                .step_page(&*self.host, &self.origin, offset, limit)
+                .await;
+            v["nextCursor"] = if more {
+                json!(format!("{}:{}", row.version, offset + steps.len()))
+            } else {
+                Value::Null
+            };
+            if args["view"] == "diagnostics" {
+                v["diagnostics"] = run.diagnostic_summary();
+            }
             for s in &mut steps {
                 if let Some(group) = s["id"]
                     .as_str()
@@ -1107,14 +1167,30 @@ impl WorkflowService {
 pub(super) fn add_run(
     scope: &Scope,
     id: &str,
-    mut run: Run,
+    run: Run,
     writes: &mut Vec<(Record, Option<i64>)>,
 ) -> Result<Value> {
+    publish_run(scope, id, run, writes, new_run_id()?)
+}
+pub(super) fn new_run_id() -> Result<String> {
     let micros = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_micros();
-    let rid = format!("run_{micros:020}_{}", uuid::Uuid::new_v4().simple());
-    run.start_context(scope, id, &rid, None);
+    Ok(format!(
+        "run_{micros:020}_{}",
+        uuid::Uuid::new_v4().simple()
+    ))
+}
+fn publish_run(
+    scope: &Scope,
+    id: &str,
+    mut run: Run,
+    writes: &mut Vec<(Record, Option<i64>)>,
+    rid: String,
+) -> Result<Value> {
+    if run.fork.is_none() {
+        run.start_context(scope, id, &rid, None);
+    }
     let (row, event) = run.snapshot(scope, &rid, id, 1)?;
     let result = run.view(&row);
     writes.push((row, None));
@@ -1216,7 +1292,10 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
                 "input":"JSON","defaultOutput":{"text":"string"}})
         })
         .collect::<Vec<_>>();
-    let mut out = json!({"formatVersion":1,"steps":["agent","classifier","state","mapping","parallel","tool","code","conditional","input","loop","workflow","foreach","sleep","sleepUntil"],
+    let mut out = json!({"formatVersion":1,"steps":["bail","tripwire","agent","classifier","state","mapping","parallel","tool","code","conditional","input","loop","workflow","foreach","sleep","sleepUntil"],
+        "guards":"Top-level bail and tripwire steps take id and predicate. On true bail returns inputData as the checked final output, tripwire fails with its own reason. Otherwise input passes through.",
+        "progress":"Start with perStep=true to pause after each stage. Resume with expectedSequence and optional perStep. Use workflow_run_wait mode=events with afterSequence, advance from throughSequence. On resetRequired replace local state with this snapshot. Step cursors are snapshot-specific.",
+        "versions":"Use workflow_get view=compare with revision and otherRevision, or view=export to get a bundle. Run workflow_validate in the destination before workflow_create. cloneFrom copies the entire pinned graph without schedules or runs.",
         "timers":"sleep uses duration in milliseconds. sleepUntil uses date as RFC 3339. Both return the incoming value and persist the absolute wakeAtMs.",
         "triggers":"Use workflow_schedule_set and workflow_schedule_list. See kind=triggers.",
         "workflow":"Use workflowId and revision from kind=workflows or a local key from bundle.workflows. Supply bundle {root, workflows} instead of definition for atomic publication.",

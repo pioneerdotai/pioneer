@@ -22,6 +22,7 @@
       "type": "array", "minItems": 1,
       "items": {
         "oneOf": [
+          { "$ref": "#/$defs/guard" },
           { "$ref": "#/$defs/branch" },
           { "$ref": "#/$defs/mapping" },
           { "$ref": "#/$defs/conditional" },
@@ -155,6 +156,14 @@
       }
     },
     "branch": { "oneOf": [{ "$ref": "#/$defs/executable" }, { "$ref": "#/$defs/loop" }, { "$ref": "#/$defs/foreach" }] },
+    "guard": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "id", "predicate"],
+      "properties": {
+        "type": { "enum": ["bail", "tripwire"] }, "id": { "$ref": "#/$defs/id" },
+        "description": { "type": "string" }, "predicate": { "$ref": "#/$defs/predicate" }
+      }
+    },
     "sleep": {
       "type": "object", "additionalProperties": false, "required": ["type", "id", "duration"],
       "properties": { "type": { "const": "sleep" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "duration": { "type": "integer", "minimum": 0, "description": "Milliseconds" } }

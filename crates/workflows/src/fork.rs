@@ -104,7 +104,27 @@ impl Run {
         self.visit_inherited(|id, value| {
             values.insert(id.to_owned(), value.take());
         });
+        let mut nested = BTreeMap::new();
+        for (rid, frame) in &mut self.batch.frames {
+            if frame.fork.is_none() {
+                continue;
+            }
+            let mut slots = BTreeMap::new();
+            frame.visit_inherited(|id, v| {
+                slots.insert(id.to_owned(), v.take());
+            });
+            nested.insert(rid.clone(), slots);
+        }
         let encoded = serde_json::to_string(self);
+        for (rid, mut slots) in nested {
+            self.batch
+                .frames
+                .get_mut(&rid)
+                .expect("same frame")
+                .visit_inherited(|id, v| {
+                    *v = slots.remove(id).expect("same nested checkpoint slots")
+                });
+        }
         self.visit_inherited(|id, value| {
             *value = values.remove(id).expect("same checkpoint slots")
         });
@@ -129,13 +149,29 @@ impl Run {
         }
         let mut values = BTreeMap::new();
         for (run_id, keys) in grouped {
+            let root_id = run_id.split_once(':').map_or(run_id, |(id, _)| id);
             let row = store
-                .workflow_record(scope, run_id)
+                .workflow_record(scope, root_id)
                 .await?
-                .filter(|r| r.kind == "run" && r.workflow_id == workflow)
+                .filter(|r| r.kind == "run")
                 .context("checkpoint_unavailable")?;
-            let producer: Run =
-                serde_json::from_str(&row.body).context("checkpoint_unavailable")?;
+            let tree: Run = serde_json::from_str(&row.body).context("checkpoint_unavailable")?;
+            let producer = if root_id == run_id {
+                ensure!(row.workflow_id == workflow, "checkpoint_unavailable");
+                &tree
+            } else {
+                tree.batch
+                    .frames
+                    .get(run_id)
+                    .filter(|child| {
+                        child
+                            .batch
+                            .address
+                            .as_ref()
+                            .is_some_and(|a| a.workflow_id == workflow)
+                    })
+                    .context("checkpoint_unavailable")?
+            };
             for (id, expected) in keys {
                 let value = producer
                     .result(id)
@@ -325,6 +361,7 @@ fn artifact_refs<'a>(value: &'a Value, out: &mut BTreeSet<(&'a str, &'a str)>) {
 pub(super) struct Prepared {
     pub workflow: String,
     pub head_version: i64,
+    pub run_id: String,
     pub run: Run,
     pub preview: Value,
 }
@@ -466,6 +503,15 @@ impl Fork {
                     "Choose an existing step in the requested revision.",
                 )
             })?;
+        if source.early_exit.is_some() && n >= source.outputs.len() {
+            return Err(incompatible(
+                "checkpoint_unavailable",
+                "Restart at or before the early exit.",
+                &self.target,
+                n,
+            )
+            .into());
+        }
         if n > 0 && (input != &source.input || old.doc.input_schema.0 != plan.doc.input_schema.0) {
             return Err(incompatible(
                 "checkpoint_incompatible",
@@ -769,7 +815,7 @@ impl Run {
         Ok(())
     }
 
-    fn preview(&self, plan: &Plan) -> Result<Value> {
+    fn preview(&self, plan: &Plan, registry: &Plan) -> Result<Value> {
         let fork = self.fork.as_ref().context("missing fork")?;
         let mut reused = vec![];
         let mut repeat = vec![];
@@ -845,7 +891,7 @@ impl Run {
                         if !visited.insert(key.clone()) {
                             continue;
                         }
-                        let child = plan
+                        let child = registry
                             .children
                             .get(&key)
                             .context("missing pinned definition")?;
@@ -985,7 +1031,7 @@ impl WorkflowService {
             "access_denied"
         );
         let source_id = service::string(args, "sourceRunId")?;
-        let target = service::string(args, "targetPath")?;
+
         let row = service::load(&self.store, scope, source_id, "run").await?;
         let mut source: Run = serde_json::from_str(&row.body)?;
         let wf = &row.workflow_id;
@@ -1002,6 +1048,183 @@ impl WorkflowService {
             None
         };
         plan.require_resources(&*self.host)?;
+        let run_id = service::new_run_id()?;
+        let frames = std::mem::take(&mut source.batch.frames);
+        let mut route = Vec::new();
+        if args.get("childRunId").is_some() {
+            ensure!(args["childRunId"] != source_id, nested_mismatch());
+        }
+        let mut cursor = args["childRunId"].as_str().unwrap_or(source_id);
+        while cursor != source_id {
+            let at = frames
+                .get(cursor)
+                .and_then(|child| child.batch.address.as_ref())
+                .filter(|a| a.inherited_from.is_none())
+                .ok_or_else(nested_mismatch)?;
+            ensure!(
+                route.len() < frames.len() && revision == source.revision,
+                nested_mismatch()
+            );
+            route.push((cursor, at));
+            cursor = &at.parent_run_id;
+        }
+        route.reverse();
+        let root_args = level_args(args, &plan, route.first().map(|(_, a)| *a))?;
+        let mut admission = Admission {
+            scope,
+            row: &row,
+            registry: &plan,
+            frames: &frames,
+            nested: !route.is_empty(),
+            actions,
+        };
+        let (mut run, mut preview) = self
+            .prepare_level(
+                &mut admission,
+                &root_args,
+                source_id,
+                source,
+                &plan,
+                old.as_ref(),
+                &run_id,
+                None,
+            )
+            .await?;
+        let mut previews = vec![];
+        let mut parent_id = run_id.clone();
+        let mut parent_plan = &plan;
+        for (i, (rid, address)) in route.iter().copied().enumerate() {
+            let child = &frames[rid];
+            let sub = plan.frame_plan(&row, child)?;
+            let next_args = level_args(args, sub, route.get(i + 1).map(|(_, a)| *a))?;
+            let next_id = format!("{run_id}:replay_{i:020}");
+            // Reusing earlier loop iterations also requires compatible pinned
+            // executors and current access to their artifacts and Task results.
+            if let Some(iteration) = address.iteration {
+                for previous in frames.values().filter(|r| {
+                    r.batch.address.as_ref().is_some_and(|a| {
+                        a.parent_run_id == address.parent_run_id
+                            && a.step_id == address.step_id
+                            && a.iteration.is_some_and(|n| n < iteration)
+                    })
+                }) {
+                    ensure!(
+                        previous
+                            .item_executors(wf)
+                            .iter()
+                            .all(|e| run.matches_executor(&*self.host, e)),
+                        nested_mismatch()
+                    );
+                    let mut refs = BTreeSet::new();
+                    artifact_refs(
+                        previous.outputs.last().ok_or_else(nested_mismatch)?,
+                        &mut refs,
+                    );
+                    for (id, version) in refs {
+                        self.host.verify_artifact(&self.origin, id, version).await?;
+                    }
+                }
+            }
+            let parent = if i == 0 {
+                &mut run
+            } else {
+                run.batch
+                    .frames
+                    .get_mut(&parent_id)
+                    .ok_or_else(nested_mismatch)?
+            };
+            self.connect_replay(parent, parent_plan, address, &admission, &next_id)
+                .await?;
+            let parent = if i == 0 {
+                &run
+            } else {
+                run.batch
+                    .frames
+                    .get(&parent_id)
+                    .ok_or_else(nested_mismatch)?
+            };
+            let (mut restored, detail) = self
+                .prepare_level(
+                    &mut admission,
+                    &next_args,
+                    rid,
+                    child.clone(),
+                    sub,
+                    None,
+                    &next_id,
+                    Some((&run, parent)),
+                )
+                .await?;
+            let mut inherited = std::mem::take(&mut restored.batch.frames);
+            run.batch.frames.append(&mut inherited);
+            run.batch.frames.insert(next_id.clone(), restored);
+            previews.push(detail);
+            parent_id = next_id;
+            parent_plan = sub;
+        }
+        if !previews.is_empty() {
+            preview["childRunId"] = args["childRunId"].clone();
+            preview["previewHash"] = json!(digest(&json!([
+                preview["previewHash"],
+                previews
+                    .iter()
+                    .map(|v| &v["previewHash"])
+                    .collect::<Vec<_>>()
+            ])));
+            preview["nested"] = Value::Array(previews);
+            run.batch.changed = Some(parent_id);
+        }
+        run.per_step = args["perStep"] == true;
+        preview["perStep"] = json!(run.per_step);
+        if run.per_step {
+            preview["previewHash"] = json!(digest(&json!([preview["previewHash"], "perStep"])));
+        }
+        if let Some(expected) = args.get("previewHash") {
+            ensure!(
+                expected == &preview["previewHash"],
+                Issue::new(
+                    "preview_changed",
+                    "previewHash",
+                    "Recalculate the preview before continuing."
+                )
+            );
+        }
+        Ok(Prepared {
+            workflow: wf.clone(),
+            head_version: head.version,
+            run_id,
+            run,
+            preview,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_level(
+        &self,
+        admission: &mut Admission<'_>,
+        args: &Value,
+        source_id: &str,
+        mut source: Run,
+        plan: &Plan,
+        old: Option<&Plan>,
+        run_id: &str,
+        parents: Option<(&Run, &Run)>,
+    ) -> Result<(Run, Value)> {
+        let row = admission.row;
+        let scope = admission.scope;
+        let target = service::string(args, "targetPath")?;
+        let wf = source
+            .batch
+            .address
+            .as_ref()
+            .map(|a| a.workflow_id.clone())
+            .unwrap_or_else(|| row.workflow_id.clone());
+        let wf = &wf;
+        let revision = if parents.is_some() {
+            source.revision
+        } else {
+            args["revision"].as_i64().context("revision required")?
+        };
         let checkpoint_id = args["checkpointId"]
             .as_u64()
             .context("invalid checkpoint")? as usize;
@@ -1010,7 +1233,7 @@ impl WorkflowService {
             .unwrap_or(&source.input)
             .clone();
         plan.doc.input_schema.check(&input)?;
-        let view = source.view(&row);
+        let view = source.view(row);
         let mut fork = Fork {
             source_card: json!({"title":source.title,"status":source.status,"completed":view["completed"],"total":view["total"],"sequence":row.version}),
             source_run_id: source_id.into(),
@@ -1062,7 +1285,23 @@ impl WorkflowService {
                     error
                 }
             })?;
-        fork.select(&source, old.as_ref().unwrap_or(&plan), &plan, &input)?;
+        fork.select(&source, old.unwrap_or(plan), plan, &input)?;
+        // Nested replay promises isolation. A sibling that has already
+        // dispatched work must have a reusable result before we can fork.
+        if admission.nested
+            && let Op::Parallel(children) = &plan.steps[checkpoint_id].op
+            && plan.steps[checkpoint_id].id != target
+        {
+            for sibling in children {
+                if !matches_target(sibling, target)
+                    && !fork.inherits(&sibling.id)
+                    && !source.skipped(&sibling.id)
+                    && source.started_effect(&sibling.id)
+                {
+                    return Err(sibling_conflict(&sibling.id, checkpoint_id).into());
+                }
+            }
+        }
 
         let tools = if plan
             .executables()
@@ -1178,17 +1417,34 @@ impl WorkflowService {
             .description
             .clone()
             .unwrap_or_else(|| plan.doc.id.clone());
-        let mut run = plan
-            .prepare_run(
+        let mut run = if let Some((root, parent)) = parents {
+            let mut address = source.batch.address.clone().ok_or_else(nested_mismatch)?;
+            address.parent_run_id = parent.data.base["run"]["id"]
+                .as_str()
+                .ok_or_else(nested_mismatch)?
+                .to_owned();
+            let selected = if address.inline {
+                batch::ChildSource::Inline(plan)
+            } else {
+                batch::ChildSource::Pinned(revision_key(wf, source.revision))
+            };
+            let mut child = parent.instantiate_child(&root.batch, selected)?;
+            child.batch.address = Some(address);
+            child.input = input;
+            child.fork = Some(fork);
+            child
+        } else {
+            plan.prepare_run(
                 &*self.host,
                 &self.origin,
                 revision,
                 title,
                 input,
-                actions,
+                admission.actions,
                 Some(fork),
             )
-            .await?;
+            .await?
+        };
         let fork = run.fork.as_ref().context("missing fork")?;
         for launch in run.launches.iter().filter(|l| fork.inherits(&l.step)) {
             let resolved = digest(&executor(&launch.ticket));
@@ -1216,7 +1472,11 @@ impl WorkflowService {
                     .get(&leaf.id)
                     .into_iter()
                     .flatten()
-                    .any(|e| !run.matches_executor(&*self.host, e))
+                    .any(|e| {
+                        !parents
+                            .map_or(&run, |(root, _)| root)
+                            .matches_executor(&*self.host, e)
+                    })
                 {
                     return Err(incompatible(
                         "checkpoint_incompatible",
@@ -1253,11 +1513,9 @@ impl WorkflowService {
                     .leaves()
                     .any(|s| s.executable().id == launch.step && fork.inherits(&s.id))
         });
-        // Simulate a distinct run before issuing the receipt. The committed
-        // run receives its real ID at publication, never this placeholder.
-        run.start_context(scope, wf, "", None);
-        run.restore_prefix(&source, &plan)?;
-        run.check_context_dependencies(&source, &plan)?;
+        run.start_context(scope, wf, run_id, parents.map(|(_, parent)| parent));
+        run.restore_prefix(&source, plan)?;
+        run.check_context_dependencies(&source, plan)?;
         if let Some(index) = run.fork.as_ref().and_then(|f| f.item_index) {
             let stage = &plan.steps[checkpoint_id];
             let bad = || {
@@ -1276,8 +1534,7 @@ impl WorkflowService {
                 return Err(bad().into());
             };
             let prev = old
-                .as_ref()
-                .unwrap_or(&plan)
+                .unwrap_or(plan)
                 .steps
                 .get(checkpoint_id)
                 .and_then(|s| members(s).iter().find(|c| c.id == target))
@@ -1299,7 +1556,14 @@ impl WorkflowService {
             let mut inherited_frames = BTreeMap::new();
             for (i, rid) in prior.items.iter().enumerate() {
                 let Some(rid) = rid else { continue };
-                let child = source.batch.frames.get(rid).ok_or_else(bad)?;
+                let child = admission.frames.get(rid).ok_or_else(bad)?;
+                if admission.nested
+                    && i != index
+                    && child.status != Status::Succeeded
+                    && child.kinds.keys().any(|id| child.started_effect(id))
+                {
+                    return Err(sibling_conflict(target, checkpoint_id).into());
+                }
                 if i == index || child.status != Status::Succeeded {
                     continue;
                 }
@@ -1315,9 +1579,11 @@ impl WorkflowService {
                         bad()
                     );
                 }
-                let used = child.item_executors(wf);
+                let used = child.item_executors(&row.workflow_id);
                 ensure!(
-                    used.iter().all(|e| run.matches_executor(&*self.host, e)),
+                    used.iter().all(|e| parents
+                        .map_or(&run, |(root, _)| root)
+                        .matches_executor(&*self.host, e)),
                     bad()
                 );
                 self.authorize_result(child, None).await?;
@@ -1350,23 +1616,153 @@ impl WorkflowService {
                 .groups
                 .insert(target.into(), batch::Group::new(step, *concurrency, items));
         }
-        let mut preview = run.preview(&plan)?;
+        let mut preview = run.preview(plan, admission.registry)?;
         preview["workflowId"] = json!(wf);
-        if let Some(expected) = args.get("previewHash") {
-            ensure!(
-                expected == &preview["previewHash"],
-                Issue::new(
-                    "preview_changed",
-                    "previewHash",
-                    "Recalculate the preview before continuing."
-                )
+        Ok((run, preview))
+    }
+}
+
+// Every level is planned from the same immutable snapshot. Only the root
+// allocates launch grants, and publication remains one root compare-and-swap.
+struct Admission<'a> {
+    scope: &'a Scope,
+    row: &'a Record,
+    registry: &'a Plan,
+    frames: &'a BTreeMap<String, Run>,
+    nested: bool,
+    actions: &'a mut Vec<pioneer_crud::AgentCommitInput>,
+}
+fn sibling_conflict(step: &str, at: usize) -> Issue {
+    incompatible(
+        "checkpoint_incompatible",
+        "This replay could repeat a sibling action. Inspect the sibling and its outcome first.",
+        step,
+        at,
+    )
+}
+
+impl Run {
+    fn started_effect(&self, id: &str) -> bool {
+        self.bindings.contains_key(id)
+            || self.programs.contains(id)
+            || self.batch.groups.contains_key(id)
+            || (self.executions.contains_key(id)
+                && self.kinds.get(id).is_some_and(|kind| {
+                    matches!(
+                        kind.as_str(),
+                        "agent" | "code" | "tool" | "workflow" | "foreach" | "loop" | "classifier"
+                    )
+                }))
+    }
+}
+
+fn nested_mismatch() -> Issue {
+    Issue::new(
+        "checkpoint_incompatible",
+        "childRunId",
+        "Use an execution from this source tree and its pinned root revision.",
+    )
+}
+
+fn level_args(args: &Value, plan: &Plan, next: Option<&batch::Address>) -> Result<Value> {
+    let Some(at) = next else {
+        return Ok(args.clone());
+    };
+    let boundary = plan
+        .steps
+        .iter()
+        .position(|s| members(s).iter().any(|leaf| leaf.id == at.step_id))
+        .ok_or_else(nested_mismatch)?;
+    Ok(
+        json!({"revision":args["revision"],"checkpointId":boundary,"targetPath":at.step_id,"itemIndex":at.index}),
+    )
+}
+
+impl WorkflowService {
+    async fn connect_replay(
+        &self,
+        parent: &mut Run,
+        plan: &Plan,
+        at: &batch::Address,
+        admission: &Admission<'_>,
+        next: &str,
+    ) -> Result<()> {
+        let boundary = parent.outputs.len();
+        let stage = plan.steps.get(boundary).ok_or_else(nested_mismatch)?;
+        let step = members(stage)
+            .iter()
+            .find(|s| s.id == at.step_id)
+            .ok_or_else(nested_mismatch)?;
+        let id = &step.id;
+        parent.start_step(&stage.id);
+        parent.capture(stage, &*self.host);
+        parent.begin_invocation(step);
+        // Earlier iterations have already produced effects. Restore their
+        // state and provenance without opening a new dispatch for any of them.
+        if let Some(iteration) = at.iteration {
+            let mut earlier = admission
+                .frames
+                .values()
+                .filter_map(|r| {
+                    let a = r.batch.address.as_ref()?;
+                    let n = a.iteration?;
+                    (a.parent_run_id == at.parent_run_id && a.step_id == *id && n < iteration)
+                        .then_some((n, r))
+                })
+                .collect::<Vec<_>>();
+            earlier.sort_by_key(|(n, _)| *n);
+            ensure!(earlier.len() as u64 + 1 == iteration, nested_mismatch());
+            let mut feedback = Value::Null;
+            for (i, (n, child)) in earlier.into_iter().enumerate() {
+                ensure!(
+                    n == i as u64 + 1 && child.status == Status::Succeeded,
+                    nested_mismatch()
+                );
+                self.authorize_result(child, None).await?;
+                let child_plan = admission.registry.frame_plan(admission.row, child)?;
+                parent.data.record_child_reads(id, child, child_plan);
+                let used = child.item_executors(&admission.row.workflow_id);
+                parent
+                    .batch
+                    .executors
+                    .entry(id.clone())
+                    .or_default()
+                    .extend(used);
+                for key in child.kinds.keys() {
+                    parent
+                        .batch
+                        .dependencies
+                        .entry(id.clone())
+                        .or_default()
+                        .extend(child.result_bindings(key).cloned());
+                }
+                parent
+                    .data
+                    .save_changes(plan, step, child.data.changes.clone(), boundary)?;
+                feedback = child.outputs.last().cloned().ok_or_else(nested_mismatch)?;
+            }
+            parent.repetitions.insert(
+                id.clone(),
+                repeat::Progress::replay(step, iteration, feedback),
             );
         }
-        Ok(Prepared {
-            workflow: wf.clone(),
-            head_version: head.version,
-            run,
-            preview,
-        })
+        parent.start_step(id);
+        parent.capture(step, &*self.host);
+        if at.index.is_none() {
+            parent.open_group(step)?;
+        }
+        let group = parent
+            .batch
+            .groups
+            .get_mut(id)
+            .ok_or_else(nested_mismatch)?;
+        let slot = group
+            .items
+            .get_mut(at.index.unwrap_or(0))
+            .ok_or_else(nested_mismatch)?;
+        ensure!(slot.is_none(), nested_mismatch());
+        *slot = Some(next.to_owned());
+        parent.status = Status::Running;
+        Ok(())
     }
 }

@@ -178,6 +178,24 @@ impl Run {
             "stepPath":path,"skippedStepIds":path.and_then(|id|self.decisions.get(id)),"attemptNo":exec.map(|e|e.attempt_no),"stepStatus":exec.map(|e|e.status),
             "timestamp":now_ms(),"blockId":block,"stepError":exec.and_then(|e|e.error.as_deref()),"completedSteps":self.outputs.len(),"error":self.error,
             "taskAccepted":path.is_some_and(|id|self.bindings.contains_key(id))});
+        event["kind"] = json!(if sequence == 1 {
+            if self.fork.is_some() {
+                "forked"
+            } else {
+                "created"
+            }
+        } else if frame.is_some() {
+            "child"
+        } else if self.status.terminal() {
+            "finished"
+        } else if changed.is_some() {
+            "step"
+        } else {
+            "control"
+        });
+        if let Some(reason) = self.stop_reason() {
+            event["stopReason"] = json!(reason);
+        }
         if sequence == 1
             && let Some(trigger) = &self.trigger
         {
@@ -208,20 +226,40 @@ impl Run {
         event
     }
 
-    pub(super) async fn step_views(&self, host: &dyn Host, reader: &Origin) -> Vec<Value> {
-        let mut steps = Vec::with_capacity(self.ids.len());
-        let mut order = Vec::new();
-        for (i, id) in self.ids.iter().enumerate() {
-            order.push((i, id, None, None));
-            if let Some(branches) = self.blocks.get(id) {
-                for b in branches {
-                    for child in b.mapping.iter().chain(std::iter::once(&b.id)) {
-                        order.push((i, child, Some(id), Some(&b.id)));
-                    }
-                }
-            }
-        }
-        for (i, id, parent, branch) in order {
+    pub(super) async fn step_page(
+        &self,
+        host: &dyn Host,
+        reader: &Origin,
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<Value>, bool) {
+        // Finish the borrowed iterator before awaiting Task authorization.
+        // Only the requested page and its continuation flag cross the await.
+        let (page, more) = {
+            let mut order = self
+                .ids
+                .iter()
+                .enumerate()
+                .flat_map(|(i, id)| {
+                    let children = self
+                        .blocks
+                        .get(id)
+                        .into_iter()
+                        .flatten()
+                        .flat_map(move |b| {
+                            b.mapping
+                                .iter()
+                                .chain(std::iter::once(&b.id))
+                                .map(move |child| (i, child, Some(id), Some(&b.id)))
+                        });
+                    std::iter::once((i, id, None, None)).chain(children)
+                })
+                .skip(offset);
+            let page = order.by_ref().take(limit).collect::<Vec<_>>();
+            (page, order.next().is_some())
+        };
+        let mut steps = Vec::with_capacity(page.len());
+        for (i, id, parent, branch) in page {
             let done = if parent.is_some() {
                 self.success(id)
             } else {
@@ -300,6 +338,9 @@ impl Run {
             {
                 item["status"] = json!("skipped");
             }
+            if self.skipped(id) {
+                item["status"] = json!("skipped");
+            }
             if let Some(details) = self.diagnostics.get(id) {
                 item["diagnostic"] = details.clone();
             }
@@ -327,6 +368,6 @@ impl Run {
             }
             steps.push(item);
         }
-        steps
+        (steps, more)
     }
 }
