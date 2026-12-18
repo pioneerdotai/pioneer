@@ -111,11 +111,14 @@ impl<'a> ThreadDisplayStore<'a> {
             let latest =
                 turn_order::find_latest_turns_for_threads(self.connection, &thread_ids, false)
                     .await?;
-            // Only non-Conversation history markers need a Composer fallback.
+            // Image turns and non-Conversation markers do not select a text model.
             // Keep NULL from the newest Conversation; never seek a non-NULL value.
             let conversation_ids = latest
                 .iter()
-                .filter(|model| model.turn_kind != turn_kind_to_db(TurnKind::Conversation))
+                .filter(|model| {
+                    model.turn_kind != turn_kind_to_db(TurnKind::Conversation)
+                        || model.send_mode.as_deref() == Some("image")
+                })
                 .map(|model| model.thread_id.as_str())
                 .collect::<Vec<_>>();
             let mut conversations =
@@ -155,7 +158,9 @@ impl<'a> ThreadDisplayStore<'a> {
                     }
                     continue;
                 };
-                let conversation = if model.turn_kind == turn_kind_to_db(TurnKind::Conversation) {
+                let conversation = if model.turn_kind == turn_kind_to_db(TurnKind::Conversation)
+                    && model.send_mode.as_deref() != Some("image")
+                {
                     Some(model.clone())
                 } else {
                     conversations.remove(thread.id.as_str())
@@ -183,10 +188,12 @@ impl<'a> ThreadDisplayStore<'a> {
         // selections. In collaborative threads they are newer than the source
         // user Conversation turn and intentionally carry no reasoning effort.
         // Keep the newest turn as the status marker, but restore Composer
-        // metadata from the newest Conversation turn. A null value there is
+        // metadata from the newest non-Image Conversation turn. A null value there is
         // meaningful: it explicitly restores the provider default instead of
         // leaking an older non-default effort into the thread.
-        let conversation = if turn_model.turn_kind == turn_kind_to_db(TurnKind::Conversation) {
+        let conversation = if turn_model.turn_kind == turn_kind_to_db(TurnKind::Conversation)
+            && turn_model.send_mode.as_deref() != Some("image")
+        {
             Some(turn_model.clone())
         } else {
             turn_reads::find_latest_conversation_turn_for_thread(

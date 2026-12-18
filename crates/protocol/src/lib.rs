@@ -332,7 +332,7 @@ pub use patch_history::{
     TurnPatchStepsPageResponse,
 };
 pub use provider::{
-    NativeContextBudget, NativeSummaryContext, ObservedProviderUsageTotals,
+    ModelPurpose, NativeContextBudget, NativeSummaryContext, ObservedProviderUsageTotals,
     ProviderConfigureParams, ProviderConfigureResponse, ProviderContextTiers, ProviderDefinition,
     ProviderDeleteApiKeyParams, ProviderDeleteApiKeyResponse, ProviderListModelsParams,
     ProviderListModelsResponse, ProviderListParams, ProviderListResponse,
@@ -587,13 +587,13 @@ pub use turn::{
     validate_turn_execution_envelope, validate_turn_message_content,
 };
 pub use turn_permissions::{
-    compile_turn_permission_profile, composer_turn_permission_profile_snapshot,
-    default_turn_permission_profile_snapshot, inherited_turn_permission_profile_from_snapshot,
-    inherited_turn_permission_profile_snapshot, intersect_tool_permission_policies,
-    intersect_turn_permission_profiles, most_restrictive_permission_behavior,
-    most_restrictive_turn_permission_mode, permission_policy_for_mode,
-    system_turn_permission_profile_snapshot, task_permission_cap_for_mode,
-    task_permission_cap_from_snapshot, task_permission_cap_snapshot,
+    ask_turn_permission_profile, compile_turn_permission_profile,
+    composer_turn_permission_profile_snapshot, default_turn_permission_profile_snapshot,
+    inherited_turn_permission_profile_from_snapshot, inherited_turn_permission_profile_snapshot,
+    intersect_tool_permission_policies, intersect_turn_permission_profiles,
+    most_restrictive_permission_behavior, most_restrictive_turn_permission_mode,
+    permission_policy_for_mode, system_turn_permission_profile_snapshot,
+    task_permission_cap_for_mode, task_permission_cap_from_snapshot, task_permission_cap_snapshot,
 };
 pub use voice::{
     DecodedVoiceChunkFrame, VOICE_AUDIO_FORMAT_CONTRACT, VOICE_AUDIO_MAX_CHUNK_BYTES,

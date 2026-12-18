@@ -264,18 +264,25 @@ impl VercelAiGatewayProvider {
     ) -> Result<reqwest::Response> {
         let response = crate::http::non_stream_request(builder.bearer_auth(&self.key), self.policy)
             .send()
-            .await
-            .map_err(|error| {
-                let Some(transport) = error.downcast_ref::<reqwest::Error>() else {
-                    return error;
-                };
-                let mut facts = ProviderFailureClassification::new(
-                    pioneer_protocol::ProviderFailureClass::NetworkTransient,
-                );
-                facts.is_network_error = true;
-                facts.http_status = transport.status().map(|s| s.as_u16());
-                anyhow::Error::from(SafeFailure(facts))
-            })?;
+            .await;
+        Self::check_response(response, embedding).await
+    }
+
+    async fn check_response(
+        response: Result<reqwest::Response>,
+        embedding: bool,
+    ) -> Result<reqwest::Response> {
+        let response = response.map_err(|error| {
+            let Some(transport) = error.downcast_ref::<reqwest::Error>() else {
+                return error;
+            };
+            let mut facts = ProviderFailureClassification::new(
+                pioneer_protocol::ProviderFailureClass::NetworkTransient,
+            );
+            facts.is_network_error = true;
+            facts.http_status = transport.status().map(|s| s.as_u16());
+            anyhow::Error::from(SafeFailure(facts))
+        })?;
         if response.status().is_success() {
             return Ok(response);
         }
@@ -341,6 +348,16 @@ impl VercelAiGatewayProvider {
         value: &Value,
         embeddings: bool,
     ) -> Result<Vec<ProviderModelInfo>> {
+        self.apply_operation_snapshot(value, embeddings, false)
+            .await
+    }
+
+    async fn apply_operation_snapshot(
+        &self,
+        value: &Value,
+        embeddings: bool,
+        image: bool,
+    ) -> Result<Vec<ProviderModelInfo>> {
         let rows = value["data"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("Vercel model catalog is malformed"))?;
@@ -376,7 +393,9 @@ impl VercelAiGatewayProvider {
                 "pricingCapturedAt".into(),
                 json!(chrono::Utc::now().to_rfc3339()),
             );
-            let eligible = if embeddings {
+            let eligible = if image {
+                !http_ineligible(raw) && image_route(raw).is_some()
+            } else if embeddings {
                 crate::catalog::generator::vercel_embedding_eligible(raw)
             } else {
                 crate::catalog::generator::vercel_chat_eligible(raw)
@@ -385,7 +404,11 @@ impl VercelAiGatewayProvider {
                 let mut info = model_info(raw, &model);
                 // Eligibility was established by the existing operation-specific
                 // native discovery above, including the actual Responses route.
-                info.capabilities.chat = Some(!embeddings);
+                if image {
+                    crate::image_generation::ImageFacts::from_metadata(raw).apply(&mut info);
+                } else {
+                    info.capabilities.chat = Some(!embeddings);
+                }
                 if self.root == BASE_URL
                     && let Ok(catalog) = crate::catalog::model_catalog()
                 {
@@ -423,6 +446,30 @@ fn account_status(value: &Value) -> Option<&str> {
         .as_str()
         .or_else(|| value["request_context_availability"]["http"].as_str())
 }
+#[derive(Clone, Copy)]
+enum VercelImageRoute {
+    Language,
+    ImageV4,
+}
+
+// These are the two distinct request protocols exposed by the gateway.
+// Text output alone does not determine which transport a model accepts.
+fn image_route(raw: &Value) -> Option<VercelImageRoute> {
+    match raw["type"].as_str()? {
+        "language" if crate::image_generation::ImageFacts::from_metadata(raw).image_output() => {
+            Some(VercelImageRoute::Language)
+        }
+        "image"
+            if raw["supported_specifications"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|version| version == "v4")) =>
+        {
+            Some(VercelImageRoute::ImageV4)
+        }
+        _ => None,
+    }
+}
+
 fn http_ineligible(raw: &Value) -> bool {
     raw["model_eligibility"]["evaluated_runtime"] == "http"
         && raw["model_eligibility"]["status"] == "ineligible"
@@ -778,6 +825,147 @@ impl Provider for VercelAiGatewayProvider {
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {
         self.discover_models(false).await
     }
+    fn video_usage_profile(&self, _image_count: usize) -> crate::ProviderUsageProfile {
+        crate::ProviderUsageProfile {
+            api: "video_generation".into(),
+            api_version: None,
+            route: crate::usage::route(
+                self.root.strip_suffix("/v1").unwrap_or(&self.root),
+                "/v4/ai/video-model",
+            ),
+        }
+    }
+
+    fn supports_video_generation(&self) -> bool {
+        true
+    }
+
+    async fn list_video_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        let data = self.discovery().await?;
+        *self.account.write().await = account_status(&data).map(str::to_owned);
+        if account_status(&data) == Some("unavailable") {
+            return Ok(Vec::new());
+        }
+        let rows = data["data"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("Malformed Vercel video catalog"))?;
+        Ok(rows
+            .iter()
+            .filter(|raw| !http_ineligible(raw))
+            .filter_map(|raw| {
+                let (id, facts) = crate::video_generation::vercel_model(raw)?;
+                let mut model = crate::video_generation::model_info(raw, &id, NAME)?;
+                model.capabilities.input_modalities = Some(facts.input);
+                model.capabilities.output_modalities = Some(vec!["video".into()]);
+                model.capabilities.video_first_frame = Some(facts.first_frame);
+                model.capabilities.max_input_images = facts.max_input_images;
+                model.capabilities.min_input_images = facts.min_input_images;
+                Some(model)
+            })
+            .collect())
+    }
+
+    async fn generate_video(
+        &self,
+        request: crate::VideoGenerationRequest,
+    ) -> Result<crate::video_generation::Job> {
+        self.validate_admission(&request.model.id).await?;
+        let mut body = json!({"prompt":request.prompt,"n":1});
+        let files: Vec<_> = request
+            .images
+            .iter()
+            .map(|image| json!({"type":"file","mediaType":image.mime,"data":image.data}))
+            .collect();
+        if files.len() == 1 && request.model.capabilities.video_first_frame == Some(true) {
+            body["image"] = files.into_iter().next().unwrap();
+        } else if !files.is_empty() {
+            body["inputReferences"] = Value::Array(files);
+        }
+        let base = self.root.strip_suffix("/v1").unwrap_or(&self.root);
+        let submit = self
+            .client
+            .post(format!("{base}/v4/ai/video-model"))
+            .header("ai-model-id", request.model.id.as_str())
+            .header("ai-gateway-protocol-version", "0.0.1")
+            .header("ai-gateway-auth-method", "api-key")
+            .header("ai-video-model-specification-version", "4")
+            .header("accept", "text/event-stream")
+            .json(&body);
+        let response =
+            crate::http::send_stream_request(submit.bearer_auth(&self.key), self.policy).await;
+        let stream = Self::check_response(response, false).await?;
+        crate::video_generation::video_stream(stream, NAME, self.policy)
+            .await
+            .map_err(safe_decode)
+    }
+
+    async fn list_image_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        let value = self.discovery().await?;
+        self.apply_operation_snapshot(&value, false, true).await
+    }
+
+    fn supports_image_generation(&self) -> bool {
+        true
+    }
+
+    async fn generate_image(
+        &self,
+        request: crate::ImageGenerationRequest,
+    ) -> Result<crate::GenerationResult<crate::ImageGenerationResponse>> {
+        let model = &request.model;
+        let prompt = request.prompt.as_str();
+        self.validate_admission(&model.id).await?;
+        let route = self
+            .models
+            .read()
+            .expect("Vercel model snapshot")
+            .entries
+            .get(&model.id)
+            .and_then(|entry| entry.metadata.get("sourceMetadata"))
+            .and_then(image_route)
+            .ok_or_else(|| anyhow::anyhow!("Missing Vercel image protocol"))?;
+        let request = match route {
+            VercelImageRoute::Language => {
+                let content = if request.images.is_empty() {
+                    json!(prompt)
+                } else {
+                    let mut parts = request.reference_parts();
+                    if !prompt.is_empty() {
+                        parts.insert(0, json!({"type":"text","text":prompt}));
+                    }
+                    Value::Array(parts)
+                };
+                self.client
+                    .post(format!("{}/chat/completions", self.root))
+                    .json(&json!({
+                        "model":model.id, "messages":[{"role":"user","content":content}],
+                        "modalities":["text","image"], "stream":false
+                    }))
+            }
+            VercelImageRoute::ImageV4 => {
+                let mut body = json!({"n":1});
+                if !prompt.is_empty() {
+                    body["prompt"] = json!(prompt);
+                }
+                if !request.images.is_empty() {
+                    body["files"] = Value::Array(request.images.iter().map(|image|
+                        json!({"type":"file","mediaType":image.mime,"data":image.data})).collect());
+                }
+                let base = self.root.strip_suffix("/v1").unwrap_or(&self.root);
+                self.client
+                    .post(format!("{base}/v4/ai/image-model"))
+                    .header("ai-model-id", model.id.as_str())
+                    .header("ai-gateway-protocol-version", "0.0.1")
+                    .header("ai-gateway-auth-method", "api-key")
+                    .header("ai-image-model-specification-version", "4")
+                    .json(&body)
+            }
+        };
+        crate::image_generation::read(self.send(request).await?, NAME)
+            .await
+            .map_err(safe_decode)
+    }
+
     async fn list_embedding_models(&self) -> Result<Vec<ProviderModelInfo>> {
         self.discover_models(true).await
     }
@@ -896,6 +1084,25 @@ impl Provider for VercelAiGatewayProvider {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn image_protocol_comes_from_the_native_model_type_and_version() {
+        assert!(matches!(
+            image_route(&json!({"type":"image","supported_specifications":["v3","v4"]})),
+            Some(VercelImageRoute::ImageV4)
+        ));
+        assert!(matches!(
+            image_route(&json!({"type":"language","modalities":{"output":["image","text"]}})),
+            Some(VercelImageRoute::Language)
+        ));
+        assert!(
+            image_route(
+                &json!({"type":"language","modalities":{"input":["image"],"output":["text"]}})
+            )
+            .is_none()
+        );
+        assert!(image_route(&json!({"type":"image","supported_specifications":["v2"]})).is_none());
+    }
+
     #[tokio::test]
     async fn raw_control_lists_reach_ui_preparation_and_both_responses_wires() {
         use crate::attachments::{admission::AdmissionState, regression::scoped};

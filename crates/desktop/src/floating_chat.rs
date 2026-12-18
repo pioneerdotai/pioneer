@@ -185,6 +185,7 @@ struct FloatingChat {
     footer_start: Entity<FloatingChatFooterStart>,
     thread: Option<(String, Entity<ThreadView>)>,
     thread_events: Option<Subscription>,
+    file_viewer: Option<crate::file_viewer::FileViewer>,
     thread_binding: Option<ClientBindingRegistration>,
     selection: Option<tokio::sync::watch::Receiver<bool>>,
     selection_watch: Option<Task<()>>,
@@ -275,6 +276,7 @@ impl FloatingChat {
             document: None,
             thread: None,
             thread_events: None,
+            file_viewer: None,
             thread_binding: None,
             selection: None,
             selection_watch: None,
@@ -322,6 +324,7 @@ impl FloatingChat {
         {
             return Err("host.floating_thread_unavailable");
         }
+        self.close_file_viewer(window, cx);
         self.set_app_context(Some(PendingAppContext::new(source)), window, cx);
         let sidebar_open = window.has_active_sheet(cx);
         if let Some((_, thread)) = &self.thread {
@@ -656,9 +659,27 @@ impl FloatingChat {
         thread.update(cx, |view, cx| {
             view.set_window_active(window.is_window_active(), cx)
         });
-        self.thread_events =
-            Some(
-                cx.subscribe_in(&thread, window, |view, _, event, window, cx| match event {
+        self.thread_events = Some(cx.subscribe_in(
+            &thread,
+            window,
+            |view, thread, event, window, cx| {
+                match event {
+                    ThreadNavigationEvent::OpenFileViewer(content, controls) => {
+                        if view.file_viewer.is_none() && thread.read(cx).is_visible() {
+                            view.file_viewer = Some(crate::file_viewer::FileViewer::new(
+                                content.clone(),
+                                controls.clone(),
+                                Self::close_file_viewer,
+                                window,
+                                cx,
+                            ));
+                            thread.update(cx, |thread, cx| {
+                                thread.set_file_viewer_open(true, window, cx)
+                            });
+                            cx.notify();
+                        }
+                    }
+                    ThreadNavigationEvent::CloseFileViewer => view.close_file_viewer(window, cx),
                     ThreadNavigationEvent::OpenTaskThread {
                         parent_thread_id,
                         child_thread_id,
@@ -687,8 +708,9 @@ impl FloatingChat {
                     }
                     ThreadNavigationEvent::CloseTaskThread => view.back(window, cx),
                     ThreadNavigationEvent::OpenMcpServer { .. } => {}
-                }),
-            );
+                }
+            },
+        ));
         self.thread_binding = Some(self.registrar.register(
             ClientScope::Thread {
                 thread_id: id.clone(),
@@ -744,7 +766,20 @@ impl FloatingChat {
         cx.notify();
     }
 
+    fn close_file_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(viewer) = self.file_viewer.take() {
+            if let Some((_, thread)) = &self.thread {
+                thread.update(cx, |thread, cx| {
+                    thread.set_file_viewer_open(false, window, cx)
+                });
+            }
+            viewer.restore_focus(window, cx);
+            cx.notify();
+        }
+    }
+
     fn clear_selection(&mut self, window: &mut Window, cx: &mut App) {
+        self.file_viewer.take();
         self.thread_events.take();
         self.thread_binding.take();
         self.selection_watch.take();
@@ -827,23 +862,19 @@ impl Render for FloatingChat {
                     }
                 },
             ))
-            .children(self.update_fallback.clone())
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .children(
-                        self.thread
-                            .as_ref()
-                            .map(|(_, thread)| thread.clone().into_any_element()),
-                    )
-                    .children(
-                        self.document
-                            .clone()
-                            .map(|editor| editor.into_any_element()),
-                    ),
+            .children(
+                self.update_fallback
+                    .clone()
+                    .filter(|_| self.file_viewer.is_none()),
             )
+            .child(div().flex_1().min_h_0().w_full().map(|body| {
+                if let Some(viewer) = &self.file_viewer {
+                    body.child(viewer.render(cx))
+                } else {
+                    body.children(self.thread.as_ref().map(|(_, thread)| thread.clone()))
+                        .children(self.document.clone())
+                }
+            }))
             .when(self.thread.is_none(), |view| {
                 view.child(
                     crate::desktop_chrome::bottom_bar_frame(cx)

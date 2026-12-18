@@ -284,12 +284,14 @@ fn thread_footer_shares_the_existing_bottom_bar_allocation_and_receives_pointer_
     assert_eq!(clicks.get(), 1);
 }
 
-#[gpui_kit::test]
-fn replacing_thread_or_route_hides_the_previous_root_even_if_a_frame_retains_it(
+fn parent_and_child_window(
     cx: &mut TestAppContext,
+) -> (
+    std::sync::Arc<pioneer_client::core::ClientCore>,
+    gpui_kit::Entity<super::DesktopShellView>,
+    &mut gpui_kit::VisualTestContext,
 ) {
     use super::DesktopShellView;
-    use pioneer_client::navigation::{NavigationIntent, SemanticDestination, SettingsRoute};
     cx.update(gpui_kit::init);
     cx.update(crate::client_runtime::DesktopRuntimeCoordinator::install_for_test);
     let core = cx.update(|cx| {
@@ -315,6 +317,80 @@ fn replacing_thread_or_route_hides_the_previous_root_even_if_a_frame_retains_it(
     let shell = root.read_with(cx, |root, _| {
         root.view().clone().downcast::<DesktopShellView>().unwrap()
     });
+    (core, shell, cx)
+}
+
+#[gpui_kit::test]
+fn viewer_replaces_the_body_and_restores_the_same_thread_and_focus(cx: &mut TestAppContext) {
+    use pioneer_desktop_thread::ThreadNavigationEvent;
+    let (core, shell, cx) = parent_and_child_window(cx);
+    let thread = shell.read_with(cx, |shell, _| shell.thread.as_ref().unwrap().1.clone());
+    let focus = shell.read_with(cx, |shell, _| shell.action_region.clone());
+    let open = |cx: &mut gpui_kit::VisualTestContext| {
+        let controls = cx.new(|_| pioneer_desktop_thread::FileViewerControls::default());
+        cx.update(|window, cx| {
+            focus.focus(window, cx);
+            let content = cx.new(|cx| FocusOwner {
+                focus: cx.focus_handle(),
+            });
+            thread.update(cx, |_, cx| {
+                cx.emit(ThreadNavigationEvent::OpenFileViewer(
+                    content.into(),
+                    controls.clone(),
+                ))
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+        let viewer = cx.debug_bounds("file-viewer").unwrap();
+        let button = cx.debug_bounds("file-viewer-close").unwrap();
+        assert!(button.center().x > viewer.center().x && button.center().y < viewer.center().y);
+        assert!(cx.debug_bounds("bottom-bar-open-providers").is_none());
+        (button.center(), controls)
+    };
+    for escape in [false, true] {
+        let (button, _) = open(cx);
+        if escape {
+            cx.simulate_keystrokes("escape");
+        } else {
+            cx.simulate_click(button, Default::default());
+        }
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("file-viewer").is_none());
+        cx.update(|window, cx| assert_eq!(window.focused(cx), Some(focus.clone())));
+        assert!(shell.read_with(cx, |shell, _| shell.thread.as_ref().unwrap().1 == thread));
+    }
+    // The shell owns the button until the player is ready and takes it back
+    // if that surface fails. A released viewer cannot close the next one.
+    let (_, controls) = open(cx);
+    for embedded in [true, false, true] {
+        controls.update(cx, |state, cx| {
+            assert!(!state.close_label.is_empty());
+            state.embedded_close = embedded;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("file-viewer-close").is_none(), embedded);
+    }
+    controls.update(cx, |_, cx| cx.emit(pioneer_desktop_thread::CloseFileViewer));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("file-viewer").is_none());
+    cx.update(|window, cx| assert_eq!(window.focused(cx), Some(focus.clone())));
+    open(cx);
+    controls.update(cx, |_, cx| cx.emit(pioneer_desktop_thread::CloseFileViewer));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("file-viewer").is_some());
+    core.activate_thread(Some("child"), Some("workspace"));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("file-viewer").is_none());
+}
+
+#[gpui_kit::test]
+fn replacing_thread_or_route_hides_the_previous_root_even_if_a_frame_retains_it(
+    cx: &mut TestAppContext,
+) {
+    use pioneer_client::navigation::{NavigationIntent, SemanticDestination, SettingsRoute};
+    let (core, shell, cx) = parent_and_child_window(cx);
     let mut retained = Vec::new();
     for id in [Some("child"), Some("parent"), None] {
         let previous = shell.read_with(cx, |shell, _| shell.thread.as_ref().unwrap().1.clone());

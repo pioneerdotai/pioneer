@@ -4859,6 +4859,54 @@ pub(super) async fn stream_provider_response(
     result
 }
 
+/// Non-chat calls share the durable attempt journal without fabricating a
+/// ChatRequest, a token manifest, or a provider-history round.
+pub(crate) async fn observe_operation<T>(
+    provider: &dyn Provider,
+    model: &str,
+    profile: pioneer_provider::ProviderUsageProfile,
+    owner: &crate::TurnOutputKey,
+    events: &AgentEventHub,
+    call: impl std::future::Future<Output = anyhow::Result<T>>,
+    usage: fn(&T) -> Option<&TokenUsage>,
+) -> anyhow::Result<T> {
+    let (workspace, thread, turn) = (&owner.workspace_id, &owner.thread_id, &owner.turn_id);
+    let mut observation = ProviderAttemptObservation::new(provider, model);
+    observation.api = profile.api.clone();
+    observation.route = profile.route.clone();
+    observation.logical_request_id = Some(owner.item_id.clone());
+    observation.owner = Some((workspace.clone(), thread.clone(), turn.clone()));
+    let context = pioneer_provider::usage::UsageContext::prepare_profile(provider, model, profile);
+    *observation.usage.lock().expect("usage observation") = context.initial_usage();
+    observation.context = Some(context);
+    observation
+        .publish(events, workspace, thread, turn, None)
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not register provider operation"))?;
+    pioneer_observability::turn_startup::dispatched(turn);
+    let result = observation
+        .context
+        .as_ref()
+        .expect("prepared operation")
+        .scope_with_observations(call, |fact| {
+            observation.publish_phase(events, workspace, thread, turn, fact)
+        })
+        .await?;
+    match &result {
+        Ok(response) => {
+            if let Some(usage) = usage(response) {
+                observation.observe(usage);
+            }
+        }
+        Err(error) => observation.observe_error(error),
+    }
+    observation
+        .publish(events, workspace, thread, turn, Some(result.is_ok()))
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not settle provider operation"))?;
+    result
+}
+
 pub(super) async fn non_stream_provider_response(
     provider: &Arc<dyn Provider>,
     request: ChatRequest,

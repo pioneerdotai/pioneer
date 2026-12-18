@@ -10,6 +10,7 @@ use crate::{
     cli_runtime::approvals::{CLIRuntimePendingRequestEntry, PendingRequest},
     conversation::{ConversationViewState, ItemView},
 };
+use pioneer_protocol::TurnWorkState;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -57,6 +58,10 @@ pub struct TimelineRowSnapshot {
     content_revision: u64,
     metadata_revision: u64,
     value: TimelineRenderRow,
+    // Live turn metadata can arrive before the corresponding user message.
+    #[serde(skip)]
+    #[cfg_attr(any(feature = "schema", test), schemars(skip))]
+    running_media: Option<pioneer_protocol::ThreadMode>,
     item: Option<ItemView>,
     content: Option<super::item_presentation::TimelineItemPresentation>,
     turn_id: Option<String>,
@@ -75,6 +80,12 @@ impl TimelineRowSnapshot {
     }
     pub fn content_revision(&self) -> u64 {
         self.content_revision
+    }
+    pub fn is_running_media(&self) -> bool {
+        self.running_media.is_some()
+    }
+    pub fn is_running_speech(&self) -> bool {
+        self.running_media == Some(pioneer_protocol::ThreadMode::Speech)
     }
     pub fn value(&self) -> &TimelineRenderRow {
         &self.value
@@ -111,6 +122,8 @@ pub struct TimelineSnapshot {
     page: super::semantic::TimelineLoadedRange,
     has_loaded_page: bool,
     status: super::semantic::TimelineRequestStatus,
+    #[serde(skip)]
+    task_run_thread: bool,
     // Existing native rendering uses these immutable typed lookup tables.
     #[serde(skip)]
     projection: Arc<ConversationViewState>,
@@ -181,6 +194,9 @@ impl TimelineSnapshot {
     }
     pub fn thread_id(&self) -> &str {
         &self.thread_id
+    }
+    pub fn is_task_run_thread(&self) -> bool {
+        self.task_run_thread
     }
     pub fn generation(&self) -> u64 {
         self.generation
@@ -267,11 +283,58 @@ pub(crate) fn project(
             projection.upsert_turn_snapshot_metadata(turn);
         }
     }
-    let semantic_rows = super::semantic::flatten_semantic_timeline(&source.semantic(), id)
+    let semantic = source.semantic();
+    // Use the input of this exact turn, even if the composer has since changed.
+    // A replayed page may contain only the input and work, without a live turn.
+    let turn_mode = |turn_id: &str| {
+        semantic
+            .thread(id)
+            .and_then(|thread| thread.live_turn_mode(turn_id))
+            .or_else(|| {
+                coordinator
+                    .thread()?
+                    .turns
+                    .iter()
+                    .rev()
+                    .find(|turn| turn.id == turn_id)
+                    .map(|turn| turn.mode)
+            })
+            .or_else(|| {
+                semantic
+                    .thread(id)?
+                    .top_level
+                    .ordered_blocks()
+                    .find_map(|block| match &block.kind {
+                        pioneer_protocol::TimelineBlockKind::UserMessage { mode, .. }
+                            if block.turn_id.as_deref().unwrap_or(&block.block_id) == turn_id =>
+                        {
+                            Some(*mode)
+                        }
+                        _ => None,
+                    })
+            })
+    };
+    let mut semantic_rows = super::semantic::flatten_semantic_timeline(&semantic, id)
         .unwrap_or_else(|| SemanticTimelineRows {
             thread_id: id.to_owned(),
             ..Default::default()
         });
+    // Media execution starts its output message before the provider returns.
+    // Work already represents the pending turn. Publish the answer row only
+    // once it has content, leaving the original event in the semantic cache.
+    semantic_rows.rows.retain(|row| {
+        let SemanticTimelineRowKind::AssistantMessage { block } = &row.kind else {
+            return true;
+        };
+        !matches!(&block.kind,
+            pioneer_protocol::TimelineBlockKind::AssistantMessage {
+                status: pioneer_protocol::TurnWorkItemStatus::Running,
+                text, outputs, html_publications, markdown, ..
+            } if text.is_empty() && outputs.is_empty() && html_publications.is_empty()
+                && markdown.as_ref().is_none_or(|document| document.blocks.is_empty())
+                && block.turn_id.as_deref().and_then(&turn_mode).is_some_and(|mode| mode.is_media())
+        )
+    });
     let model = render_semantic_timeline_rows(&semantic_rows.rows, projection);
     let mut projection = model.projection;
     projection.revision = revision;
@@ -459,7 +522,28 @@ pub(crate) fn project(
                         ));
                 }
             }
+            // The first assistant item can collapse the work group while the
+            // provider is still generating media. Trust the work state in both rows.
+            let work_state = match &value {
+                TimelineRenderRow::Timeline(TimelineRow {
+                    kind: TimelineRowKind::RunningTurn(turn),
+                    ..
+                }) => turn.state,
+                TimelineRenderRow::Timeline(TimelineRow {
+                    kind: TimelineRowKind::TurnWorkToggle(group),
+                    ..
+                }) => group.state,
+                _ => None,
+            };
+            let running_media = turn_id.as_deref().and_then(&turn_mode).filter(|mode| {
+                mode.is_media()
+                    && matches!(
+                        work_state,
+                        Some(TurnWorkState::Starting | TurnWorkState::Running)
+                    )
+            });
             let mut row = TimelineRowSnapshot {
+                running_media,
                 content,
                 turn_id,
                 anchor_item_id,
@@ -481,6 +565,7 @@ pub(crate) fn project(
                         + u64::from(
                             old.item != row.item
                                 || old.content != row.content
+                                || old.running_media != row.running_media
                                 || !same_row_body(&old.value, &row.value),
                         );
                     row.metadata_revision = old.metadata_revision
@@ -525,7 +610,6 @@ pub(crate) fn project(
         order: (order != old_order).then_some(order),
     };
     let groups = project_timeline_groups(&render_rows, &projection, source.current_principal_id());
-    let semantic = source.semantic();
     let top_level = semantic.thread(id).map(|thread| &thread.top_level);
     let page = top_level
         .map(|cache| cache.loaded_range.clone())
@@ -561,6 +645,9 @@ pub(crate) fn project(
     }
     (
         Arc::new(TimelineSnapshot {
+            task_run_thread: coordinator.thread().is_some_and(|thread| {
+                thread.origin_kind == pioneer_protocol::ThreadOriginKind::TaskRun
+            }),
             has_loaded_page: top_level.is_some_and(|cache| cache.has_loaded_page),
             groups: Arc::new(groups),
             page,

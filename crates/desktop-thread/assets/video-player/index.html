@@ -1,0 +1,42 @@
+<!doctype html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+    html, body, video { width: 100%; height: 100%; margin: 0; overflow: hidden; background: var(--background); }
+    media-i18n, video-player { display: contents; }
+    video-skin {
+        display: block; width: 100%; height: 100%;
+        --media-controls-before-start: visible;
+        --media-object-fit: contain;
+        --media-border-radius: 0px;
+    }
+    video { display: block; object-fit: contain; }
+    #close {
+        position: absolute; top: 16px; right: 16px; z-index: 1;
+        display: grid; place-items: center; width: 32px; height: 32px;
+        padding: 0; border: 0; border-radius: 50%; cursor: pointer;
+        color: var(--background); background: var(--foreground);
+        box-shadow: 0 4px 6px -1px #0002, 0 2px 4px -2px #0002;
+    }
+    #close:hover { opacity: .9; }
+    #close:focus-visible { outline: 2px solid var(--foreground); outline-offset: 2px; }
+</style>
+<script defer src="/video.js"></script>
+</head>
+<body>
+<media-i18n>
+    <video-player>
+        <video-skin>
+            <video src="/clip" playsinline autoplay></video>
+        </video-skin>
+    </video-player>
+</media-i18n>
+<button type="button" id="close">
+    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none"
+         stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <path d="M18 6 6 18M6 6l12 12"/>
+    </svg>
+</button>
+</body>
+</html>

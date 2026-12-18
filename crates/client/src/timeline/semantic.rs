@@ -509,6 +509,10 @@ pub struct ThreadSemanticTimelineState {
     #[serde(skip)]
     #[cfg_attr(any(feature = "schema", test), schemars(skip))]
     task_run_contexts: HashMap<TurnId, Turn>,
+    // A foreground turn can start in a child thread before its input is loaded.
+    #[serde(skip)]
+    #[cfg_attr(any(feature = "schema", test), schemars(skip))]
+    live_media_modes: HashMap<TurnId, ThreadMode>,
     #[serde(skip)]
     #[cfg_attr(any(feature = "schema", test), schemars(skip))]
     admission_turn_ids: HashSet<TurnId>,
@@ -529,6 +533,13 @@ impl ThreadSemanticTimelineState {
             thread_id: thread_id.into(),
             ..Self::default()
         }
+    }
+
+    pub(super) fn live_turn_mode(&self, turn_id: &str) -> Option<ThreadMode> {
+        self.task_run_contexts
+            .get(turn_id)
+            .map(|turn| turn.mode)
+            .or_else(|| self.live_media_modes.get(turn_id).copied())
     }
 
     pub fn work_range(&self, turn_id: &str) -> Option<&TurnWorkRangeCache> {
@@ -1331,8 +1342,13 @@ pub fn apply_conversation_event_to_semantic_timeline(
             let thread = state.thread_mut(thread_id.clone());
             if turn.work_owner == pioneer_protocol::TurnWorkOwner::DetachedTask {
                 project_admission_turn(thread, workspace_id, turn, now_unix_ms)
-            } else {
+            } else if turn.turn_kind == TurnKind::TaskRun {
                 retain_task_run_context(thread, workspace_id, turn)
+            } else if turn.mode.is_media() && matches!(event, ConversationEvent::TurnStarted { .. })
+            {
+                thread.live_media_modes.insert(turn.id.clone(), turn.mode) != Some(turn.mode)
+            } else {
+                thread.live_media_modes.remove(&turn.id).is_some()
             }
         }
         _ => false,
@@ -1628,7 +1644,7 @@ fn apply_local_turn_start_requested_to_semantic_timeline(
         thread_id,
         turn_id,
         None,
-        mode,
+        Some(mode),
         user_text.to_owned(),
         attachments.to_vec(),
         now_unix_ms,
@@ -1657,6 +1673,9 @@ pub(crate) fn apply_thread_context_to_semantic_timeline(
 ) {
     let thread = state.thread_mut(snapshot.id.clone());
     for turn in &snapshot.turns {
+        if turn.status != TurnStatus::InProgress {
+            thread.live_media_modes.remove(&turn.id);
+        }
         if snapshot
             .origin_kind
             .composer_execution_mode()
@@ -1999,7 +2018,7 @@ fn apply_item_started_to_semantic_timeline(
                 thread_id,
                 turn_id,
                 Some(id.clone()),
-                ThreadMode::Agent,
+                None,
                 text.clone(),
                 attachments.clone(),
                 now_unix_ms,
@@ -2193,7 +2212,7 @@ fn apply_item_completed_to_semantic_timeline(
                     thread_id,
                     turn_id,
                     Some(id.clone()),
-                    ThreadMode::Agent,
+                    None,
                     text.clone(),
                     attachments.clone(),
                     now_unix_ms,
@@ -2792,6 +2811,9 @@ pub fn apply_turn_work_state_changed(
     {
         *block_work = work.clone();
         changed = true;
+    }
+    if is_terminal_turn_work_state(work.state) {
+        changed |= thread.live_media_modes.remove(&turn_id).is_some();
     }
 
     changed
@@ -3393,21 +3415,29 @@ fn upsert_user_message_block(
     thread_id: &str,
     turn_id: &str,
     item_id: Option<String>,
-    mode: ThreadMode,
+    mode: Option<ThreadMode>,
     text: String,
     attachments: Vec<UserMessageAttachment>,
     now_unix_ms: i64,
 ) {
     let block_id = user_block_id(turn_id);
     let existing = thread.top_level.blocks_by_id.get(block_id.as_str());
-    let (author, route) = existing
+    let (author, route, previous_mode) = existing
         .and_then(|block| match &block.kind {
-            TimelineBlockKind::UserMessage { author, route, .. } => {
-                Some((author.clone(), route.clone()))
-            }
+            TimelineBlockKind::UserMessage {
+                author,
+                route,
+                mode,
+                ..
+            } => Some((author.clone(), route.clone(), Some(*mode))),
             _ => None,
         })
         .unwrap_or_default();
+    // Item notifications carry the text and attachments but omit the turn mode.
+    let mode = mode
+        .or_else(|| thread.live_turn_mode(turn_id))
+        .or(previous_mode)
+        .unwrap_or(ThreadMode::Agent);
     let block = TimelineBlock {
         workspace_id: workspace_id.to_owned(),
         thread_id: thread_id.to_owned(),
@@ -3484,6 +3514,12 @@ fn upsert_assistant_message_block(
             .or(Some(now_unix_ms)),
         updated_at_unix_ms: Some(now_unix_ms),
         kind: TimelineBlockKind::AssistantMessage {
+            outputs: existing
+                .and_then(|block| match &block.kind {
+                    TimelineBlockKind::AssistantMessage { outputs, .. } => Some(outputs.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
             html_publications: existing
                 .and_then(|block| match &block.kind {
                     TimelineBlockKind::AssistantMessage {
@@ -6424,6 +6460,72 @@ mod tests {
     }
 
     #[test]
+    fn user_item_events_keep_the_media_mode_before_and_after_turn_start() {
+        let mut state = SemanticTimelineState::default();
+        let mut turn = Turn {
+            turn_kind: TurnKind::Conversation,
+            origin: TurnOrigin::User,
+            mode: ThreadMode::Video,
+            ..detached_task_turn("video")
+        };
+        let item = TurnItem::UserMessage {
+            id: "prompt".into(),
+            text: "pan left".into(),
+            attachments: vec![],
+        };
+        let events = [
+            ConversationEvent::LocalTurnStartRequested {
+                thread_id: "child".into(),
+                turn_id: turn.id.clone(),
+                pending_request_id: "pending".into(),
+                mode: turn.mode,
+                user_text: "pan left".into(),
+                attachments: vec![],
+            },
+            ConversationEvent::ItemStarted {
+                thread_id: "child".into(),
+                turn_id: turn.id.clone(),
+                item: item.clone(),
+            },
+            ConversationEvent::TurnStarted {
+                thread_id: "child".into(),
+                turn: turn.clone(),
+            },
+            ConversationEvent::ItemCompleted {
+                thread_id: "child".into(),
+                turn_id: turn.id.clone(),
+                item,
+            },
+        ];
+        for event in events {
+            apply_conversation_event_to_semantic_timeline(&mut state, "workspace", &event, 10);
+            let thread = state.thread("child").unwrap();
+            assert!(matches!(
+                &thread.top_level.block("turn:video:user").unwrap().kind,
+                TimelineBlockKind::UserMessage {
+                    mode: ThreadMode::Video,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(
+            state.thread("child").unwrap().live_turn_mode("video"),
+            Some(ThreadMode::Video)
+        );
+        turn.status = TurnStatus::Completed;
+        apply_conversation_event_to_semantic_timeline(
+            &mut state,
+            "workspace",
+            &ConversationEvent::TurnCompleted {
+                thread_id: "child".into(),
+                turn,
+            },
+            20,
+        );
+        assert_eq!(state.thread("child").unwrap().live_turn_mode("video"), None);
+    }
+
+    #[test]
     fn durable_pack_snapshot_replaces_optimistic_user_block_without_live_lookup() {
         let mut state = SemanticTimelineState::default();
         let pack_id = pioneer_protocol::SkillPackId::new("P".repeat(21)).expect("pack id");
@@ -7990,6 +8092,7 @@ mod tests {
             started_at_unix_ms: Some(3),
             updated_at_unix_ms: Some(3),
             kind: TimelineBlockKind::AssistantMessage {
+                outputs: Vec::new(),
                 html_publications: Vec::new(),
                 item_id: format!("item_{block_id}"),
                 text: "final **markdown**".to_owned(),

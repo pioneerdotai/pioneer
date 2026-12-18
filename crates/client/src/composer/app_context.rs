@@ -182,7 +182,7 @@ impl AppContextSend {
         );
         let attachment = self.attachment.as_ref();
         let app_id = &attachment.app_id;
-        if mode != ThreadMode::Message
+        if mode == ThreadMode::Agent
             && !prepared.capabilities.iter().any(|capability| {
                 matches!(&capability.kind, TurnCapabilityKind::App { app_id: selected, .. } if selected == app_id)
             })
@@ -304,7 +304,7 @@ mod tests {
                 prepared.input.as_slice(),
                 [UserInput::Text { text, .. }, UserInput::AppContext { .. }] if text == "Edit A1"
             ));
-            if mode == ThreadMode::Message {
+            if mode != ThreadMode::Agent {
                 assert!(prepared.capabilities.is_empty());
             } else {
                 assert_eq!(

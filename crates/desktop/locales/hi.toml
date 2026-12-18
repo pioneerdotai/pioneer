@@ -164,6 +164,9 @@ ready_title = "अपडेट के लिए रीस्टार्ट क�
 downloading = "अपडेट डाउनलोड हो रहा है..."
 apply_failed = "अपडेटर शुरू नहीं हो सका: %{error}"
 
+[file_viewer]
+close = "बंद करें"
+
 [artifacts]
 created = "बनाया गया"
 empty = "इस थ्रेड में कोई आर्टिफैक्ट नहीं है"

@@ -466,6 +466,21 @@ impl ChatCompletionsApiCompatibleProvider {
         }
     }
 
+    fn uses_stock_endpoint(&self) -> bool {
+        crate::provider_definition(&self.name)
+            .and_then(|d| d.default_base_url)
+            .is_some_and(|url| Self::models_url_for_base(url) == self.models_url())
+    }
+
+    fn image_path(&self, count: usize) -> &'static str {
+        match (self.uses_stock_endpoint(), self.name.as_str(), count) {
+            (_, _, 0) | (true, "together", _) => "/images/generations",
+            (true, "venice", 1) => "/image/edit",
+            (true, "venice", _) => "/image/multi-edit",
+            _ => "/images/edits",
+        }
+    }
+
     /// Resolve the models endpoint URL.
     fn models_url(&self) -> String {
         Self::models_url_for_base(&self.base_url)
@@ -1912,6 +1927,233 @@ impl crate::traits::Provider for ChatCompletionsApiCompatibleProvider {
             self.native_details_authority(),
             header_usage,
         ))
+    }
+
+    fn video_usage_profile(&self, _image_count: usize) -> crate::ProviderUsageProfile {
+        crate::ProviderUsageProfile {
+            api: "video_generation".into(),
+            api_version: None,
+            route: crate::usage::route(
+                self.models_url().trim_end_matches("/models"),
+                "/videos/generations",
+            ),
+        }
+    }
+
+    fn supports_video_generation(&self) -> bool {
+        self.name == "xai" && self.uses_stock_endpoint()
+    }
+
+    async fn list_video_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        if !self.supports_video_generation() {
+            return Ok(Vec::new());
+        }
+        let request = self.authorized_get(&self.models_url());
+        crate::video_generation::list(request, self.timeout_policy, self.name(), false).await
+    }
+
+    async fn generate_video(
+        &self,
+        request: crate::VideoGenerationRequest,
+    ) -> Result<crate::video_generation::Job> {
+        anyhow::ensure!(self.supports_video_generation(), "Video API unavailable");
+        let mut body = serde_json::json!({"model":request.model.id,"prompt":request.prompt});
+        match request.images.as_slice() {
+            [] => {}
+            [image] => body["image"] = serde_json::json!({"url":image.data_url()}),
+            images => {
+                body["reference_images"] = serde_json::Value::Array(
+                    images
+                        .iter()
+                        .map(|image| serde_json::json!({"url":image.data_url()}))
+                        .collect(),
+                )
+            }
+        }
+        let base = self.models_url();
+        let submit = self
+            .authorized_post(&format!(
+                "{}/videos/generations",
+                base.trim_end_matches("/models")
+            ))
+            .json(&body);
+        let response =
+            crate::video_generation::json_response(submit, self.timeout_policy, self.name())
+                .await?;
+        let id = response["request_id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Missing video request ID"))?;
+        crate::video_generation::pending(
+            crate::video_generation::segment(id)?,
+            &response["progress"],
+        )
+    }
+
+    async fn poll_video_generation(
+        &self,
+        job: &crate::ProviderOperationHandle,
+    ) -> Result<crate::video_generation::Job> {
+        anyhow::ensure!(self.supports_video_generation(), "Video API unavailable");
+        let base = self.models_url();
+        let id = crate::video_generation::segment(job.id())?;
+        let poll =
+            self.authorized_get(&format!("{}/videos/{id}", base.trim_end_matches("/models")));
+        let data =
+            crate::video_generation::json_response(poll, self.timeout_policy, self.name()).await?;
+        match data["status"].as_str() {
+            Some("pending" | "processing" | "queued" | "in_progress") => {
+                crate::video_generation::pending(id, &data["progress"])
+            }
+            Some("done") => {
+                let url = data["video"]["url"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("Missing video download"))?;
+                let result = crate::video_generation::signed_download(self.name(), url).await?;
+                crate::video_generation::with_usage(result, self.name(), &data)
+            }
+            _ => anyhow::bail!("Video generation did not complete (job {id})"),
+        }
+    }
+
+    async fn list_image_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        // A few public endpoints expose a separate operation-specific list.
+        // Never change routes on custom endpoints that share an adapter.
+        let stock = self.uses_stock_endpoint();
+        let url = self.models_url();
+        let (request, dedicated) = match (stock, self.name()) {
+            (true, "xai") => (
+                self.authorized_get(&format!(
+                    "{}/image-generation-models",
+                    url.trim_end_matches("/models")
+                )),
+                true,
+            ),
+            (true, "venice") => (self.authorized_get(&url).query(&[("type", "image")]), true),
+            (true, "siliconflow") => (
+                self.authorized_get(&url)
+                    .query(&[("sub_type", "text-to-image")]),
+                true,
+            ),
+            _ => (self.authorized_get(&url), false),
+        };
+        let mut models =
+            crate::image_generation::list(request, self.timeout_policy, self.name(), dedicated)
+                .await?;
+        if stock {
+            match self.name() {
+                "venice" => {
+                    // Venice publishes editors under distinct, account-scoped IDs.
+                    let edits = self.authorized_get(&url).query(&[("type", "inpaint")]);
+                    if let Ok(rows) =
+                        crate::image_generation::list(edits, self.timeout_policy, self.name(), true)
+                            .await
+                    {
+                        for mut row in rows {
+                            if let Some(existing) = models.iter_mut().find(|m| m.id == row.id) {
+                                existing.capabilities.input_modalities =
+                                    Some(vec!["text".into(), "image".into()]);
+                                existing.capabilities.max_input_images =
+                                    row.capabilities.max_input_images;
+                            } else {
+                                row.capabilities.input_modalities =
+                                    Some(vec!["text".into(), "image".into()]);
+                                row.capabilities.min_input_images = Some(1);
+                                models.push(row);
+                            }
+                        }
+                    }
+                }
+                "xai" => crate::media::limit_references(&mut models, 5),
+                "siliconflow" | "nvidia" => crate::media::limit_references(&mut models, 0),
+                _ => {}
+            }
+        }
+        Ok(models)
+    }
+
+    fn image_usage_profile(&self, image_count: usize) -> crate::ProviderUsageProfile {
+        let base = self
+            .base_url
+            .trim_end_matches('/')
+            .trim_end_matches("/chat/completions");
+        let route = if self.name() == "nvidia" && self.uses_stock_endpoint() {
+            crate::usage::route("https://ai.api.nvidia.com/v1", "/genai/{model}")
+        } else {
+            crate::usage::route(base, self.image_path(image_count))
+        };
+        crate::ProviderUsageProfile {
+            api: "image_generation".into(),
+            api_version: None,
+            route,
+        }
+    }
+
+    fn supports_image_generation(&self) -> bool {
+        true
+    }
+
+    async fn generate_image(
+        &self,
+        request: crate::ImageGenerationRequest,
+    ) -> Result<crate::GenerationResult<crate::ImageGenerationResponse>> {
+        let model = &request.model;
+        let prompt = request.prompt.as_str();
+        use serde_json::json;
+        let base = self
+            .base_url
+            .trim_end_matches('/')
+            .trim_end_matches("/chat/completions");
+        let stock = self.uses_stock_endpoint();
+        let request = if stock && self.name() == "nvidia" {
+            anyhow::ensure!(
+                request.images.is_empty(),
+                "This NIM operation supports text prompts only"
+            );
+            // NIM publishes separate model-specific inference endpoints.
+            let path = model
+                .id
+                .split('/')
+                .map(|part| {
+                    anyhow::ensure!(!matches!(part, "" | "." | ".."), "Invalid NIM model ID");
+                    Ok(crate::definition::encode_path_segment(part))
+                })
+                .collect::<Result<Vec<_>>>()?
+                .join("/");
+            self.authorized_post(&format!("https://ai.api.nvidia.com/v1/genai/{path}"))
+                .json(&json!({"prompt":prompt}))
+        } else {
+            let images = &request.images;
+            let path = self.image_path(images.len());
+            let body = match (stock, self.name(), images.as_slice()) {
+                (true, "xai", [image]) => json!({"model":model.id,"prompt":prompt,
+                    "image":{"type":"image_url","url":image.data_url()},"response_format":"b64_json"}),
+                (true, "xai", [_, _, ..]) => json!({"model":model.id,"prompt":prompt,
+                    "images":images.iter().map(|v| json!({"type":"image_url","url":v.data_url()})).collect::<Vec<_>>(),
+                    "response_format":"b64_json"}),
+                (true, "venice", [image]) => {
+                    json!({"model":model.id,"prompt":prompt,"image":image.data})
+                }
+                (true, "venice", [_, _, ..]) => json!({"modelId":model.id,"prompt":prompt,
+                    "images":images.iter().map(|v| &v.data).collect::<Vec<_>>()}),
+                (true, "together", [_, ..]) => {
+                    let mut body = json!({"model":model.id,"prompt":prompt,"response_format":"b64_json","n":1});
+                    if model.capabilities.max_input_images == Some(1) {
+                        anyhow::ensure!(images.len() == 1, "This model takes one source image");
+                        body["image_url"] = json!(images[0].data_url());
+                    } else {
+                        body["reference_images"] =
+                            json!(images.iter().map(|v| v.data_url()).collect::<Vec<_>>());
+                    }
+                    body
+                }
+                (true, "xai" | "together" | "venice", []) => {
+                    json!({"model":model.id,"prompt":prompt,"n":1,"response_format":"b64_json"})
+                }
+                _ => request.openai_payload(&model.id).1,
+            };
+            self.authorized_post(&format!("{base}{path}")).json(&body)
+        };
+        crate::image_generation::send(request, self.timeout_policy, self.name()).await
     }
 
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {

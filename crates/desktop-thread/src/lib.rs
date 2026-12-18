@@ -5,6 +5,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 mod approvals;
 mod artifacts;
 mod assets;
+mod audio_player;
 mod avatar;
 mod binding;
 mod buttons;
@@ -14,6 +15,7 @@ mod composer;
 mod file_opener;
 mod footer;
 mod header;
+mod media_file;
 mod member_picker;
 mod members;
 mod message_deletion;
@@ -29,8 +31,10 @@ mod task_review;
 mod test_support;
 mod thread;
 mod timeline;
+mod video_player;
 pub use artifacts::format_local_timestamp;
 pub use calls::init_thread_calls;
+pub use media_file::{CloseFileViewer, FileViewerControls, media_icon_button};
 pub use thread::{ThreadNavigationEvent, ThreadView, ThreadViewConfig};
 
 pub use ports::{

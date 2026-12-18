@@ -44,7 +44,6 @@ pub(crate) struct RowPresentation {
     )>,
     file_opener: String,
     pub(super) personal: bool,
-    task_child: bool,
     pub(super) pending_request_views:
         HashMap<(String, String), Entity<crate::approvals::PendingRequestView>>,
     pub(super) task_review_views:
@@ -54,11 +53,13 @@ pub(crate) struct RowPresentation {
     spinner: Option<Entity<super::running_indicator::ActivityIndicatorView>>,
     assets: Arc<super::running_indicator::RunningDinoAssetLoader>,
     elapsed: Option<Entity<super::running_indicator::RunningElapsedView>>,
-    snapshot: Arc<pioneer_client::timeline::presentation::TimelineRowSnapshot>,
+    pub(super) snapshot: Arc<pioneer_client::timeline::presentation::TimelineRowSnapshot>,
     projection: pioneer_client::conversation::ConversationViewState,
     content: super::TimelineItemPresentations,
     terminal: Option<super::terminal_registry::TerminalPresentation>,
     pub(super) html: Vec<Entity<super::html::HtmlView>>,
+    pub(super) media_access_pending: bool,
+    pub(super) generated_media: Vec<Entity<crate::media_file::ArtifactMedia>>,
     html_client: Arc<pioneer_client::core::ClientCore>,
     html_runtime: PathBuf,
     html_permitted: bool,
@@ -93,6 +94,43 @@ impl RowPresentation {
             _ => None,
         };
         let artifact_policy = screen.active_artifact_presentation_policy();
+        let media_access_pending =
+            generated_media_refs(slot.snapshot()).next().is_some() && media_access_pending(screen);
+        let generated_media = generated_media_refs(slot.snapshot())
+            .filter(|artifact| {
+                !media_access_pending
+                    && artifact_policy.can_open
+                    && screen.media_available(&artifact.artifact_id)
+            })
+            .map(|artifact| {
+                if let Some(view) = slot.view.as_ref().and_then(|row| {
+                    row.read(cx)
+                        .presentation
+                        .generated_media
+                        .iter()
+                        .find(|view| {
+                            view.read(cx).matches(
+                                &screen.thread_id,
+                                artifact,
+                                screen.client.authorization_connection_generation(),
+                            )
+                        })
+                        .cloned()
+                }) {
+                    return view;
+                }
+                let owner = cx.weak_entity();
+                cx.new(|_| {
+                    crate::media_file::ArtifactMedia::new(
+                        screen.client.clone(),
+                        screen.thread_id.clone(),
+                        screen.files.runtime_root().as_path().into(),
+                        artifact.clone(),
+                        crate::media_file::MediaPlacement::Timeline(owner),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
         let artifact_paths = slot
             .snapshot()
             .item()
@@ -196,7 +234,6 @@ impl RowPresentation {
             artifact_paths,
             file_opener: screen.active_thread_file_opener(cx),
             personal: screen.client.is_pioneer_thread(&screen.thread_id),
-            task_child: screen.active_task_thread_navigation().is_some(),
             pending_request_views: screen.pending_request_views.iter().filter(|((thread,id),_)| thread == &screen.thread_id && matches!(slot.snapshot().value(), TimelineRenderRow::PendingRequest(row) if &row.request.request_id == id)).map(|(id,view)|(id.clone(),view.clone())).collect(),
             task_review_views: screen.task_review_views.iter().filter(|((thread,id),_)| thread == &screen.thread_id && slot.snapshot().content().and_then(|c|c.tool.as_ref()).and_then(|t|t.task_review.as_ref()).is_some_and(|review| review.items.iter().any(|item| &item.candidate_id == id))).map(|(id,view)|(id.clone(),view.clone())).collect(),
             highlights,
@@ -213,6 +250,8 @@ impl RowPresentation {
             content: slot.content.clone(),
             terminal: None,
             html: slot.view.as_ref().map(|row| row.read(cx).presentation.html.clone()).unwrap_or_default(),
+            generated_media,
+            media_access_pending,
             html_client: screen.client.clone(),
             html_runtime: screen.files.runtime_root().as_path().into(),
             html_permitted: screen.thread_presentation_capabilities(&screen.thread_id).is_some_and(|capability| capability.can_read_artifacts),
@@ -266,12 +305,12 @@ impl RowPresentation {
         self.key == other.key
             && self.workspace_id == other.workspace_id
             && self.file_opener == other.file_opener
-            && self.task_child == other.task_child
             && self.pending_request_views == other.pending_request_views
             && self.task_review_views == other.task_review_views
             && self.highlights == other.highlights
             && self.artifact_policy == other.artifact_policy
             && self.html_permitted == other.html_permitted
+            && self.generated_media == other.generated_media
             && self.html_artifacts == other.html_artifacts
             && self.html_auth_generation == other.html_auth_generation
     }
@@ -286,7 +325,7 @@ impl RowPresentation {
         Some(&self.thread_id)
     }
     pub(super) fn active_task_thread_navigation(&self) -> Option<()> {
-        self.task_child.then_some(())
+        self.key.task_child.then_some(())
     }
     pub(super) fn current_timeline_author_presentation(
         &self,
@@ -765,6 +804,7 @@ impl Render for WorkItemBodyView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RowActivityInput {
     started_at: Option<i64>,
+    media_placeholder: bool,
     dino: bool,
     placement: super::running_indicator::ElapsedPlacement,
     spinner: Option<super::running_indicator::ActivitySpinnerKind>,
@@ -779,10 +819,14 @@ impl RowActivityInput {
         use pioneer_client::timeline::types::TurnItem;
         let mut activity = RowActivityInput {
             started_at: None,
+            media_placeholder: task_child && snapshot.is_running_media(),
             dino: false,
             placement: ElapsedPlacement::Inline,
             spinner: None,
         };
+        if activity.media_placeholder {
+            return activity;
+        }
         match snapshot.value() {
             TimelineRenderRow::Timeline(TimelineRow {
                 kind: TimelineRowKind::RunningTurn(turn),
@@ -830,7 +874,18 @@ impl RowActivityInput {
 }
 impl RowPresentation {
     fn activity_input(&self) -> RowActivityInput {
-        RowActivityInput::for_row(&self.snapshot, self.task_child)
+        RowActivityInput::for_row(&self.snapshot, self.key.task_child)
+    }
+    pub(super) fn shows_generation_placeholder(&self) -> bool {
+        self.activity_input().media_placeholder
+    }
+    pub(super) fn audio_frame(&self) -> Div {
+        let width = layout::media_placeholder_size(self.key.content_width, self.body_width()).width;
+        div().w(width).h(px(72.)).rounded_2xl().flex_none()
+    }
+    pub(super) fn media_placeholder_frame(&self) -> Div {
+        let size = layout::media_placeholder_size(self.key.content_width, self.body_width());
+        div().w(size.width).h(size.height).flex_none().rounded_2xl()
     }
     pub(super) fn spinner_element(
         &self,
@@ -948,6 +1003,9 @@ impl TimelineRowView {
     }
     pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.visible = visible;
+        for media in &self.presentation.generated_media {
+            media.update(cx, |media, cx| media.set_visible(visible, cx));
+        }
         if let Some(view) = &self.presentation.dino {
             view.update(cx, |view, cx| view.set_visible(visible, cx));
         }
@@ -1074,12 +1132,55 @@ impl TimelineRowView {
         snapshot: &pioneer_client::timeline::presentation::TimelineRowSnapshot,
     ) -> bool {
         self.presentation.activity_input()
-            == RowActivityInput::for_row(snapshot, self.presentation.task_child)
+            == RowActivityInput::for_row(snapshot, self.presentation.key.task_child)
     }
     pub(super) fn matches_input(&self, key: &RowMeasurementKey) -> bool {
         &self.presentation.key == key
     }
 }
+fn generated_media_refs(
+    row: &pioneer_client::timeline::presentation::TimelineRowSnapshot,
+) -> impl Iterator<Item = &pioneer_client::artifacts::ArtifactRef> {
+    use pioneer_client::timeline::item_presentation::{TimelineAttachmentKind, TimelineItemKind};
+    row.content()
+        .filter(|row| matches!(row.kind, TimelineItemKind::AgentMessage))
+        .into_iter()
+        .flat_map(|row| &row.attachments)
+        .filter(|part| {
+            matches!(
+                part.kind,
+                TimelineAttachmentKind::Image
+                    | TimelineAttachmentKind::Video
+                    | TimelineAttachmentKind::Audio
+            )
+        })
+        .filter_map(|part| part.artifact.as_ref())
+}
+
+fn media_access_pending(screen: &TimelineView) -> bool {
+    use pioneer_client::threads::capabilities::ThreadCapabilityRequestState as State;
+    // The first timeline page and the capability response can arrive before
+    // the thread record required by begin_artifact_action.
+    screen
+        .client
+        .thread_coordinator_snapshot(&screen.thread_id)
+        .is_none_or(|coordinator| coordinator.thread().is_none())
+        || screen.thread_capability_input.as_ref().is_none_or(|input| {
+            matches!(
+                input.request,
+                State::Idle | State::Loading | State::Cancelled
+            )
+        })
+        || matches!(
+        screen
+            .active_artifact_presentation_policy()
+            .read_block_reason,
+        Some(
+            pioneer_client::artifacts::presentation::ArtifactPresentationBlockReason::Disconnected
+        )
+    )
+}
+
 pub(super) fn row_dependency_revision(
     screen: &TimelineView,
     row: &pioneer_client::timeline::presentation::TimelineRowSnapshot,
@@ -1115,6 +1216,22 @@ pub(super) fn row_dependency_revision(
             ptr(&screen.catalog_input).hash(&mut hash);
         }
         _ => {}
+    }
+    // Download progress publishes new snapshots too. Only changes that
+    // affect access or the pinned file should invalidate a media layout.
+    for artifact in generated_media_refs(row) {
+        screen
+            .active_artifact_presentation_policy()
+            .can_open
+            .hash(&mut hash);
+        media_access_pending(screen).hash(&mut hash);
+        screen
+            .media_available(&artifact.artifact_id)
+            .hash(&mut hash);
+        screen
+            .client
+            .authorization_connection_generation()
+            .hash(&mut hash);
     }
     if row
         .content()
@@ -1234,6 +1351,15 @@ mod tests {
                     call_id: "html-call".into(), title: "Document".into(), artifact,
                 }]}}),
         );
+        blocks.push(serde_json::json!({
+            "workspaceId":"workspace","threadId":"a","blockId":"generated",
+            "turnId":"generated","sortKey":"4","kind":{"kind":"assistant_message",
+            "itemId":"generated","text":"kite.jpg","outputs":[{
+                "artifact_id":"kite","version_id":"pin","display_name":"kite.jpg",
+                "kind":"generated_image","mime_type":"image/jpeg","size_bytes":10,
+                "sha256":"a".repeat(64),"status":"ready"
+            }]}
+        }));
         client.apply_thread_timeline_page(
             serde_json::from_value(serde_json::json!({
                 "workspaceId":"workspace","threadId":"a","projectionVersion":1,"blocks":blocks,
@@ -1273,7 +1399,7 @@ mod tests {
         let timeline = thread.read_with(cx, |view, _| view.timeline_for_test());
         timeline.update(cx, |view, cx| {
             let prepared = view.thread_timeline_view_state.prepared.clone().unwrap();
-            assert_eq!(prepared.slots.len(), 4);
+            assert_eq!(prepared.slots.len(), 5);
             assert!(view.artifact_input.is_none());
             for (slot, (key, _)) in prepared.slots.iter().zip(&prepared.row_inputs) {
                 assert_eq!(
@@ -1337,7 +1463,7 @@ mod tests {
                 }
             }
             // Change the real authorization generation while holding all screen
-            // publications fixed, isolating the independent HTML fence.
+            // publications fixed, isolating the independent artifact fence.
             let generation = client.authorization_connection_generation();
             client.begin_authorization_epoch(Some(("replacement".into(), 1)));
             assert_ne!(generation, client.authorization_connection_generation());
@@ -1346,12 +1472,12 @@ mod tests {
                     dependencies_revision: row_dependency_revision(view, slot.snapshot(), cx),
                     ..key.clone()
                 };
-                let is_html = key.id.as_str() == "html";
-                assert_eq!(next != *key, is_html);
-                assert_eq!(view.layout_store.height(&next).is_none(), is_html);
+                let consumes_output = matches!(key.id.as_str(), "html" | "generated");
+                assert_eq!(next != *key, consumes_output);
+                assert_eq!(view.layout_store.height(&next).is_none(), consumes_output);
                 assert_eq!(
                     !slot.view.as_ref().unwrap().read(cx).matches_input(&next),
-                    is_html
+                    consumes_output
                 );
             }
         });
@@ -1521,6 +1647,192 @@ mod tests {
             std::num::NonZeroUsize::new(8).unwrap(),
         );
     }
+
+    fn publish_turn_work(
+        client: &Arc<ClientCore>,
+        mode: &str,
+        presentation: &str,
+        state: &str,
+        revision: i64,
+    ) {
+        let count = if presentation == "expanded_live" {
+            0
+        } else {
+            1
+        };
+        let mut blocks = vec![
+            serde_json::json!({"workspaceId":"workspace","threadId":"a","blockId":"turn:turn:user",
+                "turnId":"turn","sortKey":"1","kind":{"kind":"user_message","text":"prompt","mode":mode}}),
+            serde_json::json!({"workspaceId":"workspace","threadId":"a","blockId":"turn:turn:work",
+            "turnId":"turn","sortKey":"2","kind":{"kind":"turn_work","work":{
+                "turnId":"turn","presentation":presentation,"state":state,
+                "startedAtUnixMs":100,"elapsedMs":5000,
+                "workCount":count,"visibleWorkCount":count,"hiddenWorkCount":0,
+                "hasMoreBefore":false,"hasMoreAfter":false
+            }}}),
+        ];
+        if presentation == "collapsed_after_final" && matches!(state, "running" | "completed") {
+            blocks.push(serde_json::json!({
+                "workspaceId":"workspace","threadId":"a","blockId":"turn:turn:answer",
+                "turnId":"turn","sortKey":"3","kind":{"kind":"assistant_message","itemId":"answer",
+                    "text":if state == "running" { "" } else { "Done" }, "status":state}
+            }));
+        }
+        assert!(client.apply_thread_timeline_page(
+            serde_json::from_value(serde_json::json!({
+                "workspaceId":"workspace","threadId":"a","projectionVersion":revision,"blocks":blocks,
+                "page":{"hasMoreBefore":false,"hasMoreAfter":false}
+            })).unwrap(),
+            TopLevelPageMergeMode::Reset,
+        ));
+        // This test client has no presentation worker. A subscription materializes
+        // the new revision synchronously before the binding router delivers it.
+        let _flush = client.subscribe(
+            ClientScope::Timeline {
+                thread_id: "a".into(),
+            },
+            std::num::NonZeroUsize::new(8).unwrap(),
+        );
+    }
+
+    #[test]
+    fn only_active_child_media_turns_replace_the_elapsed_indicator() {
+        for (mode, state, presentation, placeholder) in [
+            ("Image", "starting", "expanded_live", true),
+            ("Video", "running", "expanded_live", true),
+            ("Speech", "running", "expanded_live", true),
+            ("Speech", "starting", "collapsed_after_final", true),
+            ("Speech", "completed", "collapsed_after_final", false),
+            ("Video", "stalled", "expanded_live", false),
+            ("Agent", "running", "expanded_live", false),
+            ("Chat", "running", "expanded_live", false),
+            ("Image", "starting", "collapsed_after_final", true),
+            ("Image", "running", "collapsed_after_final", true),
+            ("Video", "running", "collapsed_after_final", true),
+            ("Video", "completed", "collapsed_after_final", false),
+            ("Video", "stalled", "collapsed_after_final", false),
+            (
+                "Video",
+                "waiting_for_approval",
+                "collapsed_after_final",
+                false,
+            ),
+            ("Image", "failed", "expanded_terminal_no_final", false),
+            ("Agent", "running", "collapsed_after_final", false),
+        ] {
+            let client = Arc::new(ClientCore::new());
+            install_thread_timeline(&client, "a", "message");
+            publish_turn_work(&client, mode, presentation, state, 2);
+            let scope = ClientScope::Timeline {
+                thread_id: "a".into(),
+            };
+            let snapshot = client
+                .snapshot(&scope)
+                .unwrap()
+                .snapshot()
+                .payload::<pioneer_client::timeline::presentation::TimelineSnapshot>()
+                .unwrap();
+            let live = presentation == "expanded_live";
+            if presentation == "collapsed_after_final" && matches!(state, "running" | "completed") {
+                assert_eq!(
+                    snapshot.rows().len(),
+                    if placeholder { 2 } else { 3 },
+                    "{mode} {state}"
+                );
+            }
+            let row = snapshot
+                .rows()
+                .iter()
+                .find(|row| match row.value() {
+                    TimelineRenderRow::Timeline(TimelineRow {
+                        kind: TimelineRowKind::RunningTurn(_),
+                        ..
+                    }) => live,
+                    TimelineRenderRow::Timeline(TimelineRow {
+                        kind: TimelineRowKind::TurnWorkToggle(group),
+                        ..
+                    }) => !live && group.elapsed_ms == Some(5000),
+                    _ => false,
+                })
+                .expect("expected work indicator");
+            let child = RowActivityInput::for_row(row, true);
+            assert_eq!(row.is_running_speech(), mode == "Speech" && placeholder);
+            assert_eq!(
+                child.media_placeholder, placeholder,
+                "{mode} {state} {presentation}"
+            );
+            assert_eq!(child.started_at, (live && !placeholder).then_some(100));
+            let parent = RowActivityInput::for_row(row, false);
+            assert!(!parent.media_placeholder);
+            assert_eq!(parent.started_at, live.then_some(100));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_video_child_mid_generation_shows_the_placeholder_until_completion(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let client = Arc::new(ClientCore::new());
+        client.upsert_thread(serde_json::from_value(serde_json::json!({
+            "created_at":1,"id":"a","mode":"Video","model":"synthetic-model",
+            "model_provider":"synthetic-provider","origin_kind":"task_run","preview":"",
+            "sidebar_visibility":"hidden","status":"Active","turns":[],"updated_at":2,"workspace_id":"workspace"
+        })).unwrap());
+        publish_turn_work(&client, "Video", "collapsed_after_final", "running", 1);
+        let (registrar, deliver) = binding_router(client.clone());
+        let mut timeline = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let thread = ThreadView::new(
+                ThreadViewConfig::new(
+                    client.clone(),
+                    "a".into(),
+                    registrar,
+                    Arc::new(ThreadPorts),
+                    Arc::new(ThreadPorts),
+                    Arc::new(ThreadPorts),
+                ),
+                window,
+                cx,
+            );
+            timeline = Some(thread.read(cx).timeline_for_test());
+            Root::new(cx.new(|_| NarrowThread(thread)), window, cx)
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            deliver();
+            // Row measurement commits on a deferred frame before the list paints.
+            for _ in 0..4 {
+                cx.run_until_parked();
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+            }
+        };
+        draw(cx);
+        let bounds = cx
+            .debug_bounds("media-generation-placeholder")
+            .expect("running video");
+        assert_eq!(bounds.size, size(px(324.), px(243.)));
+        assert!(cx.debug_bounds("turn-work-group-toggle").is_none());
+        timeline.unwrap().read_with(cx, |view, _| {
+            let prepared = view.thread_timeline_view_state.prepared.as_ref().unwrap();
+            let index = &prepared.layout_index;
+            let group = index.grouping().avatar_groups().last().unwrap();
+            let (top, bottom) = index.avatar_group_bounds(group).unwrap();
+            assert_eq!(group.first_row_index, group.last_row_index);
+            assert_eq!(
+                bottom - top,
+                layout::TIMELINE_AVATAR_SIZE
+                    + TimelineRowTopSpacing::Standard.pixels()
+                    + bounds.size.height,
+                "the avatar must end at the skeleton's bottom edge"
+            );
+        });
+
+        publish_turn_work(&client, "Video", "collapsed_after_final", "completed", 2);
+        draw(cx);
+        assert!(cx.debug_bounds("media-generation-placeholder").is_none());
+        assert!(cx.debug_bounds("turn-work-group-toggle").is_some());
+    }
+
     #[test]
     fn activity_source_survives_content_updates_but_ends_with_semantic_completion() {
         let client = Arc::new(ClientCore::new());

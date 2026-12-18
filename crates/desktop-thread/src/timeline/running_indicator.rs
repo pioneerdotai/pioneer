@@ -7,6 +7,7 @@ use gpui_kit::ImageSource;
 use gpui_kit::RenderImage;
 use gpui_kit::component::StyledExt;
 use gpui_kit::component::h_flex;
+use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::*;
@@ -697,6 +698,41 @@ impl TimelineView {
     }
 }
 impl super::row_view::RowPresentation {
+    pub(super) fn render_generation_placeholder(
+        &self,
+        top_spacing: TimelineRowTopSpacing,
+        is_last_row: bool,
+        content_width: Pixels,
+        cx: &mut App,
+    ) -> AnyElement {
+        let top_spacing = match top_spacing {
+            TimelineRowTopSpacing::Compact => TimelineRowTopSpacing::Standard,
+            other => other,
+        };
+        let tile = if self.snapshot.is_running_speech() {
+            self.audio_frame()
+        } else {
+            self.media_placeholder_frame()
+        }
+        .debug_selector(|| "media-generation-placeholder".into());
+        let tile = if cx.reduce_motion() {
+            tile.bg(cx.theme().muted)
+        } else {
+            tile.child(
+                Skeleton::new()
+                    .size_full()
+                    .rounded_2xl()
+                    .bg(cx.theme().muted),
+            )
+        };
+        self.render_item_row(
+            top_spacing,
+            is_last_row,
+            content_width,
+            tile.into_any_element(),
+        )
+    }
+
     pub(super) fn render_running_turn_row(
         &self,
         running_turn: &RunningTurnDisplay,

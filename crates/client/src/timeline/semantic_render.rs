@@ -164,6 +164,7 @@ fn push_user_block(
         projection,
         rows,
         ItemRowInput {
+            outputs: Vec::new(),
             html_publications: Vec::new(),
             entry_id: block.block_id.clone(),
             item_id: item_id.to_owned(),
@@ -225,6 +226,7 @@ fn push_assistant_block(
     author: Option<pioneer_protocol::TurnAuthorSnapshot>,
 ) {
     let TimelineBlockKind::AssistantMessage {
+        outputs,
         html_publications,
         item_id,
         text,
@@ -248,6 +250,7 @@ fn push_assistant_block(
         projection,
         rows,
         ItemRowInput {
+            outputs: outputs.clone(),
             html_publications: html_publications.clone(),
             entry_id: block.block_id.clone(),
             item_id: item_id.clone(),
@@ -310,6 +313,7 @@ fn push_work_item(
         projection,
         rows,
         ItemRowInput {
+            outputs: Vec::new(),
             html_publications: Vec::new(),
             entry_id: item.work_item_id.clone(),
             item_id: item.item_id.clone(),
@@ -354,6 +358,7 @@ fn push_detached_task_run(
         projection,
         rows,
         ItemRowInput {
+            outputs: Vec::new(),
             html_publications: Vec::new(),
             entry_id: block.block_id.clone(),
             item_id: task.id.clone(),
@@ -396,6 +401,7 @@ fn push_detached_task_run(
             projection,
             rows,
             ItemRowInput {
+                outputs: Vec::new(),
                 html_publications: Vec::new(),
                 entry_id: format!("{}:retry:{}", block.block_id, notice.item_id),
                 item_id: notice.item_id.clone(),
@@ -489,6 +495,7 @@ fn push_turn_state(
         projection,
         rows,
         ItemRowInput {
+            outputs: Vec::new(),
             html_publications: Vec::new(),
             entry_id: block.block_id.clone(),
             item_id,
@@ -547,6 +554,7 @@ fn running_turn_display_for_projection(
 }
 
 struct ItemRowInput {
+    outputs: Vec<pioneer_protocol::ArtifactRef>,
     html_publications: Vec<pioneer_protocol::HtmlPublication>,
     entry_id: String,
     item_id: String,
@@ -574,6 +582,7 @@ fn push_item_row(
     let item_index = projection.items.len();
     let timeline_index = projection.timeline.len();
     projection.items.push(ItemView {
+        outputs: input.outputs,
         html_publications: input.html_publications,
         id: input.item_id.clone(),
         turn_id: input.turn_id.clone(),
@@ -744,6 +753,32 @@ mod tests {
         TurnAuthorSnapshot, TurnKind, TurnMention, TurnOrigin, TurnPermissionMode,
         TurnPermissionProfileSource, TurnStatus,
     };
+
+    #[test]
+    fn ordered_pinned_outputs_survive_the_timeline_wire_and_render_round_trip() {
+        let mut answer = assistant_block(None);
+        let images: Vec<pioneer_protocol::ArtifactRef> = ["first", "second"]
+            .into_iter()
+            .map(|id| {
+                serde_json::from_value(serde_json::json!({
+                    "artifact_id":id,"version_id":format!("v-{id}"),"status":"ready",
+                    "kind":"generated_image","display_name":format!("{id}.png")
+                }))
+                .unwrap()
+            })
+            .collect();
+        if let TimelineBlockKind::AssistantMessage { outputs, .. } = &mut answer.kind {
+            *outputs = images.clone();
+        }
+        let block = serde_json::from_value(serde_json::to_value(answer).unwrap()).unwrap();
+        let semantic = semantic_row(SemanticTimelineRowKind::AssistantMessage { block });
+        let model = render_semantic_timeline_rows(&[semantic], ConversationViewState::default());
+        let item = &model.projection.items[0];
+        assert_eq!(item.outputs, images);
+        let view = super::super::item_presentation::project_item(item);
+        assert_eq!(view.attachments.len(), 2);
+        assert_eq!(view.attachments[1].artifact.as_ref(), Some(&images[1]));
+    }
 
     #[test]
     fn publications_remain_ordered_and_unique_before_final_reply_on_replay() {
@@ -1218,6 +1253,7 @@ mod tests {
             started_at_unix_ms: Some(3),
             updated_at_unix_ms: Some(3),
             kind: TimelineBlockKind::AssistantMessage {
+                outputs: Vec::new(),
                 html_publications: Vec::new(),
                 item_id: "assistant_final".to_owned(),
                 text: "final **markdown**".to_owned(),

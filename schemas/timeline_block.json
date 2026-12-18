@@ -1229,7 +1229,10 @@
           "type": "string",
           "enum": [
             "Message",
-            "Agent"
+            "Agent",
+            "Image",
+            "Video",
+            "Speech"
           ]
         },
         {
@@ -1414,6 +1417,13 @@
                   "type": "null"
                 }
               ]
+            },
+            "outputs": {
+              "description": "Ordered, version-pinned outputs of this exact final answer.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ArtifactRef"
+              }
             },
             "route": {
               "anyOf": [
@@ -1989,6 +1999,22 @@
     },
     "UserInput": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "speechVoice"
+            },
+            "voice": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "voice"
+          ]
+        },
         {
           "type": "object",
           "properties": {

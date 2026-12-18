@@ -90,6 +90,7 @@ impl AgentRouteDisclosurePolicy {
             | crate::UserInput::Video { .. }
             | crate::UserInput::LocalVideo { .. }
             | crate::UserInput::AppContext { .. }
+            | crate::UserInput::SpeechVoice { .. }
             | crate::UserInput::Mention { .. } => false,
         })
     }

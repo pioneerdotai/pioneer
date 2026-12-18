@@ -110,7 +110,9 @@ impl ThreadArtifactsView {
         }
         self.visible = visible;
         if visible {
-            self.client.artifact_intent(ArtifactIntent::Observe {
+            // This thread may have received a task result while it had no
+            // subscription. Reconcile even a previously successful empty list.
+            self.client.artifact_intent(ArtifactIntent::Retry {
                 thread_id: self.thread_id.clone(),
             });
             self.observe_previews();
@@ -450,7 +452,7 @@ fn format_artifact_size(size: Option<u64>) -> String {
     size.map(pioneer_client::artifacts::presentation::format_artifact_size_bytes)
         .unwrap_or_else(|| t!("artifacts.size_unknown").to_string())
 }
-fn artifact_error(code: &str) -> String {
+pub(crate) fn artifact_error(code: &str) -> String {
     match code {
         "artifact_authentication_required" | "authentication_failed" => {
             t!("artifacts.action.error.authentication")

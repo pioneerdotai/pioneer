@@ -65,6 +65,25 @@ pub(crate) fn reconcile_composer_policy(
     policy: &AuthorizationExecutionDraftPolicyProjection,
 ) -> ExecutionDraftReconciliation {
     use super::{capabilities::ComposerCapabilityKind, skill_selection::ComposerSkillSelection};
+    if domain.selected_mode.is_tool_free() {
+        domain.capabilities.clear();
+        domain.skill_selections.clear();
+    }
+    // Hidden picker selections obey changes to the same workspace policy.
+    // A revoked choice must not be resurrected on the next mode switch.
+    domain.model_selections.retain(|_, selection| {
+        let draft = ExecutionDraftSelection {
+            policy_fingerprint: fingerprint.clone(),
+            provider: selection.selected_provider.clone(),
+            model: selection.selected_model.clone(),
+            permission_mode: None,
+            skill_ids: vec![],
+            mcp_server_ids: vec![],
+            has_attachments: false,
+        };
+        let allowed = reconcile_execution_draft(&draft, policy).draft;
+        allowed.provider == draft.provider && allowed.model == draft.model
+    });
     let mut skill_ids = Vec::new();
     let mut mcp_server_ids = Vec::new();
     for capability in &domain.capabilities {
@@ -96,18 +115,22 @@ pub(crate) fn reconcile_composer_policy(
     mcp_server_ids.sort();
     mcp_server_ids.dedup();
 
-    let reconciliation = reconcile_execution_draft(
+    let mut reconciliation = reconcile_execution_draft(
         &ExecutionDraftSelection {
             policy_fingerprint: fingerprint.clone(),
             provider: domain.selected_provider.clone(),
             model: domain.selected_model.clone(),
-            permission_mode: Some(domain.selected_permission_mode),
+            permission_mode: (!domain.selected_mode.is_tool_free())
+                .then_some(domain.selected_permission_mode),
             skill_ids,
             mcp_server_ids,
             has_attachments: !domain.attachments.is_empty(),
         },
         policy,
     );
+    if domain.selected_mode.is_tool_free() {
+        reconciliation.draft.permission_mode = None;
+    }
     let allowed_skills = reconciliation
         .draft
         .skill_ids

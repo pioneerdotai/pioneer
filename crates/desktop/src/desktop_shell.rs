@@ -91,6 +91,7 @@ fn thread_view_target(
 pub(crate) struct DesktopShellView {
     thread: Option<(String, Entity<pioneer_desktop_thread::ThreadView>)>,
     thread_events: Option<Subscription>,
+    file_viewer: Option<crate::file_viewer::FileViewer>,
     main_app_contexts: MainAppContexts,
     floating_chats: Vec<crate::floating_chat::FloatingChatWindow>,
     workspaces: Option<Entity<pioneer_desktop_workspaces::WorkspaceNavigationView>>,
@@ -717,6 +718,7 @@ impl DesktopShellView {
         let mut view = Self {
             thread: None,
             thread_events: None,
+            file_viewer: None,
             main_app_contexts: MainAppContexts::default(),
             floating_chats: Vec::new(),
             workspaces: Some(workspaces),
@@ -762,7 +764,22 @@ impl DesktopShellView {
         view.mount_thread(window, cx);
         view
     }
+
+    fn close_file_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(viewer) = self.file_viewer.take() {
+            if let Some((_, thread)) = &self.thread {
+                thread.update(cx, |thread, cx| {
+                    thread.set_file_viewer_open(false, window, cx)
+                });
+            }
+            self.sync_app_visibility(window, cx);
+            viewer.restore_focus(window, cx);
+            cx.notify();
+        }
+    }
+
     fn retire_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_viewer.take();
         self.thread_events.take();
         if let Some((_, thread)) = self.thread.take() {
             // Retained frame/element references may outlive this shell owner.
@@ -776,8 +793,17 @@ impl DesktopShellView {
             view.read(cx).placement() == pioneer_desktop_apps::AppPlacement::Expanded
         });
         let visible = self.navigation.is_visible(MainRoute::Threads) && !expanded;
+        if !visible {
+            self.file_viewer.take();
+        }
+        self.mount_thread_view(visible, window, cx);
+        self.sync_app_visibility(window, cx);
+    }
+
+    fn sync_app_visibility(&self, window: &Window, cx: &mut App) {
         if let Some(view) = &self.app_view {
-            let main = self.navigation.snapshot().window_route() == WindowRoute::Main;
+            let main = self.navigation.snapshot().window_route() == WindowRoute::Main
+                && self.file_viewer.is_none();
             let sidebar_visible =
                 pioneer_desktop_thread::ThreadView::window_app_panel_visible(window, cx);
             let thread = self.navigation.snapshot().route() == MainRoute::Threads;
@@ -790,7 +816,6 @@ impl DesktopShellView {
                 )
             });
         }
-        self.mount_thread_view(visible, window, cx);
     }
 
     fn mount_thread_view(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -820,7 +845,7 @@ impl DesktopShellView {
         self.thread_events = Some(cx.subscribe_in(
             &thread,
             window,
-            |view, _, event: &pioneer_desktop_thread::ThreadNavigationEvent, window, cx| {
+            |view, thread, event: &pioneer_desktop_thread::ThreadNavigationEvent, window, cx| {
                 use pioneer_client::navigation::{
                     NavigationIntent, SemanticDestination, TaskThreadLineage,
                 };
@@ -828,6 +853,30 @@ impl DesktopShellView {
                     .global::<crate::client_runtime::DesktopRuntimeCoordinator>()
                     .core();
                 match event {
+                    pioneer_desktop_thread::ThreadNavigationEvent::OpenFileViewer(
+                        content,
+                        controls,
+                    ) => {
+                        if view.file_viewer.is_none() && thread.read(cx).is_visible() {
+                            view.file_viewer = Some(crate::file_viewer::FileViewer::new(
+                                content.clone(),
+                                controls.clone(),
+                                Self::close_file_viewer,
+                                window,
+                                cx,
+                            ));
+                            thread.update(cx, |thread, cx| {
+                                thread.set_file_viewer_open(true, window, cx)
+                            });
+                            view.sync_app_visibility(window, cx);
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    pioneer_desktop_thread::ThreadNavigationEvent::CloseFileViewer => {
+                        view.close_file_viewer(window, cx);
+                        return;
+                    }
                     pioneer_desktop_thread::ThreadNavigationEvent::OpenTaskThread {
                         parent_thread_id,
                         child_thread_id,
@@ -1070,26 +1119,17 @@ impl DesktopShellView {
             pioneer_desktop_thread::ThreadView::observe_window_app_panel(
                 window,
                 cx,
-                |shell, sidebar_visible, height, _, cx| {
+                |shell, _, height, window, cx| {
                     if shell.layout.read(cx).app_height() != height {
                         shell
                             .layout
                             .update(cx, |layout, cx| layout.set_app_height(height, cx));
                     }
-                    if let Some(view) = &shell.app_view {
-                        let thread = shell.navigation.snapshot().route() == MainRoute::Threads;
-                        view.update(cx, |view, cx| {
-                            view.set_visible(
-                                view.placement() != pioneer_desktop_apps::AppPlacement::Right
-                                    || !thread
-                                    || sidebar_visible,
-                                cx,
-                            )
-                        });
-                    }
+                    shell.sync_app_visibility(window, cx);
                 },
             ),
         );
+        self.file_viewer.take();
         self.app_view = Some(view);
         if let Some((_, thread)) = &self.thread {
             thread.update(cx, |thread, cx| thread.set_visible(false, window, cx));
@@ -1261,7 +1301,9 @@ impl Render for DesktopShellView {
         let thread_mounted =
             !expanded && route.route() == MainRoute::Threads && self.thread.is_some();
         let screen = ScreenHostView { selected };
-        let body = if route.window_route() == WindowRoute::Main {
+        let body = if let Some(viewer) = &self.file_viewer {
+            viewer.render(cx)
+        } else if route.window_route() == WindowRoute::Main {
             DesktopBody {
                 sidebar: self
                     .sidebar
@@ -1353,7 +1395,11 @@ impl Render for DesktopShellView {
                 v_flex()
                     .size_full()
                     .child(title)
-                    .children(self.update_fallback.clone().filter(|_| !sidebar_visible))
+                    .children(
+                        self.update_fallback
+                            .clone()
+                            .filter(|_| !sidebar_visible && self.file_viewer.is_none()),
+                    )
                     .child(
                         div()
                             .flex_1()

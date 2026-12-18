@@ -4,6 +4,7 @@ use crate::composer::ComposerCapability;
 use crate::composer::ComposerCapabilityKind;
 use crate::composer::ComposerView;
 use crate::composer::voice::DesktopVoiceEntryAvailability;
+use crate::media_file::MediaPreview;
 use crate::member_picker::MemberPicker;
 use crate::member_picker::member_picker_items;
 use gpui_kit::component::IconName;
@@ -23,7 +24,6 @@ use pioneer_client::composer::skill_selection::project_composer_skill_chips;
 use pioneer_client::composer::state_machine::ComposerDomainAction;
 use pioneer_client::composer::state_machine::ComposerMentionCandidate;
 use pioneer_client::state::snapshot::ActiveThreadSnapshot;
-use pioneer_client::timeline::types::ThreadMode;
 const COMPOSER_ATTACHMENT_TEXT_FADE_WIDTH: Pixels = px(24.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +113,12 @@ impl ComposerView {
         let attachments = self.composer_domain().attachments.clone();
         let capabilities = self.effective_composer_capabilities();
         let skill_chips = self.composer_skill_chips();
+        let policy = self.composer_domain().mode_policy();
+        let speech_voice = self.speech_voice_picker(cx);
+        let app_context = self.app_context_state();
+        let unsupported_image_input = self.composer_domain().has_unsupported_attachments()
+            || (policy.mode.is_media() && app_context.attachment().is_some());
+        let ask_unavailable = self.ask_runtime_unavailable();
         let composer_error = self
             .composer_edit_target()
             .and_then(|target| {
@@ -124,10 +130,22 @@ impl ComposerView {
                     }
                 })
             })
+            .or_else(|| {
+                ask_unavailable.then(|| t!("chat.composer.ask_runtime_unavailable").to_string())
+            })
+            .or_else(|| {
+                unsupported_image_input.then(|| {
+                    if !policy.allows_attachments {
+                        t!("chat.composer.speech_text_only").to_string()
+                    } else {
+                        t!("chat.composer.image_files_only").to_string()
+                    }
+                })
+            })
             .or_else(|| self.composer_upload_error.clone());
         let microphone_error = self.desktop_microphone_error_message(cx);
         let editing_message = self.composer_edit_target().is_some();
-        let message_mode = self.composer_domain().selected_mode == ThreadMode::Message;
+        let message_mode = !self.composer_domain().mode_policy().uses_model;
         let active_thread_snapshot = self.active_thread_snapshot();
         let gateway_connected =
             self.connection_state == crate::composer::GatewayConnectionState::Connected;
@@ -140,7 +158,6 @@ impl ComposerView {
             active_turn_state.can_stop && self.can_cancel_active_thread_agent_presentation();
         let has_in_flight_turn = active_turn_state.has_in_flight_turn;
         let composer_text = composer_state.read(cx).value().trim().to_owned();
-        let app_context = self.app_context_state();
         let show_app_context = !editing_message && app_context.attachment().is_some();
         let can_send = if let Some(target) = self.composer_edit_target() {
             gateway_connected
@@ -150,7 +167,8 @@ impl ComposerView {
         } else {
             self.can_submit_message(cx)
         };
-        let has_cli_runtime_steer_target = has_in_flight_turn
+        let has_cli_runtime_steer_target = policy.allows_steering
+            && has_in_flight_turn
             && self
                 .client
                 .thread_snapshot(&self.thread_id)
@@ -180,12 +198,18 @@ impl ComposerView {
         let desktop_voice_context_locked = self.desktop_voice_context_locked();
         let desktop_voice_hold_ui_active = self.voice.read(cx).desktop_voice_hold_ui_active();
         let desktop_voice_send_processing = self.voice.read(cx).desktop_voice_send_processing();
-        let voice_entry_availability =
-            if show_app_context || editing_message || (has_in_flight_turn && !message_mode) {
-                DesktopVoiceEntryAvailability::Hidden
-            } else {
-                self.voice.read(cx).desktop_voice_entry_availability()
-            };
+        let voice_entry_availability = if !policy.allows_attachments
+            || unsupported_image_input
+            || (policy.mode.is_media() && !attachments.is_empty())
+            || ask_unavailable
+            || show_app_context
+            || editing_message
+            || (has_in_flight_turn && !message_mode)
+        {
+            DesktopVoiceEntryAvailability::Hidden
+        } else {
+            self.voice.read(cx).desktop_voice_entry_availability()
+        };
         let composer_busy = self.composer_upload_in_progress() || self.message_mutation_pending();
         let composer_primary_action =
             resolve_desktop_composer_primary_action(DesktopComposerPrimaryActionInput {
@@ -349,16 +373,17 @@ impl ComposerView {
                                         h_flex()
                                             .items_center()
                                             .gap_2()
-                                            .child(self.render_composer_add_menu(cx))
+                                            .when(policy.allows_attachments, |this| this.child(self.render_composer_add_menu(cx)))
                                             .when_some(mention_picker, |this, picker| {
                                                 this.child(picker)
                                             })
+                                            .when(policy.shows_permissions, |this| {
+                                                this.child(self.render_composer_permission_selector(cx))
+                                            })
                                             .when(!message_mode, |this| {
-                                                this.child(
-                                                    self.render_composer_permission_selector(cx),
-                                                )
-                                                .child(self.render_composer_model_selector(cx))
-                                            }),
+                                                this.child(self.render_composer_model_selector(cx))
+                                            })
+                                            .when_some(speech_voice, |this, voice| this.child(voice)),
                                     )
                                     .child(
                                         h_flex()
@@ -558,7 +583,7 @@ impl ComposerView {
     }
 
     fn render_composer_add_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let message_mode = self.composer_domain().selected_mode == ThreadMode::Message;
+        let message_mode = !self.composer_domain().mode_policy().uses_model;
         let scoped_action_allowed = if message_mode {
             self.can_write_active_thread_presentation()
         } else {
@@ -566,7 +591,8 @@ impl ComposerView {
         };
         let desktop_entity = cx.entity().clone();
         let capabilities = self.principal_presentation_capabilities();
-        let can_start_agent = self.can_start_active_thread_agent_presentation();
+        let can_start_agent = self.composer_domain().mode_policy().allows_tools
+            && self.can_start_active_thread_agent_presentation();
         let can_use_skills = capabilities.can_use_skills && can_start_agent;
         let can_use_mcp = capabilities.can_use_mcp && can_start_agent;
         let can_attach = self.active_artifact_presentation_policy().can_attach;
@@ -762,6 +788,16 @@ impl ComposerView {
         attachment: crate::composer::ComposerAttachment,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let preview = MediaPreview::for_attachment(&attachment).filter(|image| {
+            matches!(image, MediaPreview::Local(_))
+                || self.active_artifact_presentation_policy().can_open
+        });
+        let thumbnail = match (&preview, &attachment.upload_state) {
+            (Some(MediaPreview::Local(path)), ComposerAttachmentUploadState::Local) => {
+                Some(path.clone())
+            }
+            _ => None,
+        };
         let identity = attachment.path.clone();
         let group_id = format!("composer-attachment-chip-{identity}");
 
@@ -796,6 +832,13 @@ impl ComposerView {
             .border_color(cx.theme().border)
             .bg(cx.theme().background)
             .group(group_id.clone())
+            .when_some(preview, |chip, image| {
+                let screen = self.screen.clone();
+                chip.cursor_pointer().on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = screen.update(cx, |view, cx| view.preview_media(image.clone(), cx));
+                })
+            })
             .child(
                 div()
                     .flex_none()
@@ -804,7 +847,14 @@ impl ComposerView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(if is_uploading {
+                    .child(if let Some(path) = thumbnail {
+                        img(path)
+                            .size_full()
+                            .rounded_full()
+                            .object_fit(ObjectFit::Cover)
+                            .with_fallback(|| Icon::new(PioneerIconName::Image).size_3().into_any_element())
+                            .into_any_element()
+                    } else if is_uploading {
                         crate::qualification_diagnostics::spinner!(
                             pioneer_client::timeline::diagnostics::AnimationSourceId::ComposerAttachmentUpload,
                         )
@@ -855,6 +905,7 @@ impl ComposerView {
                 .disabled(self.composer_upload_in_progress() || self.desktop_voice_context_locked())
                 .rounded_full()
                 .on_click(cx.listener(move |view, _, _, cx| {
+                    cx.stop_propagation();
                     if view.remove_composer_attachment(identity.clone()) {
                         cx.notify();
                     }

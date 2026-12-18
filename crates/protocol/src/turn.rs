@@ -1774,6 +1774,7 @@ pub fn validate_turn_execution_envelope(params: &TurnStartParams) -> Result<(), 
         return Err("Turn mentions exceed the item limit");
     }
 
+    let mut speech_voice_seen = false;
     let mut text_elements = 0usize;
     let mut attachment_references = 0usize;
     let mut app_context_seen = false;
@@ -1805,6 +1806,17 @@ pub fn validate_turn_execution_envelope(params: &TurnStartParams) -> Result<(), 
             | UserInput::LocalVideo { .. }
             | UserInput::Artifact { .. } => {
                 attachment_references = attachment_references.saturating_add(1);
+            }
+            UserInput::SpeechVoice { voice } => {
+                if params.mode != Some(ThreadMode::Speech)
+                    || speech_voice_seen
+                    || voice.trim().is_empty()
+                    || voice.len() > 512
+                    || voice.chars().any(char::is_control)
+                {
+                    return Err("Invalid speech voice");
+                }
+                speech_voice_seen = true;
             }
             UserInput::Mention { .. } => {}
         }
@@ -3001,6 +3013,7 @@ fn user_input_kind(input: &UserInput) -> &'static str {
         UserInput::LocalVideo { .. } => "local_video",
         UserInput::Artifact { .. } => "artifact",
         UserInput::AppContext { .. } => "app_context",
+        UserInput::SpeechVoice { .. } => "speech_voice",
         UserInput::Mention { .. } => "mention",
     }
 }
@@ -5114,6 +5127,9 @@ pub struct TextElement {
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum UserInput {
+    SpeechVoice {
+        voice: String,
+    },
     AppContext {
         attachment: AppContextAttachment,
     },

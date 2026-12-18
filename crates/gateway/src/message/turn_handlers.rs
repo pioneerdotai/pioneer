@@ -800,6 +800,14 @@ pub(super) fn new_turn_execution(
 ) -> anyhow::Result<pioneer_crud::NewTurnExecution> {
     let created_at = chrono::Utc::now().fixed_offset();
     let (executor_kind, executor_key) = match backend {
+        Some(AgentExecutionBackend::CLIAgentRuntime { .. })
+            if materialization.turn.mode.is_tool_free() =>
+        {
+            (
+                pioneer_crud::TurnExecutorKind::NativeAgent,
+                Some(materialization.thread.model_provider.clone()),
+            )
+        }
         None => (
             pioneer_crud::TurnExecutorKind::NativeAgent,
             Some(materialization.thread.model_provider.clone()),
@@ -1212,6 +1220,7 @@ impl TurnStartSuccessResponse {
 
 fn cli_runtime_forbidden_input_kind(input: &UserInput) -> Option<&'static str> {
     match input {
+        UserInput::SpeechVoice { .. } => Some("speech_voice"),
         UserInput::Text { .. } | UserInput::AppContext { .. } => None,
         UserInput::Image { .. }
         | UserInput::LocalImage { .. }
@@ -1415,6 +1424,28 @@ impl MessageProcessor {
             }
         }
         Ok(())
+    }
+
+    pub(super) async fn validate_mode_skill_capabilities(
+        &self,
+        mode: pioneer_protocol::ThreadMode,
+        workspace_id: &str,
+        capabilities: &[pioneer_protocol::TurnCapability],
+    ) -> Result<pioneer_skills::SkillCatalogSnapshot, TurnStartFailure> {
+        if mode.is_tool_free() {
+            if !capabilities.is_empty() {
+                return Err(TurnStartFailure::invalid_input(
+                    "This mode cannot activate tools",
+                ));
+            }
+            return Ok(pioneer_skills::SkillCatalogSnapshot {
+                version: 0,
+                generated_at_unix: 0,
+                skills: Vec::new(),
+            });
+        }
+        self.validate_turn_skill_capabilities(workspace_id, capabilities)
+            .await
     }
 
     pub(super) async fn validate_turn_skill_capabilities(
@@ -2272,6 +2303,8 @@ impl MessageProcessor {
             }
             if let Some(backend) = params.execution_backend.clone() {
                 match backend {
+                    AgentExecutionBackend::CLIAgentRuntime { .. }
+                        if params.mode.is_some_and(|mode| mode.is_tool_free()) => {}
                     AgentExecutionBackend::CLIAgentRuntime {
                         runtime_id,
                         runtime_kind,
@@ -2525,8 +2558,14 @@ impl MessageProcessor {
                         "invalid Composer Task request: {error:#}"
                     ))
                 })?;
-            let inherited_context = agent.and(security_snapshot.native_context.as_ref());
-            let native_context = if let Some(budget) = inherited_context {
+            let inherited_context = if launch.mode.is_some_and(|mode| mode.is_tool_free()) {
+                security_snapshot.native_context.as_ref()
+            } else {
+                agent.and(security_snapshot.native_context.as_ref())
+            };
+            let native_context = if !outcome.materialization.turn.mode.uses_text_model() {
+                None
+            } else if let Some(budget) = inherited_context {
                 Some(budget.clone())
             } else if security_snapshot.backend.execution_backend
                 == pioneer_protocol::TurnSecurityExecutionBackendKind::Native
@@ -2582,6 +2621,50 @@ impl MessageProcessor {
         })
     }
 
+    /// A lost response must not cause another hidden Task or another copy of
+    /// the user's message. Check the immutable actor/request digest and Task
+    /// acceptance after a collision, never just the client-generated ID.
+    async fn replay_detached_tool_free_turn(
+        &self,
+        actor: &pioneer_protocol::PersistedActorRef,
+        mut params: TurnStartParams,
+        workspace: &str,
+    ) -> Option<pioneer_protocol::TurnStartResponse> {
+        super::message_turn::normalize_tool_free_turn_params(&mut params).ok()?;
+        super::message_turn::normalize_turn_collaboration_params(&mut params).ok()?;
+        let admission = self
+            .crud_store
+            .get_turn_admission(&params.turn_id)
+            .await
+            .ok()??;
+        if admission.workspace_id != workspace
+            || admission.thread_id != params.thread_id
+            || admission.request_digest != native_turn_admission_digest(actor, &params).ok()?
+        {
+            return None;
+        }
+        let (ws, turn) = self
+            .crud_store
+            .get_turn(&params.thread_id, &params.turn_id)
+            .await
+            .ok()??;
+        if ws != workspace
+            || !turn.mode.is_tool_free()
+            || params.mode != Some(turn.mode)
+            || turn.work_owner != pioneer_protocol::TurnWorkOwner::DetachedTask
+            || !turn.permission_profile.denies_all_actions()
+            || self
+                .crud_store
+                .list_tasks_created_by_turn(workspace, &params.thread_id, &params.turn_id)
+                .await
+                .ok()?
+                .is_empty()
+        {
+            return None;
+        }
+        Some(pioneer_protocol::TurnStartResponse { turn })
+    }
+
     /// RPC/voice completion adapter. All detached admission and Task execution
     /// below is shared with execution-bound Threads actions.
     pub(super) fn composer_detached_task_start<'a>(
@@ -2597,6 +2680,16 @@ impl MessageProcessor {
         message_future(async move {
             let thread_id = params.thread_id.clone();
             let turn_id = params.turn_id.clone();
+            let retry = (params.mode.is_some_and(|mode| mode.is_tool_free())
+                && thread.origin_kind.composer_execution_mode()
+                    == pioneer_protocol::ThreadComposerExecutionMode::DetachedTask)
+                .then(|| {
+                    (
+                        request_actor.clone(),
+                        params.clone(),
+                        thread.workspace_id.clone(),
+                    )
+                });
             match self
                 .start_thread_turn(
                     Some(connection_id),
@@ -2646,6 +2739,39 @@ impl MessageProcessor {
                 }
                 Ok(None) => return false,
                 Err(error) => {
+                    if let Some((actor, original, workspace)) = retry
+                        && let Some(saved) = self
+                            .replay_detached_tool_free_turn(&actor, original, &workspace)
+                            .await
+                    {
+                        match &success_response {
+                            TurnStartSuccessResponse::TurnStart => {
+                                if let Ok(response) =
+                                    JsonRpcResponse::from_result(request_id.clone(), &saved)
+                                {
+                                    let _ = self.send_json(connection_id, &response).await;
+                                    return true;
+                                }
+                            }
+                            TurnStartSuccessResponse::VoiceSessionFinalizeAccepted {
+                                session_id,
+                            } => {
+                                self.send_voice_session_result_notification(
+                                    connection_id,
+                                    &thread_id,
+                                    VoiceSessionResultNotification {
+                                        session_id: session_id.clone(),
+                                        outcome: VoiceSessionOutcome::TurnStarted,
+                                        turn_id: Some(saved.turn.id),
+                                        error: None,
+                                    },
+                                )
+                                .await;
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
                     self.send_turn_start_failure(
                         connection_id,
                         request_id,
@@ -2732,6 +2858,12 @@ impl MessageProcessor {
         ),
         TurnStartFailure,
     > {
+        params.mode = Some(super::message_turn::effective_turn_mode(
+            params.mode,
+            thread.mode,
+        ));
+        super::message_turn::normalize_tool_free_turn_params(&mut params)
+            .map_err(TurnStartFailure::invalid_input)?;
         let turn_id = params.turn_id.clone();
         pioneer_observability::turn_startup::delegated(&turn_id);
         let normalized = self
@@ -2739,7 +2871,9 @@ impl MessageProcessor {
             .await
             .map_err(TurnStartFailure::from)?;
         if let TurnExecutionAuthority::Fresh(admission) = &authority {
-            if admission.uses_scoped_collaboration_policy() {
+            if !params.mode.is_some_and(|mode| mode.is_tool_free())
+                && admission.uses_scoped_collaboration_policy()
+            {
                 self.enforce_scoped_skill_capability_projection(
                     &thread.workspace_id,
                     &normalized.execution,
@@ -2767,7 +2901,11 @@ impl MessageProcessor {
                 TurnStartFailure::invalid_input(format!("invalid artifact input: {error:#}"))
             })?;
         let catalog = self
-            .validate_turn_skill_capabilities(&thread.workspace_id, &params.capabilities)
+            .validate_mode_skill_capabilities(
+                params.mode.unwrap_or(thread.mode),
+                &thread.workspace_id,
+                &params.capabilities,
+            )
             .await
             .map_err(TurnStartFailure::from)?;
         let attachments =
@@ -2801,6 +2939,10 @@ impl MessageProcessor {
         let profile = agent
             .as_ref()
             .map(|agent| agent.security_snapshot.permission_profile.clone())
+            .or_else(|| {
+                (params.mode.is_some_and(|mode| mode.is_tool_free()))
+                    .then(pioneer_protocol::ask_turn_permission_profile)
+            })
             .unwrap_or_else(|| {
                 pioneer_protocol::resolve_turn_permission_profile(
                     params.permission_profile.as_ref(),
@@ -2865,14 +3007,16 @@ impl MessageProcessor {
         let mut parent_committed = replay;
         let materialized = message_future(async {
             if let TurnExecutionAuthority::Fresh(admission) = &mut authority {
-                let overlay = if !matches!(
-                    launch.execution_backend.as_ref(),
-                    Some(AgentExecutionBackend::CLIAgentRuntime { .. })
-                        | Some(AgentExecutionBackend::ACPAgentRuntime { .. })
-                ) && self.native_api_provider_supports_agent_skill_overlay(
-                    &thread.workspace_id,
-                    &outcome.materialization.thread.model_provider,
-                ) {
+                let overlay = if !launch.mode.is_some_and(|mode| mode.is_tool_free())
+                    && !matches!(
+                        launch.execution_backend.as_ref(),
+                        Some(AgentExecutionBackend::CLIAgentRuntime { .. })
+                            | Some(AgentExecutionBackend::ACPAgentRuntime { .. })
+                    )
+                    && self.native_api_provider_supports_agent_skill_overlay(
+                        &thread.workspace_id,
+                        &outcome.materialization.thread.model_provider,
+                    ) {
                     if admission.uses_scoped_collaboration_policy() {
                         self.load_agent_skill_overlay_for_scoped_turn(
                             admission.initiating_principal_id(),
@@ -3294,8 +3438,6 @@ impl MessageProcessor {
             &params.turn_id,
             pioneer_observability::turn_startup::Stage::NativePrepare,
         );
-        let allow_agent_skill_overlay =
-            execution_backend_allows_agent_skill_overlay(params.execution_backend.as_ref());
         let thread = self
             .thread_manager
             .thread_get(params.thread_id.trim())
@@ -3306,6 +3448,17 @@ impl MessageProcessor {
                     params.thread_id.trim()
                 ))
             })?;
+        params.mode = Some(super::message_turn::effective_turn_mode(
+            params.mode,
+            thread.mode,
+        ));
+        super::message_turn::normalize_tool_free_turn_params(&mut params)
+            .map_err(TurnStartFailure::invalid_input)?;
+        if params.mode.is_some_and(|mode| mode.is_tool_free()) {
+            canonicalize_cli_runtime_model_provider(&mut params);
+        }
+        let allow_agent_skill_overlay = !params.mode.is_some_and(|mode| mode.is_tool_free())
+            && execution_backend_allows_agent_skill_overlay(params.execution_backend.as_ref());
         pioneer_protocol::validate_turn_execution_envelope(&params)
             .map_err(TurnStartFailure::invalid_input)?;
         let normalized_capabilities = {
@@ -3337,7 +3490,9 @@ impl MessageProcessor {
                 ));
             }
         }
-        if execution_admission.uses_scoped_collaboration_policy() {
+        if !params.mode.is_some_and(|mode| mode.is_tool_free())
+            && execution_admission.uses_scoped_collaboration_policy()
+        {
             self.enforce_scoped_skill_capability_projection(
                 thread.workspace_id.as_str(),
                 normalized_capabilities.execution.as_slice(),
@@ -3420,15 +3575,21 @@ impl MessageProcessor {
         .map_err(|error| {
             TurnStartFailure::unavailable(format!("failed to validate artifact input: {error}"))
         })?;
-        let resolved_permission_profile = execution_admission
-            .uses_scoped_collaboration_policy()
-            .then(|| {
-                let requested = pioneer_protocol::resolve_turn_permission_profile(
-                    params.permission_profile.as_ref(),
-                );
-                execution_admission.cap_permission_profile(&requested)
-            });
-        if let Some(profile) = resolved_permission_profile.as_ref() {
+        let resolved_permission_profile = if params.mode.is_some_and(|mode| mode.is_tool_free()) {
+            Some(pioneer_protocol::ask_turn_permission_profile())
+        } else {
+            execution_admission
+                .uses_scoped_collaboration_policy()
+                .then(|| {
+                    let requested = pioneer_protocol::resolve_turn_permission_profile(
+                        params.permission_profile.as_ref(),
+                    );
+                    execution_admission.cap_permission_profile(&requested)
+                })
+        };
+        if !params.mode.is_some_and(|mode| mode.is_tool_free())
+            && let Some(profile) = resolved_permission_profile.as_ref()
+        {
             params.permission_profile =
                 Some(pioneer_protocol::TurnPermissionProfileSelection { mode: profile.mode });
         }
@@ -3493,8 +3654,17 @@ impl MessageProcessor {
         let effective_reasoning_effort = match self
             .resolve_turn_reasoning_effort(
                 outcome.started_notification.workspace_id.as_str(),
-                ReasoningModelLookupBackend::ApiProvider {
-                    provider: outcome.materialization.thread.model_provider.as_str(),
+                match &security_params.execution_backend {
+                    Some(AgentExecutionBackend::CLIAgentRuntime {
+                        runtime_id,
+                        runtime_kind,
+                    }) => ReasoningModelLookupBackend::CliRuntime {
+                        runtime_id,
+                        runtime_kind: *runtime_kind,
+                    },
+                    _ => ReasoningModelLookupBackend::ApiProvider {
+                        provider: outcome.materialization.thread.model_provider.as_str(),
+                    },
                 },
                 outcome.materialization.thread.model.as_str(),
                 requested_reasoning_effort,
@@ -3515,7 +3685,8 @@ impl MessageProcessor {
                 pioneer_observability::turn_startup::Stage::Skills,
             );
             match self
-                .validate_turn_skill_capabilities(
+                .validate_mode_skill_capabilities(
+                    outcome.materialization.turn.mode,
                     outcome.started_notification.workspace_id.as_str(),
                     outcome.materialization.capabilities.as_slice(),
                 )
@@ -3753,7 +3924,9 @@ impl MessageProcessor {
                 "root Agent execution was unexpectedly queued",
             ));
         }
-        if let Some(prepared) = prepared_root_execution {
+        if outcome.materialization.turn.mode == pioneer_protocol::ThreadMode::Agent
+            && let Some(prepared) = prepared_root_execution
+        {
             if let Err(error) =
                 super::agent_action_tools::register_prepared_root_agent_action_binding(
                     self,
@@ -3847,11 +4020,17 @@ impl MessageProcessor {
             )
             .await
         };
-        let (prepared_history, skill_policies) = tokio::join!(
-            prepare_history(),
-            self.crud_store
-                .list_workspace_skill_policies(outcome.started_notification.workspace_id.as_str()),
-        );
+        let (prepared_history, skill_policies) = tokio::join!(prepare_history(), async {
+            if outcome.materialization.turn.mode.is_tool_free() {
+                Ok(Vec::new())
+            } else {
+                self.crud_store
+                    .list_workspace_skill_policies(
+                        outcome.started_notification.workspace_id.as_str(),
+                    )
+                    .await
+            }
+        },);
         let prepared_history = match prepared_history {
             Err(error) if error.is::<pioneer_crud::compaction::HistoryPreparationChanged>() => {
                 prepare_history().await
@@ -3931,7 +4110,9 @@ impl MessageProcessor {
                 }
             }
         };
-        let runtime_environment = {
+        let runtime_environment = if outcome.materialization.turn.mode.is_tool_free() {
+            HashMap::new()
+        } else {
             let _startup_part = pioneer_observability::turn_startup::stage(
                 &outcome.started_notification.turn.id,
                 pioneer_observability::turn_startup::Stage::Environment,
@@ -5857,6 +6038,14 @@ impl MessageProcessor {
                     )
                     .await;
                 }};
+            }
+
+            if params.mode.is_some_and(|mode| mode.is_tool_free()) {
+                send_turn_start_failure!(
+                    ask_requires_isolation,
+                    TurnStartFailure::policy_denied("This mode cannot use an agent CLI session")
+                );
+                return;
             }
 
             if matches!(
@@ -12029,20 +12218,31 @@ impl MessageProcessor {
                     },
                 )?
             };
-            if outcome.materialization.turn.mode != pioneer_protocol::ThreadMode::Message
-                && snapshot.backend.execution_backend
-                    == pioneer_protocol::TurnSecurityExecutionBackendKind::Native
-                && snapshot.native_context.is_none()
+            let mode = outcome.materialization.turn.mode;
+            let tool_free = mode.is_tool_free();
+            let native = snapshot.backend.execution_backend
+                == pioneer_protocol::TurnSecurityExecutionBackendKind::Native;
+            if tool_free && !snapshot.permission_profile.denies_all_actions() {
+                return Err(TurnStartFailure::policy_denied(
+                    "This mode requires a no-action policy",
+                ));
+            }
+            if mode.uses_text_model() && (native || tool_free) && snapshot.native_context.is_none()
             {
                 let thread = &outcome.materialization.thread;
-                let provider = self
-                    .provider_registry
-                    .get_or_create_for_workspace(&thread.workspace_id, &thread.model_provider)
-                    .map_err(|e| {
-                        TurnStartFailure::unavailable(format!(
-                            "Native context provider unavailable: {e:#}"
-                        ))
-                    })?;
+                let provider = if native {
+                    self.provider_registry
+                        .get_or_create_for_workspace(&thread.workspace_id, &thread.model_provider)
+                } else {
+                    self.agent_manager.ask_cli_provider(
+                        &thread.workspace_id,
+                        &thread.model_provider,
+                        &snapshot.backend,
+                    )
+                }
+                .map_err(|e| {
+                    TurnStartFailure::unavailable(format!("Context provider unavailable: {e:#}"))
+                })?;
                 crate::compaction::native_budget::validate_manual_authority(
                     provider.as_ref(),
                     &thread.model,
@@ -12123,6 +12323,9 @@ impl MessageProcessor {
             return Ok(());
         }
 
+        if snapshot.permission_profile.denies_all_actions() {
+            return Ok(());
+        }
         for root in self.turn_security_app_read_roots(workspace_id)? {
             crate::turn_security::add_native_runtime_read_root(snapshot, root.as_path());
         }
@@ -15282,6 +15485,11 @@ pub(super) fn provider_model_from_runtime_model_for_reasoning_lookup(
             fine_tuning: None,
             input_modalities: (!model.input_modalities.is_empty())
                 .then_some(model.input_modalities),
+            min_input_images: None,
+            max_input_images: None,
+            video_first_frame: None,
+            speech_voices: vec![],
+            speech_format: None,
             output_modalities: (!model.output_modalities.is_empty())
                 .then_some(model.output_modalities),
         },
@@ -16288,6 +16496,11 @@ mod tests {
                 reasoning,
                 fine_tuning: None,
                 input_modalities: None,
+                min_input_images: None,
+                max_input_images: None,
+                video_first_frame: None,
+                speech_voices: vec![],
+                speech_format: None,
                 output_modalities: None,
                 transcription: None,
             },

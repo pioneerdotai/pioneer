@@ -35,6 +35,8 @@ pub(crate) enum ThreadScreenEvent {
         turn_id: String,
     },
     OpenArtifact(String),
+    OpenFileViewer(AnyView, Entity<crate::FileViewerControls>),
+    CloseFileViewer,
     OpenTaskThread {
         child_thread_id: String,
         title: String,
@@ -52,6 +54,7 @@ pub(crate) struct TimelineView {
     pub(crate) thread_member_input: Option<Arc<ThreadMemberPublication>>,
     pub(crate) thread_capability_input: Option<Arc<ThreadCapabilityPublication>>,
     pub(crate) artifact_input: Option<Arc<ArtifactPublication>>,
+    pub(crate) previewed_artifact_id: Option<String>,
     pub(crate) navigation_input: Arc<ClientNavigationState>,
     task_lineage: Option<TaskThreadLineage>,
     pub(crate) identity_input: Option<
@@ -156,21 +159,31 @@ impl TimelineView {
         self.markdown_highlights.borrow_mut().clear();
         self.thread_timeline_terminal_item.borrow_mut().clear();
     }
+    pub(crate) fn set_viewport_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.thread_timeline_view_state.visible = visible;
+        self.avatar_activities.borrow_mut().set_active(visible, cx);
+        if visible {
+            self.previewed_artifact_id = None;
+        } else {
+            let empty = std::collections::HashSet::new();
+            self.set_row_activities_visible(&empty, cx);
+            self.set_row_terminals_visible(&empty, cx);
+            self.set_row_html_visible(&empty, cx);
+        }
+    }
+
     pub(crate) fn set_visible(
         &mut self,
         visible: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.thread_timeline_view_state.visible = visible;
+        self.set_viewport_visible(visible, cx);
         self.thread_bindings.set_active(visible);
         if visible {
-            self.avatar_activities.borrow_mut().set_active(true, cx);
             self.synchronize_inputs(window, cx);
         } else {
-            self.set_row_activities_visible(&std::collections::HashSet::new(), cx);
-            self.set_row_terminals_visible(&std::collections::HashSet::new(), cx);
-            self.set_row_html_visible(&std::collections::HashSet::new(), cx);
+            self.previewed_artifact_id = None;
             crate::timeline::controller::DesktopTimelineController::exit(self);
             self.measurement_coordinator.cancel();
             self.retained_context = None;
@@ -183,7 +196,6 @@ impl TimelineView {
             self.task_review_views.clear();
             self.message_deletion_view = None;
             self.member_avatar_state.clear();
-            self.avatar_activities.borrow_mut().set_active(false, cx);
         }
     }
     pub(crate) fn current_active_thread_id(&self) -> Option<&str> {
@@ -259,6 +271,22 @@ impl TimelineView {
             self.connection_state == GatewayConnectionState::Connected,
         )
     }
+    pub(crate) fn media_available(&self, artifact_id: &str) -> bool {
+        // The list reflects the latest version. Only its availability matters for a pinned answer.
+        self.artifact_input
+            .as_ref()
+            .and_then(|p| {
+                p.items
+                    .iter()
+                    .find(|s| s.artifact.artifact_id == artifact_id)
+            })
+            .is_none_or(|s| s.artifact.status == pioneer_client::artifacts::ArtifactStatus::Ready)
+    }
+
+    pub(crate) fn can_preview_artifact(&self, artifact_id: &str) -> bool {
+        self.active_artifact_presentation_policy().can_open && self.media_available(artifact_id)
+    }
+
     pub(crate) fn composer_edit_target(&self) -> Option<&ComposerMessageEditTarget> {
         self.composer_input.as_ref().and_then(|p| p.message_edit())
     }
@@ -579,6 +607,7 @@ impl TimelineView {
                 thread_member_input: None,
                 thread_capability_input: None,
                 artifact_input: None,
+                previewed_artifact_id: None,
                 identity_input: None,
                 navigation_input: Arc::default(),
                 task_lineage: None,
@@ -697,7 +726,9 @@ impl TimelineView {
             .as_ref()
             .is_some_and(|p| p.current_auth.is_some())
             && !authorized;
-        if lost_access || (previous_session.is_some() && previous_session != next_session) {
+        let session_ended =
+            lost_access || (previous_session.is_some() && previous_session != next_session);
+        if session_ended {
             self.retire_timeline_rows(cx);
             self.timeline_access_revoked = true;
         }
@@ -722,6 +753,15 @@ impl TimelineView {
                     .map(|status| status.connection_state)
             })
             .unwrap_or(GatewayConnectionState::Disconnected);
+        if session_ended
+            || self
+                .previewed_artifact_id
+                .as_deref()
+                .is_some_and(|id| !self.can_preview_artifact(id))
+        {
+            self.previewed_artifact_id = None;
+            cx.emit(ThreadScreenEvent::CloseFileViewer);
+        }
         if !authorized
             || self.connection_state != GatewayConnectionState::Connected
             || previous_session != next_session

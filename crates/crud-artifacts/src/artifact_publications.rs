@@ -359,3 +359,78 @@ fn missing(message: &str) -> ArtifactCrudError {
         message: message.to_owned(),
     }
 }
+
+impl ArtifactRepository {
+    /// Exact version pins for completed assistant items, including ordinary
+    /// follow-ups inside a task thread. Never join by thread or latest version alone.
+    pub async fn assistant_outputs<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        workspace: &str,
+        keys: &[(String, String, String)],
+    ) -> ArtifactCrudResult<HashMap<(String, String, String), Vec<ArtifactRef>>> {
+        let mut result = HashMap::<(String, String, String), Vec<ArtifactRef>>::new();
+        let keys = keys
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        for chunk in keys.chunks(SOURCE_BATCH) {
+            let mut targets = Condition::any();
+            for (thread, turn, item) in chunk {
+                targets = targets.add(
+                    Condition::all()
+                        .add(artifact_binding::Column::ThreadId.eq(thread.clone()))
+                        .add(artifact_binding::Column::TurnId.eq(turn.clone()))
+                        .add(artifact_binding::Column::TurnItemId.eq(item.clone())),
+                );
+            }
+            let bindings = artifact_binding::Entity::find()
+                .filter(artifact_binding::Column::WorkspaceId.eq(workspace))
+                .filter(
+                    artifact_binding::Column::BindingKind
+                        .eq(binding_kind_to_db(ArtifactBindingKind::AgentOutput)),
+                )
+                .filter(
+                    artifact_binding::Column::Direction
+                        .eq(binding_direction_to_db(ArtifactBindingDirection::Output)),
+                )
+                .filter(artifact_binding::Column::Role.eq(role_to_db(ArtifactRole::Assistant)))
+                .filter(targets)
+                .order_by_asc(artifact_binding::Column::ItemIndex)
+                .order_by_asc(artifact_binding::Column::Id)
+                .all(db)
+                .await
+                .map_err(database_error)?;
+            let pinned = bindings
+                .into_iter()
+                .filter_map(|row| {
+                    Some((
+                        (row.thread_id?, row.turn_id?, row.turn_item_id?),
+                        (row.artifact_id, row.artifact_version_id?),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            let refs = self
+                .list_exact_artifact_refs(
+                    db,
+                    workspace,
+                    &pinned
+                        .iter()
+                        .map(|(_, pin)| pin.clone())
+                        .collect::<Vec<_>>(),
+                )
+                .await?;
+            for (key, pin) in pinned {
+                if let Some(artifact) = refs.get(&pin) {
+                    let outputs = result.entry(key).or_default();
+                    if !outputs.contains(artifact) {
+                        outputs.push(artifact.clone());
+                    }
+                }
+            }
+        }
+        Ok(result)
+    }
+}

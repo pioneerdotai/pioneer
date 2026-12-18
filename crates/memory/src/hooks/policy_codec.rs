@@ -281,7 +281,7 @@ pub(crate) async fn resolve_memory_turn_policy(
     context: MemoryTurnPolicyContext,
     request: MemoryTurnPolicyRequest,
 ) -> MemoryTurnPolicy {
-    if context.mode == ThreadMode::Chat {
+    if context.mode.is_tool_free() {
         return MemoryTurnPolicy::no_use().with_source(
             MemoryPolicySource::StructuredOverride,
             MemoryPolicyReasonCode::ChatModeDisabled,

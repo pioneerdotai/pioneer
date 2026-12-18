@@ -641,7 +641,7 @@ pub(crate) fn accounting_with_entry(
     let reported_cost = reported.map(|amount|json!({
         "amount":amount,"amount_lexical":amount.to_string(),"amount_decimal":tariff::add_amounts("0",&amount.to_string()),
         "unresolved_reason":tariff::add_amounts("0",&amount.to_string()).is_none().then_some("unsupported_reported_decimal_precision_or_range"),
-        "currency":if provider == "openrouter" && ["/chat/completions","/embeddings"].into_iter().any(|path|usage.route==route(crate::providers::openrouter::BASE_URL,path)) {Some("credits")} else {raw.and_then(|r|r["currency"].as_str())},
+        "currency":if provider == "openrouter" && ["/chat/completions","/embeddings","/images"].into_iter().any(|path|usage.route==route(crate::providers::openrouter::BASE_URL,path)) {Some("credits")} else {raw.and_then(|r|r["currency"].as_str())},
         "provenance":"provider_response_usage.cost",
         "details":raw.map(|r|r["cost_details"].clone()),
     }));
@@ -1351,9 +1351,17 @@ impl UsageContext {
         .await
     }
     pub fn prepare_operation(provider: &dyn crate::Provider, model: &str, api: &str) -> Self {
+        let mut profile = provider.embedding_usage_profile();
+        profile.api = api.into();
+        Self::prepare_profile(provider, model, profile)
+    }
+    pub fn prepare_profile(
+        provider: &dyn crate::Provider,
+        model: &str,
+        profile: crate::ProviderUsageProfile,
+    ) -> Self {
         let mut context = Self::capture(provider, model);
-        let profile = provider.embedding_usage_profile();
-        context.api = api.into();
+        context.api = profile.api;
         context.api_version = profile.api_version;
         context.route = profile.route;
         context

@@ -837,6 +837,7 @@ impl Calls {
     }
 
     fn attach_media(&mut self, media: Media, cx: &mut Context<Self>) {
+        crate::audio_player::interrupt(cx);
         let mut updates = media.changes.clone();
         self.media = Some(media);
         self.failed = false;
