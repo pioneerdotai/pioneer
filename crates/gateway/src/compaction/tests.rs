@@ -1090,6 +1090,35 @@ impl HistoryReadObserver {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn compaction_deadlines_follow_unix_time_when_tokio_time_diverges() {
+    let clock = SystemCompactionClock;
+    let deadline = clock.now_ms() + pioneer_compaction::OPERATION_MILLIS;
+    let mut wait = clock.sleep_until(deadline);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+
+    // Separate the two clocks by two hours without changing the host clock.
+    tokio::time::advance(Duration::from_secs(2 * 60 * 60)).await;
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let observed = u128::from(clock.now_ms());
+    let after = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    assert!((before..=after).contains(&observed));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_compaction_deadline_needs_no_timer_tick() {
+    let clock = SystemCompactionClock;
+    let mut wait = clock.sleep_until(clock.now_ms());
+    assert!(futures_util::poll!(&mut wait).is_ready());
+}
+
 struct ManualClock {
     now: tokio::sync::watch::Sender<u64>,
     sleeps: tokio::sync::broadcast::Sender<u64>,

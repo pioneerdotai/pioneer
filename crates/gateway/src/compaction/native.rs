@@ -1147,7 +1147,7 @@ impl pioneer_agent::compaction::controller::NativeContextController
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("context owner stopped"))?;
         let history_store = crate::message::ordinary_history_store(processor.crud_store.as_ref());
-        let clock: Arc<dyn CompactionClock> = Arc::new(SystemCompactionClock::default());
+        let clock = processor.compaction_clock.clone();
         let deadline = clock
             .now_ms()
             .saturating_add(pioneer_compaction::OPERATION_MILLIS)

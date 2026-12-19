@@ -536,7 +536,7 @@ async fn fixture_with_mode(mode: FixtureMode) -> FrozenFixture {
             summarizer,
             Arc::new(Fits),
             Arc::new(Silent),
-            Arc::new(crate::compaction::SystemCompactionClock::default()),
+            Arc::new(crate::compaction::SystemCompactionClock),
         );
         let crate::compaction::CompactionExit::Applied(checkpoint) = runner
             .run(tokio_util::sync::CancellationToken::new())

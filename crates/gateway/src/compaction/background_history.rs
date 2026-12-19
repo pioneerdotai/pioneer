@@ -206,7 +206,7 @@ pub(crate) async fn prepare_completed_history_owned(
     let clock: Arc<dyn CompactionClock> = if root_check_revision.is_some() {
         processor.compaction_clock.clone()
     } else {
-        Arc::new(SystemCompactionClock::default())
+        Arc::new(SystemCompactionClock)
     };
     let deadline = clock
         .now_ms()

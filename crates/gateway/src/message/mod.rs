@@ -1396,7 +1396,7 @@ impl MessageProcessor {
             #[cfg(test)]
             task_output_capture_failures: Arc::new(std::sync::Mutex::new(HashMap::new())),
             context_compaction_config: resilience_config.context_compaction,
-            compaction_clock: Arc::new(crate::compaction::SystemCompactionClock::default()),
+            compaction_clock: Arc::new(crate::compaction::SystemCompactionClock),
             compaction_coordinator: Arc::new(
                 crate::compaction::ContextCompactionCoordinator::default(),
             ),
@@ -6025,7 +6025,7 @@ impl MessageProcessor {
             #[cfg(test)]
             task_output_capture_failures: Arc::new(std::sync::Mutex::new(HashMap::new())),
             context_compaction_config: GatewayContextCompactionConfig::default(),
-            compaction_clock: Arc::new(crate::compaction::SystemCompactionClock::default()),
+            compaction_clock: Arc::new(crate::compaction::SystemCompactionClock),
             compaction_coordinator: Arc::new(
                 crate::compaction::ContextCompactionCoordinator::default(),
             ),

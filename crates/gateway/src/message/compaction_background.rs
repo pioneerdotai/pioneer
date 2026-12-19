@@ -1,7 +1,6 @@
 //! Owned background preparation of active user conversations. Queue rows contain
 //! locators/settings only; the existing canonical history remains authoritative.
 use super::*;
-use crate::compaction::{CompactionClock, SystemCompactionClock};
 use pioneer_compaction::{CompactionSettings, ModelSelection, Transport};
 use pioneer_crud::compaction::{HistoryCheckDiagnostic, HistoryCheckOutcome};
 use serde::{Deserialize, Serialize};
@@ -119,7 +118,6 @@ impl MessageProcessor {
         settings: CompactionSettings,
         deadline: u64,
     ) -> anyhow::Result<()> {
-        let clock = SystemCompactionClock::default();
         let current = ModelSelection {
             service_mode: context
                 .context_budget
@@ -166,7 +164,7 @@ impl MessageProcessor {
         };
         tokio::select! { biased;
             _=context.cancellation.cancelled()=>anyhow::bail!("background history registration cancelled"),
-            _=clock.sleep_until(deadline)=>anyhow::bail!("background history registration deadline exceeded"),
+            _=self.compaction_clock.sleep_until(deadline)=>anyhow::bail!("background history registration deadline exceeded"),
             result=enqueue=>result,
         }
     }

@@ -108,33 +108,31 @@ pub(crate) trait CompactionClock: Send + Sync {
     fn now_ms(&self) -> u64;
     async fn sleep_until(&self, deadline_ms: u64);
 }
-pub(crate) struct SystemCompactionClock {
-    epoch: u64,
-    start: tokio::time::Instant,
-}
-impl Default for SystemCompactionClock {
-    fn default() -> Self {
-        Self {
-            epoch: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-                .min(u64::MAX as u128) as u64,
-            start: tokio::time::Instant::now(),
-        }
-    }
-}
+
+/// Persisted deadlines and WorkSubscription::wait use Unix time. Reconstructing
+/// it from an Instant can leave discovery behind the scheduler after system sleep.
+pub(crate) struct SystemCompactionClock;
+
 #[async_trait]
 impl CompactionClock for SystemCompactionClock {
     fn now_ms(&self) -> u64 {
-        self.epoch
-            .saturating_add(self.start.elapsed().as_millis().min(u64::MAX as u128) as u64)
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u64::MAX as u128) as u64
     }
+
     async fn sleep_until(&self, deadline_ms: u64) {
-        tokio::time::sleep(Duration::from_millis(
-            deadline_ms.saturating_sub(self.now_ms()),
-        ))
-        .await;
+        // A Tokio timer may pause during suspend. Recheck the wall clock on
+        // long waits without waking the caller or repeating database discovery.
+        loop {
+            let remaining_ms = deadline_ms.saturating_sub(self.now_ms());
+            if remaining_ms == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(remaining_ms.min(30_000))).await;
+        }
     }
 }
 

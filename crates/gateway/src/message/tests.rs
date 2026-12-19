@@ -82163,6 +82163,35 @@ pub(super) async fn setup_workspace_message_processor() -> (
     )
 }
 
+struct ManualCompactionClock(tokio::sync::watch::Sender<u64>);
+
+impl ManualCompactionClock {
+    fn new(now: u64) -> Self {
+        Self(tokio::sync::watch::channel(now).0)
+    }
+
+    fn set(&self, now: u64) {
+        self.0.send_replace(now);
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::compaction::CompactionClock for ManualCompactionClock {
+    fn now_ms(&self) -> u64 {
+        *self.0.borrow()
+    }
+
+    async fn sleep_until(&self, deadline: u64) {
+        let mut time = self.0.subscribe();
+        loop {
+            if *time.borrow_and_update() >= deadline {
+                return;
+            }
+            time.changed().await.expect("clock owner");
+        }
+    }
+}
+
 struct Phase13CompactionHarness {
     processor: Arc<MessageProcessor>,
     crud_store: Arc<CrudStore>,
@@ -88029,10 +88058,13 @@ async fn check_foreground_native_preparation(expire: bool) {
         .unwrap();
     let harness = setup_phase_13_compaction_harness(registry).await;
     let Phase13CompactionHarness {
-        processor,
+        mut processor,
         crud_store: store,
         workspace_id: workspace,
     } = harness;
+    let start_ms = processor.compaction_clock.now_ms();
+    let clock = Arc::new(ManualCompactionClock::new(start_ms));
+    Arc::make_mut(&mut processor).compaction_clock = clock.clone();
     processor
         .apply_compaction_settings(pioneer_compaction::CompactionSettings {
             selection: Some(pioneer_compaction::ModelSelection {
@@ -88181,17 +88213,13 @@ async fn check_foreground_native_preparation(expire: bool) {
     );
 
     let owner = crate::compaction::native_owner(&workspace, thread_id);
-    tokio::time::pause();
-    let elapsed = if expire {
-        Duration::from_millis(pioneer_compaction::OPERATION_MILLIS)
+    // Advance the compaction clock while the third summary request is blocked.
+    if expire {
+        clock.set(start_ms + pioneer_compaction::OPERATION_MILLIS);
     } else {
-        Duration::from_secs(121)
-    };
-    // The runner uses Tokio time and the item watchdog accepts a Unix clock sample.
-    tokio::time::advance(elapsed).await;
-    tokio::time::resume();
-    if !expire {
-        let now = phase_13_now_secs() + elapsed.as_secs() as i64;
+        // The watchdog timestamps the item after fixture setup, using Unix seconds.
+        let now = phase_13_now_secs() + 121;
+        clock.set(now as u64 * 1000);
         let (candidates, next) = processor
             .poll_timeout_candidate_page_for_turn(turn_id, now, 64, None)
             .await
