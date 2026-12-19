@@ -119,7 +119,7 @@ impl MessageProcessor {
         settings: CompactionSettings,
         deadline: u64,
     ) -> anyhow::Result<()> {
-        let clock = SystemCompactionClock::default();
+        let clock = SystemCompactionClock;
         let current = ModelSelection {
             service_mode: context
                 .context_budget
