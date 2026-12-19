@@ -53,6 +53,44 @@ impl<'a> ProjectionContext<'a> {
     }
 }
 
+/// A concurrent publication is outside the capture fence. Require the exact
+/// new head to project onto the accepted input, even for this context's own
+/// messages. Never advance the CAS target using only a compatible ancestor.
+pub(super) async fn adopt_publication(
+    store: &CrudStore,
+    workspace: &str,
+    thread: &str,
+    allowed: &BTreeSet<String>,
+    head: &str,
+    messages: &mut Vec<ChatMessage>,
+    resolver: &mut super::coverage::CheckpointGraphResolver,
+) -> Result<()> {
+    let _stage = pioneer_observability::turn_startup::current_stage(Stage::CompactionReproject);
+    let owner = super::native::native_owner(workspace, thread);
+    ensure!(
+        store
+            .compaction_checkpoint_source(workspace, thread, head)
+            .await?
+            .is_some(),
+        "concurrent checkpoint is no longer available"
+    );
+    project_checkpoint_with_resolver(
+        store,
+        ProjectionContext {
+            workspace,
+            context_thread: thread,
+            source_thread: thread,
+            owner: &owner,
+            allowed,
+            allow_historical_gaps: false,
+        },
+        head,
+        messages,
+        resolver,
+    )
+    .await
+}
+
 /// Select a whole compatible checkpoint from the captured head's ancestry.
 /// A later summary must never import work past a TaskRun/fork boundary. Failure
 /// to find an exact projection leaves the original selected history intact;

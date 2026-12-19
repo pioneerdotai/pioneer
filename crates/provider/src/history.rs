@@ -2,7 +2,7 @@
 //! owner may put it back on the wire.  This module derives an outbound view of
 //! completed history without changing the stored messages.
 
-use crate::{CanonicalProviderRoundEnvelope, ChatMessage, ChatRequest, ProviderReplayState, Role};
+use crate::{ChatMessage, ChatRequest, ProviderReplayState, Role};
 use anyhow::{Result, anyhow};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -325,29 +325,6 @@ pub(crate) fn deepseek_thinking_required(
                                 })
                     }))
         })
-}
-
-/// Render a verified canonical provider-round source as portable summarizer
-/// material. The source bytes remain the integrity authority; this projection
-/// is created only after loading those exact bytes and is never persisted back.
-pub fn portable_history_payload(payload: &str) -> String {
-    let Ok(mut envelope) = serde_json::from_str::<CanonicalProviderRoundEnvelope>(payload) else {
-        return payload.to_owned();
-    };
-    remove_provider_state(&mut envelope.message);
-    serde_json::to_string(&envelope).unwrap_or_else(|_| payload.to_owned())
-}
-
-/// The accepted legacy Task basis is a typed array, not arbitrary user JSON.
-/// Its original bytes remain authoritative for source identity and integrity.
-pub fn portable_task_basis_payload(payload: &str) -> Result<String> {
-    let messages: Vec<ChatMessage> = serde_json::from_str(payload)?;
-    Ok(serde_json::to_string(
-        &messages
-            .iter()
-            .map(portable_history_message)
-            .collect::<Vec<_>>(),
-    )?)
 }
 
 /// Build the representation that a selected provider will actually receive.
@@ -722,14 +699,12 @@ mod tests {
                 {"type":"reasoning.encrypted","data":"opaque-token"}
             ]}),
         ));
-        let original = serde_json::to_string(&vec![
+        let original = [
             ChatMessage::user("question"),
             assistant,
             ChatMessage::assistant("final result"),
-        ])
-        .unwrap();
-        let projected = portable_task_basis_payload(&original).unwrap();
-        let messages: Vec<ChatMessage> = serde_json::from_str(&projected).unwrap();
+        ];
+        let messages = original.each_ref().map(portable_history_message);
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[0].content, "question");
         assert_eq!(
@@ -742,9 +717,17 @@ mod tests {
                 .iter()
                 .all(|message| message.provider_replay_state.is_none())
         );
-        assert!(!projected.contains("opaque-token"));
-        assert_eq!(portable_task_basis_payload(&projected).unwrap(), projected);
-        assert!(original.contains("opaque-token"));
+        assert!(
+            !serde_json::to_string(&messages)
+                .unwrap()
+                .contains("opaque-token")
+        );
+        assert_eq!(messages.each_ref().map(portable_history_message), messages);
+        assert!(
+            serde_json::to_string(&original)
+                .unwrap()
+                .contains("opaque-token")
+        );
     }
 
     #[test]
@@ -1051,49 +1034,38 @@ mod tests {
     }
 
     #[test]
-    fn compaction_payload_keeps_envelope_identity_and_reasoning_without_opaque_state() {
-        let envelope = CanonicalProviderRoundEnvelope {
-            ui_copies: None,
-            version: 1,
-            round_id: "round".into(),
-            termination: crate::ProviderTermination::ToolCalls,
-            message: ChatMessage::assistant_tool_calls_with_provider_state(
-                None::<String>,
-                None::<String>,
-                vec![ProviderToolCall {
-                    id: "call".into(),
-                    name: "inspect".into(),
-                    arguments: "{}".into(),
-                }],
-                Some(ProviderReplayState::new(
-                    "openrouter",
-                    serde_json::json!({
-                        "reasoning_details": [
-                            {"type":"reasoning.encrypted","data":"opaque-secret"},
-                            {"type":"reasoning.summary","summary":"portable reasoning"}
-                        ]
-                    }),
-                )),
-            ),
-            calls: vec![crate::ProviderCallIdentity {
-                provider_call_id: "call".into(),
-                turn_item_id: "item".into(),
-                ordinal: 0,
+    fn portable_tool_call_keeps_identity_and_reasoning_without_opaque_state() {
+        let message = ChatMessage::assistant_tool_calls_with_provider_state(
+            None::<String>,
+            None::<String>,
+            vec![ProviderToolCall {
+                id: "call".into(),
+                name: "inspect".into(),
+                arguments: "{}".into(),
             }],
-        };
-        let canonical = serde_json::to_string(&envelope).unwrap();
-
-        let projected = portable_history_payload(&canonical);
-        let decoded: CanonicalProviderRoundEnvelope = serde_json::from_str(&projected).unwrap();
-
-        assert_eq!(decoded.round_id, "round");
-        assert_eq!(decoded.calls, envelope.calls);
+            Some(ProviderReplayState::new(
+                "openrouter",
+                serde_json::json!({
+                    "reasoning_details": [
+                        {"type":"reasoning.encrypted","data":"opaque-secret"},
+                        {"type":"reasoning.summary","summary":"portable reasoning"}
+                    ]
+                }),
+            )),
+        );
+        let canonical = serde_json::to_string(&message).unwrap();
+        let projected = portable_history_message(&message);
+        assert_eq!(projected.tool_calls, message.tool_calls);
         assert_eq!(
-            decoded.message.reasoning_content.as_deref(),
+            projected.reasoning_content.as_deref(),
             Some("portable reasoning")
         );
-        assert!(decoded.message.provider_replay_state.is_none());
-        assert!(!projected.contains("opaque-secret"));
-        assert_eq!(serde_json::to_string(&envelope).unwrap(), canonical);
+        assert!(projected.provider_replay_state.is_none());
+        assert!(
+            !serde_json::to_string(&projected)
+                .unwrap()
+                .contains("opaque-secret")
+        );
+        assert_eq!(serde_json::to_string(&message).unwrap(), canonical);
     }
 }

@@ -23,6 +23,16 @@ pub use crate::history_turn_pages::{
 };
 pub use crate::history_turn_pages::{history_before, history_event_before, history_input_before};
 
+/// Candidate read boundary and the earlier sources the Gateway must reconcile
+/// before restricting the turn reader to that boundary.
+#[derive(Debug, PartialEq)]
+pub struct CheckpointHistoryTail {
+    pub first: i64,
+    pub modes: serde_json::Value,
+    pub events: Vec<CheckpointPrefixEvent>,
+    pub early: Vec<SourceRef>,
+}
+
 /// An exact earlier event whose visibility needs the Gateway's typed projector.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct CheckpointPrefixEvent {

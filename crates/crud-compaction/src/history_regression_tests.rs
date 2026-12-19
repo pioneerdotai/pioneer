@@ -508,6 +508,29 @@ async fn cancellation_releases_writer_and_reader_is_physically_read_only() {
 async fn tool_result_lookup_never_crosses_workspace_thread_or_turn() {
     let store = store().await;
     store.database_connection().execute_unprepared("INSERT INTO turn_llm_context(id,turn_id,item_id,sequence,source,payload,output_policy_snapshot,created_at) VALUES ('result','turn','call-item',1,'tool_result_v2','{}','{}',CURRENT_TIMESTAMP)").await.unwrap();
+    let source = SourceRef {
+        scope: "context:turn".into(),
+        id: "result".into(),
+        version: "revision:1".into(),
+    };
+    assert_eq!(
+        store
+            .compaction_context_payload("ws", "thread", &source)
+            .await
+            .unwrap(),
+        Some(("{}".to_owned(), Some("call-item".to_owned())))
+    );
+    let stale = SourceRef {
+        version: "revision:2".into(),
+        ..source.clone()
+    };
+    assert!(
+        store
+            .compaction_context_payload("ws", "thread", &stale)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         store
             .compaction_tool_result_id("ws", "thread", "turn", "call-item")
@@ -521,6 +544,17 @@ async fn tool_result_lookup_never_crosses_workspace_thread_or_turn() {
         ("ws", "other", "turn"),
         ("ws", "thread", "other"),
     ] {
+        let wrong = SourceRef {
+            scope: format!("context:{turn}"),
+            ..source.clone()
+        };
+        assert!(
+            store
+                .compaction_context_payload(workspace, thread, &wrong)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(
             store
                 .compaction_tool_result_id(workspace, thread, turn, "call-item")
@@ -3529,6 +3563,7 @@ async fn deadline_saved_ready_candidate_commit_expiry_refuses_resume_without_cha
             corrections: 0,
             target_tokens: 10,
             source_text_projection_version: 0,
+            input_renderings: Default::default(),
             cursor: pioneer_compaction::runner::SourceCursor {
                 unit: 1,
                 ..Default::default()

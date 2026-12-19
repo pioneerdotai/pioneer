@@ -23,8 +23,9 @@ pub use pioneer_crud_compaction::checkpoint_proofs::{
 };
 pub use pioneer_crud_compaction::frozen_output::PreparedTaskOutput;
 pub use pioneer_crud_compaction::history::{
-    AcceptedTaskBasis, CheckpointPrefixEvent, ChildHistoryParent, HistoryCausalBoundary,
-    HistoryReadFence, HistoryTurnBoundary, TaskInputCopyAlias, event_projection_metadata,
+    AcceptedTaskBasis, CheckpointHistoryTail, CheckpointPrefixEvent, ChildHistoryParent,
+    HistoryCausalBoundary, HistoryReadFence, HistoryTurnBoundary, TaskInputCopyAlias,
+    event_projection_metadata,
 };
 pub use pioneer_crud_compaction::history_check_result::{
     HistoryCheckDiagnostic, HistoryCheckOutcome,

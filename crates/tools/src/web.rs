@@ -1,3 +1,4 @@
+use pioneer_protocol::{ToolMetadata, ToolMetadataValue};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -80,6 +81,88 @@ pub struct DownloadModelPayload {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durability_warning: Option<String>,
+}
+
+// The timeline and model history must agree on exactly which fields and
+// captions can be reproduced from the structured result.
+pub fn web_search_title(query: Option<&str>, count: impl std::fmt::Display) -> String {
+    match query {
+        Some(query) => format!("web_search found {count} result(s) for {query}"),
+        None => format!("web_search found {count} result(s)"),
+    }
+}
+
+pub fn web_fetch_title(url: Option<&str>) -> String {
+    url.map(|url| format!("Fetched {url}"))
+        .unwrap_or_else(|| "web_fetch completed".to_owned())
+}
+
+pub fn download_title(url: Option<&str>) -> String {
+    url.map(|url| format!("Downloaded {url}"))
+        .unwrap_or_else(|| "download completed".to_owned())
+}
+
+pub fn web_search_results_from_metadata(
+    metadata: &ToolMetadata,
+) -> Vec<pioneer_protocol::WebSearchResultItem> {
+    metadata
+        .get("results")
+        .and_then(ToolMetadataValue::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    serde_json::from_value::<WebSearchModelPayloadResult>(item.to_json()).ok()
+                })
+                .map(|result| pioneer_protocol::WebSearchResultItem {
+                    rank: result.rank,
+                    title: result.title,
+                    url: result.url,
+                    snippet: result.snippet,
+                    source: result.source,
+                    published_at: result.published_at,
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+#[derive(serde::Deserialize)]
+struct WebSearchModelPayloadResult {
+    rank: usize,
+    title: String,
+    url: String,
+    #[serde(default)]
+    snippet: String,
+    source: String,
+    #[serde(default)]
+    published_at: Option<String>,
+}
+
+pub fn web_fetch_links_from_metadata(
+    metadata: &ToolMetadata,
+) -> Vec<pioneer_protocol::WebFetchLink> {
+    metadata
+        .get("links")
+        .and_then(ToolMetadataValue::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let fields = item.as_object()?;
+                    let text = fields.get("text").and_then(ToolMetadataValue::as_str)?;
+                    let url = fields
+                        .get("url")
+                        .or_else(|| fields.get("href"))
+                        .and_then(ToolMetadataValue::as_str)?;
+                    Some(pioneer_protocol::WebFetchLink {
+                        text: text.to_owned(),
+                        url: url.to_owned(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
 }
 
 pub fn render_web_search_ui_text(payload: &WebSearchModelPayload) -> String {

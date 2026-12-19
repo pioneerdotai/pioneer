@@ -5451,12 +5451,14 @@ impl Provider for CaptureSummaryProvider {
             .lock()
             .expect("capture summary requests lock")
             .push(request);
+        // A waiter may arm the next call as soon as it sees this notification.
+        let pause = self.pause_first.swap(false, Ordering::SeqCst);
         self.request_recorded.notify_one();
         let delay_ms = self.first_delay_ms.swap(0, Ordering::SeqCst);
         if delay_ms > 0 {
             sleep(Duration::from_millis(delay_ms as u64)).await;
         }
-        if self.pause_first.swap(false, Ordering::SeqCst) {
+        if pause {
             self.release_first.notified().await;
         }
         Ok(ChatResponse {
@@ -35069,8 +35071,8 @@ async fn cancelling_cli_history_transfer_stops_before_provider_start_and_release
         "cancel-open",
     )
     .await;
-    let background_token = tokio_util::sync::CancellationToken::new();
-    let background_lease = if pause_summarizer {
+    let incumbent_token = tokio_util::sync::CancellationToken::new();
+    let incumbent_lease = if pause_summarizer {
         None
     } else {
         Some(
@@ -35079,8 +35081,8 @@ async fn cancelling_cli_history_transfer_stops_before_provider_start_and_release
                 .acquire(
                     &workspace,
                     thread,
-                    crate::compaction::ContextWorkPriority::Background,
-                    &background_token,
+                    crate::compaction::ContextWorkPriority::Foreground,
+                    &incumbent_token,
                 )
                 .await
                 .unwrap()
@@ -35155,11 +35157,11 @@ async fn cancelling_cli_history_transfer_stops_before_provider_start_and_release
         .await
         .expect("paused foreground summarizer should forward its live heartbeat");
     } else {
-        let background_cancel = background_lease.as_ref().unwrap().cancellation();
+        let incumbent = incumbent_lease.as_ref().unwrap();
         // Drive the request to the real coordinator wait, then leave it parked
         // so Stop must complete without help from the preparation's cleanup.
         tokio::select! {
-            reached = timeout(Duration::from_secs(180), background_cancel.cancelled()) => {
+            reached = timeout(Duration::from_secs(180), incumbent.wait_for_next_foreground()) => {
                 reached.expect("foreground transfer should reach the coordinator");
             }
             () = &mut start_work => panic!("foreground transfer should wait for the coordinator"),
@@ -35192,7 +35194,9 @@ async fn cancelling_cli_history_transfer_stops_before_provider_start_and_release
             .contains_key(turn),
         "cancelled foreground preparation must release its session lease"
     );
-    drop(background_lease);
+    if let Some(incumbent) = incumbent_lease {
+        assert!(!incumbent.cancellation().is_cancelled());
+    }
     if pause_summarizer {
         summary.release_paused_call();
     }
@@ -89702,6 +89706,201 @@ async fn production_background_preflight_ignores_technical_noise_but_budgets_rea
 #[pioneer_postgres_test::postgres_test]
 async fn completed_cli_history_uses_general_api_without_primary_cli_or_new_turns() {
     check_completed_history(false, false, false, false, false).await;
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn completed_history_resumes_a_committed_prefix_after_cancellation_and_new_input() {
+    use pioneer_compaction::{
+        CompactionSettings, ModelSelection, Transport,
+        runner::{RunnerPhase, RunnerState},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    struct ObservePublication {
+        stop: Option<CancellationToken>,
+        applied: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::compaction::CompactionObserver for ObservePublication {
+        async fn started(&self, _: &str, _: &RunnerState) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn heartbeat(&self, _: &str) {}
+        async fn terminal(&self, _: &str, state: &RunnerState) -> anyhow::Result<()> {
+            if let RunnerPhase::Applied { checkpoint } = &state.phase {
+                self.applied.lock().unwrap().push(checkpoint.clone());
+                if let Some(stop) = &self.stop {
+                    stop.cancel();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    crate::compaction::load_test_catalog();
+    let summary = pioneer_compaction::summary::HEADINGS
+        .iter()
+        .map(|heading| format!("{heading}\nDurable prefix fact."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let provider = Arc::new(CaptureSummaryProvider::new(summary));
+    let harness =
+        setup_phase_13_compaction_harness(phase_13_provider_registry(provider.clone())).await;
+    let store = &harness.crud_store;
+    let workspace = harness.workspace_id.as_str();
+    let thread = "cumulative-cli";
+    let owner = crate::compaction::native_owner(workspace, thread);
+    let current = ModelSelection {
+        transport: Transport::Claude,
+        instance: "fixture-cli".into(),
+        model: "unknown-cli-model".into(),
+        service_mode: None,
+        context_authority: None,
+        context_window: None,
+        effort: None,
+    };
+    let settings = CompactionSettings {
+        selection: Some(ModelSelection {
+            transport: Transport::Api,
+            instance: "summary-capture".into(),
+            model: "test-model".into(),
+            ..current.clone()
+        }),
+    };
+    let append = async |turn: &str, text: &str| {
+        seed_cli_runtime_turn_with_text(
+            store,
+            workspace,
+            "fixture-cli",
+            "claude",
+            thread,
+            turn,
+            "primary-session",
+            text,
+        )
+        .await;
+        let mut completed = store.get_turn(thread, turn).await.unwrap().unwrap().1;
+        completed.status = TurnStatus::Completed;
+        store
+            .materialize_turn_completed(
+                TurnCompletedNotification {
+                    workspace_id: workspace.into(),
+                    thread_id: thread.into(),
+                    turn: completed,
+                },
+                phase_13_now_secs(),
+            )
+            .await
+            .unwrap();
+    };
+    let run = async |turn: &str, observer: Arc<ObservePublication>, cancel: CancellationToken| {
+        crate::compaction::prepare_completed_history(
+            &harness.processor,
+            workspace,
+            thread,
+            turn,
+            &current,
+            &settings,
+            None,
+            observer,
+            cancel,
+        )
+        .await
+        .unwrap()
+    };
+    // Each input alone exceeds the fallback context. A partial response
+    // from the summarizer must never make that input disappear.
+    for (turn, marker) in [
+        ("cumulative-1", "first-raw"),
+        ("cumulative-2", "second-raw"),
+        ("cumulative-3", "third-raw"),
+    ] {
+        append(turn, &format!("{marker} {}", "history ".repeat(60_000))).await;
+    }
+    let cancel = CancellationToken::new();
+    let interrupt = Arc::new(ObservePublication {
+        stop: Some(cancel.clone()),
+        applied: Default::default(),
+    });
+    assert!(
+        run("cumulative-3", interrupt.clone(), cancel)
+            .await
+            .is_none()
+    );
+    let prefix = store
+        .compaction_head(&owner)
+        .await
+        .unwrap()
+        .expect("published prefix");
+    assert_eq!(
+        interrupt.applied.lock().unwrap().as_slice(),
+        std::slice::from_ref(&prefix)
+    );
+    assert!(
+        store
+            .compaction_checkpoint_source(workspace, thread, &prefix)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    crate::compaction::test_support::remove_published_runner_stamp(store, &prefix).await;
+    append("cumulative-4", "late input to retain").await;
+    let preflight = crate::compaction::observe_completed_history_preflight(
+        store,
+        workspace,
+        thread,
+        "cumulative-4",
+    );
+    let resume = Arc::new(ObservePublication {
+        stop: None,
+        applied: Default::default(),
+    });
+    let final_head = run("cumulative-4", resume.clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    let resumed = preflight.snapshot().unwrap();
+    let contains = |text: &str| {
+        resumed
+            .request
+            .messages
+            .iter()
+            .any(|message| message.content.contains(text))
+    };
+    assert!(!contains("first-raw"));
+    assert!(contains("Durable prefix fact."));
+    assert!(contains("second-raw") && contains("third-raw") && contains("late input to retain"));
+    assert_ne!(prefix, final_head);
+    assert_eq!(resume.applied.lock().unwrap().len(), 2);
+    assert_eq!(
+        store.compaction_head(&owner).await.unwrap(),
+        Some(final_head.clone())
+    );
+
+    crate::compaction::test_support::remove_published_runner_stamp(store, &final_head).await;
+    let calls = provider.call_count();
+    assert!(
+        run("cumulative-4", resume, CancellationToken::new())
+            .await
+            .is_none()
+    );
+    let ready = preflight.snapshot().unwrap();
+    assert!(ready.fits);
+    assert!(
+        ready
+            .request
+            .messages
+            .iter()
+            .any(|message| message.content.contains("late input to retain"))
+    );
+    assert!(
+        ready
+            .request
+            .messages
+            .iter()
+            .all(|message| !message.content.contains("-raw"))
+    );
+    assert_eq!(provider.call_count(), calls);
 }
 
 #[pioneer_postgres_test::postgres_test]

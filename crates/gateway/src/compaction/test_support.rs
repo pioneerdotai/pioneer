@@ -6,6 +6,19 @@ use pioneer_agent::compaction::controller::{
 use pioneer_compaction::CompactionSettings;
 use pioneer_provider::{ChatRequest, ProviderRegistry};
 
+/// Model an already published checkpoint from a build without a compatible
+/// cursor. Its summary, source proofs and coverage stay untouched.
+pub(crate) async fn remove_published_runner_stamp(store: &CrudStore, head: &str) {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    let result = store.database_connection().execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE compaction_runner_state SET state=(state::jsonb-'source_text_projection_version')::json
+         WHERE operation_id=(SELECT operation_id FROM compaction_checkpoint WHERE id=$1 AND status='applied')",
+        [head.into()],
+    )).await.unwrap();
+    assert_eq!(result.rows_affected(), 1);
+}
+
 /// Freeze one accepted parent line at admission. Source revisions are checked
 /// during rendering and restoration; the epoch check also detects edits to rows
 /// omitted by a concurrent edit/delete during discovery. Appends beyond the

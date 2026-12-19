@@ -252,7 +252,7 @@ pub async fn compaction_operation_for_plan<C: ConnectionTrait>(
 }
 
 /// One bounded diagnostic lookup for progress on the current context head.
-/// Historical failures cannot obstruct new plans after the head advances.
+/// Only compatible progress on this head can block a new admission.
 /// Never supplies a cursor to a different plan.
 pub async fn compaction_invalid_completion_progress<C: ConnectionTrait>(
     db: &C,
@@ -276,13 +276,18 @@ pub async fn compaction_invalid_completion_progress<C: ConnectionTrait>(
                 Expr::col((compaction_context::Entity, compaction_context::Column::Head)),
             ],
         ))
-        .filter(Expr::cust(
+        .filter(Expr::cust_with_values(
             r#"EXISTS (SELECT 1 FROM compaction_runner_state s
             WHERE s.operation_id=compaction_operation.id
+            AND s.state->>'source_text_projection_version' = $1
             AND (s.state->'phase'->'Failed'->>'kind')='InvalidCompletion'
             AND ((s.state->'cursor'->>'unit')::bigint>0
                 OR (s.state->'cursor'->>'source')::bigint>0
                 OR (s.state->'cursor'->>'character')::bigint>0))"#,
+            [
+                pioneer_compaction::runner::MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION
+                    .to_string(),
+            ],
         ))
         .order_by_asc(compaction_operation::Column::Id)
         .limit(1)

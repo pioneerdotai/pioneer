@@ -293,6 +293,18 @@ impl CrudStore {
             .await
     }
 
+    pub async fn compaction_resume_background_deadline(
+        &self,
+        operation: &str,
+        execution_turn: &str,
+        deadline_ms: u64,
+        revision: i64,
+    ) -> Result<bool> {
+        self.compaction_store()
+            .compaction_resume_background_deadline(operation, execution_turn, deadline_ms, revision)
+            .await
+    }
+
     pub async fn compaction_resume_for_preparation(
         &self,
         operation: &str,

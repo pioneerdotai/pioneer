@@ -95,6 +95,10 @@ macro_rules! stages { ($($variant:ident => $name:literal),* $(,)?) => {
     impl Stage { pub fn name(self)-> &'static str { match self { $(Self::$variant=>$name),* } } }
 }; }
 stages! {
+ CompactionBatchWait=>"compaction.batch.wait",
+ CompactionPublishWait=>"compaction.publish.wait",
+ CompactionSummaryAccess=>"compaction.summary.access",
+ CompactionReproject=>"compaction.checkpoint.reproject",
  ComposerPrepare=>"task.composer.prepare",
  ComposerMaterialize=>"task.composer.materialize",
  SkillsNormalize=>"turn.skills.normalize",

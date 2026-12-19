@@ -739,7 +739,13 @@ pub async fn record_history_result(
             failures: Set(failures),
             next_attempt_ms: Set(due),
             diagnostic: Set(Some(diagnostic)),
-            attempt_deadline_ms: Set(None),
+            // The same runner will resume after its persisted backoff. Only a
+            // settled check quantum may relinquish its original deadline.
+            attempt_deadline_ms: if matches!(outcome, HistoryCheckOutcome::RunnerBackoff(_)) {
+                sea_orm::ActiveValue::NotSet
+            } else {
+                Set(None)
+            },
             revision: Set(revision + 1),
             ..Default::default()
         })

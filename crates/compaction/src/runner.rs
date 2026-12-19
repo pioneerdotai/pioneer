@@ -4,14 +4,19 @@
 use crate::{ATTEMPT_MILLIS, ModelBudget, summary::SummaryRetryFeedback};
 use serde::{Deserialize, Serialize};
 
-/// The next source-text representation after main's historical-command v1.
-pub const PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION: u32 = 2;
-/// Adds typed legacy Task-basis projection without changing v0/v1/v2 cursor offsets.
-pub const PORTABLE_TASK_BASIS_SOURCE_TEXT_PROJECTION_VERSION: u32 = 3;
-/// Adds typed commentary projection while preserving every earlier cursor representation.
-pub const COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION: u32 = 4;
-/// Pinned at admission, including across partial source retries.
-pub const TRANSFER_SOURCE_TEXT_PROJECTION_VERSION: u32 = 5;
+/// Compatibility of unfinished work with the current model history.
+/// Change this when the same cursor could refer to different text. Published
+/// checkpoints are identified by their source coverage, independently of this.
+pub const MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION: u32 = 9;
+
+/// Sparse instructions for sources represented by another input in the
+/// accepted model history. Keys are final manifest ordinals, never payloads.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum InputRendering {
+    CoveredByProjection,
+    SuppressCopyMedia,
+}
+pub type InputRenderings = std::collections::BTreeMap<u64, InputRendering>;
 
 /// Pending entries are this operation's own immutable checkpoint IDs (or
 /// the admitted basis). No text or cross-owner ancestry enters runner state.
@@ -128,10 +133,11 @@ pub struct RunnerState {
     #[serde(default)]
     pub overflow_input_ceiling: Option<u64>,
     pub target_tokens: u64,
-    /// Text representation used by persisted character cursors. Version zero
-    /// is the legacy canonical payload and is retained for pre-upgrade runs.
+    /// Missing stamps deserialize to zero and cannot resume.
     #[serde(default)]
     pub source_text_projection_version: u32,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub input_renderings: InputRenderings,
     pub cursor: SourceCursor,
     pub previous_checkpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,6 +169,10 @@ pub enum RunnerAction {
 }
 
 impl RunnerState {
+    pub fn has_current_projection(&self) -> bool {
+        self.source_text_projection_version == MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION
+    }
+
     pub fn new(
         deadline_ms: u64,
         model: &ModelBudget,
@@ -185,7 +195,8 @@ impl RunnerState {
             overflow_rejections: 0,
             overflow_input_ceiling: None,
             target_tokens,
-            source_text_projection_version: COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION,
+            source_text_projection_version: MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION,
+            input_renderings: Default::default(),
             cursor: SourceCursor::default(),
             previous_checkpoint,
             reduction: None,
@@ -273,6 +284,26 @@ impl RunnerState {
         now_ms: u64,
         retry_after_ms: Option<u64>,
     ) -> anyhow::Result<Self> {
+        self.attempt_failed_inner(kind, now_ms, retry_after_ms, false)
+    }
+
+    /// The completed-history owner can wake after the operation expires.
+    /// Preserve the retry receipt (including Retry-After) across that boundary.
+    pub fn background_transport_failure(
+        &self,
+        now_ms: u64,
+        retry_after_ms: u64,
+    ) -> anyhow::Result<Self> {
+        self.attempt_failed_inner(FailureKind::Transient, now_ms, Some(retry_after_ms), true)
+    }
+
+    fn attempt_failed_inner(
+        &self,
+        kind: FailureKind,
+        now_ms: u64,
+        retry_after_ms: Option<u64>,
+        background_transport: bool,
+    ) -> anyhow::Result<Self> {
         let RunnerPhase::Attempt { purpose, .. } = self.phase else {
             anyhow::bail!("no current attempt")
         };
@@ -293,7 +324,7 @@ impl RunnerState {
         } else {
             self.portion_attempts
         };
-        if now_ms >= self.deadline_ms {
+        if now_ms >= self.deadline_ms && !background_transport {
             next.phase = RunnerPhase::Failed {
                 kind: FailureKind::Deadline,
             };
@@ -340,7 +371,7 @@ impl RunnerState {
             };
             let delay = [2_000_u64, 8_000][retry as usize].max(retry_after_ms.unwrap_or(0));
             let not_before_ms = now_ms.saturating_add(delay);
-            if not_before_ms >= self.deadline_ms {
+            if not_before_ms >= self.deadline_ms && !background_transport {
                 next.phase = RunnerPhase::Failed {
                     kind: FailureKind::Deadline,
                 };
@@ -483,12 +514,14 @@ impl RunnerState {
     /// Invalid completions resume only through a new foreground admission.
     /// Missing legacy phase is unambiguous only before any correction.
     pub fn can_resume_invalid_completion(&self) -> bool {
-        matches!(
-            self.phase,
-            RunnerPhase::Failed {
-                kind: FailureKind::InvalidCompletion
-            }
-        ) && self.cursor > SourceCursor::default()
+        self.has_current_projection()
+            && matches!(
+                self.phase,
+                RunnerPhase::Failed {
+                    kind: FailureKind::InvalidCompletion
+                }
+            )
+            && self.cursor > SourceCursor::default()
             && self.previous_checkpoint.is_some()
             && match self.resume_phase {
                 Some(RunnerPhase::Ready {
@@ -519,13 +552,61 @@ impl RunnerState {
         next.diagnostic = None;
         Ok(next)
     }
+    /// Only for a newly claimed check on the same completed root Turn.
+    /// Before the first candidate there is no checkpoint to restore: the
+    /// frozen plan itself is the starting point. Never refund a spent call.
+    pub fn resume_background_deadline(&self, deadline_ms: u64) -> Option<Self> {
+        if !self.has_current_projection()
+            || !matches!(
+                self.phase,
+                RunnerPhase::Failed {
+                    kind: FailureKind::Deadline
+                }
+            )
+            || deadline_ms <= self.deadline_ms
+            || self
+                .portion_attempts
+                .checked_sub(self.overflow_rejections)?
+                >= 3
+        {
+            return None;
+        }
+        let phase = self.resume_phase.as_ref()?;
+        let waiting = matches!(phase, RunnerPhase::Backoff { .. })
+            && self.retries > 0
+            && self
+                .observation
+                .as_ref()
+                .is_some_and(|o| o.failure == Some(FailureKind::Transient));
+        let initial = self.cursor == SourceCursor::default()
+            && self.corrections == 0
+            && matches!(
+                phase,
+                RunnerPhase::Ready {
+                    purpose: AttemptPurpose::Portion
+                }
+            )
+            && self.observation.as_ref().is_none_or(|o| {
+                o.failure.is_none() || o.failure == Some(FailureKind::InputOverflow)
+            });
+        if !initial && !waiting {
+            return None;
+        }
+        let mut next = self.next().ok()?;
+        next.deadline_ms = deadline_ms;
+        next.phase = next.resume_phase.take()?;
+        Some(next)
+    }
+
     pub fn can_resume_deadline(&self) -> bool {
-        matches!(
-            self.phase,
-            RunnerPhase::Failed {
-                kind: FailureKind::Deadline
-            }
-        ) && self.cursor > SourceCursor::default()
+        self.has_current_projection()
+            && matches!(
+                self.phase,
+                RunnerPhase::Failed {
+                    kind: FailureKind::Deadline
+                }
+            )
+            && self.cursor > SourceCursor::default()
             && self.previous_checkpoint.is_some()
             && (self.resume_phase.is_some() || self.corrections == 0)
             && self.observation.as_ref().is_none_or(|o| {
@@ -759,6 +840,110 @@ mod tests {
             .attempt_failed(FailureKind::InputOverflow, 1, None)
             .unwrap();
         assert_eq!(failed.action(2), RunnerAction::Terminal);
+    }
+
+    #[test]
+    fn background_resume_before_first_candidate_keeps_the_call_limit_and_stop_fence() {
+        let mut current = state();
+        for call in 1..=3 {
+            current = current.claim(current.deadline_ms - 1).unwrap();
+            let stopped = current.terminate(FailureKind::Cancelled).unwrap();
+            assert!(
+                stopped
+                    .resume_background_deadline(current.deadline_ms + 1)
+                    .is_none()
+            );
+            let expired = restart(&current.terminate(FailureKind::Deadline).unwrap());
+            assert!(!expired.can_resume_deadline());
+            assert!(
+                expired
+                    .resume_background_deadline(expired.deadline_ms)
+                    .is_none()
+            );
+            let resumed = expired.resume_background_deadline(expired.deadline_ms + 900_000);
+            if call == 3 {
+                assert!(resumed.is_none());
+            } else {
+                current = resumed.unwrap();
+                assert_eq!(current.attempts, call);
+                assert_eq!(u64::from(current.portion_attempts), call);
+                assert_eq!(current.cursor, SourceCursor::default());
+            }
+        }
+    }
+
+    #[test]
+    fn cli_retry_after_outlives_the_quantum_without_renewing_the_runner_budget() {
+        let mut attempt = state().claim(899_000).unwrap();
+        attempt.observation = Some(AttemptObservation {
+            number: 1,
+            started_ms: 899_000,
+            finished_ms: None,
+            estimated_input_tokens: 10,
+            output_cap: 10,
+            input_tokens: None,
+            output_tokens: None,
+            completion: None,
+            failure: None,
+            diagnostic: None,
+        });
+        let waiting = restart(
+            &attempt
+                .background_transport_failure(899_500, 60_000)
+                .unwrap(),
+        );
+        assert_eq!(waiting.action(899_501), RunnerAction::WaitUntil(959_500));
+        assert_eq!(waiting.action(900_000), RunnerAction::Expired);
+        let expired = waiting.terminate(FailureKind::Deadline).unwrap();
+        let resumed = restart(&expired)
+            .resume_background_deadline(1_800_000)
+            .unwrap();
+        assert_eq!(resumed.retries, 1);
+        assert!(resumed.claim(959_499).is_err());
+        let next = resumed
+            .claim(959_500)
+            .unwrap()
+            .background_transport_failure(960_000, 300_000)
+            .unwrap();
+        assert_eq!(next.retries, 2);
+        assert_eq!(
+            restart(&next).action(960_001),
+            RunnerAction::WaitUntil(1_260_000)
+        );
+        let failed = next
+            .claim(1_260_000)
+            .unwrap()
+            .background_transport_failure(1_260_001, 300_000)
+            .unwrap();
+        assert_eq!(
+            failed.phase,
+            RunnerPhase::Failed {
+                kind: FailureKind::Transient
+            }
+        );
+        assert!(failed.resume_background_deadline(2_700_000).is_none());
+    }
+
+    #[test]
+    fn incompatible_text_rejects_partial_and_boundary_resumes() {
+        let mut initial = state().terminate(FailureKind::Deadline).unwrap();
+        assert!(initial.resume_background_deadline(1_800_000).is_some());
+        initial.source_text_projection_version = 0;
+        assert!(initial.resume_background_deadline(1_800_000).is_none());
+        for character in [0, 123] {
+            let mut progress = state();
+            progress.cursor = SourceCursor {
+                unit: 1,
+                source: 0,
+                character,
+            };
+            progress.previous_checkpoint = Some("unpublished".into());
+            let mut expired = progress.terminate(FailureKind::Deadline).unwrap();
+            assert!(expired.can_resume_deadline());
+            expired.source_text_projection_version =
+                MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION - 1;
+            assert!(restart(&expired).resume_deadline(1_800_000, false).is_err());
+        }
     }
 
     #[test]
