@@ -228,8 +228,36 @@ pub(crate) async fn admit_operation(
     current: &ModelSelection,
     cli_override: Option<&ModelSelection>,
     summarizer: &dyn Summarizer,
+    prepared: PreparedOperation,
+    now_ms: u64,
+) -> Result<OperationSnapshot> {
+    admit_operation_for_check(
+        store,
+        workspace,
+        thread,
+        settings,
+        current,
+        cli_override,
+        summarizer,
+        prepared,
+        now_ms,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn admit_operation_for_check(
+    store: &CrudStore,
+    workspace: &str,
+    thread: &str,
+    settings: &CompactionSettings,
+    current: &ModelSelection,
+    cli_override: Option<&ModelSelection>,
+    summarizer: &dyn Summarizer,
     mut prepared: PreparedOperation,
     now_ms: u64,
+    root_check_revision: Option<i64>,
 ) -> Result<OperationSnapshot> {
     let causal_parent = pioneer_provider::usage::current_causal_parent();
     let preparation_prefix = format!("item:{}:", prepared.execution_turn);
@@ -375,6 +403,32 @@ pub(crate) async fn admit_operation(
             .compaction_operation_for_plan(workspace, thread, &prepared.owner, &fingerprint)
             .await?;
     }
+    if root_check_revision.is_some() {
+        // A crash during manifest registration can leave an expired admission
+        // without any runner to resume. Never fork a plan that made a call.
+        // Derive the replacement from its predecessor so a restart rediscovers
+        // the same operation. Bound the chain independently of the queue.
+        for _ in 0..3 {
+            let Some(old) = &existing else { break };
+            if old.status != "failed"
+                || old.outcome.as_deref() != Some("deadline")
+                || old.execution_turn.as_deref() != Some(prepared.execution_turn.as_str())
+                || old.attempts != 0
+                || old.next_portion != 0
+                || store.compaction_runner_state(&old.id).await?.is_some()
+            {
+                break;
+            }
+            fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&(
+                "incomplete-history-admission-v1",
+                &fingerprint,
+                &old.id,
+            ))?));
+            existing = store
+                .compaction_operation_for_plan(workspace, thread, &prepared.owner, &fingerprint)
+                .await?;
+        }
+    }
     let mut record = if let Some(record) = existing {
         record
     } else {
@@ -426,9 +480,8 @@ pub(crate) async fn admit_operation(
             )
             .await?
     };
-    // The old request remains failed. A later admission may reuse its saved
-    // portions under this request's unchanged budget; no background handoff or
-    // automatic extension of an active operation is introduced here.
+    // Only a later admission can resume an expired operation. The root
+    // scheduler must prove ownership of its new budget in the resume CAS.
     if record.status == "failed" && record.outcome.as_deref() == Some("deadline") {
         store.compaction_reconcile_runner_state(&record.id).await?;
         let deadline = settings
@@ -436,15 +489,29 @@ pub(crate) async fn admit_operation(
             .deadline_ms
             .min(prepared.operation_deadline_ms.unwrap_or(u64::MAX));
         if deadline > now_ms {
-            store
-                .compaction_resume_for_preparation(
-                    &record.id,
-                    &prepared.execution_turn,
-                    deadline,
-                    false,
-                    preparation,
-                )
-                .await?;
+            if let Some(revision) = root_check_revision {
+                ensure!(
+                    store
+                        .compaction_resume_background_deadline(
+                            &record.id,
+                            &prepared.execution_turn,
+                            deadline,
+                            revision,
+                        )
+                        .await?,
+                    "compaction resume state or execution fence changed"
+                );
+            } else {
+                store
+                    .compaction_resume_for_preparation(
+                        &record.id,
+                        &prepared.execution_turn,
+                        deadline,
+                        false,
+                        preparation,
+                    )
+                    .await?;
+            }
             record = store
                 .compaction_operation(&record.id)
                 .await?

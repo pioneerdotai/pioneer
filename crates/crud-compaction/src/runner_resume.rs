@@ -31,7 +31,16 @@ pub async fn compaction_resume_deadline(
     execution_turn: &str,
     deadline_ms: u64,
 ) -> Result<bool> {
-    resume_failed_operation(db, operation, execution_turn, deadline_ms, false, None).await
+    resume_failed_operation(
+        db,
+        operation,
+        execution_turn,
+        deadline_ms,
+        false,
+        None,
+        None,
+    )
+    .await
 }
 
 pub async fn compaction_resume_invalid_completion(
@@ -40,7 +49,7 @@ pub async fn compaction_resume_invalid_completion(
     execution_turn: &str,
     deadline_ms: u64,
 ) -> Result<bool> {
-    resume_failed_operation(db, operation, execution_turn, deadline_ms, true, None).await
+    resume_failed_operation(db, operation, execution_turn, deadline_ms, true, None, None).await
 }
 
 pub(crate) async fn resume_failed_operation(
@@ -50,6 +59,7 @@ pub(crate) async fn resume_failed_operation(
     deadline_ms: u64,
     invalid_completion: bool,
     preparation: Option<&str>,
+    background_revision: Option<i64>,
 ) -> Result<bool> {
     let Some(record) = compaction_operation(db, operation).await? else {
         return Ok(false);
@@ -119,9 +129,26 @@ pub(crate) async fn resume_failed_operation(
             saved.is_some_and(|(id, owner)| id == operation && owner == record.owner),
             "compaction resume checkpoint is unavailable"
         );
-    } else if !state.can_resume_deadline() || deadline_ms <= state.deadline_ms {
-        return Ok(false);
     }
+    // A background retry without a new candidate is scoped to the very
+    // same execution and a live, bound projection. It cannot grant an
+    // interactive admission any new retry rights.
+    let background = if background_revision.is_some() && !state.can_resume_deadline() {
+        if record.execution_turn.as_deref() != Some(execution_turn) || bound.is_none() {
+            return Ok(false);
+        }
+        let Some(next) = state.resume_background_deadline(deadline_ms) else {
+            return Ok(false);
+        };
+        Some(next)
+    } else {
+        if !invalid_completion && (!state.can_resume_deadline() || deadline_ms <= state.deadline_ms)
+        {
+            return Ok(false);
+        }
+        None
+    };
+    let before_first = background.is_some() && state.cursor == Default::default();
     let legacy_final = state.resume_phase.is_none()
         && compaction_manifest_page(db, operation, false, state.cursor.unit, state.cursor.source)
             .await?
@@ -129,6 +156,8 @@ pub(crate) async fn resume_failed_operation(
     let next = if invalid_completion {
         ensure!(!legacy_final, "compaction resume phase is unsafe");
         state.resume_invalid_completion(deadline_ms)?
+    } else if let Some(next) = background {
+        next
     } else {
         state.resume_deadline(deadline_ms, legacy_final)?
     };
@@ -184,6 +213,25 @@ pub(crate) async fn resume_failed_operation(
     );
     retry_conflict(|| async {
         let tx = db.begin().await?;
+        // The claim and activity could have changed since preparation. Lock
+        // the queue row through the operation CAS, ordered with Stop/new input.
+        if let Some(revision) = background_revision {
+            use pioneer_entity::compaction_history_check as check;
+            if check::Entity::find_by_id(execution_turn)
+                .filter(check::Column::Revision.eq(revision))
+                .filter(check::Column::State.eq("pending"))
+                .filter(check::Column::AttemptDeadlineMs.eq(i64::try_from(deadline_ms)?))
+                .select_only()
+                .column(check::Column::TurnId)
+                .lock_exclusive()
+                .into_tuple::<String>()
+                .one(&tx).await?.is_none()
+                || !crate::background::compaction_history_check_is_current(&tx, execution_turn, Some(revision)).await?
+            {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
         if let Some(item) = preparation {
             pioneer_crud_conversations::turn_event::lock_stream(&tx, execution_turn).await?;
             crate::operations::ensure_current_preparation(&tx, execution_turn, item).await?;
@@ -239,9 +287,10 @@ pub(crate) async fn resume_failed_operation(
                  OR ($8 AND NOT EXISTS (SELECT 1 FROM compaction_operation_projection WHERE operation_id=$1)))
                AND EXISTS (SELECT 1 FROM compaction_runner_state s WHERE s.operation_id=$1 AND s.generation=$5)
                AND (NOT $10 OR EXISTS (SELECT 1 FROM compaction_runner_plan p WHERE p.operation_id=$1 AND p.ready=1))
-               AND EXISTS (SELECT 1 FROM compaction_checkpoint p WHERE p.id=$7
+               AND (($12 AND execution_turn=$6 AND next_portion=0)
+                 OR EXISTS (SELECT 1 FROM compaction_checkpoint p WHERE p.id=$7
                    AND p.operation_id=$1 AND p.owner=compaction_operation.owner AND p.status IN ('candidate','retained')
-                   AND (NOT $10 OR length(p.summary)>0))
+                   AND (NOT $10 OR length(p.summary)>0)))
                AND EXISTS (SELECT 1 FROM compaction_context c JOIN turn t ON t.thread_id=c.thread_id
                    WHERE c.owner=compaction_operation.owner AND c.head IS NOT DISTINCT FROM compaction_operation.expected_head
                    AND t.id=$6 AND t.message_deleted_at IS NULL AND t.status NOT IN ('interrupted','cancelled'))
@@ -252,7 +301,7 @@ pub(crate) async fn resume_failed_operation(
             [operation.into(), i64::try_from(deadline_ms)?.into(), snapshot.clone().into(),
              record.snapshot.clone().into(), i64::try_from(state.generation)?.into(),
              execution_turn.into(), state.previous_checkpoint.clone().into(), legacy_raw.into(),
-             record.outcome.clone().into(), invalid_completion.into(), record.execution_turn.clone().into()],
+             record.outcome.clone().into(), invalid_completion.into(), record.execution_turn.clone().into(), before_first.into()],
         )).await?.rows_affected();
         if changed == 0 { tx.rollback().await?; return Ok(false); }
         update_runner_state(i64::try_from(next.generation)?, encoded.clone())

@@ -473,26 +473,48 @@ impl MessageProcessor {
                         &mut diagnostic,
                         cancellation_observed && !deferred,
                     );
-                    if outcome == HistoryCheckOutcome::Retryable && row.failures >= 3 {
+                    let failures = if diagnostic.checkpoint.is_some()
+                        && matches!(
+                            outcome,
+                            HistoryCheckOutcome::WaitingExecutor
+                                | HistoryCheckOutcome::RunnerBackoff(_)
+                        ) {
+                        0
+                    } else {
+                        row.failures
+                    };
+                    let exhausted = outcome == HistoryCheckOutcome::Retryable
+                        && outcome.schedule(failures, 0).0 == "finished";
+                    if exhausted {
                         diagnostic
                             .explanation
-                            .push_str("; automatic preparation retry limit reached");
+                            .push_str(". Automatic retry limit reached");
                     }
                     diagnostic.observed_ms = processor.compaction_clock.now_ms();
-                    if let Err(error) = processor
+                    match processor
                         .crud_store
                         .compaction_record_history_result(
                             &row.turn_id,
                             row.revision,
-                            row.failures,
+                            failures,
                             outcome,
                             &diagnostic,
                             diagnostic.observed_ms.min(i64::MAX as u64) as i64,
                         )
                         .await
                     {
-                        warn!("failed to persist history check result");
-                        return Err(error);
+                        Ok(true) if exhausted || outcome == HistoryCheckOutcome::Failed => {
+                            warn!(
+                                stage = %diagnostic.stage,
+                                code = %diagnostic.code,
+                                "background history check stopped"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            warn!("failed to persist history check result");
+                            return Err(error);
+                        }
                     }
                 }
                 change.completed(false);
@@ -671,7 +693,12 @@ impl MessageProcessor {
         suspending: Arc<AtomicBool>,
         diagnostic: &mut HistoryCheckDiagnostic,
     ) -> anyhow::Result<HistoryCheckOutcome> {
-        let previous_diagnostic = diagnostic.clone();
+        // Only waiting_settings needs the last diagnostic. A stale operation
+        // or checkpoint must not classify a later preparation failure as a
+        // provider failure or count as progress in the new quantum.
+        let previous_diagnostic = std::mem::take(diagnostic);
+        diagnostic.legacy_reason_unknown = previous_diagnostic.legacy_reason_unknown;
+        diagnostic.attempt = row.failures.saturating_add(1).max(1) as u64;
         diagnostic.stage = "currency".into();
         let current = tokio::select! { biased;
             _ = cancel.cancelled() => return Ok(HistoryCheckOutcome::Cancelled),
@@ -827,9 +854,20 @@ impl MessageProcessor {
             captured.settings = settings;
             captured.cli_override = cli_override;
         }
-        // A resumed attempt retains its deadline and captured settings. Only a
-        // scheduled pre-admission retry/readiness wakeup receives a fresh deadline.
+        // Restart never extends a live attempt. Settle an expired one before
+        // loading history. Lifecycle reconciliation fences any orphaned runner.
+        // The next claim will revalidate the root and read its published head.
         let now = self.compaction_clock.now_ms();
+        if row
+            .attempt_deadline_ms
+            .is_some_and(|due| due <= now.min(i64::MAX as u64) as i64)
+        {
+            diagnostic.stage = "recovery".into();
+            diagnostic.code = "expired_history_attempt".into();
+            diagnostic.explanation =
+                "Saved background attempt expired while the worker was away".into();
+            return Ok(HistoryCheckOutcome::Retryable);
+        }
         let descriptor = serde_json::to_string(&captured)?;
         let deadline = tokio::select! { biased;
             _ = cancel.cancelled() => return Ok(HistoryCheckOutcome::Cancelled),
@@ -839,11 +877,6 @@ impl MessageProcessor {
             return Ok(HistoryCheckOutcome::Cancelled);
         };
         captured.deadline_ms = deadline as u64;
-        *diagnostic = HistoryCheckDiagnostic {
-            attempt: row.failures.saturating_add(1).max(1) as u64,
-            legacy_reason_unknown: diagnostic.legacy_reason_unknown,
-            ..HistoryCheckDiagnostic::default()
-        };
         let hub = Arc::new(pioneer_runtime_events::ExecutionEventHub::new());
         let mut progress = hub.subscribe_live();
         let observer = Arc::new(crate::compaction::HubCompactionObserver {
@@ -962,13 +995,15 @@ fn classify_check_result(
                 diagnostic.explanation = match outcome {
                 HistoryCheckOutcome::Fits => "Complete retained history fits the measured budget; no summary generated",
                 HistoryCheckOutcome::Compacted => "Summary applied to the context head",
-                HistoryCheckOutcome::Preparing => "History registration is incomplete; persisted cursor will resume",
+                HistoryCheckOutcome::Preparing => "History registration is incomplete. The saved cursor will resume",
+                HistoryCheckOutcome::Advanced => "Background compaction will continue from saved progress",
+                HistoryCheckOutcome::RunnerBackoff(_) => "Waiting for the next admitted service attempt",
                 HistoryCheckOutcome::WaitingCatalog => "Model catalog has not loaded",
                 HistoryCheckOutcome::WaitingExecutor => "Context executor is occupied",
                 HistoryCheckOutcome::WaitingSettings => "Waiting for a relevant model or provider configuration change",
                 HistoryCheckOutcome::Failed => "Compaction operation finished unsuccessfully; its retry budget is not reset",
                 HistoryCheckOutcome::Cancelled => "Check is no longer current",
-                HistoryCheckOutcome::Retryable => "Temporary preparation failure; bounded retry scheduled",
+                HistoryCheckOutcome::Retryable => "Background check stopped before making progress",
             }.into();
             }
             outcome
@@ -979,15 +1014,23 @@ fn classify_check_result(
             if error
                 .downcast_ref::<crate::compaction::HistoryCheckDeadline>()
                 .is_some()
-                && matches!(
+            {
+                if diagnostic.checkpoint.is_some() {
+                    diagnostic.code = "history_prefix_applied".into();
+                    return HistoryCheckOutcome::Advanced;
+                }
+                if matches!(
                     diagnostic.stage.as_str(),
                     "history_capture" | "history_preparation"
-                )
-            {
-                diagnostic.code = "history_preparation_incomplete".into();
-                diagnostic.explanation =
-                    "Preparation time quantum ended; no incomplete history was budgeted".into();
-                return HistoryCheckOutcome::Preparing;
+                ) {
+                    diagnostic.code = "history_preparation_incomplete".into();
+                    diagnostic.explanation =
+                        "Preparation time quantum ended. No incomplete history was budgeted".into();
+                    return HistoryCheckOutcome::Preparing;
+                }
+                diagnostic.code = "history_check_deadline".into();
+                diagnostic.explanation = "Background preparation reached its deadline".into();
+                return HistoryCheckOutcome::Retryable;
             }
             let outcome = if diagnostic.operation.is_some()
                 || matches!(diagnostic.stage.as_str(), "admission" | "summarization")
@@ -1165,6 +1208,27 @@ mod result_tests {
             );
             assert_eq!(diagnostic.code, format!("compaction_resume_{code}"));
             assert!(!diagnostic.explanation.contains("private"));
+        }
+    }
+
+    #[test]
+    fn admission_deadlines_only_reset_the_failure_streak_after_publication() {
+        for (checkpoint, expected) in [
+            (None, HistoryCheckOutcome::Retryable),
+            (Some("head"), HistoryCheckOutcome::Advanced),
+        ] {
+            let mut d = HistoryCheckDiagnostic::new("admission", "", "");
+            d.checkpoint = checkpoint.map(str::to_owned);
+            let result = classify_check_result(
+                Err(crate::compaction::HistoryCheckDeadline.into()),
+                &mut d,
+                false,
+            );
+            assert_eq!(result, expected);
+            assert_eq!(
+                classify_check_result(Ok(result), &mut d, true),
+                HistoryCheckOutcome::Cancelled
+            );
         }
     }
 

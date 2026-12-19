@@ -133,6 +133,10 @@ pub(super) async fn answer(
 
 async fn drain_worker(processor: &MessageProcessor) {
     processor.poll_completed_history_checks().await.unwrap();
+    settle_worker(processor).await;
+}
+
+async fn settle_worker(processor: &MessageProcessor) {
     let settled = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if processor
@@ -179,6 +183,178 @@ async fn drain_worker(processor: &MessageProcessor) {
             .unwrap()
     );
     processor.poll_completed_history_checks().await.unwrap();
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn startup_after_an_expired_history_claim_reschedules_only_the_current_root() {
+    let provider = Arc::new(CaptureSummaryProvider::new("must not run"));
+    let mut harness =
+        setup_phase_13_compaction_harness(phase_13_provider_registry(provider.clone())).await;
+    let at = phase_13_now_secs();
+    let clock = Arc::new(RootClock::new(at as u64 * 1000));
+    let mut processor = harness.processor.as_ref().clone();
+    processor.compaction_clock = clock.clone();
+    harness.processor = Arc::new(processor);
+    enable_worker(&harness).await;
+    let thread = "restart-root";
+    let turn = "restart-turn";
+    human_input(&harness, thread, turn, at, "question").await;
+    answer(&harness, thread, turn, at, "short answer").await;
+    let db = harness.crud_store.database_connection();
+    let processor = &harness.processor;
+    processor.arm_completed_history_preparation_barrier(turn);
+    processor.poll_completed_history_checks().await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        processor.wait_for_completed_history_preparation_barrier(),
+    )
+    .await
+    .unwrap();
+    processor.suspend_completed_history_checks().await;
+    let interrupted = check::Entity::find_by_id(turn)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    clock.set(interrupted.attempt_deadline_ms.unwrap() as u64 + 1);
+    drain_worker(processor).await;
+    let pending = check::Entity::find_by_id(turn)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.state, "pending");
+    assert_eq!(
+        pending.diagnostic.unwrap()["code"],
+        "expired_history_attempt"
+    );
+    assert_eq!(pending.descriptor, interrupted.descriptor);
+    assert!(pending.attempt_deadline_ms.is_none());
+    clock.set(pending.next_attempt_ms as u64);
+    drain_worker(processor).await;
+    let finished = check::Entity::find_by_id(turn)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(finished.outcome.as_deref(), Some("fits"));
+    assert_eq!(provider.call_count(), 0);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn background_deadline_before_first_candidate_resumes_without_another_turn() {
+    let summary = pioneer_compaction::summary::HEADINGS
+        .map(|heading| format!("{heading}\nRecovered root fact."))
+        .join("\n\n");
+    let provider = Arc::new(CaptureSummaryProvider::new(summary));
+    provider.pause_first.store(true, Ordering::SeqCst);
+    let mut harness =
+        setup_phase_13_compaction_harness(phase_13_provider_registry(provider.clone())).await;
+    let at = phase_13_now_secs();
+    let clock = Arc::new(RootClock::new(at as u64 * 1000));
+    let mut processor = harness.processor.as_ref().clone();
+    processor.compaction_clock = clock.clone();
+    harness.processor = Arc::new(processor);
+    enable_worker(&harness).await;
+    let thread = "expired-root";
+    let turn = "expired-question";
+    human_input(&harness, thread, turn, at, "root question").await;
+    answer(&harness, thread, turn, at, &"🧪 ".repeat(200_000)).await;
+    let db = harness.crud_store.database_connection();
+    harness
+        .processor
+        .poll_completed_history_checks()
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        provider.request_recorded.notified(),
+    )
+    .await
+    .unwrap();
+    let claimed = check::Entity::find_by_id(turn)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let deadline = claimed.attempt_deadline_ms.unwrap();
+    clock.set(deadline as u64);
+    settle_worker(&harness.processor).await;
+    let pending = check::Entity::find_by_id(turn)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.state, "pending");
+    assert_eq!(pending.outcome.as_deref(), Some("retry_wait"));
+    assert_eq!(pending.failures, 1);
+    assert_eq!(pending.next_attempt_ms, deadline + 60_000);
+    assert!(pending.attempt_deadline_ms.is_none());
+    let original = pending.diagnostic.unwrap()["operation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        !harness
+            .crud_store
+            .with_maintenance_access()
+            .compaction_resume_background_deadline(
+                &original,
+                turn,
+                deadline as u64 + pioneer_compaction::OPERATION_MILLIS,
+                claimed.revision,
+            )
+            .await
+            .unwrap(),
+        "the expired claim cannot reopen its own operation"
+    );
+    let owner = crate::compaction::native_owner(&harness.workspace_id, thread);
+    assert!(
+        harness
+            .crud_store
+            .compaction_head(&owner)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    harness.processor.suspend_completed_history_checks().await;
+    clock.set(pending.next_attempt_ms as u64 - 1);
+    drain_worker(&harness.processor).await;
+    assert_eq!(provider.call_count(), 1);
+    clock.set(pending.next_attempt_ms as u64);
+    drain_worker(&harness.processor).await;
+    let done = check::Entity::find_by_id(turn)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        done.outcome.as_deref(),
+        Some("compacted"),
+        "{:?}",
+        done.diagnostic
+    );
+    assert!(
+        harness
+            .crud_store
+            .compaction_head(&owner)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let operations = pioneer_entity::compaction_operation::Entity::find()
+        .all(&db)
+        .await
+        .unwrap();
+    assert!(
+        operations
+            .iter()
+            .any(|op| op.id == original && op.status == "completed" && op.attempts >= 2)
+    );
+    let calls = provider.call_count();
+    drain_worker(&harness.processor).await;
+    assert_eq!(provider.call_count(), calls);
 }
 
 #[pioneer_postgres_test::postgres_test]

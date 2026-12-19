@@ -272,6 +272,12 @@ impl CompactionObserver for HubCompactionObserver {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CompactionExit {
     Applied(String),
+    /// The durable runner owns the next call. Release the background batch
+    /// and return its wake time to the root history scheduler.
+    Deferred {
+        due: u64,
+        diagnostic: Option<FailureDiagnostic>,
+    },
     Failed(FailureKind),
     /// A deadline/Stop raced work. The owner must inspect durable operation/head
     /// state before reporting a commit outcome or attempting any continuation.
@@ -430,6 +436,7 @@ struct BackgroundPublication<'a> {
     gate: Arc<coordination::Publication>,
     processor: &'a crate::message::MessageProcessor,
     authorization: Option<u64>,
+    check_cursor: Option<&'a std::sync::OnceLock<SourceCursor>>,
 }
 
 impl BackgroundPublication<'_> {
@@ -818,6 +825,22 @@ impl CompactionRunner {
             .compaction_runner_state(operation)
             .await?
             .ok_or_else(|| anyhow::anyhow!("runner state missing"))?;
+        let check_cursor = background.as_ref().and_then(|b| b.check_cursor);
+        if let Some(cursor) = check_cursor {
+            let _ = cursor.set(state.cursor);
+        }
+        let background_cli = check_cursor.is_some()
+            && self.snapshot.admission.selection.transport != pioneer_compaction::Transport::Api;
+        let transport_failure = |state: &RunnerState, retry_after_ms| {
+            if background_cli {
+                state.background_transport_failure(
+                    self.clock.now_ms(),
+                    background_history::cli_retry_delay(state.retries, retry_after_ms),
+                )
+            } else {
+                self.attempt_failed(state, FailureKind::Transient, retry_after_ms)
+            }
+        };
         if !matches!(state.action(self.clock.now_ms()), RunnerAction::Terminal) {
             if self.observer.started(operation, &state).await.is_err() {
                 tracing::warn!("compaction observer unavailable");
@@ -878,6 +901,19 @@ impl CompactionRunner {
                     });
                 }
                 RunnerAction::WaitUntil(deadline) => {
+                    // A foreground request that needs this prefix must not
+                    // queue behind a sleeping CLI. The runner's persisted
+                    // Backoff phase is authoritative even after a crash.
+                    if background_cli
+                        && state.observation.as_ref().is_some_and(|observation| {
+                            observation.failure == Some(FailureKind::Transient)
+                        })
+                    {
+                        return Ok(CompactionExit::Deferred {
+                            due: deadline,
+                            diagnostic: state.diagnostic,
+                        });
+                    }
                     if let Some(batch) = &background {
                         tokio::select! { biased;
                             _ = batch.gate.displaced_signal() => return Ok(CompactionExit::Reconcile(FailureKind::Cancelled)),
@@ -888,7 +924,7 @@ impl CompactionRunner {
                     }
                 }
                 RunnerAction::RecoverInterruptedAttempt => {
-                    let next = self.attempt_failed(&state, FailureKind::Transient, None)?;
+                    let next = transport_failure(&state, None)?;
                     state = self.persist(&state, next, None).await?;
                 }
                 RunnerAction::Prepare(purpose) => {
@@ -1021,7 +1057,7 @@ impl CompactionRunner {
                                 .persist(
                                     &state,
                                     Self::diagnose(
-                                        self.attempt_failed(&state, FailureKind::Transient, None)?,
+                                        transport_failure(&state, None)?,
                                         FailureDiagnostic::new(
                                             "summarization",
                                             "attempt_deadline",
@@ -1033,15 +1069,18 @@ impl CompactionRunner {
                                 .await?;
                         }
                         Some(Err(failure)) => {
+                            let next = if failure.kind == FailureKind::Transient
+                                || (background_cli && failure.code == service::CLI_INTERRUPTED)
+                            {
+                                transport_failure(&state, failure.retry_after_ms)?
+                            } else {
+                                self.attempt_failed(&state, failure.kind, failure.retry_after_ms)?
+                            };
                             state = self
                                 .persist(
                                     &state,
                                     Self::diagnose(
-                                        self.attempt_failed(
-                                            &state,
-                                            failure.kind,
-                                            failure.retry_after_ms,
-                                        )?,
+                                        next,
                                         failure.diagnostic.unwrap_or_else(|| {
                                             FailureDiagnostic::new(
                                                 "summarization",

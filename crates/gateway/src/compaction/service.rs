@@ -358,6 +358,41 @@ fn service_diagnostic(error: &anyhow::Error) -> pioneer_compaction::runner::Fail
     }
     diagnostic
 }
+// Keep process interruptions distinct from provider rejections. An exec
+// failure may wrap a more precise provider class, which takes precedence.
+pub(super) const CLI_INTERRUPTED: &str = "summary_cli_interrupted";
+
+fn cli_interrupted(error: &anyhow::Error) -> bool {
+    use pioneer_cli_agent_runtime::codex::CodexJsonlRpcClientError;
+    use pioneer_cli_agent_runtime::service::ServiceProcessFailure;
+    if let Some(process) = error.downcast_ref::<ServiceProcessFailure>() {
+        return process.class == "process_exit";
+    }
+    if error.is::<pioneer_cli_agent_runtime::service::CodexServiceDeadline>()
+        || error.is::<pioneer_cli_agent_runtime::service::ClaudeServiceDeadline>()
+    {
+        return true;
+    }
+    if let Some(rpc) = error.downcast_ref::<CodexJsonlRpcClientError>() {
+        return matches!(
+            rpc,
+            CodexJsonlRpcClientError::RequestTimeout { .. }
+                | CodexJsonlRpcClientError::TransportClosed { .. }
+        );
+    }
+    error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+        matches!(
+            io.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::UnexpectedEof
+        )
+    })
+}
+
 fn failure(error: anyhow::Error) -> SummaryFailure {
     let typed = error.downcast_ref::<ServiceFailure>();
     let transient = typed.is_some_and(|failure| {
@@ -388,6 +423,10 @@ fn failure(error: anyhow::Error) -> SummaryFailure {
             "summary_cli_input_overflow"
         } else if transient {
             "summary_cli_transient"
+        } else if typed.is_none_or(|failure| failure.class == ProviderFailureClass::Unknown)
+            && cli_interrupted(&error)
+        {
+            CLI_INTERRUPTED
         } else {
             "summary_cli_rejected"
         },
@@ -672,6 +711,55 @@ pub(crate) fn apply_cli_usage(
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn background_process_retry_never_overrides_an_explicit_provider_or_configuration_error() {
+        use pioneer_cli_agent_runtime::service::ServiceProcessFailure;
+        let process = |class: &'static str| ServiceProcessFailure {
+            exit_code: Some(1),
+            signal: None,
+            class,
+        };
+        let interrupted = super::failure(anyhow::Error::new(process("process_exit")));
+        assert_eq!(interrupted.code, super::CLI_INTERRUPTED);
+        assert_eq!(
+            interrupted.kind,
+            FailureKind::Permanent,
+            "foreground policy stays unchanged"
+        );
+        for class in [
+            "authentication",
+            "configuration",
+            "unsupported_arguments",
+            "invalid_completion",
+        ] {
+            let failure = super::failure(anyhow::Error::new(process(class)));
+            assert_eq!(failure.kind, FailureKind::Permanent);
+            assert_ne!(failure.code, super::CLI_INTERRUPTED);
+        }
+        for class in [
+            ProviderFailureClass::AuthOrPermission,
+            ProviderFailureClass::InvalidRequest,
+            ProviderFailureClass::PromptTooLong,
+            ProviderFailureClass::RateLimit,
+        ] {
+            let failure = super::failure(
+                anyhow::Error::new(ServiceFailure {
+                    class,
+                    retry_after_ms: Some(450_000),
+                })
+                .context(process("process_exit")),
+            );
+            assert_ne!(failure.code, super::CLI_INTERRUPTED);
+            if class == ProviderFailureClass::RateLimit {
+                assert_eq!(failure.kind, FailureKind::Transient);
+                assert_eq!(
+                    super::super::background_history::cli_retry_delay(0, failure.retry_after_ms),
+                    450_000
+                );
+            }
+        }
+    }
+
     #[test]
     fn process_status_survives_missing_completion_in_stored_diagnostic() {
         let error = anyhow::anyhow!("Codex service ended without completion").context(

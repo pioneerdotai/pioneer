@@ -363,6 +363,26 @@ impl CompactionStore {
             deadline_ms,
             invalid_completion,
             preparation,
+            None,
+        )
+        .await
+    }
+
+    pub async fn compaction_resume_background_deadline(
+        &self,
+        operation: &str,
+        execution_turn: &str,
+        deadline_ms: u64,
+        revision: i64,
+    ) -> Result<bool> {
+        crate::runner_resume::resume_failed_operation(
+            &self.connection,
+            operation,
+            execution_turn,
+            deadline_ms,
+            false,
+            None,
+            Some(revision),
         )
         .await
     }

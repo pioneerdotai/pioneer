@@ -283,6 +283,83 @@ async fn history_check_retries_are_durable_bounded_and_cas_protected() {
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn background_backoff_preserves_deadline_and_progress_clears_the_failure_streak() {
+    let store = store().await.with_maintenance_access();
+    start_history_check_root(&store, "turn").await;
+    publish_history_check_root(&store, "turn").await;
+    let mut now = 1000;
+    let mut previous_deadline = None;
+    for (outcome, expected_due, failures) in [
+        (O::Retryable, 61_000, 1),
+        (O::RunnerBackoff(361_000), 361_000, 1),
+        (O::Advanced, 421_000, 0),
+        (O::Retryable, 481_000, 1),
+    ] {
+        let row = store
+            .compaction_due_history_checks(now)
+            .await
+            .unwrap()
+            .remove(0);
+        let claim = store
+            .compaction_claim_history_check("turn", row.revision, now)
+            .await
+            .unwrap()
+            .unwrap();
+        let deadline = store
+            .compaction_begin_history_attempt("turn", claim.revision, "{}", "hash", now)
+            .await
+            .unwrap()
+            .unwrap();
+        if let Some(previous) = previous_deadline {
+            assert_eq!(deadline, previous);
+        }
+        let d = D::new("summarization", outcome.as_str(), "bounded background work");
+        assert!(
+            store
+                .compaction_record_history_result(
+                    "turn",
+                    claim.revision,
+                    row.failures,
+                    outcome,
+                    &d,
+                    now
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .compaction_record_history_result(
+                    "turn",
+                    claim.revision,
+                    row.failures,
+                    O::Failed,
+                    &d,
+                    now
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .compaction_due_history_checks(expected_due - 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let next = store
+            .compaction_due_history_checks(expected_due)
+            .await
+            .unwrap()
+            .remove(0);
+        previous_deadline = matches!(outcome, O::RunnerBackoff(_)).then_some(deadline);
+        assert_eq!(next.attempt_deadline_ms, previous_deadline);
+        assert_eq!(next.failures, failures);
+        now = expected_due;
+    }
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn history_check_waits_do_not_spend_retries_and_stop_wins_over_stale_results() {
     let store = store().await.with_maintenance_access();
     start_history_check_root(&store, "turn").await;

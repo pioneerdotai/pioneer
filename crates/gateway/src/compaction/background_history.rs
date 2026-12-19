@@ -964,9 +964,9 @@ pub(crate) async fn prepare_completed_history_owned(
         let snapshot = tokio::select! { biased;
             _ = cancellation.cancelled() => return Ok(HistoryCheckOutcome::Cancelled),
             _ = clock.sleep_until(deadline) => return Err(HistoryCheckDeadline.into()),
-            result = admit_operation(
+            result = admission::admit_operation_for_check(
                 &store, workspace, thread, native_settings.as_ref().unwrap_or(settings),
-                current, cli_override, summarizer.as_ref(), prepared, clock.now_ms(),
+                current, cli_override, summarizer.as_ref(), prepared, clock.now_ms(), root_check_revision,
             ) => result?,
         };
         diagnostic.stage = "summarization".into();
@@ -1017,10 +1017,17 @@ pub(crate) async fn prepare_completed_history_owned(
             diagnostic.code = "history_prefix_applied".into();
             diagnostic.explanation =
                 "Checkpoint published. Remaining history will resume from the new head".into();
-            return Ok(HistoryCheckOutcome::Preparing);
+            return Ok(HistoryCheckOutcome::Advanced);
         }
         tokio::task::yield_now().await;
     }
+}
+
+// Only a managed background CLI may retry an unclassified process exit.
+// The runner still owns both retry counters and the provider's Retry-After.
+pub(super) fn cli_retry_delay(retries: u8, retry_after_ms: Option<u64>) -> u64 {
+    let delay = if retries == 0 { 60_000 } else { 300_000 };
+    delay.max(retry_after_ms.unwrap_or_default())
 }
 
 enum PortionExit {
@@ -1073,16 +1080,35 @@ async fn run_completed_portion(
             result = admission => (result?, FailureKind::Cancelled),
         };
         if let Some(outcome) = outcome {
-            runner.reconcile(reason).await?;
+            // The context became busy during admission. No service is
+            // running. Leave its exact plan claimable on the next wake.
+            if outcome == HistoryCheckOutcome::WaitingExecutor {
+                return Ok(PortionExit::Stopped(outcome));
+            }
+            let exit = runner.reconcile(reason).await?;
+            if let CompactionExit::Applied(head) = exit {
+                return Ok(PortionExit::Published(head));
+            }
+            if outcome == HistoryCheckOutcome::Failed
+                && matches!(exit, CompactionExit::Failed(FailureKind::Deadline))
+            {
+                diagnostic.code = "operation_deadline".into();
+                return Ok(PortionExit::Stopped(if diagnostic.checkpoint.is_some() {
+                    HistoryCheckOutcome::Advanced
+                } else {
+                    HistoryCheckOutcome::Retryable
+                }));
+            }
             return Ok(PortionExit::Stopped(outcome));
         }
     }
+    let initial_cursor = std::sync::OnceLock::new();
     let exit = tokio::select! { biased;
         _ = clock.sleep_until(operation_deadline) => CompactionExit::Reconcile(FailureKind::Deadline),
         result = pioneer_provider::usage::scope_causal_parent(
             pioneer_provider::usage::current_causal_parent().unwrap_or_else(||format!("turn:{turn}")),
             runner.run_coordinated(cancellation, publication.map(|gate| BackgroundPublication {
-                gate, processor, authorization: authorization_revision,
+                gate, processor, authorization: authorization_revision, check_cursor: root_check_revision.map(|_| &initial_cursor),
             })),
         ) => result?,
     };
@@ -1099,6 +1125,19 @@ async fn run_completed_portion(
     };
     match exit {
         CompactionExit::Applied(checkpoint) => Ok(PortionExit::Published(checkpoint)),
+        CompactionExit::Deferred {
+            due,
+            diagnostic: failure,
+        } => {
+            if let Some(failure) = failure {
+                diagnostic.stage = failure.stage;
+                diagnostic.code = failure.code;
+                diagnostic.explanation = failure.explanation;
+            }
+            Ok(PortionExit::Stopped(HistoryCheckOutcome::RunnerBackoff(
+                i64::try_from(due).unwrap_or(i64::MAX),
+            )))
+        }
         CompactionExit::Failed(reason) | CompactionExit::Reconcile(reason) => {
             diagnostic.code = match reason {
                 FailureKind::Transient => "provider_retries_exhausted",
@@ -1110,15 +1149,45 @@ async fn run_completed_portion(
                 FailureKind::Cancelled => "cancelled",
             }
             .into();
-            if let Some(state) = runner
+            let state = runner
                 .store
                 .compaction_runner_state(&runner.snapshot.id)
-                .await?
+                .await?;
+            if root_check_revision.is_some() && reason == FailureKind::Deadline {
+                // A saved candidate is never a published checkpoint. Admission
+                // must still prove the same plan, sources, head and Stop fence.
+                let advanced = diagnostic.checkpoint.is_some()
+                    || state.as_ref().is_some_and(|s| {
+                        initial_cursor
+                            .get()
+                            .is_some_and(|before| s.cursor > *before)
+                    });
+                diagnostic.explanation = if advanced {
+                    "Background deadline reached after durable progress. The next check will verify the saved position"
+                } else {
+                    "Background deadline reached without new coverage"
+                }.into();
+                return Ok(PortionExit::Stopped(if advanced {
+                    HistoryCheckOutcome::Advanced
+                } else {
+                    HistoryCheckOutcome::Retryable
+                }));
+            }
+            if let Some(state) = state
                 && let Some(failure) = state.diagnostic
             {
                 diagnostic.stage = failure.stage;
                 diagnostic.code = failure.code;
                 diagnostic.explanation = failure.explanation;
+            }
+            if reason == FailureKind::Transient {
+                if diagnostic.explanation.is_empty() {
+                    diagnostic.explanation = "Automatic provider retry limit reached".into();
+                } else {
+                    diagnostic
+                        .explanation
+                        .push_str(". Automatic provider retry limit reached");
+                }
             }
             Ok(PortionExit::Stopped(if reason == FailureKind::Cancelled {
                 HistoryCheckOutcome::Cancelled
