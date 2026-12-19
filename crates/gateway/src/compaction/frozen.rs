@@ -7812,12 +7812,7 @@ async fn restore_entry_from_payloads(
                 pioneer_crud::CanonicalTurnEventPayload::TurnMessageEdited(value)
                     if !value.input.is_empty()
             );
-            let input_copy = matches!(
-                &event,
-                pioneer_crud::CanonicalTurnEventPayload::ItemCompleted(value)
-                    if matches!(&value.item, pioneer_protocol::TurnItem::UserMessage { .. })
-            );
-            let suppress_copy = input_copy
+            let suppress_copy = super::model_history::is_input_copy(&event)
                 && state
                     .authoritative_inputs
                     .contains(&(reference.source_thread.clone(), event_turn.clone()));

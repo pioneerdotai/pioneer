@@ -15,6 +15,18 @@ pub const TRANSFER_SOURCE_TEXT_PROJECTION_VERSION: u32 = 5;
 /// Bounded tool results and deduplicated observations. Only new admissions
 /// select this representation, including for reference-only material.
 pub const WORKING_ITEM_SOURCE_TEXT_PROJECTION_VERSION: u32 = 6;
+/// Source offsets into the shared model history rendering. Never reinterpret
+/// a persisted cursor (including one on a source boundary) as this version.
+pub const MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION: u32 = 7;
+
+/// Sparse instructions for sources represented by another input in the
+/// accepted model history. Keys are final manifest ordinals, never payloads.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum InputRendering {
+    CoveredByProjection,
+    SuppressCopyMedia,
+}
+pub type InputRenderings = std::collections::BTreeMap<u64, InputRendering>;
 
 /// Pending entries are this operation's own immutable checkpoint IDs (or
 /// the admitted basis). No text or cross-owner ancestry enters runner state.
@@ -135,6 +147,8 @@ pub struct RunnerState {
     /// is the legacy canonical payload and is retained for pre-upgrade runs.
     #[serde(default)]
     pub source_text_projection_version: u32,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub input_renderings: InputRenderings,
     pub cursor: SourceCursor,
     pub previous_checkpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,6 +203,7 @@ impl RunnerState {
             overflow_input_ceiling: None,
             target_tokens,
             source_text_projection_version: COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION,
+            input_renderings: Default::default(),
             cursor: SourceCursor::default(),
             previous_checkpoint,
             reduction: None,

@@ -14,11 +14,15 @@ pub(crate) use coverage::{CheckpointGraphResolver, observe_preparation_work};
 mod delivered;
 pub(crate) mod frozen;
 mod history;
+mod legacy_summary;
+mod model_history;
 #[cfg(test)]
 pub(crate) use history::load_exact_line_history;
 #[cfg(test)]
 pub(crate) use history::pause_selected_turn_load;
 pub(crate) use history::provider_round_aliases;
+#[cfg(test)]
+use legacy_summary::*;
 pub(crate) mod legacy_task_notices;
 mod native;
 pub(crate) mod native_budget;
@@ -36,7 +40,9 @@ pub(crate) mod test_support;
 mod tool_outcomes;
 mod transfer;
 mod working_items;
-pub(crate) use admission::{PreparedOperation, admit_operation};
+pub(crate) use admission::PreparedOperation;
+#[cfg(test)]
+pub(crate) use admission::admit_operation;
 pub(crate) use background_history::{HistoryCheckDeadline, prepare_completed_history_owned};
 #[cfg(test)]
 pub(crate) use background_history::{
@@ -45,7 +51,8 @@ pub(crate) use background_history::{
 #[cfg(test)]
 pub(crate) use history::{event_message, load_line_history, load_task_line_history};
 use pioneer_compaction::runner::{
-    TRANSFER_SOURCE_TEXT_PROJECTION_VERSION, WORKING_ITEM_SOURCE_TEXT_PROJECTION_VERSION,
+    MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION, TRANSFER_SOURCE_TEXT_PROJECTION_VERSION,
+    WORKING_ITEM_SOURCE_TEXT_PROJECTION_VERSION,
 };
 #[cfg(test)]
 pub(crate) fn legacy_event_message(
@@ -64,7 +71,7 @@ use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use pioneer_compaction::runner::{
     AttemptPurpose, COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION, FailureDiagnostic, FailureKind,
-    PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION,
+    InputRendering, InputRenderings, PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION,
     PORTABLE_TASK_BASIS_SOURCE_TEXT_PROJECTION_VERSION, RunnerAction, RunnerPhase, RunnerState,
     SourceCursor,
 };
@@ -297,51 +304,6 @@ struct Portion {
 const RUNNER_FRAGMENT_CHARACTERS: u64 = 16_384;
 const RUNNER_INDEX_STRIDE: u64 = 1_024;
 
-fn historical_source_model_payload(
-    source: &SourceRef,
-    payload: String,
-    projection_version: u32,
-) -> Result<String> {
-    if projection_version == 0 {
-        return Ok(payload);
-    }
-    if projection_version >= PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION
-        && source.scope.starts_with("context:")
-    {
-        return Ok(pioneer_provider::history::portable_history_payload(
-            &payload,
-        ));
-    }
-    if projection_version >= PORTABLE_TASK_BASIS_SOURCE_TEXT_PROJECTION_VERSION
-        && source.scope.starts_with("task-basis:")
-    {
-        return pioneer_provider::history::portable_task_basis_payload(&payload);
-    }
-    ensure!(
-        projection_version == pioneer_protocol::HISTORICAL_COMMAND_LLM_PROJECTION_VERSION
-            || projection_version == PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION
-            || projection_version == PORTABLE_TASK_BASIS_SOURCE_TEXT_PROJECTION_VERSION
-            || projection_version == COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-            || projection_version == TRANSFER_SOURCE_TEXT_PROJECTION_VERSION
-            || projection_version == WORKING_ITEM_SOURCE_TEXT_PROJECTION_VERSION,
-        "unsupported historical source text projection"
-    );
-    if source.scope.starts_with("item:") {
-        let Ok(item) = serde_json::from_str::<pioneer_protocol::TurnItem>(&payload) else {
-            return Ok(payload);
-        };
-        return Ok(working_items::command_json(&item)?.unwrap_or(payload));
-    }
-    if source.scope.starts_with("event:") {
-        let Ok(event) = serde_json::from_str::<pioneer_crud::CanonicalTurnEventPayload>(&payload)
-        else {
-            return Ok(payload);
-        };
-        return Ok(history::historical_command_event_json(&event)?.unwrap_or(payload));
-    }
-    Ok(payload)
-}
-
 fn source_text_projection_for_cursor(state: &RunnerState, _source: &SourceRef) -> u32 {
     if state.cursor.character > 0 {
         state.source_text_projection_version
@@ -426,6 +388,7 @@ struct ActivePayload {
     thread: String,
     source: SourceRef,
     projection_version: u32,
+    rendering: Option<InputRendering>,
     payload: Arc<IndexedPayload>,
 }
 
@@ -470,6 +433,7 @@ pub(crate) struct CompactionRunner {
     // Operation-local and revision-keyed. Only the active full object is kept;
     // reference-only material is retained as bounded excerpts.
     summary_lease: tokio::sync::Mutex<Option<pioneer_crud::compaction::SummaryTicket>>,
+    prepared_page: model_history::PreparedPage,
     active_payload: tokio::sync::Mutex<Option<ActivePayload>>,
     reference_excerpts: tokio::sync::OnceCell<Vec<ReferenceExcerpt>>,
     #[cfg(test)]
@@ -497,11 +461,17 @@ impl CompactionRunner {
             observer,
             clock,
             summary_lease: tokio::sync::Mutex::new(None),
+            prepared_page: Default::default(),
             active_payload: tokio::sync::Mutex::new(None),
             reference_excerpts: tokio::sync::OnceCell::new(),
             #[cfg(test)]
             active_payload_loads: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    fn with_prepared_page(mut self, page: model_history::PreparedPage) -> Self {
+        self.prepared_page = page;
+        self
     }
 
     pub fn with_execution_turn(mut self, turn: String) -> Self {
@@ -549,7 +519,7 @@ impl CompactionRunner {
             thread,
             source,
             character_offset,
-            projection_version,
+            (projection_version, None),
             &[],
             SourceCursor::default(),
         )
@@ -558,6 +528,7 @@ impl CompactionRunner {
 
     /// Rebuild one source at a time. The owner is the manifest entry's
     /// thread, even when a descendant is driving this operation.
+    #[cfg(test)]
     async fn summary_source(
         &self,
         thread: &str,
@@ -565,74 +536,38 @@ impl CompactionRunner {
         version: u32,
         window: Option<(&[pioneer_crud::compaction::ManifestEntry], SourceCursor)>,
     ) -> Result<String> {
-        ensure!(
-            version <= WORKING_ITEM_SOURCE_TEXT_PROJECTION_VERSION,
-            "unsupported source projection"
-        );
-        let current = version == WORKING_ITEM_SOURCE_TEXT_PROJECTION_VERSION;
-        let payload = if current && let Some(turn) = source.scope.strip_prefix("context:") {
-            let (body, item) = self
-                .store
-                .compaction_context_payload(&self.workspace, thread, source)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("context source unavailable or stale"))?;
-            if let Some(item) = item {
-                let locator = working_items::result_reference(&self.workspace, thread, turn, &item);
-                return working_items::summary_result(body, &locator);
-            }
-            body
-        } else {
-            self.store
-                .compaction_reference_payload(&self.workspace, thread, source)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("source unavailable or stale"))?
-        };
-        // All decoding and rendering happens after the scoped read completes.
-        let missing = || anyhow::anyhow!("compaction manifest contains non-model source");
-        let (text, typed_event) = if current && source.scope.starts_with("event:") {
-            // Inspect the envelope once. The projected text of a user or assistant
-            // message may itself be valid event JSON, but it is never a tool call.
-            let event = serde_json::from_str(&payload)?;
-            let projection =
-                pioneer_crud::canonical_event_model_projection_before_service_filter(&event);
-            if !matches!(
-                &projection,
-                pioneer_crud::CanonicalEventModelProjection::Default
-            ) || !working_items::is_tool_event(&event)
+        self.render_source(thread, source, version, window, None)
+            .await
+    }
+
+    async fn render_source(
+        &self,
+        thread: &str,
+        source: &SourceRef,
+        version: u32,
+        window: Option<(&[pioneer_crud::compaction::ManifestEntry], SourceCursor)>,
+        rendering: Option<InputRendering>,
+    ) -> Result<String> {
+        if version == MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION {
+            if rendering.is_none()
+                && let Some(text) = self.prepared_page.get(thread, source)
             {
-                return event_model_payload(&event, projection, payload, version)?
-                    .ok_or_else(missing);
+                ensure!(
+                    self.store
+                        .compaction_references_current(
+                            &self.workspace,
+                            thread,
+                            std::slice::from_ref(source)
+                        )
+                        .await?,
+                    "source unavailable or stale"
+                );
+                return Ok(text.to_owned());
             }
-            (
-                working_items::historical_command_event_json(&event)?.unwrap_or(payload),
-                true,
-            )
-        } else {
-            let typed = version == TRANSFER_SOURCE_TEXT_PROJECTION_VERSION
-                && transfer::typed(source, &payload);
-            let text =
-                accepted_manifest_source_payload(source, payload, version)?.ok_or_else(missing)?;
-            if current && source.scope.starts_with("item:") {
-                return Ok(text);
-            }
-            (
-                historical_source_model_payload(source, text, version)?,
-                typed,
-            )
-        };
-        if typed_event {
-            let text = if let Some((neighbors, cur)) = window {
-                transfer::render(self, thread, source, text, neighbors, cur).await?
-            } else {
-                text
-            };
-            return if current {
-                working_items::summary_observation(text, true)
-            } else {
-                transfer::fold(text)
-            };
+            return model_history::summary_source(self, thread, source, window, rendering).await;
         }
-        Ok(text)
+        self.legacy_summary_source(thread, source, version, window)
+            .await
     }
 
     async fn active_payload_window(
@@ -640,7 +575,7 @@ impl CompactionRunner {
         thread: &str,
         source: &SourceRef,
         character_offset: u64,
-        projection_version: u32,
+        (projection_version, rendering): (u32, Option<InputRendering>),
         neighbors: &[pioneer_crud::compaction::ManifestEntry],
         cur: SourceCursor,
     ) -> Result<CanonicalFragment> {
@@ -650,6 +585,7 @@ impl CompactionRunner {
                 && active.thread == thread
                 && active.source == *source
                 && active.projection_version == projection_version
+                && active.rendering == rendering
             {
                 Some(active.payload.clone())
             } else {
@@ -675,7 +611,13 @@ impl CompactionRunner {
             }
             None => {
                 let text = self
-                    .summary_source(thread, source, projection_version, Some((neighbors, cur)))
+                    .render_source(
+                        thread,
+                        source,
+                        projection_version,
+                        Some((neighbors, cur)),
+                        rendering,
+                    )
                     .await?;
                 #[cfg(test)]
                 self.active_payload_loads
@@ -685,6 +627,7 @@ impl CompactionRunner {
                     thread: thread.to_owned(),
                     source: source.clone(),
                     projection_version,
+                    rendering,
                     payload: payload.clone(),
                 });
                 payload
@@ -695,11 +638,18 @@ impl CompactionRunner {
 
     #[cfg(test)]
     async fn reference_excerpts(&self) -> Result<&Vec<ReferenceExcerpt>> {
-        self.reference_excerpts_for(COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION)
-            .await
+        self.reference_excerpts_for(
+            COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION,
+            &InputRenderings::new(),
+        )
+        .await
     }
 
-    async fn reference_excerpts_for(&self, version: u32) -> Result<&Vec<ReferenceExcerpt>> {
+    async fn reference_excerpts_for(
+        &self,
+        version: u32,
+        renderings: &InputRenderings,
+    ) -> Result<&Vec<ReferenceExcerpt>> {
         // Legacy references used commentary v4 even for v5 transfer runs.
         let version = if version >= WORKING_ITEM_SOURCE_TEXT_PROJECTION_VERSION {
             version
@@ -715,7 +665,13 @@ impl CompactionRunner {
                 let mut excerpts = Vec::with_capacity(entries.len());
                 for entry in entries {
                     let payload = self
-                        .summary_source(&entry.thread_id, &entry.source, version, None)
+                        .render_source(
+                            &entry.thread_id,
+                            &entry.source,
+                            version,
+                            None,
+                            renderings.get(&entry.ordinal).copied(),
+                        )
                         .await?;
                     let mut characters = payload.chars();
                     let excerpt = characters
@@ -1402,9 +1358,12 @@ impl CompactionRunner {
             request.input.coverage_domain = pioneer_compaction::CoverageDomain::WorkingContext;
             &[][..]
         } else {
-            self.reference_excerpts_for(state.source_text_projection_version)
-                .await?
-                .as_slice()
+            self.reference_excerpts_for(
+                state.source_text_projection_version,
+                &state.input_renderings,
+            )
+            .await?
+            .as_slice()
         };
         let mut reference_scopes = BTreeMap::<&str, Vec<SourceRef>>::new();
         for excerpt in reference_excerpts {
@@ -1449,7 +1408,10 @@ impl CompactionRunner {
                 &first.thread_id,
                 &first.source,
                 state.cursor.character,
-                source_text_projection_version,
+                (
+                    source_text_projection_version,
+                    state.input_renderings.get(&first.ordinal).copied(),
+                ),
                 &window,
                 state.cursor,
             )
@@ -1518,7 +1480,10 @@ impl CompactionRunner {
                     &entry.thread_id,
                     &entry.source,
                     cursor.character,
-                    source_text_projection_version,
+                    (
+                        source_text_projection_version,
+                        state.input_renderings.get(&entry.ordinal).copied(),
+                    ),
                     page,
                     cursor,
                 )
@@ -1762,126 +1727,6 @@ fn summary_character_units(ch: char) -> u64 {
         '\u{0}'..='\u{1f}' => 7,
         _ => ch.len_utf16() as u64,
     }
-}
-
-fn model_source_payload(source: &SourceRef, payload: String) -> Result<Option<String>> {
-    model_source_payload_for_version(source, payload, COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION)
-}
-
-fn model_source_payload_for_version(
-    source: &SourceRef,
-    payload: String,
-    projection_version: u32,
-) -> Result<Option<String>> {
-    source_model_payload(source, payload, projection_version, false)
-}
-
-// Membership was admitted before this runner started. Preserve the historical
-// service-event representation (including character offsets) for that accepted
-// work only. Payload/version authentication still precedes this transformation.
-// New manifests and execution history continue to use the current filter.
-fn accepted_manifest_source_payload(
-    source: &SourceRef,
-    payload: String,
-    projection_version: u32,
-) -> Result<Option<String>> {
-    source_model_payload(source, payload, projection_version, true)
-}
-
-fn source_model_payload(
-    source: &SourceRef,
-    payload: String,
-    projection_version: u32,
-    accepted_manifest: bool,
-) -> Result<Option<String>> {
-    use pioneer_crud::CanonicalEventModelProjection as Projection;
-    if source.scope.starts_with("event:") {
-        let event: pioneer_crud::CanonicalTurnEventPayload = serde_json::from_str(&payload)?;
-        let projection = if accepted_manifest {
-            pioneer_crud::canonical_event_model_projection_before_service_filter(&event)
-        } else {
-            pioneer_crud::canonical_event_model_projection(&event)
-        };
-        return event_model_payload(&event, projection, payload, projection_version);
-    }
-    if source.scope.starts_with("item:") {
-        let item: pioneer_protocol::TurnItem = serde_json::from_str(&payload)?;
-        let projection = if accepted_manifest {
-            pioneer_crud::canonical_item_model_projection_before_service_filter(&item)
-        } else {
-            pioneer_crud::canonical_item_model_projection(&item)
-        };
-        return Ok(match projection {
-            Projection::Omit => None,
-            Projection::Assistant(text) | Projection::User(text) => Some(text),
-            Projection::Commentary(text) => Some(
-                if projection_version >= COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION {
-                    pioneer_crud::portable_commentary_text(&text)
-                } else {
-                    text
-                },
-            ),
-            Projection::Input => anyhow::bail!("invalid item input model projection"),
-            Projection::Default
-                if accepted_manifest
-                    && projection_version == WORKING_ITEM_SOURCE_TEXT_PROJECTION_VERSION
-                    && matches!(
-                        &item,
-                        pioneer_protocol::TurnItem::CommandExecution { .. }
-                            | pioneer_protocol::TurnItem::DynamicToolCall { .. }
-                    ) =>
-            {
-                let text = working_items::command_json(&item)?.unwrap_or(payload);
-                Some(working_items::summary_observation(text, false)?)
-            }
-            Projection::Default => Some(payload),
-        });
-    }
-    Ok(Some(payload))
-}
-
-fn event_model_payload(
-    event: &pioneer_crud::CanonicalTurnEventPayload,
-    projection: pioneer_crud::CanonicalEventModelProjection,
-    payload: String,
-    projection_version: u32,
-) -> Result<Option<String>> {
-    use pioneer_crud::CanonicalEventModelProjection as Projection;
-    Ok(match projection {
-        Projection::Omit => None,
-        Projection::Assistant(text) | Projection::User(text) => Some(text),
-        Projection::Commentary(text) => Some(
-            if projection_version >= COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION {
-                pioneer_crud::portable_commentary_text(&text)
-            } else {
-                text
-            },
-        ),
-        Projection::Input => Some(match event {
-            pioneer_crud::CanonicalTurnEventPayload::TurnStarted(value) => {
-                model_input_payload(&value.input)?
-            }
-            pioneer_crud::CanonicalTurnEventPayload::TurnMessageEdited(value) => {
-                model_input_payload(&value.input)?
-            }
-            _ => anyhow::bail!("invalid input event model projection"),
-        }),
-        Projection::Default => Some(payload),
-    })
-}
-
-fn model_input_payload(inputs: &[pioneer_protocol::UserInput]) -> Result<String> {
-    let message = history::input_message(inputs)?;
-    if message.content_parts.is_empty() {
-        return Ok(message.content);
-    }
-    // SummaryInput is text-only, so serialize only the model-visible input
-    // body. Its typed attachment references and text share one representation
-    // for compact, reference_only, fragmentation and their token estimates.
-    Ok(serde_json::to_string(&serde_json::json!({
-        "content": message.content,
-        "content_parts": message.content_parts,
-    }))?)
 }
 
 #[cfg(test)]

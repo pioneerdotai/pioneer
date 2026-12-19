@@ -11,67 +11,8 @@ use pioneer_crud::compaction::{ManifestEntry, SOURCE_PAGE_BYTES};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-/// Keep source order from the request, while retaining whole-round boundaries.
-/// Interleaved planner units share a runner unit: call A, input B, result A
-/// becomes one ordered portion, never a completed A before its result.
-pub(super) fn history_manifest(
-    messages: &[pioneer_provider::ChatMessage],
-    layout: &NativeHistoryLayout,
-    plan: &CompactionPlan,
-) -> Result<Vec<ManifestEntry>> {
-    let mut manifest = Vec::new();
-    let mut seen = BTreeSet::new();
-    for (reference_only, units) in [(false, &plan.compact), (true, &plan.retain)] {
-        let ordered = units
-            .iter()
-            .flat_map(|unit| {
-                layout.message_indexes[*unit]
-                    .iter()
-                    .map(move |index| (*index, *unit))
-            })
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let mut boundary = None;
-        let mut runner_unit = 0;
-        for (index, unit) in ordered {
-            if boundary.is_none_or(|end| index > end) {
-                runner_unit = unit as u64;
-            }
-            let last = *layout.message_indexes[unit]
-                .last()
-                .expect("nonempty history unit");
-            boundary = Some(boundary.map_or(last, |end: usize| end.max(last)));
-            let sources = match &messages[index].provenance {
-                Some(origin) => origin
-                    .sources
-                    .iter()
-                    .map(|source| SourceRef {
-                        scope: source.scope.clone(),
-                        id: source.id.clone(),
-                        version: source.version.clone(),
-                    })
-                    .collect(),
-                None => layout.units[unit].sources.clone(),
-            };
-            for source in sources {
-                // Unattributed retained instructions have no durable source.
-                let Some(thread_id) = layout.source_threads.get(&source) else {
-                    ensure!(reference_only, "selected history source owner is missing");
-                    continue;
-                };
-                if seen.insert(source.clone()) {
-                    manifest.push(ManifestEntry {
-                        ordinal: manifest.len() as u64,
-                        unit: runner_unit,
-                        reference_only,
-                        thread_id: thread_id.clone(),
-                        source,
-                    });
-                }
-            }
-        }
-    }
-    Ok(manifest)
-}
+#[cfg(test)]
+pub(super) use super::model_history::history_manifest;
 
 /// Limit only aliases that would be published by this checkpoint. Frozen
 /// histories can combine independently accepted branches with many more exact
@@ -220,6 +161,7 @@ pub(crate) struct PreparedOperation {
 /// The caller owns this future, including cancellation during admission. A crash
 /// leaves an incomplete manifest resumable, never eligible for provider calls.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) async fn admit_operation(
     store: &CrudStore,
     workspace: &str,
@@ -242,6 +184,7 @@ pub(crate) async fn admit_operation(
         prepared,
         now_ms,
         None,
+        &mut model_history::PreparedHistory::default(),
     )
     .await
 }
@@ -258,6 +201,7 @@ pub(super) async fn admit_operation_for_check(
     mut prepared: PreparedOperation,
     now_ms: u64,
     root_check_revision: Option<i64>,
+    history: &mut model_history::PreparedHistory,
 ) -> Result<OperationSnapshot> {
     let causal_parent = pioneer_provider::usage::current_causal_parent();
     let preparation_prefix = format!("item:{}:", prepared.execution_turn);
@@ -274,6 +218,8 @@ pub(super) async fn admit_operation_for_check(
     // Filter the canonical manifest before fingerprinting, budgeting or
     // publishing an operation. Older cached classifications can still name a
     // source whose current typed model projection is empty.
+    use pioneer_compaction::runner::{InputRendering, InputRenderings};
+    let mut input_renderings = InputRenderings::new();
     let mut manifest = Vec::with_capacity(prepared.manifest.len());
     for mut entry in prepared.manifest {
         if entry.source.scope.starts_with("event:") || entry.source.scope.starts_with("item:") {
@@ -287,12 +233,67 @@ pub(super) async fn admit_operation_for_check(
                         "compaction source unavailable during admission"
                     })
                 })?;
-            if super::model_source_payload(&entry.source, payload)?.is_none() {
+            let event = model_history::observation_event(
+                workspace,
+                &entry.thread_id,
+                &entry.source,
+                &payload,
+            )?;
+            if pioneer_crud::canonical_event_model_projection(&event).is_omitted() {
                 continue;
             }
+            if history.suppress_copy(&entry.source, &event)? {
+                input_renderings.insert(manifest.len() as u64, InputRendering::SuppressCopyMedia);
+            }
+            history.page.verify(&entry, event, payload.len())?;
         }
         entry.ordinal = manifest.len() as u64;
         manifest.push(entry);
+    }
+    // A cumulative cut re-numbers entries. Only suppress a represented
+    // input if the same unit still contains its authenticated projection.
+    if history.has_projections() {
+        let mut checked = BTreeSet::new();
+        let mut projections = BTreeSet::new();
+        for entry in &manifest {
+            if entry.source.scope.starts_with("context:") {
+                projections.insert((
+                    entry.thread_id.as_str(),
+                    entry.unit,
+                    entry.reference_only,
+                    &entry.source,
+                ));
+            }
+        }
+        for entry in &manifest {
+            if let Some(context) = history.represented(&entry.source) {
+                ensure!(
+                    projections.contains(&(
+                        entry.thread_id.as_str(),
+                        entry.unit,
+                        entry.reference_only,
+                        context
+                    )),
+                    "prepared input lost its projection"
+                );
+                if checked.insert(context) {
+                    let turn = entry
+                        .source
+                        .scope
+                        .strip_prefix("input:")
+                        .expect("input source");
+                    let saved = model_history::saved_input_projection(
+                        store,
+                        workspace,
+                        &entry.thread_id,
+                        turn,
+                    )
+                    .await?;
+                    ensure!(saved.as_ref() == Some(context), "input projection changed");
+                }
+                input_renderings.insert(entry.ordinal, InputRendering::CoveredByProjection);
+            }
+        }
     }
     prepared.manifest = manifest;
     let selection = effective_selection(current, settings.selection.as_ref(), cli_override);
@@ -676,7 +677,8 @@ pub(super) async fn admit_operation_for_check(
             ..Default::default()
         });
     }
-    initial.source_text_projection_version = WORKING_ITEM_SOURCE_TEXT_PROJECTION_VERSION;
+    initial.source_text_projection_version = MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION;
+    initial.input_renderings = input_renderings;
     store
         .compaction_activate_runner(&snapshot.id, &initial)
         .await?;

@@ -145,7 +145,10 @@ impl CompactionRunner {
                 )?;
                 if with_references && reference_count > 0 {
                     let references = self
-                        .reference_excerpts_for(state.source_text_projection_version)
+                        .reference_excerpts_for(
+                            state.source_text_projection_version,
+                            &state.input_renderings,
+                        )
                         .await?;
                     ensure!(
                         references.len() == req.input.reference_only.len(),
@@ -379,7 +382,10 @@ impl CompactionRunner {
         if r.done && r.pending.len() == 1 + request.input.compact_units.len() {
             let mut sizing = PortionSizing::new(self.summarizer.input_tokens(&request)?);
             for e in self
-                .reference_excerpts_for(state.source_text_projection_version)
+                .reference_excerpts_for(
+                    state.source_text_projection_version,
+                    &state.input_renderings,
+                )
                 .await?
             {
                 ensure!(

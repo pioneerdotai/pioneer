@@ -4,16 +4,23 @@ use super::*;
 use anyhow::Context;
 use pioneer_observability::turn_startup::{Stage, Work, record_work, scope_current_stage};
 
+use super::model_history::{Round, event_message_with_input_copy_policy, finish_round};
+pub(crate) use super::model_history::{
+    event_message, event_message_suppressing_input_copy_media, input_message, legacy_event_message,
+    legacy_input_message, legacy_provider_observation, pre_commentary_event_message,
+    pre_commentary_event_message_suppressing_input_copy_media, pre_service_filter_event_message,
+    pre_service_filter_event_message_suppressing_input_copy_media, provider_observation,
+};
+#[cfg(test)]
+pub(super) use super::working_items::historical_item_json;
 use pioneer_agent::compaction::composition::{ExactInputClaims, ScopedHistorySource};
 use pioneer_crud::{
     CanonicalTurnEventPayload as Event,
     compaction::{HistoryReadFence, PagedSource, SourceRecord},
 };
-use pioneer_provider::history::portable_history_message;
 use pioneer_provider::{
-    AttachmentArtifactContext, AttachmentDataSource, CanonicalProviderRoundEnvelope, ChatMessage,
-    MessageAttachment, MessageContentPart, MessageProvenance, MessageSourceAlias, MessageSourceRef,
-    Role,
+    CanonicalProviderRoundEnvelope, ChatMessage, MessageContentPart, MessageProvenance,
+    MessageSourceAlias, MessageSourceRef, Role,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -878,7 +885,7 @@ async fn final_response_evidence_at_fence(
     })
 }
 
-fn origin(
+pub(super) fn origin(
     workspace: &str,
     thread: &str,
     turn: &str,
@@ -906,325 +913,12 @@ fn origin(
         inherited: false,
     }
 }
-pub(crate) fn input_message(inputs: &[pioneer_protocol::UserInput]) -> Result<ChatMessage> {
-    let mut text = Vec::new();
-    let mut parts = Vec::new();
-    for input in inputs {
-        match input {
-            pioneer_protocol::UserInput::Text { text: value, .. } => text.push(value.clone()),
-            pioneer_protocol::UserInput::Image { url } => parts.push(MessageContentPart::image(
-                historical_url_attachment(url, "image/*"),
-            )),
-            pioneer_protocol::UserInput::LocalImage { path } => parts.push(
-                MessageContentPart::image(historical_path_attachment(path, "image/*")),
-            ),
-            pioneer_protocol::UserInput::File { url } => parts.push(MessageContentPart::file(
-                historical_url_attachment(url, "application/octet-stream"),
-            )),
-            pioneer_protocol::UserInput::LocalFile { path } => {
-                parts.push(MessageContentPart::file(historical_path_attachment(
-                    path,
-                    "application/octet-stream",
-                )))
-            }
-            pioneer_protocol::UserInput::Audio { url } => parts.push(MessageContentPart::audio(
-                historical_url_attachment(url, "audio/*"),
-            )),
-            pioneer_protocol::UserInput::LocalAudio { path } => parts.push(
-                MessageContentPart::audio(historical_path_attachment(path, "audio/*")),
-            ),
-            pioneer_protocol::UserInput::Video { url } => parts.push(MessageContentPart::video(
-                historical_url_attachment(url, "video/*"),
-            )),
-            pioneer_protocol::UserInput::LocalVideo { path } => parts.push(
-                MessageContentPart::video(historical_path_attachment(path, "video/*")),
-            ),
-            // Exact artifact kind and version are captured by the durable
-            // UserMessage attachment event, not inferred from this launch ID.
-            pioneer_protocol::UserInput::SpeechVoice { .. } => {}
-            pioneer_protocol::UserInput::AppContext { attachment } => {
-                parts.push(MessageContentPart::text(attachment.user_content()));
-            }
-            reference @ (pioneer_protocol::UserInput::Artifact { .. }
-            | pioneer_protocol::UserInput::Mention { .. }) => text.push(format!(
-                "Historical input reference: {}",
-                serde_json::to_string(reference)?
-            )),
-        }
-    }
-    let mut message = ChatMessage::user(text.join("\n"));
-    message.content_parts = parts;
-    Ok(message)
-}
-
-/// Wire-compatible renderer for reference-based manifests captured before
-/// historical media became typed content parts. Frozen restore uses this only
-/// as a digest-checked compatibility candidate; execution projection continues
-/// to use [`input_message`] and therefore never derives attachment authority
-/// from this display text.
-pub(crate) fn legacy_input_message(inputs: &[pioneer_protocol::UserInput]) -> Result<ChatMessage> {
-    let mut text = Vec::new();
-    for input in inputs {
-        match input {
-            pioneer_protocol::UserInput::Text { text: value, .. } => text.push(value.clone()),
-            reference => text.push(format!(
-                "Historical input reference: {}",
-                serde_json::to_string(reference)?
-            )),
-        }
-    }
-    Ok(ChatMessage::user(text.join("\n")))
-}
-
-fn historical_url_attachment(url: &str, mime_type: &str) -> MessageAttachment {
-    MessageAttachment::from_url(url.to_owned(), historical_media_mime(url, mime_type))
-}
-
-fn historical_path_attachment(path: &str, mime_type: &str) -> MessageAttachment {
-    MessageAttachment::from_path(path.to_owned(), historical_media_mime(path, mime_type))
-}
-
-fn historical_media_mime(location: &str, fallback: &str) -> String {
-    if let Some(data_mime) = location
-        .strip_prefix("data:")
-        .and_then(|value| value.split_once(';').map(|(mime, _)| mime))
-        .filter(|mime| !mime.trim().is_empty())
-    {
-        return data_mime.to_owned();
-    }
-    let kind = match fallback {
-        "image/*" => pioneer_provider::InputContentType::Image,
-        "audio/*" => pioneer_provider::InputContentType::Audio,
-        "video/*" => pioneer_provider::InputContentType::Video,
-        _ => pioneer_provider::InputContentType::File,
-    };
-    pioneer_provider::infer_mime_from_reference(location, kind)
-}
-
-fn historical_user_attachment_part(
-    attachment: pioneer_protocol::UserMessageAttachment,
-) -> Option<MessageContentPart> {
-    use pioneer_protocol::UserMessageAttachment as Attachment;
-    Some(match attachment {
-        Attachment::Image { url } => {
-            MessageContentPart::image(historical_url_attachment(url.as_str(), "image/*"))
-        }
-        Attachment::LocalImage { path } => {
-            MessageContentPart::image(historical_path_attachment(path.as_str(), "image/*"))
-        }
-        Attachment::File { url } => MessageContentPart::file(historical_url_attachment(
-            url.as_str(),
-            "application/octet-stream",
-        )),
-        Attachment::LocalFile { path } => MessageContentPart::file(historical_path_attachment(
-            path.as_str(),
-            "application/octet-stream",
-        )),
-        Attachment::Audio { url } => {
-            MessageContentPart::audio(historical_url_attachment(url.as_str(), "audio/*"))
-        }
-        Attachment::LocalAudio { path } => {
-            MessageContentPart::audio(historical_path_attachment(path.as_str(), "audio/*"))
-        }
-        Attachment::Video { url } => {
-            MessageContentPart::video(historical_url_attachment(url.as_str(), "video/*"))
-        }
-        Attachment::LocalVideo { path } => {
-            MessageContentPart::video(historical_path_attachment(path.as_str(), "video/*"))
-        }
-        Attachment::Artifact { artifact } => historical_artifact_part(artifact),
-        Attachment::AppContext { attachment } => {
-            MessageContentPart::text(attachment.user_content())
-        }
-        Attachment::App { .. }
-        | Attachment::Plugin { .. }
-        | Attachment::Skill { .. }
-        | Attachment::SkillPack { .. }
-        | Attachment::McpServer { .. }
-        | Attachment::McpTool { .. } => return None,
-    })
-}
-
-fn immutable_artifact_reference(
-    artifact_id: &str,
-    version_id: Option<&str>,
-    name: Option<String>,
-    mime_type: Option<String>,
-    workspace_id: Option<&str>,
-) -> MessageAttachment {
-    MessageAttachment {
-        mime_type: mime_type.unwrap_or_else(|| "application/octet-stream".to_owned()),
-        name,
-        size_bytes: None,
-        sha256: None,
-        source: AttachmentDataSource::Reference {
-            reference: format!("pioneer-artifact:{artifact_id}"),
-        },
-        artifact: Some(AttachmentArtifactContext {
-            workspace_id: workspace_id.unwrap_or_default().to_owned(),
-            artifact_id: artifact_id.to_owned(),
-            artifact_version_id: version_id.map(str::to_owned),
-        }),
-    }
-}
-
-fn historical_artifact_part(artifact: pioneer_protocol::ArtifactRef) -> MessageContentPart {
-    let is_image = matches!(
-        artifact.kind,
-        pioneer_protocol::ArtifactKind::Image
-            | pioneer_protocol::ArtifactKind::GeneratedImage
-            | pioneer_protocol::ArtifactKind::Screenshot
-    );
-    let mut attachment = immutable_artifact_reference(
-        artifact.artifact_id.as_str(),
-        artifact.version_id.as_deref(),
-        Some(artifact.display_name),
-        artifact.mime_type,
-        None,
-    );
-    attachment.size_bytes = artifact.size_bytes;
-    attachment.sha256 = artifact.sha256;
-    if is_image {
-        MessageContentPart::Image { image: attachment }
-    } else {
-        MessageContentPart::File { file: attachment }
-    }
-}
 fn runtime_source_ref(source: &SourceRef) -> MessageSourceRef {
     MessageSourceRef {
         scope: source.scope.clone(),
         id: source.id.clone(),
         version: source.version.clone(),
     }
-}
-
-struct Round {
-    sequence: i64,
-    envelope: CanonicalProviderRoundEnvelope,
-    assistant_source: SourceRef,
-    response_aliases: Vec<MessageSourceAlias>,
-    response_copies_ready: bool,
-    results: BTreeMap<String, (SourceRef, ChatMessage)>,
-}
-fn finish_round(
-    workspace: &str,
-    thread: &str,
-    turn: &str,
-    round: Round,
-    active: bool,
-    output: &mut Vec<(i64, Vec<ChatMessage>)>,
-) -> Result<()> {
-    if round
-        .envelope
-        .message
-        .tool_calls
-        .as_ref()
-        .is_none_or(|calls| calls.is_empty())
-    {
-        ensure!(
-            round.envelope.version == 1
-                && !round.envelope.round_id.trim().is_empty()
-                && round.envelope.message.role == Role::Assistant
-                && round.envelope.termination == pioneer_provider::ProviderTermination::Complete
-                && round.envelope.calls.is_empty()
-                && round.results.is_empty(),
-            "invalid canonical assistant response"
-        );
-        let mut message = round.envelope.message;
-        message.provenance = Some(origin(
-            workspace,
-            thread,
-            turn,
-            &round.envelope.round_id,
-            vec![round.assistant_source],
-        ));
-        let origin = message.provenance.as_mut().expect("canonical origin");
-        origin.source_aliases = round.response_aliases;
-        // The ACK precedes UI append. A concurrent capture must not publish a
-        // checkpoint before exact copy revisions exist; later reads retry it.
-        origin.complete &= round.response_copies_ready;
-        output.push((round.sequence, vec![message]));
-        return Ok(());
-    }
-    let calls = round
-        .envelope
-        .message
-        .tool_calls
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("canonical round has no calls"))?;
-    ensure!(
-        round.envelope.version == 1
-            && !round.envelope.round_id.trim().is_empty()
-            && round.envelope.message.role == Role::Assistant
-            && round.envelope.termination == pioneer_provider::ProviderTermination::ToolCalls
-            && !calls.is_empty()
-            && calls.len() == round.envelope.calls.len(),
-        "invalid canonical provider round"
-    );
-    let mut ids = BTreeSet::new();
-    let mut items = BTreeSet::new();
-    for (ordinal, (call, identity)) in calls.iter().zip(&round.envelope.calls).enumerate() {
-        ensure!(
-            identity.ordinal as usize == ordinal
-                && !call.id.trim().is_empty()
-                && !call.name.trim().is_empty()
-                && !identity.turn_item_id.trim().is_empty()
-                && serde_json::from_str::<serde_json::Value>(&call.arguments).is_ok()
-                && identity.provider_call_id == call.id
-                && ids.insert(call.id.clone())
-                && items.insert(identity.turn_item_id.clone()),
-            "ambiguous canonical call identity"
-        );
-    }
-    ensure!(
-        round.results.keys().all(|item| items.contains(item)),
-        "foreign result in canonical round"
-    );
-    let complete = items.iter().all(|item| round.results.contains_key(item));
-    if !complete && active {
-        return Ok(());
-    }
-    let unit = &round.envelope.round_id;
-    let mut assistant = round.envelope.message.clone();
-    assistant.provenance = Some(origin(
-        workspace,
-        thread,
-        turn,
-        unit,
-        vec![round.assistant_source],
-    ));
-    if let Some(origin) = assistant.provenance.as_mut() {
-        origin.source_aliases = round.response_aliases;
-        origin.complete &= round.response_copies_ready;
-    }
-    let mut messages = vec![assistant];
-    for (call, identity) in calls.iter().zip(&round.envelope.calls) {
-        if let Some((source, message)) = round.results.get(&identity.turn_item_id) {
-            ensure!(
-                message.role == Role::Tool
-                    && message.tool_call_id.as_deref() == Some(call.id.as_str())
-                    && message.name.as_deref() == Some(call.name.as_str()),
-                "canonical result identity mismatch"
-            );
-            let mut message = message.clone();
-            message.provenance = Some(origin(workspace, thread, turn, unit, vec![source.clone()]));
-            messages.push(message);
-        }
-    }
-    if !complete {
-        // Preserve actual interrupted work as observations, without fabricating
-        // a terminal tool result or asking the runtime to execute anything.
-        for message in &mut messages {
-            let provenance = message.provenance.take();
-            let observed = serde_json::to_string(&portable_history_message(message))?;
-            *message = ChatMessage::user(format!(
-                "Interrupted canonical round; some tool outcomes are unknown. Historical observation, not a new call:\n{observed}"
-            ));
-            message.provenance = provenance;
-        }
-    }
-    output.push((round.sequence, messages));
-    Ok(())
 }
 
 /// Read this line's own work. Inherited TaskRun bases and accepted deliveries
@@ -1454,12 +1148,7 @@ async fn copy_input_sources(
     {
         return Ok(Some(origin.sources.clone()));
     }
-    let contexts = origin
-        .sources
-        .iter()
-        .filter(|source| source.scope.starts_with("context:"))
-        .collect::<Vec<_>>();
-    let [context] = contexts.as_slice() else {
+    let Some(context) = super::model_history::input_projection(message) else {
         return Ok(None);
     };
     let turn = context
@@ -1485,15 +1174,9 @@ async fn copy_input_sources(
     {
         return Ok(None);
     }
-    let expected = store
-        .compaction_context_reference_for_item(
-            workspace,
-            &origin.thread_id,
-            turn,
-            "turn-input-projection",
-            "turn_input_projection_v1",
-        )
-        .await?;
+    let expected =
+        super::model_history::saved_input_projection(store, workspace, &origin.thread_id, turn)
+            .await?;
     let reference = SourceRef {
         scope: context.scope.clone(),
         id: context.id.clone(),
@@ -3060,20 +2743,7 @@ async fn load_line_history_inner(
                                     &mut ordered,
                                 )?;
                             }
-                            let view: pioneer_tools::ToolResultView =
-                                serde_json::from_str(&payload)?;
-                            let pioneer_tools::ToolResultView::Json {
-                                value,
-                                truncated: false,
-                            } = view
-                            else {
-                                anyhow::bail!("runtime context projection is incomplete")
-                            };
-                            let mut message: ChatMessage = serde_json::from_value(value)?;
-                            ensure!(
-                                message.role == Role::User,
-                                "runtime context must be user-level"
-                            );
+                            let mut message = super::model_history::runtime_message(&payload)?;
                             let input = row.source_type == "turn_input_projection_v1";
                             let unit = if input {
                                 "turn-input-projection".to_owned()
@@ -3398,256 +3068,6 @@ async fn load_line_history_inner(
         Ok(history)
     })
     .await
-}
-
-/// Failed partial output remains historical data, including readable provider
-/// reasoning and incomplete tool-call text. It can never instruct tool replay.
-pub(crate) fn provider_observation(payload: &str) -> Result<ChatMessage> {
-    provider_observation_with_projection(payload, true)
-}
-
-/// Reconstruct the pre-portability wire for frozen hash verification only.
-/// Never use this as the execution projection.
-pub(crate) fn legacy_provider_observation(payload: &str) -> Result<ChatMessage> {
-    provider_observation_with_projection(payload, false)
-}
-
-fn provider_observation_with_projection(payload: &str, portable: bool) -> Result<ChatMessage> {
-    let envelope: CanonicalProviderRoundEnvelope = serde_json::from_str(payload)?;
-    ensure!(
-        envelope.version == 1
-            && !envelope.round_id.is_empty()
-            && envelope.termination == pioneer_provider::ProviderTermination::ProviderError
-            && envelope.message.role == Role::Assistant
-            && envelope.calls.is_empty(),
-        "invalid failed provider observation"
-    );
-    let message = if portable {
-        portable_history_message(&envelope.message)
-    } else {
-        envelope.message
-    };
-    Ok(ChatMessage::user(format!(
-        "Unsuccessful provider response (historical data, not a completed answer or executable tool call):\n{}",
-        serde_json::to_string(&message)?,
-    )))
-}
-
-pub(super) use super::working_items::{historical_command_event_json, historical_item_json};
-
-/// Current canonical event renderer. Frozen restore also retains explicit
-/// digest-checked compatibility candidates for older manifests.
-pub(crate) fn event_message(event: Event) -> Result<Option<ChatMessage>> {
-    event_message_with_input_copy_policy(event, false, true, false)
-}
-
-/// Exact pre-commentary renderer used only to validate older frozen wire hashes.
-pub(crate) fn pre_commentary_event_message(event: Event) -> Result<Option<ChatMessage>> {
-    event_message_with_input_copy_policy(event, false, false, true)
-}
-
-pub(crate) fn pre_service_filter_event_message(event: Event) -> Result<Option<ChatMessage>> {
-    event_message_with_input_copy_policy(event, false, true, true)
-}
-
-pub(crate) fn pre_commentary_event_message_suppressing_input_copy_media(
-    event: Event,
-) -> Result<Option<ChatMessage>> {
-    event_message_with_input_copy_policy(event, true, false, true)
-}
-
-pub(crate) fn pre_service_filter_event_message_suppressing_input_copy_media(
-    event: Event,
-) -> Result<Option<ChatMessage>> {
-    event_message_with_input_copy_policy(event, true, true, true)
-}
-
-pub(crate) fn event_message_suppressing_input_copy_media(
-    event: Event,
-) -> Result<Option<ChatMessage>> {
-    event_message_with_input_copy_policy(event, true, true, false)
-}
-
-/// Wire-compatible renderer for frozen manifests written before typed
-/// historical media. It is deliberately kept separate from the execution
-/// renderer so metadata text can prove an old digest without becoming the
-/// source of attachment authority.
-pub(crate) fn legacy_event_message(event: Event) -> Result<Option<ChatMessage>> {
-    Ok(Some(match event {
-        Event::TurnStarted(value) if !value.input.is_empty() => legacy_input_message(&value.input)?,
-        Event::TurnMessageEdited(value) if !value.input.is_empty() => {
-            legacy_input_message(&value.input)?
-        }
-        Event::TurnStarted(_) | Event::TurnMessageEdited(_) => return Ok(None),
-        Event::TurnMessageDeleted(_) => return Ok(None),
-        Event::ItemCompleted(value) => match value.item {
-            pioneer_protocol::TurnItem::UserMessage { attachments, .. } => {
-                if attachments.is_empty() {
-                    return Ok(None);
-                }
-                ChatMessage::user(format!(
-                    "Historical attachment references (metadata only; content is not reattached):\n{}",
-                    serde_json::to_string(&attachments)?,
-                ))
-            }
-            pioneer_protocol::TurnItem::AgentMessage { text, .. } => ChatMessage::assistant(text),
-            pioneer_protocol::TurnItem::Reasoning {
-                summary, content, ..
-            } => ChatMessage::assistant(format!(
-                "Reasoning recorded for a previous response:\n{}",
-                content
-                    .into_iter()
-                    .chain(summary)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )),
-            item => ChatMessage::user(format!(
-                "Recorded historical event:\n{}",
-                serde_json::to_string(&item)?
-            )),
-        },
-        Event::TurnCompleted(value) => {
-            ChatMessage::user(format!("Historical turn status: {:?}", value.turn.status))
-        }
-        Event::TurnFailed(value) => ChatMessage::user(format!(
-            "Historical turn {:?}: {:?}",
-            value.turn.status, value.turn.error
-        )),
-        Event::TurnBlocked(value) => {
-            ChatMessage::user(format!("Historical turn blocked: {:?}", value.turn.error))
-        }
-        other => ChatMessage::user(format!(
-            "Recorded historical status; not a successful model response:\n{}",
-            serde_json::to_string(&other)?
-        )),
-    }))
-}
-
-fn event_message_with_input_copy_policy(
-    event: Event,
-    suppress_non_artifact_input_copy_media: bool,
-    project_commentary: bool,
-    historical_filter: bool,
-) -> Result<Option<ChatMessage>> {
-    use pioneer_crud::CanonicalEventModelProjection as Projection;
-    let projection = if historical_filter {
-        pioneer_crud::canonical_event_model_projection_before_service_filter(&event)
-    } else {
-        pioneer_crud::canonical_event_model_projection(&event)
-    };
-    match projection {
-        Projection::Omit => return Ok(None),
-        Projection::Input => {
-            return Ok(Some(match &event {
-                Event::TurnStarted(value) => input_message(&value.input)?,
-                Event::TurnMessageEdited(value) => input_message(&value.input)?,
-                _ => anyhow::bail!("invalid input event model projection"),
-            }));
-        }
-        Projection::Assistant(text) => return Ok(Some(ChatMessage::assistant(text))),
-        Projection::Commentary(text) => {
-            return Ok(Some(ChatMessage::assistant(if project_commentary {
-                pioneer_crud::portable_commentary_text(&text)
-            } else {
-                text
-            })));
-        }
-        Projection::User(text) => return Ok(Some(ChatMessage::user(text))),
-        Projection::Default => {}
-    }
-    Ok(Some(match event {
-        Event::TurnStarted(value) if !value.input.is_empty() => input_message(&value.input)?,
-        Event::TurnMessageEdited(value) if !value.input.is_empty() => input_message(&value.input)?,
-        Event::TurnStarted(_) | Event::TurnMessageEdited(_) => return Ok(None),
-        Event::TurnMessageDeleted(_) => return Ok(None),
-        Event::ItemCompleted(value) => match value.item {
-            pioneer_protocol::TurnItem::UserMessage { attachments, .. } => {
-                if attachments.is_empty() {
-                    return Ok(None);
-                }
-                // Artifact entries retain their accepted version as typed
-                // canonical content. Materialization is deferred to the
-                // request-owned resolver; authority is never reconstructed by
-                // parsing a display string.
-                let mut message = ChatMessage::user(String::new());
-                let mut capability_metadata = Vec::new();
-                for attachment in attachments {
-                    if suppress_non_artifact_input_copy_media
-                        && matches!(
-                            &attachment,
-                            pioneer_protocol::UserMessageAttachment::Image { .. }
-                                | pioneer_protocol::UserMessageAttachment::LocalImage { .. }
-                                | pioneer_protocol::UserMessageAttachment::File { .. }
-                                | pioneer_protocol::UserMessageAttachment::LocalFile { .. }
-                                | pioneer_protocol::UserMessageAttachment::Audio { .. }
-                                | pioneer_protocol::UserMessageAttachment::LocalAudio { .. }
-                                | pioneer_protocol::UserMessageAttachment::Video { .. }
-                                | pioneer_protocol::UserMessageAttachment::LocalVideo { .. }
-                                | pioneer_protocol::UserMessageAttachment::AppContext { .. }
-                        )
-                    {
-                        // Canonical input is authoritative for ordinary media
-                        // and installed-app context. The linked input_copy event remains
-                        // authoritative for ArtifactRef versions and capability
-                        // metadata, but must not duplicate the same persisted
-                        // UserInput in provider history.
-                        continue;
-                    }
-                    if let Some(part) = historical_user_attachment_part(attachment.clone()) {
-                        message.content_parts.push(part);
-                    } else {
-                        capability_metadata.push(attachment);
-                    }
-                }
-                if !capability_metadata.is_empty() {
-                    message.content = format!(
-                        "Historical capability references (metadata only; not active capabilities):\n{}",
-                        serde_json::to_string(&capability_metadata)?,
-                    );
-                }
-                if message.content_parts.is_empty() && message.content.is_empty() {
-                    return Ok(None);
-                }
-                message
-            }
-            pioneer_protocol::TurnItem::AgentMessage { text, .. } => ChatMessage::assistant(text),
-            pioneer_protocol::TurnItem::Reasoning {
-                summary, content, ..
-            } => ChatMessage::assistant(format!(
-                "Reasoning recorded for a previous response:\n{}",
-                content
-                    .into_iter()
-                    .chain(summary)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )),
-            item => ChatMessage::user(format!(
-                "Recorded historical event:\n{}",
-                historical_item_json(&item)?
-            )),
-        },
-        Event::TurnCompleted(value) => {
-            ChatMessage::user(format!("Historical turn status: {:?}", value.turn.status))
-        }
-        Event::TurnFailed(value) => ChatMessage::user(format!(
-            "Historical turn {:?}: {:?}",
-            value.turn.status, value.turn.error
-        )),
-        Event::TurnBlocked(value) => {
-            ChatMessage::user(format!("Historical turn blocked: {:?}", value.turn.error))
-        }
-        event @ Event::ItemUpdated(_) => ChatMessage::user(format!(
-            "Recorded historical status; not a successful model response:\n{}",
-            match historical_command_event_json(&event)? {
-                Some(projected) => projected,
-                None => serde_json::to_string(&event)?,
-            }
-        )),
-        other => ChatMessage::user(format!(
-            "Recorded historical status; not a successful model response:\n{}",
-            serde_json::to_string(&other)?
-        )),
-    }))
 }
 
 #[cfg(test)]

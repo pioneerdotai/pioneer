@@ -517,6 +517,29 @@ async fn aihubmix_signed_tool_round_survives_cold_and_accepted_history_storage()
             .await
             .unwrap();
     }
+    let saved = f
+        .store
+        .compaction_source_page("ws", "thread", "turn", PagedSource::ProviderContext, 0)
+        .await
+        .unwrap()
+        .entries;
+    let round = saved
+        .iter()
+        .find(|r| r.source_type == "assistant_round")
+        .unwrap();
+    let summary = f
+        .runner
+        .summary_source(
+            "thread",
+            &round.reference,
+            MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(summary.contains("signed-call"));
+    assert!(!summary.contains("synthetic-native-signature"));
+    assert!(!summary.contains("synthetic-endpoint-authority"));
     drop(envelope);
     let cold = super::super::frozen::capture_execution_basis_prepared(
         &f.store, "ws", "thread", None, None, None,

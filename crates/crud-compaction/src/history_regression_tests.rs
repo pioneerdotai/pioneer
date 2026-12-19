@@ -3563,6 +3563,7 @@ async fn deadline_saved_ready_candidate_commit_expiry_refuses_resume_without_cha
             corrections: 0,
             target_tokens: 10,
             source_text_projection_version: 0,
+            input_renderings: Default::default(),
             cursor: pioneer_compaction::runner::SourceCursor {
                 unit: 1,
                 ..Default::default()

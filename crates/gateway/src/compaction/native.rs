@@ -819,8 +819,8 @@ async fn prepare_native_projection_with_prepared(
             let first = *indexes
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("empty native compaction plan"))?;
-            let manifest =
-                super::admission::history_manifest(&full.request.messages, &layout, &plan)?;
+            let (manifest, mut prepared_history) =
+                super::model_history::prepare_manifest(&full.request.messages, &layout, &plan)?;
             if let Some(lease) = foreground.filter(|_| retry.is_some()) {
                 lease
                     .before_write(coordination::Work {
@@ -864,7 +864,7 @@ async fn prepare_native_projection_with_prepared(
                 budget,
                 recovery,
             )?;
-            let snapshot = admit_operation(
+            let snapshot = admission::admit_operation_for_check(
                 &store,
                 workspace,
                 thread,
@@ -888,13 +888,22 @@ async fn prepare_native_projection_with_prepared(
                     target_tokens: goal,
                 },
                 clock.now_ms(),
+                None,
+                &mut prepared_history,
             )
             .await?;
             break Ok((
                 full.request,
                 receipt,
                 history_check,
-                Some((snapshot, summarizer, projection, first, input_capacity)),
+                Some((
+                    snapshot,
+                    summarizer,
+                    projection,
+                    first,
+                    input_capacity,
+                    prepared_history.page.take_verified(),
+                )),
                 selected,
             ));
         }
@@ -929,7 +938,8 @@ async fn prepare_native_projection_with_prepared(
             Ok::<_, anyhow::Error>(())
         }
     };
-    let Some((snapshot, summarizer, projection, summary_index, input_capacity)) = operation else {
+    let Some((snapshot, summarizer, projection, summary_index, input_capacity, page)) = operation
+    else {
         tokio::select! { biased;
             _ = context.cancellation.cancelled() => anyhow::bail!("thread page presentation cancelled"),
             _ = clock.sleep_until(preparation_deadline) => anyhow::bail!("thread page presentation deadline exceeded"),
@@ -954,6 +964,7 @@ async fn prepare_native_projection_with_prepared(
         observer,
         clock.clone(),
     )
+    .with_prepared_page(page)
     .with_execution_turn(context.turn_id.clone());
     let execution = tokio::select! { biased;
         _ = clock.sleep_until(request_deadline) => CompactionExit::Reconcile(FailureKind::Deadline),

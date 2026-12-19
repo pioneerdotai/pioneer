@@ -50,6 +50,23 @@ async fn summary_uses_the_saved_budget_and_owner_without_changing_canonical_or_l
         .await
         .unwrap();
     assert_eq!(working_items::decode_result(&projected).unwrap(), expected);
+    let portable = f
+        .runner
+        .summary_source(
+            "thread",
+            &tool,
+            MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut portable_expected = expected.clone();
+    portable_expected.application_context = None;
+    assert_eq!(
+        serde_json::from_str::<ChatMessage>(&portable).unwrap(),
+        portable_expected
+    );
+    assert!(!portable.contains("model_result_token_limit"));
     assert!(expected.content.starts_with("first ") && expected.content.ends_with(" last"));
     assert!(expected.content.contains("tool-item") && projected.len() < canonical.len());
     assert_eq!(
@@ -170,7 +187,16 @@ fn admitted_working_item_version_survives_partial_and_boundary_restarts() {
     for version in [
         TRANSFER_SOURCE_TEXT_PROJECTION_VERSION,
         WORKING_ITEM_SOURCE_TEXT_PROJECTION_VERSION,
+        MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION,
     ] {
+        if version == MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION {
+            state
+                .input_renderings
+                .insert(3, InputRendering::CoveredByProjection);
+            state
+                .input_renderings
+                .insert(7, InputRendering::SuppressCopyMedia);
+        }
         state.source_text_projection_version = version;
         state.reduction = Some(Default::default());
         for pos in [0, 123] {
@@ -182,6 +208,7 @@ fn admitted_working_item_version_survives_partial_and_boundary_restarts() {
                 version
             );
             assert_eq!(projection_for_next_source(&restored), version);
+            assert_eq!(restored.input_renderings, state.input_renderings);
         }
     }
 }
@@ -217,4 +244,219 @@ async fn quoted_command_event_is_plain_text_even_when_it_decodes_as_a_real_event
         .await
         .unwrap();
     assert_eq!(text, quoted);
+    assert_eq!(
+        f.runner
+            .summary_source(
+                "thread",
+                &source,
+                MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION,
+                None
+            )
+            .await
+            .unwrap(),
+        quoted
+    );
+}
+
+#[test]
+fn command_status_and_single_copy_of_output_match_the_provider_on_both_event_paths() {
+    use pioneer_crud::CanonicalTurnEventPayload as Event;
+    let item = historical_command_fixture("one-distinct-command-output");
+    let completed = Event::ItemCompleted(pioneer_protocol::ItemCompletedNotification {
+        workspace_id: "ws".into(),
+        thread_id: "thread".into(),
+        turn_id: "turn".into(),
+        item: item.clone(),
+    });
+    let updated = Event::ItemUpdated(pioneer_protocol::ItemUpdatedNotification {
+        workspace_id: "ws".into(),
+        thread_id: "thread".into(),
+        turn_id: "turn".into(),
+        item,
+    });
+    for event in [completed, updated] {
+        let original = serde_json::to_vec(&event).unwrap();
+        let provider = history::event_message(event.clone()).unwrap().unwrap();
+        let summary = model_history::summary_event(event.clone(), false, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary, provider.content);
+        assert_eq!(summary.matches("one-distinct-command-output").count(), 1);
+        assert_eq!(serde_json::to_vec(&event).unwrap(), original);
+    }
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn prepared_page_requires_exact_owner_revision_and_identical_cold_rendering() {
+    use pioneer_agent::compaction::history::NativeHistoryLayout;
+    let f = fixture("same text", vec![], true, false).await;
+    let source = f
+        .store
+        .compaction_source_page("ws", "thread", "turn", PagedSource::Event, 0)
+        .await
+        .unwrap()
+        .entries
+        .remove(0)
+        .reference;
+    let event: pioneer_crud::CanonicalTurnEventPayload = serde_json::from_str(
+        &canonical_agent_message_event_payload("fixture-agent-message", "same text"),
+    )
+    .unwrap();
+    for content in ["same text", "provider-specific rewrite"] {
+        let mut message = ChatMessage::assistant(content);
+        message.provenance = Some(history::origin(
+            "ws",
+            "thread",
+            "turn",
+            "one",
+            vec![source.clone()],
+        ));
+        let messages = [message];
+        let layout = NativeHistoryLayout::from_messages("ws", "thread", &messages, &[10]).unwrap();
+        let mut plan = f.runner.snapshot.plan.clone();
+        plan.compact = vec![0];
+        plan.retain.clear();
+        let (entries, mut prepared) =
+            model_history::prepare_manifest(&messages, &layout, &plan).unwrap();
+        assert!(prepared.page.get("thread", &source).is_none());
+        prepared
+            .page
+            .verify(
+                &entries[0],
+                event.clone(),
+                serde_json::to_vec(&event).unwrap().len(),
+            )
+            .unwrap();
+        assert!(prepared.page.get("other", &source).is_none());
+        let mut stale = source.clone();
+        stale.version.push('0');
+        assert!(prepared.page.get("thread", &stale).is_none());
+        let cold = f
+            .runner
+            .summary_source(
+                "thread",
+                &source,
+                MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared.page.get("thread", &source),
+            (content == cold).then_some(cold.as_str())
+        );
+    }
+}
+
+#[test]
+fn mixed_input_copy_keeps_the_accepted_artifact_when_the_input_is_in_an_earlier_checkpoint() {
+    use pioneer_protocol::{
+        ArtifactKind, ArtifactRef, ArtifactStatus, TurnItem, UserMessageAttachment,
+    };
+    let event = pioneer_crud::CanonicalTurnEventPayload::ItemCompleted(
+        pioneer_protocol::ItemCompletedNotification {
+            workspace_id: "ws".into(),
+            thread_id: "thread".into(),
+            turn_id: "turn".into(),
+            item: TurnItem::UserMessage {
+                id: "copy".into(),
+                text: String::new(),
+                attachments: vec![
+                    UserMessageAttachment::LocalFile {
+                        path: "/original-copy.txt".into(),
+                    },
+                    UserMessageAttachment::Artifact {
+                        artifact: ArtifactRef {
+                            artifact_id: "artifact".into(),
+                            version_id: Some("accepted-version".into()),
+                            display_name: "artifact.png".into(),
+                            kind: ArtifactKind::Image,
+                            mime_type: Some("image/png".into()),
+                            size_bytes: Some(5),
+                            sha256: None,
+                            status: ArtifactStatus::Ready,
+                            preview: None,
+                        },
+                    },
+                ],
+            },
+        },
+    );
+    let source = SourceRef {
+        scope: "event:turn".into(),
+        id: "copy".into(),
+        version: "event-revision:1".into(),
+    };
+    for suppress in [true, false] {
+        let mut message = if suppress {
+            history::event_message_suppressing_input_copy_media(event.clone())
+        } else {
+            history::event_message(event.clone())
+        }
+        .unwrap()
+        .unwrap();
+        message.provenance = Some(history::origin(
+            "ws",
+            "thread",
+            "turn",
+            "copy",
+            vec![source.clone()],
+        ));
+        let layout = pioneer_agent::compaction::history::NativeHistoryLayout::from_messages(
+            "ws",
+            "thread",
+            std::slice::from_ref(&message),
+            &[100],
+        )
+        .unwrap();
+        let plan = CompactionPlan {
+            mode: CompactionMode::Normal,
+            coverage_domain: pioneer_compaction::CoverageDomain::WorkingContext,
+            compact: vec![0],
+            retain: vec![],
+            coverage: vec![source.clone()],
+            fingerprint: "copy".into(),
+        };
+        let (manifest, mut prepared) =
+            model_history::prepare_manifest(&[message], &layout, &plan).unwrap();
+        assert_eq!(manifest[0].source, source);
+        let choice = prepared.suppress_copy(&source, &event).unwrap();
+        assert_eq!(choice, suppress);
+        let text = model_history::summary_event(event.clone(), choice, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(text.contains("/original-copy.txt"), !suppress);
+        assert!(text.contains("accepted-version"));
+    }
+}
+
+#[test]
+fn only_the_input_rows_of_a_composite_projected_message_are_covered() {
+    let source = |scope: &str, id: &str| SourceRef {
+        scope: scope.into(),
+        id: id.into(),
+        version: "1".into(),
+    };
+    let context = source("context:turn", "projected");
+    let input = source("input:turn", "raw");
+    let mut message = ChatMessage::user("prepared");
+    for (sources, represented) in [
+        (vec![context.clone(), input.clone()], true),
+        (vec![input.clone(), source("input:turn", "second")], false),
+        (vec![context.clone(), source("input:other", "other")], false),
+        (
+            vec![
+                context.clone(),
+                source("context:turn", "second"),
+                input.clone(),
+            ],
+            false,
+        ),
+    ] {
+        message.provenance = Some(history::origin("ws", "thread", "turn", "input", sources));
+        assert_eq!(
+            model_history::input_projection(&message).is_some(),
+            represented
+        );
+    }
 }

@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 fn sum(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
+pub(super) const MIN_ENCODED_BYTES: usize = 8192;
 const TOOL: &str = "mcp_pioneer_sheets_files_upload_append";
 fn append(item: &Value) -> Option<(String, Value)> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -26,7 +27,7 @@ fn append(item: &Value) -> Option<(String, Value)> {
     }
     let offset = a["offset"].as_u64()?;
     let s = a["base64"].as_str()?;
-    if !(8192..=2097152).contains(&s.len()) {
+    if !(MIN_ENCODED_BYTES..=2097152).contains(&s.len()) {
         return None;
     }
     let raw = STANDARD.decode(s).ok()?;
@@ -47,13 +48,23 @@ pub(super) async fn detect(
     neighbors: &[pioneer_crud::compaction::ManifestEntry],
     cur: SourceCursor,
 ) -> Result<Option<Value>> {
-    if t.len() < 8192 || !s.scope.starts_with("event:") {
+    if t.len() < MIN_ENCODED_BYTES || !s.scope.starts_with("event:") {
         return Ok(None);
     }
     let Ok(j) = serde_json::from_str::<Value>(t) else {
         return Ok(None);
     };
-    let item = &j["payload"]["item"];
+    detect_item(actor, thread, s, &j["payload"]["item"], neighbors, cur).await
+}
+
+pub(super) async fn detect_item(
+    actor: &CompactionRunner,
+    thread: &str,
+    s: &SourceRef,
+    item: &Value,
+    neighbors: &[pioneer_crud::compaction::ManifestEntry],
+    cur: SourceCursor,
+) -> Result<Option<Value>> {
     if let Some((h, mut proof)) = append(item) {
         proof["uploadId"] = item["arguments"]["uploadId"].clone();
         proof["kind"] = json!("append");
@@ -74,7 +85,7 @@ pub(super) async fn detect(
         return Ok(None);
     };
     let b = raw.trim();
-    if !(8192..=2097152).contains(&b.len())
+    if !(MIN_ENCODED_BYTES..=2097152).contains(&b.len())
         || !b
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'+' | b'='))
@@ -182,12 +193,17 @@ pub(super) async fn render(
     let proof = detect(actor, thread, s, &t, neighbors, cur).await?;
     let Some(v) = proof else { return Ok(t) };
     let mut j: Value = serde_json::from_str(&t)?;
+    apply_proof(&mut j["payload"]["item"], &v)?;
+    Ok(serde_json::to_string(&j)?)
+}
+
+pub(super) fn apply_proof(item: &mut Value, v: &Value) -> Result<()> {
     let ptr = if v["kind"] == "append" {
-        "/payload/item/arguments/base64"
+        "/arguments/base64"
     } else {
-        "/payload/item/result/outputs/0/aggregatedOutput"
+        "/result/outputs/0/aggregatedOutput"
     };
-    let Some(field) = j.pointer_mut(ptr) else {
+    let Some(field) = item.pointer_mut(ptr) else {
         anyhow::bail!("unexpected transport field {}", ptr)
     };
     let orig = field.as_str().unwrap().trim();
@@ -200,7 +216,7 @@ pub(super) async fn render(
         "[binary transfer, {} bytes, SHA-256 {}, offset {}, upload {}, append accepted = {}, see original source under current access rights]",
         v["bytes"], v["sha256"], v["offset"], v["uploadId"], v["success"]
     ));
-    Ok(serde_json::to_string(&j)?)
+    Ok(())
 }
 
 #[cfg(test)]

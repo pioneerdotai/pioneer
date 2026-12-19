@@ -783,8 +783,8 @@ pub(crate) async fn prepare_completed_history_owned(
                 fixed_input_tokens,
                 &full.request.messages,
             ))?));
-            let manifest =
-                super::admission::history_manifest(&full.request.messages, &layout, &plan)?;
+            let (manifest, prepared_history) =
+                super::model_history::prepare_manifest(&full.request.messages, &layout, &plan)?;
             if priority == ContextWorkPriority::Foreground {
                 lease
                     .before_write(coordination::Work {
@@ -898,6 +898,7 @@ pub(crate) async fn prepare_completed_history_owned(
                 projection,
                 native_summary_settings,
                 _frozen_hold,
+                prepared_history,
             ))));
         }
     };
@@ -909,10 +910,11 @@ pub(crate) async fn prepare_completed_history_owned(
     let Some(operation) = operation else {
         return Ok(HistoryCheckOutcome::Fits);
     };
-    let (mut portions, summarizer, projection, native_settings, _frozen_hold) = match operation {
-        Ok(operation) => operation,
-        Err(outcome) => return Ok(outcome),
-    };
+    let (mut portions, summarizer, projection, native_settings, _frozen_hold, mut prepared_history) =
+        match operation {
+            Ok(operation) => operation,
+            Err(outcome) => return Ok(outcome),
+        };
     // This budget describes the final summary plus the retained tail. A
     // prefix publication establishes coverage only for its own manifest.
     // Only the last publication can finish this check. A new foreground
@@ -966,7 +968,7 @@ pub(crate) async fn prepare_completed_history_owned(
             _ = clock.sleep_until(deadline) => return Err(HistoryCheckDeadline.into()),
             result = admission::admit_operation_for_check(
                 &store, workspace, thread, native_settings.as_ref().unwrap_or(settings),
-                current, cli_override, summarizer.as_ref(), prepared, clock.now_ms(), root_check_revision,
+                current, cli_override, summarizer.as_ref(), prepared, clock.now_ms(), root_check_revision, &mut prepared_history,
             ) => result?,
         };
         diagnostic.stage = "summarization".into();
@@ -981,6 +983,7 @@ pub(crate) async fn prepare_completed_history_owned(
             observer.clone(),
             clock.clone(),
         )
+        .with_prepared_page(prepared_history.page.take_verified())
         .with_execution_turn(turn.into());
         let result = run_completed_portion(
             processor,

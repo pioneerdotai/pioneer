@@ -22,28 +22,19 @@ pub(super) fn result_reference(workspace: &str, thread: &str, turn: &str, item: 
     json!({"workspace_id":workspace,"thread_id":thread,"turn_id":turn,"item_id":item}).to_string()
 }
 
-pub(super) enum Profile {
+#[derive(Clone, Copy)]
+pub(super) enum Profile<'a> {
     Provider,
-    Summary,
+    Summary { transfer: Option<&'a Value> },
 }
 
 pub(super) fn restore_result(
     message: &ChatMessage,
     reference: &str,
-    profile: Profile,
+    profile: Profile<'_>,
 ) -> Result<ChatMessage> {
-    let mut model = if matches!(profile, Profile::Summary)
-        && message
-            .name
-            .as_deref()
-            .is_some_and(pioneer_tools::is_thread_paged_tool)
-    {
-        message.clone()
-    } else {
-        pioneer_agent::compaction::restored_tool_result_message(message, reference)?
-    };
-    if matches!(profile, Profile::Summary) {
-        // A tool response cannot contribute a provider continuation.
+    let mut model = pioneer_agent::compaction::restored_tool_result_message(message, reference)?;
+    if matches!(profile, Profile::Summary { .. }) {
         model.provider_replay_state = None;
     }
     Ok(model)
@@ -58,7 +49,17 @@ pub(super) fn summary_result(payload: String, reference: &str) -> Result<String>
     if full.role != Role::Tool {
         return Ok(payload);
     }
-    let model = restore_result(&full, reference, Profile::Summary)?;
+    // Preserve v6 page bytes even for rows larger than the current replay limit.
+    let mut model = if full
+        .name
+        .as_deref()
+        .is_some_and(pioneer_tools::is_thread_paged_tool)
+    {
+        full.clone()
+    } else {
+        restore_result(&full, reference, Profile::Summary { transfer: None })?
+    };
+    model.provider_replay_state = None;
     if model == full {
         return Ok(payload);
     }
@@ -119,6 +120,27 @@ pub(super) fn historical_command_event_json(event: &Event) -> Result<Option<Stri
 /// Called only on canonical tool items, after the transfer proof has consumed
 /// the original command output. Never interpret text supplied by a user as an item.
 pub(super) fn summary_observation(text: String, event: bool) -> Result<String> {
+    project_observation(text, event, false, None)
+}
+
+/// The provider wire already has a stable JSON representation. Keep it byte
+/// exact, including field order. The text-only profile additionally eliminates
+/// redundant CLI storage fields before charging the summary budget.
+pub(super) fn observation(text: String, event: bool, profile: Profile<'_>) -> Result<String> {
+    match profile {
+        Profile::Provider => Ok(text),
+        Profile::Summary { transfer } => project_observation(text, event, true, transfer),
+    }
+}
+
+// v6 requires a matching display. New operations prove each
+// equivalence independently, even when the display is hidden or redacted.
+fn project_observation(
+    text: String,
+    event: bool,
+    independent_metadata: bool,
+    transfer: Option<&Value>,
+) -> Result<String> {
     let mut doc: Value = serde_json::from_str(&text)?;
     let item = if event {
         doc.pointer_mut("/payload/item")
@@ -126,11 +148,22 @@ pub(super) fn summary_observation(text: String, event: bool) -> Result<String> {
     } else {
         &mut doc
     };
-    if super::transfer::fold_display(item) {
+    let display = super::transfer::fold_display(item);
+    if display
+        || (independent_metadata
+            && item["type"] == "dynamicToolCall"
+            && matches!(
+                item["storage"]["kind"].as_str(),
+                Some("metadata" | "summary")
+            ))
+    {
         fold_arguments(item)?;
         fold_task_result(item);
-    } else if !bound_command(item)? {
+    } else if transfer.is_none() && !bound_command(item)? {
         return Ok(text);
+    }
+    if let Some(proof) = transfer {
+        super::transfer::apply_proof(item, proof)?;
     }
     let projected = serde_json::to_string(&doc)?;
     Ok(if projected.len() < text.len() {
@@ -354,6 +387,28 @@ mod tests {
             assert_eq!(projected["storage"], item["storage"]);
             assert_eq!(projected["arguments"], item["arguments"]);
         }
+    }
+
+    #[test]
+    fn hidden_display_does_not_disable_exact_argument_and_task_result_proofs() {
+        let mut item = observation(
+            json!({"query":"one-argument"}),
+            json!({"answer":"one-result"}),
+        );
+        item["display"] = json!({"kind":"hidden"});
+        let original = item.to_string();
+        assert_eq!(
+            summary_observation(original.clone(), false).unwrap(),
+            original
+        );
+        let text = super::observation(original.clone(), false, Profile::Summary { transfer: None })
+            .unwrap();
+        assert_eq!(text.matches("one-argument").count(), 1);
+        assert_eq!(text.matches("one-result").count(), 1);
+        assert_eq!(
+            super::observation(original.clone(), false, Profile::Provider).unwrap(),
+            original
+        );
     }
 
     #[test]
