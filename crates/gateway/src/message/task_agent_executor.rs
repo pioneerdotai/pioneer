@@ -1861,6 +1861,18 @@ impl TaskAgentExecutor {
             .as_ref()
             .and_then(|m| m.composer_work.as_ref())
             .map(|w| w.launch.turn_id.clone());
+        let _launch = task_response
+            .task
+            .metadata
+            .as_ref()
+            .and_then(|m| m.composer_work.as_ref())
+            .and_then(|work| {
+                processor.turn_preparation.pickup(
+                    &task_response.task.workspace_id,
+                    &work.launch.thread_id,
+                    &work.launch.turn_id,
+                )
+            });
         pioneer_observability::turn_startup::scope(startup_key.clone(), async {
             if let Some(key) = startup_key.as_deref() {
                 pioneer_observability::turn_startup::delegation_picked_up(key);
@@ -2101,7 +2113,19 @@ impl TaskAgentExecutor {
     ) -> Result<TaskExecutorStartOutcome> {
         let task = &task_response.task;
         let now = now_timestamp_secs();
-        let task_run_turn = initial_task_run_turn_from_execution(task, run, &execution, now);
+        let reservation = task
+            .metadata
+            .as_ref()
+            .and_then(|m| m.composer_work.as_ref())
+            .and_then(|work| {
+                processor.turn_preparation.take_child(
+                    &task.workspace_id,
+                    &work.launch.thread_id,
+                    &work.launch.turn_id,
+                )
+            });
+        let task_run_turn =
+            initial_task_run_turn_from_execution(task, run, &execution, now, reservation);
         if processor
             .workflow_stream
             .register(
@@ -2212,14 +2236,15 @@ impl TaskAgentExecutor {
             ),
         };
         let startup_runtime = match &selected_execution_backend {
-            Some(AgentExecutionBackend::CLIAgentRuntime {
-                runtime_kind: CLIAgentRuntimeKind::Codex,
-                ..
-            }) => pioneer_observability::turn_startup::Runtime::Codex,
-            Some(AgentExecutionBackend::CLIAgentRuntime {
-                runtime_kind: CLIAgentRuntimeKind::Claude,
-                ..
-            }) => pioneer_observability::turn_startup::Runtime::Claude,
+            Some(AgentExecutionBackend::CLIAgentRuntime { runtime_kind, .. }) => match runtime_kind
+            {
+                CLIAgentRuntimeKind::Codex => pioneer_observability::turn_startup::Runtime::Codex,
+                CLIAgentRuntimeKind::Claude => pioneer_observability::turn_startup::Runtime::Claude,
+                CLIAgentRuntimeKind::OpenCode => {
+                    pioneer_observability::turn_startup::Runtime::OpenCode
+                }
+                CLIAgentRuntimeKind::Acp => pioneer_observability::turn_startup::Runtime::Acp,
+            },
             Some(AgentExecutionBackend::ApiProvider { .. }) => {
                 pioneer_observability::turn_startup::Runtime::Native
             }
@@ -2394,7 +2419,7 @@ impl TaskAgentExecutor {
         // Composer already carries its complete input. Prepare its history only
         // after the child Turn exists, so failures and cancellation belong to it.
         // Other Task policies may need history to construct their synthetic input.
-        let mut frozen_conversation_scope = if composer_launch.is_some() {
+        let frozen_conversation_scope = if composer_launch.is_some() {
             None
         } else {
             Some(
@@ -2824,6 +2849,40 @@ impl TaskAgentExecutor {
         )
         .await?;
 
+        // A single, cancellable history owner for every admitted child. Synthetic
+        // launches carry the same snapshot used to construct the input.
+        let mut conversation: super::turn_handlers::TaskHistory = {
+            let history_processor = processor.clone();
+            let history_task = (*task).clone();
+            let history_agent_spec = agent_spec.clone();
+            let history_run = (*run).clone();
+            let history_parent = (*parent).clone();
+            let history_turn = child_runtime.task_run_turn.clone();
+            let history_thread = &thread_outcome.started_notification.thread;
+            let model = history_thread.model.clone();
+            let provider = history_thread.model_provider.clone();
+            #[cfg(test)]
+            let is_cli = !child_mode.is_tool_free() && cli_runtime_backend.is_some();
+            super::spawn_message_task(async move {
+                if let Some(scope) = frozen_conversation_scope {
+                    return Ok(scope);
+                }
+                #[cfg(test)]
+                if is_cli {
+                    history_processor.completed_history_preparation_barrier.wait_if_armed(
+                        "__task_cli_before_history__", &history_processor.cli_history_shutdown,
+                    ).await;
+                }
+                load_task_execution_conversation_scope(
+                    &history_processor, &history_task, &history_agent_spec, &history_run,
+                    &history_parent, history_turn.kind, &history_turn.thread_id,
+                    &history_turn.turn_id, &model, &provider,
+                )
+                .await
+                .map_err(task_history_start_failure)
+                .context("failed to accept Task conversation history")
+            })
+        };
         if !child_mode.is_tool_free()
             && let Some((runtime_id, runtime_kind)) = cli_runtime_backend
         {
@@ -2862,39 +2921,9 @@ impl TaskAgentExecutor {
                 let context_thread_id = parent.parent_thread_id.clone();
                 let task_run_id = run.id.clone();
                 let execution_id = execution.id.clone();
-                let accepted_scope = frozen_conversation_scope.take();
-                let history_task = (*task).clone();
-                let history_agent_spec = agent_spec.clone();
-                let history_run = (*run).clone();
-                let history_parent = (*parent).clone();
-                let history_turn = child_runtime.task_run_turn.clone();
-                let history_thread = thread_outcome.started_notification.thread.clone();
                 let prepared: anyhow::Result<
                     super::turn_handlers::PreparedCliRuntimeNativeTurnStart,
                 > = message_fresh_task(async move {
-                    #[cfg(test)]
-                    prepare_processor.completed_history_preparation_barrier.wait_if_armed(
-                        "__task_cli_before_history__", &prepare_processor.cli_history_shutdown,
-                    ).await;
-                    let (_, history, prepared) = match accepted_scope {
-                        Some(scope) => scope,
-                        None => load_task_execution_conversation_scope(
-                            &prepare_processor,
-                            &history_task,
-                            &history_agent_spec,
-                            &history_run,
-                            &history_parent,
-                            history_turn.kind,
-                            history_turn.thread_id.as_str(),
-                            history_turn.turn_id.as_str(),
-                            history_thread.model.as_str(),
-                            history_thread.model_provider.as_str(),
-                        )
-                        .await
-                        .map_err(task_history_start_failure)
-                        .context("failed to accept Task conversation history")?,
-                    };
-                    let prepared = prepared.map(|mut p| { p.messages = history; p });
                     let mut cli_params = TurnStartParams {
                         input: child_input,
                         model: Some(effective_model.model),
@@ -2924,7 +2953,7 @@ impl TaskAgentExecutor {
                             action_author,
                             turn_response,
                             Some(turn_outcome),
-                            prepared,
+                            Some(conversation),
                         )
                         .await?;
                     Ok(prepared)
@@ -3095,169 +3124,136 @@ impl TaskAgentExecutor {
             .await;
         }
 
-        processor.ensure_hook_runtime_with_run_store().await;
-        close_admitted_task_turn_on_error(
-            processor,
-            child_thread_id.as_str(),
-            child_turn_id.as_str(),
-            processor
-                .agent_manager
-                .ensure_thread(child_thread_id.as_str(), context.workspace_id.as_str())
-                .await
-                .map_err(|error| anyhow!("failed to prepare child agent runtime: {error}")),
-        )
-        .await?;
-        close_admitted_task_turn_on_error(
-            processor,
-            child_thread_id.as_str(),
-            child_turn_id.as_str(),
-            processor
-                .ensure_agent_listener_task(child_thread_id.as_str())
-                .await,
-        )
-        .await?;
+        // The child is admitted and owns its immutable input. Resolve it
+        // alongside runtime setup and the same history job, including Chat.
+        // Settle ordered lifecycle writes before reporting an input failure.
+        let runtime = super::message_future(async {
+            processor.ensure_hook_runtime_with_run_store().await;
+            close_admitted_task_turn_on_error(
+                processor,
+                child_thread_id.as_str(),
+                child_turn_id.as_str(),
+                processor
+                    .agent_manager
+                    .ensure_thread(child_thread_id.as_str(), context.workspace_id.as_str())
+                    .await
+                    .map_err(|error| anyhow!("failed to prepare child agent runtime: {error}")),
+            )
+            .await?;
+            close_admitted_task_turn_on_error(
+                processor,
+                child_thread_id.as_str(),
+                child_turn_id.as_str(),
+                processor
+                    .ensure_agent_listener_task(child_thread_id.as_str())
+                    .await,
+            )
+            .await?;
 
-        if child_mode == ThreadMode::Agent {
-            let action_binding = processor
-                .prepare_agent_action_binding(
-                    child_turn_id.clone(),
-                    crate::message::agent_action_tools::AgentActionRuntimeBinding::new(
-                        action_adapter,
-                        action_options,
-                        action_capabilities,
-                    ),
-                )
-                .await?;
-            processor
-                .register_agent_action_binding(child_turn_id.clone(), action_binding)
-                .await;
-        }
-        let subscription = has_subscription_dispatch_guard(run);
-        if !subscription {
-            let started_at = now_timestamp_secs();
-            close_admitted_task_turn_on_error(
-                processor,
-                child_thread_id.as_str(),
-                child_turn_id.as_str(),
-                handle
-                    .mark_started(started_at)
-                    .await
-                    .context("failed to mark hidden task run started"),
-            )
-            .await?;
-            close_admitted_task_turn_on_error(
-                processor,
-                child_thread_id.as_str(),
-                child_turn_id.as_str(),
-                processor
-                    .crud_store
-                    .mark_execution_running(
-                        execution.id.as_str(),
-                        started_at,
-                        Some(started_at.saturating_add(TASK_EXECUTION_LEASE_SECONDS)),
+            if child_mode == ThreadMode::Agent {
+                let action_binding = processor
+                    .prepare_agent_action_binding(
+                        child_turn_id.clone(),
+                        crate::message::agent_action_tools::AgentActionRuntimeBinding::new(
+                            action_adapter,
+                            action_options,
+                            action_capabilities,
+                        ),
                     )
-                    .await
-                    .context("failed to mark task run execution running"),
-            )
-            .await?;
-        }
-        let workspace_skill_policies = if child_mode.is_tool_free() {
-            std::collections::HashMap::new()
-        } else {
-            close_admitted_task_turn_on_error(
-                processor,
-                child_thread_id.as_str(),
-                child_turn_id.as_str(),
-                load_workspace_skill_policies(processor, task.workspace_id.as_str())
-                    .await
-                    .context("failed to load hidden task workspace skill policies"),
-            )
-            .await?
-        };
-        let skill_catalog = close_admitted_task_turn_on_error(
-            processor,
-            child_thread_id.as_str(),
-            child_turn_id.as_str(),
-            processor
-                .validate_mode_skill_capabilities(
-                    child_mode,
-                    task.workspace_id.as_str(),
-                    turn_outcome.materialization.capabilities.as_slice(),
-                )
-                .await
-                .map_err(|message| anyhow!(message))
-                .context("failed to validate hidden task skill capabilities"),
-        )
-        .await?;
-        if let Some(normalized) = normalized_composer_capabilities.as_ref().or_else(|| normalized_selected_capabilities.as_ref().filter(|n| n.plugin_selection.is_some())) {
-            let capability_attachments = close_admitted_task_turn_on_error(
-                processor,
-                child_thread_id.as_str(),
-                child_turn_id.as_str(),
-                super::agent_runtime::user_message_attachments_from_capabilities_and_catalog(
-                    normalized.presentation.as_slice(),
-                    &skill_catalog,
-                    &normalized.pack_names,
-                )
-                .context("failed to snapshot composer work capability presentation"),
-            )
-            .await?;
-            close_admitted_task_turn_on_error(
-                processor,
-                child_thread_id.as_str(),
-                child_turn_id.as_str(),
+                    .await?;
                 processor
-                    .emit_user_message_item_lifecycle(
-                        task.workspace_id.as_str(),
-                        child_thread_id.as_str(),
-                        child_turn_id.as_str(),
-                        turn_outcome.materialization.input.as_slice(),
-                        capability_attachments.as_slice(),
-                    )
-                    .await
-                    .context("failed to persist hidden task user message lifecycle"),
-            )
-            .await?;
-        }
-        let artifacts = async {
-            let resolved = processor
-                .resolve_provider_artifact_inputs(
-                    task.workspace_id.as_str(),
-                    turn_outcome.materialization.input.as_slice(),
-                )
-                .await
-                .context("failed to resolve hidden task artifact input for provider")?;
-            if child_mode.is_tool_free() {
-                return Ok::<_, anyhow::Error>((resolved, std::collections::HashMap::new()));
+                    .register_agent_action_binding(child_turn_id.clone(), action_binding)
+                    .await;
             }
-            let environment = processor
-                .create_artifact_output_environment(
-                    task.workspace_id.as_str(),
+            let subscription = has_subscription_dispatch_guard(run);
+            if !subscription {
+                let started_at = now_timestamp_secs();
+                close_admitted_task_turn_on_error(
+                    processor,
                     child_thread_id.as_str(),
                     child_turn_id.as_str(),
+                    handle
+                        .mark_started(started_at)
+                        .await
+                        .context("failed to mark hidden task run started"),
                 )
-                .await
-                .context("failed to prepare hidden task artifact output directory")?;
-            Ok((resolved, environment.into_iter().collect()))
-        };
-        let conversation = async {
-            if let Some(scope) = frozen_conversation_scope {
-                return Ok(scope);
+                .await?;
+                close_admitted_task_turn_on_error(
+                    processor,
+                    child_thread_id.as_str(),
+                    child_turn_id.as_str(),
+                    processor
+                        .crud_store
+                        .mark_execution_running(
+                            execution.id.as_str(),
+                            started_at,
+                            Some(started_at.saturating_add(TASK_EXECUTION_LEASE_SECONDS)),
+                        )
+                        .await
+                        .context("failed to mark task run execution running"),
+                )
+                .await?;
             }
-            load_task_execution_conversation_scope(
-                processor, task, agent_spec, run, parent, child_runtime.task_run_turn.kind,
-                &child_thread_id, &child_turn_id, &thread_outcome.started_notification.thread.model,
-                &thread_outcome.started_notification.thread.model_provider,
-            ).await
-        };
-        let ((resolved_artifacts, runtime_environment), (hook_runtime_context, history, fresh)) =
-            close_admitted_task_turn_on_error(
+            let skill_catalog = close_admitted_task_turn_on_error(
                 processor,
                 child_thread_id.as_str(),
                 child_turn_id.as_str(),
-                tokio::try_join!(artifacts, conversation),
+                processor
+                    .validate_mode_skill_capabilities(
+                        child_mode,
+                        task.workspace_id.as_str(),
+                        turn_outcome.materialization.capabilities.as_slice(),
+                    )
+                    .await
+                    .map_err(|message| anyhow!(message))
+                    .context("failed to validate hidden task skill capabilities"),
             )
             .await?;
+            if let Some(normalized) = normalized_composer_capabilities.as_ref().or_else(|| normalized_selected_capabilities.as_ref().filter(|n| n.plugin_selection.is_some())) {
+                let capability_attachments = close_admitted_task_turn_on_error(
+                    processor,
+                    child_thread_id.as_str(),
+                    child_turn_id.as_str(),
+                    super::agent_runtime::user_message_attachments_from_capabilities_and_catalog(
+                        normalized.presentation.as_slice(),
+                        &skill_catalog,
+                        &normalized.pack_names,
+                    )
+                    .context("failed to snapshot composer work capability presentation"),
+                )
+                .await?;
+                close_admitted_task_turn_on_error(
+                    processor,
+                    child_thread_id.as_str(),
+                    child_turn_id.as_str(),
+                    processor
+                        .emit_user_message_item_lifecycle(
+                            task.workspace_id.as_str(),
+                            child_thread_id.as_str(),
+                            child_turn_id.as_str(),
+                            turn_outcome.materialization.input.as_slice(),
+                            capability_attachments.as_slice(),
+                        )
+                        .await
+                        .context("failed to persist hidden task user message lifecycle"),
+                )
+                .await?;
+            }
+            Ok::<_, anyhow::Error>((subscription, skill_catalog))
+        });
+        let (runtime, inputs) = tokio::join!(
+            runtime,
+            processor.prepare_provider_inputs(&turn_outcome, None),
+        );
+        let (subscription, skill_catalog) = runtime?;
+        let super::turn_handlers::ProviderInputs {
+            artifacts: resolved_artifacts, environment: runtime_environment,
+            policies: workspace_skill_policies,
+        } = close_admitted_task_turn_on_error(processor, &child_thread_id, &child_turn_id, inputs).await?;
+        let (hook_runtime_context, history, fresh) = close_admitted_task_turn_on_error(
+            processor, &child_thread_id, &child_turn_id,
+            conversation.join().await.context("task history worker failed").and_then(|result| result),
+        ).await?;
         let mut shared = match fresh {
             Some(prepared) => close_admitted_task_turn_on_error(
                 processor, &child_thread_id, &child_turn_id,
@@ -3746,25 +3742,23 @@ impl TaskAgentExecutor {
             .await
             .context("failed to restore revision task thread")?;
         let child_permission_profile = turn_settings.permission_profile.clone();
-        let frozen_conversation_scope = Some(
-            load_task_execution_conversation_scope(
-                processor,
-                task,
-                agent_spec,
-                run,
-                &parent,
-                child_runtime.task_run_turn.kind,
-                child_runtime.task_run_turn.thread_id.as_str(),
-                child_runtime.task_run_turn.turn_id.as_str(),
-                thread_outcome.started_notification.thread.model.as_str(),
-                thread_outcome
-                    .started_notification
-                    .thread
-                    .model_provider
-                    .as_str(),
-            )
-            .await?,
-        );
+        let frozen_conversation_scope = load_task_execution_conversation_scope(
+            processor,
+            task,
+            agent_spec,
+            run,
+            &parent,
+            child_runtime.task_run_turn.kind,
+            child_runtime.task_run_turn.thread_id.as_str(),
+            child_runtime.task_run_turn.turn_id.as_str(),
+            thread_outcome.started_notification.thread.model.as_str(),
+            thread_outcome
+                .started_notification
+                .thread
+                .model_provider
+                .as_str(),
+        )
+        .await?;
         let input = materialize_child_task_input(
             materialize_child_task_prompt(
                 processor,
@@ -3774,9 +3768,7 @@ impl TaskAgentExecutor {
                 &parent,
                 Some(&child_runtime.task_run_turn),
                 &child_permission_profile,
-                frozen_conversation_scope
-                    .as_ref()
-                    .map(|(_, history, _)| history.as_slice()),
+                Some(frozen_conversation_scope.1.as_slice()),
             )
             .await?,
             agent_spec,
@@ -3851,26 +3843,6 @@ impl TaskAgentExecutor {
                     (action_adapter, action_options, action_capabilities)
                 };
 
-            if frozen_conversation_scope.is_none() {
-                load_task_execution_conversation_scope(
-                    processor,
-                    task,
-                    agent_spec,
-                    run,
-                    &parent,
-                    child_runtime.task_run_turn.kind,
-                    child_runtime.task_run_turn.thread_id.as_str(),
-                    child_runtime.task_run_turn.turn_id.as_str(),
-                    thread_outcome.started_notification.thread.model.as_str(),
-                    thread_outcome
-                        .started_notification
-                        .thread
-                        .model_provider
-                        .as_str(),
-                )
-                .await
-                .context("failed to prepare revision Task conversation history")?;
-            }
             processor
                 .register_agent_action_binding(
                     child_turn_id.clone(),
@@ -4393,15 +4365,6 @@ impl TaskAgentExecutor {
                 .context("failed to mark revision task run execution running"),
         )
         .await?;
-        let workspace_skill_policies = close_admitted_task_turn_on_error(
-            processor,
-            child_thread_id.as_str(),
-            child_turn_id.as_str(),
-            load_workspace_skill_policies(processor, task.workspace_id.as_str())
-                .await
-                .context("failed to load revision task workspace skill policies"),
-        )
-        .await?;
         let skill_catalog = close_admitted_task_turn_on_error(
             processor,
             child_thread_id.as_str(),
@@ -4416,65 +4379,26 @@ impl TaskAgentExecutor {
                 .context("failed to validate revision task skill capabilities"),
         )
         .await?;
-        let resolved_artifacts = close_admitted_task_turn_on_error(
+        let (
+            super::turn_handlers::ProviderInputs {
+                artifacts: resolved_artifacts,
+                environment: runtime_environment,
+                policies: workspace_skill_policies,
+            },
+            execution_checkpoint_context,
+        ) = close_admitted_task_turn_on_error(
             processor,
-            child_thread_id.as_str(),
-            child_turn_id.as_str(),
-            processor
-                .resolve_provider_artifact_inputs(
-                    task.workspace_id.as_str(),
-                    turn_outcome.materialization.input.as_slice(),
-                )
-                .await
-                .context("failed to resolve revision task artifact input for provider"),
+            &child_thread_id,
+            &child_turn_id,
+            tokio::try_join!(
+                processor.prepare_provider_inputs(&turn_outcome, None),
+                load_execution_checkpoint_context_for_turn(processor, &child_turn_id),
+            ),
         )
         .await?;
-        let runtime_environment = close_admitted_task_turn_on_error(
-            processor,
-            child_thread_id.as_str(),
-            child_turn_id.as_str(),
-            processor
-                .create_artifact_output_environment(
-                    task.workspace_id.as_str(),
-                    child_thread_id.as_str(),
-                    child_turn_id.as_str(),
-                )
-                .await
-                .context("failed to prepare revision task artifact output directory"),
-        )
-        .await?
-        .into_iter()
-        .collect();
-        let execution_checkpoint_context = close_admitted_task_turn_on_error(
-            processor,
-            child_thread_id.as_str(),
-            child_turn_id.as_str(),
-            load_execution_checkpoint_context_for_turn(processor, child_turn_id.as_str()).await,
-        )
-        .await?;
-        let (hook_runtime_context, history, _) = close_admitted_task_turn_on_error(
-            processor,
-            child_thread_id.as_str(),
-            child_turn_id.as_str(),
-            load_task_execution_conversation_scope(
-                processor,
-                task,
-                agent_spec,
-                run,
-                &parent,
-                child_runtime.task_run_turn.kind,
-                child_thread_id.as_str(),
-                child_turn_id.as_str(),
-                thread_outcome.started_notification.thread.model.as_str(),
-                thread_outcome
-                    .started_notification
-                    .thread
-                    .model_provider
-                    .as_str(),
-            )
-            .await,
-        )
-        .await?;
+        // The revision prompt and the runtime snapshot must use the same
+        // accepted conversation. Persistence verifies the frozen descriptor.
+        let (hook_runtime_context, history, _) = frozen_conversation_scope;
         if let Err(error) = processor
             .persist_turn_runtime_snapshot_with_optional_agent_overlay(
                 child_thread_id.as_str(),
@@ -5135,13 +5059,6 @@ impl TaskAgentExecutor {
                 .await
                 .context("failed to mark restored task run execution running")?;
         }
-        let workspace_skill_policies = if child_mode.is_tool_free() {
-            std::collections::HashMap::new()
-        } else {
-            load_workspace_skill_policies(processor, task.workspace_id.as_str())
-                .await
-                .context("failed to load restored task workspace skill policies")?
-        };
         let skill_catalog = processor
             .validate_mode_skill_capabilities(
                 child_mode,
@@ -5151,35 +5068,27 @@ impl TaskAgentExecutor {
             .await
             .map_err(|message| anyhow!(message))
             .context("failed to validate restored task skill capabilities")?;
-        let resolved_artifacts = processor
-            .resolve_provider_artifact_inputs(
-                task.workspace_id.as_str(),
-                turn_outcome.materialization.input.as_slice(),
-            )
-            .await
-            .context("failed to resolve restored task artifact input for provider")?;
-        let runtime_environment = if child_mode.is_tool_free() {
-            std::collections::HashMap::new()
-        } else {
-            processor
-                .create_artifact_output_environment(
-                    task.workspace_id.as_str(),
-                    child_thread_id,
-                    child_turn_id,
-                )
-                .await
-                .context("failed to prepare restored task artifact output directory")?
-                .into_iter()
-                .collect()
-        };
-        let execution_checkpoint_context =
-            load_execution_checkpoint_context_for_turn(processor, child_turn_id).await?;
-        let runtime_snapshot = processor
-            .crud_store
-            .get_turn_runtime_snapshot(child_turn_id)
-            .await
-            .context("failed to load restored task turn runtime snapshot")?
-            .context("restored task turn is missing its authoritative runtime snapshot")?;
+        let (
+            super::turn_handlers::ProviderInputs {
+                artifacts: resolved_artifacts,
+                environment: runtime_environment,
+                policies: workspace_skill_policies,
+            },
+            execution_checkpoint_context,
+            snapshot,
+        ) = tokio::try_join!(
+            processor.prepare_provider_inputs(&turn_outcome, None),
+            load_execution_checkpoint_context_for_turn(processor, child_turn_id),
+            async {
+                processor
+                    .crud_store
+                    .get_turn_runtime_snapshot(child_turn_id)
+                    .await
+                    .context("failed to load restored task turn runtime snapshot")
+            },
+        )?;
+        let runtime_snapshot =
+            snapshot.context("restored task turn is missing its authoritative runtime snapshot")?;
         if runtime_snapshot.thread_id != child_thread_id
             || runtime_snapshot.workspace_id != task.workspace_id
             || runtime_snapshot.model != restored_thread.model
@@ -7283,15 +7192,6 @@ impl TaskAgentExecutor {
         processor
             .register_agent_action_binding(task_run_turn.turn_id.clone(), action_binding)
             .await;
-        let workspace_skill_policies = close_admitted_task_turn_on_error(
-            processor,
-            task_run_turn.thread_id.as_str(),
-            task_run_turn.turn_id.as_str(),
-            load_workspace_skill_policies(processor, task.workspace_id.as_str())
-                .await
-                .context("failed to load reviewer task workspace skill policies"),
-        )
-        .await?;
         let skill_catalog = close_admitted_task_turn_on_error(
             processor,
             task_run_turn.thread_id.as_str(),
@@ -7306,56 +7206,36 @@ impl TaskAgentExecutor {
                 .context("failed to validate reviewer task skill capabilities"),
         )
         .await?;
-        let resolved_artifacts = close_admitted_task_turn_on_error(
+        let (
+            super::turn_handlers::ProviderInputs {
+                artifacts: resolved_artifacts,
+                environment: runtime_environment,
+                policies: workspace_skill_policies,
+            },
+            (hook_runtime_context, history, _),
+        ) = close_admitted_task_turn_on_error(
             processor,
-            task_run_turn.thread_id.as_str(),
-            task_run_turn.turn_id.as_str(),
-            processor
-                .resolve_provider_artifact_inputs(
-                    task.workspace_id.as_str(),
-                    turn_outcome.materialization.input.as_slice(),
-                )
-                .await
-                .context("failed to resolve reviewer artifact input for provider"),
-        )
-        .await?;
-        let runtime_environment = close_admitted_task_turn_on_error(
-            processor,
-            task_run_turn.thread_id.as_str(),
-            task_run_turn.turn_id.as_str(),
-            processor
-                .create_artifact_output_environment(
-                    task.workspace_id.as_str(),
+            &task_run_turn.thread_id,
+            &task_run_turn.turn_id,
+            tokio::try_join!(
+                processor.prepare_provider_inputs(&turn_outcome, None),
+                load_task_execution_conversation_scope(
+                    processor,
+                    task,
+                    agent_spec,
+                    &run,
+                    &parent,
+                    task_run_turn.kind,
                     task_run_turn.thread_id.as_str(),
                     task_run_turn.turn_id.as_str(),
-                )
-                .await
-                .context("failed to prepare reviewer artifact output directory"),
-        )
-        .await?
-        .into_iter()
-        .collect();
-        let (hook_runtime_context, history, _) = close_admitted_task_turn_on_error(
-            processor,
-            task_run_turn.thread_id.as_str(),
-            task_run_turn.turn_id.as_str(),
-            load_task_execution_conversation_scope(
-                processor,
-                task,
-                agent_spec,
-                &run,
-                &parent,
-                task_run_turn.kind,
-                task_run_turn.thread_id.as_str(),
-                task_run_turn.turn_id.as_str(),
-                thread_outcome.started_notification.thread.model.as_str(),
-                thread_outcome
-                    .started_notification
-                    .thread
-                    .model_provider
-                    .as_str(),
-            )
-            .await,
+                    thread_outcome.started_notification.thread.model.as_str(),
+                    thread_outcome
+                        .started_notification
+                        .thread
+                        .model_provider
+                        .as_str(),
+                ),
+            ),
         )
         .await?;
         if let Err(error) = processor
@@ -11259,9 +11139,15 @@ fn initial_task_run_turn_from_execution(
     run: &TaskRun,
     execution: &TaskRunExecution,
     created_at: i64,
+    reservation: Option<super::turn_handlers::cli_launch::ReservedChild>,
 ) -> TaskRunTurn {
-    let child_thread_id = pioneer_protocol::generate_id(21);
-    let child_turn_id = pioneer_protocol::generate_id(21);
+    let (child_thread_id, child_turn_id) =
+        reservation.map(|c| (c.thread, c.turn)).unwrap_or_else(|| {
+            (
+                pioneer_protocol::generate_id(21),
+                pioneer_protocol::generate_id(21),
+            )
+        });
     TaskRunTurn {
         id: task_run_turn_id_for_turn(child_turn_id.as_str()),
         task_id: task.id.clone(),
@@ -13659,37 +13545,8 @@ fn task_value_into_string(value: TaskValue) -> Option<String> {
     }
 }
 
-async fn load_workspace_skill_policies(
-    processor: &Arc<MessageProcessor>,
-    workspace_id: &str,
-) -> Result<
-    std::collections::HashMap<pioneer_skills::SkillPolicyKey, pioneer_agent::WorkspaceSkillPolicy>,
-> {
-    processor
-        .crud_store
-        .list_workspace_skill_policies(workspace_id)
-        .await
-        .with_context(|| {
-            format!(
-                "authoritative workspace skill policy projection is unavailable for \
-                 `{workspace_id}`"
-            )
-        })
-        .map(|records| {
-            records
-                .into_iter()
-                .map(|record| {
-                    (
-                        pioneer_skills::SkillPolicyKey::new(record.skill_id),
-                        pioneer_agent::WorkspaceSkillPolicy {
-                            enabled: record.enabled,
-                            allow_implicit_invocation: record.allow_implicit_invocation,
-                        },
-                    )
-                })
-                .collect()
-        })
-}
+#[cfg(test)]
+use super::turn_handlers::load_workspace_skill_policies;
 
 async fn load_task_agent_skill_overlay(
     processor: &Arc<MessageProcessor>,
@@ -15575,6 +15432,7 @@ mod tests {
             &fixture.run,
             &fixture.execution,
             now,
+            None,
         );
         let mut candidate_thread = processor
             .crud_store

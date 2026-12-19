@@ -11,6 +11,7 @@ mod agent_loop;
 mod execution;
 pub use execution::{AssistantResponse, TurnOutputBytes, TurnOutputKey, TurnOutputStore};
 mod chat;
+pub use chat::ASK_INSTRUCTIONS;
 pub mod compaction;
 mod hooks;
 mod manager_recovery;
@@ -2763,6 +2764,7 @@ impl NativeRuntimeDependencyState {
 
 /// An isolated completion transport. Never inserted into the shared API registry.
 pub type AskCliProviderFactory = dyn Fn(
+        Option<(&str, &str)>,
         &str,
         &str,
         &pioneer_protocol::TurnSecurityBackendSnapshot,
@@ -3217,7 +3219,7 @@ impl AgentManager {
             .ask_cli
             .get()
             .ok_or_else(|| anyhow::anyhow!("Isolated Ask CLI service is unavailable"))?;
-        factory(workspace, provider, backend)
+        factory(None, workspace, provider, backend)
     }
 
     pub async fn set_context_controller(

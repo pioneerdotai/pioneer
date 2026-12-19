@@ -267,6 +267,10 @@ async fn run_gateway_start_failure(
         processor
             .wait_for_completed_history_preparation_barrier()
             .await;
+        tokio::time::timeout(Duration::from_secs(15), cli.factory_entered.notified())
+            .await
+            .expect("CLI must start while history is still blocked");
+        assert!(cli.turn_starts.lock().await.is_empty());
         cancel_task_for_test(
             &processor,
             pioneer_protocol::TaskCancelParams {
@@ -293,6 +297,13 @@ async fn run_gateway_start_failure(
             .unwrap()
             .unwrap();
         assert!(turn.status != TurnStatus::InProgress);
+        tokio::time::timeout(Duration::from_secs(15), cli.close_entered.notified())
+            .await
+            .expect("cancelled history must release the speculative process");
+        assert_eq!(
+            cli.factory_starts.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
         // Terminal dispatch never replaces cancellation with start failure.
         processor.shutdown_resilience_workers().await;
         return (response.runs[0].error.clone(), response.runs[0].id.clone());
@@ -677,7 +688,7 @@ fn real_internal_completion_keeps_type_ownership_and_durable_agent_contract() {
             pioneer_protocol::TurnExecutionSecuritySnapshot::unrestricted_full_access("/tmp", 1);
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let response = TurnStartSuccessResponse::Task {
-            prepared_history: None,
+            history_job: None,
             permission_profile: security.permission_profile.clone(),
             execution_security_snapshot: security.clone(),
             continuation_thread_id: "test-continuation".to_owned(),
@@ -1808,7 +1819,7 @@ fn typed_cli_stages_keep_postgres_sqlstate_correlation_and_safe_task_error_under
                 );
             let (sender, receiver) = tokio::sync::oneshot::channel();
             let response = TurnStartSuccessResponse::Task {
-                prepared_history: None,
+                history_job: None,
                 permission_profile: security.permission_profile.clone(),
                 execution_security_snapshot: security,
                 continuation_thread_id: "stage-continuation".to_owned(),

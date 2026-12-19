@@ -941,7 +941,15 @@ where
                 pioneer_protocol::CLIAgentRuntimeKind::Codex => {
                     pioneer_observability::turn_startup::Runtime::Codex
                 }
-                _ => pioneer_observability::turn_startup::Runtime::Claude,
+                pioneer_protocol::CLIAgentRuntimeKind::Claude => {
+                    pioneer_observability::turn_startup::Runtime::Claude
+                }
+                pioneer_protocol::CLIAgentRuntimeKind::OpenCode => {
+                    pioneer_observability::turn_startup::Runtime::OpenCode
+                }
+                pioneer_protocol::CLIAgentRuntimeKind::Acp => {
+                    pioneer_observability::turn_startup::Runtime::Acp
+                }
             }
         }
         _ => pioneer_observability::turn_startup::Runtime::Native,

@@ -703,6 +703,7 @@ pub struct MessageProcessor {
     pub(crate) context_compaction_config: GatewayContextCompactionConfig,
     pub(crate) compaction_clock: Arc<dyn crate::compaction::CompactionClock>,
     pub(crate) compaction_coordinator: Arc<crate::compaction::ContextCompactionCoordinator>,
+    turn_preparation: turn_handlers::cli_launch::TurnPreparation,
     cli_history_shutdown: tokio_util::sync::CancellationToken,
     #[cfg(test)]
     cli_transfer_capture_count: Arc<AtomicU64>,
@@ -1400,6 +1401,7 @@ impl MessageProcessor {
             compaction_coordinator: Arc::new(
                 crate::compaction::ContextCompactionCoordinator::default(),
             ),
+            turn_preparation: Default::default(),
             cli_history_shutdown: tokio_util::sync::CancellationToken::new(),
             #[cfg(test)]
             cli_transfer_capture_count: Arc::new(AtomicU64::new(0)),
@@ -2119,8 +2121,8 @@ impl MessageProcessor {
             )));
         let processor = Arc::downgrade(self);
         self.agent_manager
-            .bind_ask_cli(Arc::new(move |workspace, provider, backend| {
-                ask::provider(processor.clone(), workspace, provider, backend)
+            .bind_ask_cli(Arc::new(move |target, workspace, provider, backend| {
+                ask::provider(processor.clone(), target, workspace, provider, backend)
             }));
         self.tool_loop_config
             .computer_use
@@ -6029,6 +6031,7 @@ impl MessageProcessor {
             compaction_coordinator: Arc::new(
                 crate::compaction::ContextCompactionCoordinator::default(),
             ),
+            turn_preparation: Default::default(),
             cli_history_shutdown: tokio_util::sync::CancellationToken::new(),
             #[cfg(test)]
             cli_transfer_capture_count: Arc::new(AtomicU64::new(0)),

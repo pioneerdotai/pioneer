@@ -877,6 +877,8 @@ pub(super) struct RecordingCliRuntimeSession {
     fail_next_close: AtomicBool,
     interrupt_pause: TokioMutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     factory_starts: AtomicUsize,
+    factory_entered: tokio::sync::Notify,
+    close_entered: tokio::sync::Notify,
     event_log: TokioMutex<Option<Arc<TokioMutex<Vec<String>>>>>,
 }
 
@@ -1029,6 +1031,7 @@ impl RecordingCliRuntimeSession {
 impl CLIAgentRuntimeSession for RecordingCliRuntimeSession {
     async fn close(&self) -> anyhow::Result<()> {
         self.closes.fetch_add(1, Ordering::SeqCst);
+        self.close_entered.notify_one();
         if let Some((entered, release)) = self.close_pause.lock().await.take() {
             entered.notify_one();
             release.notified().await;
@@ -1522,6 +1525,7 @@ impl CLIAgentRuntimeSessionFactory for StaticCliRuntimeSessionFactory {
         _startup: &crate::cli_runtime::manager::CLIAgentRuntimeSessionStartup,
     ) -> anyhow::Result<Arc<dyn CLIAgentRuntimeSession>> {
         self.session.factory_starts.fetch_add(1, Ordering::SeqCst);
+        self.session.factory_entered.notify_one();
         if let crate::cli_runtime::continuation::CliProviderContinuation::ClaudeFork {
             source_session_id,
             boundary_message_uuid,
@@ -32612,7 +32616,7 @@ async fn first_composer_cli_answer_has_no_parent_predecessor_impl() {
 }
 
 #[test]
-fn oversized_cli_history_is_compacted_before_a_new_provider_session_starts() {
+fn oversized_cli_history_is_compacted_before_provider_dispatch() {
     run_standard_stack_message_test(
         "CLI transfer compacts a request larger than eight MiB",
         cli_input_admission_impl(CliInputAdmissionCase::Frame),
@@ -32644,6 +32648,14 @@ fn fitting_codex_input_does_not_compact_or_recapture_history() {
 }
 
 #[test]
+fn early_cli_launch_restarts_completed_session_before_continuation_checks() {
+    run_standard_stack_message_test(
+        "CLI ingress can restart a completed session during admission",
+        cli_input_admission_impl(CliInputAdmissionCase::ColdResume),
+    );
+}
+
+#[test]
 fn cli_dispatch_recaptures_an_edit_between_binding_and_user_message_publication() {
     run_standard_stack_message_test(
         "CLI edit after initial binding",
@@ -32653,6 +32665,7 @@ fn cli_dispatch_recaptures_an_edit_between_binding_and_user_message_publication(
 
 #[derive(Clone, Copy)]
 enum CliInputAdmissionCase {
+    ColdResume,
     Frame,
     History,
     Current,
@@ -32732,6 +32745,7 @@ async fn cli_input_admission_impl(case: CliInputAdmissionCase) {
         CliInputAdmissionCase::History => (2, 64 * 1024),
         CliInputAdmissionCase::Current
         | CliInputAdmissionCase::Fits
+        | CliInputAdmissionCase::ColdResume
         | CliInputAdmissionCase::Edited => (1, 32),
     };
     let history_chunk = if matches!(case, CliInputAdmissionCase::Frame) {
@@ -32857,7 +32871,24 @@ async fn cli_input_admission_impl(case: CliInputAdmissionCase) {
     if matches!(case, CliInputAdmissionCase::Edited) {
         processor.arm_completed_history_preparation_barrier("__cli_after_initial_binding__");
     }
+    if matches!(case, CliInputAdmissionCase::ColdResume) {
+        processor.arm_completed_history_preparation_barrier("__cli_before_transition__");
+    }
     let edit = async {
+        if matches!(case, CliInputAdmissionCase::ColdResume) {
+            timeout(
+                Duration::from_secs(30),
+                processor.wait_for_completed_history_preparation_barrier(),
+            )
+            .await
+            .expect("first launch must reach continuation checks");
+            timeout(Duration::from_secs(10), cli.factory_entered.notified())
+                .await
+                .expect("first CLI process must start while admission is still blocked");
+            assert!(cli.turn_starts.lock().await.is_empty());
+            assert_eq!(cli.factory_starts.load(Ordering::SeqCst), 1);
+            processor.release_completed_history_preparation_barrier();
+        }
         if matches!(case, CliInputAdmissionCase::Edited) {
             timeout(
                 Duration::from_secs(30),
@@ -32924,6 +32955,62 @@ async fn cli_input_admission_impl(case: CliInputAdmissionCase) {
         assert!(input.contains("EDITED BEFORE CLI DISPATCH"));
         assert!(!input.contains("HISTORICAL HUGE CHUNK 00"));
         assert_eq!(summarizer.call_count(), 0);
+        return;
+    }
+    if matches!(case, CliInputAdmissionCase::ColdResume) {
+        complete_recorded_cli_task_turn(
+            &processor,
+            &cli,
+            &manager,
+            &workspace,
+            "codex",
+            thread,
+            &starts[0].native_thread_id,
+            "oversized-provider-turn",
+            "first answer",
+        )
+        .await;
+        let key = CLIAgentRuntimeSessionKey::new(&workspace, "codex", thread).unwrap();
+        assert!(manager.close_session(&key).await.unwrap());
+        assert_eq!(cli.factory_starts.load(Ordering::SeqCst), 1);
+        cli.set_next_native_turn_id("second-provider-turn").await;
+        processor.arm_completed_history_preparation_barrier("__cli_before_transition__");
+        let context = sessions.connection_context(connection).await.unwrap();
+        let request_id = generate_test_request_id("cold-resume", "second");
+        let next = json!({
+            "jsonrpc":"2.0", "id":request_id, "method":"turn/start",
+            "params":{"thread_id":thread,"turn_id":"cold-second",
+                "input":[{"type":"text","text":"second prompt"}],
+                "mode":"Agent","model":"gpt-5",
+                "execution_backend":{"type":"cliAgentRuntime","runtime_id":"codex","runtime_kind":CLIAgentRuntimeKind::Codex},
+                "permission_profile":pioneer_protocol::TurnPermissionProfileSelection::full_access()}
+        }).to_string();
+        let inspect = async {
+            timeout(
+                Duration::from_secs(10),
+                processor.wait_for_completed_history_preparation_barrier(),
+            )
+            .await
+            .expect("second launch must reach admission");
+            timeout(Duration::from_secs(5), cli.factory_entered.notified())
+                .await
+                .expect("ingress should start the process before continuation checks");
+            assert!(manager.existing_session(&key).await.is_none());
+            assert_eq!(cli.turn_starts.lock().await.len(), 1);
+            processor.release_completed_history_preparation_barrier();
+        };
+        tokio::join!(
+            Arc::clone(&processor).process_owned_request(context, next),
+            inspect
+        );
+        let _response = recv_response_by_id(&mut rx, &request_id).await;
+        let starts = wait_for_cli_runtime_turn_starts(&cli, 2).await;
+        assert_eq!(starts[1].native_thread_id, starts[0].native_thread_id);
+        assert_eq!(cli.factory_starts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            starts[1].input.to_string().matches("second prompt").count(),
+            1
+        );
         return;
     }
     if matches!(case, CliInputAdmissionCase::Fits) {

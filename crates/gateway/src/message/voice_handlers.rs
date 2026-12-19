@@ -580,6 +580,39 @@ impl MessageProcessor {
             .await;
 
             crate::voice::finalization::acknowledge();
+            // The final authorization is still repeated after transcription.
+            // No audio or partial transcript goes to the CLI.
+            let context = &params.context;
+            let mut ingress = if let Some(admission) = self
+                .resolve_voice_execution_admission(
+                    request_context,
+                    &session.workspace_id,
+                    &session.thread_id,
+                )
+                .await
+                && let Some(thread) = self.thread_manager.thread_get(&session.thread_id).await
+                && admission
+                    .validate_provider_request(
+                        &thread.model_provider,
+                        &thread.model,
+                        context.model_provider.as_deref(),
+                        context.model.as_deref(),
+                        context.execution_backend.as_ref(),
+                    )
+                    .is_ok()
+            {
+                let preview = context
+                    .clone()
+                    .into_turn_start_params_with_transcript(String::new());
+                self.begin_provider_preparation(
+                    &admission,
+                    &thread,
+                    &preview,
+                    crate::authorization::ExecutionAdmissionEntryPoint::VoiceTurn,
+                )
+            } else {
+                None
+            };
             let completion = {
                 let _startup_stage = pioneer_observability::turn_startup::stage(
                     &session.turn_id,
@@ -799,17 +832,18 @@ impl MessageProcessor {
                         == pioneer_protocol::ThreadComposerExecutionMode::DetachedTask
                     {
                         self.composer_detached_task_start(
-                        connection_id,
-                        request_id,
-                        request_actor.clone(),
-                        turn_params,
-                        thread,
-                        execution_admission,
-                        super::turn_handlers::TurnStartSuccessResponse::VoiceSessionFinalizeAccepted {
-                            session_id: session.session_id.clone(),
-                        },
-                    )
-                    .await;
+                            &mut ingress,
+                            connection_id,
+                            request_id,
+                            request_actor.clone(),
+                            turn_params,
+                            thread,
+                            execution_admission,
+                            super::turn_handlers::TurnStartSuccessResponse::VoiceSessionFinalizeAccepted {
+                                session_id: session.session_id.clone(),
+                            },
+                        )
+                        .await;
                         return;
                     }
 
@@ -823,20 +857,20 @@ impl MessageProcessor {
                                 runtime_kind,
                             } => {
                                 self.turn_start_cli_runtime(
-                                connection_id,
-                                request_id,
-                                request_actor,
-                                turn_params,
-                                runtime_id,
-                                runtime_kind,
-                                super::turn_handlers::TurnExecutionAuthority::Fresh(
-                                    execution_admission,
-                                ),
-                                super::turn_handlers::TurnStartSuccessResponse::VoiceSessionFinalizeAccepted {
-                                    session_id: session.session_id.clone(),
-                                },
-                            )
-                            .await;
+                                    connection_id,
+                                    request_id,
+                                    request_actor,
+                                    turn_params,
+                                    runtime_id,
+                                    runtime_kind,
+                                    super::turn_handlers::TurnExecutionAuthority::Fresh(
+                                        execution_admission,
+                                    ),
+                                    super::turn_handlers::TurnStartSuccessResponse::VoiceSessionFinalizeAccepted {
+                                        session_id: session.session_id.clone(),
+                                    },
+                                )
+                                .await;
                                 return;
                             }
                             AgentExecutionBackend::ACPAgentRuntime { runtime_id } => {

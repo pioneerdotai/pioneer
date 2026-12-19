@@ -227,6 +227,13 @@ impl AcpSession {
             _ = startup.cancelled() => bail!("ACP startup cancelled"),
         };
         if let Some(config) = managed_mcp {
+            if let Some((admitted, cancelled)) = startup.binding_gate() {
+                tokio::select! {
+                    biased;
+                    _ = cancelled.cancelled() => bail!("ACP preparation cancelled"),
+                    _ = admitted.cancelled() => {}
+                }
+            }
             if capabilities.declines_stdio_mcp {
                 ensure!(
                     config.projection.is_optional(),

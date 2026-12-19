@@ -46,6 +46,8 @@ pub enum Runtime {
     Native,
     Codex,
     Claude,
+    OpenCode,
+    Acp,
 }
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -114,7 +116,7 @@ stages! {
  DelegationCreate=>"task.create", DelegationWait=>"task.handoff.wait", ChildPrepare=>"task.child.prepare",
  GatewayDispatch=>"gateway.dispatch", Admission=>"turn.admission", Persist=>"turn.persist", History=>"turn.history", Artifacts=>"turn.artifacts", Skills=>"turn.skills", Security=>"turn.security", Environment=>"turn.environment",
  NativePrepare=>"native.prepare", ContextPrepare=>"native.context.prepare", Hooks=>"native.hooks", HookPolicy=>"native.hooks.policy", HookContext=>"native.hooks.context", HookCompile=>"native.hooks.compile", HookTools=>"native.hooks.tools", CompactionWait=>"native.compaction.wait", CompactionWork=>"native.compaction.work", ProviderConnect=>"native.provider.connect", RuntimeFirstOutput=>"runtime.wait_first_output",
- CliSessionWait=>"cli.session.wait", CliAcquire=>"cli.session.acquire", CliInitialize=>"cli.session.start", CliSpawn=>"cli.process.spawn", CliHandshake=>"cli.initialize", CliThread=>"cli.thread.start_resume", CliMcp=>"cli.mcp.prepare", CliDispatch=>"cli.dispatch", ReadinessWait=>"runtime.readiness.wait",
+ CliSessionWait=>"cli.session.wait", CliPrestart=>"cli.session.prestart", CliAcquire=>"cli.session.acquire", CliInitialize=>"cli.session.start", CliSpawn=>"cli.process.spawn", CliHandshake=>"cli.initialize", CliThread=>"cli.thread.start_resume", CliMcp=>"cli.mcp.prepare", CliDispatch=>"cli.dispatch", ReadinessWait=>"runtime.readiness.wait",
  ChildAuthority=>"task.child.authority",
  ChildReserve=>"task.child.reserve",
  ChildParent=>"task.child.parent",
@@ -387,6 +389,8 @@ impl Observation {
                     Runtime::Native => "native",
                     Runtime::Codex => "codex",
                     Runtime::Claude => "claude",
+                    Runtime::OpenCode => "opencode",
+                    Runtime::Acp => "acp",
                 },
             ),
             KeyValue::new(

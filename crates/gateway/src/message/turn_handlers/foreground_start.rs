@@ -239,7 +239,7 @@ fn bounded_payload(value: &impl Serialize) -> Result<(), TurnStartFailure> {
 }
 
 impl MessageProcessor {
-    pub(crate) async fn accept_foreground_api_provider_start(
+    pub(in crate::message) async fn accept_foreground_api_provider_start(
         &self,
         connection_id: ConnectionId,
         request_actor: pioneer_protocol::PersistedActorRef,
@@ -247,6 +247,7 @@ impl MessageProcessor {
         params: TurnStartParams,
         reasoning_effort: Option<String>,
         execution_admission: ExecutionAuthorizationAdmission,
+        ingress: Option<cli_launch::IngressGuard>,
     ) -> Result<ForegroundAcceptance, TurnStartFailure> {
         // Replay continues to validate the canonical request digest through the
         // ordinary admission path. It must not race a delayed initial start.
@@ -307,6 +308,7 @@ impl MessageProcessor {
             }
             self.foreground_starts.tasks.spawn(async move {
                 let _guard = ownership_guard;
+                let _ingress = ingress;
                 let result = AssertUnwindSafe(PREPARING_START.scope(
                     entry.clone(),
                     processor.prepare_and_dispatch_foreground_start(
