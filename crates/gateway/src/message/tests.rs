@@ -89677,6 +89677,199 @@ async fn completed_cli_history_uses_general_api_without_primary_cli_or_new_turns
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn completed_history_resumes_a_committed_prefix_after_cancellation_and_new_input() {
+    use pioneer_compaction::{
+        CompactionSettings, ModelSelection, Transport,
+        runner::{RunnerPhase, RunnerState},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    struct ObservePublication {
+        stop: Option<CancellationToken>,
+        applied: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::compaction::CompactionObserver for ObservePublication {
+        async fn started(&self, _: &str, _: &RunnerState) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn heartbeat(&self, _: &str) {}
+        async fn terminal(&self, _: &str, state: &RunnerState) -> anyhow::Result<()> {
+            if let RunnerPhase::Applied { checkpoint } = &state.phase {
+                self.applied.lock().unwrap().push(checkpoint.clone());
+                if let Some(stop) = &self.stop {
+                    stop.cancel();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    crate::compaction::load_test_catalog();
+    let summary = pioneer_compaction::summary::HEADINGS
+        .iter()
+        .map(|heading| format!("{heading}\nDurable prefix fact."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let provider = Arc::new(CaptureSummaryProvider::new(summary));
+    let harness =
+        setup_phase_13_compaction_harness(phase_13_provider_registry(provider.clone())).await;
+    let store = &harness.crud_store;
+    let workspace = harness.workspace_id.as_str();
+    let thread = "cumulative-cli";
+    let owner = crate::compaction::native_owner(workspace, thread);
+    let current = ModelSelection {
+        transport: Transport::Claude,
+        instance: "fixture-cli".into(),
+        model: "unknown-cli-model".into(),
+        service_mode: None,
+        context_authority: None,
+        context_window: None,
+        effort: None,
+    };
+    let settings = CompactionSettings {
+        selection: Some(ModelSelection {
+            transport: Transport::Api,
+            instance: "summary-capture".into(),
+            model: "test-model".into(),
+            ..current.clone()
+        }),
+    };
+    let append = async |turn: &str, text: &str| {
+        seed_cli_runtime_turn_with_text(
+            store,
+            workspace,
+            "fixture-cli",
+            "claude",
+            thread,
+            turn,
+            "primary-session",
+            text,
+        )
+        .await;
+        let mut completed = store.get_turn(thread, turn).await.unwrap().unwrap().1;
+        completed.status = TurnStatus::Completed;
+        store
+            .materialize_turn_completed(
+                TurnCompletedNotification {
+                    workspace_id: workspace.into(),
+                    thread_id: thread.into(),
+                    turn: completed,
+                },
+                phase_13_now_secs(),
+            )
+            .await
+            .unwrap();
+    };
+    let run = async |turn: &str, observer: Arc<ObservePublication>, cancel: CancellationToken| {
+        crate::compaction::prepare_completed_history(
+            &harness.processor,
+            workspace,
+            thread,
+            turn,
+            &current,
+            &settings,
+            None,
+            observer,
+            cancel,
+        )
+        .await
+        .unwrap()
+    };
+    // Each input alone exceeds the fallback context. A partial response
+    // from the summarizer must never make that input disappear.
+    for (turn, marker) in [
+        ("cumulative-1", "first-raw"),
+        ("cumulative-2", "second-raw"),
+        ("cumulative-3", "third-raw"),
+    ] {
+        append(turn, &format!("{marker} {}", "history ".repeat(60_000))).await;
+    }
+    let cancel = CancellationToken::new();
+    let interrupt = Arc::new(ObservePublication {
+        stop: Some(cancel.clone()),
+        applied: Default::default(),
+    });
+    assert!(
+        run("cumulative-3", interrupt.clone(), cancel)
+            .await
+            .is_none()
+    );
+    let prefix = store
+        .compaction_head(&owner)
+        .await
+        .unwrap()
+        .expect("published prefix");
+    assert_eq!(
+        interrupt.applied.lock().unwrap().as_slice(),
+        std::slice::from_ref(&prefix)
+    );
+    assert!(
+        store
+            .compaction_checkpoint_source(workspace, thread, &prefix)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    append("cumulative-4", "late input to retain").await;
+    let preflight = crate::compaction::observe_completed_history_preflight(
+        store,
+        workspace,
+        thread,
+        "cumulative-4",
+    );
+    let resume = Arc::new(ObservePublication {
+        stop: None,
+        applied: Default::default(),
+    });
+    let final_head = run("cumulative-4", resume.clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    let resumed = preflight.snapshot().unwrap();
+    let contains = |text: &str| {
+        resumed
+            .request
+            .messages
+            .iter()
+            .any(|message| message.content.contains(text))
+    };
+    assert!(!contains("first-raw"));
+    assert!(contains("Durable prefix fact."));
+    assert!(contains("second-raw") && contains("third-raw") && contains("late input to retain"));
+    assert_ne!(prefix, final_head);
+    assert_eq!(resume.applied.lock().unwrap().len(), 2);
+    assert_eq!(
+        store.compaction_head(&owner).await.unwrap(),
+        Some(final_head)
+    );
+
+    let calls = provider.call_count();
+    assert!(
+        run("cumulative-4", resume, CancellationToken::new())
+            .await
+            .is_none()
+    );
+    let ready = preflight.snapshot().unwrap();
+    assert!(ready.fits);
+    assert!(
+        ready
+            .request
+            .messages
+            .iter()
+            .any(|message| message.content.contains("late input to retain"))
+    );
+    assert!(
+        ready
+            .request
+            .messages
+            .iter()
+            .all(|message| !message.content.contains("-raw"))
+    );
+    assert_eq!(provider.call_count(), calls);
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn background_history_preflight_budgets_task_input_copy_once_near_threshold() {
     use pioneer_compaction::{CompactionSettings, ModelSelection, Transport};
     use pioneer_crud::compaction::{HistoryCheckDiagnostic, HistoryCheckOutcome};

@@ -1,5 +1,7 @@
 //! Prepare completed native or completed history for later Pioneer continuations.
 //! Every actual native model call independently budgets its complete request.
+mod cumulative;
+
 use super::*;
 use pioneer_agent::compaction::{history::NativeHistoryLayout, request::NativeRequestProjection};
 use pioneer_compaction::{
@@ -747,8 +749,31 @@ pub(crate) async fn prepare_completed_history_owned(
             &full.request.messages,
         ))?));
         let manifest = super::admission::history_manifest(&full.request.messages, &layout, &plan)?;
+        // Foreground transfers must still fit the entire immediate request.
+        // Only the completed conversation worker can expose a shorter prefix
+        // while the remainder is still waiting for its own checkpoint.
+        let cuts = if priority == ContextWorkPriority::Background {
+            let capacity = estimated_input_capacity(&summarizer.model_budget(), goal, false)
+                .saturating_sub(goal)
+                .max(1);
+            cumulative::cuts(
+                &full.request.messages,
+                &layout,
+                &plan,
+                &manifest,
+                basis.as_deref(),
+                capacity,
+            )
+        } else {
+            Vec::new()
+        };
         let native_projection =
             NativeRequestProjection::new(full.request, indexes, media, budget.clone(), false)?;
+        let native_projection = if cuts.is_empty() {
+            native_projection
+        } else {
+            native_projection.into_reusable_summary_frame()
+        };
         // Retained CLI history/media and their indices are immutable for this
         // operation. Prepare the empty-summary frame once; correction candidates
         // scan only their new summary, not all retained history or local images.
@@ -770,15 +795,7 @@ pub(crate) async fn prepare_completed_history_owned(
             budget,
             fixed_input_tokens,
         };
-        diagnostic.stage = "admission".into();
-        let snapshot = admit_operation(
-            &store,
-            workspace,
-            thread,
-            native_summary_settings.as_ref().unwrap_or(settings),
-            current,
-            cli_override,
-            summarizer.as_ref(),
+        let portions = cumulative::Portions::new(
             PreparedOperation {
                 owner,
                 execution_turn: turn.into(),
@@ -794,10 +811,17 @@ pub(crate) async fn prepare_completed_history_owned(
                 target_identity,
                 target_tokens: goal,
             },
-            clock.now_ms(),
-        )
-        .await?;
-        Ok::<_, anyhow::Error>(Some(Ok((snapshot, summarizer, projection))))
+            cuts,
+        );
+        // Hold one immutable capture through every publication. The hold is
+        // a lifetime pin only, never a transaction or a pool reservation.
+        Ok::<_, anyhow::Error>(Some(Ok((
+            portions,
+            summarizer,
+            projection,
+            native_summary_settings,
+            _frozen_hold,
+        ))))
     };
     let operation = tokio::select! { biased;
         _ = cancellation.cancelled() => return Ok(HistoryCheckOutcome::Cancelled),
@@ -807,24 +831,103 @@ pub(crate) async fn prepare_completed_history_owned(
     let Some(operation) = operation else {
         return Ok(HistoryCheckOutcome::Fits);
     };
-    let (snapshot, summarizer, projection) = match operation {
+    let (mut portions, summarizer, projection, native_settings, _frozen_hold) = match operation {
         Ok(operation) => operation,
         Err(outcome) => return Ok(outcome),
     };
-    diagnostic.stage = "summarization".into();
-    diagnostic.operation = Some(snapshot.id.clone());
-    let operation_deadline = deadline.min(snapshot.admission.deadline_ms);
-    let runner = CompactionRunner::new(
-        store,
-        workspace.into(),
-        thread.into(),
-        snapshot,
-        summarizer,
-        Arc::new(projection),
-        observer,
-        clock.clone(),
-    )
-    .with_execution_turn(turn.into());
+    // This budget describes the final summary plus the retained tail. A
+    // prefix publication establishes coverage only for its own manifest.
+    // Only the last publication can finish this check. A new foreground
+    // request always budgets the actual head and all still-visible messages.
+    let target = Arc::new(projection);
+    let mut published: Option<String> = None;
+    loop {
+        // Never start from a candidate, even one whose provider call succeeded.
+        // An interrupted admission leaves the previous checkpoint usable.
+        diagnostic.stage = "admission".into();
+        diagnostic.operation = None;
+        let prepared = portions.next(published.as_deref())?;
+        let snapshot = tokio::select! { biased;
+            _ = cancellation.cancelled() => return Ok(HistoryCheckOutcome::Cancelled),
+            _ = clock.sleep_until(deadline) => return Err(HistoryCheckDeadline.into()),
+            result = admit_operation(
+                &store, workspace, thread, native_settings.as_ref().unwrap_or(settings),
+                current, cli_override, summarizer.as_ref(), prepared, clock.now_ms(),
+            ) => result?,
+        };
+        diagnostic.stage = "summarization".into();
+        diagnostic.operation = Some(snapshot.id.clone());
+        let runner = CompactionRunner::new(
+            store.clone(),
+            workspace.into(),
+            thread.into(),
+            snapshot,
+            summarizer.clone(),
+            target.clone(),
+            observer.clone(),
+            clock.clone(),
+        )
+        .with_execution_turn(turn.into());
+        let result = run_completed_portion(
+            processor,
+            &runner,
+            workspace,
+            thread,
+            turn,
+            root_check_revision,
+            authorization_revision,
+            deadline,
+            cancellation.clone(),
+            &suspending,
+            diagnostic,
+        )
+        .await?;
+        let checkpoint = match result {
+            PortionExit::Stopped(outcome) => return Ok(outcome),
+            PortionExit::Published(checkpoint) => checkpoint,
+        };
+        diagnostic.checkpoint = Some(checkpoint.clone());
+        if portions.finished() {
+            diagnostic.code = "summary_applied".into();
+            return Ok(HistoryCheckOutcome::Compacted);
+        }
+        published = Some(checkpoint);
+        // Yield only after a successful durable advance. Do not start a
+        // new operation with less than one attempt left in the check budget.
+        // Pending work uses the existing owner and re-captures the new head.
+        if root_check_revision.is_some()
+            && deadline.saturating_sub(clock.now_ms()) < pioneer_compaction::ATTEMPT_MILLIS
+        {
+            diagnostic.code = "history_prefix_applied".into();
+            diagnostic.explanation =
+                "Checkpoint published. Remaining history will resume from the new head".into();
+            return Ok(HistoryCheckOutcome::Preparing);
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+enum PortionExit {
+    Published(String),
+    Stopped(HistoryCheckOutcome),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_completed_portion(
+    processor: &crate::message::MessageProcessor,
+    runner: &CompactionRunner,
+    workspace: &str,
+    thread: &str,
+    turn: &str,
+    root_check_revision: Option<i64>,
+    authorization_revision: Option<u64>,
+    deadline: u64,
+    cancellation: CancellationToken,
+    suspending: &std::sync::atomic::AtomicBool,
+    diagnostic: &mut HistoryCheckDiagnostic,
+) -> Result<PortionExit> {
+    let clock = &runner.clock;
+    let operation_deadline = deadline.min(runner.snapshot.admission.deadline_ms);
     if let Some(revision) = root_check_revision {
         // Admission may span several bounded metadata quanta. Recheck at the
         // service boundary, with the same cancellation and operation deadline.
@@ -854,7 +957,7 @@ pub(crate) async fn prepare_completed_history_owned(
         };
         if let Some(outcome) = outcome {
             runner.reconcile(reason).await?;
-            return Ok(outcome);
+            return Ok(PortionExit::Stopped(outcome));
         }
     }
     let exit = tokio::select! { biased;
@@ -876,11 +979,7 @@ pub(crate) async fn prepare_completed_history_owned(
         exit => exit,
     };
     match exit {
-        CompactionExit::Applied(checkpoint) => {
-            diagnostic.code = "summary_applied".into();
-            diagnostic.checkpoint = Some(checkpoint);
-            Ok(HistoryCheckOutcome::Compacted)
-        }
+        CompactionExit::Applied(checkpoint) => Ok(PortionExit::Published(checkpoint)),
         CompactionExit::Failed(reason) | CompactionExit::Reconcile(reason) => {
             diagnostic.code = match reason {
                 FailureKind::Transient => "provider_retries_exhausted",
@@ -902,11 +1001,11 @@ pub(crate) async fn prepare_completed_history_owned(
                 diagnostic.code = failure.code;
                 diagnostic.explanation = failure.explanation;
             }
-            Ok(if reason == FailureKind::Cancelled {
+            Ok(PortionExit::Stopped(if reason == FailureKind::Cancelled {
                 HistoryCheckOutcome::Cancelled
             } else {
                 HistoryCheckOutcome::Failed
-            })
+            }))
         }
     }
 }

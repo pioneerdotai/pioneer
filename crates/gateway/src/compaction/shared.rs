@@ -344,7 +344,7 @@ impl CompactionRunner {
     }
 }
 
-fn same_run(first: &ManifestEntry, next: &ManifestEntry) -> bool {
+pub(super) fn same_run(first: &ManifestEntry, next: &ManifestEntry) -> bool {
     first.thread_id == next.thread_id
         && !first.source.scope.starts_with("checkpoint:")
         && !next.source.scope.starts_with("checkpoint:")
