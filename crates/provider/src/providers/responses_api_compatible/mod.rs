@@ -696,6 +696,7 @@ impl Provider for ResponsesApiCompatibleProvider {
             streaming: true,
             vision: self.input_types.image.is_supported(),
             tool_calling: true,
+            decision: true,
             input_types: self.input_types.clone(),
             ..Default::default()
         }

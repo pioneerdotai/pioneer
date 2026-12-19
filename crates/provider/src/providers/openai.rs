@@ -370,6 +370,8 @@ struct ModelsListResponse {
 
 #[derive(Debug, Deserialize)]
 struct ApiModelEntry {
+    #[serde(flatten)]
+    metadata: crate::decision::ModelMetadata,
     id: String,
     #[serde(default)]
     created: Option<i64>,
@@ -1484,6 +1486,7 @@ impl crate::traits::Provider for OpenAiProvider {
             streaming: true,
             vision: true,
             tool_calling: true,
+            decision: true,
             embeddings: true,
             transcription: false,
             input_types: ProviderInputCapabilities {
@@ -1722,6 +1725,26 @@ impl crate::traits::Provider for OpenAiProvider {
         crate::image_generation::send(request, self.timeout_policy, self.name()).await
     }
 
+    fn decision_inventory(&self) -> Option<crate::decision::Inventory> {
+        Some(crate::decision::Inventory {
+            wire: crate::decision::Wire::OpenAi,
+            independent: false,
+        })
+    }
+
+    fn decision_endpoint(
+        &self,
+        _protocol: Option<crate::decision::Wire>,
+    ) -> Result<crate::decision::Endpoint> {
+        Ok(crate::decision::Endpoint::new(
+            &self.base_url,
+            "/decisions",
+            crate::decision::Wire::OpenAi,
+            self.timeout_policy,
+            |url| self.client.post(url).bearer_auth(&self.api_key),
+        ))
+    }
+
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {
         let request_builder = self
             .client
@@ -1847,7 +1870,10 @@ impl crate::traits::Provider for OpenAiProvider {
 }
 
 fn provider_model_from_openai_model_entry(m: ApiModelEntry) -> ProviderModelInfo {
-    let capabilities = ProviderModelCapabilities::default();
+    let capabilities = ProviderModelCapabilities {
+        decision: m.metadata.decision_support(),
+        ..Default::default()
+    };
 
     ProviderModelInfo {
         service_modes: None,

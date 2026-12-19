@@ -8,6 +8,7 @@ authors.workspace = true
 [dependencies]
 pioneer-observability.workspace = true
 anyhow.workspace = true
+pioneer-triggers.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true

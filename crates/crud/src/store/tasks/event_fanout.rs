@@ -7,6 +7,9 @@ use anyhow::Result;
 use pioneer_protocol::TaskEventsResponse;
 
 impl CrudStore {
+    pub async fn task_event_frontier(&self, task_id: &str) -> Result<i64> {
+        Ok(pioneer_crud_tasks::event_log::next_sequence(&self.connection, task_id).await? - 1)
+    }
     pub async fn get_task_events(
         &self,
         task_id: &str,

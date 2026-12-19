@@ -55,7 +55,7 @@ impl TurnItemHandler for SystemEventHandler {
             return;
         };
 
-        let status = match item.context_compaction_status() {
+        let status = match item.system_event_lifecycle_status() {
             Some(pioneer_protocol::TurnWorkItemStatus::Running) => {
                 self.on_started(projector, turn_id, item, ts_unix_ms);
                 return;

@@ -1116,6 +1116,8 @@ pub struct TurnSecurityParentCapSnapshot {
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
 pub struct TurnPermissionApprovalRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_fields: Vec<SecretField>,
     pub request_id: String,
     pub workspace_id: String,
     pub thread_id: String,
@@ -1238,7 +1240,45 @@ pub struct TurnPermissionRequestResolvedNotification {
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
+pub struct SecretField {
+    /// Display copy for this request only. Older pending forms omit it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub question: String,
+    /// Optional constraints on the HTTP use the user confirms in the form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub name: String,
+    pub description: String,
+    pub origin: Option<String>,
+    pub account: Option<String>,
+    pub environment: Option<String>,
+}
+
+/// Sent only in a single response RPC. Never part of a stored resolution.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, PartialEq, Eq, Default)]
+#[serde(transparent)]
+pub struct SecretValues(pub std::collections::BTreeMap<String, String>);
+impl std::fmt::Debug for SecretValues {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+impl Drop for SecretValues {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for value in self.0.values_mut() {
+            value.zeroize();
+        }
+    }
+}
+#[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
 pub struct TurnPermissionRequestRespondParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_values: Option<SecretValues>,
     pub request_id: String,
     pub resolution: TurnPermissionApprovalResolution,
 }
@@ -5628,7 +5668,35 @@ pub fn context_compaction_status(
     })
 }
 
+/// A workflow can outlive its creating turn. Use the card payload for both
+/// live notifications and persisted timeline projections.
+pub fn system_event_lifecycle_status(
+    code: Option<&str>,
+    details: Option<&serde_json::Value>,
+) -> Option<crate::TurnWorkItemStatus> {
+    use crate::TurnWorkItemStatus::*;
+    match code {
+        Some("workflow_created") => Some(Completed),
+        Some("workflow_run") => Some(match details?.get("status")?.as_str()? {
+            "queued" | "running" | "pausing" | "cancelling" => Running,
+            "paused" | "suspended" | "blocked" => Blocked,
+            "succeeded" => Completed,
+            "failed" | "timed_out" => Failed,
+            "cancelled" | "declined" | "tripwire" => Cancelled,
+            _ => return None,
+        }),
+        _ => context_compaction_status(code, details),
+    }
+}
+
 impl TurnItem {
+    pub fn system_event_lifecycle_status(&self) -> Option<crate::TurnWorkItemStatus> {
+        let Self::SystemEvent { code, details, .. } = self else {
+            return None;
+        };
+        system_event_lifecycle_status(code.as_deref(), details.as_ref())
+    }
+
     /// Compaction lifecycle is independent of severity and the parent Turn status.
     pub fn context_compaction_status(&self) -> Option<crate::TurnWorkItemStatus> {
         let Self::SystemEvent { code, details, .. } = self else {
@@ -6639,6 +6707,23 @@ mod tests {
             "max_wall_clock_ms_per_window"
         );
         assert_eq!(blocked_json["checkpoint_id"], "chk_3");
+    }
+
+    #[test]
+    fn workflow_decisions_have_a_distinct_lifecycle_from_failures() {
+        use crate::TurnWorkItemStatus::{Blocked, Cancelled, Failed};
+        for (status, expected) in [
+            ("suspended", Blocked),
+            ("declined", Cancelled),
+            ("tripwire", Cancelled),
+            ("failed", Failed),
+        ] {
+            let details = serde_json::json!({"status":status});
+            assert_eq!(
+                super::system_event_lifecycle_status(Some("workflow_run"), Some(&details)),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

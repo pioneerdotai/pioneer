@@ -163,6 +163,11 @@ impl Summary {
                 self.unmetered_tool_invocations += 1;
             }
         }
+        self.observe_usage(row, facts);
+    }
+
+    // Workflow projections share the accounting rules but do not collect timing spans.
+    fn observe_usage(&mut self, row: &pioneer_entity::execution_observation::Model, facts: &Value) {
         if row.kind == "external_usage_snapshot" {
             self.external_snapshots += 1;
         }
@@ -289,8 +294,37 @@ impl Summary {
             self.unknown += 1;
         }
     }
+    fn financial_coverage(&self) -> &'static str {
+        if self.attempts == 0 && self.external_snapshots == 0 {
+            "missing"
+        } else if self.unknown > 0 || self.partial > 0 || self.external_snapshots > 0 {
+            "partial"
+        } else {
+            "complete"
+        }
+    }
+
+    fn token_quantities(&self) -> Vec<Value> {
+        self.tokens
+            .iter()
+            .map(|(meter, (sum, known))| {
+                json!({"meter":meter,"known_sum":sum.to_string(),"known_attempts":known,
+                "total_attempts":self.attempts,"unit":"tokens"})
+            })
+            .collect()
+    }
+
+    fn own_amounts(&self) -> Vec<Value> {
+        self.totals.iter().map(|((currency, basis), amount)| {
+            json!({"currency":currency,"basis":basis,"amount_decimal":amount})
+        }).collect()
+    }
+
     fn value(self) -> Value {
         use sha2::Digest;
+        let coverage = self.financial_coverage();
+        let quantities = self.token_quantities();
+        let amounts = self.own_amounts();
         let union_ms = if self.union_overflow {
             None
         } else {
@@ -364,17 +398,16 @@ impl Summary {
             .zip(self.spans.values().map(|s| s.end).max())
             .map(|(a, b)| (i128::from(b) - i128::from(a)).to_string());
         json!({"version":1,
-            "observed_financial_coverage":{"status":if self.attempts==0 && self.external_snapshots==0{"missing"}else if self.unknown>0 || self.partial>0 || self.external_snapshots>0{"partial"}else{"complete"},
+            "observed_financial_coverage":{"status":coverage,
                 "basis":"observed_unique_attempts_only_legacy_backfill_and_external_executor_coverage_separate"},
-            "token_quantities":self.tokens.into_iter().map(|(meter,(known_sum,known_attempts))|json!({"meter":meter,"known_sum":known_sum.to_string(),"known_attempts":known_attempts,"total_attempts":self.attempts,"unit":"tokens"})).collect::<Vec<_>>(),
+            "token_quantities":quantities,
             "breakdown":self.breakdown.into_iter().map(|((provider,model,purpose,currency,basis),amount)|json!({"provider":provider,"model":model,"purpose":purpose,"currency":currency,"basis":basis,"amount_decimal":amount})).collect::<Vec<_>>(),
             "usage_coverage_counts":self.usage_states,
             "external_tool_metering":{"tool_invocations":self.tool_invocations,"unobserved_direct_charge_operations":self.unmetered_tool_invocations,
                 "basis":"direct_service_evidence_only_local_duration_and_footprint_are_not_charges","included_in_provider_financial_coverage":false},
             "model_breakdown_basis":"requested_model_resolved_billing_identity_available_in_attempt_detail",
             "external_statistics":{"snapshots":self.external_snapshots,"additive":false,"coverage":"external_baseline_not_assumed"},"attempts":self.attempts,"unknown_attempts":self.unknown,
-            "partial_attempts":self.partial,"amount_group_limit_exceeded_operations":self.amount_groups_overflow,"own_amounts":self.totals.into_iter().map(|((currency,basis),amount)|
-                json!({"currency":currency,"basis":basis,"amount_decimal":amount})).collect::<Vec<_>>(),
+            "partial_attempts":self.partial,"amount_group_limit_exceeded_operations":self.amount_groups_overflow,"own_amounts":amounts,
             "inclusive_amounts":null,"inclusive_coverage":"descendant_traversal_unavailable",
             "cache_read_tokens_known":self.cache_read.to_string(),"corresponding_input_tokens_known":self.corresponding_input.to_string(),
             "cache_ratio_known_attempts":self.cache_known_attempts,"cache_ratio_basis":"sum_known_read_over_sum_corresponding_input",
@@ -1460,3 +1493,5 @@ fn tool_phase_intervals(observation: &Value) -> Value {
     }
     intervals.into()
 }
+
+mod workflow_usage;

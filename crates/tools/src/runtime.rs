@@ -66,6 +66,94 @@ impl ToolCallRuntime {
                 && permission_context.turn_id.as_deref() == Some(turn_id.as_str()),
             "tool runtime requires a resolved permission context for its turn"
         );
+        Self::scoped(
+            router,
+            orchestrator,
+            event_bus,
+            turn_id,
+            permission_context,
+            workdir,
+        )
+    }
+
+    /// The owner of a workflow call is its execution attempt. The original
+    /// turn is only a history link and supplies no permission grants.
+    pub async fn execute_program(
+        bundle: crate::ToolExtensionBundle,
+        expected: &crate::ProgramTool,
+        context: PermissionEvaluationContext,
+        snapshot: TurnExecutionSecuritySnapshot,
+        call: crate::RawToolCall,
+        cancellation: CancellationToken,
+    ) -> Result<JsonValue, ToolError> {
+        if context.turn_id.is_some()
+            || context.workspace_id.is_none()
+            || context.thread_id.is_none()
+            || context.permission_profile != snapshot.permission_profile
+            || call.tool_name != expected.id
+        {
+            return Err(ToolError::Rejected("invalid workflow context".into()));
+        }
+        let spec = bundle
+            .specs
+            .into_iter()
+            .find(|s| s.spec.name == expected.id && s.program.as_ref() == Some(expected))
+            .ok_or_else(|| ToolError::Rejected("tool_changed".into()))?;
+        let registry = crate::ToolRegistry::new(
+            bundle
+                .handlers
+                .into_iter()
+                .filter(|(id, _)| id == &expected.id)
+                .collect(),
+        );
+        let visibility = crate::ToolVisibilitySnapshot::new(vec![spec.spec.clone()]);
+        let bus = ToolEventBus::default();
+        let owner = call.call_id.clone();
+        let router = Arc::new(ToolRouter::new(
+            vec![spec],
+            registry,
+            visibility,
+            bus.clone(),
+            owner.clone(),
+        ));
+        let mut invocation = router.build_tool_call(call)?;
+        invocation.recovery.retry_class = crate::ToolRetryClass::Never;
+        invocation.recovery.max_attempts = 1;
+        let cwd = PathBuf::from(&snapshot.sandbox.cwd);
+        let runtime = Self::scoped(
+            router,
+            Arc::new(ToolOrchestrator::new(Default::default())),
+            bus,
+            owner,
+            context,
+            cwd,
+        )
+        .with_execution_security_snapshot(Some(snapshot));
+        let result = runtime
+            .execute_tool_call_internal(
+                invocation,
+                cancellation,
+                ToolCallSource::System,
+                runtime.workdir.clone(),
+                true,
+            )
+            .await?;
+        if !result.success() {
+            return Err(ToolError::execution_failed("tool_failed"));
+        }
+        result
+            .output
+            .program_result()
+            .ok_or_else(|| ToolError::execution_failed("missing_program_result"))
+    }
+    fn scoped(
+        router: Arc<ToolRouter>,
+        orchestrator: Arc<ToolOrchestrator>,
+        event_bus: ToolEventBus,
+        turn_id: String,
+        permission_context: PermissionEvaluationContext,
+        workdir: PathBuf,
+    ) -> Self {
         Self {
             router,
             orchestrator,

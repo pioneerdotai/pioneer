@@ -850,6 +850,7 @@
         "video",
         "speech",
         "embeddings",
+        "decision",
         "transcription"
       ]
     },

@@ -1,0 +1,45 @@
+{
+  "id": "plan-dark-theme",
+  "description": "Составить план тёмной темы и независимый набор проверок",
+  "inputSchema": {
+    "type": "object",
+    "properties": { "brief": { "type": "string" } },
+    "required": ["brief"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": { "plan": { "type": "string" }, "tests": { "type": "string" } },
+    "required": ["plan", "tests"],
+    "additionalProperties": false
+  },
+  "graph": [
+    {
+      "type": "mapping", "id": "prepare",
+      "mapConfig": {
+        "prompt": { "template": "Выдели затронутые компоненты по описанию — ${initData.brief}" }
+      }
+    },
+    { "type": "agent", "id": "scope", "agentId": "analyst" },
+    {
+      "type": "mapping", "id": "handoff",
+      "mapConfig": {
+        "prompt": { "template": "Предложи решение по своей специализации для тёмной темы. Компоненты — ${stepResults.scope.text}" }
+      }
+    },
+    {
+      "type": "parallel", "id": "reviews",
+      "steps": [
+        { "type": "agent", "id": "design", "agentId": "ui-planner" },
+        { "type": "agent", "id": "qa", "agentId": "test-planner" }
+      ]
+    },
+    {
+      "type": "mapping", "id": "report",
+      "mapConfig": {
+        "plan": { "step": "design", "path": "text" },
+        "tests": { "step": "qa", "path": "text" }
+      }
+    }
+  ]
+}

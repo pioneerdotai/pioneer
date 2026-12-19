@@ -1,0 +1,286 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pioneer Workflows",
+  "type": "object", "additionalProperties": false,
+  "required": ["id", "inputSchema", "outputSchema", "graph"],
+  "properties": {
+    "id": { "$ref": "#/$defs/id" },
+    "description": { "type": "string" }, "metadata": { "type": "object" },
+    "inputSchema": { "$ref": "#/$defs/schema" },
+    "outputSchema": { "$ref": "#/$defs/schema" },
+    "stateSchema": { "$ref": "#/$defs/schema" },
+    "requestContextSchema": { "$ref": "#/$defs/schema" },
+    "retryConfig": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "attempts": { "$ref": "#/$defs/retries" },
+        "delay": { "type": "integer", "minimum": 0, "description": "Delay before a retry in milliseconds. Defaults to zero." },
+        "backoff": { "enum": ["fixed", "exponential"], "description": "Fixed by default. Exponential doubles the delay for each subsequent retry in the same iteration." }
+      }
+    },
+    "graph": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "oneOf": [
+          { "$ref": "#/$defs/guard" },
+          { "$ref": "#/$defs/branch" },
+          { "$ref": "#/$defs/mapping" },
+          { "$ref": "#/$defs/conditional" },
+          { "$ref": "#/$defs/parallel" }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "id": { "type": "string", "pattern": "\\S" },
+    "schema": { "type": ["object", "boolean"], "description": "JSON Schema for the complete value, including scalar and null roots." },
+    "retries": { "type": "integer", "minimum": 0, "description": "Extra attempts after a transient failure. Zero disables retries." },
+    "criterion": { "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] },
+    "classifierQuestion": {
+      "type": "object", "required": ["type"], "additionalProperties": false,
+      "properties": {
+        "instructions": { "$ref": "#/$defs/id" }, "type": { "enum": ["choice", "score", "boolean"] }, "criteria": {}
+      },
+      "oneOf": [
+        { "properties": { "type": { "const": "boolean" }, "criteria": { "type": "object", "additionalProperties": false, "properties": { "true": { "$ref": "#/$defs/criterion" }, "false": { "$ref": "#/$defs/criterion" } } } } },
+        { "required": ["criteria"], "properties": { "type": { "const": "choice" }, "criteria": { "type": "object", "minProperties": 1, "propertyNames": { "$ref": "#/$defs/id" }, "additionalProperties": { "$ref": "#/$defs/criterion" } } } },
+        { "required": ["criteria"], "properties": { "type": { "const": "score" }, "criteria": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/criterion" } } } }
+      ]
+    },
+    "classifier": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id"],
+      "oneOf": [{ "required": ["questions"], "not": { "required": ["revision"] } }, { "required": ["classifierId"] }],
+      "not": { "required": ["questions", "classifierId"] },
+      "properties": {
+        "stateSchema": { "$ref": "#/$defs/schema" }, "requestContextSchema": { "$ref": "#/$defs/schema" },
+        "type": { "const": "classifier" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
+        "inputMapping": { "$ref": "#/$defs/mapping" }, "retries": { "$ref": "#/$defs/retries" },
+        "classifierId": { "$ref": "#/$defs/id" }, "revision": { "type": "integer", "minimum": 1 },
+        "questions": { "type": "object", "minProperties": 1, "propertyNames": { "$ref": "#/$defs/id" }, "additionalProperties": { "$ref": "#/$defs/classifierQuestion" } },
+        "model": { "type": "object", "required": ["provider", "model"], "additionalProperties": false,
+          "properties": { "provider": { "$ref": "#/$defs/id" }, "model": { "$ref": "#/$defs/id" } } },
+        "options": { "type": "object", "additionalProperties": false,
+          "properties": { "temperature": { "type": "number" }, "maxTokens": { "type": "integer", "minimum": 1, "maximum": 4294967295 } } }
+      }
+    },
+    "state": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "action"],
+      "properties": {
+        "stateSchema": { "$ref": "#/$defs/schema" }, "requestContextSchema": { "$ref": "#/$defs/schema" },
+        "type": { "const": "state" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
+        "action": { "enum": ["set", "merge", "append", "increment"] }, "path": { "$ref": "#/$defs/path" },
+        "inputMapping": { "$ref": "#/$defs/mapping" }
+      }
+    },
+    "workflow": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "id", "workflowId"],
+      "properties": {
+        "stateSchema": { "$ref": "#/$defs/schema" }, "requestContextSchema": { "$ref": "#/$defs/schema" },
+        "type": { "const": "workflow" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
+        "workflowId": { "$ref": "#/$defs/id", "description": "A local bundle key or a saved workflow ID." },
+        "revision": { "type": "integer", "minimum": 1, "description": "Omit to pin the resolved version at publication." },
+        "requestContext": { "$ref": "#/$defs/source" },
+        "initialState": { "$ref": "#/$defs/source" },
+        "inputMapping": { "$ref": "#/$defs/mapping" }
+      }
+    },
+    "foreach": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "id", "step"],
+      "properties": {
+        "stateSchema": { "$ref": "#/$defs/schema" }, "requestContextSchema": { "$ref": "#/$defs/schema" },
+        "type": { "const": "foreach" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
+        "step": { "$ref": "#/$defs/executable" },
+        "opts": {
+          "type": "object", "additionalProperties": false,
+          "properties": { "concurrency": { "oneOf": [{"type":"integer","minimum":1},{"$ref":"#/$defs/setting"}], "default": 1 } }
+        }
+      }
+    },
+    "loop": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "id", "loopType", "step", "predicate"],
+      "properties": {
+        "type": { "const": "loop" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
+        "loopType": { "enum": ["dowhile", "dountil"] },
+        "step": { "$ref": "#/$defs/executable" },
+        "predicate": { "$ref": "#/$defs/predicate", "description": "Evaluated after each execution against inputData (body output), initData and stepResults." },
+        "retries": { "$ref": "#/$defs/retries" }
+      }
+    },
+    "agent": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "agentId"],
+      "properties": {
+        "stateSchema": { "$ref": "#/$defs/schema" }, "requestContextSchema": { "$ref": "#/$defs/schema" },
+        "retries": { "$ref": "#/$defs/retries" },
+        "type": { "const": "agent" },
+        "id": { "$ref": "#/$defs/id" },
+        "description": { "type": "string" }, "metadata": { "type": "object" },
+        "agentId": { "$ref": "#/$defs/id", "description": "Free-form specialization, independent of launch permissions." },
+        "launch": { "$ref": "../../schemas/agent_tool_launch_selection.json" },
+        "inputSchema": { "$ref": "#/$defs/schema" },
+        "outputSchema": { "$ref": "#/$defs/schema" },
+        "inputMapping": { "$ref": "#/$defs/mapping" }
+      }
+    },
+    "input": {
+      "dependentRequired": { "suspendSchema": ["suspendData"] },
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "question"],
+      "properties": {
+        "stateSchema": { "$ref": "#/$defs/schema" }, "requestContextSchema": { "$ref": "#/$defs/schema" },
+        "type": { "const": "input" }, "id": { "$ref": "#/$defs/id" },
+        "question": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
+        "control": { "enum": ["input", "textarea", "select"] },
+        "suspendData": { "not": {"type":"null"} }, "suspendSchema": { "$ref": "#/$defs/schema" },
+        "resumeLabel": { "$ref": "#/$defs/id" },
+        "resumeSchema": { "$ref": "#/$defs/schema", "description": "Schema of the answer and step output. Defaults to a string. An enum supplies choices." },
+        "expiresAt": { "type": "integer", "minimum": 0, "description": "Unix time in milliseconds." }
+      }
+    },
+    "approval": {
+      "type": "object", "additionalProperties": false, "required": ["question"],
+      "properties": {
+        "question": { "$ref": "#/$defs/id" }, "description": { "type": "string" },
+        "expiresAt": { "type": "integer", "minimum": 0, "description": "Unix time in milliseconds." }
+      }
+    },
+    "tool": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "toolId"],
+      "properties": {
+        "stateSchema": { "$ref": "#/$defs/schema" }, "requestContextSchema": { "$ref": "#/$defs/schema" },
+        "retries": { "$ref": "#/$defs/retries" },
+        "type": { "const": "tool" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
+        "approval": { "$ref": "#/$defs/approval" },
+        "toolId": { "$ref": "#/$defs/id", "description": "Use an authorized ID from workflow_catalog. The step input supplies all tool arguments." },
+        "inputMapping": { "$ref": "#/$defs/mapping" }
+      }
+    },
+    "code": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "language", "source", "inputSchema", "outputSchema"],
+      "properties": {
+        "stateSchema": { "$ref": "#/$defs/schema" }, "requestContextSchema": { "$ref": "#/$defs/schema" },
+        "retries": { "$ref": "#/$defs/retries" },
+        "type": { "const": "code" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
+        "language": { "enum": ["python", "node"] }, "secrets": {"type":"array","items":{"$ref":"#/$defs/id"},"description":"Additional saved names for dynamic secret_urls lookups."}, "source": { "$ref": "#/$defs/id", "description": "Read input_data. Python returns the last expression. Node.js uses an async function body with an explicit return." },
+        "inputSchema": { "$ref": "#/$defs/schema" }, "outputSchema": { "$ref": "#/$defs/schema" },
+        "inputMapping": { "$ref": "#/$defs/mapping" }
+      }
+    },
+    "branch": { "oneOf": [{ "$ref": "#/$defs/executable" }, { "$ref": "#/$defs/loop" }, { "$ref": "#/$defs/foreach" }] },
+    "guard": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "id", "predicate"],
+      "if": { "properties": { "type": { "const": "bail" } } },
+      "then": { "properties": { "reason": false, "retry": false, "processorId": false } },
+      "else": { "properties": { "output": false } },
+      "properties": {
+        "stateSchema": { "$ref": "#/$defs/schema" }, "requestContextSchema": { "$ref": "#/$defs/schema" },
+        "output": { "$ref": "#/$defs/source" },
+        "reason": { "$ref": "#/$defs/id" }, "retry": { "type": "boolean" }, "processorId": { "$ref": "#/$defs/id" },
+        "type": { "enum": ["bail", "tripwire"] }, "id": { "$ref": "#/$defs/id" },
+        "description": { "type": "string" }, "metadata": { "type": "object" }, "predicate": { "$ref": "#/$defs/predicate" }
+      }
+    },
+    "sleep": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "duration"],
+      "properties": {
+        "stateSchema": { "$ref": "#/$defs/schema" }, "requestContextSchema": { "$ref": "#/$defs/schema" }, "type": { "const": "sleep" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" }, "duration": { "oneOf": [{"type":"integer","minimum":0},{"$ref":"#/$defs/setting"}], "description": "Milliseconds" } }
+    },
+    "sleepUntil": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "date"],
+      "properties": {
+        "stateSchema": { "$ref": "#/$defs/schema" }, "requestContextSchema": { "$ref": "#/$defs/schema" }, "type": { "const": "sleepUntil" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" }, "date": { "oneOf": [{"type":"string","format":"date-time"},{"$ref":"#/$defs/setting"}] } }
+    },
+    "executable": { "oneOf": [{ "$ref": "#/$defs/classifier" }, { "$ref": "#/$defs/state" }, { "$ref": "#/$defs/sleep" }, { "$ref": "#/$defs/sleepUntil" }, { "$ref": "#/$defs/input" }, { "$ref": "#/$defs/agent" }, { "$ref": "#/$defs/tool" }, { "$ref": "#/$defs/code" }, { "$ref": "#/$defs/workflow" }] },
+    "scalar": { "type": ["string", "number", "boolean", "null"] },
+    "operand": {
+      "type": "object", "additionalProperties": false, "minProperties": 1, "maxProperties": 1,
+      "properties": {
+        "literal": { "$ref": "#/$defs/scalar" }, "path": { "$ref": "#/$defs/id" },
+        "requestContextPath": { "type": "string" }, "systemContextPath": { "type": "string" }, "statePath": { "type": "string" }
+      }
+    },
+    "predicate": {
+      "type": "object", "required": ["op"], "unevaluatedProperties": false,
+      "oneOf": [
+        { "required": ["args"], "properties": { "op": { "enum": ["and", "or"] }, "args": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/predicate" } } } },
+        { "required": ["arg"], "properties": { "op": { "const": "not" }, "arg": { "$ref": "#/$defs/predicate" } } },
+        { "required": ["path"], "properties": { "op": { "enum": ["exists", "notExists"] }, "path": { "$ref": "#/$defs/id" } } },
+        { "required": ["value"], "properties": { "op": { "enum": ["truthy", "falsy"] }, "value": { "$ref": "#/$defs/operand" } } },
+        { "required": ["value", "set"], "properties": { "op": { "enum": ["in", "notIn"] }, "value": { "$ref": "#/$defs/operand" }, "set": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/scalar" } } } },
+        { "required": ["left", "right"], "properties": { "op": { "enum": ["eq", "ne", "gt", "gte", "lt", "lte"] }, "left": { "$ref": "#/$defs/operand" }, "right": { "$ref": "#/$defs/operand" } } }
+      ]
+    },
+    "conditional": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "steps", "predicates"],
+      "properties": {
+        "stateSchema": { "$ref": "#/$defs/schema" }, "requestContextSchema": { "$ref": "#/$defs/schema" },
+        "type": { "const": "conditional" }, "id": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
+        "predicates": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/predicate" }, "description": "One predicate per branch in steps order. Paths start with initData, inputData, requestContext, systemContext, state or stepResults.<stepId>." },
+        "steps": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/branch" } }
+      }
+    },
+    "parallel": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id", "steps"],
+      "properties": {
+        "stateSchema": { "$ref": "#/$defs/schema" }, "requestContextSchema": { "$ref": "#/$defs/schema" },
+        "type": { "const": "parallel" },
+        "id": { "$ref": "#/$defs/id" },
+        "description": { "type": "string" }, "metadata": { "type": "object" },
+        "steps": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/branch" } }
+      }
+    },
+    "mapping": {
+      "type": "object", "additionalProperties": false, "required": ["type", "id"],
+      "oneOf": [{ "required": ["mapConfig"] }, { "required": ["source"] }],
+      "properties": {
+        "stateSchema": { "$ref": "#/$defs/schema" }, "requestContextSchema": { "$ref": "#/$defs/schema" },
+        "type": { "const": "mapping" },
+        "id": { "$ref": "#/$defs/id" },
+        "description": { "type": "string" }, "metadata": { "type": "object" },
+        "source": { "$ref": "#/$defs/source" },
+        "mapConfig": {
+          "oneOf": [
+            { "type": "object", "additionalProperties": { "$ref": "#/$defs/source" } },
+            { "type": "string", "contentMediaType": "application/json" }
+          ]
+        }
+      }
+    },
+    "path": {
+      "oneOf": [
+        { "type": "string", "description": "Dotted path, JSON Pointer, or empty string for the whole value." },
+        { "type": "array", "items": { "type": ["string", "integer"], "minimum": 0 } }
+      ]
+    },
+    "setting": { "$ref": "#/$defs/source", "not": { "anyOf": [{"required":["value"]},{"required":["template"]}] } },
+    "source": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["requestContextPath"], "properties": { "requestContextPath": { "$ref": "#/$defs/path" } } },
+        { "type": "object", "additionalProperties": false, "required": ["systemContextPath"], "properties": { "systemContextPath": { "$ref": "#/$defs/path" } } },
+        { "type": "object", "additionalProperties": false, "required": ["statePath"], "properties": { "statePath": { "$ref": "#/$defs/path" } } },
+        {
+          "type": "object", "additionalProperties": false, "required": ["value"],
+          "properties": { "value": {} }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["template"],
+          "properties": { "template": { "type": "string" } }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["initData", "path"],
+          "properties": { "initData": { "const": true }, "path": { "$ref": "#/$defs/path" } }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["inputData", "path"],
+          "properties": { "inputData": { "const": true }, "path": { "$ref": "#/$defs/path" } }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["step", "path"],
+          "properties": { "step": { "oneOf": [{ "$ref": "#/$defs/id" }, { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/id" } }] }, "path": { "$ref": "#/$defs/path" } }
+        }
+      ]
+    }
+  }
+}

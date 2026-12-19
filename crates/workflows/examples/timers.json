@@ -1,0 +1,10 @@
+{
+  "id": "timers",
+  "description": "Return the original input after the window opens and a short delay",
+  "inputSchema": { "type": "object" },
+  "outputSchema": { "type": "object" },
+  "graph": [
+    { "type": "sleepUntil", "id": "window", "date": "2020-01-01T00:00:00Z" },
+    { "type": "sleep", "id": "delay", "duration": 3000 }
+  ]
+}

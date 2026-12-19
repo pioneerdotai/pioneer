@@ -167,7 +167,11 @@ jobs:
         run: |
           set -euo pipefail
           # Official pre-built binary; use the same version to archive and run.
-          curl -LsSf https://get.nexte.st/0.9.149/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+          archive="$(mktemp)"
+          trap 'rm -f "$archive"' EXIT
+          curl -LsSf --retry 3 --retry-all-errors --retry-delay 2 \
+            https://get.nexte.st/0.9.149/linux -o "$archive"
+          tar zxf "$archive" -C "${CARGO_HOME:-$HOME/.cargo}/bin"
 
       - name: archive-workspace-tests
         shell: bash

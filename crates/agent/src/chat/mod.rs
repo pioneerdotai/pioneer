@@ -11128,7 +11128,12 @@ mod tests {
 
         assert_eq!(
             added,
-            vec!["artifact_prepare", "artifact_register", "artifact_read"]
+            vec![
+                "artifact_prepare",
+                "artifact_register",
+                "artifact_read",
+                "artifact_create"
+            ]
         );
         for name in before {
             assert!(
@@ -11139,6 +11144,7 @@ mod tests {
         assert!(visible.contains(&"artifact_prepare".to_owned()));
         assert!(visible.contains(&"artifact_register".to_owned()));
         assert!(visible.contains(&"artifact_read".to_owned()));
+        assert!(visible.contains(&"artifact_create".to_owned()));
         assert!(!visible.contains(&"web_search".to_owned()));
     }
 
@@ -12914,7 +12920,7 @@ mod tests {
                 "tool-enabled instructions must explain how to open hidden domains"
             );
             for (domain, tool_names) in pioneer_tools::builtin_tool_domain_map() {
-                let expected = format!("- {}: {}.", domain.as_str(), tool_names.join(", "));
+                let expected = format!("- {}: {}.", domain.as_str(), tool_names.join(" "));
                 let available = *domain != BuiltinToolDomain::ComputerUse || cua_available;
                 assert_eq!(
                     plan.bundle.dynamic_system_text.contains(expected.as_str()),

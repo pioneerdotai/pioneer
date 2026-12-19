@@ -6,9 +6,7 @@ pub const REQUEST_TOOLS_HIDDEN_DOMAIN_SECTION_TITLE: &str = "Hidden Tool Domains
 pub fn render_request_tools_hidden_domain_catalog_prompt(computer_use_available: bool) -> String {
     let mut lines = vec![
         "Call request_tools to open a domain.".to_owned(),
-        "Open shared tools through any listed domain.".to_owned(),
         String::new(),
-        "Domains:".to_owned(),
     ];
 
     for (domain, tool_names) in pioneer_tools::builtin_tool_domain_map() {
@@ -17,7 +15,7 @@ pub fn render_request_tools_hidden_domain_catalog_prompt(computer_use_available:
         {
             continue;
         }
-        lines.push(format!("- {}: {}.", domain.as_str(), tool_names.join(", ")));
+        lines.push(format!("- {}: {}.", domain.as_str(), tool_names.join(" ")));
     }
 
     lines.join("\n")
@@ -71,7 +69,7 @@ mod tests {
         for computer_use_available in [false, true] {
             let catalog = render_request_tools_hidden_domain_catalog_prompt(computer_use_available);
             assert!(catalog.contains("Call request_tools to open a domain."));
-            for domain in ["threads", "memory", "task", "artifact"] {
+            for domain in ["threads", "memory", "task", "workflow", "artifact"] {
                 assert!(catalog.contains(&format!("- {domain}: ")));
             }
             let cua_available =
@@ -88,7 +86,7 @@ mod tests {
                     *domain != pioneer_tools::BuiltinToolDomain::ComputerUse || cua_available
                 })
                 .map(|(domain, tool_names)| {
-                    format!("- {}: {}.", domain.as_str(), tool_names.join(", "))
+                    format!("- {}: {}.", domain.as_str(), tool_names.join(" "))
                 })
                 .collect::<Vec<_>>();
             assert_eq!(domain_lines, expected);
@@ -109,15 +107,19 @@ mod tests {
     #[test]
     fn request_tools_hidden_domain_catalog_token_guard_stays_compact() {
         let catalog = render_request_tools_hidden_domain_catalog_prompt(true);
-        const HIDDEN_DOMAIN_CATALOG_CHAR_LIMIT: usize = 1_200;
+        // Share names, keeping argument schemas out of the discovery prompt.
+        const HIDDEN_DOMAIN_CATALOG_CHAR_LIMIT: usize = 1_500;
 
+        let chars = catalog.chars().count();
         assert!(
-            catalog.chars().count() <= HIDDEN_DOMAIN_CATALOG_CHAR_LIMIT,
-            "request_tools catalog should list domain tool names only; full schemas belong in provider tool definitions after explicit visibility expansion"
+            chars <= HIDDEN_DOMAIN_CATALOG_CHAR_LIMIT,
+            "request_tools catalog uses {chars} characters (limit {HIDDEN_DOMAIN_CATALOG_CHAR_LIMIT})"
         );
         assert!(catalog.contains("request_tools"));
         assert!(catalog.contains("memory_search"));
         assert!(catalog.contains("task_create"));
+        assert!(catalog.contains("workflow_start_options"));
+        assert!(catalog.contains("workflow_identity_models_list"));
         assert!(catalog.contains("artifact_prepare"));
     }
 

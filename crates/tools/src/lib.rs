@@ -47,8 +47,10 @@ pub use domain::{
     ARTIFACT_DOMAIN_TOOL_NAMES, BUILTIN_TOOL_DOMAIN_MAP, BuiltinToolDomain,
     COMPUTER_USE_DOMAIN_TOOL_NAMES, MEMORY_DOMAIN_TOOL_NAMES, REQUEST_TOOLS_DOMAIN_VALUES,
     TASK_DOMAIN_TOOL_NAMES, TASK_IDENTITY_MODELS_LIST_TOOL, TASK_START_OPTIONS_TOOL,
-    THREADS_DOMAIN_TOOL_NAMES, builtin_tool_domain_map, builtin_tool_domain_names,
-    registered_domain_tool_names, task_launch_catalog_alias,
+    THREADS_DOMAIN_TOOL_NAMES, WORKFLOW_DOMAIN_TOOL_NAMES, WORKFLOW_IDENTITY_MODELS_LIST_TOOL,
+    WORKFLOW_START_OPTIONS_TOOL, builtin_tool_domain_map, builtin_tool_domain_names,
+    launch_catalog_original, registered_domain_tool_names, task_launch_catalog_alias,
+    workflow_launch_catalog_alias,
 };
 pub use error::ToolError;
 pub use events::{
@@ -136,7 +138,7 @@ pub use shell_format::{
 };
 pub use spec::{
     ConfiguredToolSpec, DynamicSkillPermissionKind, DynamicSkillPermissionMetadata, ExecutionClass,
-    PayloadKind, REQUEST_TOOLS_TOOL_NAME, ToolIdempotencyMode, ToolPayloadBinding,
+    PayloadKind, ProgramTool, REQUEST_TOOLS_TOOL_NAME, ToolIdempotencyMode, ToolPayloadBinding,
     ToolPermissionMetadata, ToolRecoveryMetadata, ToolRetryClass, ToolSpec,
     builtin_tool_recovery_metadata, builtin_tool_specs,
 };
@@ -1960,8 +1962,9 @@ mod tests {
 
     #[tokio::test]
     async fn request_tools_runtime_returns_compact_domain_result() {
-        let extension_specs = ["artifact_prepare", "artifact_register", "artifact_read"]
-            .into_iter()
+        let extension_specs = crate::ARTIFACT_DOMAIN_TOOL_NAMES
+            .iter()
+            .copied()
             .map(|name| {
                 ConfiguredToolSpec::new(
                     ToolSpec::new(
@@ -1984,11 +1987,15 @@ mod tests {
             test_computer_use_config(),
             vec![ToolExtensionBundle {
                 specs: extension_specs,
-                handlers: vec![
-                    ("artifact_prepare".to_owned(), Arc::new(EchoHandler)),
-                    ("artifact_register".to_owned(), Arc::new(EchoHandler)),
-                    ("artifact_read".to_owned(), Arc::new(EchoHandler)),
-                ],
+                handlers: crate::ARTIFACT_DOMAIN_TOOL_NAMES
+                    .iter()
+                    .map(|&name| {
+                        (
+                            name.to_owned(),
+                            Arc::new(EchoHandler) as Arc<dyn ToolHandler>,
+                        )
+                    })
+                    .collect(),
             }],
         )
         .expect("tools must build");
@@ -2025,7 +2032,8 @@ mod tests {
             Some(&vec![
                 "artifact_prepare".to_owned(),
                 "artifact_register".to_owned(),
-                "artifact_read".to_owned()
+                "artifact_read".to_owned(),
+                "artifact_create".to_owned(),
             ])
         );
         assert_eq!(output.unknown_or_unavailable.len(), 1);

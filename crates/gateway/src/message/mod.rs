@@ -18,6 +18,7 @@ mod cli_runtime;
 mod compaction_background;
 mod control_work;
 mod dispatch;
+pub(crate) mod program_tools;
 
 tokio::task_local! {
     static APP_CONTEXT_SEND: (ConnectionId, RequestId, Arc<std::sync::atomic::AtomicBool>);
@@ -45,6 +46,7 @@ fn apply_app_context_send_write_result<T>(previous: Option<bool>, result: &anyho
         });
     }
 }
+mod decision;
 mod execution_observability;
 pub(crate) mod html_tools;
 mod invitation_handlers;
@@ -79,6 +81,7 @@ mod tasks;
 #[cfg(test)]
 mod tests;
 mod webhook_endpoint;
+mod workflows;
 #[cfg(test)]
 pub(crate) use tests::{test_summary_config, test_tool_loop_config};
 mod call_handlers;
@@ -648,6 +651,7 @@ pub struct MessageProcessor {
     execution_leases: Arc<crate::authorization::ExecutionLeaseRegistry>,
     observation_governor: Arc<crate::authorization::ObservationAdmissionGovernor>,
     turn_execution_owner_id: Arc<str>,
+    pub(crate) workflow_stream: Arc<pioneer_workflows::LiveStream>,
     foreground_starts: Arc<turn_handlers::foreground_start::ForegroundStartOwners>,
     pending_delivery_order: Arc<crate::thread::replay::PendingDeliveryOrder>,
     #[cfg(test)]
@@ -1131,6 +1135,7 @@ struct CLIRuntimeMachineRequestRegistry {
 }
 
 struct PendingNativePermissionApprovalRequest {
+    secret_receipt: Option<oneshot::Sender<Vec<serde_json::Value>>>,
     workspace_id: String,
     thread_id: String,
     turn_id: String,
@@ -1345,6 +1350,7 @@ impl MessageProcessor {
             execution_leases,
             observation_governor,
             turn_execution_owner_id,
+            workflow_stream: Arc::new(Default::default()),
             foreground_starts: Arc::new(Default::default()),
             pending_delivery_order: Arc::default(),
             #[cfg(test)]
@@ -2571,7 +2577,7 @@ impl MessageProcessor {
         ))
     }
 
-    fn scoped_with_crud_store(&self, crud_store: Arc<CrudStore>) -> Self {
+    pub(crate) fn scoped_with_crud_store(&self, crud_store: Arc<CrudStore>) -> Self {
         let mut scoped = self.clone();
         scoped.crud_store = crud_store.clone();
         scoped.workspace_manager = Arc::new(
@@ -3299,8 +3305,15 @@ impl MessageProcessor {
             let mut control_changes = database.work_signal("gateway.control").subscribe();
             let mut cli_changes = database.work_signal("gateway.cli").subscribe();
             let mut native_retry_changes = database.work_signal("control.native_retry").subscribe();
+            let workflows = pioneer_workflows::Worker::new(
+                &owner.crud_store,
+                Arc::new(crate::task_tools::workflows::Adapter::background(
+                    processor.clone(),
+                )),
+            );
             drop(owner);
             let _isolated_workers = IsolatedWorkerGuard(vec![
+                tokio::spawn(workflows.run()),
                 tokio::spawn(Self::run_turn_execution_owner_heartbeat_worker(
                     processor.clone(),
                 )),
@@ -5966,6 +5979,7 @@ impl MessageProcessor {
             execution_leases,
             observation_governor,
             turn_execution_owner_id,
+            workflow_stream: Arc::new(Default::default()),
             foreground_starts: Arc::new(Default::default()),
             pending_delivery_order: Arc::default(),
             #[cfg(test)]

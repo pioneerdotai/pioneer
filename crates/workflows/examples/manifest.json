@@ -1,0 +1,55 @@
+{
+  "id": "check-manifest",
+  "description": "Check the required top-level fields of a project manifest.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {"schema": {"type": "object"}, "document": {}},
+    "required": ["schema", "document"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {"accepted": {"type": "string"}, "problems": {"type": "array"}},
+    "additionalProperties": false
+  },
+  "graph": [
+    {
+      "type": "code", "id": "validate", "language": "node",
+      "inputSchema": {"type": "object", "required": ["schema", "document"]},
+      "outputSchema": {
+        "type": "object", "properties": {"valid": {"type":"boolean"}, "errors": {"type":"array"}},
+        "required": ["valid", "errors"]
+      },
+      "source": "const { schema, document } = input_data; const errors = (schema.required ?? []).filter(key => !Object.hasOwn(document ?? {}, key)).map(key => ({path: '/' + key})); return { valid: errors.length === 0, errors };"
+    },
+    {
+      "type": "code", "id": "paths", "language": "python",
+      "inputSchema": {"type": "object", "required": ["valid", "errors"]},
+      "outputSchema": {
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}, "paths": {"type": "array"}},
+        "required": ["ok", "paths"]
+      },
+      "source": "{'ok': input_data['valid'], 'paths': [e['path'] for e in input_data['errors']]}"
+    },
+    {
+      "type": "conditional", "id": "report",
+      "predicates": [
+        {"op": "truthy", "value": {"path": "inputData.ok"}},
+        {"op": "gt", "left": {"path": "inputData.paths.length"}, "right": {"literal": 0}}
+      ],
+      "steps": [
+        {
+          "type": "code", "id": "accepted", "language": "python",
+          "inputSchema": {"type": "object"}, "outputSchema": {"type": "string"},
+          "source": "'Manifest accepted'"
+        },
+        {
+          "type": "code", "id": "problems", "language": "python",
+          "inputSchema": {"type": "object"}, "outputSchema": {"type": "array"},
+          "source": "input_data['paths']"
+        }
+      ]
+    }
+  ]
+}

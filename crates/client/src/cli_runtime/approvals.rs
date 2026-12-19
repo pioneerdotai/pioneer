@@ -85,6 +85,17 @@ pub struct PendingRequest {
 }
 
 impl PendingRequest {
+    pub fn workflow_form(&self) -> Option<&JsonValue> {
+        if let (
+            PendingRequestOrigin::CLIRuntime { runtime_id },
+            PendingRequestPayload::CLIRuntime { request },
+        ) = (&self.origin, &self.payload)
+            && runtime_id == pioneer_protocol::constants::runtime_ids::WORKFLOW
+        {
+            return request.payload.as_ref();
+        }
+        None
+    }
     pub fn from_cli_runtime_opened_notification(
         notification: CLIRuntimeRequestOpenedNotification,
     ) -> Self {
@@ -100,7 +111,11 @@ impl PendingRequest {
             item_id: None,
             visible_thread_ids: request.visible_thread_ids.clone(),
             origin: PendingRequestOrigin::NativePermissionGate,
-            kind: PendingRequestKind::PermissionApproval,
+            kind: if request.secret_fields.is_empty() {
+                PendingRequestKind::PermissionApproval
+            } else {
+                PendingRequestKind::UserInput
+            },
             title: Some(request.tool_name.clone()),
             message: request
                 .summary
@@ -141,6 +156,9 @@ pub enum PendingRequestsReduction {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "resolution", rename_all = "snake_case")]
 pub enum PendingRequestResolution {
+    SaveSecrets {
+        values: pioneer_protocol::SecretValues,
+    },
     Allow,
     AllowForTurn,
     AllowForSession,
@@ -200,6 +218,8 @@ pub struct PendingRequestUserInputQuestion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
     pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub options: Vec<PendingRequestUserInputOption>,
     pub is_secret: bool,
     #[serde(default)]
@@ -241,7 +261,10 @@ pub fn present_pending_request(request: &PendingRequest) -> PendingRequestPresen
             .title
             .clone()
             .unwrap_or_else(|| pending_request_kind_label(request.kind).to_owned()),
-        message: request.message.clone(),
+        message: match &request.payload {
+            PendingRequestPayload::NativePermissionGate { request } => request.summary.clone(),
+            _ => request.message.clone(),
+        },
         details: pending_request_detail_rows(request),
         user_input_questions: pending_request_user_input_questions(request),
         actions: pending_request_available_actions(request),
@@ -254,6 +277,9 @@ pub fn pending_request_available_actions(
     use PendingRequestActionKind as Kind;
 
     let kinds = match (&request.origin, request.kind) {
+        (PendingRequestOrigin::NativePermissionGate, PendingRequestKind::UserInput) => {
+            &[Kind::Deny, Kind::Answer][..]
+        }
         (PendingRequestOrigin::NativePermissionGate, _) => &[
             Kind::CancelTurn,
             Kind::Deny,
@@ -339,6 +365,13 @@ fn cli_runtime_request_supports_session_approval(request: &PendingRequest) -> bo
         .unwrap_or(false)
 }
 
+pub fn save_secrets(
+    values: std::collections::BTreeMap<String, String>,
+) -> PendingRequestResolution {
+    PendingRequestResolution::SaveSecrets {
+        values: pioneer_protocol::SecretValues(values),
+    }
+}
 pub fn pending_request_answered_resolution<A: Into<JsonValue>>(
     answers: impl IntoIterator<Item = (String, A)>,
 ) -> PendingRequestResolution {
@@ -410,11 +443,22 @@ pub fn plan_pending_request_response(
             PendingRequestOrigin::NativePermissionGate,
             PendingRequestPayload::NativePermissionGate { .. },
         ) => {
-            let resolution = turn_permission_resolution_from_pending_resolution(resolution)?;
+            let (resolution, secret_values) = match resolution {
+                PendingRequestResolution::SaveSecrets { values }
+                    if request.kind == PendingRequestKind::UserInput =>
+                {
+                    (TurnPermissionApprovalResolution::AllowOnce, Some(values))
+                }
+                resolution => (
+                    turn_permission_resolution_from_pending_resolution(resolution)?,
+                    None,
+                ),
+            };
             Ok(PendingRequestResponseAction::NativePermissionGate {
                 method: pioneer_protocol::constants::methods::TURN_PERMISSION_REQUEST_RESPOND
                     .to_owned(),
                 params: TurnPermissionRequestRespondParams {
+                    secret_values,
                     request_id: request.request_id.clone(),
                     resolution,
                 },
@@ -450,6 +494,7 @@ fn cli_runtime_resolution_from_pending_resolution(
             PendingRequestResolution::Expired => Ok(CLIRuntimeRequestResolution::Expired),
             PendingRequestResolution::AllowForTurn
             | PendingRequestResolution::AllowForSession
+            | PendingRequestResolution::SaveSecrets { .. }
             | PendingRequestResolution::Answered { .. } => {
                 Err(PendingRequestResponsePlanError::UnsupportedResolutionForOrigin)
             }
@@ -463,6 +508,7 @@ fn cli_runtime_resolution_from_pending_resolution(
             PendingRequestResolution::Allow
             | PendingRequestResolution::AllowForTurn
             | PendingRequestResolution::AllowForSession
+            | PendingRequestResolution::SaveSecrets { .. }
             | PendingRequestResolution::Deny { .. } => {
                 Err(PendingRequestResponsePlanError::UnsupportedResolutionForOrigin)
             }
@@ -476,6 +522,7 @@ fn cli_runtime_resolution_from_pending_resolution(
             PendingRequestResolution::Expired => Ok(CLIRuntimeRequestResolution::Expired),
             PendingRequestResolution::AllowForTurn
             | PendingRequestResolution::AllowForSession
+            | PendingRequestResolution::SaveSecrets { .. }
             | PendingRequestResolution::Answered { .. } => {
                 Err(PendingRequestResponsePlanError::UnsupportedResolutionForOrigin)
             }
@@ -497,7 +544,8 @@ fn turn_permission_resolution_from_pending_resolution(
         PendingRequestResolution::Deny { .. } => Ok(TurnPermissionApprovalResolution::Deny),
         PendingRequestResolution::Cancel => Ok(TurnPermissionApprovalResolution::Cancelled),
         PendingRequestResolution::Expired => Ok(TurnPermissionApprovalResolution::Expired),
-        PendingRequestResolution::Answered { .. } => {
+        PendingRequestResolution::SaveSecrets { .. }
+        | PendingRequestResolution::Answered { .. } => {
             Err(PendingRequestResponsePlanError::UnsupportedResolutionForOrigin)
         }
     }
@@ -579,6 +627,12 @@ impl PendingRequestRegistry {
                     if existing.workspace_id != request.workspace_id {
                         return false;
                     }
+                    if let (Some(prev), Some(next)) =
+                        (existing.workflow_form(), request.workflow_form())
+                        && prev["sequence"].as_i64() > next["sequence"].as_i64()
+                    {
+                        return false;
+                    }
                     let changed = existing != &request;
                     if changed {
                         self.generation = self
@@ -622,6 +676,7 @@ impl PendingRequestRegistry {
                 request.workspace_id == workspace_id
                     && request.thread_id.as_deref() == Some(thread_id.as_str())
                     && request.turn_id.as_deref() == Some(turn_id.as_str())
+                    && request.workflow_form().is_none()
             }),
             PendingRequestsReduction::ThreadClosed {
                 workspace_id,
@@ -826,6 +881,39 @@ pub fn pending_request_detail_rows(request: &PendingRequest) -> Vec<PendingReque
 pub fn pending_request_user_input_questions(
     request: &PendingRequest,
 ) -> Vec<PendingRequestUserInputQuestion> {
+    if let PendingRequestPayload::NativePermissionGate { request } = &request.payload {
+        return request
+            .secret_fields
+            .iter()
+            .map(|f| {
+                let (question, mut description) = if f.question.trim().is_empty() {
+                    (f.description.clone(), String::new())
+                } else {
+                    (f.question.clone(), f.description.clone())
+                };
+                // Bind the actual recipient to the description, independently of model copy.
+                if let Some(origin) = &f.origin {
+                    if !description.is_empty() {
+                        description.push('\n');
+                    }
+                    description.push_str(origin);
+                    if let Some(path) = &f.path {
+                        description.push_str(path);
+                    }
+                }
+                PendingRequestUserInputQuestion {
+                    id: f.name.clone(),
+                    header: None,
+                    question,
+                    description: (!description.is_empty()).then_some(description),
+                    options: vec![],
+                    is_secret: true,
+                    multiple: false,
+                    allow_custom: true,
+                }
+            })
+            .collect();
+    }
     let Some(entry) = CLIRuntimePendingRequestEntry::from_pending_request(request) else {
         return Vec::new();
     };
@@ -925,31 +1013,13 @@ fn cli_runtime_permission_detail_rows(payload: Option<&JsonValue>) -> Vec<Pendin
 fn native_permission_detail_rows(
     request: &TurnPermissionApprovalRequest,
 ) -> Vec<PendingRequestDetailRow> {
-    let mut rows = vec![
-        detail_row("Tool", request.tool_name.clone(), true),
-        detail_row("Action", request.action.as_str().to_owned(), true),
-    ];
-    rows.extend(
-        request
-            .details
-            .iter()
-            .map(|detail| PendingRequestDetailRow {
-                label: detail.label.clone(),
-                value: detail.value.clone(),
-                monospace: detail.monospace,
-                style: PendingRequestDetailStyle::Field,
-            }),
-    );
-    rows.push(detail_row("Scope", request.scope_hash.clone(), true));
-    rows.push(detail_row(
-        "Reason",
-        request.reason.as_str().to_owned(),
-        false,
-    ));
-    if let Some(summary) = request.summary.clone() {
-        rows.push(detail_row("Summary", summary, false));
-    }
-    rows
+    // Keep the action-specific evidence (commands, paths, destinations). Scope
+    // hashes and policy bookkeeping belong to the request, not the prompt.
+    request
+        .details
+        .iter()
+        .map(|detail| detail_row(&detail.label, detail.value.clone(), detail.monospace))
+        .collect()
 }
 
 fn detail_row(label: impl Into<String>, value: String, monospace: bool) -> PendingRequestDetailRow {
@@ -1061,6 +1131,7 @@ fn cli_runtime_user_input_questions(
             PendingRequestUserInputQuestion {
                 id,
                 header,
+                description: None,
                 question,
                 options,
                 is_secret,
@@ -1281,6 +1352,7 @@ mod tests {
 
     fn native_permission_request(request_id: &str) -> TurnPermissionApprovalRequest {
         TurnPermissionApprovalRequest {
+            secret_fields: vec![],
             request_id: request_id.to_owned(),
             workspace_id: "ws".to_owned(),
             thread_id: "thread".to_owned(),
@@ -1293,6 +1365,54 @@ mod tests {
             summary: Some("Approve command".to_owned()),
             details: Vec::new(),
         }
+    }
+
+    #[test]
+    fn secret_form_masks_fields_and_uses_only_the_native_response_channel() {
+        let mut request = native_permission_request("private");
+        request.tool_name = "secrets_request".into();
+        request.secret_fields = ["TOKEN", "API_KEY"]
+            .into_iter()
+            .map(|name| pioneer_protocol::SecretField {
+                name: name.into(),
+                question: format!("Which key for {name}?"),
+                description: "Read reports".into(),
+                origin: Some("https://api.example.com".into()),
+                account: None,
+                environment: None,
+                method: Some("GET".into()),
+                path: Some("/reports".into()),
+                header: None,
+            })
+            .collect();
+        let pending = PendingRequest::from_native_permission_request(request);
+        let questions = pending_request_user_input_questions(&pending);
+        assert_eq!(questions.len(), 2);
+        assert!(questions.iter().all(|q| q.is_secret
+            && q.header.is_none()
+            && q.question == format!("Which key for {}?", q.id)
+            && q.description.as_deref() == Some("Read reports\nhttps://api.example.com/reports")));
+        let resolution = save_secrets(std::collections::BTreeMap::from([
+            ("TOKEN".into(), "private-input-one".into()),
+            ("API_KEY".into(), "private-input-two".into()),
+        ]));
+        assert!(!format!("{resolution:?}").contains("private-input"));
+        let action = plan_pending_request_response(&pending, resolution.clone()).unwrap();
+        let PendingRequestResponseAction::NativePermissionGate { params, .. } = action else {
+            panic!("wrong channel")
+        };
+        assert_eq!(params.secret_values.as_ref().unwrap().0.len(), 2);
+        assert!(!format!("{params:?}").contains("private-input"));
+        let ordinary =
+            PendingRequest::from_native_permission_request(native_permission_request("other"));
+        assert!(plan_pending_request_response(&ordinary, resolution).is_err());
+        assert!(
+            serde_json::to_value(ordinary)
+                .unwrap()
+                .to_string()
+                .find("private-input")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1518,6 +1638,60 @@ mod tests {
                 .pending_for_scope(Some("ws"), Some("other_thread"))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn workflow_questions_replace_the_same_card_and_survive_origin_turn_cleanup() {
+        let mut state = PendingRequestState::default();
+        let mut opened = user_input_request_opened(
+            "workflow:card",
+            "ws",
+            pioneer_protocol::constants::runtime_ids::WORKFLOW,
+            Some("leaf"),
+            Some("turn"),
+        );
+        opened.visible_thread_ids = vec!["parent".into(), "root".into()];
+        let request = |seq: u64, ids: &[&str]| {
+            let mut event = opened.clone();
+            event.request.payload = Some(
+                serde_json::json!({"sequence":seq,"questions":ids.iter().map(|id|serde_json::json!({"id":id})).collect::<Vec<_>>()}),
+            );
+            PendingRequestsReduction::Opened(PendingRequest::from_cli_runtime_opened_notification(
+                event,
+            ))
+        };
+        assert!(state.apply(request(1, &["first"])));
+        assert!(state.apply(request(2, &["first", "second"])));
+        assert!(!state.apply(request(1, &["first"])));
+        state.apply(reduce_pending_request_terminal_turn_cleanup(
+            "ws".into(),
+            "leaf".into(),
+            "turn".into(),
+        ));
+        for id in ["leaf", "parent", "root"] {
+            let pending = state.pending_for_scope(Some("ws"), Some(id));
+            assert_eq!(pending.len(), 1);
+            assert_eq!(
+                pending[0].workflow_form().unwrap()["questions"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+        assert!(state.apply(request(3, &["second"])));
+        assert_eq!(
+            state
+                .request("workflow:card")
+                .unwrap()
+                .workflow_form()
+                .unwrap()["questions"][0]["id"],
+            "second"
+        );
+        assert!(state.apply(PendingRequestsReduction::Resolved {
+            request_id: "workflow:card".into()
+        }));
+        assert!(state.is_empty());
     }
 
     #[test]

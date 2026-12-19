@@ -489,6 +489,7 @@ impl Provider for LocalProvider {
             streaming: false,
             vision: false,
             tool_calling: false,
+            decision: false,
             embeddings: true,
             transcription: true,
             input_types: ProviderInputCapabilities::disabled_for_all_file_types(),

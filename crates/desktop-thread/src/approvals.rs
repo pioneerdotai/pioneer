@@ -1,3 +1,4 @@
+mod questionnaire;
 use crate::buttons::{default_outline_button, default_primary_button};
 use gpui_kit::component::{
     Icon, IconName, WindowExt,
@@ -71,6 +72,8 @@ pub(crate) struct PendingRequestView {
     _task: Task<()>,
     _release: Subscription,
     focus: FocusHandle,
+    questionnaire: Option<questionnaire::ApprovalForm>,
+    workflow: questionnaire::WorkflowDrafts,
     dialog_open: Rc<Cell<bool>>,
     dialog_generation: Cell<Option<u64>>,
 }
@@ -117,7 +120,7 @@ impl PendingRequestView {
             });
             let release =
                 cx.on_release_in(window, |view, window, cx| view.dismiss_dialog(window, cx));
-            Self {
+            let mut view = Self {
                 client,
                 thread_id,
                 request_id,
@@ -126,23 +129,23 @@ impl PendingRequestView {
                 _task: task,
                 _release: release,
                 focus: cx.focus_handle(),
+                questionnaire: None,
+                workflow: Default::default(),
                 dialog_open: Rc::new(Cell::new(false)),
                 dialog_generation: Cell::new(None),
-            }
+            };
+            view.reconcile_publication(window, cx);
+            view
         })
     }
-    fn reconcile_publication(&self, window: &mut Window, cx: &mut App) {
+    fn reconcile_publication(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.binding.input.borrow().clone();
+        self.reconcile_questionnaire(input.as_deref(), window, cx);
         if input.as_ref().is_none_or(|p| {
             !p.can_respond
                 || (self.dialog_open.get() && p.request_generation != self.dialog_generation.get())
         }) {
             self.dismiss_dialog(window, cx);
-        }
-        if let Some(input) = input {
-            if let ApprovalActionState::Failed { message } = &input.state {
-                tracing::warn!(error=%message,"failed to respond to pending request");
-            }
         }
     }
     fn dismiss_dialog(&self, window: &mut Window, cx: &mut App) {
@@ -180,10 +183,15 @@ impl PendingRequestView {
 }
 impl Render for PendingRequestView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let input = self.binding.input.borrow().clone();
-        let Some(request) = input.and_then(|p| p.request.clone()) else {
+        let Some(input) = self.binding.input.borrow().clone() else {
             return div().into_any_element();
         };
+        let Some(request) = input.request.clone() else {
+            return div().into_any_element();
+        };
+        if questionnaire::uses_questionnaire(&request) {
+            return self.render_questionnaire(&input, &request, cx);
+        }
         self.render_pending_request_card(request, cx)
     }
 }
@@ -400,7 +408,7 @@ impl PendingRequestView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog_open.get() {
+        if self.dialog_open.get() || questionnaire::uses_questionnaire(&request) {
             return;
         }
         let Some(request_generation) = self
@@ -471,12 +479,11 @@ impl PendingRequestView {
                     (id.clone(), answer)
                 });
                 let resolution = pending_request_answered_resolution(answers);
-
                 let _ = desktop_entity.update(cx, |view, cx| {
                     view.dialog_open.set(false);
                     view.respond_pending_request(
                         request.clone(),
-                        resolution.clone(),
+                        resolution,
                         request_generation,
                         cx,
                     );

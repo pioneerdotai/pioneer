@@ -234,6 +234,9 @@ fn redacted_endpoint_error(
     if error.is::<RedactedEndpointError>() {
         return error;
     }
+    if let Some(clean) = crate::decision::redacted_rejection(&error) {
+        return clean;
+    }
     if let Some(rejection) = error.downcast_ref::<crate::attachments::MediaInputRejection>() {
         // Keep only the controlled diagnostic, dropping any raw context chain.
         return rejection.clone().into();
@@ -1019,6 +1022,50 @@ impl Provider for AuthorityBoundProvider {
         Ok(video)
     }
 
+    fn decision_tariff(&self, model: &str) -> Option<crate::catalog::CatalogModel> {
+        self.ensure_not_revoked().ok()?;
+        self.inner.decision_tariff(model)
+    }
+    fn decision_inventory(&self) -> Option<crate::decision::Inventory> {
+        self.inner.decision_inventory()
+    }
+    fn decision_endpoint(
+        &self,
+        protocol: Option<crate::decision::Wire>,
+    ) -> Result<crate::decision::Endpoint> {
+        self.ensure_not_revoked()?;
+        self.inner.decision_endpoint(protocol)
+    }
+    async fn native_decision_models(
+        &self,
+        available: &[ProviderModelInfo],
+    ) -> Result<Vec<ProviderModelInfo>> {
+        self.ensure_not_revoked()?;
+        self.public_result(self.inner.native_decision_models(available).await)
+    }
+    async fn list_decision_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        self.ensure_not_revoked()?;
+        let rows = crate::decision::catalog(self, self.use_public_catalog).await?;
+        self.ensure_not_revoked()?;
+        Ok(rows)
+    }
+    fn decision_usage_profile(
+        &self,
+        request: &crate::DecisionRequest,
+    ) -> Result<crate::ProviderUsageProfile> {
+        self.ensure_not_revoked()?;
+        self.inner.decision_usage_profile(request)
+    }
+    async fn decide(&self, request: crate::DecisionRequest) -> Result<crate::DecisionResponse> {
+        self.ensure_not_revoked()?;
+        let response = if request.native.is_some() {
+            self.public_result(self.inner.decide(request).await)?
+        } else {
+            crate::decision::structured_call(self, request, self.use_public_catalog).await?
+        };
+        self.ensure_not_revoked()?;
+        Ok(response)
+    }
     async fn list_embedding_models(&self) -> Result<Vec<ProviderModelInfo>> {
         self.ensure_not_revoked()?;
         self.public_result(self.inner.list_embedding_models().await)
@@ -1041,6 +1088,7 @@ impl Provider for AuthorityBoundProvider {
             ModelPurpose::Video => self.list_video_models().await,
             ModelPurpose::Speech => self.list_speech_models().await,
             ModelPurpose::Embeddings => self.inner.list_embedding_models().await,
+            ModelPurpose::Decision => self.list_decision_models().await,
             ModelPurpose::Transcription => self.inner.list_transcription_models().await,
         })?;
         let catalog = crate::catalog::model_catalog().ok();
@@ -1264,7 +1312,7 @@ impl ProviderRegistry {
     }
 
     pub fn get_or_create(&self, provider_name: &str) -> Result<Arc<dyn Provider>> {
-        self.get_or_create_for_scope(None, provider_name)
+        self.get_or_create_for_scope(None, provider_name, false)
     }
 
     pub fn get_or_create_for_workspace(
@@ -1272,7 +1320,44 @@ impl ProviderRegistry {
         workspace_id: &str,
         provider_name: &str,
     ) -> Result<Arc<dyn Provider>> {
-        self.get_or_create_for_scope(Some(workspace_id), provider_name)
+        self.get_or_create_for_scope(Some(workspace_id), provider_name, false)
+    }
+
+    /// Check the same authority used to build or reuse the adapter, even
+    /// when a public model inventory can be read without credentials.
+    pub fn get_available_for_workspace(
+        &self,
+        workspace_id: &str,
+        provider_name: &str,
+    ) -> Result<Arc<dyn Provider>> {
+        self.get_or_create_for_scope(Some(workspace_id), provider_name, true)
+    }
+
+    fn require_available(
+        &self,
+        provider_name: &str,
+        api_key: &str,
+        proxy: Option<&str>,
+        base_url: Option<&str>,
+    ) -> Result<()> {
+        let injected = self
+            .injected
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(provider_name);
+        if !injected
+            && !crate::provider_definition(provider_name).is_some_and(|definition| {
+                crate::provider_is_available(
+                    !api_key.is_empty(),
+                    proxy.is_some(),
+                    base_url.is_some(),
+                    definition,
+                )
+            })
+        {
+            return Err(ProviderAuthorityRevoked.into());
+        }
+        Ok(())
     }
 
     pub fn authority_fingerprint_for_workspace(
@@ -1311,23 +1396,7 @@ impl ProviderRegistry {
             let _scope = self.lock_authority_scope(Some(workspace_id), &provider_name);
             let (key, proxy, base_url, fingerprint) =
                 self.resolve_authority(Some(workspace_id), &provider_name)?;
-            let injected = self
-                .injected
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains_key(&provider_name);
-            if !injected
-                && !crate::provider_definition(&provider_name).is_some_and(|definition| {
-                    crate::provider_is_available(
-                        !key.is_empty(),
-                        proxy.is_some(),
-                        base_url.is_some(),
-                        definition,
-                    )
-                })
-            {
-                return Err(ProviderAuthorityRevoked.into());
-            }
+            self.require_available(&provider_name, &key, proxy.as_deref(), base_url.as_deref())?;
             fingerprint
         };
         let current = self.authority_fingerprint_for_workspace(workspace_id, &provider_name)?;
@@ -1396,6 +1465,7 @@ impl ProviderRegistry {
         &self,
         workspace_id: Option<&str>,
         provider_name: &str,
+        require_available: bool,
     ) -> Result<Arc<dyn Provider>> {
         let provider_name = normalize_provider_name(provider_name);
         // The same bounded stripe is also a per-scope singleflight gate. It
@@ -1408,6 +1478,17 @@ impl ProviderRegistry {
         // either published or discarded.
         let (api_key, proxy_url, base_url, authority_fingerprint) =
             self.resolve_authority(workspace_id, provider_name.as_str())?;
+        // A removed credential must still fence the previous adapter.
+        let availability = if require_available {
+            self.require_available(
+                &provider_name,
+                &api_key,
+                proxy_url.as_deref(),
+                base_url.as_deref(),
+            )
+        } else {
+            Ok(())
+        };
         let key = ProviderCacheKey::new(
             workspace_id,
             provider_name.as_str(),
@@ -1421,7 +1502,9 @@ impl ProviderRegistry {
             let now = Instant::now();
             cache.prune_expired(now, self.limits.idle_ttl);
             let cached_provider = cache.entries.get(&key).map(|entry| entry.provider.clone());
-            if let Some(provider) = cached_provider {
+            if availability.is_ok()
+                && let Some(provider) = cached_provider
+            {
                 let access_sequence = cache.next_sequence();
                 if let Some(entry) = cache.entries.get_mut(&key) {
                     entry.last_access = now;
@@ -1440,6 +1523,7 @@ impl ProviderRegistry {
                     && existing.authority_fingerprint != key.authority_fingerprint
             });
         }
+        availability?;
 
         let injected = self
             .injected
@@ -1861,6 +1945,44 @@ mod tests {
     use crate::providers::EchoProvider;
     use crate::{ProviderTermination, TokenUsage};
     use futures_util::stream;
+
+    #[test]
+    fn configured_lookup_rejects_public_inventory_without_workspace_credentials() {
+        let key = Arc::new(RwLock::new(String::new()));
+        let registry = ProviderRegistry::new({
+            let key = key.clone();
+            move |_| key.read().unwrap().clone()
+        });
+        // A discovery adapter can already be cached by a settings screen.
+        let _discovery = registry
+            .get_or_create_for_workspace("workspace", "openrouter")
+            .unwrap();
+        let lookup = || registry.get_available_for_workspace("workspace", "openrouter");
+        assert!(matches!(lookup(), Err(e) if e.is::<ProviderAuthorityRevoked>()));
+        *key.write().unwrap() = "configured".into();
+        let live = lookup().unwrap();
+        key.write().unwrap().clear();
+        assert!(matches!(lookup(), Err(e) if e.is::<ProviderAuthorityRevoked>()));
+        let request = crate::DecisionRequest {
+            model: "chat".into(),
+            native: None,
+            input: serde_json::json!({}),
+            questions: serde_json::json!({"risk":{"type":"boolean","instructions":"Risk?"}}),
+            temperature: None,
+            max_tokens: None,
+        };
+        assert!(
+            live.decision_usage_profile(&request)
+                .unwrap_err()
+                .is::<ProviderAuthorityRevoked>()
+        );
+        let injected = ProviderRegistry::with_provider("echo", Arc::new(EchoProvider::new()));
+        assert!(
+            injected
+                .get_available_for_workspace("workspace", "echo")
+                .is_ok()
+        );
+    }
 
     #[test]
     fn new_durable_authority_rotates_key_but_refuses_removed_credentials_and_retired_provider() {

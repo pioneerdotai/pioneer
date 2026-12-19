@@ -4019,6 +4019,7 @@ mod tests {
                 streaming: false,
                 vision: false,
                 tool_calling: false,
+                decision: false,
                 embeddings: true,
                 transcription: false,
                 input_types:

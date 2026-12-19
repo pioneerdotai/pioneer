@@ -8,8 +8,8 @@ use pioneer_agent::{
     TurnFinalizationProvider, TurnToolContext, TurnToolMaterialization, TurnToolProvider,
 };
 use pioneer_artifacts::{
-    ARTIFACT_PREPARE_TOOL, ARTIFACT_READ_TOOL, ARTIFACT_REGISTER_TOOL, ArtifactReadToolParams,
-    ArtifactToolContext, ArtifactToolHandler, ArtifactToolNotification,
+    ARTIFACT_CREATE_TOOL, ARTIFACT_PREPARE_TOOL, ARTIFACT_READ_TOOL, ARTIFACT_REGISTER_TOOL,
+    ArtifactReadToolParams, ArtifactToolContext, ArtifactToolHandler, ArtifactToolNotification,
     ArtifactToolNotificationSink, ArtifactToolState, artifact_tool_specs,
 };
 use pioneer_observability::{
@@ -295,6 +295,7 @@ impl TurnToolProvider for GatewayArtifactToolProvider {
             let name = configured.spec.name.clone();
             let allowed = match name.as_str() {
                 ARTIFACT_READ_TOOL => can_read,
+                ARTIFACT_CREATE_TOOL => can_prepare && can_register,
                 ARTIFACT_PREPARE_TOOL => can_prepare,
                 ARTIFACT_REGISTER_TOOL => can_register,
                 _ => false,
@@ -315,6 +316,11 @@ impl TurnToolProvider for GatewayArtifactToolProvider {
             .collect::<Vec<_>>();
         bundles.extend(agent_actions.bundles);
         bundles.push(processor.html_tools(context_for_results.clone()));
+        bundles.push(
+            processor
+                .shared_tools(context_for_results.clone(), false)
+                .await,
+        );
         // Hidden registration is a discoverable capability. Do not advertise
         // readers to a native execution that cannot read its source capsule.
         if processor
@@ -363,6 +369,31 @@ impl TurnToolProvider for GatewayArtifactToolProvider {
     }
 }
 
+impl MessageProcessor {
+    pub(super) fn shared_artifact_handler(
+        self: &Arc<Self>,
+        context: ArtifactToolContext,
+        program: bool,
+    ) -> Arc<dyn ToolHandler> {
+        let handler = ArtifactToolHandler::new(
+            self.artifact_service.clone(),
+            context.clone(),
+            Arc::new(ArtifactToolState::default()),
+            Arc::new(GatewayArtifactToolNotificationSink {
+                processor: self.clone(),
+            }),
+        );
+        if program {
+            return Arc::new(handler.for_program());
+        }
+        Arc::new(GatewayAuthorizedArtifactToolHandler {
+            processor: self.clone(),
+            context,
+            inner: Arc::new(handler),
+        })
+    }
+}
+
 struct GatewayAuthorizedArtifactToolHandler {
     processor: Arc<MessageProcessor>,
     context: ArtifactToolContext,
@@ -379,7 +410,9 @@ impl ToolHandler for GatewayAuthorizedArtifactToolHandler {
         let artifact_action = match invocation.tool_name.as_str() {
             ARTIFACT_READ_TOOL => crate::authorization::ResourceAction::ArtifactRead,
             ARTIFACT_PREPARE_TOOL => crate::authorization::ResourceAction::ArtifactCreateThread,
-            ARTIFACT_REGISTER_TOOL => crate::authorization::ResourceAction::ArtifactBindThread,
+            ARTIFACT_CREATE_TOOL | ARTIFACT_REGISTER_TOOL => {
+                crate::authorization::ResourceAction::ArtifactBindThread
+            }
             _ => return self.inner.handle(invocation, trace).await,
         };
         let current = self
@@ -400,6 +433,22 @@ impl ToolHandler for GatewayAuthorizedArtifactToolHandler {
             current.authorization().decision(),
         );
 
+        if invocation.tool_name == ARTIFACT_CREATE_TOOL {
+            let grant = self
+                .processor
+                .revalidate_tool_execution_authorization(
+                    &self.context.workspace_id,
+                    &self.context.thread_id,
+                    &self.context.turn_id,
+                    None,
+                    crate::authorization::ResourceAction::ArtifactCreateThread,
+                )
+                .await
+                .map_err(|_| artifact_tool_authorization_error())?;
+            if grant.validated_policy_generation() != current.validated_policy_generation() {
+                return Err(artifact_tool_authorization_error());
+            }
+        }
         if invocation.tool_name == ARTIFACT_READ_TOOL {
             let artifact_id = artifact_read_id(&invocation)?;
             let action_gate = crate::authorization::AuthorizationService::new().authorize_action(

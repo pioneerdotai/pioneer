@@ -24,6 +24,10 @@ use pioneer_protocol::{
 use sea_orm::{ConnectionTrait, EntityTrait, QuerySelect, TransactionTrait};
 use std::{future::Future, time::Duration};
 
+/// Confirmed agent activity for durable observers. These notifications do
+/// not wake Task scheduling, workflow dispatch or timeline projection.
+pub const TASK_RUN_HEARTBEAT_SIGNAL: &str = "tasks.run_heartbeat";
+
 pub struct TaskExecutionStore<'a> {
     connection: &'a PostgresDatabase,
 }
@@ -644,12 +648,24 @@ impl<'a> TaskExecutionStore<'a> {
                     .and_then(|row| row.lease_until)
                     .zip(task_execution.as_ref().and_then(|row| row.lease_until))
                     .is_some_and(|(old, new)| new < old);
-                Ok((
-                    task_execution
-                        .map(task_run_execution_from_db_model)
-                        .transpose()?,
-                    earlier,
-                ))
+                let execution = task_execution
+                    .map(task_run_execution_from_db_model)
+                    .transpose()?;
+                // Reuse the previous heartbeat read for the lease CAS. Only a
+                // committed advance for the current attempt proves activity.
+                if expected_attempt_generation.is_some()
+                    && let Some(run) = &execution
+                    && run.lease_until.is_some_and(|until| until > heartbeat_at)
+                    && before
+                        .as_ref()
+                        .and_then(|row| row.heartbeat_at)
+                        .is_none_or(|previous| previous.timestamp() < heartbeat_at)
+                {
+                    self.connection
+                        .work_signal(TASK_RUN_HEARTBEAT_SIGNAL)
+                        .notify_keys(std::slice::from_ref(&run.task_run_id));
+                }
+                Ok((execution, earlier))
             })
             .await;
         if let Ok((_, earlier)) = &result {

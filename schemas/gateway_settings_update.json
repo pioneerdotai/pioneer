@@ -167,6 +167,16 @@
             }
           ]
         },
+        "decision_model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GatewayModelSelection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "keepawake": {
           "type": [
             "boolean",

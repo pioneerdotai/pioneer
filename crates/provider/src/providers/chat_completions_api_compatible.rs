@@ -56,6 +56,8 @@ pub struct ChatCompletionsApiCompatibleProvider {
     client: Client,
 }
 
+mod decisions;
+
 const COMPATIBLE_REPLAY_STATE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -345,10 +347,10 @@ struct CompatModelEntry {
     created: Option<i64>,
     #[serde(default)]
     owned_by: Option<String>,
+    #[serde(flatten)]
+    metadata: crate::decision::ModelMetadata,
     #[serde(default)]
-    capabilities: serde_json::Value,
-    #[serde(default, rename = "type")]
-    model_type: serde_json::Value,
+    active: Option<bool>,
 }
 
 /// Strip `<think>...</think>` tags from content returned by some thinking models.
@@ -494,6 +496,27 @@ impl ChatCompletionsApiCompatibleProvider {
         format!("{base}/models")
     }
 
+    async fn discover_models(
+        &self,
+        request_builder: reqwest::RequestBuilder,
+    ) -> Result<Vec<ProviderModelInfo>> {
+        let response = crate::http::non_stream_request(request_builder, self.timeout_policy)
+            .send()
+            .await?;
+
+        if !response.status().is_success() {
+            return Err(self.api_error(response).await);
+        }
+
+        let api_response: ModelsListResponse = crate::http::read_response_json_bounded(
+            response,
+            Default::default(),
+            "provider_response",
+        )
+        .await?;
+        Ok(self.normalize_models(api_response))
+    }
+
     fn normalize_models(&self, api_response: ModelsListResponse) -> Vec<ProviderModelInfo> {
         let provider_name = self.name.clone();
         // These stock endpoints document a chat/text-only default list. A
@@ -518,14 +541,16 @@ impl ChatCompletionsApiCompatibleProvider {
                 description: None,
                 created: m.created,
                 provider: provider_name.clone(),
-                owned_by: m.owned_by,
+                owned_by: m.owned_by.clone(),
                 limits: ProviderModelLimits::default(),
                 capabilities: ProviderModelCapabilities {
+                    decision: m.metadata.decision_support(),
+                    native_decision: m.decision_protocol(&provider_name),
                     // These are documented operation facts, not shared defaults
                     // for all APIs that happen to use the OpenAI list envelope.
                     chat: match provider_name.as_str() {
-                        "mistral" => m.capabilities["completion_chat"].as_bool(),
-                        "together" => match m.model_type.as_str() {
+                        "mistral" => m.metadata.capabilities["completion_chat"].as_bool(),
+                        "together" => match m.metadata.model_type.as_str() {
                             Some("chat") => Some(true),
                             Some(
                                 "language" | "code" | "image" | "embedding" | "moderation"
@@ -533,13 +558,15 @@ impl ChatCompletionsApiCompatibleProvider {
                             ) => Some(false),
                             _ => None,
                         },
-                        "venice" => match m.model_type.as_str() {
+                        "venice" => match m.metadata.model_type.as_str() {
                             Some("text") => Some(true),
                             Some(
                                 "asr" | "decision" | "embedding" | "image" | "music" | "tts"
                                 | "upscale" | "inpaint" | "video",
                             ) => Some(false),
-                            None if m.model_type.is_null() => chat_only_list.then_some(true),
+                            None if m.metadata.model_type.is_null() => {
+                                chat_only_list.then_some(true)
+                            }
                             _ => None,
                         },
                         "huggingface" => chat_only_list.then_some(true),
@@ -549,44 +576,29 @@ impl ChatCompletionsApiCompatibleProvider {
                 },
                 transcription: None,
                 pricing: None,
-                active: Some(true),
+                active: m.active.or(Some(true)),
                 family: None,
                 lifecycle_status: None,
             })
             .collect()
     }
-    /// Build a GET request builder with the correct auth and extra headers applied.
     fn authorized_get(&self, url: &str) -> reqwest::RequestBuilder {
-        let mut builder = self.client.get(url);
-
-        match &self.auth_style {
-            AuthStyle::Bearer if self.credential.is_empty() => {}
-            AuthStyle::Bearer => {
-                builder = builder.header("Authorization", format!("Bearer {}", self.credential));
-            }
-            AuthStyle::XApiKey => {
-                builder = builder.header("x-api-key", &self.credential);
-            }
-            AuthStyle::Custom(header_name) => {
-                builder = builder.header(header_name, &self.credential);
-            }
-        }
-
-        for (key, value) in &self.extra_headers {
-            builder = builder.header(key, value);
-        }
-
-        builder
+        self.authorize(self.client.get(url), "Bearer")
     }
 
-    /// Build a request builder with the correct auth and extra headers applied.
     fn authorized_post(&self, url: &str) -> reqwest::RequestBuilder {
-        let mut builder = self.client.post(url);
+        self.authorize(self.client.post(url), "Bearer")
+    }
 
+    fn authorize(
+        &self,
+        mut builder: reqwest::RequestBuilder,
+        scheme: &'static str,
+    ) -> reqwest::RequestBuilder {
         match &self.auth_style {
             AuthStyle::Bearer if self.credential.is_empty() => {}
             AuthStyle::Bearer => {
-                builder = builder.header("Authorization", format!("Bearer {}", self.credential));
+                builder = builder.header("Authorization", format!("{scheme} {}", self.credential));
             }
             AuthStyle::XApiKey => {
                 builder = builder.header("x-api-key", &self.credential);
@@ -1848,6 +1860,7 @@ impl crate::traits::Provider for ChatCompletionsApiCompatibleProvider {
             streaming: true,
             vision: self.input_types.image.is_supported(),
             tool_calling: true,
+            decision: true,
             embeddings: false,
             transcription: false,
             input_types: self.input_types.clone(),
@@ -2157,22 +2170,25 @@ impl crate::traits::Provider for ChatCompletionsApiCompatibleProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {
-        let request_builder = self.authorized_get(&self.models_url());
-        let response = crate::http::non_stream_request(request_builder, self.timeout_policy)
-            .send()
-            .await?;
+        self.discover_models(self.authorized_get(&self.models_url()))
+            .await
+    }
 
-        if !response.status().is_success() {
-            return Err(self.api_error(response).await);
-        }
+    fn decision_inventory(&self) -> Option<crate::decision::Inventory> {
+        self.compat_decision_inventory()
+    }
 
-        let api_response: ModelsListResponse = crate::http::read_response_json_bounded(
-            response,
-            Default::default(),
-            "provider_response",
-        )
-        .await?;
-        Ok(self.normalize_models(api_response))
+    async fn native_decision_models(
+        &self,
+        available: &[ProviderModelInfo],
+    ) -> Result<Vec<ProviderModelInfo>> {
+        self.discover_decisions(available).await
+    }
+    fn decision_endpoint(
+        &self,
+        protocol: Option<crate::decision::Wire>,
+    ) -> Result<crate::decision::Endpoint> {
+        self.compat_decision_endpoint(protocol)
     }
 
     async fn warmup(&self) -> Result<crate::ProviderWarmupOutcome> {

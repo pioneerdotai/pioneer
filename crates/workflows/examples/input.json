@@ -1,0 +1,28 @@
+{
+  "id": "theme-brief",
+  "description": "Collect independent answers for a theme change.",
+  "inputSchema": {"type": "object"},
+  "outputSchema": {
+    "type": "object", "required": ["theme", "notes", "title"],
+    "properties": {
+      "theme": {"type": "string", "enum": ["dark", "system"]},
+      "notes": {"type": "string"},
+      "title": {"type": "string"}
+    }
+  },
+  "graph": [{
+    "type": "parallel", "id": "brief",
+    "steps": [
+      {
+        "type": "input", "id": "theme", "question": "Which theme should I use?",
+        "control": "select", "resumeSchema": {"type": "string", "enum": ["dark", "system"]}
+      },
+      {
+        "type": "input", "id": "notes", "question": "What should I check?",
+        "description": "Describe any screens or interactions that need particular attention.",
+        "control": "textarea", "resumeSchema": {"type": "string", "minLength": 1}
+      },
+      {"type": "input", "id": "title", "question": "What should I call this change?"}
+    ]
+  }]
+}

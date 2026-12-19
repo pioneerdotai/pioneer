@@ -45,6 +45,8 @@ members = [
   "crates/crud-signals",
   "crates/crud-tasks",
   "crates/crud-timeline",
+  "crates/crud-workflows",
+  "crates/workflows",
   "crates/entity",
   "crates/migration",
   "crates/postgres",
@@ -64,6 +66,7 @@ members = [
   "crates/app-contract",
   "crates/postgres-pools",
   "crates/tasks",
+  "crates/triggers",
   "crates/tools",
   "crates/terminal",
 ]
@@ -75,8 +78,8 @@ license = "MIT"
 authors = ["Pioneer Contributors"]
 
 [workspace.dependencies]
-microsandbox = { version = "=0.7.15", default-features = false, features = ["local", "net"] }
-microsandbox-metrics = "=0.7.15"
+microsandbox = { version = "=0.8.5", default-features = false, features = ["local", "net"] }
+microsandbox-metrics = "=0.8.5"
 # Local
 pioneer-compaction = { path = "crates/compaction" }
 pioneer-agent = { path = "crates/agent" }
@@ -120,6 +123,8 @@ pioneer-crud-self-improvement = { path = "crates/crud-self-improvement" }
 pioneer-crud-signals = { path = "crates/crud-signals" }
 pioneer-crud-tasks = { path = "crates/crud-tasks" }
 pioneer-crud-timeline = { path = "crates/crud-timeline" }
+pioneer-crud-workflows = { path = "crates/crud-workflows" }
+pioneer-workflows = { path = "crates/workflows" }
 pioneer-entity = { path = "crates/entity" }
 pioneer-migration = { path = "crates/migration" }
 pioneer-postgres = { path = "crates/postgres" }
@@ -137,6 +142,7 @@ pioneer-packages = { path = "crates/packages" }
 pioneer-apps = { path = "crates/apps" }
 pioneer-app-contract = { path = "crates/app-contract" }
 pioneer-tasks = { path = "crates/tasks" }
+pioneer-triggers = { path = "crates/triggers" }
 pioneer-tools = { path = "crates/tools" }
 pioneer-postgres-pools = { path = "crates/postgres-pools" }
 pioneer-promt = { path = "crates/promt" }

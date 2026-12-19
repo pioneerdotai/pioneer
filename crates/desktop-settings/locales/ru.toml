@@ -424,6 +424,10 @@ microphone_no_input_stream = "Микрофон по умолчанию не мо
 microphone_capture_failed = "Ошибка записи с микрофона: %{error}"
 
 
+[settings.decision.model]
+label = "Модель Decision"
+description = "Модель для классификаторов Workflow. Если выбор не задан, используется модель запустившего агента."
+
 [settings.compaction.model]
 description = "Модель для автоматического сжатия истории переписки."
 label = "Модель сжатия"

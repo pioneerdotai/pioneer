@@ -652,3 +652,27 @@ async fn shared_summary_hints_are_disposable_and_bounded() -> Result<()> {
         Ok(())
     }).await
 }
+
+#[tokio::test]
+async fn workflow_records_upgrade_rollback_and_reapply() -> Result<()> {
+    with_empty_database(async |database| {
+        let db = database.connection();
+        let preceding = Migrator::migrations()
+            .iter()
+            .position(|m| m.name() == "m20261215_000021_workflows")
+            .context("workflow migration")?;
+        let installed = "SELECT to_regclass('public.workflow_record') IS NOT NULL
+            AND to_regclass('public.idx_workflow_ready') IS NOT NULL
+            AND to_regclass('public.idx_workflow_history') IS NOT NULL AS value";
+        Migrator::up(db, Some(u32::try_from(preceding)?)).await?;
+        assert!(!scalar::<bool>(db, installed, []).await?);
+        Migrator::up(db, Some(1)).await?;
+        assert!(scalar::<bool>(db, installed, []).await?);
+        Migrator::down(db, Some(1)).await?;
+        assert!(!scalar::<bool>(db, installed, []).await?);
+        Migrator::up(db, None).await?;
+        assert!(scalar::<bool>(db, installed, []).await?);
+        Ok(())
+    })
+    .await
+}

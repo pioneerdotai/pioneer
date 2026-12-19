@@ -96,14 +96,20 @@ fn verify_system_skill_export_alias(
     Ok(())
 }
 
+const CLI_ORCHESTRATION_SKILLS: &[&str] = &[
+    "tasks",
+    "subagents",
+    "html",
+    "threads",
+    "workflows",
+    "secrets",
+];
+
 pub(crate) fn cli_orchestration_skill(definition: &pioneer_skills::SkillDefinition) -> bool {
     // Required-skill export eligibility is separate from installation naming.
     definition.identity.source_kind == pioneer_skills::SkillSourceKind::System
         && definition.identity.owner.as_deref() == Some("pioneer")
-        && matches!(
-            definition.identity.slug.as_str(),
-            "html" | "tasks" | "subagents" | "threads"
-        )
+        && CLI_ORCHESTRATION_SKILLS.contains(&definition.identity.slug.as_str())
 }
 
 pub(crate) fn ensure_cli_runtime_skills_exportable(
@@ -504,24 +510,55 @@ pub(crate) struct CliRuntimeCombinedPreflightPlan {
     pub(crate) skill_bindings: Vec<TurnSkillBinding>,
 }
 
-/// Attachments must describe the final catalog, including narrowing after
-/// execution admission. Explicit skill selections keep their existing meaning.
-pub(crate) fn reconcile_implicit_threads_skill(plan: &mut CliRuntimeCombinedPreflightPlan) {
-    if plan.mcp_projection.as_ref().is_some_and(|projection| {
-        projection
-            .tools
-            .iter()
-            .any(crate::turn_mcp::native_tools::is_threads_operation)
-    }) {
-        return;
+/// Select guides from admitted tools in the same order for preflight and
+/// final admission. Workflow operations can be granted independently of Tasks.
+pub(crate) fn implicit_orchestration_skills(
+    projection: Option<&crate::turn_mcp::ResolvedMcpTurnProjection>,
+) -> Vec<&'static str> {
+    use crate::turn_mcp::native_tools::{
+        is_task_operation, is_threads_operation, is_workflow_operation,
+    };
+    let Some(projection) = projection else {
+        return Vec::new();
+    };
+    let tools = &projection.tools;
+    let mut required = Vec::new();
+    if tools.iter().any(is_task_operation) {
+        required.extend(["tasks", "subagents"]);
     }
+    if tools
+        .iter()
+        .any(|tool| tool.server_installation_id == pioneer_tools::html::HTML_SERVER_ID)
+    {
+        required.push("html");
+    }
+    if tools.iter().any(is_threads_operation) {
+        required.push("threads");
+    }
+    if tools.iter().any(is_workflow_operation) {
+        required.push("workflows");
+    }
+    if tools
+        .iter()
+        .any(crate::turn_mcp::native_tools::is_secret_operation)
+    {
+        required.push("secrets");
+    }
+    required
+}
+
+/// The final identity can narrow the catalog. Retain explicitly selected
+/// skills and remove both the binding and install plan of each omitted guide.
+pub(crate) fn reconcile_implicit_orchestration_skills(plan: &mut CliRuntimeCombinedPreflightPlan) {
+    let required = implicit_orchestration_skills(plan.mcp_projection.as_ref());
     let omitted = plan
         .skill_bindings
         .iter()
         .filter(|binding| {
             binding.source_kind == "system"
                 && binding.skill_owner.as_deref() == Some("pioneer")
-                && binding.skill_slug == "threads"
+                && CLI_ORCHESTRATION_SKILLS.contains(&binding.skill_slug.as_str())
+                && !required.contains(&binding.skill_slug.as_str())
                 && binding.resolved_reason == "implicit"
         })
         .map(|binding| binding.skill_id.clone())
@@ -1281,8 +1318,15 @@ mod tests {
     }
 
     #[test]
-    fn cli_required_task_skills_are_supported_without_enabling_other_required_skills() {
-        for slug in ["tasks", "subagents", "html", "threads"] {
+    fn cli_orchestration_skills_are_supported_without_enabling_other_required_skills() {
+        for slug in [
+            "tasks",
+            "subagents",
+            "html",
+            "threads",
+            "workflows",
+            "secrets",
+        ] {
             let mut skill = resolved_skill(slug, SkillSourceKind::System);
             skill.definition.identity.owner = Some("pioneer".to_owned());
             skill.definition.policy_hints.implicit_invocation =
@@ -1300,22 +1344,29 @@ mod tests {
     }
 
     fn canonical_orchestration_skills() -> Vec<pioneer_skills::ResolvedSkill> {
-        ["tasks", "subagents", "html", "threads"]
-            .into_iter()
-            .map(|slug| {
-                let mut skill = resolved_skill(slug, SkillSourceKind::System);
-                skill.definition.identity.owner = Some("pioneer".to_owned());
-                skill.definition.identity.skill_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../resources/skills/pioneer")
-                    .join(slug)
-                    .display()
-                    .to_string();
-                skill.definition.policy_hints.implicit_invocation =
-                    SkillImplicitInvocationPolicy::Required;
-                skill.reason = SkillResolvedReason::Implicit;
-                skill
-            })
-            .collect()
+        [
+            "tasks",
+            "subagents",
+            "html",
+            "threads",
+            "workflows",
+            "secrets",
+        ]
+        .into_iter()
+        .map(|slug| {
+            let mut skill = resolved_skill(slug, SkillSourceKind::System);
+            skill.definition.identity.owner = Some("pioneer".to_owned());
+            skill.definition.identity.skill_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../resources/skills/pioneer")
+                .join(slug)
+                .display()
+                .to_string();
+            skill.definition.policy_hints.implicit_invocation =
+                SkillImplicitInvocationPolicy::Required;
+            skill.reason = SkillResolvedReason::Implicit;
+            skill
+        })
+        .collect()
     }
 
     #[tokio::test]
@@ -1337,7 +1388,14 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let home = temp.path().join("native");
             let runtime = runtime_instance(config_kind, home.display().to_string(), None);
-            for name in ["tasks", "subagents", "html", "threads"] {
+            for name in [
+                "tasks",
+                "subagents",
+                "html",
+                "threads",
+                "workflows",
+                "secrets",
+            ] {
                 let foreign = home.join("skills").join(name);
                 fs::create_dir_all(&foreign).unwrap();
                 fs::write(foreign.join("SKILL.md"), format!("user {name}")).unwrap();
@@ -1432,7 +1490,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            assert_eq!(restored.len(), 4);
+            assert_eq!(restored.len(), resolved.len());
             let initial = normalize_cli_runtime_selected_skills(
                 installed.iter().map(CliRuntimeSelectedSkill::from),
             )
@@ -1445,9 +1503,11 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [
                     "pioneer-system-html",
+                    "pioneer-system-secrets",
                     "pioneer-system-subagents",
                     "pioneer-system-tasks",
-                    "pioneer-system-threads"
+                    "pioneer-system-threads",
+                    "pioneer-system-workflows",
                 ]
             );
             if kind == pioneer_protocol::CLIAgentRuntimeKind::Claude {
@@ -1483,7 +1543,14 @@ mod tests {
                 .unwrap(),
                 restored
             );
-            for name in ["tasks", "subagents", "html", "threads"] {
+            for name in [
+                "tasks",
+                "subagents",
+                "html",
+                "threads",
+                "workflows",
+                "secrets",
+            ] {
                 let foreign = home.join("skills").join(name);
                 assert_eq!(
                     fs::read_to_string(foreign.join("SKILL.md")).unwrap(),
@@ -1578,9 +1645,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "pioneer-system-html",
+                "pioneer-system-secrets",
                 "pioneer-system-subagents",
                 "pioneer-system-tasks",
                 "pioneer-system-threads",
+                "pioneer-system-workflows",
                 "z-user"
             ]
         );
@@ -1595,7 +1664,9 @@ mod tests {
                 "pioneer-system-tasks",
                 "pioneer-system-subagents",
                 "pioneer-system-html",
-                "pioneer-system-threads"
+                "pioneer-system-threads",
+                "pioneer-system-workflows",
+                "pioneer-system-secrets",
             ]
         );
         assert_claude_skill_projection_reuses_process(initial, restored);
@@ -1686,7 +1757,7 @@ mod tests {
     }
 
     #[test]
-    fn final_threads_catalog_reconciles_implicit_attachments_without_changing_task_selection() {
+    fn final_catalog_keeps_only_matching_implicit_guides_and_all_explicit_selections() {
         use crate::turn_mcp::native_tools::NativeToolFamily;
         use crate::turn_mcp::{McpProjectionLimits, ResolvedMcpTurnProjection};
         let temp = tempfile::tempdir().unwrap();
@@ -1703,27 +1774,42 @@ mod tests {
                 false,
             ),
             (vec!["threads_list", "threads_start_options"], false),
+            (vec!["task_get"], false),
+            (
+                vec!["workflow_start_options", "workflow_identity_models_list"],
+                false,
+            ),
+            (vec!["workflow_run_get"], false),
+            (vec!["secrets_request"], false),
+            (vec!["task_get", "workflow_validate", "threads_list"], false),
             (vec![], true),
         ] {
             let mut resolved = canonical_orchestration_skills();
             if explicit {
-                resolved
-                    .iter_mut()
-                    .find(|skill| skill.definition.identity.slug == "threads")
-                    .unwrap()
-                    .reason = SkillResolvedReason::ExplicitCapability;
+                for skill in &mut resolved {
+                    if matches!(
+                        skill.definition.identity.slug.as_str(),
+                        "threads" | "workflows"
+                    ) {
+                        skill.reason = SkillResolvedReason::ExplicitCapability;
+                    }
+                }
             }
             let selected_operations = &operations;
-            let definitions = [NativeToolFamily::Tasks, NativeToolFamily::Threads]
-                .into_iter()
-                .flat_map(|family| {
-                    family
-                        .definitions()
-                        .into_iter()
-                        .filter(move |tool| selected_operations.contains(&tool.spec.name.as_str()))
-                        .map(move |tool| (family, tool))
-                })
-                .collect();
+            let definitions = [
+                NativeToolFamily::Tasks,
+                NativeToolFamily::Threads,
+                NativeToolFamily::Workflows,
+            ]
+            .into_iter()
+            .flat_map(|family| {
+                family
+                    .definitions()
+                    .into_iter()
+                    .filter(move |tool| selected_operations.contains(&tool.spec.name.as_str()))
+                    .map(move |tool| (family, tool))
+            })
+            .collect();
             let mut plan = CliRuntimeCombinedPreflightPlan {
                 mcp_projection: Some(
                     ResolvedMcpTurnProjection::empty("workspace", "turn")
@@ -1739,25 +1825,27 @@ mod tests {
                 .unwrap(),
                 skill_bindings: cli_runtime_turn_skill_bindings(&resolved),
             };
-            reconcile_implicit_threads_skill(&mut plan);
-            let expected = explicit || operations.contains(&"threads_list");
-            assert_eq!(
-                plan.skill_bindings
-                    .iter()
-                    .any(|binding| binding.skill_slug == "threads"),
-                expected
-            );
-            assert_eq!(
-                plan.skill_install_plans
-                    .iter()
-                    .any(|plan| plan.slug == "threads"),
-                expected
-            );
-            for slug in ["tasks", "subagents"] {
-                assert!(
-                    plan.skill_bindings
-                        .iter()
-                        .any(|binding| binding.skill_slug == slug)
+            reconcile_implicit_orchestration_skills(&mut plan);
+            let task = operations.contains(&"task_get");
+            let workflow = operations.contains(&"workflow_run_get")
+                || operations.contains(&"workflow_validate");
+            for (slug, expected) in [
+                ("tasks", task),
+                ("subagents", task),
+                ("threads", explicit || operations.contains(&"threads_list")),
+                ("workflows", explicit || workflow),
+                ("secrets", operations.contains(&"secrets_request")),
+                ("html", false),
+            ] {
+                assert_eq!(
+                    plan.skill_bindings.iter().any(|b| b.skill_slug == slug),
+                    expected,
+                    "binding for {slug} with {operations:?}"
+                );
+                assert_eq!(
+                    plan.skill_install_plans.iter().any(|p| p.slug == slug),
+                    expected,
+                    "install plan for {slug} with {operations:?}"
                 );
             }
         }
@@ -1775,7 +1863,7 @@ mod tests {
 
     #[tokio::test]
     async fn orchestration_export_update_recovers_after_copy_without_receipt_commit() {
-        for skill_index in 0..4 {
+        for skill_index in 0..CLI_ORCHESTRATION_SKILLS.len() {
             let temp = tempfile::tempdir().unwrap();
             let runtime = runtime_instance(
                 pioneer_config::GatewayCliAgentRuntimeKindConfig::Claude,
@@ -2012,7 +2100,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn orchestration_exports_never_replace_or_follow_foreign_symlinks() {
-        for skill_index in 0..4 {
+        for skill_index in 0..CLI_ORCHESTRATION_SKILLS.len() {
             use std::os::unix::fs::symlink;
             for case in ["destination", "receipt", "root", "nested"] {
                 let temp = tempfile::tempdir().unwrap();

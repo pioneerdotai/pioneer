@@ -1306,13 +1306,18 @@ pub(crate) async fn validate_prepared_owner<C: ConnectionTrait>(
         "observation workspace missing"
     );
     if let Some(id) = &i.thread_id {
-        let row = thread::Entity::find_by_id(id)
+        // Historical journals can be written before newer thread metadata
+        // columns exist. Only the owning workspace participates in this check.
+        let workspace_id = thread::Entity::find_by_id(id)
+            .select_only()
+            .column(thread::Column::WorkspaceId)
             .lock(sea_orm::sea_query::LockType::KeyShare)
+            .into_tuple::<String>()
             .one(db)
             .await?
             .context("observation thread missing")?;
         ensure!(
-            row.workspace_id == i.workspace_id,
+            workspace_id == i.workspace_id,
             "observation workspace conflict"
         );
     }

@@ -424,6 +424,10 @@ microphone_no_input_stream = "Le microphone par défaut ne peut pas fournir de f
 microphone_capture_failed = "Échec de la capture du microphone : %{error}"
 
 
+[settings.decision.model]
+label = "Modèle de décision"
+description = "Modèle de classification des workflows. Par défaut, le modèle de l’agent initiateur est utilisé."
+
 [settings.compaction.model]
 description = "Modèle utilisé pour résumer automatiquement l’historique des conversations."
 label = "Modèle de compression"

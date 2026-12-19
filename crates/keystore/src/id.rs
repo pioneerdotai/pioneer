@@ -14,6 +14,7 @@ pub const GATEWAY_ACCESS_JWT_SIGNING_KEY_SERVICE: &str = "pioneer.gateway.access
 pub const GATEWAY_AUTH_CREDENTIAL_HMAC_KEY_SERVICE: &str =
     "pioneer.gateway.auth_credential_hmac_key";
 pub const GATEWAY_REMOTE_ACCESS_SECRET_SERVICE: &str = "pioneer.gateway.remote_access_secret";
+pub const USER_SECRET_SERVICE: &str = "pioneer.user_secret";
 pub const TASK_WEBHOOK_SECRET_SERVICE: &str = "pioneer.gateway.task_webhook_secret";
 pub const DESKTOP_GATEWAY_SESSION_SERVICE: &str = "pioneer.desktop.gateway_session";
 
@@ -123,6 +124,22 @@ impl SecretId {
         )
     }
 
+    pub fn user_secret(workspace: &str, owner: &str, name: &str) -> Result<Self> {
+        let workspace = validate_user("workspace", workspace)?;
+        let owner = validate_user("owner", owner)?;
+        let name = validate_user("name", name)?;
+        Self::from_service_user(
+            USER_SECRET_SERVICE,
+            format!(
+                "{}:{}{}:{}{}",
+                workspace.len(),
+                workspace,
+                owner.len(),
+                owner,
+                name
+            ),
+        )
+    }
     pub fn service(&self) -> &str {
         &self.service
     }
@@ -144,6 +161,7 @@ impl SecretId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecretKind {
+    UserSecret,
     ProviderApiKey,
     ProviderProxy,
     ProviderBaseUrl,
@@ -174,6 +192,7 @@ impl SecretKind {
             SecretKind::GatewayAuthCredentialHmacKey => GATEWAY_AUTH_CREDENTIAL_HMAC_KEY_SERVICE,
             SecretKind::GatewayRemoteAccessSecret => GATEWAY_REMOTE_ACCESS_SECRET_SERVICE,
             SecretKind::DesktopGatewaySession => DESKTOP_GATEWAY_SESSION_SERVICE,
+            SecretKind::UserSecret => USER_SECRET_SERVICE,
             SecretKind::TaskWebhookSecret => TASK_WEBHOOK_SECRET_SERVICE,
         }
     }
@@ -194,6 +213,7 @@ impl SecretKind {
             }
             GATEWAY_REMOTE_ACCESS_SECRET_SERVICE => Some(SecretKind::GatewayRemoteAccessSecret),
             DESKTOP_GATEWAY_SESSION_SERVICE => Some(SecretKind::DesktopGatewaySession),
+            USER_SECRET_SERVICE => Some(SecretKind::UserSecret),
             TASK_WEBHOOK_SECRET_SERVICE => Some(SecretKind::TaskWebhookSecret),
             _ => None,
         }
@@ -201,7 +221,29 @@ impl SecretKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserSecretMeta {
+    /// Optional constraints on the HTTP use the user confirms in the form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_secret: Option<UserSecretMeta>,
     pub kind: SecretKind,
     pub label: Option<String>,
     pub created_at_unix: i64,
@@ -211,6 +253,7 @@ pub struct SecretMeta {
 impl SecretMeta {
     pub fn new(kind: SecretKind, label: Option<String>, now_unix: i64) -> Self {
         Self {
+            user_secret: None,
             kind,
             label,
             created_at_unix: now_unix,
@@ -228,6 +271,7 @@ pub enum SecretFilter {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretEntryMeta {
+    pub user_secret: Option<UserSecretMeta>,
     pub id: SecretId,
     pub kind: Option<SecretKind>,
     pub label: Option<String>,
@@ -239,6 +283,7 @@ impl SecretEntryMeta {
     pub(crate) fn from_meta(id: SecretId, meta: SecretMeta) -> Self {
         Self {
             id,
+            user_secret: meta.user_secret,
             kind: Some(meta.kind),
             label: meta.label,
             created_at_unix: Some(meta.created_at_unix),

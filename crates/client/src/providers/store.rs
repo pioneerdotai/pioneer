@@ -986,6 +986,9 @@ impl ClientCore {
                                     list::provider_list_models_params(&key.workspace_id, provider);
                                 params.purpose = *purpose;
                                 match purpose {
+                                    ProviderModelKind::Decision => {
+                                        sender.provider_list_decision_models(params)
+                                    }
                                     ProviderModelKind::Embeddings => {
                                         sender.provider_list_embedding_models(params)
                                     }

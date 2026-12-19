@@ -378,7 +378,7 @@ async fn run_until_invalid_completion(
     .expect("invalid completion runner failed")
 }
 
-#[pioneer_postgres_test::postgres_test]
+#[tokio::test]
 async fn new_user_admission_resumes_only_unfinished_portion_and_preserves_chain() {
     for (correction, same_deadline, old_status) in [
         (false, false, "failed"),
@@ -388,6 +388,17 @@ async fn new_user_admission_resumes_only_unfinished_portion_and_preserves_chain(
         (false, false, "blocked"),
         (true, false, "blocked"),
     ] {
+        // Release both fixture pools before the next independent scenario.
+        pioneer_postgres_test::with_test_databases(check_resume(
+            correction,
+            same_deadline,
+            old_status,
+        ))
+        .await
+        .expect("close resume fixture");
+    }
+
+    async fn check_resume(correction: bool, same_deadline: bool, old_status: &str) {
         let (f, mut prepared, snapshot, before) =
             failed_progress_with_status(correction, old_status).await;
         let checkpoint = f
@@ -554,7 +565,7 @@ async fn new_user_admission_resumes_only_unfinished_portion_and_preserves_chain(
     }
 }
 
-#[pioneer_postgres_test::postgres_test]
+#[tokio::test]
 async fn invalid_completion_resume_refuses_incompatible_or_missing_evidence_without_mutation() {
     for case in [
         "plan",
@@ -573,6 +584,12 @@ async fn invalid_completion_resume_refuses_incompatible_or_missing_evidence_with
         "system-turn",
         "finished-turn",
     ] {
+        pioneer_postgres_test::with_test_databases(check_refusal(case))
+            .await
+            .expect("close refusal fixture");
+    }
+
+    async fn check_refusal(case: &str) {
         let (f, mut prepared, snapshot, before) =
             failed_progress(case == "legacy-correction").await;
         prepared.execution_turn = "new-turn".into();

@@ -32,6 +32,8 @@ pub use calls::*;
 mod cli_runtime;
 mod client_projection;
 mod gateway_endpoint;
+mod webhook;
+pub use webhook::{WebhookEncoding, WebhookInput, WebhookTarget};
 mod id;
 mod identity;
 mod images;
@@ -332,14 +334,15 @@ pub use patch_history::{
     TurnPatchStepsPageResponse,
 };
 pub use provider::{
-    ModelPurpose, NativeContextBudget, NativeSummaryContext, ObservedProviderUsageTotals,
-    ProviderConfigureParams, ProviderConfigureResponse, ProviderContextTiers, ProviderDefinition,
-    ProviderDeleteApiKeyParams, ProviderDeleteApiKeyResponse, ProviderListModelsParams,
-    ProviderListModelsResponse, ProviderListParams, ProviderListResponse,
-    ProviderModelCapabilities, ProviderModelInfo, ProviderModelLimits, ProviderModelPricing,
-    ProviderModelReasoningCapabilities, ProviderSetApiKeyParams, ProviderSetApiKeyResponse,
-    ProviderSummary, ProviderSummaryCapabilities, ProviderTranscriptionModelMetadata,
-    ReasoningCapabilitySource, native_context_choice_authority, observed_provider_usage_totals,
+    ModelPurpose, NativeContextBudget, NativeDecisionProtocol, NativeSummaryContext,
+    ObservedProviderUsageTotals, ProviderConfigureParams, ProviderConfigureResponse,
+    ProviderContextTiers, ProviderDefinition, ProviderDeleteApiKeyParams,
+    ProviderDeleteApiKeyResponse, ProviderListModelsParams, ProviderListModelsResponse,
+    ProviderListParams, ProviderListResponse, ProviderModelCapabilities, ProviderModelInfo,
+    ProviderModelLimits, ProviderModelPricing, ProviderModelReasoningCapabilities,
+    ProviderSetApiKeyParams, ProviderSetApiKeyResponse, ProviderSummary,
+    ProviderSummaryCapabilities, ProviderTranscriptionModelMetadata, ReasoningCapabilitySource,
+    native_context_choice_authority, observed_provider_usage_totals,
 };
 pub use public_error::{PUBLIC_ERROR_VERSION, PublicError, PublicErrorCode, PublicErrorStage};
 pub use settings::{
@@ -529,8 +532,8 @@ pub use turn::{
     PromptManifestHookTruncation, PromptManifestProfile, ProviderFailureClass,
     ProviderFailureDetails, ProviderFailureStage, ProviderTransportKind, ReasoningEffort,
     RecoveryAction, RecoveryJobStatus, RecoveryOutputPolicy, RecoveryTrigger, SandboxBackendKind,
-    SandboxBackendRequirement, StaticStrictObligationCollector, StorageOutputPolicy,
-    StrictObligationCollector, SystemEventLevel, TOOL_RESPONSE_MAX_BYTES,
+    SandboxBackendRequirement, SecretField, SecretValues, StaticStrictObligationCollector,
+    StorageOutputPolicy, StrictObligationCollector, SystemEventLevel, TOOL_RESPONSE_MAX_BYTES,
     TURN_EXECUTION_ATTACHMENT_REFERENCE_MAX_COUNT, TURN_EXECUTION_CAPABILITY_MAX_COUNT,
     TURN_EXECUTION_INPUT_MAX_BYTES, TURN_EXECUTION_INPUT_MAX_ITEMS,
     TURN_EXECUTION_MENTION_MAX_COUNT, TURN_EXECUTION_REQUEST_MAX_BYTES,
@@ -584,7 +587,7 @@ pub use turn::{
     mcp_server_capability_key, mcp_tool_capability_key, normalize_metadata_reasoning_effort,
     package_capability, plugin_capability_key, reasoning_effort_comparison_key,
     resolve_turn_permission_profile, skill_capability_key, skill_pack_capability_key,
-    validate_turn_execution_envelope, validate_turn_message_content,
+    system_event_lifecycle_status, validate_turn_execution_envelope, validate_turn_message_content,
 };
 pub use turn_permissions::{
     ask_turn_permission_profile, compile_turn_permission_profile,

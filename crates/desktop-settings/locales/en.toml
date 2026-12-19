@@ -424,6 +424,10 @@ microphone_no_input_stream = "Default microphone cannot provide an input stream.
 microphone_capture_failed = "Microphone capture failed: %{error}"
 
 
+[settings.decision.model]
+label = "Decision model"
+description = "Default model for workflow classifiers. Leave unset to use the initiating agent’s model."
+
 [settings.compaction.model]
 description = "Model used to automatically summarize conversation history."
 label = "Compaction model"

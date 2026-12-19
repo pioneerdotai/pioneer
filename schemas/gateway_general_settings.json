@@ -9,6 +9,12 @@
         "source": "inherit"
       }
     },
+    "decision_model": {
+      "$ref": "#/$defs/GatewayModelSelection",
+      "default": {
+        "source": "inherit"
+      }
+    },
     "keepawake": {
       "type": "boolean",
       "default": false

@@ -49,14 +49,18 @@ ORDER BY d.delivered_turn_id LIMIT 1"#;
 /// Capture eligibility is checked BEFORE LIMIT: late events cannot fill a
 /// page or alter its continuation. The fixed per-Turn upper seek bound also
 /// prevents a continuing append from extending the SQL's inspected tail.
-/// JOIN keeps revisions as point lookups from scoped canonical events.
+/// Look up each revision by source before applying the capture fence.
 const DELIVERY_EVENT_QUANTUM_SQL: &str = r#"
 WITH quantum AS MATERIALIZED (
     SELECT e.id,e.turn_id,e.thread_id,e.sequence,e.event_type,
-           r.revision AS selected_revision,r.capture_order AS selected_order
+           r.revision,r.capture_order,r.projection_revision,r.item_id
     FROM turn t JOIN thread h ON h.id=t.thread_id
     JOIN turn_event e ON e.turn_id=$1 AND e.thread_id=$2
-    JOIN compaction_event_revision r ON r.source_id=e.id
+    JOIN LATERAL (
+        SELECT revision.turn_id,revision.revision,revision.capture_order,revision.present,
+               revision.projection_revision,revision.item_id
+        FROM compaction_event_revision revision WHERE revision.source_id=e.id LIMIT 1
+    ) r ON TRUE
     WHERE t.id=$1 AND t.thread_id=$2 AND h.workspace_id=$3
       AND ($4::bigint IS NULL OR e.sequence > $4)
       AND e.sequence<=$5 AND r.turn_id=e.turn_id AND r.present=1
@@ -74,7 +78,7 @@ WITH quantum AS MATERIALIZED (
 const DELIVERY_RECHECK_QUANTUM_SQL: &str = r#"
 WITH quantum AS MATERIALIZED (
     SELECT e.id,e.turn_id,e.thread_id,e.sequence,e.event_type,
-           r.revision AS selected_revision,r.capture_order AS selected_order
+           r.revision,r.capture_order,r.projection_revision,r.item_id
     FROM json_array_elements($1::text::json) AS w(value)
     JOIN LATERAL (
         SELECT event.id,event.turn_id,event.thread_id,event.sequence,event.event_type
@@ -83,7 +87,8 @@ WITH quantum AS MATERIALIZED (
     JOIN turn t ON t.id=e.turn_id AND t.thread_id=e.thread_id
     JOIN thread h ON h.id=t.thread_id
     JOIN LATERAL (
-        SELECT revision.turn_id,revision.revision,revision.capture_order,revision.present
+        SELECT revision.turn_id,revision.revision,revision.capture_order,revision.present,
+               revision.projection_revision,revision.item_id
         FROM compaction_event_revision revision WHERE revision.source_id=e.id LIMIT 1
     ) r ON TRUE
     WHERE h.workspace_id=$2 AND t.thread_id=$3 AND r.turn_id=e.turn_id
@@ -98,6 +103,8 @@ WITH quantum AS MATERIALIZED (
 // SeaQuery does not expose json_array_elements with WITH column names in its
 // table expressions. The bounded delivery scan and exact refresh share this
 // projection, binding the same three typed values after their own CTE inputs.
+// Each quantum already pins the unique revision by source_id in this statement's
+// snapshot. Carry its projection through instead of joining revisions a second time.
 fn delivery_bindings_sql(input_count: usize) -> String {
     let prefix = input_count + 1;
     let event_type = input_count + 2;
@@ -105,20 +112,17 @@ fn delivery_bindings_sql(input_count: usize) -> String {
     format!(
         r#"
 SELECT q.id AS event_id,q.turn_id AS event_turn,q.sequence,q.event_type,
-       r.revision,r.capture_order,r.projection_revision,
+       q.revision,q.capture_order,q.projection_revision,
        d.id AS delivery_id,b.candidate_id,b.task_run_turn_id,
        s.source_thread,s.source_turn,c.id AS bound_candidate
 FROM quantum q
-JOIN compaction_event_revision r ON r.source_id=q.id
-    AND r.turn_id=q.turn_id AND r.revision=q.selected_revision
-    AND r.capture_order=q.selected_order AND r.present=1
 LEFT JOIN LATERAL (
     SELECT delivery.id,delivery.task_id,delivery.run_id,delivery.workspace_id,
            delivery.target_thread_id,delivery.delivered_turn_id,delivery.status
     FROM task_delivery delivery
-    WHERE delivery.id=substr(r.item_id,length(${prefix}::text)+1) LIMIT 1
-) d ON r.item_id=(${prefix} || d.id)
-   AND q.event_type=${event_type} AND r.projection_revision=r.revision
+    WHERE delivery.id=substr(q.item_id,length(${prefix}::text)+1) LIMIT 1
+) d ON q.item_id=(${prefix} || d.id)
+   AND q.event_type=${event_type} AND q.projection_revision=q.revision
    AND d.workspace_id=${workspace} AND d.target_thread_id=q.thread_id
    AND d.delivered_turn_id=q.turn_id AND d.status='delivered'
 LEFT JOIN compaction_delivery_output b ON b.delivery_id=d.id
@@ -211,8 +215,8 @@ pub async fn selected_delivery_events(
     // SeaQuery cannot express these correlated JSON input rows with
     // per-turn OFFSET 0 barriers. Seek by the foreign key before sorting.
     let sql = r#"WITH quantum AS MATERIALIZED (
-        SELECT e.id,e.turn_id,e.thread_id,e.sequence,e.event_type,r.revision AS selected_revision,
-               r.capture_order AS selected_order
+        SELECT e.id,e.turn_id,e.thread_id,e.sequence,e.event_type,
+               r.revision,r.capture_order,r.projection_revision,r.item_id
         FROM json_array_elements_text($1::text::json) ids(id)
         JOIN turn t ON t.id=ids.id AND t.thread_id=$2
         JOIN thread th ON th.id=t.thread_id AND th.workspace_id=$3

@@ -317,6 +317,8 @@ type ApiUsageMetadata = crate::usage::GeminiUsage;
 
 #[derive(Debug, Deserialize)]
 struct GeminiModelsListResponse {
+    #[serde(default, rename = "nextPageToken")]
+    next_page: Option<String>,
     #[serde(default)]
     models: Vec<GeminiModelEntry>,
 }
@@ -1201,6 +1203,7 @@ impl crate::traits::Provider for GeminiProvider {
             streaming: true,
             vision: true,
             tool_calling: true,
+            decision: true,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities {
@@ -1432,28 +1435,63 @@ impl crate::traits::Provider for GeminiProvider {
         crate::image_generation::send(request, self.timeout_policy, self.name()).await
     }
 
+    fn decision_inventory(&self) -> Option<crate::decision::Inventory> {
+        Some(crate::decision::Inventory {
+            wire: crate::decision::Wire::Gemini,
+            independent: false,
+        })
+    }
+
+    fn decision_endpoint(
+        &self,
+        _protocol: Option<crate::decision::Wire>,
+    ) -> Result<crate::decision::Endpoint> {
+        Ok(crate::decision::Endpoint::new(
+            &self.base_url,
+            "/decisions",
+            crate::decision::Wire::Gemini,
+            self.timeout_policy,
+            |url| {
+                self.client
+                    .post(url)
+                    .header("x-goog-api-key", &self.api_key)
+            },
+        ))
+    }
+
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {
-        let request_builder = self.client.get(self.list_models_url());
-        let response = crate::http::non_stream_request(request_builder, self.timeout_policy)
-            .send()
+        let mut models = Vec::new();
+        let mut cursor = None::<String>;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let mut request = self.client.get(self.list_models_url());
+            if let Some(token) = cursor {
+                request = request.query(&[("pageToken", token)]);
+            }
+            let response = crate::http::non_stream_request(request, self.timeout_policy)
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                return Err(Self::api_error(response).await);
+            }
+            let page: GeminiModelsListResponse = crate::http::read_response_json_bounded(
+                response,
+                Default::default(),
+                "provider_response",
+            )
             .await?;
-
-        if !response.status().is_success() {
-            return Err(Self::api_error(response).await);
+            models.extend(
+                page.models
+                    .into_iter()
+                    .map(provider_model_from_gemini_model_entry),
+            );
+            let Some(next) = page.next_page.filter(|v| !v.is_empty()) else {
+                break;
+            };
+            anyhow::ensure!(seen.insert(next.clone()), "repeated Gemini model cursor");
+            cursor = Some(next);
         }
-
-        let api_response: GeminiModelsListResponse = crate::http::read_response_json_bounded(
-            response,
-            Default::default(),
-            "provider_response",
-        )
-        .await?;
-
-        Ok(api_response
-            .models
-            .into_iter()
-            .map(provider_model_from_gemini_model_entry)
-            .collect())
+        Ok(models)
     }
 
     async fn warmup(&self) -> Result<crate::ProviderWarmupOutcome> {
@@ -1496,6 +1534,15 @@ fn provider_model_from_gemini_model_entry(m: GeminiModelEntry) -> ProviderModelI
             },
         },
         capabilities: ProviderModelCapabilities {
+            decision: m
+                .supported_generation_methods
+                .as_ref()
+                .is_some_and(|methods| {
+                    methods
+                        .iter()
+                        .any(|v| matches!(v.as_str(), "decide" | "createDecision" | "decisions"))
+                })
+                .then_some(true),
             // generateContent is also used by audio/image products. Its
             // presence alone cannot prove text chat; source modalities must
             // fill that gap. An explicit operation denial remains final.

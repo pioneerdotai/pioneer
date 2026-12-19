@@ -7016,6 +7016,62 @@
         "mode"
       ]
     },
+    "SecretField": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": "string"
+        },
+        "environment": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "header": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "method": {
+          "description": "Optional constraints on the HTTP use the user confirms in the form.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "origin": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "question": {
+          "description": "Display copy for this request only. Older pending forms omit it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "description"
+      ]
+    },
     "SkillChangedItem": {
       "type": "object",
       "properties": {
@@ -13777,6 +13833,12 @@
         },
         "scope_hash": {
           "type": "string"
+        },
+        "secret_fields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SecretField"
+          }
         },
         "summary": {
           "type": [

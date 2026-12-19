@@ -32,6 +32,7 @@ mod tests {
 
     fn native_pending_request() -> PendingRequest {
         PendingRequest::from_native_permission_request(TurnPermissionApprovalRequest {
+            secret_fields: vec![],
             request_id: "req_native".to_owned(),
             workspace_id: "ws".to_owned(),
             thread_id: "thread".to_owned(),

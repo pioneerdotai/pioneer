@@ -8,6 +8,16 @@
     },
     "resolution": {
       "$ref": "#/$defs/TurnPermissionApprovalResolution"
+    },
+    "secret_values": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SecretValues"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "required": [
@@ -15,6 +25,13 @@
     "resolution"
   ],
   "$defs": {
+    "SecretValues": {
+      "description": "Sent only in a single response RPC. Never part of a stored resolution.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
     "TurnPermissionApprovalResolution": {
       "type": "string",
       "enum": [

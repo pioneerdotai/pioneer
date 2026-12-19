@@ -205,6 +205,58 @@ pub trait Provider: Send + Sync {
         anyhow::bail!("provider '{}' does not support listing models", self.name())
     }
 
+    /// A shared model ID can have a separate price on the Decision API.
+    fn decision_tariff(&self, _model: &str) -> Option<crate::catalog::CatalogModel> {
+        None
+    }
+
+    fn decision_inventory(&self) -> Option<crate::decision::Inventory> {
+        None
+    }
+
+    async fn native_decision_models(
+        &self,
+        available: &[ProviderModelInfo],
+    ) -> Result<Vec<ProviderModelInfo>> {
+        Ok(crate::decision::confirmed(available))
+    }
+
+    fn decision_endpoint(
+        &self,
+        _protocol: Option<crate::decision::Wire>,
+    ) -> Result<crate::decision::Endpoint> {
+        anyhow::bail!("decision_unsupported")
+    }
+
+    async fn list_decision_models(&self) -> Result<Vec<ProviderModelInfo>> {
+        let public = crate::decision::uses_public_catalog(self);
+        crate::decision::catalog(self, public).await
+    }
+
+    fn decision_usage_profile(
+        &self,
+        request: &crate::DecisionRequest,
+    ) -> Result<crate::ProviderUsageProfile> {
+        if let Some(wire) = request.native {
+            crate::decision::answer_schema(&request.questions)?;
+            return Ok(self.decision_endpoint(Some(wire))?.pinned(wire)?.profile());
+        }
+        self.request_usage_profile(&request.chat_request()?)
+    }
+
+    async fn decide(&self, request: crate::DecisionRequest) -> Result<crate::DecisionResponse> {
+        anyhow::ensure!(self.capabilities().decision, "decision_unsupported");
+        if let Some(wire) = request.native {
+            return self
+                .decision_endpoint(Some(wire))?
+                .pinned(wire)?
+                .send(self.name(), request)
+                .await;
+        }
+        crate::decision::structured_call(self, request, crate::decision::uses_public_catalog(self))
+            .await
+    }
+
     /// List embedding models available from this provider.
     /// Default implementation returns an error for providers that don't support embeddings.
     async fn list_embedding_models(&self) -> Result<Vec<ProviderModelInfo>> {
@@ -334,6 +386,7 @@ pub trait Provider: Send + Sync {
             ModelPurpose::Video if !self.supports_video_generation() => return Ok(Vec::new()),
             ModelPurpose::Video => self.list_video_models().await?,
             ModelPurpose::Embeddings => self.list_embedding_models().await?,
+            ModelPurpose::Decision => self.list_decision_models().await?,
             ModelPurpose::Transcription => self.list_transcription_models().await?,
         };
         Ok(crate::selection::filter_models(
@@ -384,6 +437,7 @@ mod tests {
                 streaming: true,
                 vision: false,
                 tool_calling: false,
+                decision: false,
                 embeddings: false,
                 transcription: false,
                 input_types: ProviderInputCapabilities::fallback_for_all_file_types(),

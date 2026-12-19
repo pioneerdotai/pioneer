@@ -3191,7 +3191,7 @@ impl MessageProcessor {
         // Turn mode is server-owned when the caller omits it. Resolve the
         // loaded thread before selecting the canonical atomic action so a
         // Message turn can never inherit AgentTurnStart (or vice versa).
-        let Some(thread) = self.thread_manager.thread_get(thread_id).await else {
+        let Some(thread) = self.thread_manager.loaded_turn_start_scope(thread_id).await else {
             let decision = AuthorizationDecision::Deny {
                 reason: DenyReason::MissingAuthoritativeResource,
                 disclosure: entry.disclosure,
@@ -3209,30 +3209,36 @@ impl MessageProcessor {
         debug_assert!(entry.supports_action(action));
         let gate = service.authorize_action(context.principal().kind, context.role_key(), action);
         let resolver = AuthorizationResolver::new((*self.crud_store).clone());
-        let mut resolution = resolver
-            .authorize_thread(
-                context.principal(),
-                &gate,
-                action,
-                thread_id,
-                Some(thread.workspace_id.as_str()),
+        let authorize_persisted = async || {
+            resolver
+                .authorize_thread(
+                    context.principal(),
+                    &gate,
+                    action,
+                    thread_id,
+                    Some(thread.workspace_id.as_str()),
+                )
+                .await
+                .map_err(|_| {
+                    record_authorization_unavailable(
+                        action.safe_name(),
+                        entry.resolver.safe_name(),
+                        entry.audit.safe_name(),
+                    );
+                    AuthorizationExternalError::Unavailable.response(request.id.clone())
+                })
+        };
+        let missing = |resolution: &ProofResolution<AuthorizedThread>| {
+            matches!(
+                resolution.denial(),
+                Some(AuthorizationDecision::Deny {
+                    reason: DenyReason::MissingAuthoritativeResource,
+                    ..
+                })
             )
-            .await
-            .map_err(|_| {
-                record_authorization_unavailable(
-                    action.safe_name(),
-                    entry.resolver.safe_name(),
-                    entry.audit.safe_name(),
-                );
-                AuthorizationExternalError::Unavailable.response(request.id.clone())
-            })?;
-        if matches!(
-            resolution.denial(),
-            Some(AuthorizationDecision::Deny {
-                reason: DenyReason::MissingAuthoritativeResource,
-                ..
-            })
-        ) {
+        };
+        let mut resolution = authorize_persisted().await?;
+        if missing(&resolution) {
             resolution = resolver
                 .authorize_internal_thread_via_root(
                     context.principal(),
@@ -3251,38 +3257,29 @@ impl MessageProcessor {
                     AuthorizationExternalError::Unavailable.response(request.id.clone())
                 })?;
         }
+        if thread.was_runtime_draft && missing(&resolution) {
+            if let Some(access) = self
+                .authorize_runtime_draft_request(
+                    context,
+                    request,
+                    entry,
+                    action,
+                    thread_id,
+                    Some(thread.workspace_id.as_str()),
+                )
+                .await?
+            {
+                return Ok(RequestAdmission::RuntimeDraft(access));
+            }
+            // Another turn can commit after the database lookup and retire
+            // the draft before the owner check. Resolve the committed thread
+            // once under the original workspace, principal and action.
+            resolution = authorize_persisted().await?;
+        }
         match resolution {
             ProofResolution::Authorized(proof) => {
                 record_method_decision_for_action(entry, action, proof.decision());
                 Ok(RequestAdmission::Thread(proof))
-            }
-            ProofResolution::Denied(decision)
-                if matches!(
-                    decision,
-                    AuthorizationDecision::Deny {
-                        reason: DenyReason::MissingAuthoritativeResource,
-                        ..
-                    }
-                ) =>
-            {
-                if let Some(access) = self
-                    .authorize_runtime_draft_request(
-                        context,
-                        request,
-                        entry,
-                        action,
-                        thread_id,
-                        Some(thread.workspace_id.as_str()),
-                    )
-                    .await?
-                {
-                    Ok(RequestAdmission::RuntimeDraft(access))
-                } else {
-                    record_method_decision_for_action(entry, action, &decision);
-                    Err(external_error_for_decision(&decision)
-                        .unwrap_or(AuthorizationExternalError::NotFound)
-                        .response(request.id.clone()))
-                }
             }
             ProofResolution::Denied(decision) => {
                 record_method_decision_for_action(entry, action, &decision);
@@ -6058,6 +6055,29 @@ impl MessageProcessor {
                                     format!(
                                         "invalid params for `{}`: {error}",
                                         methods::PROVIDER_EMBEDDING_MODELS_LIST
+                                    ),
+                                ),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                methods::PROVIDER_DECISION_MODELS_LIST => {
+                    let params_value = request.params.unwrap_or_else(empty_object_value);
+                    match serde_json::from_value::<ProviderListModelsParams>(params_value) {
+                        Ok(params) => {
+                            self.provider_list_decision_models(&context, request.id, params)
+                                .await;
+                        }
+                        Err(error) => {
+                            self.send_error(
+                                connection_id,
+                                JsonRpcErrorResponse::new(
+                                    Some(request.id),
+                                    INVALID_PARAMS_CODE,
+                                    format!(
+                                        "invalid params for `{}`: {error}",
+                                        methods::PROVIDER_DECISION_MODELS_LIST
                                     ),
                                 ),
                             )

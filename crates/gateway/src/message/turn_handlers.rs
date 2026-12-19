@@ -5273,17 +5273,23 @@ impl MessageProcessor {
             }
         }
 
-        for (family, spec) in [NativeToolFamily::Tasks, NativeToolFamily::Threads]
-            .into_iter()
-            .flat_map(|family| {
-                family
-                    .definitions()
-                    .into_iter()
-                    .map(move |spec| (family, spec))
-            })
-        {
+        for (family, spec) in [
+            NativeToolFamily::Tasks,
+            NativeToolFamily::Threads,
+            NativeToolFamily::Workflows,
+        ]
+        .into_iter()
+        .flat_map(|family| {
+            family
+                .definitions()
+                .into_iter()
+                .map(move |spec| (family, spec))
+        }) {
             let thread_reader = family.is_thread_reader(&spec.spec.name);
-            if (family == NativeToolFamily::Threads || family.is_launch_catalog(&spec.spec.name))
+            if (matches!(
+                family,
+                NativeToolFamily::Threads | NativeToolFamily::Workflows
+            ) || family.is_launch_catalog(&spec.spec.name))
                 && pioneer_tools::policy_denies_tool_name(
                     &permission.effective_policy,
                     &spec.spec.name,
@@ -5317,6 +5323,8 @@ impl MessageProcessor {
                     binding
                         .capabilities
                         .contains(&pioneer_protocol::AgentToolCapability::ChildStart)
+                } else if family == NativeToolFamily::Workflows {
+                    crate::task_tools::workflows::visible(&spec.spec.name, &binding.capabilities)
                 } else if spec.spec.name == "thread_create" {
                     binding
                         .capabilities
@@ -5358,8 +5366,12 @@ impl MessageProcessor {
             && projection.tools.iter().any(|tool| {
                 NativeToolFamily::from_server_id(&tool.server_installation_id).is_some_and(
                     |family| {
-                        matches!(family, NativeToolFamily::Tasks | NativeToolFamily::Threads)
-                            && !family.is_thread_reader(&tool.raw_tool_name)
+                        matches!(
+                            family,
+                            NativeToolFamily::Tasks
+                                | NativeToolFamily::Threads
+                                | NativeToolFamily::Workflows
+                        ) && !family.is_thread_reader(&tool.raw_tool_name)
                     },
                 )
             })
@@ -5385,8 +5397,12 @@ impl MessageProcessor {
             projection.tools.retain(|tool| {
                 !NativeToolFamily::from_server_id(&tool.server_installation_id).is_some_and(
                     |family| {
-                        matches!(family, NativeToolFamily::Tasks | NativeToolFamily::Threads)
-                            && !family.is_thread_reader(&tool.raw_tool_name)
+                        matches!(
+                            family,
+                            NativeToolFamily::Tasks
+                                | NativeToolFamily::Threads
+                                | NativeToolFamily::Workflows
+                        ) && !family.is_thread_reader(&tool.raw_tool_name)
                     },
                 ) || permitted.contains(&tool.raw_tool_name)
             });
@@ -5441,29 +5457,7 @@ impl MessageProcessor {
                 }
             }
         }
-        if !plan.mcp_projection.as_ref().is_some_and(|projection| {
-            projection
-                .tools
-                .iter()
-                .any(crate::turn_mcp::native_tools::is_task_operation)
-        }) {
-            let omitted = plan
-                .skill_bindings
-                .iter()
-                .filter(|binding| {
-                    binding.source_kind == "system"
-                        && binding.skill_owner.as_deref() == Some("pioneer")
-                        && matches!(binding.skill_slug.as_str(), "tasks" | "subagents")
-                        && binding.resolved_reason == "implicit"
-                })
-                .map(|binding| binding.skill_id.clone())
-                .collect::<std::collections::HashSet<_>>();
-            plan.skill_bindings
-                .retain(|binding| !omitted.contains(&binding.skill_id));
-            plan.skill_install_plans
-                .retain(|plan| !omitted.contains(&plan.skill_id));
-        }
-        crate::cli_runtime::skills::reconcile_implicit_threads_skill(plan);
+        crate::cli_runtime::skills::reconcile_implicit_orchestration_skills(plan);
         Ok(())
     }
 
@@ -5608,36 +5602,11 @@ impl MessageProcessor {
                 };
             let projected_mcp_availability = combined_preflight_input.exact_mcp_availability();
             let attachments = combined_preflight_input.capabilities.skills.as_slice();
-            let include_task_orchestration = combined_preflight_input
-                .mcp_projection
-                .as_ref()
-                .is_some_and(|projection| {
-                    projection
-                        .tools
-                        .iter()
-                        .any(crate::turn_mcp::native_tools::is_task_operation)
-                });
-            let include_html = combined_preflight_input
-                .mcp_projection
-                .as_ref()
-                .is_some_and(|projection| {
-                    projection.tools.iter().any(|tool| {
-                        tool.server_installation_id == pioneer_tools::html::HTML_SERVER_ID
-                    })
-                });
-            let include_threads = combined_preflight_input
-                .mcp_projection
-                .as_ref()
-                .is_some_and(|projection| {
-                    projection
-                        .tools
-                        .iter()
-                        .any(crate::turn_mcp::native_tools::is_threads_operation)
-                });
+            let required = crate::cli_runtime::skills::implicit_orchestration_skills(
+                combined_preflight_input.mcp_projection.as_ref(),
+            );
             let (skill_install_plans, resolved_skill_bindings) = if attachments.is_empty()
-                && !include_task_orchestration
-                && !include_threads
-                && !include_html
+                && required.is_empty()
             {
                 (Vec::new(), Vec::new())
             } else {
@@ -5648,9 +5617,7 @@ impl MessageProcessor {
                         thread.workspace_id.as_str(),
                         attachments,
                         &projected_mcp_availability,
-                        include_task_orchestration,
-                        include_threads,
-                        include_html,
+                        &required,
                     ),
                 )
                 .await
@@ -15474,10 +15441,14 @@ pub(super) fn provider_model_from_runtime_model_for_reasoning_lookup(
         capabilities: ProviderModelCapabilities {
             chat: None,
             chat_operation: None,
+            native_decision: None,
             vision: model.supports_vision,
             tool_calling: None,
             json_output: None,
             streaming: Some(true),
+            decision: None,
+            question_types: None,
+            probability_distribution: None,
             embeddings: None,
             transcription: None,
             thinking: supports_reasoning,
@@ -15849,6 +15820,7 @@ mod tests {
                         NativeToolFamily::Html,
                         NativeToolFamily::Tasks,
                         NativeToolFamily::Threads,
+                        NativeToolFamily::Workflows,
                         NativeToolFamily::ComputerUse,
                     ]
                     .into_iter()
@@ -15871,7 +15843,14 @@ mod tests {
                 launch.tool_prefix,
                 crate::cli_runtime::acp_provider::GROK_MCP_PREFIX
             );
-            for name in ["html_render", "task_get", "threads_list"] {
+            for name in [
+                "html_render",
+                "task_get",
+                "threads_list",
+                "workflow_validate",
+                "workflow_start_options",
+                "workflow_identity_models_list",
+            ] {
                 assert!(
                     launch
                         .canonical
@@ -15888,7 +15867,14 @@ mod tests {
                     .any(|tool| tool.canonical_callable_name == "cua_click"),
                 cfg!(feature = "computer-use"),
             );
-            for slug in ["tasks", "subagents", "threads", "html"] {
+            for slug in [
+                "tasks",
+                "subagents",
+                "threads",
+                "html",
+                "workflows",
+                "secrets",
+            ] {
                 assert!(
                     prepared
                         .plan
@@ -16487,10 +16473,14 @@ mod tests {
             capabilities: ProviderModelCapabilities {
                 chat: None,
                 chat_operation: None,
+                native_decision: None,
                 vision: None,
                 tool_calling: None,
                 json_output: None,
                 streaming: None,
+                decision: None,
+                question_types: None,
+                probability_distribution: None,
                 embeddings: None,
                 thinking: None,
                 reasoning,

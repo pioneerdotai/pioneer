@@ -127,6 +127,7 @@ pub(crate) fn format_status_human(report: &SecretsStatusReport) -> String {
     );
     let _ = writeln!(output, "MCP secrets: {}", report.counts.mcp_secret);
     let _ = writeln!(output, "MCP OAuth records: {}", report.counts.mcp_oauth);
+    let _ = writeln!(output, "User secrets: {}", report.counts.user_secret);
     let _ = writeln!(output, "User JWT tokens: {}", report.counts.user_jwt_token);
     let _ = writeln!(
         output,
@@ -399,6 +400,7 @@ mod tests {
                 gateway_access_jwt_signing_key: 1,
                 gateway_auth_credential_hmac_key: 1,
                 gateway_remote_access_secret: 0,
+                user_secret: 0,
                 task_webhook_secret: 0,
                 desktop_gateway_session: 1,
                 unknown: 0,

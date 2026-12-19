@@ -52,6 +52,7 @@ pub struct CliRuntimeSelectedServerInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliRuntimeSelectedCapabilitiesInput {
+    pub native_workflow_tools: Vec<String>,
     pub native_task_tools: Vec<String>,
     pub native_threads_tools: Vec<String>,
     pub native_html_tools: Vec<String>,
@@ -328,6 +329,15 @@ fn render_selected_capabilities(
                 .map(|name| format!("- {}", safe_context_label(name))),
         );
     }
+    if !input.native_workflow_tools.is_empty() {
+        lines.push("Authorized Pioneer workflow operations. Use the matching callables in the current MCP catalog.".to_owned());
+        lines.extend(
+            input
+                .native_workflow_tools
+                .iter()
+                .map(|name| format!("- {}", safe_context_label(name))),
+        );
+    }
     if !input.native_task_tools.is_empty() {
         lines.push("Authorized Pioneer task operations (use the matching callable in the runtime MCP catalog):".to_owned());
         lines.extend(
@@ -497,6 +507,7 @@ mod tests {
                 "pioneer_cli_runtime_instructions",
                 "tasks_policy",
                 "subagents_policy",
+                "workflows_policy",
                 "threads_policy",
                 "html_policy",
                 "pioneer_cli_runtime_context",
@@ -536,6 +547,7 @@ mod tests {
         input.selected_capabilities = Some(CliRuntimeSelectedCapabilitiesInput {
             native_computer_use_tools: Vec::new(),
             native_html_tools: Vec::new(),
+            native_workflow_tools: Vec::new(),
             native_task_tools: Vec::new(),
             native_threads_tools: Vec::new(),
             total_tool_count: 1,
@@ -564,6 +576,7 @@ mod tests {
                 "pioneer_cli_runtime_instructions",
                 "tasks_policy",
                 "subagents_policy",
+                "workflows_policy",
                 "threads_policy",
                 "memory_recall",
                 "html_policy",
@@ -621,6 +634,7 @@ mod tests {
             input.selected_capabilities = Some(CliRuntimeSelectedCapabilitiesInput {
                 native_computer_use_tools: Vec::new(),
                 native_html_tools: Vec::new(),
+                native_workflow_tools: Vec::new(),
                 native_task_tools: vec!["task_get".to_owned(), "task_wait".to_owned()],
                 native_threads_tools: Vec::new(),
                 total_tool_count: 2,
@@ -676,17 +690,26 @@ mod tests {
                 skill_names: vec!["mail-helper".to_owned(), "calendar-helper".to_owned()],
             });
             input.selected_capabilities = Some(CliRuntimeSelectedCapabilitiesInput {
+                native_workflow_tools: vec!["workflow_get".to_owned()],
                 native_task_tools: vec!["task_get".to_owned()],
                 native_threads_tools: vec!["threads_list".to_owned()],
                 native_computer_use_tools: vec!["cua_click".to_owned()],
                 native_html_tools: vec!["html_render".to_owned()],
-                total_tool_count: 4,
+                total_tool_count: 5,
                 explicit_servers: vec![],
                 explicit_tool_names: vec![],
-                implicit_policy_tool_count: 4,
+                implicit_policy_tool_count: 5,
             });
             let first = compile_cli_runtime_delivery_plan(&root, input.clone()).unwrap();
             assert!(first.turn_context.text.contains("cua_click"));
+            assert!(first.turn_context.text.contains("workflow_get"));
+            assert!(
+                first
+                    .provider_instructions
+                    .text
+                    .contains("pioneer-system-workflows")
+            );
+            assert!(!first.provider_instructions.text.contains("workflow_get"));
             input.cwd = Some("/other".to_owned());
             input.turn_id = "turn_2".to_owned();
             input.thread_id = "execution_2".to_owned();
@@ -699,6 +722,7 @@ mod tests {
             );
             let second = compile_cli_runtime_delivery_plan(&root, input).unwrap();
             assert_eq!(first.provider_instructions, second.provider_instructions);
+            assert!(!second.turn_context.text.contains("workflow_get"));
             assert!(
                 second
                     .provider_instructions
@@ -736,6 +760,7 @@ mod tests {
                     "pioneer_cli_runtime_instructions",
                     "tasks_policy",
                     "subagents_policy",
+                    "workflows_policy",
                     "threads_policy",
                     "html_policy",
                 ]
@@ -786,6 +811,7 @@ mod tests {
         let mut input = base_input();
         input.selected_skills = None;
         input.selected_capabilities = Some(CliRuntimeSelectedCapabilitiesInput {
+            native_workflow_tools: Vec::new(),
             native_task_tools: Vec::new(),
             native_computer_use_tools: Vec::new(),
             native_html_tools: vec!["html_preview".to_owned(), "html_render".to_owned()],
@@ -857,6 +883,7 @@ mod tests {
                 "pioneer_cli_runtime_instructions",
                 "tasks_policy",
                 "subagents_policy",
+                "workflows_policy",
                 "threads_policy",
                 "html_policy",
                 "pioneer_cli_runtime_context",
@@ -873,6 +900,7 @@ mod tests {
         input.selected_capabilities = Some(CliRuntimeSelectedCapabilitiesInput {
             native_computer_use_tools: Vec::new(),
             native_html_tools: Vec::new(),
+            native_workflow_tools: Vec::new(),
             native_task_tools: Vec::new(),
             native_threads_tools: Vec::new(),
             total_tool_count: 1,

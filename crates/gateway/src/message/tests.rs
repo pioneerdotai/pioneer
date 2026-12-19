@@ -2907,7 +2907,7 @@ async fn setup_cli_runtime_skill_preflight_harness_with_workspace(
     {
         if matches!(
             entry.slug.as_str(),
-            "tasks" | "subagents" | "html" | "threads"
+            "tasks" | "subagents" | "html" | "threads" | "workflows" | "secrets"
         ) {
             let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../resources/skills/pioneer")
@@ -3274,6 +3274,9 @@ async fn capability_persistence_order_impl() {
                 } + crate::turn_mcp::native_tools::NativeToolFamily::Tasks
                     .definitions()
                     .len()
+                    + crate::turn_mcp::native_tools::NativeToolFamily::Workflows
+                        .definitions()
+                        .len()
                     + crate::turn_mcp::native_tools::NativeToolFamily::Threads
                         .definitions()
                         .len();
@@ -3289,6 +3292,8 @@ async fn capability_persistence_order_impl() {
                     && accepted.is_empty()
                     && rejected.is_empty()
                     && mcp_bindings.len() == expected_mcp_bindings
+                    && ["workflow_run_wait", "workflow_start_options", "workflow_identity_models_list"]
+                        .iter().all(|name| mcp_bindings.iter().any(|binding| binding.raw_tool_name == *name))
                     && mcp_bindings.iter().all(|binding| crate::turn_mcp::native_tools::NativeToolFamily::from_server_id(&binding.server_installation_id).is_some())
                     && mcp_bindings.iter().any(|binding| binding.raw_tool_name == "task_wait")
                     && thread_actions.iter().all(|name| mcp_bindings.iter().any(|binding| binding.raw_tool_name == *name))
@@ -3303,10 +3308,11 @@ async fn capability_persistence_order_impl() {
                     turn_id: committed_turn_id,
                     bindings,
                     ..
-                } if committed_turn_id == turn_id && bindings.len() == 6
-                    && bindings.iter().filter(|binding| binding.source_kind == "system").count() == 4
+                } if committed_turn_id == turn_id && bindings.len() == 8
+                    && bindings.iter().filter(|binding| binding.source_kind == "system").count() == 6
                     && bindings.iter().any(|binding| binding.source_kind == "system" && binding.skill_slug == "html")
                     && bindings.iter().any(|binding| binding.source_kind == "system" && binding.skill_slug == "threads")
+                    && bindings.iter().any(|binding| binding.source_kind == "system" && binding.skill_slug == "workflows" && binding.resolved_reason == "implicit")
             ));
             if matches!(
                 runtime_kind,
@@ -3334,6 +3340,8 @@ async fn capability_persistence_order_impl() {
                     "pioneer-system-subagents",
                     "pioneer-system-html",
                     "pioneer-system-threads",
+                    "pioneer-system-workflows",
+                    "pioneer-system-secrets",
                 ] {
                     assert!(required.contains(name));
                 }
@@ -3382,6 +3390,8 @@ async fn capability_persistence_order_impl() {
                                         | "pioneer-system-subagents"
                                         | "pioneer-system-html"
                                         | "pioneer-system-threads"
+                                        | "pioneer-system-workflows"
+                                        | "pioneer-system-secrets"
                                 )
                             )
                     })
@@ -3558,7 +3568,7 @@ async fn gateway_cli_skill_full_turn_first_noop_update_and_zero_skill_matrix_imp
             let first_receipt_bytes = first_receipt_snapshot.unwrap();
             let first_receipt =
                 pioneer_skills::read_external_runtime_receipt(&receipt_path).unwrap();
-            assert_eq!(first_receipt.entries.len(), 5);
+            assert_eq!(first_receipt.entries.len(), 7);
             assert_eq!(first_receipt.entries[0].skill_id, lifecycle_id);
             assert_eq!(first_receipt.entries[0].owner.as_deref(), Some("tests"));
             assert_eq!(first_receipt.entries[0].slug, "lifecycle");
@@ -3656,8 +3666,15 @@ async fn gateway_cli_skill_full_turn_first_noop_update_and_zero_skill_matrix_imp
                 .find_turn_skill_bindings(&zero_turn)
                 .await
                 .expect("must read zero-skill CLI runtime turn bindings");
-            assert_eq!(zero_bindings.len(), 4);
-            for slug in ["tasks", "subagents", "html", "threads"] {
+            assert_eq!(zero_bindings.len(), 6);
+            for slug in [
+                "tasks",
+                "subagents",
+                "html",
+                "threads",
+                "workflows",
+                "secrets",
+            ] {
                 assert!(
                     zero_bindings
                         .iter()
@@ -3679,8 +3696,8 @@ async fn gateway_cli_skill_full_turn_first_noop_update_and_zero_skill_matrix_imp
 }
 
 #[test]
-fn cli_html_skill_resolves_without_task_tools_or_explicit_attachments() {
-    run_standard_stack_message_test("HTML-only CLI skill resolution", async {
+fn cli_domain_guides_resolve_without_task_tools_or_explicit_attachments() {
+    run_standard_stack_message_test("isolated CLI skill resolution", async {
         pioneer_postgres_test::with_database(async |fixture| {
             let harness = setup_postgres_cli_runtime_skill_preflight_harness(
                 fixture,
@@ -3688,26 +3705,26 @@ fn cli_html_skill_resolves_without_task_tools_or_explicit_attachments() {
                 false,
             )
             .await;
-            let resolved = harness
-                .processor
-                .resolve_cli_runtime_skill_attachments(
-                    &harness.workspace_id,
-                    &[],
-                    &pioneer_agent::AgentMcpAvailability::default(),
-                    false,
-                    false,
-                    true,
-                )
-                .await
-                .expect("HTML tools alone must require the bundled HTML skill");
-            assert_eq!(resolved.len(), 1);
-            let identity = &resolved[0].definition.identity;
-            assert_eq!(
-                identity.source_kind,
-                pioneer_skills::SkillSourceKind::System
-            );
-            assert_eq!(identity.owner.as_deref(), Some("pioneer"));
-            assert_eq!(identity.slug, "html");
+            for slug in ["html", "workflows"] {
+                let resolved = harness
+                    .processor
+                    .resolve_cli_runtime_skill_attachments(
+                        &harness.workspace_id,
+                        &[],
+                        &pioneer_agent::AgentMcpAvailability::default(),
+                        &[slug],
+                    )
+                    .await
+                    .expect("the matching guide must resolve independently");
+                assert_eq!(resolved.len(), 1);
+                let identity = &resolved[0].definition.identity;
+                assert_eq!(
+                    identity.source_kind,
+                    pioneer_skills::SkillSourceKind::System
+                );
+                assert_eq!(identity.owner.as_deref(), Some("pioneer"));
+                assert_eq!(identity.slug, slug);
+            }
             Ok(())
         })
         .await
@@ -4758,6 +4775,7 @@ impl Provider for CancellationBarrierProvider {
             streaming: false,
             vision: false,
             tool_calling: true,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -4898,6 +4916,7 @@ impl Provider for DelayedProvider {
             streaming: false,
             vision: false,
             tool_calling: false,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -4967,6 +4986,7 @@ impl Provider for RevisionProvider {
             streaming: false,
             vision: false,
             tool_calling: false,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -5043,6 +5063,7 @@ impl Provider for RevisionHangingProvider {
             streaming: false,
             vision: false,
             tool_calling: false,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -5136,6 +5157,7 @@ impl Provider for CountingDelayedProvider {
             streaming: false,
             vision: false,
             tool_calling: false,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -5342,6 +5364,7 @@ impl Provider for CaptureSummaryProvider {
             streaming: false,
             vision: self.native_attachments,
             tool_calling: false,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types,
@@ -5495,6 +5518,7 @@ impl Provider for MainCaptureProvider {
             streaming: false,
             vision: false,
             tool_calling: true,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -5542,6 +5566,7 @@ impl Provider for PromptParityCaptureProvider {
             streaming: false,
             vision: false,
             tool_calling: true,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -5628,6 +5653,7 @@ impl Provider for HangingChildProvider {
             streaming: false,
             vision: false,
             tool_calling: true,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -5670,6 +5696,7 @@ impl Provider for ConcurrentComposerHistoryProvider {
             streaming: false,
             vision: false,
             tool_calling: true,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -5735,6 +5762,7 @@ impl Provider for FlakyTitleProvider {
             streaming: false,
             vision: false,
             tool_calling: false,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -5798,6 +5826,7 @@ impl Provider for GuardAwareProvider {
             streaming: false,
             vision: false,
             tool_calling: true,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -5947,6 +5976,7 @@ impl Provider for CreateThenHangProvider {
             streaming: false,
             vision: false,
             tool_calling: true,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -6988,6 +7018,7 @@ impl Provider for VerticalUnfinishedSiblingProvider {
             streaming: false,
             vision: false,
             tool_calling: true,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -7039,6 +7070,7 @@ impl Provider for VerticalCollaborativeSourceProvider {
             streaming: false,
             vision: false,
             tool_calling: true,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -7144,6 +7176,7 @@ impl Provider for VerticalReadSkillProvider {
             streaming: false,
             vision: false,
             tool_calling: true,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -7231,6 +7264,7 @@ impl Provider for MemoryAgentE2eProvider {
             streaming: false,
             vision: false,
             tool_calling: false,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -7872,6 +7906,7 @@ impl Provider for SequencedToolProvider {
             streaming: false,
             vision: false,
             tool_calling: true,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -7969,6 +8004,7 @@ impl Provider for DirectAgentSandboxProvider {
             streaming: false,
             vision: false,
             tool_calling: true,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::fallback_for_all_file_types(),
@@ -8114,12 +8150,13 @@ fn test_gateway_secrets_with_store() -> (Arc<GatewaySecrets>, Arc<MemorySecretSt
     )
 }
 
-struct FailOneBaseUrlWrite {
+struct FailOneSecretWrite {
     inner: Arc<MemorySecretStore>,
-    fail_next_base_url: std::sync::atomic::AtomicBool,
+    kind: SecretKind,
+    fail_next: std::sync::atomic::AtomicBool,
 }
 
-impl SecretStore for FailOneBaseUrlWrite {
+impl SecretStore for FailOneSecretWrite {
     fn get_string(&self, id: &SecretId) -> pioneer_keystore::Result<Option<String>> {
         self.inner.get_string(id)
     }
@@ -8129,11 +8166,9 @@ impl SecretStore for FailOneBaseUrlWrite {
         value: &str,
         meta: pioneer_keystore::SecretMeta,
     ) -> pioneer_keystore::Result<()> {
-        if meta.kind == SecretKind::ProviderBaseUrl
-            && self.fail_next_base_url.swap(false, Ordering::SeqCst)
-        {
+        if meta.kind == self.kind && self.fail_next.swap(false, Ordering::SeqCst) {
             return Err(pioneer_keystore::KeystoreError::WriteFailed(
-                "synthetic base URL write failure".into(),
+                "synthetic secret write failure".into(),
             ));
         }
         self.inner.put_string(id, value, meta)
@@ -8906,9 +8941,10 @@ async fn provider_configure_rejects_invalid_or_unsupported_base_url_before_any_w
 async fn partial_base_url_write_failure_reconciles_only_its_workspace_authority() {
     let (mut processor, _, mut rx, connection_id, _, workspace_id, _) =
         setup_provider_api_key_processor("partial_base_url_failure").await;
-    let store = Arc::new(FailOneBaseUrlWrite {
+    let store = Arc::new(FailOneSecretWrite {
+        kind: SecretKind::ProviderBaseUrl,
         inner: Arc::new(MemorySecretStore::new()),
-        fail_next_base_url: std::sync::atomic::AtomicBool::new(false),
+        fail_next: std::sync::atomic::AtomicBool::new(false),
     });
     let secrets = Arc::new(GatewaySecrets::new(store.clone()));
     secrets
@@ -8941,7 +8977,7 @@ async fn partial_base_url_write_failure_reconciles_only_its_workspace_authority(
         .provider_registry
         .get_or_create_for_workspace("workspace-b", "openai")
         .unwrap();
-    store.fail_next_base_url.store(true, Ordering::SeqCst);
+    store.fail_next.store(true, Ordering::SeqCst);
     let context = registered_request_context(&processor, connection_id, "provider/test").await;
     let id = pioneer_protocol::RequestId::new(generate_test_request_id("provider", "partialwrite"))
         .unwrap();
@@ -9865,7 +9901,7 @@ async fn create_task_for_test(
         let secret_ref = pioneer_protocol::generate_id(21);
         processor
             .gateway_secrets
-            .ensure_task_webhook_secret(&secret_ref)?;
+            .ensure_webhook_secret(&secret_ref)?;
         context.webhook_secret_ref = Some(secret_ref);
     }
     let principal = authenticated_test_superuser();
@@ -31443,8 +31479,8 @@ fn composer_cli_skill_pack_matches_individual_members_and_preserves_presentation
                         .list_turn_skill_bindings(&lineage.child_turn_id)
                         .await
                         .unwrap();
-                    assert_eq!(bindings.len(), skill_ids.len() + 4);
-                    for slug in ["tasks", "subagents", "html", "threads"] {
+                    assert_eq!(bindings.len(), skill_ids.len() + 6);
+                    for slug in ["tasks", "subagents", "html", "threads", "workflows", "secrets"] {
                         assert!(bindings.iter().any(|binding| {
                             binding.source_kind == "system"
                                 && binding.skill_owner.as_deref() == Some("pioneer")
@@ -39346,7 +39382,9 @@ async fn cli_task_bootstrap_honors_empty_parent_context_policy_impl() {
             "pioneer-system-tasks",
             "pioneer-system-subagents",
             "pioneer-system-html",
-            "pioneer-system-threads"
+            "pioneer-system-threads",
+            "pioneer-system-workflows",
+            "pioneer-system-secrets"
         ]
     );
     let adapter_messages = adapter_input
@@ -51995,6 +52033,14 @@ async fn concurrent_message_turn_starts_commit_once_and_keep_stable_timeline_ord
         let _ = recv_response_by_id(&mut rx, "e6concurrentthread001").await;
         let _ = recv_notification_by_method(&mut rx, events::THREAD_STARTED).await;
 
+        let initial = processor
+            .thread_manager
+            .loaded_turn_start_scope(THREAD_ID)
+            .await
+            .expect("thread/start should load the draft");
+        assert!(initial.was_runtime_draft);
+        assert_eq!(initial.workspace_id, workspace_id);
+
         let requests: [String; 4] = std::array::from_fn(|index| {
             json!({
                 "jsonrpc": "2.0",
@@ -52066,6 +52112,14 @@ async fn concurrent_message_turn_starts_commit_once_and_keep_stable_timeline_ord
             tree_count > TURN_IDS.len(),
             "expected tree hints for the Messages and draft materialization"
         );
+
+        let committed = processor
+            .thread_manager
+            .loaded_turn_start_scope(THREAD_ID)
+            .await
+            .expect("the first Message should promote the draft in place");
+        assert!(!committed.was_runtime_draft);
+        assert_eq!(committed.workspace_id, initial.workspace_id);
 
         let page = request_thread_timeline_page_for_test(
             &processor,
@@ -60929,6 +60983,120 @@ async fn native_permission_request_from_grandchild_is_visible_in_all_ancestor_sc
     })
     .await
     .unwrap();
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn native_secret_form_retries_a_failed_write_without_closing_or_disclosing_values() {
+    let (mut processor, inner, mut rx, connection_id, _, workspace, _) =
+        setup_provider_api_key_processor("secret_form_retry").await;
+    processor.gateway_secrets = Arc::new(GatewaySecrets::new(Arc::new(FailOneSecretWrite {
+        inner,
+        kind: SecretKind::UserSecret,
+        fail_next: std::sync::atomic::AtomicBool::new(true),
+    })));
+    processor
+        .session_manager
+        .set_connection_workspace(connection_id, Some(workspace.clone()))
+        .await;
+    let thread = "thread_secret_form";
+    let turn = "turn_secret_form";
+    let id = "secret-form-retry";
+    materialize_artifact_api_thread(processor.crud_store.as_ref(), &workspace, thread, turn).await;
+    persist_test_execution_authorization_context(
+        &processor,
+        connection_id,
+        &workspace,
+        thread,
+        turn,
+    )
+    .await;
+    subscribe_test_connection_to_materialized_thread(&processor, connection_id, &workspace, thread)
+        .await;
+    let (respond_to, mut response) = tokio::sync::oneshot::channel();
+    let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel();
+    processor
+        .open_native_form(
+            crate::permissions::GatewayPermissionApprovalRequest {
+                request_id: id.into(),
+                workspace_id: Some(workspace),
+                thread_id: Some(thread.into()),
+                turn_id: Some(turn.into()),
+                tool_name: "secrets_request".into(),
+                key: pioneer_tools::PermissionRequestKey {
+                    profile_mode: pioneer_protocol::TurnPermissionMode::Supervised,
+                    tool_name: "secrets_request".into(),
+                    action: pioneer_protocol::TurnPermissionActionKind::Internal,
+                    normalized_scope_hash: "secret-form-scope".into(),
+                    turn_id: turn.into(),
+                },
+                reason: pioneer_tools::PermissionDecisionReason::PolicyRequiresApproval,
+                summary: None,
+                details: vec![],
+                respond_to,
+            },
+            vec![
+                serde_json::from_value(
+                    json!({"name":"TOKEN","question":"Which token?","description":"Read issues"}),
+                )
+                .unwrap(),
+            ],
+            Some(receipt_tx),
+        )
+        .await;
+    let opened = recv_notification_by_method(&mut rx, events::TURN_PERMISSION_REQUEST_OPENED).await;
+    let field = &opened.params.as_ref().unwrap()["request"]["secret_fields"][0];
+    assert_eq!(field["question"], "Which token?");
+    assert_eq!(field["description"], "Read issues");
+    let submit = |rpc_id: &str| {
+        json!({
+        "jsonrpc":"2.0", "id":rpc_id,
+        "method":pioneer_protocol::constants::methods::TURN_PERMISSION_REQUEST_RESPOND,
+        "params":{"request_id":id, "resolution":"allow_once", "secret_values":{"TOKEN":"test-private-input"}}
+    }).to_string()
+    };
+    let first = "secretformfirst000001";
+    message_future(processor.process_request_for_connection(connection_id, &submit(first))).await;
+    let err = recv_error_by_id(&mut rx, first).await;
+    assert!(!format!("{err:?}").contains("test-private-input"));
+    let record = processor
+        .crud_store
+        .get_cli_runtime_pending_request(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record.status,
+        pioneer_crud::CliRuntimePendingRequestStatus::Pending
+    );
+    assert!(record.response_json.is_none());
+    assert!(matches!(
+        response.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+
+    let retry = "secretformretry000001";
+    message_future(processor.process_request_for_connection(connection_id, &submit(retry))).await;
+    let (_, resolved) = recv_response_and_notification_by_id_method(
+        &mut rx,
+        retry,
+        events::TURN_PERMISSION_REQUEST_RESOLVED,
+    )
+    .await;
+    assert!(
+        !resolved
+            .params
+            .unwrap()
+            .to_string()
+            .contains("test-private-input")
+    );
+    assert_eq!(
+        response.await.unwrap(),
+        pioneer_tools::PermissionApprovalResolution::AllowOnce
+    );
+    assert_eq!(
+        receipt_rx.await.unwrap(),
+        vec![json!({"name":"TOKEN","status":"saved"})]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -96560,7 +96728,7 @@ async fn task_webhook_url_uses_actual_bind_and_rejects_persisted_disconnected_re
         .with_runtime_home_for_tests(directory.path().to_path_buf())
         .with_remote_access_supervisor(supervisor);
     processor.set_gateway_listen_addr("[::1]:41234".parse().unwrap());
-    let (base, scope) = processor.task_webhook_base_url().await.unwrap();
+    let (base, scope) = processor.webhook_base_url().await.unwrap();
     assert_eq!(base.as_str(), "http://[::1]:41234/");
     assert_eq!(scope, "loopback");
     processor

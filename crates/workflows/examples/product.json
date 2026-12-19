@@ -1,0 +1,133 @@
+{
+  "id": "evaluate-product-idea",
+  "description": "Compare three product proposals and independently assess the value and feasibility of the selected option",
+  "inputSchema": {
+    "type": "object",
+    "properties": {"idea": {"type": "string"}},
+    "required": ["idea"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {"text": {"type": "string"}},
+    "required": ["text"],
+    "additionalProperties": false
+  },
+  "graph": [
+    {
+      "type": "mapping",
+      "id": "prepare",
+      "mapConfig": {
+        "prompt": {
+          "template": "Define the problem, target audience and a measurable success criterion for the user's product idea.\n\n${initData.idea}"
+        }
+      }
+    },
+    {"type": "agent", "id": "analysis", "agentId": "analyst"},
+    {
+      "type": "mapping",
+      "id": "propose",
+      "mapConfig": {
+        "prompt": {
+          "template": "Propose one solution. Use the field in your step's output schema to choose your focus. For market, start with the business model. For implementation, describe the technical approach. For experience, walk through the user journey. Explain the benefit and the main risk.\n\nProduct brief\n${stepResults.analysis.text}"
+        }
+      }
+    },
+    {
+      "type": "parallel",
+      "id": "options",
+      "steps": [
+        {
+          "type": "agent",
+          "id": "business",
+          "agentId": "analyst",
+          "outputSchema": {
+            "type": "object",
+            "properties": {"market": {"type": "string"}},
+            "required": ["market"],
+            "additionalProperties": false
+          }
+        },
+        {
+          "type": "agent",
+          "id": "technical",
+          "agentId": "developer",
+          "outputSchema": {
+            "type": "object",
+            "properties": {"implementation": {"type": "string"}},
+            "required": ["implementation"],
+            "additionalProperties": false
+          }
+        },
+        {
+          "type": "agent",
+          "id": "ux",
+          "agentId": "reviewer",
+          "outputSchema": {
+            "type": "object",
+            "properties": {"experience": {"type": "string"}},
+            "required": ["experience"],
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "type": "mapping",
+      "id": "compare",
+      "mapConfig": {
+        "prompt": {
+          "template": "Choose one proposal and explain how it meets the success criterion.\n\nProduct brief\n${stepResults.analysis.text}\n\nBusiness proposal\n${stepResults.business.market}\n\nTechnical proposal\n${stepResults.technical.implementation}\n\nUX proposal\n${stepResults.ux.experience}"
+        }
+      }
+    },
+    {"type": "agent", "id": "choice", "agentId": "analyst"},
+    {
+      "type": "mapping",
+      "id": "verify",
+      "mapConfig": {
+        "prompt": {
+          "template": "Review the selected proposal. If your step's output schema requires value, assess the benefit to users. If it requires feasibility, assess whether the team can build it. Support your assessment with one verifiable claim.\n\nSelected proposal\n${stepResults.choice.text}"
+        }
+      }
+    },
+    {
+      "type": "parallel",
+      "id": "checks",
+      "steps": [
+        {
+          "type": "agent",
+          "id": "demand",
+          "agentId": "reviewer",
+          "outputSchema": {
+            "type": "object",
+            "properties": {"value": {"type": "string"}},
+            "required": ["value"],
+            "additionalProperties": false
+          }
+        },
+        {
+          "type": "agent",
+          "id": "delivery",
+          "agentId": "developer",
+          "outputSchema": {
+            "type": "object",
+            "properties": {"feasibility": {"type": "string"}},
+            "required": ["feasibility"],
+            "additionalProperties": false
+          }
+        }
+      ]
+    },
+    {
+      "type": "mapping",
+      "id": "summarize",
+      "mapConfig": {
+        "prompt": {
+          "template": "Give a recommendation and suggest a next step.\n\nSelected proposal\n${stepResults.choice.text}\n\nUser value\n${stepResults.demand.value}\n\nFeasibility\n${stepResults.delivery.feasibility}"
+        }
+      }
+    },
+    {"type": "agent", "id": "report", "agentId": "analyst"}
+  ]
+}

@@ -424,6 +424,10 @@ microphone_no_input_stream = "デフォルトのマイクは入力ストリー�
 microphone_capture_failed = "マイクのキャプチャに失敗しました: %{error}"
 
 
+[settings.decision.model]
+label = "判定モデル"
+description = "ワークフローの分類に使うモデルです。未設定の場合は実行元エージェントのモデルを使います。"
+
 [settings.compaction.model]
 description = "会話履歴を自動的に要約するモデル。"
 label = "圧縮モデル"

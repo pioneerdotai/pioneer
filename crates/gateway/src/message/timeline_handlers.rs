@@ -2434,7 +2434,7 @@ impl MessageProcessor {
             source_updated_at_unix_micros: row.updated_at.timestamp_micros(),
             item_type: item.item_type(),
             status: item
-                .context_compaction_status()
+                .system_event_lifecycle_status()
                 .unwrap_or_else(|| parse_turn_work_item_status(row.status.as_str())),
             started_at_unix_ms: row.started_at.map(|value| value.timestamp_millis()),
             completed_at_unix_ms: row.completed_at.map(|value| value.timestamp_millis()),

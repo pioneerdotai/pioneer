@@ -114,6 +114,41 @@ pub(crate) fn prepare_responses_request(
     let catalog = crate::catalog::model_catalog().ok();
     prepare_request_for_api(provider, request, catalog.as_deref(), true)
 }
+
+/// The same protocol and model constraints govern optional single-call
+/// preferences and explicit limits imposed by a caller.
+pub(crate) fn supports_parallel_control(
+    provider: &str,
+    model: &str,
+    catalog: Option<&crate::catalog::ModelCatalog>,
+    responses: bool,
+) -> bool {
+    let provider = policy_id(provider);
+    if !responses && provider == "anthropic" {
+        return true;
+    }
+    let entry = catalog.and_then(|c| c.model(provider, model));
+    let metadata_control = entry
+        .and_then(|m| m.metadata.get("compat"))
+        .and_then(|c| c.get("supportsParallelToolCalls"))
+        .and_then(serde_json::Value::as_bool);
+    let verified_chat_control =
+        entry.is_some_and(|m| m.api == "openai-completions" && metadata_control == Some(true));
+    ((responses || native_parallel_control(provider)) && metadata_control != Some(false))
+        || verified_chat_control
+            && !matches!(
+                provider,
+                "cohere"
+                    | "ollama"
+                    | "gemini"
+                    | "bedrock"
+                    | "glm"
+                    | "zai"
+                    | "glm-coding"
+                    | "zai-coding"
+            )
+}
+
 fn prepare_request_for_api(
     provider: &str,
     mut request: ChatRequest,
@@ -270,32 +305,11 @@ fn prepare_request_for_api(
             "provider `bedrock`: named tool choice requires a verified Claude 3 or Nova model identity"
         );
     }
-    if (responses || provider != "anthropic")
-        && (!disabled
-            || matches!(provider, "openai" | "azure-openai")
-                && request.parallel_tool_calls == Some(true))
+    if !disabled
+        || matches!(provider, "openai" | "azure-openai")
+            && request.parallel_tool_calls == Some(true)
     {
-        let metadata_control = catalog
-            .and_then(|c| c.model(provider, &request.model))
-            .and_then(|m| m.metadata.get("compat").cloned())
-            .and_then(|c| c.get("supportsParallelToolCalls").and_then(|v| v.as_bool()));
-        let verified_chat_control = catalog
-            .and_then(|c| c.model(provider, &request.model))
-            .is_some_and(|m| m.api == "openai-completions" && metadata_control == Some(true));
-        let native = ((responses || native_parallel_control(provider))
-            && metadata_control != Some(false))
-            || verified_chat_control
-                && !matches!(
-                    provider,
-                    "cohere"
-                        | "ollama"
-                        | "gemini"
-                        | "bedrock"
-                        | "glm"
-                        | "zai"
-                        | "glm-coding"
-                        | "zai-coding"
-                );
+        let native = supports_parallel_control(provider, &request.model, catalog, responses);
         if request.parallel_tool_calls == Some(false) && !native {
             bail!(
                 "provider `{provider}`: parallel=false cannot be enforced by this API/model profile"

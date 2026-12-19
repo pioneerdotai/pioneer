@@ -267,6 +267,9 @@ pub trait ToolDeliveryReceipt: Send + Sync {
 }
 
 pub trait ToolOutput: Send + Sync {
+    fn program_result(&self) -> Option<JsonValue> {
+        None
+    }
     fn success(&self) -> bool;
     fn raw_text(&self) -> String;
     fn raw_json(&self) -> JsonValue;
@@ -308,6 +311,8 @@ pub trait ToolOutput: Send + Sync {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionToolOutput {
+    #[serde(skip)]
+    program: Option<JsonValue>,
     pub text: String,
     pub success: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,11 +320,16 @@ pub struct FunctionToolOutput {
 }
 
 impl FunctionToolOutput {
+    pub fn with_program_result(mut self, data: JsonValue) -> Self {
+        self.program = Some(data);
+        self
+    }
     pub fn new(text: impl Into<String>, success: bool) -> Self {
         Self {
             text: text.into(),
             success,
             payload: None,
+            program: None,
         }
     }
 
@@ -328,11 +338,15 @@ impl FunctionToolOutput {
             text: text.into(),
             success,
             payload: Some(payload),
+            program: None,
         }
     }
 }
 
 impl ToolOutput for FunctionToolOutput {
+    fn program_result(&self) -> Option<JsonValue> {
+        self.program.clone()
+    }
     fn success(&self) -> bool {
         self.success
     }

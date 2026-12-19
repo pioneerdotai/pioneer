@@ -3,7 +3,7 @@ name: subagents
 slug: subagents
 owner: pioneer
 description: "Use this skill when Pioneer should delegate current-turn work to attached task-backed subagents, coordinate parallel child agents, wait for child results, review/revise/accept/cancel/detach attached work, synthesize accepted child results into the parent answer, or review a worker candidate from a task event."
-version: "0.3.0"
+version: "0.3.1"
 user-invocable: true
 disable-model-invocation: false
 implicit-invocation: required
@@ -13,6 +13,8 @@ catalog-hide: true
 # Pioneer Attached Subagents
 
 Attached subagents are task-backed child agents created to help with the current user turn. They do focused work in hidden child threads, but the parent agent owns the user-facing outcome.
+
+Choose an attached subagent for an independent contribution the parent will use in this answer, such as a second opinion on a patch. Several parallel opinions can remain attached. Use `system:pioneer/tasks` for a standalone job that runs later, recurs or delivers independently. Use `system:pioneer/workflows` when the user needs a saved procedure with explicit step inputs, outputs and run history. The workflow engine dispatches its own agents. Do not launch duplicate children or wait on those steps with `task_wait`.
 
 A child result is evidence, not the final user answer, until the parent reviews it, accepts it, integrates it, or deliberately rejects/routes it elsewhere.
 
@@ -27,8 +29,6 @@ Use this skill for worker candidate review and immediate delegation. Delegate wh
 - focused review;
 - independent file/system/hypothesis inspection;
 - work that should block the parent answer until reviewed.
-
-Use `system:pioneer/tasks` to configure durable monitors and other scheduled or background work.
 
 ## Communication Boundary
 
@@ -72,7 +72,7 @@ For scheduled task delivery, cron, recurring runs, task updates, or delivery tro
 
 When Pioneer provides these operations through its CLI MCP facade, use the callable names in the current CLI tool catalog. The turn instructions bind the canonical task names to those callables. The catalog is fixed for that turn; use only the operations it contains. No `request_tools` call is needed in this environment.
 
-In CLI runtimes, `system:pioneer/tasks` means the exported `pioneer-system-tasks` skill and `system:pioneer/subagents` means the exported `pioneer-system-subagents` skill. Load them using the runtime's skill mechanism or read their exported `SKILL.md` files. Resolve `references/` relative to the loaded skill directory. Other system skill references do not imply that a CLI export or tool is available. Use artifact tools only when the current catalog provides them.
+In CLI and ACP runtimes, `system:pioneer/tasks`, `system:pioneer/subagents` and `system:pioneer/workflows` refer to `pioneer-system-tasks`, `pioneer-system-subagents` and `pioneer-system-workflows` respectively. Load the guide for the chosen operation through the runtime's skill mechanism or read its exported `SKILL.md`. Resolve `references/` relative to the loaded skill directory. Other system skill references do not imply that a CLI export or tool is available. Use artifact tools only when the current catalog provides them.
 
 ## Tool Visibility
 
@@ -234,3 +234,5 @@ an explicit permitted policy wins. Results, errors and blocked/exhausted outcome
 follow that same policy. None keeps results/history available without delivery.
 Scheduled work retains its existing delivery defaults and requires self-contained
 instructions and available Skills/MCP; capability inheritance is not promised.
+
+When delegating, pass only the necessary secret names. The receiving agent must check its own access using the Secrets guide.

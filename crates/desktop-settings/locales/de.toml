@@ -424,6 +424,10 @@ microphone_no_input_stream = "Standardmikrofon kann keinen Eingabestream bereits
 microphone_capture_failed = "Mikrofonaufnahme fehlgeschlagen: %{error}"
 
 
+[settings.decision.model]
+label = "Entscheidungsmodell"
+description = "Modell für Workflow-Klassifikatoren. Ohne Auswahl wird das Modell des auslösenden Agenten verwendet."
+
 [settings.compaction.model]
 description = "Modell für die automatische Zusammenfassung des Chatverlaufs."
 label = "Modell zur Kontextkomprimierung"

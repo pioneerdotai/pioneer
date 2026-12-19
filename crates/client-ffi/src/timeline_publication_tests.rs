@@ -141,6 +141,7 @@ fn install(core: &ClientCore, message: &str) {
         pioneer_client::cli_runtime::approvals::PendingRequestsReduction::Opened(
             pioneer_client::cli_runtime::approvals::PendingRequest::from_native_permission_request(
                 TurnPermissionApprovalRequest {
+                    secret_fields: vec![],
                     request_id: "approval".into(),
                     workspace_id: "ws".into(),
                     thread_id: "a".into(),

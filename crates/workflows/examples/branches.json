@@ -1,0 +1,47 @@
+{
+  "id": "review-backlog",
+  "description": "Review the backlog and independently assess the first issue",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "issues": {
+        "type": "array", "minItems": 1,
+        "items": {
+          "type": "object",
+          "properties": { "title": { "type": "string" }, "label": { "type": ["string", "null"] } },
+          "required": ["title"]
+        }
+      }
+    },
+    "required": ["issues"]
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": { "risk": { "type": ["string", "null"] }, "summary": { "type": "string" } },
+    "required": ["risk", "summary"]
+  },
+  "graph": [
+    {
+      "type": "parallel", "id": "review",
+      "steps": [
+        {
+          "type": "agent", "id": "risk", "agentId": "Identify the main risk or return null",
+          "inputMapping": {
+            "type": "mapping", "id": "first issue",
+            "source": { "inputData": true, "path": ["issues", 0] }
+          },
+          "inputSchema": { "type": "object", "required": ["title"] },
+          "outputSchema": { "type": ["string", "null"] }
+        },
+        { "type": "agent", "id": "overview", "agentId": "Summarize the full backlog" }
+      ]
+    },
+    {
+      "type": "mapping", "id": "report",
+      "mapConfig": {
+        "risk": { "step": "risk", "path": "" },
+        "summary": { "step": "overview", "path": "text" }
+      }
+    }
+  ]
+}

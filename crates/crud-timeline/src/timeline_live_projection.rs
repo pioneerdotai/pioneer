@@ -619,9 +619,7 @@ async fn project_turn_item_row<C: ConnectionTrait>(
             .await?;
         }
         ProjectionPlacement::TopLevelAssistantMessage => {
-            let source_order =
-                resolve_item_order(db, turn_model.id.as_str(), item_model, event).await?;
-            let order_key = work_item_order_key(item_model, Some(&source_order));
+            let order_key = resolve_item_order_key(db, item_model, event.sequence).await?;
             timeline_repository::delete_turn_work_item_projection_for_item(
                 db,
                 turn_model.id.as_str(),
@@ -707,9 +705,7 @@ async fn project_turn_item_row<C: ConnectionTrait>(
             .await?;
         }
         ProjectionPlacement::TurnWork | ProjectionPlacement::Hidden => {
-            let source_order =
-                resolve_item_order(db, turn_model.id.as_str(), item_model, event).await?;
-            let order_key = work_item_order_key(item_model, Some(&source_order));
+            let order_key = resolve_item_order_key(db, item_model, event.sequence).await?;
             let timing = resolve_turn_work_item_timing(
                 db,
                 turn_model.id.as_str(),
@@ -776,14 +772,7 @@ async fn project_snapshot_turn_item_row<C: ConnectionTrait>(
                 .await?;
         }
         ProjectionPlacement::TopLevelAssistantMessage => {
-            let source_order = resolve_snapshot_item_order(
-                db,
-                turn_model.id.as_str(),
-                item_model,
-                source_sequence,
-            )
-            .await?;
-            let order_key = work_item_order_key(item_model, Some(&source_order));
+            let order_key = resolve_item_order_key(db, item_model, source_sequence).await?;
             timeline_repository::delete_turn_work_item_projection_for_item(
                 db,
                 turn_model.id.as_str(),
@@ -870,14 +859,7 @@ async fn project_snapshot_turn_item_row<C: ConnectionTrait>(
             .await?;
         }
         ProjectionPlacement::TurnWork | ProjectionPlacement::Hidden => {
-            let source_order = resolve_snapshot_item_order(
-                db,
-                turn_model.id.as_str(),
-                item_model,
-                source_sequence,
-            )
-            .await?;
-            let order_key = work_item_order_key(item_model, Some(&source_order));
+            let order_key = resolve_item_order_key(db, item_model, source_sequence).await?;
             let timing = resolve_turn_work_item_timing(
                 db,
                 turn_model.id.as_str(),
@@ -1075,50 +1057,28 @@ fn detached_task_run_origin_hint(turn_model: &turn_entity::Model) -> bool {
         )
 }
 
-async fn resolve_item_order<C: ConnectionTrait>(
+async fn resolve_item_order_key<C: ConnectionTrait>(
     db: &C,
-    turn_id: &str,
-    item_model: &turn_item_entity::Model,
-    event: &AppendedTurnEvent,
-) -> Result<ItemEventOrder> {
-    let work_item_id = work_item_projection_id(turn_id, item_model.item_id.as_str());
-    if let Some(existing) =
-        timeline_repository::find_turn_work_item_projection(db, work_item_id.as_str()).await?
-        && existing.source_sequence > 0
-    {
-        return Ok(ItemEventOrder {
-            event_id: existing.source_event_id.unwrap_or_else(|| event.id.clone()),
-            sequence: existing.source_sequence,
-        });
-    }
-
-    Ok(ItemEventOrder {
-        event_id: event.id.clone(),
-        sequence: event.sequence,
-    })
-}
-
-async fn resolve_snapshot_item_order<C: ConnectionTrait>(
-    db: &C,
-    turn_id: &str,
-    item_model: &turn_item_entity::Model,
+    item: &turn_item_entity::Model,
     fallback_sequence: i64,
-) -> Result<ItemEventOrder> {
-    let work_item_id = work_item_projection_id(turn_id, item_model.item_id.as_str());
+) -> Result<String> {
+    let work_item_id = work_item_projection_id(&item.turn_id, &item.item_id);
     if let Some(existing) =
-        timeline_repository::find_turn_work_item_projection(db, work_item_id.as_str()).await?
+        timeline_repository::find_turn_work_item_projection(db, &work_item_id).await?
         && existing.source_sequence > 0
     {
-        return Ok(ItemEventOrder {
-            event_id: existing.source_event_id.unwrap_or_default(),
-            sequence: existing.source_sequence,
-        });
+        // The source sequence advances with every update. Reusing it for
+        // ordering would move a card past its neighbours on the second update.
+        return Ok(existing.order_key);
     }
 
-    Ok(ItemEventOrder {
-        event_id: String::new(),
-        sequence: fallback_sequence.max(0),
-    })
+    Ok(work_item_order_key(
+        item,
+        Some(&ItemEventOrder {
+            event_id: String::new(),
+            sequence: fallback_sequence,
+        }),
+    ))
 }
 
 async fn refresh_turn_work_summary<C: ConnectionTrait>(

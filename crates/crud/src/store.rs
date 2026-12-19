@@ -13,3 +13,4 @@ pub(super) mod packages;
 mod self_improvement;
 pub(super) mod tasks;
 pub(super) mod timeline;
+mod workflows;

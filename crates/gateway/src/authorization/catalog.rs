@@ -276,6 +276,24 @@ const INTERNAL_TOOL_RECORDS: &[AuthorizationCatalogRecord] = &[
     ),
     record(
         AuthorizationCatalogSurface::InternalTool,
+        pioneer_tools::WORKFLOW_START_OPTIONS_TOOL,
+        "child_observe",
+        "execution_agent_options",
+        "not_found",
+        "read",
+        true,
+    ),
+    record(
+        AuthorizationCatalogSurface::InternalTool,
+        pioneer_tools::WORKFLOW_IDENTITY_MODELS_LIST_TOOL,
+        "child_observe",
+        "execution_agent_options",
+        "not_found",
+        "read",
+        true,
+    ),
+    record(
+        AuthorizationCatalogSurface::InternalTool,
         "thread_message_send",
         "message_create",
         "execution_approved_message_target",
@@ -483,6 +501,33 @@ const INTERNAL_TOOL_RECORDS: &[AuthorizationCatalogRecord] = &[
     ),
     record(
         AuthorizationCatalogSurface::InternalTool,
+        "artifact_create",
+        "artifact_create_thread|artifact_bind_thread",
+        "thread_artifact",
+        "not_found",
+        "mutation",
+        true,
+    ),
+    record(
+        AuthorizationCatalogSurface::InternalTool,
+        "secrets_list",
+        "agent_request_observe",
+        "user_secret_metadata",
+        "not_found",
+        "read",
+        true,
+    ),
+    record(
+        AuthorizationCatalogSurface::InternalTool,
+        "secrets_request",
+        "agent_request_observe|agent_request_respond",
+        "user_secret_request",
+        "not_found",
+        "mutation",
+        true,
+    ),
+    record(
+        AuthorizationCatalogSurface::InternalTool,
         "artifact_prepare",
         "artifact_create_thread",
         "thread_artifact",
@@ -544,6 +589,34 @@ fn internal_tool_records() -> impl Iterator<Item = AuthorizationCatalogRecord> {
     INTERNAL_TOOL_RECORDS
         .iter()
         .copied()
+        .chain(
+            pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES
+                .iter()
+                .copied()
+                .filter(|name| pioneer_tools::launch_catalog_original(name).is_none())
+                .map(|name| {
+                    let action = crate::task_tools::workflows::action(name);
+                    let audit = match name {
+                        "workflow_create"
+                        | "workflow_update"
+                        | "workflow_schedule_set"
+                        | "workflow_run_cancel"
+                        | "workflow_run_pause"
+                        | "workflow_run_resume" => "mutation",
+                        "workflow_run" | "workflow_run_fork" => "execution",
+                        _ => "read",
+                    };
+                    record(
+                        AuthorizationCatalogSurface::InternalTool,
+                        name,
+                        action.safe_name(),
+                        "root_thread_workflow",
+                        "not_found",
+                        audit,
+                        true,
+                    )
+                }),
+        )
         .chain(pioneer_protocol::CUA_TOOL_NAMES.iter().map(|name| {
             record(
                 AuthorizationCatalogSurface::InternalTool,

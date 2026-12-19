@@ -1,0 +1,40 @@
+{
+  "id": "recheck",
+  "description": "Repeat a simulated check until it passes or three checks have run",
+  "inputSchema": {
+    "type": "object",
+    "properties": { "count": { "type": "integer" }, "passAt": { "type": "integer" } },
+    "required": ["count", "passAt"]
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": { "count": { "type": "integer" }, "passAt": { "type": "integer" }, "ready": { "type": "boolean" } },
+    "required": ["count", "passAt", "ready"]
+  },
+  "graph": [
+    {
+      "type": "loop", "id": "repeat", "loopType": "dountil",
+      "step": {
+        "type": "code", "id": "probe", "language": "node",
+        "inputSchema": {
+          "type": "object",
+          "properties": { "count": { "type": "integer" }, "passAt": { "type": "integer" } },
+          "required": ["count", "passAt"]
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": { "count": { "type": "integer" }, "passAt": { "type": "integer" }, "ready": { "type": "boolean" } },
+          "required": ["count", "passAt", "ready"]
+        },
+        "source": "const { count, passAt } = input_data; return { count: count + 1, passAt, ready: count + 1 >= passAt };"
+      },
+      "predicate": {
+        "op": "or",
+        "args": [
+          { "op": "truthy", "value": { "path": "inputData.ready" } },
+          { "op": "gte", "left": { "path": "inputData.count" }, "right": { "literal": 3 } }
+        ]
+      }
+    }
+  ]
+}

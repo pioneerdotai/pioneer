@@ -10,28 +10,39 @@ pub const MEMORY_DOMAIN_TOOL_NAMES: &[&str] = &[
 pub const TASK_START_OPTIONS_TOOL: &str = "task_start_options";
 pub const TASK_IDENTITY_MODELS_LIST_TOOL: &str = "task_identity_models_list";
 
-const TASK_LAUNCH_CATALOG_ALIASES: [(&str, &str); 2] = [
+pub const WORKFLOW_START_OPTIONS_TOOL: &str = "workflow_start_options";
+pub const WORKFLOW_IDENTITY_MODELS_LIST_TOOL: &str = "workflow_identity_models_list";
+
+// Both domains expose the same two Thread catalog operations.
+const LAUNCH_CATALOG_ALIASES: [(&str, &str, &str); 2] = [
     (
         pioneer_protocol::AgentModelToolName::AgentStartOptions.as_str(),
         TASK_START_OPTIONS_TOOL,
+        WORKFLOW_START_OPTIONS_TOOL,
     ),
     (
         pioneer_protocol::AgentModelToolName::IdentityModelsList.as_str(),
         TASK_IDENTITY_MODELS_LIST_TOOL,
+        WORKFLOW_IDENTITY_MODELS_LIST_TOOL,
     ),
 ];
 
-/// The task names share the original Thread catalog operations.
 pub fn task_launch_catalog_alias(original: &str) -> Option<&'static str> {
-    TASK_LAUNCH_CATALOG_ALIASES
+    LAUNCH_CATALOG_ALIASES
         .iter()
-        .find_map(|&(name, alias)| (name == original).then_some(alias))
+        .find_map(|&(name, task, _)| (name == original).then_some(task))
 }
 
-pub(crate) fn task_launch_catalog_original(alias: &str) -> Option<&'static str> {
-    TASK_LAUNCH_CATALOG_ALIASES
+pub fn workflow_launch_catalog_alias(original: &str) -> Option<&'static str> {
+    LAUNCH_CATALOG_ALIASES
         .iter()
-        .find_map(|&(name, tools_alias)| (tools_alias == alias).then_some(name))
+        .find_map(|&(name, _, workflow)| (name == original).then_some(workflow))
+}
+
+pub fn launch_catalog_original(alias: &str) -> Option<&'static str> {
+    LAUNCH_CATALOG_ALIASES
+        .iter()
+        .find_map(|&(name, task, workflow)| (alias == task || alias == workflow).then_some(name))
 }
 
 pub const TASK_DOMAIN_TOOL_NAMES: &[&str] = &[
@@ -53,8 +64,38 @@ pub const TASK_DOMAIN_TOOL_NAMES: &[&str] = &[
     "task_pause",
     "task_resume",
 ];
-pub const ARTIFACT_DOMAIN_TOOL_NAMES: &[&str] =
-    &["artifact_prepare", "artifact_register", "artifact_read"];
+macro_rules! workflow_commands {
+    ($($command:expr),+ $(,)?) => {
+        pub const WORKFLOW_DOMAIN_TOOL_NAMES:&[&str]=&[$($command),+];
+        const WORKFLOW_DISCOVERY:&[&str]=&[$($command),+,"secrets_list","secrets_request"];
+    }
+}
+workflow_commands!(
+    WORKFLOW_START_OPTIONS_TOOL,
+    WORKFLOW_IDENTITY_MODELS_LIST_TOOL,
+    "workflow_catalog",
+    "workflow_validate",
+    "workflow_create",
+    "workflow_list",
+    "workflow_get",
+    "workflow_update",
+    "workflow_run",
+    "workflow_run_fork",
+    "workflow_schedule_list",
+    "workflow_schedule_set",
+    "workflow_run_get",
+    "workflow_run_wait",
+    "workflow_run_result",
+    "workflow_run_pause",
+    "workflow_run_resume",
+    "workflow_run_cancel",
+);
+pub const ARTIFACT_DOMAIN_TOOL_NAMES: &[&str] = &[
+    "artifact_prepare",
+    "artifact_register",
+    "artifact_read",
+    "artifact_create",
+];
 pub const THREADS_DOMAIN_TOOL_NAMES: &[&str] = &[
     "threads_tools_result_read",
     "threads_list",
@@ -74,15 +115,17 @@ pub const REQUEST_TOOLS_DOMAIN_VALUES: &[&str] = &[
     BuiltinToolDomain::Threads.as_str(),
     BuiltinToolDomain::Memory.as_str(),
     BuiltinToolDomain::Task.as_str(),
+    BuiltinToolDomain::Workflow.as_str(),
     BuiltinToolDomain::Artifact.as_str(),
     BuiltinToolDomain::ComputerUse.as_str(),
 ];
 
 // Domain membership can overlap; tool registration still uses each name once.
-pub const BUILTIN_TOOL_DOMAIN_MAP: [(BuiltinToolDomain, &'static [&'static str]); 5] = [
+pub const BUILTIN_TOOL_DOMAIN_MAP: [(BuiltinToolDomain, &'static [&'static str]); 6] = [
     (BuiltinToolDomain::Threads, THREADS_DOMAIN_TOOL_NAMES),
     (BuiltinToolDomain::Memory, MEMORY_DOMAIN_TOOL_NAMES),
     (BuiltinToolDomain::Task, TASK_DOMAIN_TOOL_NAMES),
+    (BuiltinToolDomain::Workflow, WORKFLOW_DISCOVERY),
     (BuiltinToolDomain::Artifact, ARTIFACT_DOMAIN_TOOL_NAMES),
     (
         BuiltinToolDomain::ComputerUse,
@@ -96,15 +139,17 @@ pub enum BuiltinToolDomain {
     Threads,
     Memory,
     Task,
+    Workflow,
     Artifact,
     ComputerUse,
 }
 
 impl BuiltinToolDomain {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Threads,
         Self::Memory,
         Self::Task,
+        Self::Workflow,
         Self::Artifact,
         Self::ComputerUse,
     ];
@@ -114,6 +159,7 @@ impl BuiltinToolDomain {
             Self::Threads => "threads",
             Self::Memory => "memory",
             Self::Task => "task",
+            Self::Workflow => "workflow",
             Self::Artifact => "artifact",
             Self::ComputerUse => "computer_use",
         }
@@ -124,6 +170,7 @@ impl BuiltinToolDomain {
             Self::Threads => THREADS_DOMAIN_TOOL_NAMES,
             Self::Memory => MEMORY_DOMAIN_TOOL_NAMES,
             Self::Task => TASK_DOMAIN_TOOL_NAMES,
+            Self::Workflow => WORKFLOW_DISCOVERY,
             Self::Artifact => ARTIFACT_DOMAIN_TOOL_NAMES,
             Self::ComputerUse => COMPUTER_USE_DOMAIN_TOOL_NAMES,
         }
@@ -134,6 +181,7 @@ impl BuiltinToolDomain {
             "threads" => Some(Self::Threads),
             "memory" => Some(Self::Memory),
             "task" => Some(Self::Task),
+            "workflow" => Some(Self::Workflow),
             "artifact" => Some(Self::Artifact),
             "computer_use" => Some(Self::ComputerUse),
             _ => None,
@@ -288,7 +336,12 @@ mod tests {
         );
         assert_eq!(
             BuiltinToolDomain::Artifact.tool_names(),
-            ["artifact_prepare", "artifact_register", "artifact_read"]
+            [
+                "artifact_prepare",
+                "artifact_register",
+                "artifact_read",
+                "artifact_create"
+            ]
         );
     }
 

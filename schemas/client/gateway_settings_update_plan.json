@@ -105,6 +105,12 @@
             "source": "inherit"
           }
         },
+        "decision_model": {
+          "$ref": "#/$defs/GatewayModelSelection",
+          "default": {
+            "source": "inherit"
+          }
+        },
         "keepawake": {
           "type": "boolean",
           "default": false
@@ -126,6 +132,16 @@
       "type": "object",
       "properties": {
         "compaction_model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GatewayModelSelection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decision_model": {
           "anyOf": [
             {
               "$ref": "#/$defs/GatewayModelSelection"
@@ -956,6 +972,9 @@
           "$ref": "#/$defs/GatewayGeneralSettings",
           "default": {
             "compaction_model": {
+              "source": "inherit"
+            },
+            "decision_model": {
               "source": "inherit"
             },
             "keepawake": false,

@@ -193,6 +193,7 @@ impl MessageProcessor {
                             image_generation: provider.supports_image_generation(),
                             video_generation: provider.supports_video_generation(),
                             speech_generation: provider.supports_speech_generation(),
+                            decision: capabilities.decision,
                             embeddings: capabilities.embeddings,
                             transcription: capabilities.transcription,
                             self_improvement:
@@ -278,6 +279,11 @@ impl MessageProcessor {
         // access checks. All new picker requests use the same typed purpose.
         use pioneer_protocol::ModelPurpose;
         match params.purpose {
+            ModelPurpose::Decision => {
+                return self
+                    .provider_list_decision_models(request_context, request_id, params)
+                    .await;
+            }
             ModelPurpose::Embeddings => {
                 return self
                     .provider_list_embedding_models(request_context, request_id, params)
@@ -421,12 +427,44 @@ impl MessageProcessor {
         request_id: RequestId,
         params: ProviderListModelsParams,
     ) {
+        self.list_auxiliary_models(
+            request_context,
+            request_id,
+            params,
+            methods::PROVIDER_EMBEDDING_MODELS_LIST,
+            pioneer_provider::selection::ModelPurpose::Embeddings,
+        )
+        .await;
+    }
+    pub(super) async fn provider_list_decision_models(
+        &self,
+        request_context: &RequestContext,
+        request_id: RequestId,
+        params: ProviderListModelsParams,
+    ) {
+        self.list_auxiliary_models(
+            request_context,
+            request_id,
+            params,
+            methods::PROVIDER_DECISION_MODELS_LIST,
+            pioneer_provider::selection::ModelPurpose::Decision,
+        )
+        .await;
+    }
+    pub(super) async fn list_auxiliary_models(
+        &self,
+        request_context: &RequestContext,
+        request_id: RequestId,
+        params: ProviderListModelsParams,
+        method: &'static str,
+        purpose: pioneer_provider::selection::ModelPurpose,
+    ) {
         let connection_id = request_context.connection_id();
         let Some(workspace_id) = self
             .validate_provider_workspace(
                 connection_id,
                 request_id.clone(),
-                methods::PROVIDER_EMBEDDING_MODELS_LIST,
+                method,
                 params.workspace_id.clone(),
             )
             .await
@@ -444,10 +482,7 @@ impl MessageProcessor {
                 JsonRpcErrorResponse::new(
                     Some(request_id),
                     INVALID_PARAMS_CODE,
-                    format!(
-                        "invalid params for `{}`: `provider` is required",
-                        methods::PROVIDER_EMBEDDING_MODELS_LIST
-                    ),
+                    format!("invalid params for `{}`: `provider` is required", method),
                 ),
             )
             .await;
@@ -476,10 +511,14 @@ impl MessageProcessor {
             return;
         }
 
-        let provider = match self
-            .provider_registry
-            .get_or_create_for_workspace(workspace_id.as_str(), &params.provider)
-        {
+        let adapter = if purpose == pioneer_provider::selection::ModelPurpose::Decision {
+            self.provider_registry
+                .get_available_for_workspace(workspace_id.as_str(), &params.provider)
+        } else {
+            self.provider_registry
+                .get_or_create_for_workspace(workspace_id.as_str(), &params.provider)
+        };
+        let provider = match adapter {
             Ok(p) => p,
             Err(error) => {
                 let message = if member {
@@ -496,10 +535,7 @@ impl MessageProcessor {
             }
         };
 
-        match provider
-            .list_models_for_selection(pioneer_provider::selection::ModelPurpose::Embeddings)
-            .await
-        {
+        match provider.list_models_for_selection(purpose).await {
             Ok(models) => {
                 let result = ProviderListModelsResponse {
                     provider: params.provider.clone(),
@@ -538,7 +574,7 @@ impl MessageProcessor {
                     warn!(
                         connection_id,
                         error = %format!("{error:#}"),
-                        "failed to send provider/list_embedding_models response"
+                        "failed to send auxiliary model list response"
                     );
                 }
             }
@@ -547,7 +583,7 @@ impl MessageProcessor {
                     "provider model catalog is unavailable".to_owned()
                 } else {
                     format!(
-                        "failed to list embedding models for provider `{}`: {}",
+                        "failed to list auxiliary models for provider `{}`: {}",
                         params.provider,
                         self.safe_provider_error(&error)
                     )
@@ -1512,10 +1548,14 @@ fn provider_model_info_to_protocol(m: ProviderModelInfo) -> ProviderModelInfo {
         capabilities: ProviderModelCapabilities {
             chat: m.capabilities.chat,
             chat_operation: m.capabilities.chat_operation,
+            native_decision: m.capabilities.native_decision,
             vision: m.capabilities.vision,
             tool_calling: m.capabilities.tool_calling,
             json_output: m.capabilities.json_output,
             streaming: m.capabilities.streaming,
+            decision: m.capabilities.decision,
+            question_types: m.capabilities.question_types,
+            probability_distribution: m.capabilities.probability_distribution,
             embeddings: m.capabilities.embeddings,
             transcription: m.capabilities.transcription,
             thinking: m.capabilities.thinking,

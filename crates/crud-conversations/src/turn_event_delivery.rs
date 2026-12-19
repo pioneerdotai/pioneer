@@ -211,7 +211,7 @@ pub async fn discover<C: ConnectionTrait>(
         .column(turn_event_delivery::Column::Id)
         .column_as(eligible_clock(), "eligible_at")
         .filter(no_pending_predecessor())
-        .filter(projection_ready(consumer))
+        .filter(projection_ready())
         .filter(turn_event_delivery::Column::Consumer.eq(consumer.to_owned()))
         .filter(turn_event_delivery::Column::Status.is_in([
             DELIVERY_STATUS_PENDING,
@@ -272,7 +272,7 @@ pub async fn claim_prepared<C: ConnectionTrait>(
         .filter(turn_event_delivery::Column::Id.is_in(candidates.iter().map(|c| c.id.clone())))
         .filter(due_at(consumer, now))
         .filter(no_pending_predecessor())
-        .filter(projection_ready(consumer))
+        .filter(projection_ready())
         .exec_with_returning(db)
         .await
         .context("failed to claim turn event delivery batch")?;
@@ -426,51 +426,47 @@ pub async fn settle_batch<C: ConnectionTrait>(
         .rows_affected)
 }
 
-fn projection_ready(consumer: &str) -> SimpleExpr {
-    // Canonical append can commit before its read-model projection. The
-    // contiguous watermark is authoritative even after receipt compaction
-    // (see turn_event_projection_state::is_projected). Quarantine does not
-    // invalidate an already projected prefix.
-    if consumer == CONSUMER_THREAD_EPISODIC {
-        use pioneer_entity::turn_event_projection_stream_state as stream;
-        Expr::exists(
-            Query::select()
-                .expr(Expr::val(1_i64))
-                .from(stream::Entity)
-                .and_where(
-                    Expr::col((stream::Entity, stream::Column::TurnId)).eq(Expr::col((
-                        turn_event_delivery::Entity,
-                        turn_event_delivery::Column::TurnId,
-                    ))),
-                )
-                .and_where(
-                    Expr::col((stream::Entity, stream::Column::ThreadId)).eq(Expr::col((
-                        turn_event_delivery::Entity,
-                        turn_event_delivery::Column::ThreadId,
-                    ))),
-                )
-                .and_where(
-                    Expr::col((
-                        turn_event_delivery::Entity,
-                        turn_event_delivery::Column::Sequence,
-                    ))
-                    .gt(0_i64),
-                )
-                .and_where(
-                    Expr::col((
-                        turn_event_delivery::Entity,
-                        turn_event_delivery::Column::Sequence,
-                    ))
-                    .lte(Expr::col((
-                        stream::Entity,
-                        stream::Column::ProjectedThroughSequence,
-                    ))),
-                )
-                .to_owned(),
-        )
-    } else {
-        Expr::val(true).into()
-    }
+fn projection_ready() -> SimpleExpr {
+    // LIVE notifications can trigger an immediate Work read. Both consumers
+    // must wait for the committed projection, even if append already succeeded.
+    // The watermark survives receipt compaction and remains valid for the
+    // projected prefix of a quarantined stream.
+    use pioneer_entity::turn_event_projection_stream_state as stream;
+    Expr::exists(
+        Query::select()
+            .expr(Expr::val(1_i64))
+            .from(stream::Entity)
+            .and_where(
+                Expr::col((stream::Entity, stream::Column::TurnId)).eq(Expr::col((
+                    turn_event_delivery::Entity,
+                    turn_event_delivery::Column::TurnId,
+                ))),
+            )
+            .and_where(
+                Expr::col((stream::Entity, stream::Column::ThreadId)).eq(Expr::col((
+                    turn_event_delivery::Entity,
+                    turn_event_delivery::Column::ThreadId,
+                ))),
+            )
+            .and_where(
+                Expr::col((
+                    turn_event_delivery::Entity,
+                    turn_event_delivery::Column::Sequence,
+                ))
+                .gt(0_i64),
+            )
+            .and_where(
+                Expr::col((
+                    turn_event_delivery::Entity,
+                    turn_event_delivery::Column::Sequence,
+                ))
+                .lte(Expr::col((
+                    stream::Entity,
+                    stream::Column::ProjectedThroughSequence,
+                ))),
+            )
+            .to_owned(),
+    )
 }
 
 fn due_at(consumer: &str, now: DateTimeWithTimeZone) -> Condition {

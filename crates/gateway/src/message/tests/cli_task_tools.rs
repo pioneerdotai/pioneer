@@ -114,6 +114,250 @@ fn start_task_cli_fixture_with_models<'a>(
 }
 
 #[test]
+fn workflow_steps_verify_the_originating_turn_separately_from_the_authorized_root() {
+    run_standard_stack_message_test("CLI workflow child authorization", async {
+        let (harness, processor, parent) = start_task_cli_fixture(CLIAgentRuntimeKind::Codex).await;
+        harness
+            .cli_session
+            .set_next_native_turn_id("workflow-child")
+            .await;
+        let created = invoke_task(
+            &processor,
+            &parent,
+            "create-workflow-child",
+            "task_create",
+            json!({"title":"Workflow child", "goal":"Prepare the manifest report."}),
+        )
+        .await
+        .unwrap();
+        assert!(!created.is_error, "{created:?}");
+        let task = created.structured_content.unwrap();
+        let child =
+            wait_for_task_cli_child(&processor, task["runId"].as_str().unwrap(), None).await;
+        let admission = processor
+            .load_turn_execution_authorization_context(&child.turn_id)
+            .await
+            .unwrap();
+        let scope = pioneer_crud::WorkflowScope {
+            workspace: harness.workspace_id.clone(),
+            root: admission.root_thread_id().to_owned(),
+            owner: admission.initiating_principal_id().to_string(),
+        };
+        let authority = JsonValue::String(admission.to_persisted_json().unwrap());
+        let origin = pioneer_workflows::Origin {
+            thread: child.thread_id.clone(),
+            turn: Some(child.turn_id.clone()),
+        };
+        assert_ne!(origin.thread, scope.root);
+        processor
+            .revalidate_workflow_step(&scope, &origin, &authority, None)
+            .await
+            .unwrap();
+
+        // The workflow keeps its admission after the foreground turn closes.
+        finish_task_cli_child(&harness, &processor, &child.turn_id, "Report queued.").await;
+        let wrong_turn = pioneer_workflows::Origin {
+            thread: child.thread_id.clone(),
+            turn: Some(parent),
+        };
+        let wrong_root = pioneer_crud::WorkflowScope {
+            root: child.thread_id.clone(),
+            ..scope.clone()
+        };
+        for tool in [None, Some("artifact_read"), Some("artifact_create")] {
+            processor
+                .revalidate_workflow_step(&scope, &origin, &authority, tool)
+                .await
+                .unwrap();
+            for (scope, origin) in [(&scope, &wrong_turn), (&wrong_root, &origin)] {
+                let error = processor
+                    .revalidate_workflow_step(scope, origin, &authority, tool)
+                    .await
+                    .err()
+                    .expect("a mismatched turn or workflow root must be denied");
+                assert_eq!(error.to_string(), "access_denied");
+            }
+        }
+    });
+}
+
+#[test]
+fn workflow_catalog_aliases_resolve_and_pin_a_step_model_before_dispatch() {
+    run_standard_stack_message_test("CLI workflow model selection", async {
+        let (harness, processor, parent) = start_task_cli_fixture(CLIAgentRuntimeKind::Codex).await;
+        processor
+            .mark_cli_reasoning_model_ready_for_tests(
+                &harness.workspace_id,
+                &harness.runtime_id,
+                "catalog-cli-choice",
+            )
+            .await
+            .unwrap();
+        let options = invoke_task(
+            &processor,
+            &parent,
+            "workflow-options",
+            "workflow_start_options",
+            json!({}),
+        )
+        .await
+        .unwrap();
+        assert!(!options.is_error, "{options:?}");
+        let identities: Vec<pioneer_protocol::AgentToolIdentityOption> =
+            serde_json::from_value(options.structured_content.unwrap()["identities"].clone())
+                .unwrap();
+        let identity = identities
+            .iter()
+            .find(|item| {
+                item.source_kind == pioneer_protocol::AgentIdentitySourceKind::CliRuntimeInstance
+            })
+            .unwrap();
+        let models = invoke_task(
+            &processor,
+            &parent,
+            "workflow-models",
+            "workflow_identity_models_list",
+            json!({"identityId":identity.id}),
+        )
+        .await
+        .unwrap();
+        assert!(!models.is_error, "{models:?}");
+        let executors: Vec<pioneer_protocol::AgentToolExecutorModels> =
+            serde_json::from_value(models.structured_content.unwrap()["executors"].clone())
+                .unwrap();
+        let executor = executors
+            .iter()
+            .find(|e| e.provider_id == format!("cli_runtime:{}", harness.runtime_id))
+            .unwrap();
+        let model = executor
+            .models
+            .iter()
+            .find(|m| m.id == "catalog-cli-choice")
+            .unwrap();
+
+        let example = invoke_task(
+            &processor,
+            &parent,
+            "workflow-example",
+            "workflow_catalog",
+            json!({"kind":"example"}),
+        )
+        .await
+        .unwrap();
+        assert!(!example.is_error, "{example:?}");
+        let mut args = example.structured_content.unwrap()["example"].clone();
+        args["requestId"] = json!("start-with-step-model");
+        args["definition"]["graph"][3]["steps"][0]["launch"] = json!({
+            "identity":{"kind":"exact","id":identity.id},
+            "profile":{"kind":"model","providerId":executor.provider_id,"modelId":model.id},
+            "reasoning":{"effort":"high"}
+        });
+        // An unavailable choice on a parallel branch must fail before the workflow
+        // or an earlier Task is committed. The same definition key can be retried.
+        let mut unavailable = args.clone();
+        unavailable["requestId"] = json!("unavailable-step-model");
+        unavailable["definition"]["graph"][3]["steps"][0]["launch"]["profile"]["providerId"] =
+            json!("cli_runtime:other-instance");
+        let rejected = invoke_task(
+            &processor,
+            &parent,
+            "workflow-unavailable",
+            "workflow_create",
+            unavailable,
+        )
+        .await
+        .unwrap();
+        assert!(rejected.is_error, "{rejected:?}");
+        let failure = rejected.structured_content.unwrap();
+        assert_eq!(failure["error"], "launch-unavailable");
+        assert_eq!(failure["issues"][0]["path"], "graph.3.steps.0.launch");
+        assert_eq!(failure["issues"][0]["stepId"], "business");
+
+        let created = invoke_task(
+            &processor,
+            &parent,
+            "workflow-create",
+            "workflow_create",
+            args,
+        )
+        .await
+        .unwrap();
+        assert!(!created.is_error, "{created:?}");
+        let result = created.structured_content.unwrap();
+        let authority = processor
+            .load_turn_execution_authorization_context(&parent)
+            .await
+            .unwrap();
+        let scope = pioneer_crud::WorkflowScope {
+            workspace: harness.workspace_id.clone(),
+            root: authority.root_thread_id().to_owned(),
+            owner: authority.initiating_principal_id().to_string(),
+        };
+        let row = processor
+            .crud_store
+            .workflow_record(&scope, result["runId"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let run: JsonValue = serde_json::from_str(&row.body).unwrap();
+        let launches = run["launches"].as_array().unwrap();
+        let mut business = None;
+        for launch in launches {
+            let ticket: pioneer_workflows::task::Ticket =
+                serde_json::from_value(launch["ticket"].clone()).unwrap();
+            let spec = ticket.params.agent_spec.as_ref().unwrap();
+            assert_eq!(
+                spec.context_policy.as_ref().map(|policy| policy.mode),
+                Some(pioneer_protocol::TaskAgentContextMode::Empty),
+                "step {} must only receive the graph input",
+                launch["step"]
+            );
+            if launch["step"] == "business" {
+                business = Some(ticket);
+            }
+        }
+        let ticket = business.unwrap();
+        let spec = ticket.params.agent_spec.unwrap();
+        let history = Box::pin(crate::compaction::test_support::capture_selected_line_json(
+            &processor.crud_store,
+            &scope.workspace,
+            ticket.params.created_by_thread_id.as_deref().unwrap(),
+            None,
+            spec.context_policy.as_ref(),
+        ))
+        .await
+        .unwrap();
+        let snapshot: pioneer_compaction::frozen::FrozenHistoryRef =
+            serde_json::from_str(&history).unwrap();
+        assert_eq!(snapshot.messages, 0);
+        assert_eq!(spec.model.as_deref(), Some(model.id.as_str()));
+        assert_eq!(
+            spec.model_provider.as_deref(),
+            Some(executor.provider_id.as_str())
+        );
+        assert_eq!(
+            ticket
+                .params
+                .launch
+                .unwrap()
+                .execution
+                .reasoning
+                .unwrap()
+                .effort,
+            "high"
+        );
+        let pioneer_protocol::TaskDerivedChildLaunchGrant::ResolvedTaskLaunch {
+            identity: pinned,
+            profile,
+            ..
+        } = ticket.grant;
+        assert_eq!(pinned.id, identity.id);
+        assert_eq!(profile.model_id, model.id);
+        assert_eq!(profile.provider_id, executor.provider_id);
+    });
+}
+
+#[test]
 fn cli_explicit_model_and_reasoning_reach_native_launch_and_survive_mcp_replay() {
     run_standard_stack_message_test("CLI explicit launch selection", async {
         let (harness, processor, parent) = start_task_cli_fixture_with_models(
@@ -2288,7 +2532,7 @@ fn cli_automatic_orchestration_skills_coexist_with_selected_user_names() {
             CLIAgentRuntimeKind::Claude,
             CLIAgentRuntimeKind::OpenCode,
         ] {
-            for user_name in ["tasks", "subagents"] {
+            for user_name in ["tasks", "subagents", "workflows", "secrets"] {
                 let harness = setup_cli_runtime_skill_preflight_harness(kind, false).await;
                 *harness.cli_session.projected_mcp_store.lock().await =
                     Some(harness.crud_store.clone());
@@ -2351,9 +2595,16 @@ fn cli_automatic_orchestration_skills_coexist_with_selected_user_names() {
                         label: Some(format!("tests/{user_name}")),
                     }]
                 );
-                assert_eq!(bindings.len(), 5);
+                assert_eq!(bindings.len(), 7);
                 assert!(bindings.iter().any(|binding| binding.skill_id == user_id && binding.source_kind == "user"));
-                for slug in ["tasks", "subagents", "html", "threads"] {
+                for slug in [
+                    "tasks",
+                    "subagents",
+                    "html",
+                    "threads",
+                    "workflows",
+                    "secrets",
+                ] {
                     assert!(
                         bindings
                             .iter()
@@ -2444,8 +2695,15 @@ fn cli_automatic_orchestration_skills_coexist_with_selected_user_names() {
                             .unwrap()
                             .unwrap();
                     let exports = exports.as_array().unwrap();
-                    assert_eq!(exports.len(), 4);
-                    for slug in ["tasks", "subagents", "html", "threads"] {
+                    assert_eq!(exports.len(), 6);
+                    for slug in [
+                        "tasks",
+                        "subagents",
+                        "html",
+                        "threads",
+                        "workflows",
+                        "secrets",
+                    ] {
                         let name = format!("pioneer-system-{slug}");
                         let export = exports
                             .iter()
@@ -2729,10 +2987,17 @@ fn cli_tasks_share_authorization_schemas_skills_and_durable_replay_for_all_provi
                 .unwrap();
             assert_eq!(
                 skills.len(),
-                4,
+                6,
                 "system skills are automatic even without user attachments"
             );
-            for slug in ["tasks", "subagents", "html", "threads"] {
+            for slug in [
+                "tasks",
+                "subagents",
+                "html",
+                "threads",
+                "workflows",
+                "secrets",
+            ] {
                 assert!(
                     skills
                         .iter()
@@ -2772,6 +3037,8 @@ fn cli_tasks_share_authorization_schemas_skills_and_durable_replay_for_all_provi
                 .to_owned();
             assert!(instructions.contains("Do not finish the parent turn while attached"));
             assert!(instructions.contains("task_wait"));
+            assert!(instructions.contains("pioneer-system-workflows"));
+            assert!(instructions.contains("pioneer-system-secrets"));
             assert!(!instructions.contains("call `read_skill`"));
 
             // Inheritance works without a preliminary options call. Discard the
@@ -5367,6 +5634,7 @@ impl ThreadsFacade {
             NativeToolFamily::ComputerUse,
             NativeToolFamily::Tasks,
             NativeToolFamily::Threads,
+            NativeToolFamily::Workflows,
         ]
         .into_iter()
         .flat_map(|family| {
@@ -6213,6 +6481,12 @@ fn cli_threads_permission_matrix_preserves_restricted_names_denies_and_missing_g
                 bindings
                     .iter()
                     .any(|binding| binding.raw_tool_name == "task_identity_models_list"),
+                expect_models
+            );
+            assert_eq!(
+                bindings
+                    .iter()
+                    .any(|binding| binding.raw_tool_name == "workflow_identity_models_list"),
                 expect_models
             );
             assert!(

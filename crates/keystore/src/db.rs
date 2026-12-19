@@ -147,6 +147,18 @@ impl SecretStore for DbKeyStore {
         }
     }
 
+    fn user_secret_meta(&self, id: &SecretId) -> Result<Option<crate::UserSecretMeta>> {
+        let entry = self.read_entry(self.raw_store(), id)?;
+        let attrs = match entry.get_attributes() {
+            Ok(attrs) => attrs,
+            Err(err) if is_not_found(&err) => return Ok(None),
+            Err(err) => return Err(KeystoreError::ReadFailed(err.to_string())),
+        };
+        Ok(decode_meta(attrs.get("comment").map(String::as_str))?
+            .filter(|m| m.kind == SecretKind::UserSecret)
+            .and_then(|m| m.user_secret))
+    }
+
     fn list(&self, filter: SecretFilter) -> Result<Vec<SecretEntryMeta>> {
         let db = self.raw_store();
         let entries = db
@@ -176,6 +188,7 @@ impl SecretStore for DbKeyStore {
             metas.push(match meta {
                 Some(meta) => SecretEntryMeta::from_meta(id, meta),
                 None => SecretEntryMeta {
+                    user_secret: None,
                     id,
                     kind,
                     label: None,
@@ -192,6 +205,8 @@ impl SecretStore for DbKeyStore {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StoredSecretMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_secret: Option<crate::UserSecretMeta>,
     schema: u8,
     kind: SecretKind,
     label: Option<String>,
@@ -201,6 +216,7 @@ struct StoredSecretMeta {
 
 #[derive(Debug, Deserialize)]
 struct StoredSecretMetaWire {
+    user_secret: Option<crate::UserSecretMeta>,
     schema: u8,
     kind: String,
     label: Option<String>,
@@ -212,6 +228,7 @@ impl From<SecretMeta> for StoredSecretMeta {
     fn from(value: SecretMeta) -> Self {
         Self {
             schema: METADATA_SCHEMA,
+            user_secret: value.user_secret,
             kind: value.kind,
             label: value.label,
             created_at_unix: value.created_at_unix,
@@ -248,6 +265,7 @@ fn decode_meta(comment: Option<&str>) -> Result<Option<SecretMeta>> {
     };
 
     Ok(Some(SecretMeta {
+        user_secret: meta.user_secret,
         kind,
         label: meta.label,
         created_at_unix: meta.created_at_unix,
@@ -267,6 +285,7 @@ mod tests {
 
     fn meta(kind: SecretKind, label: &str, created_at: i64, updated_at: i64) -> SecretMeta {
         SecretMeta {
+            user_secret: None,
             kind,
             label: Some(label.to_owned()),
             created_at_unix: created_at,
@@ -279,6 +298,53 @@ mod tests {
         let store =
             DbKeyStore::open(DbKeyStoreConfig::for_runtime_home(dir.path())).expect("open store");
         (dir, store)
+    }
+
+    #[test]
+    fn user_metadata_coexists_with_unlabelled_legacy_entries() {
+        let legacy =
+            r#"{"schema":1,"kind":"provider_api_key","created_at_unix":1,"updated_at_unix":2}"#;
+        let provider = decode_meta(Some(legacy)).unwrap().unwrap();
+        assert!(provider.label.is_none());
+        assert!(provider.user_secret.is_none());
+        assert!(!encode_meta(&provider).unwrap().contains("user_secret"));
+        assert_eq!(decode_meta(None).unwrap(), None);
+
+        let (_dir, store) = open_temp_store();
+        let provider_id =
+            SecretId::from_service_user(SecretKind::ProviderApiKey.service(), "legacy").unwrap();
+        store
+            .put_string(&provider_id, "old", provider.clone())
+            .unwrap();
+        let id = SecretId::user_secret("ws", "account", "report").unwrap();
+        let mut meta = SecretMeta::new(SecretKind::UserSecret, None, 3);
+        meta.user_secret = Some(crate::UserSecretMeta {
+            name: "report".into(),
+            description: "Read reports".into(),
+            origin: Some("https://api.example.org".into()),
+            account: None,
+            environment: None,
+            header: None,
+            method: None,
+            path: None,
+        });
+        store.put_string(&id, "private", meta.clone()).unwrap();
+        store.put_string(&provider_id, "rotated", provider).unwrap();
+        assert_eq!(
+            store.get_string(&provider_id).unwrap().as_deref(),
+            Some("rotated")
+        );
+        assert_eq!(
+            store
+                .list(SecretFilter::Kind(SecretKind::UserSecret))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(store.user_secret_meta(&id).unwrap(), meta.user_secret);
+        assert_eq!(store.user_secret_meta(&provider_id).unwrap(), None);
+        assert!(store.delete(&id).unwrap());
+        assert!(store.exists(&provider_id).unwrap());
     }
 
     #[test]

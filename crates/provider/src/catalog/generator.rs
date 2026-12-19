@@ -15,18 +15,24 @@ mod rules;
 mod sources;
 
 // Supplementary operation metadata is optional for historical snapshots.
-// It must never supply account availability, prices, or conversation defaults.
+// It never grants account access or changes conversation defaults. Only
+// explicit Decision tariff fields can price the corresponding operation.
+#[path = "decision_sources.rs"]
+mod decision_sources;
+pub(crate) const ROUTER_DECISIONS: &str =
+    "https://openrouter.ai/api/v1/models?output_modalities=decisions";
 pub(super) const ROUTER_VIDEOS: &str = "https://openrouter.ai/api/v1/videos/models";
 pub(super) const ROUTER_IMAGES: &str = "https://openrouter.ai/api/v1/images/models";
-pub(super) const OPERATION_METADATA: &str =
+pub(crate) const OPERATION_METADATA: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 pub(super) const OPENAI_SPEC: &str =
     "https://raw.githubusercontent.com/openai/openai-openapi/main/openapi.json";
-pub(super) const OPERATION_SOURCES: [&str; 4] = [
+pub(super) const OPERATION_SOURCES: [&str; 5] = [
     ROUTER_IMAGES,
     OPENAI_SPEC,
     OPERATION_METADATA,
     ROUTER_VIDEOS,
+    ROUTER_DECISIONS,
 ];
 
 pub const SOURCE_URLS: [&str; 4] = [
@@ -73,8 +79,13 @@ impl SourceSnapshot {
         let valid = if url == OPENAI_SPEC {
             sources::openai_generation_ids(&source.body)
                 .chain(sources::operation_ids(&source.body, "/videos"))
+                .chain(sources::operation_ids(&source.body, "/decisions"))
                 .next()
                 .is_some()
+        } else if url == ROUTER_DECISIONS {
+            source.body["data"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(decision_sources::router_decision))
         } else if url == ROUTER_VIDEOS {
             source.body["data"].as_array().is_some_and(|rows| {
                 rows.iter()
@@ -87,10 +98,11 @@ impl SourceSnapshot {
         } else if url == OPERATION_METADATA {
             source.body.as_object().is_some_and(|rows| {
                 rows.values().any(|row| {
-                    matches!(
-                        row["mode"].as_str(),
-                        Some("image_generation" | "image_edit" | "video_generation")
-                    ) && row["litellm_provider"].is_string()
+                    row["litellm_provider"].is_string()
+                        && (matches!(
+                            row["mode"].as_str(),
+                            Some("image_generation" | "image_edit" | "video_generation")
+                        ) || decision_sources::operation_supported(row))
                 })
             })
         } else if url == SOURCE_URLS[0] {
@@ -158,6 +170,8 @@ pub struct GeneratedCatalog {
     pub(crate) image_models: super::ImageModels,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) video_models: super::VideoModels,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) decision_models: super::DecisionModels,
     /// Financial contracts for existing non-chat operations; never picker entries.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub billing_models: BTreeMap<String, BTreeMap<String, Value>>,
@@ -183,7 +197,8 @@ impl GeneratedCatalog {
             &serde_json::to_string(&self.provenance)?,
             self.tool_capabilities.clone(),
         )?
-        .with_billing_models(self.billing_models.clone())?;
+        .with_billing_models(self.billing_models.clone())?
+        .with_decision_models(self.decision_models.clone())?;
         for (provider, models) in &self.models {
             ensure!(
                 !provider.is_empty()
@@ -365,6 +380,21 @@ fn base(
     }
 }
 
+/// A Decision tag on a shared model does not establish its tariff.
+pub(crate) fn vercel_decision_product(raw: &Value) -> bool {
+    matches!(
+        raw["type"].as_str(),
+        Some("decision" | "decisions" | "evaluation")
+    )
+}
+
+pub(crate) fn vercel_decision_eligible(raw: &Value) -> bool {
+    vercel_decision_product(raw)
+        || raw["tags"]
+            .as_array()
+            .is_some_and(|tags| tags.iter().any(|t| t == "decision"))
+}
+
 /// Authority discovery and public refresh share these exact source facts.
 /// This function does not establish authentication, availability or eligibility.
 pub(crate) fn vercel_model(raw: &Value) -> Option<super::CatalogModel> {
@@ -421,6 +451,7 @@ pub fn generate(snapshot: &SourceSnapshot, strict: bool) -> Result<GeneratedCata
         provenance: BTreeMap::new(),
         image_models: sources::image_models(snapshot),
         video_models: sources::video_models(snapshot),
+        decision_models: decision_sources::collect(snapshot),
         tool_capabilities: Some(sources::tool_capabilities(snapshot)),
         diagnostics: SOURCE_URLS
             .iter()
@@ -479,6 +510,7 @@ pub fn generate(snapshot: &SourceSnapshot, strict: bool) -> Result<GeneratedCata
             )]),
             image_models: Default::default(),
             video_models: Default::default(),
+            decision_models: Default::default(),
             tool_capabilities: None,
             diagnostics: vec![],
         };

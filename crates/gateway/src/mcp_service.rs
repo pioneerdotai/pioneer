@@ -3981,7 +3981,10 @@ impl TurnMcpValidatedExecution for McpService {
             let native_task_operation = native_tasks
                 && !crate::turn_mcp::native_tools::NativeToolFamily::Tasks
                     .is_launch_catalog(&validated.binding.raw_tool_name);
-            let native_shared = native_tasks || native_family == Some(crate::turn_mcp::native_tools::NativeToolFamily::Threads);
+            let native_workflow = native_family
+                == Some(crate::turn_mcp::native_tools::NativeToolFamily::Workflows);
+            let native_shared = native_tasks || native_workflow
+                || native_family == Some(crate::turn_mcp::native_tools::NativeToolFamily::Threads);
             let native_stable_call = native_shared
                 && native_family.is_some_and(|family| !family.is_thread_reader(&validated.binding.raw_tool_name));
             let bundles = if native_shared {
@@ -4082,16 +4085,18 @@ impl TurnMcpValidatedExecution for McpService {
             }
             let started = std::time::Instant::now();
             let mut tool_events = tools.event_bus.subscribe();
+            let observe_activity = native_tasks || (native_workflow
+                && call.turn_item_execution_class == pioneer_protocol::TurnItemExecutionClass::DurableWait);
             let execution = tools.runtime.execute_tool_call_with_cancellation(call, cancellation);
             tokio::pin!(execution);
             let outcome = loop {
                 tokio::select! {
                     result = &mut execution => break result,
-                    event = tool_events.recv(), if native_tasks => {
+                    event = tool_events.recv(), if observe_activity => {
                         if matches!(event, Ok(pioneer_tools::ToolEvent { payload: pioneer_tools::ToolEventPayload::Heartbeat, .. })) {
                             let processor = self.inner.native_tool_processor.read().expect("native tool processor lock").upgrade();
                             if let Some(processor) = processor {
-                                processor.confirm_cli_task_activity(&validated.invocation.turn_id, &validated.invocation.provider_call_id).await;
+                                processor.confirm_cli_tool_activity(&validated.invocation.turn_id, &validated.invocation.provider_call_id).await;
                             }
                         }
                     }
@@ -4110,6 +4115,19 @@ impl TurnMcpValidatedExecution for McpService {
                         is_error: true,
                         duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
                         meta: Some(json!({"pioneer":{"reasonCode":reason}})),
+                    });
+                }
+                Err(pioneer_tools::ToolError::ExecutionFailed(message)) if native_workflow
+                    && validated.binding.raw_tool_name.starts_with("workflow_")
+                    && !crate::turn_mcp::native_tools::NativeToolFamily::Workflows.is_launch_catalog(&validated.binding.raw_tool_name) => {
+                    let message = pioneer_workflows::public_failure(&message);
+                    let payload = json!({"error":message});
+                    return Ok(CanonicalMcpToolResult {
+                        content: json!([{"type":"text", "text":payload.to_string()}]),
+                        structured_content: Some(payload),
+                        is_error: true,
+                        duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                        meta: Some(json!({"pioneer":{"reasonCode":"workflow_operation_failed"}})),
                     });
                 }
                 Err(error) if native_task_operation
@@ -4421,7 +4439,8 @@ impl McpService {
             }
             Some(
                 crate::turn_mcp::native_tools::NativeToolFamily::Tasks
-                | crate::turn_mcp::native_tools::NativeToolFamily::Threads,
+                | crate::turn_mcp::native_tools::NativeToolFamily::Threads
+                | crate::turn_mcp::native_tools::NativeToolFamily::Workflows,
             ) => crate::turn_mcp::native_tools::materialize_task_tools(processor, context)
                 .await
                 .map_err(|error| {

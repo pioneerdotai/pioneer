@@ -62,6 +62,8 @@ struct ActionRequest {
 pub(crate) struct ApprovalActionController {
     generation: u64,
     publications: BTreeMap<(String, String), Arc<ApprovalActionPublication>>,
+    // Only the ID is needed to keep a queued answer alive as siblings change.
+    workflow_targets: BTreeMap<(String, String), String>,
     subscriptions: BTreeMap<(String, String), usize>,
     suspended: BTreeSet<(String, String)>,
     sender: Option<mpsc::SyncSender<ActionRequest>>,
@@ -71,6 +73,7 @@ impl ApprovalActionController {
     pub(crate) fn stop(&mut self) {
         self.sender.take();
         self.publications.clear();
+        self.workflow_targets.clear();
     }
     fn next_generation(&mut self) -> u64 {
         self.generation = self
@@ -89,6 +92,29 @@ impl Drop for ApprovalActionController {
             }
         }
     }
+}
+fn same_question(old: &PendingRequest, new: &PendingRequest, id: &str) -> bool {
+    if old.workspace_id != new.workspace_id
+        || old.request_id != new.request_id
+        || old.thread_id != new.thread_id
+        || old.turn_id != new.turn_id
+    {
+        return false;
+    }
+    let (Some(before), Some(after)) = (old.workflow_form(), new.workflow_form()) else {
+        return false;
+    };
+    if before["runId"] != after["runId"] {
+        return false;
+    }
+    before["questions"]
+        .as_array()
+        .and_then(|qs| qs.iter().find(|q| q["id"] == id))
+        .is_some_and(|q| {
+            after["questions"]
+                .as_array()
+                .is_some_and(|qs| qs.contains(q))
+        })
 }
 impl ClientCore {
     pub fn approval_action_snapshot(
@@ -125,6 +151,9 @@ impl ClientCore {
             .expect("approval revision exhausted");
         let revision = next.revision;
         let next = Arc::new(next);
+        if next.state != ApprovalActionState::Pending {
+            owner.workflow_targets.remove(&key);
+        }
         owner.publications.insert(key, next.clone());
         self.publish(
             &ClientMutationAuthority { _private: () },
@@ -205,15 +234,28 @@ impl ClientCore {
             || next.request != request
             || next.can_respond != can_respond;
         if changed {
+            let workflow_update = request
+                .as_ref()
+                .is_some_and(|r| r.workflow_form().is_some());
+            let keep_pending = can_respond
+                && next.state == ApprovalActionState::Pending
+                && owner.workflow_targets.get(&key).is_some_and(|id| {
+                    next.request
+                        .as_ref()
+                        .zip(request.as_ref())
+                        .is_some_and(|(old, new)| same_question(old, new, id))
+                });
             next.request_generation = request_generation;
             next.request = request;
             next.can_respond = can_respond;
-            next.generation = owner.next_generation();
-            next.state = if next.state == ApprovalActionState::Pending {
-                ApprovalActionState::Cancelled
-            } else {
-                ApprovalActionState::Idle
-            };
+            if !keep_pending {
+                next.generation = owner.next_generation();
+                next.state = if !workflow_update && next.state == ApprovalActionState::Pending {
+                    ApprovalActionState::Cancelled
+                } else {
+                    ApprovalActionState::Idle
+                };
+            }
         }
         match intent {
             ApprovalActionIntent::Observe { .. } => {
@@ -245,6 +287,14 @@ impl ClientCore {
                         vec![],
                     );
                 }
+                let target = match &resolution {
+                    PendingRequestResolution::Answered {
+                        response: Some(data),
+                    } if request.workflow_form().is_some() => {
+                        data["suspensionId"].as_str().map(str::to_owned)
+                    }
+                    _ => None,
+                };
                 let action = plan_pending_request_response(request, resolution);
                 next.generation = owner.next_generation();
                 next.state = match action {
@@ -262,6 +312,9 @@ impl ClientCore {
                                 .is_ok()
                         });
                         if queued {
+                            if let Some(target) = target {
+                                owner.workflow_targets.insert(key.clone(), target);
+                            }
                             ApprovalActionState::Pending
                         } else {
                             ApprovalActionState::Failed {
@@ -280,8 +333,22 @@ impl ClientCore {
     fn approval_request_current(&self, request: &ActionRequest) -> bool {
         !self.is_stopped()
             && self.current_auth_ticket() == request.auth_ticket
-            && self.pending_request_for_action(&request.thread_id, &request.request.request_id)
-                == Some((request.request.clone(), request.request_generation))
+            && self
+                .pending_request_for_action(&request.thread_id, &request.request.request_id)
+                .is_some_and(|(current, version)| {
+                    if version == request.request_generation {
+                        return current == request.request;
+                    }
+                    if let PendingRequestResponseAction::CLIRuntime { params, .. } = &request.action
+                        && let pioneer_protocol::CLIRuntimeRequestResolution::Answered {
+                            response: Some(answer),
+                        } = &params.resolution
+                        && let Some(id) = answer["suspensionId"].as_str()
+                    {
+                        return same_question(&request.request, &current, id);
+                    }
+                    false
+                })
             && self.can_respond_to_approval(&request.thread_id, &request.request)
             && self
                 .approval_action_snapshot(&request.thread_id, &request.request.request_id)
@@ -309,6 +376,9 @@ impl ClientCore {
             ApprovalActionState::Cancelled
         } else {
             match result {
+                // The response acknowledges just one question. The authoritative
+                // projection will replace this set or close the card.
+                Ok(()) if request.request.workflow_form().is_some() => ApprovalActionState::Pending,
                 Ok(()) => {
                     if self.apply_pending_requests_matching(
                         PendingRequestsReduction::ResolvedInWorkspace {
@@ -501,6 +571,7 @@ mod tests {
     fn pending(id: &str, native: bool) -> PendingRequest {
         if native {
             PendingRequest::from_native_permission_request(TurnPermissionApprovalRequest {
+                secret_fields: vec![],
                 request_id: id.into(),
                 workspace_id: "ws".into(),
                 thread_id: "a".into(),

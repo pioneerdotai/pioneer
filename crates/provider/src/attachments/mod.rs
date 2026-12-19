@@ -880,6 +880,7 @@ mod tests {
             streaming: true,
             vision: false,
             tool_calling: true,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities {
@@ -947,6 +948,7 @@ mod tests {
             streaming: true,
             vision: false,
             tool_calling: true,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities::disabled_for_all_file_types(),
@@ -1080,6 +1082,7 @@ mod tests {
             streaming: true,
             vision: true,
             tool_calling: true,
+            decision: false,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities {

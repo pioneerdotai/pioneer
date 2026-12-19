@@ -555,6 +555,13 @@ pub(crate) static NORMAL_METHOD_REGISTRY: &[MethodAuthorizationEntry] = &[
         Read,
     ),
     method_entry(
+        PROVIDER_DECISION_MODELS_LIST,
+        ProviderDiscover,
+        Capability,
+        NotFound,
+        Read,
+    ),
+    method_entry(
         PROVIDER_TRANSCRIPTION_MODELS_LIST,
         ProviderDiscover,
         Capability,

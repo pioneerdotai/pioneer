@@ -2102,6 +2102,19 @@ impl TaskAgentExecutor {
         let task = &task_response.task;
         let now = now_timestamp_secs();
         let task_run_turn = initial_task_run_turn_from_execution(task, run, &execution, now);
+        if processor
+            .workflow_stream
+            .register(
+                &processor.crud_store,
+                &parent.root_thread_id,
+                task,
+                &task_run_turn,
+            )
+            .await
+            .is_err()
+        {
+            tracing::warn!("workflow live stream registration unavailable");
+        }
         let binding =
             task_run_primary_binding_from_turn(task, run, &execution, &task_run_turn, now);
         let mut child_runtime = TaskRunChildRuntime {
@@ -10458,13 +10471,23 @@ async fn ensure_task_run_occurrence_context(
             occurrence_authorization,
         )
         .await?;
-        ensure_task_run_occurrence_anchor(
-            processor,
-            task_response,
-            presentation_thread_id.as_str(),
-            run.id.as_str(),
+        // Workflow steps already have a durable run card. Keep the occurrence
+        // turn and all ordinary execution, review and delivery paths intact.
+        if !pioneer_workflows::task::has_workflow_card(
+            &processor.crud_store,
+            occurrence_authorization.root_thread_id(),
+            &task_response.task,
         )
-        .await?;
+        .await?
+        {
+            ensure_task_run_occurrence_anchor(
+                processor,
+                task_response,
+                presentation_thread_id.as_str(),
+                run.id.as_str(),
+            )
+            .await?;
+        }
         parent.parent_turn_id = Some(run.id.clone());
         parent.presentation_thread_id = presentation_thread_id;
         Ok(parent)

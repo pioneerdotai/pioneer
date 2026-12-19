@@ -630,67 +630,103 @@ mod tests {
             Some(expected_tasks_asset_root.as_str())
         );
 
-        let threads = catalog
-            .skills
-            .iter()
-            .find(|skill| skill.identity.slug == "threads")
-            .expect("bundled Threads skill");
-        assert_eq!(threads.identity.skill_id.as_str(), "Th7kE4qP9mNs2vX6aR8cZ");
-        assert_eq!(
-            threads.policy_hints.implicit_invocation,
-            SkillImplicitInvocationPolicy::Required
-        );
-        assert!(threads.policy_hints.catalog_hidden);
-        assert!(!threads.runtime.disable_model_invocation);
-        let threads_active = [ResolvedSkill {
-            skill_id: threads.identity.skill_id.clone(),
-            slug: "pioneer/threads".to_owned(),
-            reason: SkillResolvedReason::Implicit,
-            definition: threads.clone(),
-        }];
-        let prompt = build_skill_prompt(
-            &threads_active,
-            SkillPromptBudget {
-                max_chars: 4_000,
-                compact_mode_threshold: 6,
-                include_read_skill_hint: true,
-            },
-        );
-        assert!(
-            prompt
-                .text
-                .lines()
-                .any(|line| line == "- pioneer/threads: `skill:Th7kE4qP9mNs2vX6aR8cZ`")
-        );
-        assert!(!prompt.text.contains("Use when:"));
-        for reference in ["tool-schemas.md", "workflows.md", "troubleshooting.md"] {
+        let resolution = pioneer_skills::resolve_skills(pioneer_skills::SkillResolutionInput {
+            explicit_refs: &[],
+            touched_paths: &[],
+            catalog: &catalog,
+            policy_set: &pioneer_skills::SkillPolicySet::default(),
+            validation_policy: pioneer_skills::SkillValidationPolicy::default(),
+            dependency_input: &pioneer_skills::DependencyCheckInput::baseline(),
+        });
+        for (slug, id, references) in [
+            (
+                "threads",
+                "Th7kE4qP9mNs2vX6aR8cZ",
+                &["tool-schemas.md", "workflows.md", "troubleshooting.md"][..],
+            ),
+            (
+                "workflows",
+                "kcprPhkEf6KnCKygNQGBS",
+                &[
+                    "checkpoints.md",
+                    "control-flow.md",
+                    "history.md",
+                    "iteration.md",
+                    "launch.md",
+                    "observation.md",
+                    "questions-and-approvals.md",
+                    "run-data.md",
+                    "tool-schemas.md",
+                    "tools-and-code.md",
+                    "triggers.md",
+                    "troubleshooting.md",
+                ][..],
+            ),
+            ("secrets", "S3crEtS5qFk4Vr1Lh8ozN", &["requests.md"][..]),
+        ] {
+            let resolved = resolution
+                .active
+                .iter()
+                .find(|skill| skill.definition.identity.slug == slug)
+                .expect("bundled orchestration skill is available without explicit selection");
+            assert_eq!(resolved.reason, SkillResolvedReason::Implicit);
+            let guide = &resolved.definition;
+            assert_eq!(guide.identity.skill_id.as_str(), id);
+            assert_eq!(
+                guide.policy_hints.implicit_invocation,
+                SkillImplicitInvocationPolicy::Required
+            );
+            assert!(guide.policy_hints.catalog_hidden);
+            assert!(!guide.runtime.disable_model_invocation);
+            let active_guide = std::slice::from_ref(resolved);
             assert!(
-                std::path::Path::new(&threads.identity.skill_dir)
-                    .join("references")
-                    .join(reference)
-                    .is_file()
+                crate::cli_runtime::skills::ensure_cli_runtime_skills_exportable(active_guide)
+                    .is_ok()
+            );
+            let prompt = build_skill_prompt(
+                active_guide,
+                SkillPromptBudget {
+                    max_chars: 4_000,
+                    compact_mode_threshold: 6,
+                    include_read_skill_hint: true,
+                },
+            );
+            assert!(
+                prompt
+                    .text
+                    .lines()
+                    .any(|line| line == format!("- pioneer/{slug}: `skill:{id}`"))
+            );
+            assert!(!prompt.text.contains("Use when:"));
+            for reference in references {
+                assert!(
+                    std::path::Path::new(&guide.identity.skill_dir)
+                        .join("references")
+                        .join(reference)
+                        .is_file()
+                );
+            }
+            let plan = build_skill_runtime_plan(
+                active_guide,
+                SkillRuntimeBudget {
+                    enable_dynamic_tools: false,
+                    max_dynamic_tools_per_skill: 16,
+                    allow_shell_tools: false,
+                    allow_http_tools: false,
+                    allow_function_proxy_tools: false,
+                    allow_untrusted_install: false,
+                    min_trust_for_shell_tools: SkillTrustLevel::Verified,
+                    min_trust_for_http_tools: SkillTrustLevel::Community,
+                    min_trust_for_function_proxy_tools: SkillTrustLevel::Community,
+                },
+            );
+            assert_eq!(
+                plan.read_skill_index[format!("skill:{id}").as_str()]
+                    .source
+                    .package_asset_root(),
+                Some(guide.identity.skill_dir.as_str())
             );
         }
-        let plan = build_skill_runtime_plan(
-            &threads_active,
-            SkillRuntimeBudget {
-                enable_dynamic_tools: false,
-                max_dynamic_tools_per_skill: 16,
-                allow_shell_tools: false,
-                allow_http_tools: false,
-                allow_function_proxy_tools: false,
-                allow_untrusted_install: false,
-                min_trust_for_shell_tools: SkillTrustLevel::Verified,
-                min_trust_for_http_tools: SkillTrustLevel::Community,
-                min_trust_for_function_proxy_tools: SkillTrustLevel::Community,
-            },
-        );
-        assert_eq!(
-            plan.read_skill_index["skill:Th7kE4qP9mNs2vX6aR8cZ"]
-                .source
-                .package_asset_root(),
-            Some(threads.identity.skill_dir.as_str())
-        );
 
         let memory = catalog
             .skills
@@ -728,7 +764,7 @@ mod tests {
             if skill.policy_hints.implicit_invocation == SkillImplicitInvocationPolicy::Required
                 && !matches!(
                     skill.identity.slug.as_str(),
-                    "tasks" | "subagents" | "html" | "threads" | "memory"
+                    "tasks" | "subagents" | "html" | "threads" | "workflows" | "secrets" | "memory"
                 )
             {
                 let unsupported = [ResolvedSkill {
@@ -844,6 +880,12 @@ mod tests {
                 "pioneer/runtime-diagnostics",
             ),
             (
+                "S3crEtS5qFk4Vr1Lh8ozN",
+                "pioneer",
+                "secrets",
+                "pioneer/secrets",
+            ),
+            (
                 "7Ejrf61g4oqigkv3LMNE9",
                 "pioneer",
                 "subagents",
@@ -855,6 +897,12 @@ mod tests {
                 "pioneer",
                 "threads",
                 "pioneer/threads",
+            ),
+            (
+                "kcprPhkEf6KnCKygNQGBS",
+                "pioneer",
+                "workflows",
+                "pioneer/workflows",
             ),
         ];
         let actual = BUNDLED_SYSTEM_SKILLS

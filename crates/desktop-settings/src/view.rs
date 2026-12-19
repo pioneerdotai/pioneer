@@ -107,6 +107,8 @@ impl SettingsScreenView {
                     .child(Self::render_settings_divider(cx))
                     .child(self.render_compaction_model_setting(&settings.general, cx))
                     .child(Self::render_settings_divider(cx))
+                    .child(self.render_workspace_model(&settings.general, true, cx))
+                    .child(Self::render_settings_divider(cx))
                     .child(self.voice.clone().expect("general voice surface"))
                     .child(Self::render_settings_divider(cx))
                     .child(self.remote.clone().expect("general remote surface"))
@@ -553,7 +555,38 @@ impl SettingsScreenView {
         settings: &pioneer_client::settings::types::GatewayGeneralSettings,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let selection = &settings.compaction_model;
+        self.render_workspace_model(settings, false, cx)
+    }
+    fn render_workspace_model(
+        &self,
+        settings: &pioneer_client::settings::types::GatewayGeneralSettings,
+        decision: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selection = if decision {
+            &settings.decision_model
+        } else {
+            &settings.compaction_model
+        };
+        let label = if decision {
+            t!("settings.decision.model.label")
+        } else {
+            t!("settings.compaction.model.label")
+        }
+        .to_string();
+        let description = if decision {
+            t!("settings.decision.model.description")
+        } else {
+            t!("settings.compaction.model.description")
+        }
+        .to_string();
+        let intent = move |selection| {
+            if decision {
+                pioneer_client::settings::runtime::SettingsIntent::DecisionModel { selection }
+            } else {
+                pioneer_client::settings::runtime::SettingsIntent::CompactionModel { selection }
+            }
+        };
         let selected = pioneer_client::settings::models::to_selector(selection);
         let value = selected
             .model
@@ -569,41 +602,39 @@ impl SettingsScreenView {
         );
         v_flex().w_full().gap_3().py_3().justify_between().items_start()
             .child(v_flex().min_w_0().flex_1()
-                .child(div().text_sm().font_semibold().child(t!("settings.compaction.model.label").to_string()))
-                .child(div().text_xs().opacity(0.6).child(t!("settings.compaction.model.description").to_string())))
+                .child(div().text_sm().font_semibold().child(label.clone()))
+                .child(div().text_xs().opacity(0.6).child(description)))
             .child(h_flex().w_full().gap_6().items_center().justify_between().mt_0p5()
                 .child(div().min_w_0().flex_1().text_sm().font_medium().overflow_hidden().text_ellipsis().child(value))
                 .child(h_flex().flex_none().gap_1()
-                .child(small_outline_button("settings-compaction-model")
+                .child(small_outline_button(if decision{"settings-decision-model"}else{"settings-compaction-model"})
                     .label(t!("settings.model.choose").to_string())
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        let current = view.gateway.settings.as_ref().map(|settings| settings.general.compaction_model.clone()).unwrap_or_default();
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        let current = view.gateway.settings.as_ref().map(|settings| if decision{settings.general.decision_model.clone()}else{settings.general.compaction_model.clone()}).unwrap_or_default();
                         let selected = pioneer_client::settings::models::to_selector(&current);
                         view.open_model_selector_dialog(ModelSelectorDialogOptions {
-                            title: t!("settings.compaction.model.label").to_string(),
+                            title: label.clone(),
                             selected_provider: selected.provider,
                             selected_model: selected.model,
                             selected_reasoning_effort: selected.selected_reasoning_effort,
                             selected_context_window: selected.selected_context_window,
                             selected_service_mode: selected.selected_service_mode.clone(),
                             selected_context_authority: selected.selected_context_authority.clone(),
-                            mode: ProviderModelSelectorMode::Compaction,
+                            mode: if decision{ProviderModelSelectorMode::Decision}else{ProviderModelSelectorMode::Compaction},
                             workspace_id: view.model_selector_workspace_id(),
                             client: view.config.client.clone(),
-                            on_save: Rc::new(|view, selection, _| {
+                            on_save: Rc::new(move |view, selection, _| {
                                 let Some(settings) = view.gateway.settings.as_ref() else { return false; };
-                                let Some(selection) = pioneer_client::settings::models::from_compaction_selector(selection, &settings.cli_runtimes.instances) else { return false; };
-                                view.config.client.settings_intent(pioneer_client::settings::runtime::SettingsIntent::CompactionModel { selection });
+                                let Some(selection) = (if decision {pioneer_client::settings::models::from_selector(selection,&settings.cli_runtimes.instances)}else{pioneer_client::settings::models::from_compaction_selector(selection,&settings.cli_runtimes.instances)}) else { return false; };
+                                view.config.client.settings_intent(intent(selection));
                                 true
                             }),
                         }, window, cx);
                     })))
-                .when(explicit, |row| row.child(div().flex_none().child(small_outline_button("settings-compaction-model-reset")
+                .when(explicit, |row| row.child(div().flex_none().child(small_outline_button(if decision{"settings-decision-model-reset"}else{"settings-compaction-model-reset"})
                     .label(t!("settings.model.reset").to_string())
-                    .on_click(cx.listener(|view, _, _, _| {
-                        view.config.client.settings_intent(pioneer_client::settings::runtime::SettingsIntent::CompactionModel {
-                            selection: pioneer_client::settings::types::GatewayModelSelection::Inherit,
-                        });
+                    .on_click(cx.listener(move |view, _, _, _| {
+                        view.config.client.settings_intent(intent(pioneer_client::settings::types::GatewayModelSelection::Inherit));
                     })))))))
             .into_any_element()
     }

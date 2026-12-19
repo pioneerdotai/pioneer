@@ -11,6 +11,7 @@ mod packages;
 mod self_improvement;
 mod tasks;
 mod timeline;
+mod workflows;
 
 pub use access::*;
 pub use artifacts::*;
@@ -22,6 +23,7 @@ pub use packages::*;
 pub use self_improvement::*;
 pub use tasks::*;
 pub use timeline::*;
+pub use workflows::*;
 
 pub use crate::store::connection::CrudStore;
 

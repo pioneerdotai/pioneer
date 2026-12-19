@@ -6727,6 +6727,7 @@
         "video",
         "speech",
         "embeddings",
+        "decision",
         "transcription"
       ]
     },
@@ -7254,6 +7255,22 @@
     },
     "PendingRequestResolution": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "resolution": {
+              "type": "string",
+              "const": "save_secrets"
+            },
+            "values": {
+              "$ref": "#/$defs/SecretValues"
+            }
+          },
+          "required": [
+            "resolution",
+            "values"
+          ]
+        },
         {
           "type": "object",
           "properties": {
@@ -8370,6 +8387,7 @@
         "AuxiliaryChat",
         "SelfImprovement",
         "Embeddings",
+        "Decision",
         "Transcription"
       ]
     },
@@ -8491,6 +8509,13 @@
       "required": [
         "mode"
       ]
+    },
+    "SecretValues": {
+      "description": "Sent only in a single response RPC. Never part of a stored resolution.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
     },
     "SelectableMcpCapability": {
       "type": "object",
@@ -9008,6 +9033,22 @@
           "required": [
             "kind",
             "enabled"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "decision_model"
+            },
+            "selection": {
+              "$ref": "#/$defs/GatewayModelSelection"
+            }
+          },
+          "required": [
+            "kind",
+            "selection"
           ]
         },
         {

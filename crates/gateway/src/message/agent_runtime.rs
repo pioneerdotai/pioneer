@@ -5114,6 +5114,21 @@ impl MessageProcessor {
         }
         match payload {
             Event::ItemStarted(notification) => {
+                if let TurnItem::DynamicToolCall {
+                    id,
+                    tool_name,
+                    status,
+                    ..
+                } = &notification.item
+                {
+                    self.workflow_stream.tool_event(
+                        &notification.thread_id,
+                        &notification.turn_id,
+                        id,
+                        tool_name,
+                        *status,
+                    );
+                }
                 let mut presented = notification.clone();
                 pioneer_protocol::compact_html_timeline_item(&mut presented.item);
                 self.send_notification_to_thread_subscribers(
@@ -5132,6 +5147,21 @@ impl MessageProcessor {
                 .await;
             }
             Event::ItemCompleted(notification) => {
+                if let TurnItem::DynamicToolCall {
+                    id,
+                    tool_name,
+                    status,
+                    ..
+                } = &notification.item
+                {
+                    self.workflow_stream.tool_event(
+                        &notification.thread_id,
+                        &notification.turn_id,
+                        id,
+                        tool_name,
+                        *status,
+                    );
+                }
                 self.register_artifacts_for_completed_item(notification)
                     .await;
                 let mut presented = notification.clone();
@@ -6663,6 +6693,23 @@ impl MessageProcessor {
                     }
                 };
 
+                let tool = notification.stream == Some(ItemDeltaStream::ToolProgress);
+                if tool
+                    || (item_type == Some(TurnItemType::AgentMessage)
+                        && matches!(
+                            notification.stream,
+                            None | Some(ItemDeltaStream::AgentMessage)
+                        )
+                        && !Self::is_provider_message_preview(notification.payload.as_ref()))
+                {
+                    self.workflow_stream.delta(
+                        &notification.thread_id,
+                        &notification.turn_id,
+                        &notification.item_id,
+                        tool,
+                        &notification.delta,
+                    );
+                }
                 self.enrich_item_delta_markdown(&mut notification, item_type)
                     .await;
                 let delta_method = Self::item_delta_event_method(notification.stream);
@@ -6765,6 +6812,10 @@ impl MessageProcessor {
                 delta,
                 payload,
             } => {
+                if stream == ItemDeltaStream::ToolProgress {
+                    self.workflow_stream
+                        .delta(&thread_id, &turn_id, &item_id, true, &delta);
+                }
                 if !self.foreground_starts.pending(&thread_id, &turn_id) {
                     self.send_progress_notification_to_thread_subscribers(
                         &thread_id,

@@ -991,6 +991,7 @@ mod tests {
         let opened = GatewayNotification::TurnPermissionRequestOpened(
             TurnPermissionRequestOpenedNotification {
                 request: TurnPermissionApprovalRequest {
+                    secret_fields: vec![],
                     request_id: "req_native".to_owned(),
                     workspace_id: "ws_a".to_owned(),
                     thread_id: "thread_a".to_owned(),

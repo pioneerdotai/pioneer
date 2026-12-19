@@ -141,7 +141,7 @@ impl CrudStore {
         claim_expires_at: DateTimeWithTimeZone,
         enqueue_optional_deliveries: bool,
         repair_compaction_projection: bool,
-        allow_deferred_cli_mcp_projection: bool,
+        allow_deferred_projection: bool,
     ) -> futures_util::future::BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             let PreparedProjectedTurnEvent {
@@ -195,7 +195,9 @@ impl CrudStore {
                     }
                     return Ok(repair_compaction_projection);
                 }
-                if allow_deferred_cli_mcp_projection {
+                if allow_deferred_projection {
+                    // A retry of an accepted event must leave the original
+                    // projection claim and delivery obligations intact.
                     return Ok(false);
                 }
                 anyhow::bail!(
@@ -232,10 +234,22 @@ impl CrudStore {
             )
             .await?
             {
-                if allow_deferred_cli_mcp_projection {
-                    // The canonical fact and its existing projection claim are
-                    // durable. The ordinary replay lane will apply it after its
-                    // predecessor; never discard a confirmed MCP result here.
+                if allow_deferred_projection {
+                    // No projector owns this event after we commit. Release our
+                    // exact claim now so replay can take it as soon as its
+                    // predecessor advances the watermark, without waiting for
+                    // crash recovery. Keep acceptance and handoff atomic.
+                    anyhow::ensure!(
+                        event_projection::release_claim_as_pending(
+                            transaction,
+                            &appended_event.id,
+                            &claim_token,
+                            created_at,
+                            created_at,
+                        )
+                        .await?,
+                        "deferred turn event projection lost its claim"
+                    );
                     return Ok(true);
                 }
                 anyhow::bail!(

@@ -297,6 +297,8 @@ struct ModelsListResponse {
 #[derive(Debug, Deserialize)]
 struct AzureModelEntry {
     id: String,
+    #[serde(flatten)]
+    metadata: crate::decision::ModelMetadata,
     #[serde(default)]
     created: Option<i64>,
     #[serde(default)]
@@ -1104,6 +1106,7 @@ impl crate::traits::Provider for AzureOpenAiProvider {
             streaming: true,
             vision: true,
             tool_calling: true,
+            decision: true,
             embeddings: false,
             transcription: false,
             input_types: ProviderInputCapabilities {
@@ -1393,6 +1396,30 @@ impl crate::traits::Provider for AzureOpenAiProvider {
         crate::image_generation::send(request, self.timeout_policy, self.name()).await
     }
 
+    fn decision_inventory(&self) -> Option<crate::decision::Inventory> {
+        self.validate_connection(true).ok()?;
+        Some(crate::decision::Inventory {
+            wire: crate::decision::Wire::OpenAi,
+            independent: false,
+        })
+    }
+
+    fn decision_endpoint(
+        &self,
+        _protocol: Option<crate::decision::Wire>,
+    ) -> Result<crate::decision::Endpoint> {
+        self.validate_connection(true)?;
+        let base = format!("{}/openai/v1", self.endpoint_root());
+        Ok(crate::decision::Endpoint::new(
+            &base,
+            "/decisions",
+            crate::decision::Wire::OpenAi,
+            self.timeout_policy,
+            |url| self.client.post(url).header("api-key", &self.api_key),
+        )
+        .with_deployment(&self.deployment_name))
+    }
+
     async fn list_models(&self) -> Result<Vec<ProviderModelInfo>> {
         self.validate_connection(false)?;
         let request_builder = self
@@ -1418,7 +1445,10 @@ impl crate::traits::Provider for AzureOpenAiProvider {
             .data
             .into_iter()
             .map(|m| {
-                let capabilities = ProviderModelCapabilities::default();
+                let capabilities = ProviderModelCapabilities {
+                    decision: m.metadata.decision_support(),
+                    ..Default::default()
+                };
 
                 ProviderModelInfo {
                     service_modes: None,

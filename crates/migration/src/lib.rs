@@ -22,6 +22,7 @@ mod m20261212_000018_history_delivery_order;
 mod m20261212_000019_pioneer_thread;
 mod m20261214_000020_shared_summary;
 mod m20261215_000020_image_turns;
+mod m20261215_000021_workflows;
 
 pub struct Migrator;
 
@@ -51,6 +52,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261212_000019_pioneer_thread::Migration),
             Box::new(m20261214_000020_shared_summary::Migration),
             Box::new(m20261215_000020_image_turns::Migration),
+            Box::new(m20261215_000021_workflows::Migration),
         ]
     }
 }

@@ -54,10 +54,11 @@ pub use service::{
 };
 pub use source::{ArtifactSource, IngestArtifactSourceRequest};
 pub use tools::{
-    ARTIFACT_OUTPUT_DIR_ENV, ARTIFACT_PREPARE_TOOL, ARTIFACT_READ_TOOL, ARTIFACT_REGISTER_TOOL,
-    ArtifactReadToolParams, ArtifactToolContext, ArtifactToolHandler, ArtifactToolNotification,
-    ArtifactToolNotificationSink, ArtifactToolState, NoopArtifactToolNotificationSink,
-    PreparedArtifactOutput, PreparedArtifactOutputStatus, artifact_tool_specs,
+    ARTIFACT_CREATE_TOOL, ARTIFACT_OUTPUT_DIR_ENV, ARTIFACT_PREPARE_TOOL, ARTIFACT_READ_TOOL,
+    ARTIFACT_REGISTER_TOOL, ArtifactReadToolParams, ArtifactToolContext, ArtifactToolHandler,
+    ArtifactToolNotification, ArtifactToolNotificationSink, ArtifactToolState,
+    NoopArtifactToolNotificationSink, PreparedArtifactOutput, PreparedArtifactOutputStatus,
+    artifact_tool_specs,
 };
 
 pub use service::{

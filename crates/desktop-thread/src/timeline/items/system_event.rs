@@ -24,6 +24,132 @@ use serde_json::Value as JsonValue;
 use std::hash::Hash;
 use std::hash::Hasher;
 
+fn workflow_time(millis: i64) -> Option<String> {
+    Some(
+        chrono::DateTime::from_timestamp_millis(millis)?
+            .with_timezone(&chrono::Local)
+            .format("%d.%m.%Y %H:%M:%S %:z")
+            .to_string(),
+    )
+}
+
+fn workflow_timers(details: &JsonValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(time) = details["wakeAtMs"].as_i64().and_then(workflow_time) {
+        lines.push(t!("timeline.workflow.trigger.wake", time = time).to_string());
+    }
+    for item in details["schedules"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let source = match item["kind"].as_str() {
+            Some("external") => t!("timeline.workflow.trigger.webhook"),
+            Some("dependency") => t!("timeline.workflow.trigger.task_event"),
+            Some("workflow_events") => t!("timeline.workflow.trigger.workflow_event"),
+            _ => t!("timeline.workflow.trigger.schedule"),
+        };
+        let n = item["runCount"].as_u64().unwrap_or(0);
+        let mut parts = vec![
+            source.to_string(),
+            format!("v{}", item["revision"]),
+            t!("timeline.workflow.trigger.runs", n = n).to_string(),
+        ];
+        match item["state"].as_str() {
+            Some("paused") => parts.push(t!("timeline.workflow.trigger.paused").to_string()),
+            Some("finished") => parts.push(t!("timeline.workflow.trigger.finished").to_string()),
+            _ => {}
+        }
+        let state = match item["lastOccurrence"]["outcome"].as_str() {
+            Some("skipped") => Some(t!("timeline.workflow.trigger.skipped")),
+            Some("published") => match item["lastStatus"].as_str() {
+                Some("succeeded") => Some(t!("timeline.workflow.trigger.succeeded")),
+                Some("queued" | "running") => Some(t!("timeline.workflow.trigger.running")),
+                Some("tripwire") => Some(t!("timeline.workflow.tripwire")),
+                Some("cancelled" | "declined") => Some(t!("timeline.workflow.trigger.cancelled")),
+                Some("suspended") => Some(t!("timeline.workflow.trigger.waiting")),
+                Some("paused" | "pausing") => Some(t!("timeline.workflow.trigger.paused")),
+                Some("failed" | "blocked" | "timed_out") => {
+                    Some(t!("timeline.workflow.trigger.failed"))
+                }
+                _ => None,
+            },
+            Some(_) => Some(t!("timeline.workflow.trigger.rejected")),
+            None => None,
+        };
+        if let Some(state) = state {
+            parts.push(state.to_string());
+        }
+        lines.push(parts.join(" · "));
+        if let Some(time) = item["wakeAtMs"].as_i64().and_then(workflow_time) {
+            lines.push(t!("timeline.workflow.trigger.wake", time = time).to_string());
+        }
+        if let Some(time) = item["nextFireAt"]
+            .as_i64()
+            .and_then(|n| n.checked_mul(1000))
+            .and_then(workflow_time)
+        {
+            lines.push(t!("timeline.workflow.trigger.next", time = time).to_string());
+        }
+    }
+    lines
+}
+
+fn workflow_call(item: &JsonValue) -> Option<String> {
+    let mut parts = vec![item["stepId"].as_str()?.to_string()];
+    if item["type"] == "foreach" {
+        let done = item["completed"].as_u64()?;
+        let total = item["total"].as_u64()?;
+        let n = item["concurrency"].as_u64()?;
+        parts.push(t!("timeline.workflow.items", done = done, total = total).to_string());
+        parts.push(t!("timeline.workflow.concurrency", n = n).to_string());
+        let items = item["failedIndices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|i| i.as_u64().map(|n| format!("#{}", n + 1)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !items.is_empty() {
+            parts.push(t!("timeline.workflow.failed_items", items = items).to_string());
+        }
+    }
+    if let Some(n) = item["revision"].as_u64() {
+        parts.push(format!("v{n}"));
+    }
+    (parts.len() > 1).then(|| parts.join(" · "))
+}
+
+fn workflow_progress(item: &JsonValue) -> Option<String> {
+    let mut parts = vec![item["stepId"].as_str()?.to_owned()];
+    if let Some(n) = item["iteration"].as_u64() {
+        parts.push(t!("timeline.workflow.iteration", n = n).to_string());
+    }
+    if let Some(n) = item["attemptNo"].as_u64()
+        && (n > 1 || item["retryAt"].is_number())
+    {
+        parts.push(t!("timeline.workflow.attempt", n = n).to_string());
+    }
+    if item["retryAt"].is_number() {
+        parts.push(t!("timeline.workflow.retry_scheduled").to_string());
+    } else if item["exitReason"] == "author_condition" {
+        if item["checkPassed"] != true {
+            parts.push(t!("timeline.workflow.exit_condition").to_string());
+        }
+        if let Some(passed) = item["checkPassed"].as_bool() {
+            parts.push(
+                if passed {
+                    t!("timeline.workflow.check_passed")
+                } else {
+                    t!("timeline.workflow.check_failed")
+                }
+                .to_string(),
+            );
+        }
+    }
+    (parts.len() > 1).then(|| parts.join(" · "))
+}
+
 fn system_event_icon(level: &SystemEventLevel) -> IconName {
     match level {
         SystemEventLevel::Info => IconName::Info,
@@ -219,6 +345,197 @@ impl RowPresentation {
                 None,
             ),
         };
+        if matches!(code.as_deref(), Some("workflow_run" | "workflow_created"))
+            && let Some(details) = details_value.as_ref()
+        {
+            let status = details["status"].as_str();
+            let label = match status {
+                Some("queued") => t!("timeline.task.status.queued"),
+                Some("running") => t!("timeline.task.status.running"),
+                Some("succeeded") => t!("timeline.task.status.completed"),
+                Some("failed") => t!("timeline.task.status.failed"),
+                Some("blocked") => t!("timeline.task.status.blocked"),
+                Some("cancelled") => t!("timeline.task.status.cancelled"),
+                Some("pausing") => t!("timeline.workflow.pausing"),
+                Some("suspended") => t!("timeline.workflow.suspended"),
+                Some("declined") => t!("timeline.workflow.declined"),
+                Some("paused") => t!("timeline.workflow.paused"),
+                Some("cancelling") => t!("timeline.workflow.cancelling"),
+                Some("timed_out") => t!("timeline.workflow.timed_out"),
+                Some("tripwire") => t!("timeline.workflow.tripwire"),
+                _ if details["archived"] == true => t!("timeline.workflow.archived"),
+                _ => t!("timeline.workflow.created"),
+            };
+            let mut meta = format!("Workflow · v{}", details["revision"]);
+            if status.is_some() {
+                meta.push_str(&format!(" · {}/{}", details["completed"], details["total"]));
+                if let Some(block) = details["parallel"]["id"].as_str() {
+                    meta.push_str(&format!(
+                        " · {block} {}/{}",
+                        details["parallel"]["completed"], details["parallel"]["total"]
+                    ));
+                    if let Some(ids) = details["activeStepIds"].as_array() {
+                        let active = ids.iter().filter_map(|id| id.as_str()).collect::<Vec<_>>();
+                        if !active.is_empty() {
+                            meta.push_str(&format!(" · {}", active.join(", ")));
+                        }
+                    }
+                } else if let Some(step) = details["stepId"].as_str() {
+                    meta.push_str(&format!(" · {step}"));
+                }
+                if let Some(reason) = details["tripwire"]["reason"]
+                    .as_str()
+                    .or_else(|| details["error"].as_str())
+                {
+                    if let Some(step) = details["errorStepPath"].as_str()
+                        && details["parallel"].is_object()
+                    {
+                        meta.push_str(&format!(" · {step}"));
+                    }
+                    if reason == "quota_exhausted" {
+                        meta.push_str(&format!(" · {}", t!("timeline.workflow.quota")));
+                    } else {
+                        meta.push_str(&format!(" · {reason}"));
+                    }
+                }
+            }
+            let tone = match status {
+                Some("failed" | "timed_out") => cx.theme().danger,
+                Some("blocked" | "paused" | "tripwire") => cx.theme().warning,
+                _ => cx.theme().foreground,
+            };
+            let fork = &details["fork"];
+            let source = fork["sourceItemId"]
+                .as_str()
+                .zip(fork["targetPath"].as_str());
+            let content = h_flex()
+                .w_full()
+                .gap_3()
+                .items_center()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().border)
+                .px_3()
+                .py_2()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(details["title"].as_str().unwrap_or_default().to_owned()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(meta),
+                        )
+                        .children(workflow_timers(details).into_iter().map(|text| {
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(text)
+                        }))
+                        .children(
+                            details["calls"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|item| {
+                                    let text = workflow_call(item)?;
+                                    let color = if item["failed"].as_u64().unwrap_or_default() > 0 {
+                                        cx.theme().danger
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    };
+                                    Some(div().text_xs().text_color(color).child(text))
+                                }),
+                        )
+                        .children(
+                            details["repetitions"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|item| {
+                                    let text = workflow_progress(item)?;
+                                    let color = if item["exitReason"] == "author_condition"
+                                        && item["checkPassed"] == false
+                                    {
+                                        cx.theme().warning
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    };
+                                    Some(div().text_xs().text_color(color).child(text))
+                                }),
+                        )
+                        .when_some(source, |column, (item, step)| {
+                            let source_item = item.to_owned();
+                            let entry_id = entry.id.clone();
+                            let card = &fork["sourceCard"];
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            entry_id.hash(&mut hasher);
+                            column
+                                .child(
+                                    div()
+                                        .id(("workflow-source", hasher.finish()))
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .hover(|s| s.underline())
+                                        .child(format!(
+                                            "{} · {}",
+                                            t!("timeline.workflow.continued", step = step),
+                                            t!("timeline.workflow.source")
+                                        ))
+                                        .on_click(self.actions.listener(
+                                            move |this, _, window, cx| {
+                                                if !this.scroll_to_timeline_item(&source_item, cx) {
+                                                    this.toggle_timeline_item_expanded(
+                                                        &entry_id, window, cx,
+                                                    );
+                                                }
+                                            },
+                                        )),
+                                )
+                                .when(self.is_expanded(), |column| {
+                                    column.child(
+                                        v_flex()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "{} · v{} · {} · {}/{}",
+                                                card["title"].as_str().unwrap_or_default(),
+                                                fork["sourceRevision"],
+                                                card["status"].as_str().unwrap_or_default(),
+                                                card["completed"],
+                                                card["total"]
+                                            ))
+                                            .child(
+                                                fork["sourceRunId"]
+                                                    .as_str()
+                                                    .unwrap_or_default()
+                                                    .to_string(),
+                                            ),
+                                    )
+                                })
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .text_color(tone)
+                        .child(label.to_string()),
+                )
+                .into_any_element();
+            return self.render_item_row(top_spacing, is_last_row, content_width, content);
+        }
         let presentation = system_event_presentation(
             &level,
             message.as_str(),
