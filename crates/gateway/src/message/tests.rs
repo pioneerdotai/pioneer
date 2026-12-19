@@ -35069,8 +35069,8 @@ async fn cancelling_cli_history_transfer_stops_before_provider_start_and_release
         "cancel-open",
     )
     .await;
-    let background_token = tokio_util::sync::CancellationToken::new();
-    let background_lease = if pause_summarizer {
+    let incumbent_token = tokio_util::sync::CancellationToken::new();
+    let incumbent_lease = if pause_summarizer {
         None
     } else {
         Some(
@@ -35079,8 +35079,8 @@ async fn cancelling_cli_history_transfer_stops_before_provider_start_and_release
                 .acquire(
                     &workspace,
                     thread,
-                    crate::compaction::ContextWorkPriority::Background,
-                    &background_token,
+                    crate::compaction::ContextWorkPriority::Foreground,
+                    &incumbent_token,
                 )
                 .await
                 .unwrap()
@@ -35155,11 +35155,11 @@ async fn cancelling_cli_history_transfer_stops_before_provider_start_and_release
         .await
         .expect("paused foreground summarizer should forward its live heartbeat");
     } else {
-        let background_cancel = background_lease.as_ref().unwrap().cancellation();
+        let incumbent = incumbent_lease.as_ref().unwrap();
         // Drive the request to the real coordinator wait, then leave it parked
         // so Stop must complete without help from the preparation's cleanup.
         tokio::select! {
-            reached = timeout(Duration::from_secs(180), background_cancel.cancelled()) => {
+            reached = timeout(Duration::from_secs(180), incumbent.wait_for_next_foreground()) => {
                 reached.expect("foreground transfer should reach the coordinator");
             }
             () = &mut start_work => panic!("foreground transfer should wait for the coordinator"),
@@ -35192,7 +35192,9 @@ async fn cancelling_cli_history_transfer_stops_before_provider_start_and_release
             .contains_key(turn),
         "cancelled foreground preparation must release its session lease"
     );
-    drop(background_lease);
+    if let Some(incumbent) = incumbent_lease {
+        assert!(!incumbent.cancellation().is_cancelled());
+    }
     if pause_summarizer {
         summary.release_paused_call();
     }

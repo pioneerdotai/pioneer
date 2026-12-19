@@ -426,6 +426,26 @@ struct ReferenceExcerpt {
     summary_units: u64,
 }
 
+struct BackgroundPublication<'a> {
+    gate: Arc<coordination::Publication>,
+    processor: &'a crate::message::MessageProcessor,
+    authorization: Option<u64>,
+}
+
+impl BackgroundPublication<'_> {
+    async fn current(&self) -> Result<bool> {
+        if self.gate.displaced() {
+            return Ok(false);
+        }
+        match self.authorization {
+            Some(revision) => {
+                Ok(self.processor.initialize_authorization_generation().await? == revision)
+            }
+            None => Ok(true),
+        }
+    }
+}
+
 pub(crate) struct CompactionRunner {
     store: CrudStore,
     workspace: String,
@@ -661,8 +681,16 @@ impl CompactionRunner {
     /// No provider, observer or source transformation runs while DB capacity is held.
     /// Dropping drive cancels queued DB work and the owned summarizer transport.
     pub async fn run(&self, cancel: CancellationToken) -> Result<CompactionExit> {
+        self.run_coordinated(cancel, None).await
+    }
+
+    async fn run_coordinated(
+        &self,
+        cancel: CancellationToken,
+        background: Option<BackgroundPublication<'_>>,
+    ) -> Result<CompactionExit> {
         let result = {
-            let work = self.drive();
+            let work = self.drive(background);
             tokio::pin!(work);
             let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
             loop {
@@ -713,7 +741,10 @@ impl CompactionRunner {
             )
             .await?;
         // The caller may have dropped run itself on its enclosing deadline.
-        self.summarizer.cleanup().await?;
+        // Settle its ticket even if the transport cleanup reports an error.
+        let cleanup = self.summarizer.cleanup().await;
+        self.release_summary(None).await;
+        cleanup?;
         let durable = self
             .store
             .compaction_operation(&self.snapshot.id)
@@ -765,7 +796,7 @@ impl CompactionRunner {
         Ok(CompactionExit::Failed(kind))
     }
 
-    async fn drive(&self) -> Result<CompactionExit> {
+    async fn drive(&self, background: Option<BackgroundPublication<'_>>) -> Result<CompactionExit> {
         let operation = &self.snapshot.id;
         let durable = self
             .store
@@ -800,6 +831,9 @@ impl CompactionRunner {
                 .ok_or_else(|| anyhow::anyhow!("compaction operation missing"))?;
             self.ensure_execution(&durable)?;
             if durable.status == "completed" {
+                if let Some(batch) = &background {
+                    batch.gate.settled();
+                }
                 let applied = self
                     .store
                     .compaction_runner_state(operation)
@@ -843,12 +877,29 @@ impl CompactionRunner {
                         _ => unreachable!(),
                     });
                 }
-                RunnerAction::WaitUntil(deadline) => self.clock.sleep_until(deadline).await,
+                RunnerAction::WaitUntil(deadline) => {
+                    if let Some(batch) = &background {
+                        tokio::select! { biased;
+                            _ = batch.gate.displaced_signal() => return Ok(CompactionExit::Reconcile(FailureKind::Cancelled)),
+                            _ = self.clock.sleep_until(deadline) => {}
+                        }
+                    } else {
+                        self.clock.sleep_until(deadline).await;
+                    }
+                }
                 RunnerAction::RecoverInterruptedAttempt => {
                     let next = self.attempt_failed(&state, FailureKind::Transient, None)?;
                     state = self.persist(&state, next, None).await?;
                 }
                 RunnerAction::Prepare(purpose) => {
+                    // A conflicting writer never interrupts an issued provider
+                    // call. Persist its neutral result first, then yield before
+                    // any additional work, including corrections or retries.
+                    if let Some(batch) = &background
+                        && !batch.current().await?
+                    {
+                        return Ok(CompactionExit::Reconcile(FailureKind::Cancelled));
+                    }
                     // Corrections consume only the saved summary. Raw source
                     // freshness matters when preparing another raw portion.
                     if purpose == AttemptPurpose::Portion
@@ -913,6 +964,11 @@ impl CompactionRunner {
                     let prepared = self
                         .prepare_shared(&state, purpose, &mut portion, plan.reference_count)
                         .await?;
+                    if let Some(batch) = &background
+                        && !batch.current().await?
+                    {
+                        return Ok(CompactionExit::Reconcile(FailureKind::Cancelled));
+                    }
                     let mut claimed = state.claim(self.clock.now_ms())?;
                     claimed.observation = Some(pioneer_compaction::runner::AttemptObservation {
                         number: claimed.attempts,
@@ -1076,16 +1132,36 @@ impl CompactionRunner {
                         .await?;
                 }
                 RunnerAction::Commit(checkpoint) => {
-                    match self
+                    // Serialize only the final CAS against a conflicting
+                    // foreground admission. No provider work or observer awaits
+                    // run inside this boundary.
+                    let publishing = if let Some(batch) = &background {
+                        if !batch.current().await? {
+                            return Ok(CompactionExit::Reconcile(FailureKind::Cancelled));
+                        }
+                        let Some(guard) = batch.gate.enter().await else {
+                            return Ok(CompactionExit::Reconcile(FailureKind::Cancelled));
+                        };
+                        Some(guard)
+                    } else {
+                        None
+                    };
+                    let committed = self
                         .store
                         .compaction_apply_runner(
                             operation,
                             &state,
                             self.snapshot.expected_checkpoint.as_deref(),
                         )
-                        .await?
-                    {
+                        .await?;
+                    drop(publishing);
+                    match committed {
                         CommitOutcome::Applied | CommitOutcome::AlreadyApplied => {
+                            if let Some(batch) = &background {
+                                // The CAS is durable. A matching reader need not
+                                // wait for terminal events or service cleanup.
+                                batch.gate.settled();
+                            }
                             let applied = state.applied(&checkpoint)?;
                             // Observer failures cannot roll back or regenerate a committed summary.
                             if self.observer.terminal(operation, &applied).await.is_err() {

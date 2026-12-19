@@ -223,7 +223,7 @@ impl MessageProcessor {
             .acquire(
                 workspace,
                 &root,
-                crate::compaction::ContextWorkPriority::Foreground,
+                crate::compaction::ContextWorkPriority::Reader,
                 cancellation,
             )
             .await
@@ -904,16 +904,6 @@ impl MessageProcessor {
         };
         hub.shutdown_progress().await;
         result
-    }
-    pub(crate) async fn interrupt_completed_history_for_new_input(
-        &self,
-        workspace: &str,
-        thread: &str,
-    ) {
-        let jobs = self.completed_history_checks.lock().await;
-        if let Some(job) = jobs.get(&(workspace.to_owned(), thread.to_owned())) {
-            job.cancel.cancel();
-        }
     }
     pub(crate) async fn stop_completed_history_check(
         &self,

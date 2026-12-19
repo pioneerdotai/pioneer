@@ -34,6 +34,58 @@ impl CompactionRunner {
         }
     }
 
+    // No prefix cuts or cross-owner reuse for emergency/correction inputs.
+    // These can include retained private text. Bind the complete serialized
+    // request to this owner, projection and prior checkpoint. Each recipient
+    // has independently materialized and authorized its own sources.
+    async fn exact_access(
+        &self,
+        state: &RunnerState,
+        purpose: AttemptPurpose,
+        p: &Portion,
+    ) -> Result<Option<SummaryCompletion>> {
+        let req = &p.request;
+        let mut hash = Sha256::new();
+        extend(
+            &mut hash,
+            (
+                "owner-exact-v1",
+                &self.workspace,
+                &self.snapshot.owner,
+                &self.snapshot.source_epochs,
+                &self.snapshot.expected_checkpoint,
+                &state.previous_checkpoint,
+                state.cursor,
+                purpose,
+                p.source_text_projection_version,
+                &req.selection,
+                self.summarizer.model_budget(),
+                req.instructions(),
+                req.output_cap,
+            ),
+        )?;
+        // Hash large inputs incrementally, without another encoded transcript.
+        extend(
+            &mut hash,
+            (
+                req.input.mode,
+                req.input.coverage_domain,
+                req.input.target_tokens,
+                &req.input.previous_summary,
+                req.input.compact_units.len(),
+                req.input.reference_only.len(),
+            ),
+        )?;
+        for part in &req.input.compact_units {
+            extend(&mut hash, part)?;
+        }
+        for reference in &req.input.reference_only {
+            extend(&mut hash, reference)?;
+        }
+        let key = hash.finalize().into();
+        Ok(self.access(key, &[key]).await?.1)
+    }
+
     pub(super) async fn prepare_shared(
         &self,
         state: &RunnerState,
@@ -46,8 +98,16 @@ impl CompactionRunner {
             .clone()
             .filter(|_| purpose == AttemptPurpose::Portion)
         else {
+            let reuse = if purpose == AttemptPurpose::Correction
+                || self.snapshot.plan.mode == pioneer_compaction::CompactionMode::Emergency
+            {
+                self.exact_access(state, purpose, p).await?
+            } else {
+                // Older, non-neutral runner formats keep their original path.
+                None
+            };
             return Ok(Prepared {
-                reuse: None,
+                reuse,
                 reduction: state.reduction.clone(),
             });
         };
@@ -250,6 +310,9 @@ impl CompactionRunner {
         anchor: [u8; 32],
         keys: &[[u8; 32]],
     ) -> Result<(usize, Option<SummaryCompletion>)> {
+        let _access = pioneer_observability::turn_startup::current_stage(
+            pioneer_observability::turn_startup::Stage::CompactionSummaryAccess,
+        );
         match self.store.compaction_summary_access(anchor, keys).await? {
             SummaryAccess::Produce(ticket) => {
                 *self.summary_lease.lock().await = Some(ticket);

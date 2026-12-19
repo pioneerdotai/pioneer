@@ -8945,11 +8945,6 @@ impl MessageProcessor {
             .cli_runtime_session_transition_mutex(session_instance.key())
             .await;
         let transition = Arc::new(transition_mutex.lock_owned().await);
-        self.interrupt_completed_history_for_new_input(
-            &outcome.started_notification.workspace_id,
-            &outcome.started_notification.thread_id,
-        )
-        .await;
         let mcp_metadata = {
             let _startup_part = pioneer_observability::turn_startup::stage(
                 &pioneer_turn_id,

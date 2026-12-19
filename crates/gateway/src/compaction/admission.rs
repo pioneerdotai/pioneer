@@ -354,6 +354,27 @@ pub(crate) async fn admit_operation(
             .compaction_operation_for_plan(workspace, thread, &prepared.owner, &fingerprint)
             .await?;
     }
+    // A competing or orphaned execution owns its runner generation and
+    // deadline even when its plan is byte-identical. Share proven provider
+    // results, never bind a new Turn to that runner. Keep this identity
+    // stable across restart and preserve explicit blocked/resume handling.
+    if existing.as_ref().is_some_and(|row| {
+        matches!(row.status.as_str(), "running" | "cancelled")
+            && !row.stopped_for_no_progress()
+            && row
+                .execution_turn
+                .as_deref()
+                .is_some_and(|turn| turn != prepared.execution_turn.as_str())
+    }) {
+        fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&(
+            "concurrent-execution-v1",
+            &fingerprint,
+            &prepared.execution_turn,
+        ))?));
+        existing = store
+            .compaction_operation_for_plan(workspace, thread, &prepared.owner, &fingerprint)
+            .await?;
+    }
     let mut record = if let Some(record) = existing {
         record
     } else {

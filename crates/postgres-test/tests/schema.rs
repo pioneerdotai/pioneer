@@ -676,3 +676,26 @@ async fn workflow_records_upgrade_rollback_and_reapply() -> Result<()> {
     })
     .await
 }
+
+#[tokio::test]
+async fn new_input_retires_discovery_without_stopping_the_execution() -> Result<()> {
+    with_empty_database(async |database| {
+        let db = database.connection();
+        let preceding = Migrator::migrations()
+            .iter()
+            .position(|m| m.name() == "m20261219_000022_compaction_input_priority")
+            .context("compaction input migration")?;
+        let hard_stop = "SELECT position('INSERT INTO compaction_execution_stop' in
+            pg_get_functiondef('compaction_root_human_input()'::regprocedure)) > 0 AS value";
+        Migrator::up(db, Some(u32::try_from(preceding)?)).await?;
+        assert!(scalar::<bool>(db, hard_stop, []).await?);
+        Migrator::up(db, Some(1)).await?;
+        assert!(!scalar::<bool>(db, hard_stop, []).await?);
+        Migrator::down(db, Some(1)).await?;
+        assert!(scalar::<bool>(db, hard_stop, []).await?);
+        Migrator::up(db, None).await?;
+        assert!(!scalar::<bool>(db, hard_stop, []).await?);
+        Ok(())
+    })
+    .await
+}
