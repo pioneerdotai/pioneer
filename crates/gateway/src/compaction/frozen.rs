@@ -7773,34 +7773,43 @@ async fn restore_entry_from_payloads(
             if let Some(message) = super::history::legacy_event_message(event.clone())? {
                 candidates.push(FrozenModelCandidate::exact(message));
             }
-            if let Some(message) = super::history::pre_commentary_event_message(event.clone())? {
-                candidates.push(FrozenModelCandidate::exact(message));
+            // Tool events have exactly two relevant forms: the literal event
+            // above and the shared model projection. Commentary, service
+            // filters and input media policies cannot change a tool event.
+            // Avoid folding the same potentially large metadata for each.
+            if !super::working_items::is_tool_event(&event) {
+                if let Some(message) = super::history::pre_commentary_event_message(event.clone())?
+                {
+                    candidates.push(FrozenModelCandidate::exact(message));
+                }
+                if let Some(message) =
+                    super::history::pre_service_filter_event_message(event.clone())?
+                {
+                    candidates.push(FrozenModelCandidate::exact(message));
+                }
+                if let Some(message) =
+                    super::history::pre_commentary_event_message_suppressing_input_copy_media(
+                        event.clone(),
+                    )?
+                {
+                    candidates.push(FrozenModelCandidate::exact(message));
+                }
+                if let Some(message) =
+                    super::history::pre_service_filter_event_message_suppressing_input_copy_media(
+                        event.clone(),
+                    )?
+                {
+                    candidates.push(FrozenModelCandidate::exact(message));
+                }
+                if let Some(message) =
+                    super::history::event_message_suppressing_input_copy_media(event.clone())?
+                {
+                    candidates.push(FrozenModelCandidate::exact(message));
+                }
             }
-            if let Some(message) = super::history::pre_service_filter_event_message(event.clone())?
-            {
-                candidates.push(FrozenModelCandidate::exact(message));
-            }
-            if let Some(message) =
-                super::history::pre_commentary_event_message_suppressing_input_copy_media(
-                    event.clone(),
-                )?
-            {
-                candidates.push(FrozenModelCandidate::exact(message));
-            }
-            if let Some(message) =
-                super::history::pre_service_filter_event_message_suppressing_input_copy_media(
-                    event.clone(),
-                )?
-            {
-                candidates.push(FrozenModelCandidate::exact(message));
-            }
-            if let Some(message) = super::history::event_message(event.clone())? {
-                candidates.push(FrozenModelCandidate::exact(message));
-            }
-            if let Some(message) =
-                super::history::event_message_suppressing_input_copy_media(event.clone())?
-            {
-                candidates.push(FrozenModelCandidate::exact(message));
+            let current = super::history::event_message(event.clone())?;
+            if let Some(message) = &current {
+                candidates.push(FrozenModelCandidate::exact(message.clone()));
             }
             let event_turn = event.turn_id().to_owned();
             let authoritative_input = matches!(
@@ -7819,7 +7828,7 @@ async fn restore_entry_from_payloads(
             let execution = if suppress_copy {
                 super::history::event_message_suppressing_input_copy_media(event)?
             } else {
-                super::history::event_message(event)?
+                current
             };
             let restored = finish_restored_entry(
                 store,

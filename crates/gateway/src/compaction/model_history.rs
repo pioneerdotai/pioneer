@@ -12,7 +12,7 @@ use pioneer_provider::{
     MessageAttachment, MessageContentPart, MessageSourceAlias, Role,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use working_items::{Profile, historical_command_event_json, historical_item_json};
+use working_items::{PreparedTool, Profile, historical_item_json};
 
 pub(super) fn runtime_message(payload: &str) -> Result<ChatMessage> {
     let message = working_items::decode_result(payload)?;
@@ -330,7 +330,7 @@ impl PreparedPage {
         // Tool transfers need the runner's exact neighbor window. An input
         // copy can require suppression based on other accepted inputs.
         if thread == entry.thread_id
-            && !(working_items::is_tool_event(&event)
+            && !(working_items::may_transfer(&event)
                 && raw_bytes >= super::transfer::MIN_ENCODED_BYTES)
             && !is_input_copy(&event)
             && summary_event(event, false, None)?.as_deref() == Some(text.as_str())
@@ -767,20 +767,20 @@ fn project_event(
 /// render. The optional transfer proof inspects this very same projection.
 enum ModelEvent {
     Message(ChatMessage),
-    Tool { text: String, updated: bool },
+    Tool(PreparedTool),
 }
 
 impl ModelEvent {
     fn render(self, profile: Profile<'_>) -> Result<ChatMessage> {
         match self {
             Self::Message(message) => Ok(message),
-            Self::Tool { text, updated } => {
-                let body = working_items::observation(text, updated, profile)?;
-                let label = if updated {
+            Self::Tool(tool) => {
+                let label = if tool.enveloped() {
                     "Recorded historical status; not a successful model response:"
                 } else {
                     "Recorded historical event:"
                 };
+                let body = tool.render(profile)?;
                 Ok(ChatMessage::user(format!("{label}\n{body}")))
             }
         }
@@ -823,18 +823,8 @@ fn prepare_event(
         Projection::User(text) => return Ok(Some(ModelEvent::Message(ChatMessage::user(text)))),
         Projection::Default => {}
     }
-    if working_items::is_tool_event(&event) {
-        return Ok(Some(match &event {
-            Event::ItemCompleted(value) => ModelEvent::Tool {
-                text: historical_item_json(&value.item)?,
-                updated: false,
-            },
-            Event::ItemUpdated(_) => ModelEvent::Tool {
-                text: tool_event_body(&event)?,
-                updated: true,
-            },
-            _ => unreachable!("typed tool event"),
-        }));
+    if let Some(tool) = PreparedTool::from_event(&event)? {
+        return Ok(Some(ModelEvent::Tool(tool)));
     }
     Ok(Some(ModelEvent::Message(match event {
         Event::TurnStarted(value) if !value.input.is_empty() => input_message(&value.input)?,
@@ -862,13 +852,6 @@ fn prepare_event(
             serde_json::to_string(&other)?
         )),
     })))
-}
-
-fn tool_event_body(event: &Event) -> Result<String> {
-    match historical_command_event_json(event)? {
-        Some(projected) => Ok(projected),
-        None => Ok(serde_json::to_string(event)?),
-    }
 }
 
 fn completed_item(
@@ -1118,7 +1101,8 @@ pub(super) async fn summary_source(
     }
     if source.scope.starts_with("event:") || source.scope.starts_with("item:") {
         let event = observation_event(workspace, thread, source, &body)?;
-        let view = prepare_event(
+        let may_transfer = working_items::may_transfer(&event);
+        let mut view = prepare_event(
             event,
             rendering == Some(InputRendering::SuppressCopyMedia),
             true,
@@ -1126,17 +1110,20 @@ pub(super) async fn summary_source(
         )?
         .ok_or_else(|| anyhow::anyhow!("compaction manifest contains non-model source"))?;
         let proof = if let Some((neighbors, cursor)) = window
-            && let ModelEvent::Tool { text, updated } = &view
+            && may_transfer
+            && let ModelEvent::Tool(tool) = &mut view
             && source.scope.starts_with("event:")
-            && text.len() >= super::transfer::MIN_ENCODED_BYTES
+            && tool.original_len() >= super::transfer::MIN_ENCODED_BYTES
         {
-            let doc: serde_json::Value = serde_json::from_str(text)?;
-            let item = if *updated {
-                &doc["payload"]["item"]
-            } else {
-                &doc
-            };
-            super::transfer::detect_item(runner, thread, source, item, neighbors, cursor).await?
+            super::transfer::detect_item(
+                runner,
+                thread,
+                source,
+                tool.transfer_item()?,
+                neighbors,
+                cursor,
+            )
+            .await?
         } else {
             None
         };

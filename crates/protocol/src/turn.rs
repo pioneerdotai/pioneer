@@ -4482,6 +4482,30 @@ impl TurnItem {
         else {
             return None;
         };
+        Some(HistoricalCommandLlmProjection {
+            projection_version: HISTORICAL_COMMAND_LLM_PROJECTION_VERSION,
+            id: id.clone(),
+            tool_name: tool_name.clone(),
+            arguments: deduplicated_command_arguments(arguments, command, cwd.as_deref()),
+            status: *status,
+            command: command.clone(),
+            cwd: cwd.clone(),
+            success: *success,
+            outcome: outcome.clone(),
+            recovery: recovery.clone(),
+            result: HistoricalCommandResult::from_payloads(output_policy, display, storage),
+        })
+    }
+}
+
+impl HistoricalCommandResult {
+    /// Shell-backed tools share the same output, source and status rules
+    /// regardless of whether a runtime reported a native command or a tool.
+    pub fn from_payloads(
+        output_policy: &ToolOutputPolicySnapshot,
+        display: &ToolDisplayPayload,
+        storage: &ToolStoragePayload,
+    ) -> Self {
         let mut shell_views = Vec::new();
         let mut structured = Vec::new();
         let mut omitted = false;
@@ -4619,24 +4643,12 @@ impl TurnItem {
             Some(max_bytes) => bound_historical_outputs(outputs, max_bytes),
             None => (outputs, false),
         };
-        Some(HistoricalCommandLlmProjection {
-            projection_version: HISTORICAL_COMMAND_LLM_PROJECTION_VERSION,
-            id: id.clone(),
-            tool_name: tool_name.clone(),
-            arguments: deduplicated_command_arguments(arguments, command, cwd.as_deref()),
-            status: *status,
-            command: command.clone(),
-            cwd: cwd.clone(),
-            success: *success,
-            outcome: outcome.clone(),
-            recovery: recovery.clone(),
-            result: HistoricalCommandResult {
-                outputs,
-                representations,
-                output_omitted_by_policy: omitted,
-                llm_truncated,
-            },
-        })
+        Self {
+            outputs,
+            representations,
+            output_omitted_by_policy: omitted,
+            llm_truncated,
+        }
     }
 }
 

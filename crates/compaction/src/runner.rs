@@ -4,20 +4,10 @@
 use crate::{ATTEMPT_MILLIS, ModelBudget, summary::SummaryRetryFeedback};
 use serde::{Deserialize, Serialize};
 
-/// The next source-text representation after main's historical-command v1.
-pub const PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION: u32 = 2;
-/// Adds typed legacy Task-basis projection without changing v0/v1/v2 cursor offsets.
-pub const PORTABLE_TASK_BASIS_SOURCE_TEXT_PROJECTION_VERSION: u32 = 3;
-/// Adds typed commentary projection while preserving every earlier cursor representation.
-pub const COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION: u32 = 4;
-/// Pinned at admission, including across partial source retries.
-pub const TRANSFER_SOURCE_TEXT_PROJECTION_VERSION: u32 = 5;
-/// Bounded tool results and deduplicated observations. Only new admissions
-/// select this representation, including for reference-only material.
-pub const WORKING_ITEM_SOURCE_TEXT_PROJECTION_VERSION: u32 = 6;
-/// Source offsets into the shared model history rendering. Never reinterpret
-/// a persisted cursor (including one on a source boundary) as this version.
-pub const MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION: u32 = 7;
+/// Compatibility of unfinished work with the current model history.
+/// Change this when the same cursor could refer to different text. Published
+/// checkpoints are identified by their source coverage, independently of this.
+pub const MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION: u32 = 9;
 
 /// Sparse instructions for sources represented by another input in the
 /// accepted model history. Keys are final manifest ordinals, never payloads.
@@ -143,8 +133,7 @@ pub struct RunnerState {
     #[serde(default)]
     pub overflow_input_ceiling: Option<u64>,
     pub target_tokens: u64,
-    /// Text representation used by persisted character cursors. Version zero
-    /// is the legacy canonical payload and is retained for pre-upgrade runs.
+    /// Missing stamps deserialize to zero and cannot resume.
     #[serde(default)]
     pub source_text_projection_version: u32,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -180,6 +169,10 @@ pub enum RunnerAction {
 }
 
 impl RunnerState {
+    pub fn has_current_projection(&self) -> bool {
+        self.source_text_projection_version == MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION
+    }
+
     pub fn new(
         deadline_ms: u64,
         model: &ModelBudget,
@@ -202,7 +195,7 @@ impl RunnerState {
             overflow_rejections: 0,
             overflow_input_ceiling: None,
             target_tokens,
-            source_text_projection_version: COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION,
+            source_text_projection_version: MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION,
             input_renderings: Default::default(),
             cursor: SourceCursor::default(),
             previous_checkpoint,
@@ -521,12 +514,14 @@ impl RunnerState {
     /// Invalid completions resume only through a new foreground admission.
     /// Missing legacy phase is unambiguous only before any correction.
     pub fn can_resume_invalid_completion(&self) -> bool {
-        matches!(
-            self.phase,
-            RunnerPhase::Failed {
-                kind: FailureKind::InvalidCompletion
-            }
-        ) && self.cursor > SourceCursor::default()
+        self.has_current_projection()
+            && matches!(
+                self.phase,
+                RunnerPhase::Failed {
+                    kind: FailureKind::InvalidCompletion
+                }
+            )
+            && self.cursor > SourceCursor::default()
             && self.previous_checkpoint.is_some()
             && match self.resume_phase {
                 Some(RunnerPhase::Ready {
@@ -561,12 +556,14 @@ impl RunnerState {
     /// Before the first candidate there is no checkpoint to restore: the
     /// frozen plan itself is the starting point. Never refund a spent call.
     pub fn resume_background_deadline(&self, deadline_ms: u64) -> Option<Self> {
-        if !matches!(
-            self.phase,
-            RunnerPhase::Failed {
-                kind: FailureKind::Deadline
-            }
-        ) || deadline_ms <= self.deadline_ms
+        if !self.has_current_projection()
+            || !matches!(
+                self.phase,
+                RunnerPhase::Failed {
+                    kind: FailureKind::Deadline
+                }
+            )
+            || deadline_ms <= self.deadline_ms
             || self
                 .portion_attempts
                 .checked_sub(self.overflow_rejections)?
@@ -602,12 +599,14 @@ impl RunnerState {
     }
 
     pub fn can_resume_deadline(&self) -> bool {
-        matches!(
-            self.phase,
-            RunnerPhase::Failed {
-                kind: FailureKind::Deadline
-            }
-        ) && self.cursor > SourceCursor::default()
+        self.has_current_projection()
+            && matches!(
+                self.phase,
+                RunnerPhase::Failed {
+                    kind: FailureKind::Deadline
+                }
+            )
+            && self.cursor > SourceCursor::default()
             && self.previous_checkpoint.is_some()
             && (self.resume_phase.is_some() || self.corrections == 0)
             && self.observation.as_ref().is_none_or(|o| {
@@ -923,6 +922,28 @@ mod tests {
             }
         );
         assert!(failed.resume_background_deadline(2_700_000).is_none());
+    }
+
+    #[test]
+    fn incompatible_text_rejects_partial_and_boundary_resumes() {
+        let mut initial = state().terminate(FailureKind::Deadline).unwrap();
+        assert!(initial.resume_background_deadline(1_800_000).is_some());
+        initial.source_text_projection_version = 0;
+        assert!(initial.resume_background_deadline(1_800_000).is_none());
+        for character in [0, 123] {
+            let mut progress = state();
+            progress.cursor = SourceCursor {
+                unit: 1,
+                source: 0,
+                character,
+            };
+            progress.previous_checkpoint = Some("unpublished".into());
+            let mut expired = progress.terminate(FailureKind::Deadline).unwrap();
+            assert!(expired.can_resume_deadline());
+            expired.source_text_projection_version =
+                MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION - 1;
+            assert!(restart(&expired).resume_deadline(1_800_000, false).is_err());
+        }
     }
 
     #[test]

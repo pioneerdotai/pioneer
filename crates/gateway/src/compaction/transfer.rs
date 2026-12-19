@@ -8,10 +8,12 @@ fn sum(s: &str) -> String {
 }
 pub(super) const MIN_ENCODED_BYTES: usize = 8192;
 const TOOL: &str = "mcp_pioneer_sheets_files_upload_append";
+pub(super) fn is_append(item: &Value) -> bool {
+    item["type"] == "dynamicToolCall" && item["toolName"] == TOOL
+}
 fn append(item: &Value) -> Option<(String, Value)> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    if item["type"] != "dynamicToolCall"
-        || item["toolName"] != TOOL
+    if !is_append(item)
         || item["storage"]["metadata"]["canonicalCallableName"]["value"] != TOOL
         || item["storage"]["metadata"]["serverName"]["value"] != "pioneer-sheets"
         || item["storage"]["metadata"]["canonicalSchemaFingerprint"]["value"]
@@ -40,23 +42,6 @@ fn append(item: &Value) -> Option<(String, Value)> {
         json!({"bytes":raw.len(),"sha256":sha,"offset":offset,"success":item["success"]}),
     ))
 }
-pub(super) async fn detect(
-    actor: &CompactionRunner,
-    thread: &str,
-    s: &SourceRef,
-    t: &str,
-    neighbors: &[pioneer_crud::compaction::ManifestEntry],
-    cur: SourceCursor,
-) -> Result<Option<Value>> {
-    if t.len() < MIN_ENCODED_BYTES || !s.scope.starts_with("event:") {
-        return Ok(None);
-    }
-    let Ok(j) = serde_json::from_str::<Value>(t) else {
-        return Ok(None);
-    };
-    detect_item(actor, thread, s, &j["payload"]["item"], neighbors, cur).await
-}
-
 pub(super) async fn detect_item(
     actor: &CompactionRunner,
     thread: &str,
@@ -137,64 +122,13 @@ pub(super) async fn detect_item(
     }
     Ok(None)
 }
-pub(super) fn typed(s: &SourceRef, raw: &str) -> bool {
+fn typed(s: &SourceRef, raw: &str) -> bool {
     if !s.scope.starts_with("event:")
         || !(raw.contains("dynamicToolCall") || raw.contains("commandExecution"))
     {
         return false;
     }
-    serde_json::from_str(raw).is_ok_and(|event| working_items::is_tool_event(&event))
-}
-pub(super) fn fold_display(item: &mut Value) -> bool {
-    if item["type"] != "dynamicToolCall"
-        || item["display"]["kind"] != "summary"
-        || item["storage"]["kind"] != "metadata"
-        || item["display"]["metadata"].is_null()
-        || item["display"]["metadata"] != item["storage"]["metadata"]
-        || item["display"].get("metadataFrom").is_some()
-    {
-        return false;
-    }
-    let Some(display) = item["display"].as_object_mut() else {
-        return false;
-    };
-    display.remove("metadata");
-    display.insert("metadataFrom".into(), json!("storage.metadata"));
-    true
-}
-
-pub(super) fn fold(t: String) -> Result<String> {
-    if !t.contains("dynamicToolCall") {
-        return Ok(t);
-    }
-    let Ok(mut j) = serde_json::from_str::<Value>(&t) else {
-        return Ok(t);
-    };
-    let Some(item) = j.pointer_mut("/payload/item") else {
-        return Ok(t);
-    };
-    if !fold_display(item) {
-        return Ok(t);
-    }
-    let squashed = serde_json::to_string(&j)?;
-    if squashed.len() >= t.len() {
-        return Ok(t);
-    }
-    Ok(squashed)
-}
-pub(super) async fn render(
-    actor: &CompactionRunner,
-    thread: &str,
-    s: &SourceRef,
-    t: String,
-    neighbors: &[pioneer_crud::compaction::ManifestEntry],
-    cur: SourceCursor,
-) -> Result<String> {
-    let proof = detect(actor, thread, s, &t, neighbors, cur).await?;
-    let Some(v) = proof else { return Ok(t) };
-    let mut j: Value = serde_json::from_str(&t)?;
-    apply_proof(&mut j["payload"]["item"], &v)?;
-    Ok(serde_json::to_string(&j)?)
+    serde_json::from_str(raw).is_ok_and(|event| working_items::may_transfer(&event))
 }
 
 pub(super) fn apply_proof(item: &mut Value, v: &Value) -> Result<()> {
@@ -249,26 +183,5 @@ mod tests {
             *bad.pointer_mut(path).unwrap() = Value::Null;
             assert!(append(&bad).is_none(), "{path}");
         }
-    }
-    #[test]
-    fn metadata_projection_is_reversible_and_keeps_distinct_display_values() {
-        let meta = json!({"id":"identifier","details":"record".repeat(50)});
-        let mut doc = json!({"payload":{"item":{"type":"dynamicToolCall","display":{"kind":"summary","metadata":meta},
-            "storage":{"kind":"metadata","metadata":meta},"status":"failed"}}});
-        let compact = fold(doc.to_string()).unwrap();
-        let mut restored: Value = serde_json::from_str(&compact).unwrap();
-        let item = &mut restored["payload"]["item"];
-        assert_eq!(
-            item["display"]
-                .as_object_mut()
-                .unwrap()
-                .remove("metadataFrom")
-                .unwrap(),
-            "storage.metadata"
-        );
-        item["display"]["metadata"] = item["storage"]["metadata"].clone();
-        assert_eq!(restored, doc);
-        doc["payload"]["item"]["display"]["metadata"]["id"] = json!("another");
-        assert_eq!(fold(doc.to_string()).unwrap(), doc.to_string());
     }
 }

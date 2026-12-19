@@ -56,11 +56,7 @@ pub(crate) async fn restore_tool_result(
         }
         return Ok(restored);
     }
-    super::working_items::restore_result(
-        message,
-        reference,
-        super::working_items::Profile::Provider,
-    )
+    pioneer_agent::compaction::restored_tool_result_message(message, reference)
 }
 
 async fn read_presentation(

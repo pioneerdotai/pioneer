@@ -209,9 +209,8 @@ pub(super) async fn admit_operation_for_check(
         .as_deref()
         .filter(|_| prepared.user_initiated)
         .and_then(|parent| parent.strip_prefix(&preparation_prefix));
-    // A changed identity must fail visibly instead of creating a fresh operation
-    // over history that already has saved progress. This lookup is bounded to one
-    // stopped operation and is never used to transplant its plan or cursor.
+    // Only stopped work under the current rendering rules can fence admission.
+    // A different plan must not silently overwrite compatible progress.
     let stopped_progress = store
         .compaction_invalid_completion_progress(workspace, thread, &prepared.owner)
         .await?;
@@ -338,6 +337,9 @@ pub(super) async fn admit_operation_for_check(
         &prepared.plan.fingerprint,
         &prepared.target_identity,
         pioneer_protocol::HISTORICAL_COMMAND_LLM_PROJECTION_VERSION,
+        // Scope the cursor and intermediate candidates to these rendering rules.
+        // The published head and its source coverage have already been selected.
+        MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION,
         selection,
         &budget,
         prepared.target_tokens,
@@ -649,11 +651,6 @@ pub(super) async fn admit_operation_for_check(
         prepared.target_tokens,
         prepared.summary_basis,
     )?;
-    ensure!(
-        initial.source_text_projection_version
-            == pioneer_compaction::runner::COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION,
-        "runner and commentary source projections disagree"
-    );
     if snapshot.plan.mode == pioneer_compaction::CompactionMode::Normal {
         let basis_in_manifest = prepared
             .manifest
@@ -677,7 +674,6 @@ pub(super) async fn admit_operation_for_check(
             ..Default::default()
         });
     }
-    initial.source_text_projection_version = MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION;
     initial.input_renderings = input_renderings;
     store
         .compaction_activate_runner(&snapshot.id, &initial)

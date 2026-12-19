@@ -529,12 +529,7 @@ async fn aihubmix_signed_tool_round_survives_cold_and_accepted_history_storage()
         .unwrap();
     let summary = f
         .runner
-        .summary_source(
-            "thread",
-            &round.reference,
-            MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION,
-            None,
-        )
+        .render_source("thread", &round.reference, None, None)
         .await
         .unwrap();
     assert!(summary.contains("signed-call"));
@@ -588,8 +583,7 @@ async fn aihubmix_signed_tool_round_survives_cold_and_accepted_history_storage()
     }
 }
 
-#[tokio::test]
-async fn working_item_summary_leaves_responses_request_bytes_unchanged() {
+async fn responses_bodies(histories: [Vec<ChatMessage>; 2]) -> Vec<axum::body::Bytes> {
     use pioneer_provider::providers::{AuthStyle, ResponsesApiCompatibleProvider};
     super::super::load_test_catalog();
     let (root, mut wire, server) = wire_server().await;
@@ -605,52 +599,13 @@ async fn working_item_summary_leaves_responses_request_bytes_unchanged() {
     let provider = registry
         .get_or_create_for_workspace("ws", "wire-fixture")
         .unwrap();
-    let mut full = ChatMessage::tool_result(
-        "call_file",
-        "read_file",
-        format!("start {} end", "data 🌍".repeat(9000)),
-    );
-    full.application_context = Some(json!({"model_result_token_limit": 1024}));
-    // Build the baseline directly with the pre-refactor agent renderer.
-    let reference =
-        json!({"workspace_id":"ws","thread_id":"thread","turn_id":"turn","item_id":"item"})
-            .to_string();
-    let baseline =
-        pioneer_agent::compaction::restored_tool_result_message(&full, &reference).unwrap();
-    let payload = serde_json::to_string(&pioneer_tools::ToolResultView::Json {
-        value: serde_json::to_value(&full).unwrap(),
-        truncated: false,
-    })
-    .unwrap();
-    let locator = working_items::result_reference("ws", "thread", "turn", "item");
-    let summary = working_items::summary_result(payload.clone(), &locator).unwrap();
-    assert!(summary.len() < payload.len());
-    let restored = working_items::restore_result(
-        &working_items::decode_result(&payload).unwrap(),
-        &locator,
-        working_items::Profile::Provider,
-    )
-    .unwrap();
-    assert_eq!(restored, baseline);
     let mut bodies = Vec::new();
-    for result in [baseline, restored] {
+    for messages in histories {
         let request = ChatRequest {
             model: "gpt-5.1".into(),
             service_mode: None,
             tool_declarations: None,
-            messages: vec![
-                ChatMessage::user("Read the file"),
-                ChatMessage::assistant_tool_calls(
-                    None::<String>,
-                    vec![ProviderToolCall {
-                        id: "call_file".into(),
-                        name: "read_file".into(),
-                        arguments: "{}".into(),
-                    }],
-                ),
-                result,
-                ChatMessage::user("Continue"),
-            ],
+            messages,
             temperature: None,
             max_tokens: Some(100),
             tools: None,
@@ -671,8 +626,127 @@ async fn working_item_summary_leaves_responses_request_bytes_unchanged() {
         bodies.push(wire.recv().await.unwrap());
     }
     server.abort();
+    bodies
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn working_item_summary_leaves_responses_request_bytes_unchanged() {
+    let f = fixture("unused", vec![], true, false).await;
+    let mut full = ChatMessage::tool_result(
+        "call_file",
+        "read_file",
+        format!("start {} end", "data 🌍".repeat(9000)),
+    );
+    full.application_context = Some(json!({"model_result_token_limit": 1024}));
+    // Build the baseline directly with the pre-refactor agent renderer.
+    let reference =
+        json!({"workspace_id":"ws","thread_id":"thread","turn_id":"turn","item_id":"item"})
+            .to_string();
+    let baseline =
+        pioneer_agent::compaction::restored_tool_result_message(&full, &reference).unwrap();
+    let payload = serde_json::to_string(&pioneer_tools::ToolResultView::Json {
+        value: serde_json::to_value(&full).unwrap(),
+        truncated: false,
+    })
+    .unwrap();
+    let locator = working_items::result_reference("ws", "thread", "turn", "item");
+    f.store.database_connection().execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO turn_llm_context(id,turn_id,item_id,sequence,source,payload,output_policy_snapshot,created_at)
+         VALUES('tool','turn','item',1,'tool_result_v2',$1,'{}',CURRENT_TIMESTAMP)",
+        [payload.clone().into()],
+    )).await.unwrap();
+    let source = f
+        .store
+        .compaction_source_page("ws", "thread", "turn", PagedSource::ProviderContext, 0)
+        .await
+        .unwrap()
+        .entries
+        .remove(0)
+        .reference;
+    let summary = f
+        .runner
+        .render_source("thread", &source, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<ChatMessage>(&summary)
+            .unwrap()
+            .content,
+        baseline.content
+    );
+    assert!(summary.len() < payload.len());
+    let restored = thread_pages::restore_tool_result(
+        &f.store,
+        &working_items::decode_result(&payload).unwrap(),
+        &locator,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored, baseline);
+    let bodies = responses_bodies([baseline, restored].map(|result| {
+        vec![
+            ChatMessage::user("Read the file"),
+            ChatMessage::assistant_tool_calls(
+                None::<String>,
+                vec![ProviderToolCall {
+                    id: "call_file".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            result,
+            ChatMessage::user("Continue"),
+        ]
+    }))
+    .await;
     assert_eq!(
         bodies[0], bodies[1],
         "the complete encoded provider request must be stable"
     );
+}
+
+#[tokio::test]
+async fn cli_history_has_one_copy_per_field_and_a_stable_responses_prefix() {
+    let event = [
+        super::working_item_tests::cli_task_event(false),
+        super::working_item_tests::search_event(),
+    ];
+    let reload = serde_json::from_slice(&serde_json::to_vec(&event).unwrap()).unwrap();
+    let mut histories = [event, reload].map(|[task, search]| {
+        vec![
+            ChatMessage::user("Wait for the task"),
+            history::event_message(task).unwrap().unwrap(),
+            history::event_message(search).unwrap().unwrap(),
+            ChatMessage::user("Continue"),
+        ]
+    });
+    histories[1].push(ChatMessage::assistant("Done"));
+    histories[1].push(ChatMessage::user("Next"));
+    let bodies = responses_bodies(histories).await;
+    for body in &bodies {
+        let wire = std::str::from_utf8(body).unwrap();
+        for marker in [
+            "cli-argument-marker",
+            "cli-result-marker",
+            "cli-server-marker",
+            "display-only",
+            "search-query-marker",
+            "search-result-marker",
+            "search-icon-marker",
+        ] {
+            assert_eq!(wire.matches(marker).count(), 1, "{marker}");
+        }
+    }
+    let inputs = bodies
+        .iter()
+        .map(|body| {
+            let request: Value = serde_json::from_slice(body).unwrap();
+            request["input"].as_array().unwrap().clone()
+        })
+        .collect::<Vec<_>>();
+    assert!(inputs[1].len() > inputs[0].len());
+    assert!(inputs[1].starts_with(&inputs[0]));
 }

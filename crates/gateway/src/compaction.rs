@@ -14,15 +14,12 @@ pub(crate) use coverage::{CheckpointGraphResolver, observe_preparation_work};
 mod delivered;
 pub(crate) mod frozen;
 mod history;
-mod legacy_summary;
 mod model_history;
 #[cfg(test)]
 pub(crate) use history::load_exact_line_history;
 #[cfg(test)]
 pub(crate) use history::pause_selected_turn_load;
 pub(crate) use history::provider_round_aliases;
-#[cfg(test)]
-use legacy_summary::*;
 pub(crate) mod legacy_task_notices;
 mod native;
 pub(crate) mod native_budget;
@@ -50,10 +47,6 @@ pub(crate) use background_history::{
 };
 #[cfg(test)]
 pub(crate) use history::{event_message, load_line_history, load_task_line_history};
-use pioneer_compaction::runner::{
-    MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION, TRANSFER_SOURCE_TEXT_PROJECTION_VERSION,
-    WORKING_ITEM_SOURCE_TEXT_PROJECTION_VERSION,
-};
 #[cfg(test)]
 pub(crate) fn legacy_event_message(
     event: pioneer_crud::CanonicalTurnEventPayload,
@@ -70,9 +63,8 @@ pub(crate) use tool_outcomes::{
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use pioneer_compaction::runner::{
-    AttemptPurpose, COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION, FailureDiagnostic, FailureKind,
-    InputRendering, InputRenderings, PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION,
-    PORTABLE_TASK_BASIS_SOURCE_TEXT_PROJECTION_VERSION, RunnerAction, RunnerPhase, RunnerState,
+    AttemptPurpose, FailureDiagnostic, FailureKind, InputRendering, InputRenderings,
+    MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION, RunnerAction, RunnerPhase, RunnerState,
     SourceCursor,
 };
 use pioneer_compaction::summary::{
@@ -296,33 +288,12 @@ pub(crate) enum CompactionExit {
 struct Portion {
     request: SummaryRequest,
     cursor: SourceCursor,
-    source_text_projection_version: u32,
     completed: Vec<SourceRef>,
     final_portion: bool,
 }
 
 const RUNNER_FRAGMENT_CHARACTERS: u64 = 16_384;
 const RUNNER_INDEX_STRIDE: u64 = 1_024;
-
-fn source_text_projection_for_cursor(state: &RunnerState, _source: &SourceRef) -> u32 {
-    if state.cursor.character > 0 {
-        state.source_text_projection_version
-    } else {
-        projection_for_next_source(state)
-    }
-}
-
-// Resuming a pre-v6 operation must preserve its text, including at a unit
-// boundary where the character offset alone would not distinguish versions.
-fn projection_for_next_source(state: &RunnerState) -> u32 {
-    if state.source_text_projection_version >= WORKING_ITEM_SOURCE_TEXT_PROJECTION_VERSION {
-        state.source_text_projection_version
-    } else if state.reduction.is_some() {
-        TRANSFER_SOURCE_TEXT_PROJECTION_VERSION
-    } else {
-        COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-    }
-}
 
 struct IndexedPayload {
     text: String,
@@ -387,7 +358,6 @@ impl IndexedPayload {
 struct ActivePayload {
     thread: String,
     source: SourceRef,
-    projection_version: u32,
     rendering: Option<InputRendering>,
     payload: Arc<IndexedPayload>,
 }
@@ -498,28 +468,11 @@ impl CompactionRunner {
         source: &SourceRef,
         character_offset: u64,
     ) -> Result<CanonicalFragment> {
-        self.active_payload_fragment_with_projection(
-            thread,
-            source,
-            character_offset,
-            pioneer_protocol::HISTORICAL_COMMAND_LLM_PROJECTION_VERSION,
-        )
-        .await
-    }
-
-    #[cfg(test)]
-    async fn active_payload_fragment_with_projection(
-        &self,
-        thread: &str,
-        source: &SourceRef,
-        character_offset: u64,
-        projection_version: u32,
-    ) -> Result<CanonicalFragment> {
         self.active_payload_window(
             thread,
             source,
             character_offset,
-            (projection_version, None),
+            None,
             &[],
             SourceCursor::default(),
         )
@@ -528,46 +481,29 @@ impl CompactionRunner {
 
     /// Rebuild one source at a time. The owner is the manifest entry's
     /// thread, even when a descendant is driving this operation.
-    #[cfg(test)]
-    async fn summary_source(
-        &self,
-        thread: &str,
-        source: &SourceRef,
-        version: u32,
-        window: Option<(&[pioneer_crud::compaction::ManifestEntry], SourceCursor)>,
-    ) -> Result<String> {
-        self.render_source(thread, source, version, window, None)
-            .await
-    }
-
     async fn render_source(
         &self,
         thread: &str,
         source: &SourceRef,
-        version: u32,
         window: Option<(&[pioneer_crud::compaction::ManifestEntry], SourceCursor)>,
         rendering: Option<InputRendering>,
     ) -> Result<String> {
-        if version == MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION {
-            if rendering.is_none()
-                && let Some(text) = self.prepared_page.get(thread, source)
-            {
-                ensure!(
-                    self.store
-                        .compaction_references_current(
-                            &self.workspace,
-                            thread,
-                            std::slice::from_ref(source)
-                        )
-                        .await?,
-                    "source unavailable or stale"
-                );
-                return Ok(text.to_owned());
-            }
-            return model_history::summary_source(self, thread, source, window, rendering).await;
+        if rendering.is_none()
+            && let Some(text) = self.prepared_page.get(thread, source)
+        {
+            ensure!(
+                self.store
+                    .compaction_references_current(
+                        &self.workspace,
+                        thread,
+                        std::slice::from_ref(source)
+                    )
+                    .await?,
+                "source unavailable or stale"
+            );
+            return Ok(text.to_owned());
         }
-        self.legacy_summary_source(thread, source, version, window)
-            .await
+        model_history::summary_source(self, thread, source, window, rendering).await
     }
 
     async fn active_payload_window(
@@ -575,7 +511,7 @@ impl CompactionRunner {
         thread: &str,
         source: &SourceRef,
         character_offset: u64,
-        (projection_version, rendering): (u32, Option<InputRendering>),
+        rendering: Option<InputRendering>,
         neighbors: &[pioneer_crud::compaction::ManifestEntry],
         cur: SourceCursor,
     ) -> Result<CanonicalFragment> {
@@ -584,7 +520,6 @@ impl CompactionRunner {
             if let Some(active) = cache.as_ref()
                 && active.thread == thread
                 && active.source == *source
-                && active.projection_version == projection_version
                 && active.rendering == rendering
             {
                 Some(active.payload.clone())
@@ -611,13 +546,7 @@ impl CompactionRunner {
             }
             None => {
                 let text = self
-                    .render_source(
-                        thread,
-                        source,
-                        projection_version,
-                        Some((neighbors, cur)),
-                        rendering,
-                    )
+                    .render_source(thread, source, Some((neighbors, cur)), rendering)
                     .await?;
                 #[cfg(test)]
                 self.active_payload_loads
@@ -626,7 +555,6 @@ impl CompactionRunner {
                 *self.active_payload.lock().await = Some(ActivePayload {
                     thread: thread.to_owned(),
                     source: source.clone(),
-                    projection_version,
                     rendering,
                     payload: payload.clone(),
                 });
@@ -638,24 +566,13 @@ impl CompactionRunner {
 
     #[cfg(test)]
     async fn reference_excerpts(&self) -> Result<&Vec<ReferenceExcerpt>> {
-        self.reference_excerpts_for(
-            COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION,
-            &InputRenderings::new(),
-        )
-        .await
+        self.reference_excerpts_for(&InputRenderings::new()).await
     }
 
     async fn reference_excerpts_for(
         &self,
-        version: u32,
         renderings: &InputRenderings,
     ) -> Result<&Vec<ReferenceExcerpt>> {
-        // Legacy references used commentary v4 even for v5 transfer runs.
-        let version = if version >= WORKING_ITEM_SOURCE_TEXT_PROJECTION_VERSION {
-            version
-        } else {
-            COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-        };
         self.reference_excerpts
             .get_or_try_init(|| async {
                 let entries = self
@@ -668,7 +585,6 @@ impl CompactionRunner {
                         .render_source(
                             &entry.thread_id,
                             &entry.source,
-                            version,
                             None,
                             renderings.get(&entry.ordinal).copied(),
                         )
@@ -859,6 +775,10 @@ impl CompactionRunner {
             }
         };
         if !matches!(state.action(self.clock.now_ms()), RunnerAction::Terminal) {
+            ensure!(
+                state.has_current_projection(),
+                "incompatible compaction cursor"
+            );
             if self.observer.started(operation, &state).await.is_err() {
                 tracing::warn!("compaction observer unavailable");
             }
@@ -1166,8 +1086,6 @@ impl CompactionRunner {
                             } else {
                                 prepared.reduction
                             };
-                            next.source_text_projection_version =
-                                portion.source_text_projection_version;
                             state = self.persist(&state, next, Some(&checkpoint)).await?;
                             self.release_summary(Some(&checkpoint)).await;
                         }
@@ -1345,25 +1263,19 @@ impl CompactionRunner {
             return Ok(Portion {
                 request,
                 cursor: state.cursor,
-                source_text_projection_version: state.source_text_projection_version,
                 completed: vec![],
                 final_portion: true,
             });
         }
         // Build bounded reference-only excerpts before materializing the active
         // full payload. They are reused across portions and retries.
-        // Reference-only excerpts carry no cursor or coverage, so they can use
-        // current portable-text rules while retaining accepted service bodies.
         let reference_excerpts = if neutral {
             request.input.coverage_domain = pioneer_compaction::CoverageDomain::WorkingContext;
             &[][..]
         } else {
-            self.reference_excerpts_for(
-                state.source_text_projection_version,
-                &state.input_renderings,
-            )
-            .await?
-            .as_slice()
+            self.reference_excerpts_for(&state.input_renderings)
+                .await?
+                .as_slice()
         };
         let mut reference_scopes = BTreeMap::<&str, Vec<SourceRef>>::new();
         for excerpt in reference_excerpts {
@@ -1393,8 +1305,6 @@ impl CompactionRunner {
         let first = window
             .first()
             .ok_or_else(|| anyhow::anyhow!("no source progress available"))?;
-        let mut source_text_projection_version =
-            source_text_projection_for_cursor(state, &first.source);
         if first.source.scope.starts_with("checkpoint:")
             && Some(first.source.id.as_str()) == self.snapshot.expected_checkpoint.as_deref()
             && state.previous_checkpoint == self.snapshot.expected_checkpoint
@@ -1408,10 +1318,7 @@ impl CompactionRunner {
                 &first.thread_id,
                 &first.source,
                 state.cursor.character,
-                (
-                    source_text_projection_version,
-                    state.input_renderings.get(&first.ordinal).copied(),
-                ),
+                state.input_renderings.get(&first.ordinal).copied(),
                 &window,
                 state.cursor,
             )
@@ -1448,7 +1355,7 @@ impl CompactionRunner {
         let mut completed = Vec::new();
         // Save only positions at complete unit boundaries, not a full request
         // clone each time a unit finishes. Truncate once if the next unit fails.
-        let mut boundary: Option<(usize, SourceCursor, u32, usize, bool)> = None;
+        let mut boundary: Option<(usize, SourceCursor, usize, bool)> = None;
         let origin = first.thread_id.clone();
         let base = if neutral { first.unit } else { 0 };
         let isolate_first = neutral && shared::isolate_first(&window);
@@ -1480,10 +1387,7 @@ impl CompactionRunner {
                     &entry.thread_id,
                     &entry.source,
                     cursor.character,
-                    (
-                        source_text_projection_version,
-                        state.input_renderings.get(&entry.ordinal).copied(),
-                    ),
+                    state.input_renderings.get(&entry.ordinal).copied(),
                     page,
                     cursor,
                 )
@@ -1506,13 +1410,12 @@ impl CompactionRunner {
             let separator = u64::from(!request.input.compact_units.is_empty());
             let units = summary_component_units(&part)?.saturating_add(separator);
             if !self.portion_fits(state, sizing.with(units), request.output_cap) {
-                if let Some((parts, saved_cursor, projection, covered, final_portion)) = boundary {
+                if let Some((parts, saved_cursor, covered, final_portion)) = boundary {
                     request.input.compact_units.truncate(parts);
                     completed.truncate(covered);
                     return Ok(Portion {
                         request,
                         cursor: saved_cursor,
-                        source_text_projection_version: projection,
                         completed,
                         final_portion,
                     });
@@ -1521,7 +1424,6 @@ impl CompactionRunner {
                     return Ok(Portion {
                         request,
                         cursor,
-                        source_text_projection_version,
                         completed,
                         final_portion: false,
                     });
@@ -1568,7 +1470,6 @@ impl CompactionRunner {
                         source: source_index,
                         character,
                     },
-                    source_text_projection_version,
                     completed,
                     final_portion: false,
                 });
@@ -1610,14 +1511,10 @@ impl CompactionRunner {
                         character: 0,
                     },
                 };
-                if next.is_some() {
-                    source_text_projection_version = projection_for_next_source(state);
-                }
                 if finishes_unit {
                     boundary = Some((
                         request.input.compact_units.len(),
                         cursor,
-                        source_text_projection_version,
                         completed.len(),
                         next.is_none(),
                     ));
@@ -1626,20 +1523,18 @@ impl CompactionRunner {
                     return Ok(Portion {
                         request,
                         cursor,
-                        source_text_projection_version,
                         completed,
                         final_portion: true,
                     });
                 }
             }
         }
-        if let Some((parts, cursor, projection, covered, final_portion)) = boundary {
+        if let Some((parts, cursor, covered, final_portion)) = boundary {
             request.input.compact_units.truncate(parts);
             completed.truncate(covered);
             return Ok(Portion {
                 request,
                 cursor,
-                source_text_projection_version: projection,
                 completed,
                 final_portion,
             });
@@ -1651,7 +1546,6 @@ impl CompactionRunner {
         Ok(Portion {
             request,
             cursor,
-            source_text_projection_version,
             completed,
             final_portion: false,
         })

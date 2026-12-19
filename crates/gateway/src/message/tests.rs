@@ -89816,6 +89816,7 @@ async fn completed_history_resumes_a_committed_prefix_after_cancellation_and_new
             .is_some()
     );
 
+    crate::compaction::test_support::remove_published_runner_stamp(store, &prefix).await;
     append("cumulative-4", "late input to retain").await;
     let preflight = crate::compaction::observe_completed_history_preflight(
         store,
@@ -89845,9 +89846,10 @@ async fn completed_history_resumes_a_committed_prefix_after_cancellation_and_new
     assert_eq!(resume.applied.lock().unwrap().len(), 2);
     assert_eq!(
         store.compaction_head(&owner).await.unwrap(),
-        Some(final_head)
+        Some(final_head.clone())
     );
 
+    crate::compaction::test_support::remove_published_runner_stamp(store, &final_head).await;
     let calls = provider.call_count();
     assert!(
         run("cumulative-4", resume, CancellationToken::new())

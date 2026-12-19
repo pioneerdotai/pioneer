@@ -57,7 +57,7 @@ impl CompactionRunner {
                 &state.previous_checkpoint,
                 state.cursor,
                 purpose,
-                p.source_text_projection_version,
+                state.source_text_projection_version,
                 &req.selection,
                 self.summarizer.model_budget(),
                 req.instructions(),
@@ -144,12 +144,7 @@ impl CompactionRunner {
                     ),
                 )?;
                 if with_references && reference_count > 0 {
-                    let references = self
-                        .reference_excerpts_for(
-                            state.source_text_projection_version,
-                            &state.input_renderings,
-                        )
-                        .await?;
+                    let references = self.reference_excerpts_for(&state.input_renderings).await?;
                     ensure!(
                         references.len() == req.input.reference_only.len(),
                         "incomplete reference proof"
@@ -212,7 +207,7 @@ impl CompactionRunner {
                 req.input.target_tokens,
                 req.input.mode,
                 req.input.coverage_domain,
-                projection_for_next_source(state),
+                state.source_text_projection_version,
                 r.chain,
                 &req.input.previous_summary,
             ),
@@ -381,13 +376,7 @@ impl CompactionRunner {
         }
         if r.done && r.pending.len() == 1 + request.input.compact_units.len() {
             let mut sizing = PortionSizing::new(self.summarizer.input_tokens(&request)?);
-            for e in self
-                .reference_excerpts_for(
-                    state.source_text_projection_version,
-                    &state.input_renderings,
-                )
-                .await?
-            {
+            for e in self.reference_excerpts_for(&state.input_renderings).await? {
                 ensure!(
                     self.store
                         .compaction_references_current(
@@ -411,7 +400,6 @@ impl CompactionRunner {
         Ok(Portion {
             request,
             cursor: state.cursor,
-            source_text_projection_version: state.source_text_projection_version,
             completed: vec![],
             final_portion: false,
         })

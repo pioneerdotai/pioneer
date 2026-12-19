@@ -164,9 +164,13 @@ async fn raw_layout_publication_preserves_actual_ownership(filtered_empty: bool)
             .unwrap()
             .unwrap();
         assert!(
-            super::model_source_payload(&sources[0], empty_payload)
-                .unwrap()
-                .is_none()
+            model_history::summary_event(
+                serde_json::from_str(&empty_payload).unwrap(),
+                false,
+                None
+            )
+            .unwrap()
+            .is_none()
         );
     }
     let epoch = f
@@ -1123,12 +1127,7 @@ impl CompactionClock for ManualClock {
 }
 
 #[test]
-fn runner_payload_projection_uses_structured_sources_and_preserves_context_verbatim() {
-    let event_source = SourceRef {
-        scope: "event:turn".into(),
-        id: "event".into(),
-        version: "event-revision:1".into(),
-    };
+fn summary_omits_technical_events_and_empty_items() {
     let technical = pioneer_crud::CanonicalTurnEventPayload::ItemCompleted(
         pioneer_protocol::ItemCompletedNotification {
             workspace_id: "ws".into(),
@@ -1147,20 +1146,9 @@ fn runner_payload_projection_uses_structured_sources_and_preserves_context_verba
         },
     );
     assert!(
-        model_source_payload(&event_source, serde_json::to_string(&technical).unwrap())
+        model_history::summary_event(technical, false, None)
             .unwrap()
             .is_none()
-    );
-
-    let context_source = SourceRef {
-        scope: "context:turn".into(),
-        id: "context".into(),
-        version: "context-revision:1".into(),
-    };
-    let quoted = r#"{"role":"user","content":"Thread status changed [REDACTED]"}"#;
-    assert_eq!(
-        model_source_payload(&context_source, quoted.into()).unwrap(),
-        Some(quoted.into())
     );
 
     let item_source = SourceRef {
@@ -1175,23 +1163,17 @@ fn runner_payload_projection_uses_structured_sources_and_preserves_context_verba
         markdown: None,
         markdown_version: None,
     };
+    let project = |text| {
+        let item = serde_json::to_string(&agent_message(text)).unwrap();
+        let event = model_history::observation_event("ws", "thread", &item_source, &item).unwrap();
+        model_history::summary_event(event, false, None).unwrap()
+    };
     for empty in ["", " ", "\n\t"] {
-        assert!(
-            model_source_payload(
-                &item_source,
-                serde_json::to_string(&agent_message(empty)).unwrap()
-            )
-            .unwrap()
-            .is_none()
-        );
+        assert!(project(empty).is_none());
     }
     assert_eq!(
-        model_source_payload(
-            &item_source,
-            serde_json::to_string(&agent_message("meaningful item answer")).unwrap()
-        )
-        .unwrap(),
-        Some("meaningful item answer".into())
+        project("meaningful item answer").as_deref(),
+        Some("meaningful item answer")
     );
 }
 
@@ -1393,6 +1375,9 @@ async fn published_summary_stays_frozen_while_uncovered_commentary_uses_new_proj
         Some(head.as_str())
     );
     let before = f.store.compaction_checkpoint(&head).await.unwrap().unwrap();
+    // After an upgrade, both startup paths must reuse the published head
+    // even if the original source is no longer available.
+    super::test_support::remove_published_runner_stamp(&f.store, &head).await;
     let calls_before = f.provider.calls.lock().unwrap().len();
     f.store
         .database_connection()
@@ -1582,7 +1567,7 @@ async fn published_summary_stays_frozen_while_uncovered_commentary_uses_new_proj
 }
 
 #[test]
-fn commentary_source_text_keeps_legacy_cursor_representations_exact() {
+fn commentary_item_uses_the_same_text_as_the_model_history() {
     let item = pioneer_protocol::TurnItem::AgentMessage {
         id: "commentary".into(),
         text: "checking result".into(),
@@ -1596,32 +1581,13 @@ fn commentary_source_text_keeps_legacy_cursor_representations_exact() {
         version: "item-revision:1".into(),
     };
     let raw = serde_json::to_string(&item).unwrap();
-    for version in 0..=PORTABLE_TASK_BASIS_SOURCE_TEXT_PROJECTION_VERSION {
-        let text = model_source_payload_for_version(&source, raw.clone(), version)
-            .unwrap()
-            .unwrap();
-        assert_eq!(text, "checking result");
-        assert_eq!(
-            historical_source_model_payload(&source, text, version).unwrap(),
-            "checking result"
-        );
-    }
-    let text =
-        model_source_payload_for_version(&source, raw, COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION)
-            .unwrap()
-            .unwrap();
+    let event = model_history::observation_event("ws", "thread", &source, &raw).unwrap();
+    let text = model_history::summary_event(event, false, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         text,
         pioneer_crud::portable_commentary_text("checking result")
-    );
-    assert_eq!(
-        historical_source_model_payload(
-            &source,
-            text.clone(),
-            COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-        )
-        .unwrap(),
-        text
     );
 }
 
@@ -1676,31 +1642,19 @@ async fn turn_started_and_edited_payload_projection_matches_history_without_even
         },
     );
 
-    for (id, event, expected) in [
+    for (event, expected) in [
         (
-            "started-source",
             started.clone(),
             vec!["started user text", "started.txt", "artifact-started"],
         ),
-        (
-            "edited-source",
-            edited.clone(),
-            vec!["edited user text", "edited.txt"],
-        ),
+        (edited.clone(), vec!["edited user text", "edited.txt"]),
     ] {
         let history = super::history::event_message(event.clone())
             .unwrap()
             .unwrap();
-        let projected = model_source_payload(
-            &SourceRef {
-                scope: "event:turn".into(),
-                id: id.into(),
-                version: "event-revision:1".into(),
-            },
-            serde_json::to_string(&event).unwrap(),
-        )
-        .unwrap()
-        .unwrap();
+        let projected = model_history::summary_event(event, false, None)
+            .unwrap()
+            .unwrap();
         let body: serde_json::Value = serde_json::from_str(&projected).unwrap();
         assert_eq!(body["content"], history.content);
         assert_eq!(
@@ -1775,16 +1729,9 @@ async fn turn_started_and_edited_payload_projection_matches_history_without_even
         let history = super::history::event_message(event.clone())
             .unwrap()
             .unwrap();
-        let projected = model_source_payload(
-            &SourceRef {
-                scope: "event:turn".into(),
-                id: "attachment-only".into(),
-                version: "event-revision:1".into(),
-            },
-            serde_json::to_string(&event).unwrap(),
-        )
-        .unwrap()
-        .unwrap();
+        let projected = model_history::summary_event(event, false, None)
+            .unwrap()
+            .unwrap();
         let body: serde_json::Value = serde_json::from_str(&projected).unwrap();
         assert_eq!(body["content"], history.content);
         assert_eq!(
@@ -2366,17 +2313,12 @@ fn compaction_source_projection_normalizes_item_and_event_before_fragmenting() {
         version: "item-revision:1".into(),
     };
     let item_raw = serde_json::to_string(&item).unwrap();
-    let item_model = historical_source_model_payload(
-        &item_source,
-        item_raw.clone(),
-        pioneer_protocol::HISTORICAL_COMMAND_LLM_PROJECTION_VERSION,
-    )
-    .unwrap();
+    let completed =
+        model_history::observation_event("ws", "thread", &item_source, &item_raw).unwrap();
+    let item_model = model_history::summary_event(completed, false, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(item_model.matches(&unique).count(), 1);
-    assert_eq!(
-        historical_source_model_payload(&item_source, item_raw.clone(), 0).unwrap(),
-        item_raw
-    );
 
     let event = pioneer_crud::CanonicalTurnEventPayload::ItemCompleted(
         pioneer_protocol::ItemCompletedNotification {
@@ -2386,22 +2328,10 @@ fn compaction_source_projection_normalizes_item_and_event_before_fragmenting() {
             item,
         },
     );
-    let event_source = SourceRef {
-        scope: "event:turn".into(),
-        id: "event-source".into(),
-        version: "event-revision:1".into(),
-    };
-    let event_model = historical_source_model_payload(
-        &event_source,
-        serde_json::to_string(&event).unwrap(),
-        pioneer_protocol::HISTORICAL_COMMAND_LLM_PROJECTION_VERSION,
-    )
-    .unwrap();
-    assert_eq!(event_model.matches(&unique).count(), 1);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&event_model).unwrap()["payload"]["workspace_id"],
-        "ws"
-    );
+    let event_model = model_history::summary_event(event, false, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(event_model, item_model);
 
     let mut updated_item = historical_command_fixture(&unique);
     let pioneer_protocol::TurnItem::CommandExecution { storage, .. } = &mut updated_item else {
@@ -2419,13 +2349,9 @@ fn compaction_source_projection_normalizes_item_and_event_before_fragmenting() {
             item: updated_item,
         },
     );
-    let updated_raw = serde_json::to_string(&updated).unwrap();
-    let updated_model = historical_source_model_payload(
-        &event_source,
-        updated_raw.clone(),
-        pioneer_protocol::HISTORICAL_COMMAND_LLM_PROJECTION_VERSION,
-    )
-    .unwrap();
+    let updated_model = model_history::summary_event(updated, false, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(updated_model.matches(&unique).count(), 1);
     assert_eq!(
         updated_model
@@ -2434,12 +2360,9 @@ fn compaction_source_projection_normalizes_item_and_event_before_fragmenting() {
         1
     );
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&updated_model).unwrap()["kind"],
+        serde_json::from_str::<serde_json::Value>(updated_model.split_once('\n').unwrap().1)
+            .unwrap()["kind"],
         "item_updated"
-    );
-    assert_eq!(
-        historical_source_model_payload(&event_source, updated_raw.clone(), 0).unwrap(),
-        updated_raw
     );
 }
 
@@ -4567,9 +4490,10 @@ async fn fixture_with_canonical_payloads_observer_and_budget(
         .map(|entry| entry.reference)
         .collect::<Vec<_>>();
     assert_eq!(sources.len(), payloads.len());
-    let model_text = super::model_source_payload(&sources[0], payloads[0].clone())
-        .unwrap()
-        .unwrap_or_default();
+    let model_text =
+        model_history::summary_event(serde_json::from_str(&payloads[0]).unwrap(), false, None)
+            .unwrap()
+            .unwrap_or_default();
     let selection = ModelSelection {
         service_mode: None,
         context_authority: None,
@@ -5230,12 +5154,7 @@ async fn compaction_runner_sends_projected_command_event_and_preserves_canonical
             .unwrap()
             .remove(0)
             .source;
-        let expected = historical_source_model_payload(
-            &source,
-            raw.clone(),
-            pioneer_protocol::HISTORICAL_COMMAND_LLM_PROJECTION_VERSION,
-        )
-        .unwrap();
+        let expected = &command.content;
 
         assert!(matches!(
             f.runner.run(CancellationToken::new()).await.unwrap(),
@@ -5248,7 +5167,7 @@ async fn compaction_runner_sends_projected_command_event_and_preserves_canonical
                 sent.push_str(&unit.text);
             }
         }
-        assert_eq!(sent, expected);
+        assert_eq!(&sent, expected);
         assert_eq!(sent.matches(&unique).count(), 1);
         assert_eq!(sent.matches(diagnostic).count(), 1);
         assert!(f.provider.calls.lock().unwrap().len() > 1);
@@ -5264,256 +5183,21 @@ async fn compaction_runner_sends_projected_command_event_and_preserves_canonical
 }
 
 #[pioneer_postgres_test::postgres_test]
-async fn compaction_runner_durably_finishes_legacy_cursor_before_projecting_next_source() {
-    // The first source has four copies of the command output. Keep its entire
-    // legacy suffix within one 4K request, including instructions and framing.
-    // The next source must still span several requests after projection.
-    let first_unique = "legacy-cursor-output ".repeat(32);
-    let second_unique = "projected-next-source-output ".repeat(4_000);
-    let canonical = |item| {
-        serde_json::to_string(&pioneer_crud::CanonicalTurnEventPayload::ItemCompleted(
-            pioneer_protocol::ItemCompletedNotification {
-                workspace_id: "ws".into(),
-                thread_id: "thread".into(),
-                turn_id: "turn".into(),
-                item,
-            },
-        ))
-        .unwrap()
-    };
-    let first_raw = canonical(historical_command_fixture(&first_unique));
-    let second_raw = canonical(historical_command_fixture(&second_unique));
-    let f = fixture_with_canonical_payloads(
-        vec![first_raw.clone(), second_raw.clone()],
-        vec![Reply::Transient, Reply::Success, Reply::Hang],
-        true,
-        false,
-    )
-    .await;
-    let manifest = f
-        .store
-        .compaction_manifest_page("operation", false, 0, 0)
-        .await
-        .unwrap();
-    assert_eq!(manifest.len(), 2);
-    let first_source = manifest[0].source.clone();
-    let second_source = manifest[1].source.clone();
-    let second_projected = historical_source_model_payload(
-        &second_source,
-        second_raw.clone(),
-        pioneer_protocol::HISTORICAL_COMMAND_LLM_PROJECTION_VERSION,
-    )
-    .unwrap();
-    let legacy_offset = 73_u64;
-    let fresh = f
-        .store
-        .compaction_runner_state("operation")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        fresh.source_text_projection_version,
-        COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-    );
-    let mut legacy_state = serde_json::to_value(fresh).unwrap();
-    legacy_state
-        .as_object_mut()
-        .unwrap()
-        .remove("source_text_projection_version");
-    legacy_state["cursor"]["character"] = serde_json::json!(legacy_offset);
-    let encoded_legacy_state = serde_json::to_string(&legacy_state).unwrap();
-    f.store
-        .database_connection()
-        .execute_raw(Statement::from_sql_and_values(
+async fn incompatible_cursor_cannot_be_driven_directly() {
+    let f = fixture("unpublished source", vec![], true, false).await;
+    for offset in [0_i64, 3] {
+        f.store.database_connection().execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE compaction_runner_state SET state=$1::text::json WHERE operation_id='operation'",
-            [encoded_legacy_state.into()],
-        ))
-        .await
-        .unwrap();
-
-    let first_run = tokio::spawn({
-        let runner = f.runner.clone();
-        async move { runner.run(CancellationToken::new()).await }
-    });
-    wait_backoff(&f.store).await;
-    let after_transient = f
-        .store
-        .compaction_runner_state("operation")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(after_transient.cursor.character, legacy_offset);
-    assert_eq!(after_transient.cursor.source, 0);
-    assert_eq!(after_transient.source_text_projection_version, 0);
-    assert!(after_transient.previous_checkpoint.is_none());
-    let first_retry_at = match after_transient.phase {
-        RunnerPhase::Backoff { not_before_ms, .. } => not_before_ms,
-        phase => panic!("expected durable retry backoff, got {phase:?}"),
-    };
-    first_run.abort();
-    assert!(first_run.await.unwrap_err().is_cancelled());
-    f.clock.advance(first_retry_at);
-
-    let restarted = Arc::new(CompactionRunner::new(
-        f.store.clone(),
-        "ws".into(),
-        "thread".into(),
-        f.runner.snapshot.clone(),
-        f.runner.summarizer.clone(),
-        Arc::new(Target(true)),
-        f.observer.clone(),
-        f.clock.clone(),
-    ));
-    let second_run = tokio::spawn({
-        let runner = restarted.clone();
-        async move { runner.run(CancellationToken::new()).await }
-    });
-    f.provider.wait_calls(3).await;
-    let after_first_checkpoint = f
-        .store
-        .compaction_runner_state("operation")
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        &after_first_checkpoint.phase,
-        RunnerPhase::Attempt { .. }
-    ));
-    assert_eq!(after_first_checkpoint.cursor.unit, 0);
-    assert_eq!(after_first_checkpoint.cursor.source, 1);
-    assert_eq!(after_first_checkpoint.cursor.character, 0);
-    assert_eq!(
-        after_first_checkpoint.source_text_projection_version,
-        COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-    );
-    assert!(after_first_checkpoint.previous_checkpoint.is_some());
-    second_run.abort();
-    assert!(second_run.await.unwrap_err().is_cancelled());
-
-    let resumed = Arc::new(CompactionRunner::new(
-        f.store.clone(),
-        "ws".into(),
-        "thread".into(),
-        f.runner.snapshot.clone(),
-        f.runner.summarizer.clone(),
-        Arc::new(Target(true)),
-        f.observer.clone(),
-        f.clock.clone(),
-    ));
-    let third_run = tokio::spawn({
-        let runner = resumed.clone();
-        async move { runner.run(CancellationToken::new()).await }
-    });
-    wait_backoff(&f.store).await;
-    let before_interrupted_retry = f
-        .store
-        .compaction_runner_state("operation")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        before_interrupted_retry.cursor,
-        after_first_checkpoint.cursor
-    );
-    assert_eq!(
-        before_interrupted_retry.source_text_projection_version,
-        COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-    );
-    assert_eq!(
-        before_interrupted_retry.previous_checkpoint,
-        after_first_checkpoint.previous_checkpoint
-    );
-    let interrupted_retry_at = match before_interrupted_retry.phase {
-        RunnerPhase::Backoff { not_before_ms, .. } => not_before_ms,
-        phase => panic!("expected interrupted-attempt backoff, got {phase:?}"),
-    };
-    f.clock.advance(interrupted_retry_at);
-    let CompactionExit::Applied(head) = third_run.await.unwrap().unwrap() else {
-        panic!("resumed legacy cursor operation was not applied")
-    };
-
-    let calls = f.provider.calls.lock().unwrap();
-    assert!(calls.len() > 4, "second source must span multiple portions");
-    let inputs = calls
-        .iter()
-        .map(|call| serde_json::from_str::<SummaryInput>(&call.messages[1].content).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        serde_json::to_value(&inputs[0]).unwrap(),
-        serde_json::to_value(&inputs[1]).unwrap(),
-        "transient retry changed the legacy-offset request"
-    );
-    assert_eq!(
-        serde_json::to_value(&inputs[2]).unwrap(),
-        serde_json::to_value(&inputs[3]).unwrap(),
-        "restart changed an unaccepted projected-source request"
-    );
-    assert_eq!(inputs[1].compact_units[0].part, legacy_offset);
-    assert_eq!(inputs[1].compact_units[0].sources, [first_source.clone()]);
-    assert_eq!(inputs[2].compact_units[0].part, 0);
-    assert_eq!(inputs[2].compact_units[0].sources, [second_source.clone()]);
-    let mut accepted_text = String::new();
-    for input in std::iter::once(&inputs[1]).chain(inputs[3..].iter()) {
-        for part in &input.compact_units {
-            accepted_text.push_str(&part.text);
-        }
+            "UPDATE compaction_runner_state SET state=jsonb_set(state::jsonb - 'source_text_projection_version', '{cursor,character}', to_jsonb($1::bigint))::json WHERE operation_id='operation'",
+            [offset.into()],
+        )).await.unwrap();
+        let error = f.runner.run(CancellationToken::new()).await.unwrap_err();
+        assert!(error.to_string().contains("incompatible compaction cursor"));
+        assert!(f.provider.calls.lock().unwrap().is_empty());
+        assert_eq!(f.store.compaction_head("owner").await.unwrap(), None);
     }
-    let expected_first = first_raw
-        .chars()
-        .skip(usize::try_from(legacy_offset).unwrap())
-        .collect::<String>();
-    assert_eq!(inputs[1].compact_units.len(), 1);
-    assert_eq!(inputs[1].compact_units[0].text, expected_first);
-    assert_eq!(accepted_text, format!("{expected_first}{second_projected}"));
-    assert_eq!(accepted_text.matches(&second_unique).count(), 1);
-    drop(calls);
-
-    let final_state = f
-        .store
-        .compaction_runner_state("operation")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        final_state.source_text_projection_version,
-        COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-    );
-    assert!(matches!(final_state.phase, RunnerPhase::Applied { .. }));
-    let reference = f
-        .store
-        .compaction_checkpoint_source("ws", "thread", &head)
-        .await
-        .unwrap()
-        .unwrap();
-    let leaves = super::coverage::checkpoint_leaves(
-        &f.store,
-        "ws",
-        &std::collections::BTreeSet::from(["thread".into()]),
-        &reference,
-    )
-    .await
-    .unwrap();
-    assert_eq!(leaves.len(), 2);
-    assert!(leaves.iter().any(|leaf| leaf.source == first_source));
-    assert!(leaves.iter().any(|leaf| leaf.source == second_source));
-    assert_eq!(
-        f.store
-            .compaction_reference_payload("ws", "thread", &first_source)
-            .await
-            .unwrap()
-            .unwrap(),
-        first_raw
-    );
-    assert_eq!(
-        f.store
-            .compaction_reference_payload("ws", "thread", &second_source)
-            .await
-            .unwrap()
-            .unwrap(),
-        second_raw
-    );
 }
+
 #[pioneer_postgres_test::postgres_test]
 async fn compaction_retry_jitter_is_bounded_durable_and_respects_retry_after() {
     let f = fixture("small", vec![], true, false).await;
@@ -6085,44 +5769,15 @@ async fn saved_candidate_survives_restart_without_regenerating() {
 }
 
 #[pioneer_postgres_test::postgres_test]
-async fn accepted_service_sources_resume_with_cursor_and_reference_material() {
-    use pioneer_crud::CanonicalTurnEventPayload as Event;
-    use pioneer_protocol::{
-        ItemCompletedNotification, SystemEventLevel, ToolRetryResolution, TurnItem,
-    };
-    let mut retry = prompt_cache_history_tests::resolved(ToolRetryResolution::Succeeded);
-    if let Event::ItemToolRetryResolved(value) = &mut retry {
-        value.reason = "accepted retry 漢字🌍 ".repeat(5_000);
-    }
-    let usage = Event::ItemCompleted(ItemCompletedNotification {
-        workspace_id: "ws".into(),
-        thread_id: "thread".into(),
-        turn_id: "turn".into(),
-        item: TurnItem::SystemEvent {
-            id: "old-native-usage".into(),
-            level: SystemEventLevel::Info,
-            message: "saved native counters".into(),
-            code: Some("agent_runtime_item".into()),
-            details: Some(serde_json::json!({"nativeItemKind":"tokenUsage","input_tokens":100})),
-        },
-    });
-    let retry_raw = serde_json::to_string(&retry).unwrap();
-    let usage_raw = serde_json::to_string(&usage).unwrap();
-    let usage_text = format!(
-        "Recorded historical system event:\n{}",
-        serde_json::json!({
-            "level":"info", "message":"saved native counters", "code":"agent_runtime_item",
-            "details":{"nativeItemKind":"tokenUsage","input_tokens":100}
-        })
-    );
-    // The owner fixture persists raw sources and an immutable manifest directly,
-    // without calling today's admission (which correctly omits these events).
+async fn current_sources_resume_with_cursor_and_reference_material() {
+    let first_text = "accepted text 漢字🌍 ".repeat(5_000);
+    let next_text = "following source";
     let f = fixture_with_canonical_payloads(
         vec![
-            retry_raw.clone(),
-            usage_raw.clone(),
-            retry_raw.clone(),
-            usage_raw,
+            canonical_agent_message_event_payload("first", &first_text),
+            canonical_agent_message_event_payload("next", next_text),
+            canonical_agent_message_event_payload("first-ref", &first_text),
+            canonical_agent_message_event_payload("next-ref", next_text),
         ],
         vec![Reply::Success, Reply::Hang],
         true,
@@ -6168,13 +5823,6 @@ async fn accepted_service_sources_resume_with_cursor_and_reference_material() {
         .await
         .unwrap()
         .unwrap();
-    let fence = f.store.compaction_history_read_fence().await.unwrap();
-    assert!(
-        super::history::load_line_history(&f.store, "ws", "thread", None, &fence)
-            .await
-            .unwrap()
-            .is_empty()
-    );
     let task = tokio::spawn({
         let runner = f.runner.clone();
         async move { runner.run(CancellationToken::new()).await }
@@ -6189,7 +5837,7 @@ async fn accepted_service_sources_resume_with_cursor_and_reference_material() {
     assert_eq!(saved.cursor.source, 0);
     assert!(
         saved.cursor.character > 0,
-        "restart must drain a partially read historical retry fragment"
+        "restart must drain a partially read source fragment"
     );
     let checkpoint_id = saved.previous_checkpoint.clone().unwrap();
     let checkpoint = f
@@ -6217,17 +5865,12 @@ async fn accepted_service_sources_resume_with_cursor_and_reference_material() {
     ));
     // Read at the exact persisted character cursor before resuming the driver.
     let fragment = restarted
-        .active_payload_fragment_with_projection(
-            "thread",
-            &manifest[0].source,
-            saved.cursor.character,
-            saved.source_text_projection_version,
-        )
+        .active_payload_fragment("thread", &manifest[0].source, saved.cursor.character)
         .await
         .unwrap();
     assert_eq!(
         fragment.text,
-        retry_raw
+        first_text
             .chars()
             .skip(saved.cursor.character as usize)
             .take(RUNNER_FRAGMENT_CHARACTERS as usize)
@@ -6239,13 +5882,13 @@ async fn accepted_service_sources_resume_with_cursor_and_reference_material() {
         excerpts[0].text,
         format!(
             "{}\n[Reference-only excerpt; remaining source not included.]",
-            retry_raw
+            first_text
                 .chars()
                 .take(RUNNER_FRAGMENT_CHARACTERS as usize)
                 .collect::<String>()
         )
     );
-    assert_eq!(excerpts[1].text, usage_text);
+    assert_eq!(excerpts[1].text, next_text);
     let resumed_task = tokio::spawn({
         let runner = restarted.clone();
         async move { runner.run(CancellationToken::new()).await }
@@ -6283,7 +5926,7 @@ async fn accepted_service_sources_resume_with_cursor_and_reference_material() {
         .flat_map(|(_, input)| &input.compact_units)
         .map(|part| part.text.as_str())
         .collect::<String>();
-    assert_eq!(texts, retry_raw + &usage_text);
+    assert_eq!(texts, first_text + next_text);
     drop(calls);
     assert_eq!(
         f.store
@@ -6359,12 +6002,7 @@ async fn accepted_service_sources_resume_with_cursor_and_reference_material() {
     );
     // Even a materialized active cache must not bypass source authenticity.
     restarted
-        .active_payload_fragment_with_projection(
-            "thread",
-            &manifest[0].source,
-            saved.cursor.character,
-            saved.source_text_projection_version,
-        )
+        .active_payload_fragment("thread", &manifest[0].source, saved.cursor.character)
         .await
         .unwrap();
     f.store
@@ -6374,12 +6012,7 @@ async fn accepted_service_sources_resume_with_cursor_and_reference_material() {
         .unwrap();
     assert!(
         restarted
-            .active_payload_fragment_with_projection(
-                "thread",
-                &manifest[0].source,
-                saved.cursor.character,
-                saved.source_text_projection_version
-            )
+            .active_payload_fragment("thread", &manifest[0].source, saved.cursor.character)
             .await
             .is_err()
     );
@@ -29182,331 +28815,6 @@ async fn foreground_native_projection_reuses_one_owner_across_model_windows() {
 }
 
 #[pioneer_postgres_test::postgres_test]
-async fn durable_context_cursor_finishes_old_text_before_portable_next_source() {
-    use pioneer_provider::{
-        CanonicalProviderRoundEnvelope, ChatMessage, ProviderReplayState, ProviderTermination,
-    };
-
-    for old_version in [None, Some(1_u32)] {
-        // The remaining legacy payload and the next portable source must fit
-        // together; this test checks their cursor boundary, not fragmentation.
-        let f = fixture_with_canonical_payloads_observer_and_budget(
-            vec![canonical_agent_message_event_payload(
-                "fixture-agent-message",
-                "unused",
-            )],
-            vec![],
-            true,
-            false,
-            None,
-            ModelBudget::new(Some(8_192), None, None),
-        )
-        .await;
-        let context_payload = |id: &str, opaque: &str| {
-            let mut message = ChatMessage::assistant(format!("answer {id}"));
-            message.provider_replay_state = Some(ProviderReplayState::for_model(
-                "openrouter",
-                "source-model",
-                serde_json::json!({
-                    "reasoning_details":[{"type":"reasoning.encrypted","data":opaque}]
-                }),
-            ));
-            serde_json::to_string(&CanonicalProviderRoundEnvelope {
-                ui_copies: None,
-                version: 1,
-                round_id: id.into(),
-                termination: ProviderTermination::Complete,
-                message,
-                calls: vec![],
-            })
-            .unwrap()
-        };
-        let old = context_payload("old", &"x".repeat(18_000));
-        let next = context_payload("next", "next-opaque-secret");
-        let db = f.store.database_connection();
-        for (id, sequence, payload) in [("cursor-old", 2_i64, &old), ("cursor-next", 3_i64, &next)]
-        {
-            db.execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "INSERT INTO turn_llm_context(id,turn_id,item_id,sequence,source,payload,output_policy_snapshot,created_at) VALUES($1,'turn',$2,$3,'assistant_round',$4,'{}',CURRENT_TIMESTAMP)",
-                [id.into(), id.into(), sequence.into(), payload.to_owned().into()],
-            ))
-            .await
-            .unwrap();
-        }
-        let entries = f
-            .store
-            .compaction_source_page("ws", "thread", "turn", PagedSource::ProviderContext, 0)
-            .await
-            .unwrap()
-            .entries;
-        let source = |id: &str| {
-            entries
-                .iter()
-                .find(|entry| entry.reference.id == id)
-                .unwrap()
-                .reference
-                .clone()
-        };
-        let old_source = source("cursor-old");
-        let next_source = source("cursor-next");
-        db.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE compaction_manifest SET source_scope=$1,source_id=$2,source_version=$3 WHERE operation_id='operation' AND ordinal=0",
-            [
-                old_source.scope.clone().into(),
-                old_source.id.clone().into(),
-                old_source.version.clone().into(),
-            ],
-        ))
-        .await
-        .unwrap();
-        seed_active_manifest_entries(
-            &f.store,
-            &[ManifestEntry {
-                ordinal: 1,
-                unit: 0,
-                reference_only: false,
-                thread_id: "thread".into(),
-                source: next_source.clone(),
-            }],
-        )
-        .await;
-        let offset = 8_000_u64;
-        assert!(
-            offset
-                > pioneer_provider::history::portable_history_payload(&old)
-                    .chars()
-                    .count() as u64
-        );
-        let mut saved = serde_json::to_value(
-            f.store
-                .compaction_runner_state("operation")
-                .await
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        match old_version {
-            None => {
-                saved
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("source_text_projection_version");
-            }
-            Some(version) => saved["source_text_projection_version"] = version.into(),
-        }
-        saved["cursor"]["character"] = offset.into();
-        db.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE compaction_runner_state SET state=$1::text::json WHERE operation_id='operation'",
-            [saved.to_string().into()],
-        ))
-        .await
-        .unwrap();
-        let state = f
-            .store
-            .compaction_runner_state("operation")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            state.source_text_projection_version,
-            old_version.unwrap_or(0)
-        );
-        let restart = || {
-            CompactionRunner::new(
-                f.store.clone(),
-                "ws".into(),
-                "thread".into(),
-                f.runner.snapshot.clone(),
-                f.runner.summarizer.clone(),
-                Arc::new(Target(true)),
-                f.observer.clone(),
-                f.clock.clone(),
-            )
-        };
-        let retry = restart();
-        let first = retry
-            .portion(&state, AttemptPurpose::Portion)
-            .await
-            .unwrap();
-        let repeated = retry
-            .portion(&state, AttemptPurpose::Portion)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(&first.request.input).unwrap(),
-            serde_json::to_value(&repeated.request.input).unwrap()
-        );
-        assert_eq!(first.completed, [old_source.clone(), next_source.clone()]);
-        assert!(first.final_portion);
-        assert_eq!(first.cursor.source, 0);
-        assert_eq!(first.cursor.character, 0);
-        assert_eq!(
-            first.source_text_projection_version,
-            COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-        );
-        assert_eq!(first.request.input.compact_units.len(), 2);
-        assert_eq!(first.request.input.compact_units[0].part, offset);
-        assert_eq!(
-            first.request.input.compact_units[0].text,
-            old.chars().skip(offset as usize).collect::<String>()
-        );
-        assert_eq!(
-            first.request.input.compact_units[1].text,
-            pioneer_provider::history::portable_history_payload(&next)
-        );
-        assert!(
-            !first.request.input.compact_units[1]
-                .text
-                .contains("next-opaque-secret")
-        );
-        let portable = retry
-            .active_payload_fragment_with_projection(
-                "thread",
-                &old_source,
-                0,
-                PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            portable.text,
-            pioneer_provider::history::portable_history_payload(&old)
-        );
-        assert_eq!(
-            retry
-                .active_payload
-                .lock()
-                .await
-                .as_ref()
-                .unwrap()
-                .projection_version,
-            PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION
-        );
-        let backoff = state
-            .claim(0)
-            .unwrap()
-            .attempt_failed(FailureKind::Transient, 0, Some(12_000))
-            .unwrap();
-        assert!(matches!(backoff.phase, RunnerPhase::Backoff { .. }));
-        db.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE compaction_runner_state SET generation=$1,state=$2::text::json WHERE operation_id='operation'",
-            [
-                backoff.generation.into(),
-                serde_json::to_string(&backoff).unwrap().into(),
-            ],
-        ))
-        .await
-        .unwrap();
-        // The injected backoff follows one admitted attempt. Keep the
-        // operation's durable attempt counter in sync with that state.
-        db.execute_unprepared("UPDATE compaction_operation SET attempts=1 WHERE id='operation'")
-            .await
-            .unwrap();
-        let saved_retry = f
-            .store
-            .compaction_runner_state("operation")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(saved_retry.cursor, state.cursor);
-        assert_eq!(
-            saved_retry.source_text_projection_version,
-            old_version.unwrap_or(0)
-        );
-        let after_retry = restart()
-            .portion(&saved_retry, AttemptPurpose::Portion)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(&first.request.input).unwrap(),
-            serde_json::to_value(&after_retry.request.input).unwrap()
-        );
-
-        // The representation switch happens inside this one summary request;
-        // the persisted next cursor records v4 and no manual cursor reset is
-        // required between the two sources.
-        f.clock.advance(12_000);
-        let applied = restart().run(CancellationToken::new()).await.unwrap();
-        let CompactionExit::Applied(head) = applied else {
-            panic!("restarted runner did not publish its candidate")
-        };
-        let persisted = f
-            .store
-            .compaction_runner_state("operation")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            persisted.source_text_projection_version,
-            COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-        );
-        assert_eq!(persisted.cursor, first.cursor);
-        assert_eq!(
-            persisted.previous_checkpoint.as_deref(),
-            Some(head.as_str())
-        );
-        let checkpoint = f.store.compaction_checkpoint(&head).await.unwrap().unwrap();
-        assert_eq!(
-            checkpoint
-                .coverage
-                .into_iter()
-                .collect::<std::collections::BTreeSet<_>>(),
-            [old_source.clone(), next_source.clone()]
-                .into_iter()
-                .collect()
-        );
-        assert!(!checkpoint.summary.is_empty());
-        for (id, expected) in [("cursor-old", old), ("cursor-next", next)] {
-            let stored: String = db
-                .query_one_raw(Statement::from_sql_and_values(
-                    DbBackend::Postgres,
-                    "SELECT payload FROM turn_llm_context WHERE id=$1",
-                    [id.into()],
-                ))
-                .await
-                .unwrap()
-                .unwrap()
-                .try_get("", "payload")
-                .unwrap();
-            assert_eq!(stored, expected);
-        }
-    }
-}
-
-#[test]
-fn source_projection_version_switches_only_at_a_source_boundary() {
-    let budget = ModelBudget::new(Some(8_000), None, None);
-    let mut state = RunnerState::new(90_000, &budget, 100, None).unwrap();
-    let command = SourceRef {
-        scope: "item:turn".into(),
-        id: "command".into(),
-        version: "item-revision:1".into(),
-    };
-    let context = SourceRef {
-        scope: "context:turn".into(),
-        id: "provider-round".into(),
-        version: "context-revision:1".into(),
-    };
-    assert_eq!(
-        state.source_text_projection_version,
-        COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-    );
-    assert_eq!(source_text_projection_for_cursor(&state, &command), 4);
-    assert_eq!(source_text_projection_for_cursor(&state, &context), 4);
-    state.source_text_projection_version = 1;
-    state.cursor.character = 9;
-    assert_eq!(source_text_projection_for_cursor(&state, &context), 1);
-    state.source_text_projection_version = 2;
-    assert_eq!(source_text_projection_for_cursor(&state, &command), 2);
-    state.cursor.character = 0;
-    assert_eq!(source_text_projection_for_cursor(&state, &command), 4);
-}
-
-#[pioneer_postgres_test::postgres_test]
 async fn partially_read_portable_context_survives_checkpoint_and_restart() {
     use pioneer_provider::{
         CanonicalProviderRoundEnvelope, ChatMessage, ProviderReplayState, ProviderTermination,
@@ -29584,7 +28892,6 @@ async fn partially_read_portable_context_survives_checkpoint_and_restart() {
         .unwrap()
         .unwrap();
     state.cursor.character = 1000;
-    state.source_text_projection_version = PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION;
     db.execute_raw(Statement::from_sql_and_values(
         DbBackend::Postgres,
         "UPDATE compaction_runner_state SET state=$1::text::json WHERE operation_id='operation'",
@@ -29605,10 +28912,7 @@ async fn partially_read_portable_context_survives_checkpoint_and_restart() {
         .unwrap()
         .unwrap();
     assert!(saved.cursor.character > state.cursor.character);
-    assert_eq!(
-        saved.source_text_projection_version,
-        PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION
-    );
+    assert!(saved.has_current_projection());
     let checkpoint_id = saved.previous_checkpoint.as_ref().unwrap();
     let checkpoint = f
         .store
@@ -29647,10 +28951,7 @@ async fn partially_read_portable_context_survives_checkpoint_and_restart() {
         .unwrap();
     assert_eq!(retry.cursor, saved.cursor);
     assert_eq!(retry.previous_checkpoint, saved.previous_checkpoint);
-    assert_eq!(
-        retry.source_text_projection_version,
-        PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION
-    );
+    assert!(retry.has_current_projection());
     let not_before_ms = match retry.phase {
         RunnerPhase::Backoff { not_before_ms, .. } => not_before_ms,
         phase => panic!("expected backoff after interrupted call, got {phase:?}"),
@@ -29672,11 +28973,15 @@ async fn partially_read_portable_context_survives_checkpoint_and_restart() {
         .chain(inputs[2..].iter())
         .flat_map(|input| input.compact_units.iter().map(|part| part.text.as_str()))
         .collect::<String>();
-    let expected = pioneer_provider::history::portable_history_payload(&first_raw)
+    let expected_message = |raw: &str| {
+        let round: CanonicalProviderRoundEnvelope = serde_json::from_str(raw).unwrap();
+        serde_json::to_string(&ChatMessage::assistant(round.message.content)).unwrap()
+    };
+    let expected = expected_message(&first_raw)
         .chars()
         .skip(state.cursor.character as usize)
         .collect::<String>()
-        + &pioneer_provider::history::portable_history_payload(&next_raw);
+        + &expected_message(&next_raw);
     assert_eq!(accepted, expected);
     drop(calls);
     let final_state = f
@@ -29685,10 +28990,7 @@ async fn partially_read_portable_context_survives_checkpoint_and_restart() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        final_state.source_text_projection_version,
-        COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-    );
+    assert!(final_state.has_current_projection());
     assert_eq!(
         final_state.previous_checkpoint.as_deref(),
         Some(head.as_str())
@@ -29725,7 +29027,7 @@ async fn partially_read_portable_context_survives_checkpoint_and_restart() {
 }
 
 #[pioneer_postgres_test::postgres_test]
-async fn partially_read_commentary_source_restarts_with_v4_text_and_exact_coverage() {
+async fn partially_read_commentary_source_restarts_with_current_text_and_exact_coverage() {
     let body = format!("checking result {}", "detail ".repeat(10_000));
     let raw = serde_json::to_string(&pioneer_crud::CanonicalTurnEventPayload::ItemCompleted(
         pioneer_protocol::ItemCompletedNotification {
@@ -29763,10 +29065,7 @@ async fn partially_read_commentary_source_restarts_with_v4_text_and_exact_covera
         .unwrap()
         .unwrap();
     assert!(saved.cursor.character > 0);
-    assert_eq!(
-        saved.source_text_projection_version,
-        COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-    );
+    assert!(saved.has_current_projection());
     let partial = f
         .store
         .compaction_checkpoint(saved.previous_checkpoint.as_ref().unwrap())
@@ -29798,10 +29097,7 @@ async fn partially_read_commentary_source_restarts_with_v4_text_and_exact_covera
         .unwrap()
         .unwrap();
     assert_eq!(retry.cursor, saved.cursor);
-    assert_eq!(
-        retry.source_text_projection_version,
-        COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-    );
+    assert!(retry.has_current_projection());
     let deadline = match retry.phase {
         RunnerPhase::Backoff { not_before_ms, .. } => not_before_ms,
         phase => panic!("expected retry backoff, got {phase:?}"),
@@ -30102,7 +29398,7 @@ async fn alternating_source_projections_share_one_summarizer_request() {
     assert_eq!(
         calls.len(),
         1,
-        "source text version switches must not split a fitting request"
+        "different source kinds must not split a fitting request"
     );
     let input: SummaryInput = serde_json::from_str(&calls[0].messages[1].content).unwrap();
     assert_eq!(input.compact_units.len(), 4);
@@ -30124,10 +29420,7 @@ async fn alternating_source_projections_share_one_summarizer_request() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        state.source_text_projection_version,
-        COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-    );
+    assert!(state.has_current_projection());
     let head = f.store.compaction_head("owner").await.unwrap().unwrap();
     assert_eq!(
         f.store
@@ -30194,48 +29487,20 @@ async fn legacy_task_basis_compact_and_reference_use_portable_source_text() {
             {"type":"reasoning.encrypted","data":"opaque-secret"}
         ]}),
     ));
-    let history = serde_json::to_string(&vec![
-        ChatMessage::user("original question"),
-        common,
-        replay_only,
-    ])
+    let messages = [ChatMessage::user("original question"), common, replay_only];
+    let history = serde_json::to_string(&messages).unwrap();
+    let expected = serde_json::to_string(
+        &messages
+            .each_ref()
+            .map(pioneer_provider::history::portable_history_message),
+    )
     .unwrap();
-    let expected = pioneer_provider::history::portable_task_basis_payload(&history).unwrap();
     assert_eq!(expected.matches("common rationale").count(), 1);
     assert_eq!(expected.matches("additional rationale").count(), 1);
     assert!(!expected.contains("opaque-secret"));
 
     let compact = fixture("later event", vec![Reply::Success], true, false).await;
     let basis = install_basis(&compact, &history).await;
-    for old_version in [0, 1, PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION] {
-        assert_eq!(
-            historical_source_model_payload(&basis, history.clone(), old_version).unwrap(),
-            history,
-            "a persisted old cursor must keep its original source text"
-        );
-    }
-    assert_eq!(
-        historical_source_model_payload(
-            &basis,
-            history.clone(),
-            PORTABLE_TASK_BASIS_SOURCE_TEXT_PROJECTION_VERSION,
-        )
-        .unwrap(),
-        expected
-    );
-    let mut cursor = RunnerState::new(
-        100_000,
-        &ModelBudget::new(Some(4096), None, None),
-        500,
-        None,
-    )
-    .unwrap();
-    assert_eq!(source_text_projection_for_cursor(&cursor, &basis), 4);
-    cursor.cursor.character = 7;
-    for version in [0, 1, 2, 3] {
-        cursor.source_text_projection_version = version;
-        assert_eq!(source_text_projection_for_cursor(&cursor, &basis), version);
-    }
     let original = compact
         .store
         .compaction_manifest_page("operation", false, 0, 0)
@@ -30276,10 +29541,6 @@ async fn legacy_task_basis_compact_and_reference_use_portable_source_text() {
     );
     assert_eq!(portion.request.input.compact_units[0].text, expected);
     assert_eq!(portion.completed, [basis.clone(), original]);
-    assert_eq!(
-        portion.source_text_projection_version,
-        COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-    );
     compact
         .runner
         .summarizer
@@ -30292,58 +29553,17 @@ async fn legacy_task_basis_compact_and_reference_use_portable_source_text() {
         serde_json::from_str(&compact_calls[0].messages[1].content).unwrap();
     assert_eq!(compact_input.compact_units[0].text, expected);
     drop(compact_calls);
-    let mut legacy = state.clone();
-    legacy.cursor.character = 7;
-    legacy.source_text_projection_version = 1;
-    compact
-        .store
-        .database_connection()
-        .execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "UPDATE compaction_runner_state SET state=$1::text::json WHERE operation_id='operation'",
-            [serde_json::to_string(&legacy).unwrap().into()],
-        ))
-        .await
-        .unwrap();
-    let persisted = compact
-        .store
-        .compaction_runner_state("operation")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(persisted.cursor, legacy.cursor);
-    assert_eq!(persisted.source_text_projection_version, 1);
-    let restarted = CompactionRunner::new(
-        compact.store.clone(),
-        "ws".into(),
-        "thread".into(),
-        compact.runner.snapshot.clone(),
-        compact.runner.summarizer.clone(),
-        compact.runner.target.clone(),
-        compact.observer.clone(),
-        compact.clock.clone(),
-    );
-    let resumed = restarted
-        .portion(&persisted, AttemptPurpose::Portion)
+    let mut partial = state.clone();
+    partial.cursor.character = 7;
+    let resumed = compact
+        .runner
+        .portion(&partial, AttemptPurpose::Portion)
         .await
         .unwrap();
     assert_eq!(resumed.request.input.compact_units[0].part, 7);
     assert_eq!(
         resumed.request.input.compact_units[0].text,
-        history.chars().skip(7).collect::<String>()
-    );
-    assert_eq!(
-        restarted
-            .active_payload_fragment_with_projection(
-                "thread",
-                &basis,
-                0,
-                PORTABLE_TASK_BASIS_SOURCE_TEXT_PROJECTION_VERSION,
-            )
-            .await
-            .unwrap()
-            .text,
-        expected,
+        expected.chars().skip(7).collect::<String>()
     );
     let stored = compact
         .store
@@ -30355,10 +29575,6 @@ async fn legacy_task_basis_compact_and_reference_use_portable_source_text() {
 
     let reference_history = history.replace("opaque-secret", &"opaque-secret".repeat(2_000));
     assert!(reference_history.len() > RUNNER_FRAGMENT_CHARACTERS as usize);
-    assert_eq!(
-        pioneer_provider::history::portable_task_basis_payload(&reference_history).unwrap(),
-        expected
-    );
     let reference = fixture("active event", vec![], true, false).await;
     let reference_basis = install_basis(&reference, &reference_history).await;
     seed_active_manifest_entries(
@@ -30410,11 +29626,6 @@ fn service_events_leave_current_summarizer_material() {
         ItemRetryAttemptStartedNotification, ItemUpdatedNotification, SystemEventLevel,
         TurnCompletedNotification, TurnPermissionMode, TurnPermissionProfileSnapshot,
         TurnPermissionProfileSource, TurnStatus,
-    };
-    let source = SourceRef {
-        scope: "event:turn".into(),
-        id: "synthetic-event".into(),
-        version: "event-revision:1".into(),
     };
     let system = |code: &str| pioneer_protocol::TurnItem::SystemEvent {
         id: code.into(),
@@ -30487,14 +29698,11 @@ fn service_events_leave_current_summarizer_material() {
         },
     ));
     for event in excluded {
-        let payload = serde_json::to_string(&event).unwrap();
-        for version in 0..=COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION {
-            assert!(
-                model_source_payload_for_version(&source, payload.clone(), version)
-                    .unwrap()
-                    .is_none()
-            );
-        }
+        assert!(
+            model_history::summary_event(event.clone(), false, None)
+                .unwrap()
+                .is_none()
+        );
         assert!(
             super::history::pre_service_filter_event_message(event.clone())
                 .unwrap()
@@ -30510,13 +29718,9 @@ fn service_events_leave_current_summarizer_material() {
             item: system(code),
         });
         assert!(
-            model_source_payload_for_version(
-                &source,
-                serde_json::to_string(&event).unwrap(),
-                COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION,
-            )
-            .unwrap()
-            .is_some()
+            model_history::summary_event(event, false, None)
+                .unwrap()
+                .is_some()
         );
     }
 }

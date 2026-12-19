@@ -69,6 +69,15 @@ pub(crate) async fn resume_failed_operation(
     {
         return Ok(false);
     }
+    let Some(state) = compaction_runner_state(db, operation).await? else {
+        if invalid_completion {
+            anyhow::bail!("compaction resume phase is unsafe");
+        }
+        return Ok(false);
+    };
+    if !state.has_current_projection() {
+        return Ok(false);
+    }
     // Expiry is diagnosed before any stale-source fallback, including Ready.
     let bound = compaction_bound_source_projection(db, operation)
         .await
@@ -79,12 +88,6 @@ pub(crate) async fn resume_failed_operation(
                 error
             }
         })?;
-    let Some(state) = compaction_runner_state(db, operation).await? else {
-        if invalid_completion {
-            anyhow::bail!("compaction resume phase is unsafe");
-        }
-        return Ok(false);
-    };
     if invalid_completion {
         if !matches!(
             state.phase,
