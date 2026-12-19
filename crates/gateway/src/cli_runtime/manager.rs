@@ -1306,12 +1306,10 @@ impl CLIAgentRuntimeManager {
         }
         let lock = self.start_lock_for_key(key).await;
         let _guard = lock.lock().await;
-        let Some(current) = self.cached(key).filter(|current| {
-            current.instance == cached.instance && current.started_at_ms <= cutoff_ms
-        }) else {
-            return Ok(false);
-        };
-        self.close_cached(&current).await
+        // Cancelling startup can drain and unregister this owner before we
+        // acquire the lock. Acknowledge the captured generation even then.
+        // release_stopped only removes that generation, never a successor.
+        self.close_cached(&cached).await
     }
     async fn close_cached(&self, cached: &CLIAgentRuntimeCachedSession) -> Result<bool> {
         if CLI_CALLBACK_INSTANCE

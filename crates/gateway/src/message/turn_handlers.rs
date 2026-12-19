@@ -1080,6 +1080,7 @@ struct CliRuntimeStartedPhase {
 struct CliRuntimeMaterializedPhase {
     security_snapshot: pioneer_protocol::TurnExecutionSecuritySnapshot,
     installed_skills: Vec<crate::cli_runtime::skills::CliRuntimeSkillInstallResult>,
+    selected_skill_names: Vec<String>,
     native_event_budget: pioneer_cli_agent_runtime::NativeEventBudget,
 }
 
@@ -8213,13 +8214,15 @@ impl MessageProcessor {
                 .lock()
                 .await
                 .push("preflight_complete".to_owned());
-            // ACP reads a turn-scoped absolute path from its prompt.
-            if runtime_kind != CLIAgentRuntimeKind::Acp
-                && let Some(cutoff_ms) = installed_skills
-                .iter()
-                .map(|skill| skill.receipt_updated_at_unix_ms)
-                .max()
-                && let Err(error) = manager
+            // Use the same explicit selection in Composer order for session
+            // freshness and native delivery. Installation also includes guides.
+            let selected_skill_names = crate::cli_runtime::context::explicit_cli_skill_names(
+                &outcome.materialization.capabilities,
+                &combined_preflight.skill_install_plans,
+            );
+            if let Some(cutoff_ms) = crate::cli_runtime::skills::skill_session_refresh_cutoff(
+                runtime_kind, &installed_skills, &selected_skill_names,
+            ) && let Err(error) = manager
                     .close_session_if_started_at_or_before(&session_key, cutoff_ms)
                     .await
             {
@@ -8232,6 +8235,7 @@ impl MessageProcessor {
             Some(CliRuntimeMaterializedPhase {
                 security_snapshot,
                 installed_skills,
+                selected_skill_names,
                 native_event_budget,
             })
             }))
@@ -8239,18 +8243,13 @@ impl MessageProcessor {
             let Some(CliRuntimeMaterializedPhase {
                 security_snapshot,
                 installed_skills,
+                selected_skill_names,
                 native_event_budget,
             }) = materialized_phase
             else {
                 return;
             };
             message_future(async move {
-            // Installation includes required system exports. The current explicit
-            // selection is a separate fact and must retain Composer input order.
-            let selected_skill_names = crate::cli_runtime::context::explicit_cli_skill_names(
-                &outcome.materialization.capabilities,
-                &combined_preflight.skill_install_plans,
-            );
             if matches!(
                 runtime_kind,
                 CLIAgentRuntimeKind::Codex | CLIAgentRuntimeKind::OpenCode | CLIAgentRuntimeKind::Acp
