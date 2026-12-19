@@ -2113,6 +2113,27 @@ struct Fixture {
     canonical_payload: String,
 }
 
+impl Fixture {
+    fn message_processor(&self) -> crate::message::MessageProcessor {
+        crate::message::MessageProcessor::new(
+            Arc::new(crate::thread::ThreadManager::new("gpt-4", "main-fixture")),
+            Arc::new(pioneer_provider::ProviderRegistry::new(|_| {
+                "fixture-key".into()
+            })),
+            Arc::new(crate::session::SessionManager::new()),
+            Arc::new(crate::workspace::WorkspaceManager::new(
+                self.store.database_connection(),
+            )),
+            Arc::new(self.store.clone()),
+            Arc::new(crate::secrets::GatewaySecrets::new(Arc::new(
+                pioneer_keystore::MemorySecretStore::new(),
+            ))),
+            crate::message::test_summary_config(),
+            crate::message::test_tool_loop_config(),
+        )
+    }
+}
+
 fn canonical_reasoning_event_payload(item_id: &str, text: &str) -> String {
     serde_json::to_string(&pioneer_crud::CanonicalTurnEventPayload::ItemCompleted(
         pioneer_protocol::ItemCompletedNotification {
@@ -8967,18 +8988,7 @@ async fn native_discovers_working_context_head_published_after_inherited_snapsho
         }),
         "the reused checkpoint must not accompany raw covered H"
     );
-    let processor = crate::message::MessageProcessor::new(
-        Arc::new(crate::thread::ThreadManager::new("gpt-4", "main-fixture")),
-        Arc::new(ProviderRegistry::new(|_| "fixture-key".into())),
-        Arc::new(crate::session::SessionManager::new()),
-        Arc::new(crate::workspace::WorkspaceManager::new(db.clone())),
-        Arc::new(f.store.clone()),
-        Arc::new(crate::secrets::GatewaySecrets::new(Arc::new(
-            pioneer_keystore::MemorySecretStore::new(),
-        ))),
-        crate::message::test_summary_config(),
-        crate::message::test_tool_loop_config(),
-    );
+    let processor = f.message_processor();
     let hook = pioneer_agent::AgentTurnHookRuntimeContext {
         conversation_thread_id: Some("thread".into()),
         ..Default::default()
@@ -18036,8 +18046,7 @@ async fn selected_originals_share_pages_across_turns_and_preserve_order() {
 }
 
 #[pioneer_postgres_test::postgres_test]
-async fn retained_checkpoint_tail_requires_coverage_of_each_earlier_source() {
-    use sha2::{Digest, Sha256};
+async fn checkpoint_tail_requires_coverage_but_no_previous_task_snapshot() {
     use std::collections::BTreeSet;
 
     let f = fixture("checkpoint tail", vec![], true, false).await;
@@ -18066,14 +18075,12 @@ async fn retained_checkpoint_tail_requires_coverage_of_each_earlier_source() {
          VALUES ('early-input','lane-turn',0,'text','visible','{\"type\":\"text\",\"text\":\"visible\"}',CURRENT_TIMESTAMP);
          INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at) VALUES
          ('edge','lane','completed','conversation','user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+         ('tail','lane','completed','conversation','user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
          ('launch','lane','in_progress','conversation','user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
          INSERT INTO turn_input(id,turn_id,input_index,input_type,text,payload,created_at)
          VALUES ('edge-input','edge',0,'text','edge','{\"type\":\"text\",\"text\":\"edge\"}',CURRENT_TIMESTAMP),
-                ('launch-input','launch',0,'text','current','{\"type\":\"text\",\"text\":\"current\"}',CURRENT_TIMESTAMP);
-         INSERT INTO task(id,workspace_id,owner_kind,owner_id,created_by_thread_id,created_by_turn_id,executor_kind,status,title,goal)
-         VALUES ('prior-task','ws','thread','lane','lane','edge','agent','running','history','fixture');
-         INSERT INTO task_run(id,task_id,run_group_id,attempt_number,run_number,status,executor_kind)
-         VALUES ('prior-run','prior-task','prior-run',1,1,'running','agent')",
+                ('tail-input','tail',0,'text','uncompressed','{\"type\":\"text\",\"text\":\"uncompressed\"}',CURRENT_TIMESTAMP),
+                ('launch-input','launch',0,'text','current','{\"type\":\"text\",\"text\":\"current\"}',CURRENT_TIMESTAMP)",
     ).await.unwrap();
     let edge = f
         .store
@@ -18116,12 +18123,23 @@ async fn retained_checkpoint_tail_requires_coverage_of_each_earlier_source() {
         .entries
         .remove(0)
         .reference;
+    let tail_input = f
+        .store
+        .compaction_source_page("ws", "lane", "tail", PagedSource::Input, 0)
+        .await
+        .unwrap()
+        .entries
+        .remove(0)
+        .reference;
     let cp = publish_projection_checkpoint_with_retained(
         &f,
         "lane",
         "applied-tail",
         &inputs,
-        &[("lane".to_owned(), retained_input)],
+        &[
+            ("lane".to_owned(), retained_input),
+            ("lane".to_owned(), tail_input),
+        ],
         pioneer_compaction::CoverageDomain::WorkingContext,
         Some(&projection),
     )
@@ -18132,47 +18150,10 @@ async fn retained_checkpoint_tail_requires_coverage_of_each_earlier_source() {
         .await
         .unwrap()
         .unwrap();
-    let summary = super::checkpoint::checkpoint_message_with_resolver(
-        &f.store,
-        super::checkpoint::ProjectionContext {
-            workspace: "ws",
-            context_thread: "lane",
-            source_thread: "lane",
-            owner: &cp.owner,
-            allowed: &allowed,
-            allow_historical_gaps: true,
-        },
-        &cp.id,
-        &mut Default::default(),
-    )
-    .await
-    .unwrap();
-    let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&summary).unwrap()));
-    let descriptor = super::frozen::capture(&f.store, "ws", "lane", &allowed, &[summary])
-        .await
-        .unwrap();
     let candidate = || {
         f.store
             .compaction_history_tail_available("ws", "lane", &cp.id, "launch")
     };
-    assert!(
-        !candidate().await.unwrap(),
-        "the Task alone cannot supply a prefix"
-    );
-    f.store
-        .insert_task_run_conversation_snapshot_if_absent(
-            pioneer_crud::NewTaskRunConversationSnapshot {
-                run_id: "prior-run".into(),
-                task_id: "prior-task".into(),
-                workspace_id: "ws".into(),
-                conversation_thread_id: "lane".into(),
-                source_turn_id: Some("edge".into()),
-                history_json: serde_json::to_string(&descriptor).unwrap(),
-                created_at: chrono::Utc::now().into(),
-            },
-        )
-        .await
-        .unwrap();
     db.execute_unprepared(
         "INSERT INTO turn_llm_context(id,turn_id,item_id,sequence,source,payload,output_policy_snapshot,created_at)
          VALUES ('recovery','lane-turn','thread-page-dispatch:unit',100,'runtime_context_v1','{}','{}',CURRENT_TIMESTAMP)",
@@ -18192,7 +18173,6 @@ async fn retained_checkpoint_tail_requires_coverage_of_each_earlier_source() {
             "ws",
             "lane",
             &root,
-            &fingerprint,
             &covered,
             &aliases,
             &input_evidence,
@@ -18201,39 +18181,21 @@ async fn retained_checkpoint_tail_requires_coverage_of_each_earlier_source() {
             true,
         )
     };
+    let processor = f.message_processor();
+    let principal = crate::session::test_support::authenticated_test_superuser();
     let prepare = || async {
-        let fence = f.store.compaction_history_read_fence().await.unwrap();
-        let output = super::delivered::AuthorizedOutputSet {
-            workspace: "ws".into(),
-            destination: "lane".into(),
-            checkpoint: Some(cp.id.clone()),
-            selection: f
-                .store
-                .history_lane_selection("ws", "lane", Some("launch"), &fence, true)
-                .await
-                .unwrap(),
-            source_epochs: std::collections::BTreeMap::from([(
-                "lane".into(),
-                f.store
-                    .compaction_projection_version("ws", "lane")
-                    .await
-                    .unwrap(),
-            )]),
-            fence,
-            authorization_revision: 0,
-            branches: Vec::new(),
-        };
-        super::frozen::capture_execution_basis_prepared_with_outputs(
-            &f.store,
-            "ws",
-            "lane",
-            Some("launch"),
-            Some("launch"),
-            None,
-            Some(&output),
-        )
-        .await
-        .unwrap()
+        processor
+            .capture_authorized_task_basis_prepared(
+                &f.store,
+                &principal,
+                "ws",
+                "lane",
+                Some("launch"),
+                Some("launch"),
+                None,
+            )
+            .await
+            .unwrap()
     };
     assert!(candidate().await.unwrap());
     assert!(
@@ -18241,13 +18203,95 @@ async fn retained_checkpoint_tail_requires_coverage_of_each_earlier_source() {
             .compaction_history_tail_available("ws", "lane", &cp.id, "edge")
             .await
             .unwrap(),
-        "the launch turn cannot be its own earlier snapshot"
+        "the checkpoint boundary must precede the launch turn"
     );
-    let (lower, retained, _, _, _) = select()
+    let lower = select().await.unwrap().expect("eligible checkpoint").first;
+    // The first launch after publication has no prior Task or saved summary.
+    let initial = prepare().await;
+    assert_eq!(initial.checkpoint.as_deref(), Some(cp.id.as_str()));
+    assert_eq!(
+        initial.publication.lanes[0].fence.checkpoint_tail_from,
+        Some(lower)
+    );
+    assert_eq!(
+        initial.publication.lanes[0]
+            .fence
+            .delivery_checkpoint
+            .as_deref(),
+        Some(cp.id.as_str())
+    );
+    assert!(initial.messages[0].content.contains(&cp.summary));
+    assert_eq!(
+        initial
+            .messages
+            .iter()
+            .filter(|m| m.content == "uncompressed")
+            .count(),
+        1
+    );
+    assert!(!initial.messages.iter().any(|m| m.content == "edge"));
+    assert_eq!(
+        super::frozen::restore(&f.store, "ws", &allowed, &initial.descriptor)
+            .await
+            .unwrap(),
+        initial.messages,
+    );
+
+    db.execute_unprepared(
+        "INSERT INTO task(id,workspace_id,owner_kind,owner_id,created_by_thread_id,created_by_turn_id,executor_kind,status,title,goal)
+         VALUES ('prior-task','ws','thread','lane','lane','edge','agent','running','history','fixture');
+         INSERT INTO task_run(id,task_id,run_group_id,attempt_number,run_number,status,executor_kind)
+         VALUES ('prior-run','prior-task','prior-run',1,1,'running','agent')",
+    ).await.unwrap();
+    f.store
+        .insert_task_run_conversation_snapshot_if_absent(
+            pioneer_crud::NewTaskRunConversationSnapshot {
+                run_id: "prior-run".into(),
+                task_id: "prior-task".into(),
+                workspace_id: "ws".into(),
+                conversation_thread_id: "lane".into(),
+                source_turn_id: Some("edge".into()),
+                history_json: serde_json::to_string(&initial.descriptor).unwrap(),
+                created_at: chrono::Utc::now().into(),
+            },
+        )
         .await
-        .unwrap()
-        .expect("ordinary existing summary should cover the prefix");
-    assert_eq!(retained.sources, vec![root.clone()]);
+        .unwrap();
+    let expected_messages = initial.messages;
+    let expected_identity = initial.descriptor.identity_sha256;
+    drop(initial.frozen_hold);
+    let with_snapshot = prepare().await;
+    assert_eq!(
+        with_snapshot.publication.lanes[0]
+            .fence
+            .checkpoint_tail_from,
+        Some(lower)
+    );
+    assert_eq!(with_snapshot.messages, expected_messages);
+    assert_eq!(with_snapshot.descriptor.identity_sha256, expected_identity);
+    drop(with_snapshot);
+    assert_eq!(
+        f.store
+            .delete_task_run_conversation_snapshot("prior-run")
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(candidate().await.unwrap());
+    let after_cleanup = prepare().await;
+    assert_eq!(
+        after_cleanup.publication.lanes[0]
+            .fence
+            .checkpoint_tail_from,
+        Some(lower)
+    );
+    assert_eq!(after_cleanup.messages, expected_messages);
+    assert_eq!(after_cleanup.descriptor.identity_sha256, expected_identity);
+    f.store
+        .verify_history_for_dispatch("ws", &after_cleanup.publication)
+        .await
+        .unwrap();
+
     db.execute_unprepared(
         "INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at)
          VALUES ('launch-run','lane','in_progress','conversation','detached_task',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
@@ -18256,7 +18300,7 @@ async fn retained_checkpoint_tail_requires_coverage_of_each_earlier_source() {
          INSERT INTO task_run(id,task_id,run_group_id,attempt_number,run_number,status,executor_kind)
          VALUES ('launch-run','launch-task','launch-run',1,1,'running','agent')",
     ).await.unwrap();
-    assert_eq!(select().await.unwrap().unwrap().0, lower);
+    assert_eq!(select().await.unwrap().unwrap().first, lower);
     db.execute_unprepared(
         "INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at)
          VALUES ('unrelated-later','lane','completed','conversation','user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
@@ -18353,7 +18397,7 @@ async fn retained_checkpoint_tail_requires_coverage_of_each_earlier_source() {
             .unwrap_err()
             .is::<pioneer_crud::compaction::HistoryPreparationChanged>()
     );
-    // Complete the same sealed plan. Its one retained source is before the
+    // Complete the same sealed plan. One retained source is before the
     // boundary. A later append to that old turn is outside the plan.
     db.execute_unprepared(
         "DELETE FROM turn_event WHERE id='card-change';
@@ -18370,6 +18414,19 @@ async fn retained_checkpoint_tail_requires_coverage_of_each_earlier_source() {
         Some(lower)
     );
     assert_eq!(with_retained.messages, fallback.messages);
+
+    // The snapshot-independent lookup must still reject a superseded head.
+    db.execute_unprepared("UPDATE compaction_context SET head=NULL WHERE head='applied-tail'")
+        .await
+        .unwrap();
+    assert!(select().await.unwrap().is_none());
+    assert!(
+        f.store
+            .verify_history_for_dispatch("ws", &with_retained.publication)
+            .await
+            .unwrap_err()
+            .is::<pioneer_crud::compaction::HistoryPreparationChanged>()
+    );
 }
 
 async fn contained_checkpoint_fixture(

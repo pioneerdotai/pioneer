@@ -2577,22 +2577,13 @@ impl CompactionStore {
         workspace: &str,
         thread: &str,
         root: &pioneer_compaction::SourceRef,
-        fingerprint: &str,
         covered: &[pioneer_compaction::SourceRef],
         item_aliases: &std::collections::BTreeSet<(String, String, String)>,
         covered_input_turns: &std::collections::BTreeSet<&str>,
         current_turn: &str,
         dispatch_item_prefix: &str,
         use_manifest: bool,
-    ) -> Result<
-        Option<(
-            i64,
-            pioneer_compaction::frozen::FrozenMessageRef,
-            serde_json::Value,
-            Vec<crate::history::CheckpointPrefixEvent>,
-            Vec<pioneer_compaction::SourceRef>,
-        )>,
-    > {
+    ) -> Result<Option<crate::history::CheckpointHistoryTail>> {
         use sea_orm::{ConnectionTrait, DbBackend, Statement};
         let coverage = serde_json::to_string(covered)?;
         let items = item_aliases
@@ -2615,7 +2606,6 @@ impl CompactionStore {
                     root.id.clone().into(),
                     owner.into(),
                     root.version.clone().into(),
-                    fingerprint.into(),
                     coverage.into(),
                     current_turn.into(),
                     serde_json::to_string(
@@ -2630,20 +2620,12 @@ impl CompactionStore {
             ))
             .await?;
         let Some(row) = row else { return Ok(None) };
-        let json: String = row.try_get("", "reference_json")?;
-        let Ok(reference) = serde_json::from_str::<FrozenMessageRef>(&json) else {
-            return Ok(None);
-        };
-        if reference.validate().is_err() {
-            return Ok(None);
-        }
-        Ok(Some((
-            row.try_get("", "first")?,
-            reference,
-            row.try_get("", "modes")?,
-            serde_json::from_value(row.try_get::<serde_json::Value>("", "events")?)?,
-            serde_json::from_value(row.try_get::<serde_json::Value>("", "early")?)?,
-        )))
+        Ok(Some(crate::history::CheckpointHistoryTail {
+            first: row.try_get("", "first")?,
+            modes: row.try_get("", "modes")?,
+            events: serde_json::from_value(row.try_get("", "events")?)?,
+            early: serde_json::from_value(row.try_get("", "early")?)?,
+        }))
     }
 
     pub async fn compaction_history_read_fence(&self) -> Result<HistoryReadFence> {

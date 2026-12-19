@@ -30,7 +30,7 @@ pub(crate) struct AuthorizedOutputBranch {
 /// Only the single-line shortcut performs this probe. Move its result into
 /// that capture once, without caching anything across retries.
 pub(crate) enum PrefixProbe {
-    NoSnapshot,
+    NoBoundary,
     Candidate(Box<super::coverage::CheckpointGraphResolver>),
 }
 
@@ -136,9 +136,9 @@ impl MessageProcessor {
                 .compaction_head(&super::native::native_owner(workspace, destination))
                 .await?;
             let mut fence = store.compaction_history_read_fence().await?;
-            // The retained prefix must come from an earlier Task snapshot.
-            // A negative probe skips the failed shortcut and its second full
-            // authorization pass. A hit grants nothing: keep all tail checks.
+            // Avoid a second authorization pass when no local checkpoint
+            // boundary precedes this turn. Capture still verifies coverage
+            // before it can omit any earlier turns or deliveries.
             let mut prefix = None;
             if use_checkpoint
                 && let (Some(head), Some(turn)) = (checkpoint.as_deref(), excluded_turn)
@@ -149,7 +149,7 @@ impl MessageProcessor {
                 {
                     fence.delivery_checkpoint.clone_from(&checkpoint);
                 } else {
-                    prefix = Some(PrefixProbe::NoSnapshot);
+                    prefix = Some(PrefixProbe::NoBoundary);
                 }
             }
             fence.before = before;
