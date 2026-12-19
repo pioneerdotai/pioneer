@@ -28,6 +28,7 @@ use symphonia::core::{
 
 const BAR_WIDTH: f32 = 2.;
 const BAR_GAP: f32 = 2.;
+const TABULAR_FIGURES: FontFeatureTag = FontFeatureTag::expect_valid(*b"tnum");
 
 fn bar_count(width: f32) -> usize {
     ((width + BAR_GAP) / (BAR_WIDTH + BAR_GAP)).floor() as usize
@@ -370,7 +371,7 @@ impl Render for AudioPlayer {
                     .whitespace_nowrap()
                     .text_right()
                     .text_xs()
-                    .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+                    .font_features(FontFeatures::new([(TABULAR_FIGURES, 1)]))
                     .text_color(cx.theme().muted_foreground)
                     .child(format!("{} / {}", clock(pos / rate), clock(duration))),
             )
