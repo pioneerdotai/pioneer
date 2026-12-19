@@ -5451,12 +5451,14 @@ impl Provider for CaptureSummaryProvider {
             .lock()
             .expect("capture summary requests lock")
             .push(request);
+        // A waiter may arm the next call as soon as it sees this notification.
+        let pause = self.pause_first.swap(false, Ordering::SeqCst);
         self.request_recorded.notify_one();
         let delay_ms = self.first_delay_ms.swap(0, Ordering::SeqCst);
         if delay_ms > 0 {
             sleep(Duration::from_millis(delay_ms as u64)).await;
         }
-        if self.pause_first.swap(false, Ordering::SeqCst) {
+        if pause {
             self.release_first.notified().await;
         }
         Ok(ChatResponse {

@@ -1979,6 +1979,21 @@ async fn composer_captures_history_while_the_visible_root_is_still_summarizing()
 
 #[pioneer_postgres_test::postgres_test]
 async fn native_and_cli_rebudget_a_publication_racing_the_accepted_capture() {
+    publication_racing_capture(PublishedHistory::QuestionAndAnswer).await;
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn native_finishes_only_the_uncovered_answer_and_cli_reuses_the_result() {
+    publication_racing_capture(PublishedHistory::QuestionOnly).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublishedHistory {
+    QuestionOnly,
+    QuestionAndAnswer,
+}
+
+async fn publication_racing_capture(published: PublishedHistory) {
     let summary = [
         "Goal and constraints",
         "Decisions and rationale",
@@ -2016,6 +2031,24 @@ async fn native_and_cli_rebudget_a_publication_racing_the_accepted_capture() {
     )
     .await
     .expect("the first batch should reach the provider");
+    // The oversized answer starts its own batch. Interrupting the first
+    // batch can publish only the question, even if the answer already exists.
+    let owner = crate::compaction::native_owner(&harness.workspace_id, "warm-root");
+    if published == PublishedHistory::QuestionAndAnswer {
+        provider.pause_first.store(true, Ordering::SeqCst);
+        provider.release_paused_call();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            provider.request_recorded.notified(),
+        )
+        .await
+        .expect("the answer batch should reach the provider");
+    }
+    let captured_head = harness.crud_store.compaction_head(&owner).await.unwrap();
+    assert_eq!(
+        captured_head.is_some(),
+        published == PublishedHistory::QuestionAndAnswer
+    );
     human_input(
         &harness,
         "warm-root",
@@ -2037,7 +2070,7 @@ async fn native_and_cli_rebudget_a_publication_racing_the_accepted_capture() {
         )
         .await
         .unwrap();
-    assert!(transfer.expected_checkpoint.is_none());
+    assert_eq!(transfer.expected_checkpoint, captured_head);
     harness
         .processor
         .arm_completed_history_preparation_barrier("__native_history_captured__");
@@ -2085,23 +2118,70 @@ async fn native_and_cli_rebudget_a_publication_racing_the_accepted_capture() {
     }
     provider.release_paused_call();
     drain_worker(&harness.processor).await;
-    let owner = crate::compaction::native_owner(&harness.workspace_id, "warm-root");
-    let head = harness
+    let published_head = harness
         .crud_store
         .compaction_head(&owner)
         .await
         .unwrap()
         .expect("old batch published");
-    let calls = provider.call_count();
+    assert_ne!(Some(&published_head), captured_head.as_ref());
+    {
+        let requests = provider.requests.lock().unwrap();
+        let saw = |marker: &str| {
+            requests
+                .iter()
+                .flat_map(|r| &r.messages)
+                .any(|m| m.content.contains(marker))
+        };
+        assert!(saw("first question"));
+        assert_eq!(
+            saw("old-answer-marker"),
+            published == PublishedHistory::QuestionAndAnswer
+        );
+    }
+    let background_calls = provider.call_count();
     harness
         .processor
         .release_completed_history_preparation_barrier();
     let prepared = prepare.await.unwrap();
-    assert_eq!(
-        calls,
-        provider.call_count(),
-        "the winning checkpoint already fits"
-    );
+    let head = harness
+        .crud_store
+        .compaction_head(&owner)
+        .await
+        .unwrap()
+        .unwrap();
+    let calls = provider.call_count();
+    match published {
+        PublishedHistory::QuestionAndAnswer => {
+            assert_eq!(head, published_head);
+            assert_eq!(
+                calls, background_calls,
+                "the winning checkpoint already fits"
+            );
+        }
+        PublishedHistory::QuestionOnly => {
+            assert_ne!(
+                head, published_head,
+                "the oversized answer still needs a checkpoint"
+            );
+            let requests = provider.requests.lock().unwrap();
+            let foreground = &requests[background_calls..];
+            assert!(
+                foreground
+                    .iter()
+                    .flat_map(|r| &r.messages)
+                    .any(|m| m.content.contains("old-answer-marker")),
+                "the uncovered answer must reach the summarizer"
+            );
+            assert!(
+                foreground
+                    .iter()
+                    .flat_map(|r| &r.messages)
+                    .all(|m| !m.content.contains("first question")),
+                "the covered question must not be summarized twice"
+            );
+        }
+    }
     let messages = prepared.request.messages;
     assert!(
         messages
@@ -2123,8 +2203,8 @@ async fn native_and_cli_rebudget_a_publication_racing_the_accepted_capture() {
             .count(),
         1
     );
-    // The same old capture can reach mandatory CLI preparation after
-    // publication. It must not replay old text or send a second summary.
+    // CLI captured history before publication. It must adopt the final head
+    // without replaying either the covered prefix or the answer.
     let mut diagnostic = pioneer_crud::compaction::HistoryCheckDiagnostic::default();
     let outcome = crate::compaction::prepare_completed_history_owned(
         &harness.processor,

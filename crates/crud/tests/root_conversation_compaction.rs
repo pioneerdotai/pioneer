@@ -9,7 +9,7 @@ use pioneer_postgres_test::TestDatabase;
 use pioneer_protocol::{
     ItemCompletedNotification, TurnCompletedNotification, TurnItem, TurnStatus,
 };
-use sea_orm::{ConnectionTrait, DbBackend, Statement};
+use sea_orm::{ConnectionTrait, DbBackend, EntityTrait, Statement};
 
 const READY: i64 = 1_792_838_000;
 
@@ -281,17 +281,22 @@ async fn canonical_policy_preserves_execution_intents_and_root_publication_survi
             .len(),
         1
     );
-    // Historical input has already created the owner. No operation has
-    // stopped the current anchor yet; the next input must fence it.
-    let stops = db
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT count(*) AS n FROM compaction_execution_stop s JOIN compaction_context c ON c.owner=s.owner WHERE c.thread_id='root' AND s.turn_id='human'".to_owned(),
+    // A newer question retires discovery. Only explicit Stop may fence
+    // publication by a batch that was already admitted for this turn.
+    let owner = pioneer_crud::compaction::native_owner("ws", "root");
+    let stop = || {
+        pioneer_entity::compaction_execution_stop::Entity::find_by_id((
+            owner.clone(),
+            "human".to_owned(),
         ))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(stops.try_get::<i64>("", "n").unwrap(), 0);
+    };
+    assert!(stop().one(&db).await.unwrap().is_none());
+    assert!(
+        restarted
+            .compaction_history_check_revision_is_current("human", resumed.revision)
+            .await
+            .unwrap()
+    );
     let mut thread = store.get_thread_model("root").await.unwrap().unwrap();
     thread.updated_at = READY + 1;
     let (_, mut next) = store.get_turn("root", "human").await.unwrap().unwrap();
@@ -327,11 +332,15 @@ async fn canonical_policy_preserves_execution_intents_and_root_publication_survi
             .unwrap(),
         Some((READY + 5) * 1000)
     );
-    let fence = db.query_one_raw(Statement::from_string(DbBackend::Postgres,
-        "SELECT s.turn_id FROM compaction_execution_stop s JOIN compaction_context c ON c.owner=s.owner WHERE c.thread_id='root' AND s.turn_id='human'".to_owned())).await.unwrap();
     assert!(
-        fence.is_some(),
-        "new input must fence an older root even before first operation admission"
+        stop().one(&db).await.unwrap().is_none(),
+        "new input must leave the admitted batch free to publish"
+    );
+    assert!(
+        !restarted
+            .compaction_history_check_revision_is_current("human", resumed.revision)
+            .await
+            .unwrap()
     );
     assert!(
         !restarted
@@ -366,18 +375,23 @@ async fn canonical_policy_preserves_execution_intents_and_root_publication_survi
             .unwrap()
             .is_empty()
     );
-    let retired = db
-        .query_one_raw(Statement::from_string(
-            DbBackend::Postgres,
-            "SELECT state,outcome FROM compaction_history_check WHERE turn_id='human'".to_owned(),
-        ))
+    let retired = pioneer_entity::compaction_history_check::Entity::find_by_id("human")
+        .one(&db)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(retired.try_get::<String>("", "state").unwrap(), "finished");
-    assert_eq!(
-        retired.try_get::<String>("", "outcome").unwrap(),
-        "cancelled"
+    assert_eq!(retired.state, "finished");
+    assert_eq!(retired.outcome.as_deref(), Some("cancelled"));
+    assert!(retired.revision > resumed.revision);
+    assert!(retired.attempt_deadline_ms.is_none());
+
+    restarted
+        .compaction_stop_execution("ws", "root", &owner, "human")
+        .await
+        .unwrap();
+    assert!(
+        stop().one(&db).await.unwrap().is_some(),
+        "explicit Stop still fences execution"
     );
 }
 
