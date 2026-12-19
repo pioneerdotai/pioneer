@@ -4,31 +4,6 @@ use pioneer_agent::compaction::controller::{NativeContext, NativeContextControll
 use pioneer_entity::compaction_history_check as check;
 use sea_orm::{ConnectionTrait, EntityTrait};
 
-struct RootClock(tokio::sync::watch::Sender<u64>);
-impl RootClock {
-    fn new(now: u64) -> Self {
-        Self(tokio::sync::watch::channel(now).0)
-    }
-    fn set(&self, now: u64) {
-        self.0.send_replace(now);
-    }
-}
-#[async_trait::async_trait]
-impl crate::compaction::CompactionClock for RootClock {
-    fn now_ms(&self) -> u64 {
-        *self.0.borrow()
-    }
-    async fn sleep_until(&self, deadline: u64) {
-        let mut time = self.0.subscribe();
-        loop {
-            if *time.borrow_and_update() >= deadline {
-                return;
-            }
-            time.changed().await.expect("clock owner");
-        }
-    }
-}
-
 async fn enable_worker(harness: &Phase13CompactionHarness) {
     crate::compaction::load_test_catalog();
     harness
@@ -490,7 +465,7 @@ async fn worker_window_uses_original_activity_and_late_answer_opens_a_fresh_wind
         let provider = Arc::new(CaptureSummaryProvider::new("must not run"));
         let mut harness =
             setup_phase_13_compaction_harness(phase_13_provider_registry(provider.clone())).await;
-        let clock = Arc::new(RootClock::new(original as u64 * 1000 + offset));
+        let clock = Arc::new(ManualCompactionClock::new(original as u64 * 1000 + offset));
         let mut processor = harness.processor.as_ref().clone();
         processor
             .context_compaction_config
@@ -690,7 +665,7 @@ async fn accepted_deliveries_with_late_parent_work() {
         );
         let now = phase_13_now_secs();
         let original_activity = now - 3600;
-        let clock = Arc::new(RootClock::new(now as u64 * 1000));
+        let clock = Arc::new(ManualCompactionClock::new(now as u64 * 1000));
         let mut processor_config = processor.as_ref().clone();
         processor_config.compaction_clock = clock.clone();
         let harness = Phase13CompactionHarness {
@@ -1113,7 +1088,9 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
     // persisted fixture input below; the service publication keeps its genuine
     // timestamp. The worker clock can cross eight hours without real waiting.
     let original_input = phase_13_now_secs() - 9 * 3600;
-    let clock = Arc::new(RootClock::new(original_input as u64 * 1000 + 1000));
+    let clock = Arc::new(ManualCompactionClock::new(
+        original_input as u64 * 1000 + 1000,
+    ));
     let mut processor = processor.as_ref().clone();
     processor.compaction_clock = clock.clone();
     let harness = Phase13CompactionHarness {

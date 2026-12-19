@@ -399,6 +399,14 @@ async fn shutdown_retains_claim_and_restored_processor_recovers_with_a_new_token
     let stale_token = original.claim_token.clone().unwrap();
     processor.shutdown_resilience_workers().await;
     idle(&processor).await;
+    // A cancelled LIVE worker may have sent a claim that PostgreSQL is still
+    // committing. Let it settle before deciding which leases to expire.
+    store
+        .database_connection()
+        .maintenance()
+        .settle_dispatched_writes()
+        .await
+        .expect("delivery writes must settle before simulating a restart");
     let after_shutdown = rows(&store, EPISODIC).await;
     assert_eq!(after_shutdown[0].status, "delivering");
     assert_eq!(after_shutdown[1].status, "pending");
@@ -451,12 +459,13 @@ async fn shutdown_retains_claim_and_restored_processor_recovers_with_a_new_token
         *restored_ingestor.calls.lock().await,
         ["restore-first", "restore-second"]
     );
-    assert!(
-        rows(&store, EPISODIC)
-            .await
-            .iter()
-            .all(|row| row.status == "delivered")
-    );
+    for consumer in [LIVE, EPISODIC] {
+        let delivered = rows(&store, consumer).await;
+        assert_eq!(delivered.len(), 2, "{consumer}");
+        for row in delivered {
+            assert_eq!(row.status, "delivered", "{consumer}");
+        }
+    }
     restored.shutdown_resilience_workers().await;
 }
 
