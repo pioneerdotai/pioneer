@@ -31,7 +31,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        packages=(pkg-config libssl-dev libegl1-mesa-dev libgbm-dev
+        packages=(procps time pkg-config libssl-dev libegl1-mesa-dev libgbm-dev
                   libpipewire-0.3-dev libwayland-dev libxkbcommon-dev)
         if [[ "${{ inputs.component }}" == desktop ]]; then
           # Desktop links the same WebRTC archive as the Linux CI image.
