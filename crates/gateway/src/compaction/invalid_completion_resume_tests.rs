@@ -1038,7 +1038,11 @@ async fn incompatible_progress_restarts_only_the_unpublished_tail() {
         target_identity: "tail".into(),
         target_tokens: 500,
     };
-    let mut old = admit(&f, prepared.clone(), 10).await.unwrap();
+    // Admit the legacy plan under its own key before writing a portion.
+    // Published progress makes the admission snapshot immutable.
+    let mut legacy = prepared.clone();
+    legacy.plan.fingerprint = "previous-rendering".into();
+    let old = admit(&f, legacy, 10).await.unwrap();
     assert_eq!(
         run_until_invalid_completion(&f, old.clone(), true, "turn").await,
         CompactionExit::Failed(FailureKind::InvalidCompletion)
@@ -1059,20 +1063,7 @@ async fn incompatible_progress_restarts_only_the_unpublished_tail() {
             .is_some()
     );
 
-    // The old release stored its own operation key and a cursor into
-    // different text. Keep its original progress and candidate in place.
-    old.plan.fingerprint = "previous-rendering".into();
-    db.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "UPDATE compaction_operation SET fingerprint=$1,snapshot=$2 WHERE id=$3",
-        [
-            old.plan.fingerprint.clone().into(),
-            serde_json::to_string(&old).unwrap().into(),
-            old.id.clone().into(),
-        ],
-    ))
-    .await
-    .unwrap();
+    // Preserve the candidate and its cursor, which used the old rendering.
     db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
         "UPDATE compaction_runner_state SET state=jsonb_set(state::jsonb,'{source_text_projection_version}','1')::json WHERE operation_id=$1",
         [old.id.clone().into()]
@@ -1088,6 +1079,7 @@ async fn incompatible_progress_restarts_only_the_unpublished_tail() {
     background.user_initiated = false;
     let fresh = admit(&f, background, f.clock.now_ms()).await.unwrap();
     assert_ne!(fresh.id, old.id);
+    assert_ne!(fresh.plan.fingerprint, old.plan.fingerprint);
     assert_eq!(
         admit(&f, prepared, f.clock.now_ms()).await.unwrap().id,
         fresh.id

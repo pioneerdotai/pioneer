@@ -3562,7 +3562,10 @@ async fn deadline_saved_ready_candidate_commit_expiry_refuses_resume_without_cha
             overflow_input_ceiling: None,
             corrections: 0,
             target_tokens: 10,
-            source_text_projection_version: 0,
+            // Only the bound manifest expires. A legacy cursor would be
+            // rejected before the runner could diagnose that expiry.
+            source_text_projection_version:
+                pioneer_compaction::runner::MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION,
             input_renderings: Default::default(),
             cursor: pioneer_compaction::runner::SourceCursor {
                 unit: 1,
