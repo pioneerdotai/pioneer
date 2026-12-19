@@ -19,6 +19,7 @@ defaults:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   CARGO_BUILD_JOBS: "2"
+  LINUX_BUILD_WRAPPER: ${{ contains(fromJSON(inputs.platform).target, 'linux') && 'bash scripts/packaging/linux-release-build.sh' || '' }}
   CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
   CARGO_PROFILE_RELEASE_STRIP: none
   CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: ${{ contains(fromJSON(inputs.platform).target, 'apple-darwin') && 'unpacked' || 'off' }}
@@ -122,6 +123,7 @@ jobs:
         uses: ./.github/actions/restore-release-compiler-cache
       - name: compile-gateway
         run: >-
+          ${{ env.LINUX_BUILD_WRAPPER }}
           python scripts/packaging/build-gateway.py --target "${{ fromJSON(inputs.platform).target }}"
           --variant "default"
           --asset "${{ fromJSON(inputs.platform).asset }}"
@@ -193,6 +195,7 @@ jobs:
         uses: ./.github/actions/restore-release-compiler-cache
       - name: compile-gateway
         run: >-
+          ${{ env.LINUX_BUILD_WRAPPER }}
           python scripts/packaging/build-gateway.py --target "${{ fromJSON(inputs.platform).target }}"
           --variant "computer-use"
           --asset "${{ fromJSON(inputs.platform).cu_asset }}"
@@ -251,7 +254,9 @@ jobs:
           shared-key: release-desktop-${{ fromJSON(inputs.platform).target }}-v2
           cache-workspace-crates: false
       - name: compile-desktop-and-updater
-        run: python scripts/packaging/build-desktop.py --target "${{ fromJSON(inputs.platform).target }}" --out release-desktop
+        run: >-
+          ${{ env.LINUX_BUILD_WRAPPER }}
+          python scripts/packaging/build-desktop.py --target "${{ fromJSON(inputs.platform).target }}" --out release-desktop
       - *release-timings
       - uses: actions/upload-artifact@v6
         with:
