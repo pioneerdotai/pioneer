@@ -1088,7 +1088,9 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
     // persisted fixture input below; the service publication keeps its genuine
     // timestamp. The worker clock can cross eight hours without real waiting.
     let original_input = phase_13_now_secs() - 9 * 3600;
-    let clock = Arc::new(ManualCompactionClock::new(original_input as u64 * 1000 + 1000));
+    let clock = Arc::new(ManualCompactionClock::new(
+        original_input as u64 * 1000 + 1000,
+    ));
     let mut processor = processor.as_ref().clone();
     processor.compaction_clock = clock.clone();
     let harness = Phase13CompactionHarness {
