@@ -132,16 +132,27 @@ pub(super) fn typed(s: &SourceRef, raw: &str) -> bool {
     {
         return false;
     }
-    use pioneer_crud::CanonicalTurnEventPayload as E;
-    use pioneer_protocol::TurnItem as T;
-    let item = match serde_json::from_str::<E>(raw) {
-        Ok(E::ItemCompleted(v)) => v.item,
-        Ok(E::ItemUpdated(v)) => v.item,
-        _ => return false,
-    };
-    matches!(item, T::CommandExecution { .. } | T::DynamicToolCall { .. })
+    serde_json::from_str(raw).is_ok_and(|event| working_items::is_tool_event(&event))
 }
-fn fold(t: String) -> Result<String> {
+pub(super) fn fold_display(item: &mut Value) -> bool {
+    if item["type"] != "dynamicToolCall"
+        || item["display"]["kind"] != "summary"
+        || item["storage"]["kind"] != "metadata"
+        || item["display"]["metadata"].is_null()
+        || item["display"]["metadata"] != item["storage"]["metadata"]
+        || item["display"].get("metadataFrom").is_some()
+    {
+        return false;
+    }
+    let Some(display) = item["display"].as_object_mut() else {
+        return false;
+    };
+    display.remove("metadata");
+    display.insert("metadataFrom".into(), json!("storage.metadata"));
+    true
+}
+
+pub(super) fn fold(t: String) -> Result<String> {
     if !t.contains("dynamicToolCall") {
         return Ok(t);
     }
@@ -151,20 +162,9 @@ fn fold(t: String) -> Result<String> {
     let Some(item) = j.pointer_mut("/payload/item") else {
         return Ok(t);
     };
-    if item["type"] != "dynamicToolCall"
-        || item["display"]["kind"] != "summary"
-        || item["storage"]["kind"] != "metadata"
-        || item["display"]["metadata"].is_null()
-        || item["display"]["metadata"] != item["storage"]["metadata"]
-        || item["display"].get("metadataFrom").is_some()
-    {
+    if !fold_display(item) {
         return Ok(t);
     }
-    let Some(display) = item["display"].as_object_mut() else {
-        return Ok(t);
-    };
-    display.remove("metadata");
-    display.insert("metadataFrom".into(), json!("storage.metadata"));
     let squashed = serde_json::to_string(&j)?;
     if squashed.len() >= t.len() {
         return Ok(t);
@@ -180,7 +180,7 @@ pub(super) async fn render(
     cur: SourceCursor,
 ) -> Result<String> {
     let proof = detect(actor, thread, s, &t, neighbors, cur).await?;
-    let Some(v) = proof else { return fold(t) };
+    let Some(v) = proof else { return Ok(t) };
     let mut j: Value = serde_json::from_str(&t)?;
     let ptr = if v["kind"] == "append" {
         "/payload/item/arguments/base64"
@@ -200,7 +200,7 @@ pub(super) async fn render(
         "[binary transfer, {} bytes, SHA-256 {}, offset {}, upload {}, append accepted = {}, see original source under current access rights]",
         v["bytes"], v["sha256"], v["offset"], v["uploadId"], v["success"]
     ));
-    fold(serde_json::to_string(&j)?)
+    Ok(serde_json::to_string(&j)?)
 }
 
 #[cfg(test)]

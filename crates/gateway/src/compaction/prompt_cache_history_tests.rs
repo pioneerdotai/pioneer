@@ -30,14 +30,14 @@ pub(super) fn resolved(
 // boundary. It is used only by these deferred tests, never by diagnostics.
 async fn wire_server() -> (
     String,
-    tokio::sync::mpsc::UnboundedReceiver<Value>,
+    tokio::sync::mpsc::UnboundedReceiver<axum::body::Bytes>,
     tokio::task::JoinHandle<()>,
 ) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let root = format!("http://{}/v1", listener.local_addr().unwrap());
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let router = axum::Router::new().route("/v1/responses", axum::routing::post(
-        move |axum::Json(body): axum::Json<Value>| {
+        move |body: axum::body::Bytes| {
             let tx = tx.clone();
             async move {
                 tx.send(body).unwrap();
@@ -327,7 +327,7 @@ async fn retry_resolution_between_call_and_result_survives_cold_accepted_and_res
                 .await
                 .unwrap()
                 .unwrap();
-            requests.push(wire.recv().await.unwrap());
+            requests.push(serde_json::from_slice::<Value>(&wire.recv().await.unwrap()).unwrap());
         }
         assert_eq!(
             requests[0], requests[1],
@@ -563,4 +563,93 @@ async fn aihubmix_signed_tool_round_survives_cold_and_accepted_history_storage()
         assert_eq!(projected[result_index].role, pioneer_provider::Role::Tool);
         assert_eq!(projected[result_index].content, "found");
     }
+}
+
+#[tokio::test]
+async fn working_item_summary_leaves_responses_request_bytes_unchanged() {
+    use pioneer_provider::providers::{AuthStyle, ResponsesApiCompatibleProvider};
+    super::super::load_test_catalog();
+    let (root, mut wire, server) = wire_server().await;
+    let registry = pioneer_provider::ProviderRegistry::with_provider(
+        "wire-fixture",
+        Arc::new(ResponsesApiCompatibleProvider::new(
+            "openai",
+            root,
+            "fixture",
+            AuthStyle::Bearer,
+        )),
+    );
+    let provider = registry
+        .get_or_create_for_workspace("ws", "wire-fixture")
+        .unwrap();
+    let mut full = ChatMessage::tool_result(
+        "call_file",
+        "read_file",
+        format!("start {} end", "data 🌍".repeat(9000)),
+    );
+    full.application_context = Some(json!({"model_result_token_limit": 1024}));
+    // Build the baseline directly with the pre-refactor agent renderer.
+    let reference =
+        json!({"workspace_id":"ws","thread_id":"thread","turn_id":"turn","item_id":"item"})
+            .to_string();
+    let baseline =
+        pioneer_agent::compaction::restored_tool_result_message(&full, &reference).unwrap();
+    let payload = serde_json::to_string(&pioneer_tools::ToolResultView::Json {
+        value: serde_json::to_value(&full).unwrap(),
+        truncated: false,
+    })
+    .unwrap();
+    let locator = working_items::result_reference("ws", "thread", "turn", "item");
+    let summary = working_items::summary_result(payload.clone(), &locator).unwrap();
+    assert!(summary.len() < payload.len());
+    let restored = working_items::restore_result(
+        &working_items::decode_result(&payload).unwrap(),
+        &locator,
+        working_items::Profile::Provider,
+    )
+    .unwrap();
+    assert_eq!(restored, baseline);
+    let mut bodies = Vec::new();
+    for result in [baseline, restored] {
+        let request = ChatRequest {
+            model: "gpt-5.1".into(),
+            service_mode: None,
+            tool_declarations: None,
+            messages: vec![
+                ChatMessage::user("Read the file"),
+                ChatMessage::assistant_tool_calls(
+                    None::<String>,
+                    vec![ProviderToolCall {
+                        id: "call_file".into(),
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    }],
+                ),
+                result,
+                ChatMessage::user("Continue"),
+            ],
+            temperature: None,
+            max_tokens: Some(100),
+            tools: None,
+            tool_choice: None,
+            parallel_tool_calls: None,
+            reasoning: None,
+            compiled_prompt: None,
+        };
+        let request = provider
+            .prepare_input_budget(request)
+            .await
+            .unwrap()
+            .request;
+        tokio::time::timeout(std::time::Duration::from_secs(5), provider.chat(request))
+            .await
+            .unwrap()
+            .unwrap();
+        bodies.push(wire.recv().await.unwrap());
+    }
+    server.abort();
+    assert_eq!(
+        bodies[0], bodies[1],
+        "the complete encoded provider request must be stable"
+    );
 }

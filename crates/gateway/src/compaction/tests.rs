@@ -13,6 +13,8 @@ mod invalid_completion_resume_tests;
 mod invalid_completion_tests;
 #[path = "prompt_cache_history_tests.rs"]
 mod prompt_cache_history_tests;
+#[path = "working_item_tests.rs"]
+mod working_item_tests;
 use pioneer_agent::compaction::composition::ScopedHistorySource;
 use pioneer_compaction::summary::{HEADINGS, SummaryInput};
 use pioneer_compaction::{

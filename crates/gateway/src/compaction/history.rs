@@ -2445,11 +2445,17 @@ async fn load_line_history_inner(
                 Some(covered_event_input_evidence),
                 None,
             ),
-            HistorySelection::Sources(sources) => (Some(sources), None, None, None, None, None, None),
+            HistorySelection::Sources(sources) => {
+                (Some(sources), None, None, None, None, None, None)
+            }
             HistorySelection::ThroughTurn(turn) => (None, None, None, None, None, None, Some(turn)),
         };
         let source_turns = selected.map(|sources| {
-            sources.iter().filter_map(source_turn).map(str::to_owned).collect::<BTreeSet<_>>()
+            sources
+                .iter()
+                .filter_map(source_turn)
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>()
         });
         let selected_turns = selected_turns.or(source_turns.as_ref());
         let covered_identities = covered.map(|covered| {
@@ -2543,7 +2549,8 @@ async fn load_line_history_inner(
                 );
                 if !batch.is_empty()
                     && (batch.len() == 64
-                        || bytes.saturating_add(id.len()) > pioneer_crud::compaction::SOURCE_PAGE_BYTES)
+                        || bytes.saturating_add(id.len())
+                            > pioneer_crud::compaction::SOURCE_PAGE_BYTES)
                 {
                     turns.extend(
                         store
@@ -2602,7 +2609,9 @@ async fn load_line_history_inner(
             let end = turns
                 .iter()
                 .position(|turn| turn.id == through_turn)
-                .ok_or_else(|| anyhow::anyhow!("completed output turn is outside its history fence"))?;
+                .ok_or_else(|| {
+                    anyhow::anyhow!("completed output turn is outside its history fence")
+                })?;
             ensure!(
                 turns[end].status == "completed",
                 "output turn is not completed"
@@ -2614,17 +2623,28 @@ async fn load_line_history_inner(
         // must not drop a command merely because its outcome sorts after it.
         if let Some(observed) = observed_turns {
             for turn in &turns {
-                observed.insert(format!("t:{}", turn.id), serde_json::json!([
-                    turn.created_at.timestamp_micros(),turn.turn_kind,
-                    matches!(turn.send_mode.as_deref(),Some("agent"|"chat")),
-                    fence.before.is_some() && turn.message_revision>0,
-                ]));
+                observed.insert(
+                    format!("t:{}", turn.id),
+                    serde_json::json!([
+                        turn.created_at.timestamp_micros(),
+                        turn.turn_kind,
+                        matches!(turn.send_mode.as_deref(), Some("agent" | "chat")),
+                        fence.before.is_some() && turn.message_revision > 0,
+                    ]),
+                );
             }
         }
         // Independent, bounded metadata reads share the same history fence.
         let (mut event_rows, mut context_rows, mut input_rows) = tokio::try_join!(
             turn_source_metadata(store, workspace, thread, &turns, PagedSource::Event, fence),
-            turn_source_metadata(store, workspace, thread, &turns, PagedSource::ProviderContext, fence),
+            turn_source_metadata(
+                store,
+                workspace,
+                thread,
+                &turns,
+                PagedSource::ProviderContext,
+                fence
+            ),
             turn_source_metadata(store, workspace, thread, &turns, PagedSource::Input, fence)
         )?;
         let mut events_by_turn = Vec::with_capacity(turns.len());
@@ -2668,38 +2688,66 @@ async fn load_line_history_inner(
         }
         // Classify cold metadata across turn boundaries. The repository limits each
         // read by both row count and payload bytes, including single large originals.
-        let mut cold = events_by_turn.iter_mut().flat_map(|(events, ..)| events.iter_mut()).filter(|event| {
-            use pioneer_protocol::constants::events as kinds;
-            let structural = match event.source_type.as_str() {
-                kinds::TURN_STARTED => Some("input"),
-                kinds::TURN_MESSAGE_EDITED => Some("input_revision"),
-                kinds::TURN_MESSAGE_DELETED => Some("input_deleted"),
-                _ => None,
-            };
-            event.projection_kind.is_none()
-                || structural.is_some_and(|kind| event.projection_kind.as_deref() != Some(kind))
-        });
+        let mut cold = events_by_turn
+            .iter_mut()
+            .flat_map(|(events, ..)| events.iter_mut())
+            .filter(|event| {
+                use pioneer_protocol::constants::events as kinds;
+                let structural = match event.source_type.as_str() {
+                    kinds::TURN_STARTED => Some("input"),
+                    kinds::TURN_MESSAGE_EDITED => Some("input_revision"),
+                    kinds::TURN_MESSAGE_DELETED => Some("input_deleted"),
+                    _ => None,
+                };
+                event.projection_kind.is_none()
+                    || structural.is_some_and(|kind| event.projection_kind.as_deref() != Some(kind))
+            });
         loop {
-            let mut page = cold.by_ref().take(pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize)
+            let mut page = cold
+                .by_ref()
+                .take(pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize)
                 .collect::<Vec<_>>();
-            if page.is_empty() { break; }
+            if page.is_empty() {
+                break;
+            }
             while !page.is_empty() {
-                let references = page.iter().map(|row| row.reference.clone()).collect::<Vec<_>>();
-                let (count, payloads) = store.compaction_reference_payload_batch(workspace, thread, &references).await?;
-                ensure!(count > 0 && count <= page.len() && count == payloads.len(), "invalid cold event batch");
+                let references = page
+                    .iter()
+                    .map(|row| row.reference.clone())
+                    .collect::<Vec<_>>();
+                let (count, payloads) = store
+                    .compaction_reference_payload_batch(workspace, thread, &references)
+                    .await?;
+                ensure!(
+                    count > 0 && count <= page.len() && count == payloads.len(),
+                    "invalid cold event batch"
+                );
                 #[cfg(test)]
                 let _raw_payloads = observe_payload_batch(&payloads);
                 for (event, payload) in page.drain(..count).zip(payloads) {
                     let parsed: Event = serde_json::from_str(&payload)?;
-                    ensure!(store.compaction_record_event_projection(workspace, thread, &event.reference, &parsed).await?,
-                        pioneer_crud::compaction::HistoryPreparationChanged("event changed during metadata refresh"));
+                    ensure!(
+                        store
+                            .compaction_record_event_projection(
+                                workspace,
+                                thread,
+                                &event.reference,
+                                &parsed
+                            )
+                            .await?,
+                        pioneer_crud::compaction::HistoryPreparationChanged(
+                            "event changed during metadata refresh"
+                        )
+                    );
                     let (item, kind) = pioneer_crud::compaction::event_projection_metadata(&parsed);
                     event.item_id = item;
                     event.projection_kind = Some(kind.into());
                 }
             }
         }
-        for (events, alias_events, has_event_input, has_authoritative_event_input) in &mut events_by_turn {
+        for (events, alias_events, has_event_input, has_authoritative_event_input) in
+            &mut events_by_turn
+        {
             *has_event_input |= events.iter().any(|row| {
                 matches!(
                     row.projection_kind.as_deref(),
@@ -2728,7 +2776,10 @@ async fn load_line_history_inner(
         if causal_task_context {
             for page in turns.chunks(64) {
                 let ids = page.iter().map(|turn| turn.id.as_str()).collect::<Vec<_>>();
-                for boundary in store.compaction_history_causal_boundaries(workspace, thread, &ids, fence).await? {
+                for boundary in store
+                    .compaction_history_causal_boundaries(workspace, thread, &ids, fence)
+                    .await?
+                {
                     causal.insert(boundary.turn_id.clone(), boundary);
                 }
             }
@@ -2800,7 +2851,9 @@ async fn load_line_history_inner(
                         if row.source_type == "tool_result_v2" {
                             let item_covered = if let Some(item) = row.item_id.as_deref() {
                                 match store
-                                    .compaction_tool_item_reference(workspace, thread, &turn.id, item)
+                                    .compaction_tool_item_reference(
+                                        workspace, thread, &turn.id, item,
+                                    )
                                     .await?
                                 {
                                     Some(reference) => is_covered(&reference),
@@ -2828,7 +2881,9 @@ async fn load_line_history_inner(
                         } else if row.source_type == "tool_result_v2" {
                             if let Some(item) = row.item_id.as_deref() {
                                 store
-                                    .compaction_tool_item_reference(workspace, thread, &turn.id, item)
+                                    .compaction_tool_item_reference(
+                                        workspace, thread, &turn.id, item,
+                                    )
                                     .await?
                                     .is_some_and(|reference| selected.contains(&reference))
                             } else {
@@ -3005,7 +3060,8 @@ async fn load_line_history_inner(
                                     &mut ordered,
                                 )?;
                             }
-                            let view: pioneer_tools::ToolResultView = serde_json::from_str(&payload)?;
+                            let view: pioneer_tools::ToolResultView =
+                                serde_json::from_str(&payload)?;
                             let pioneer_tools::ToolResultView::Json {
                                 value,
                                 truncated: false,
@@ -3022,9 +3078,9 @@ async fn load_line_history_inner(
                             let unit = if input {
                                 "turn-input-projection".to_owned()
                             } else {
-                                row.item_id
-                                    .clone()
-                                    .ok_or_else(|| anyhow::anyhow!("runtime context item missing"))?
+                                row.item_id.clone().ok_or_else(|| {
+                                    anyhow::anyhow!("runtime context item missing")
+                                })?
                             };
                             message.provenance = Some(origin(
                                 workspace,
@@ -3125,24 +3181,18 @@ async fn load_line_history_inner(
                             }
                         }
                         "tool_result_v2" => {
-                            let round = pending
-                                .as_mut()
-                                .ok_or_else(|| anyhow::anyhow!("canonical tool result has no round"))?;
+                            let round = pending.as_mut().ok_or_else(|| {
+                                anyhow::anyhow!("canonical tool result has no round")
+                            })?;
                             let item = row.item_id.ok_or_else(|| {
                                 anyhow::anyhow!("tool result has no durable item identity")
                             })?;
-                            let view: pioneer_tools::ToolResultView = serde_json::from_str(&payload)?;
-                            let pioneer_tools::ToolResultView::Json {
-                                value,
-                                truncated: false,
-                            } = view
-                            else {
-                                anyhow::bail!("canonical result is incomplete")
-                            };
-                            let full: ChatMessage = serde_json::from_value(value)?;
-                            let reference = serde_json::json!({"workspace_id":workspace,"thread_id":thread,"turn_id":turn.id,"item_id":item}).to_string();
+                            let full = working_items::decode_result(&payload)?;
+                            let reference =
+                                working_items::result_reference(workspace, thread, &turn.id, &item);
                             let replay =
-                                if pioneer_agent::compaction::thread_pages::is_thread_reader(&full) {
+                                if pioneer_agent::compaction::thread_pages::is_thread_reader(&full)
+                                {
                                     super::thread_pages::read_replay(
                                         store,
                                         workspace,
@@ -3219,7 +3269,8 @@ async fn load_line_history_inner(
                     .filter(|row| {
                         let kind = row.projection_kind.as_deref().unwrap_or("observation");
                         let superseded_copy = kind == "input_copy"
-                            && (last_input_revision.is_some_and(|revision| row.sequence <= revision)
+                            && (last_input_revision
+                                .is_some_and(|revision| row.sequence <= revision)
                                 || row.item_id.as_ref().is_some_and(|item| {
                                     last_attachment_copies.get(item) != Some(&row.sequence)
                                 }));
@@ -3232,7 +3283,10 @@ async fn load_line_history_inner(
                                     || has_input_projection
                                     || Some(row.sequence) != latest_input);
                         let projected_input_copy = has_input_projection && kind == "input_copy";
-                        !superseded_copy && !metadata_only && !superseded_input && !projected_input_copy
+                        !superseded_copy
+                            && !metadata_only
+                            && !superseded_input
+                            && !projected_input_copy
                     })
                     .collect::<Vec<_>>();
                 event_plans.push(TurnEvents {
@@ -3288,7 +3342,9 @@ async fn load_line_history_inner(
                                         &event,
                                     )
                                     .await?,
-                                pioneer_crud::compaction::HistoryPreparationChanged("canonical event changed while caching model exclusion")
+                                pioneer_crud::compaction::HistoryPreparationChanged(
+                                    "canonical event changed while caching model exclusion"
+                                )
                             );
                         }
                         continue;
@@ -3377,33 +3433,7 @@ fn provider_observation_with_projection(payload: &str, portable: bool) -> Result
     )))
 }
 
-pub(super) fn historical_item_json(item: &pioneer_protocol::TurnItem) -> Result<String> {
-    match item.historical_command_llm_projection() {
-        Some(projection) => Ok(serde_json::to_string(&projection)?),
-        None => Ok(serde_json::to_string(item)?),
-    }
-}
-
-/// Preserve the canonical event envelope while replacing only a command item
-/// in the model-facing copy. Both cold history and compaction use this renderer.
-pub(super) fn historical_command_event_json(event: &Event) -> Result<Option<String>> {
-    let item = match event {
-        Event::ItemCompleted(value) => &value.item,
-        Event::ItemUpdated(value) => &value.item,
-        _ => return Ok(None),
-    };
-    let Some(projection) = item.historical_command_llm_projection() else {
-        return Ok(None);
-    };
-    let mut value = serde_json::to_value(event)?;
-    let item = value
-        .get_mut("payload")
-        .and_then(serde_json::Value::as_object_mut)
-        .and_then(|payload| payload.get_mut("item"))
-        .ok_or_else(|| anyhow::anyhow!("historical command event lost its item payload"))?;
-    *item = serde_json::to_value(projection)?;
-    Ok(Some(serde_json::to_string(&value)?))
-}
+pub(super) use super::working_items::{historical_command_event_json, historical_item_json};
 
 /// Current canonical event renderer. Frozen restore also retains explicit
 /// digest-checked compatibility candidates for older manifests.

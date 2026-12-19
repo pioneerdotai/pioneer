@@ -1902,6 +1902,24 @@ impl CompactionStore {
 }
 
 impl CompactionStore {
+    pub async fn compaction_context_payload(
+        &self,
+        workspace: &str,
+        thread: &str,
+        reference: &SourceRef,
+    ) -> Result<Option<(String, Option<String>)>> {
+        self.retry_write_on_conflict(|| async {
+            crate::canonical_history::compaction_context_payload(
+                &self.connection,
+                workspace,
+                thread,
+                reference,
+            )
+            .await
+        })
+        .await
+    }
+
     pub async fn compaction_reference_payload(
         &self,
         workspace: &str,

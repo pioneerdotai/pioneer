@@ -281,6 +281,17 @@ impl CrudStore {
             .await
     }
 
+    pub async fn compaction_context_payload(
+        &self,
+        workspace: &str,
+        thread: &str,
+        reference: &SourceRef,
+    ) -> Result<Option<(String, Option<String>)>> {
+        self.compaction_store()
+            .compaction_context_payload(workspace, thread, reference)
+            .await
+    }
+
     pub async fn compaction_reference_payload(
         &self,
         workspace: &str,

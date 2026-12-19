@@ -675,8 +675,8 @@ pub(super) async fn admit_operation_for_check(
                 .collect(),
             ..Default::default()
         });
-        initial.source_text_projection_version = TRANSFER_SOURCE_TEXT_PROJECTION_VERSION;
     }
+    initial.source_text_projection_version = WORKING_ITEM_SOURCE_TEXT_PROJECTION_VERSION;
     store
         .compaction_activate_runner(&snapshot.id, &initial)
         .await?;

@@ -144,7 +144,9 @@ impl CompactionRunner {
                     ),
                 )?;
                 if with_references && reference_count > 0 {
-                    let references = self.reference_excerpts().await?;
+                    let references = self
+                        .reference_excerpts_for(state.source_text_projection_version)
+                        .await?;
                     ensure!(
                         references.len() == req.input.reference_only.len(),
                         "incomplete reference proof"
@@ -207,7 +209,7 @@ impl CompactionRunner {
                 req.input.target_tokens,
                 req.input.mode,
                 req.input.coverage_domain,
-                TRANSFER_SOURCE_TEXT_PROJECTION_VERSION,
+                projection_for_next_source(state),
                 r.chain,
                 &req.input.previous_summary,
             ),
@@ -376,7 +378,10 @@ impl CompactionRunner {
         }
         if r.done && r.pending.len() == 1 + request.input.compact_units.len() {
             let mut sizing = PortionSizing::new(self.summarizer.input_tokens(&request)?);
-            for e in self.reference_excerpts().await? {
+            for e in self
+                .reference_excerpts_for(state.source_text_projection_version)
+                .await?
+            {
                 ensure!(
                     self.store
                         .compaction_references_current(

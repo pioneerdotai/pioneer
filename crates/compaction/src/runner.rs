@@ -12,6 +12,9 @@ pub const PORTABLE_TASK_BASIS_SOURCE_TEXT_PROJECTION_VERSION: u32 = 3;
 pub const COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION: u32 = 4;
 /// Pinned at admission, including across partial source retries.
 pub const TRANSFER_SOURCE_TEXT_PROJECTION_VERSION: u32 = 5;
+/// Bounded tool results and deduplicated observations. Only new admissions
+/// select this representation, including for reference-only material.
+pub const WORKING_ITEM_SOURCE_TEXT_PROJECTION_VERSION: u32 = 6;
 
 /// Pending entries are this operation's own immutable checkpoint IDs (or
 /// the admitted basis). No text or cross-owner ancestry enters runner state.
