@@ -2141,6 +2141,7 @@ impl CLIAgentRuntimeSession for CodexCLIAgentRuntimeSession {
         } else {
             None
         };
+        let _prompt = pioneer_observability::turn_startup::cli_prompt();
         let started = self
             .client
             .turn_start(

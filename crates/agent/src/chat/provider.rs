@@ -415,6 +415,18 @@ async fn persist_failed_provider_observation(
     .await
 }
 
+fn observe_startup_request(turn_id: &str, provider: &dyn Provider) {
+    // CLI-backed Ask marks dispatch at the adapter's first prompt write.
+    if pioneer_observability::turn_startup::active()
+        && !matches!(
+            provider.usage_api(),
+            "codex_exec_json" | "claude_print_json" | "acp_stdio"
+        )
+    {
+        pioneer_observability::turn_startup::dispatched(turn_id);
+    }
+}
+
 async fn request_agent_round_observed(
     provider: &Arc<dyn Provider>,
     request: ChatRequest,
@@ -429,7 +441,7 @@ async fn request_agent_round_observed(
 ) -> Result<AgentRoundResponse, ChatTurnError> {
     let provider_timeout_policy =
         provider_timeout_policy.for_service_mode(request.service_mode.as_ref());
-    pioneer_observability::turn_startup::dispatched(turn_id);
+    observe_startup_request(turn_id, provider.as_ref());
     let mut lifecycle_metric = NativeProviderRoundMetric::start();
     if provider.capabilities().streaming && !force_non_stream {
         let provider_name = provider.name().to_owned();
@@ -784,7 +796,7 @@ async fn stream_provider_response_observed(
 ) -> Result<(String, Option<pioneer_provider::TokenUsage>), ChatTurnError> {
     let provider_timeout_policy =
         provider_timeout_policy.for_service_mode(request.service_mode.as_ref());
-    pioneer_observability::turn_startup::dispatched(turn_id);
+    observe_startup_request(turn_id, provider.as_ref());
     let mut lifecycle_metric = NativeProviderRoundMetric::start();
     let provider_name = provider.name().to_owned();
     let model_name = request.model.clone();
@@ -1204,7 +1216,7 @@ async fn non_stream_provider_response_observed(
     event_tx: &AgentEventHub,
     observation: &ProviderAttemptObservation,
 ) -> Result<(String, Option<pioneer_provider::TokenUsage>), ChatTurnError> {
-    pioneer_observability::turn_startup::dispatched(turn_id);
+    observe_startup_request(turn_id, provider.as_ref());
     let mut lifecycle_metric = NativeProviderRoundMetric::start();
     let model_name = request.model.clone();
 

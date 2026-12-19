@@ -966,6 +966,7 @@ impl CLIAgentRuntimeSessionFactory for ClaudeCLIAgentRuntimeSessionFactory {
             stdin,
             event_tx,
             ClaudeProviderSessionVerifier {
+                startup_key: pioneer_observability::turn_startup::current_key(),
                 binding_gate: startup.binding_gate(),
                 crud_store: self.crud_store.clone(),
                 thread_id: key.thread_id.clone(),
@@ -2100,6 +2101,7 @@ impl CLIAgentRuntimeSession for ClaudeCLIAgentRuntimeSession {
 
 #[derive(Clone)]
 struct ClaudeProviderSessionVerifier {
+    startup_key: Option<String>,
     binding_gate: Option<(
         tokio_util::sync::CancellationToken,
         tokio_util::sync::CancellationToken,
@@ -2473,6 +2475,7 @@ impl ClaudeStreamClient {
         }))
         .await;
 
+        let _prompt = pioneer_observability::turn_startup::cli_prompt();
         self.write_json_line(provider_request).await
     }
 
@@ -2783,6 +2786,12 @@ impl ClaudeStreamClient {
             bail!("Claude test stream emitted an invalid provider session identity");
         };
         if let Some((ready, stopped)) = &verifier.binding_gate {
+            let _wait = verifier.startup_key.as_deref().map(|k| {
+                pioneer_observability::turn_startup::stage(
+                    k,
+                    pioneer_observability::turn_startup::Stage::CliBindingWait,
+                )
+            });
             tokio::select! {
                 biased;
                 _ = stopped.cancelled() => bail!("Claude session stopped before binding"),

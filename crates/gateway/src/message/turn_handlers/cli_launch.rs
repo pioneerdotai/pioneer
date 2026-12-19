@@ -203,7 +203,14 @@ pub(in crate::message) enum Preparation {
 pub(super) async fn finish_agent_preparation(
     job: Option<LaunchJob>,
 ) -> Option<Box<PreparedLaunch>> {
-    match job?.join().await.ok()?? {
+    let mut job = job?;
+    match pioneer_observability::turn_startup::time_current_stage(
+        Stage::CliPreflightJoin,
+        job.join(),
+    )
+    .await
+    .ok()??
+    {
         Preparation::Agent(prepared) => Some(prepared),
         Preparation::Ask(_) => None,
     }
@@ -534,6 +541,10 @@ impl MessageProcessor {
                 runtime_kind,
             }) if !mode.is_media() => (runtime_id, *runtime_kind),
             None | Some(AgentExecutionBackend::ApiProvider { .. }) => {
+                pioneer_observability::turn_startup::set_runtime(
+                    &params.turn_id,
+                    pioneer_observability::turn_startup::Runtime::Native,
+                );
                 let registry = self.provider_registry.clone();
                 let workspace = thread.workspace_id.clone();
                 let provider = match &params.execution_backend {
@@ -547,8 +558,18 @@ impl MessageProcessor {
                 // Populate the shared provider registry. The normal authority
                 // lookup still verifies the active configuration at dispatch.
                 return self.turn_preparation.register(id, child, async move {
+                    let key = pioneer_observability::turn_startup::current_key();
+                    let queued = std::time::Instant::now();
                     let _ = pioneer_observability::work::spawn_blocking(move || {
-                        registry.get_or_create_for_workspace(&workspace, &provider)
+                        pioneer_observability::turn_startup::scope_sync(key, || {
+                            pioneer_observability::turn_startup::record_current_duration(
+                                Stage::GatewayWorkerWait,
+                                queued.elapsed(),
+                            );
+                            stage_sync(Stage::ProviderPrepare, || {
+                                registry.get_or_create_for_workspace(&workspace, &provider)
+                            })
+                        })
                     })
                     .await;
                     None
@@ -556,6 +577,10 @@ impl MessageProcessor {
             }
             _ => return None,
         };
+        pioneer_observability::turn_startup::set_runtime(
+            &params.turn_id,
+            super::startup_runtime(kind),
+        );
         let key = CLIAgentRuntimeSessionKey::new(&thread.workspace_id, runtime, &thread.id).ok()?;
         let processor = self.clone();
         let admission = admission.clone();

@@ -1093,19 +1093,16 @@ impl CLIAgentRuntimeManager {
             let factory_owner = owner.clone();
             let lifecycle = self.lifecycle.clone();
             owner.spawn_start_task(async move {
-                let result = factory
-                    .start_session_with_launch_spec(&instance, &launch_spec, &startup)
-                    .await
-                    .map_err(|error| {
-                        // Capture the original typed failure before rollback can mask it.
-                        log_session_lifecycle_failure(
-                            &instance,
-                            "startup",
-                            "start_session",
-                            &error,
-                        );
-                        format!("{error:#}")
-                    });
+                let result = pioneer_observability::turn_startup::time_current_stage(
+                    pioneer_observability::turn_startup::Stage::CliInitialize,
+                    factory.start_session_with_launch_spec(&instance, &launch_spec, &startup),
+                )
+                .await
+                .map_err(|error| {
+                    // Capture the original typed failure before rollback can mask it.
+                    log_session_lifecycle_failure(&instance, "startup", "start_session", &error);
+                    format!("{error:#}")
+                });
                 let outcome = result.map(|session| {
                     startup.retain_session(session);
                 });
@@ -1132,7 +1129,12 @@ impl CLIAgentRuntimeManager {
             ready.cancel();
         }
         let key = owner.instance.key();
-        if let Err(error) = owner.finish_startup().await {
+        if let Err(error) = pioneer_observability::turn_startup::time_current_stage(
+            pioneer_observability::turn_startup::Stage::CliJoin,
+            owner.finish_startup(),
+        )
+        .await
+        {
             owner.request_stop();
             // Failed cleanup stays in this same registry entry for repeat.
             owner.close_and_wait(self.lifecycle.clone()).await?;

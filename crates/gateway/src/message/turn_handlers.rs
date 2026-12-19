@@ -15,6 +15,18 @@ use pioneer_protocol::{
 };
 use serde_json::json;
 
+pub(super) fn startup_runtime(
+    kind: CLIAgentRuntimeKind,
+) -> pioneer_observability::turn_startup::Runtime {
+    use pioneer_observability::turn_startup::Runtime;
+    match kind {
+        CLIAgentRuntimeKind::Codex => Runtime::Codex,
+        CLIAgentRuntimeKind::Claude => Runtime::Claude,
+        CLIAgentRuntimeKind::OpenCode => Runtime::OpenCode,
+        CLIAgentRuntimeKind::Acp => Runtime::Acp,
+    }
+}
+
 #[cfg(test)]
 struct CliHistoryMonitorDrop(Arc<AtomicU64>);
 
@@ -72,7 +84,7 @@ impl MessageProcessor {
         outcome: &'a crate::thread::TurnStartOutcome,
         artifacts: Option<Vec<ResolvedArtifactInput>>,
     ) -> MessageFuture<'a, anyhow::Result<ProviderInputs>> {
-        message_future(async move {
+        message_future(scope_current_stage(Stage::ProviderInputs, async move {
             let material = &outcome.materialization;
             let workspace = &material.thread.workspace_id;
             let turn = &material.turn.id;
@@ -81,26 +93,34 @@ impl MessageProcessor {
                 if tool_free {
                     return Ok(HashMap::new());
                 }
-                load_workspace_skill_policies(self, workspace).await
+                scope_current_stage(
+                    Stage::Skills,
+                    load_workspace_skill_policies(self, workspace),
+                )
+                .await
             };
             let attachments = async {
                 if let Some(resolved) = artifacts {
                     return Ok(resolved);
                 }
-                let _stage = pioneer_observability::turn_startup::stage(turn, Stage::Artifacts);
-                self.resolve_provider_artifact_inputs(workspace, &material.input)
-                    .await
-                    .context("failed to resolve artifact input for provider")
+                scope_current_stage(
+                    Stage::Artifacts,
+                    self.resolve_provider_artifact_inputs(workspace, &material.input),
+                )
+                .await
+                .context("failed to resolve artifact input for provider")
             };
             let environment = async {
                 if tool_free {
                     return Ok(HashMap::new());
                 }
-                let _stage = pioneer_observability::turn_startup::stage(turn, Stage::Environment);
-                self.create_artifact_output_environment(workspace, &material.thread.id, turn)
-                    .await
-                    .context("failed to prepare artifact output directory")
-                    .map(|entries| entries.into_iter().collect())
+                scope_current_stage(
+                    Stage::Environment,
+                    self.create_artifact_output_environment(workspace, &material.thread.id, turn),
+                )
+                .await
+                .context("failed to prepare artifact output directory")
+                .map(|entries| entries.into_iter().collect())
             };
             let (policies, artifacts, environment) =
                 tokio::try_join!(policies, attachments, environment)?;
@@ -109,7 +129,7 @@ impl MessageProcessor {
                 artifacts,
                 environment,
             })
-        })
+        }))
     }
 }
 
@@ -3549,7 +3569,15 @@ impl MessageProcessor {
     ) -> Result<ApiProviderTurnAdmission, TurnStartFailure> {
         pioneer_observability::turn_startup::set_runtime(
             &params.turn_id,
-            pioneer_observability::turn_startup::Runtime::Native,
+            match &params.execution_backend {
+                Some(AgentExecutionBackend::CLIAgentRuntime { runtime_kind, .. }) => {
+                    startup_runtime(*runtime_kind)
+                }
+                Some(AgentExecutionBackend::ACPAgentRuntime { .. }) => {
+                    pioneer_observability::turn_startup::Runtime::Acp
+                }
+                _ => pioneer_observability::turn_startup::Runtime::Native,
+            },
         );
         let _startup_stage = pioneer_observability::turn_startup::stage(
             &params.turn_id,
@@ -4129,14 +4157,14 @@ impl MessageProcessor {
             Ok::<_, TurnStartFailure>(())
         });
         let prepare_history = || async {
-            let _startup_part = pioneer_observability::turn_startup::stage(
-                &outcome.started_notification.turn.id,
+            pioneer_observability::turn_startup::scope_stage(
+                Some(outcome.started_notification.turn.id.clone()),
                 pioneer_observability::turn_startup::Stage::History,
-            );
-            self.load_prepared_conversation_history_for_workspace(
-                outcome.started_notification.workspace_id.as_str(),
-                outcome.started_notification.thread_id.as_str(),
-                outcome.started_notification.turn.id.as_str(),
+                self.load_prepared_conversation_history_for_workspace(
+                    outcome.started_notification.workspace_id.as_str(),
+                    outcome.started_notification.thread_id.as_str(),
+                    outcome.started_notification.turn.id.as_str(),
+                ),
             )
             .await
         };
@@ -4261,6 +4289,7 @@ impl MessageProcessor {
                 }
             };
 
+        pioneer_observability::turn_startup::inputs_ready(&outcome.started_notification.turn.id);
         Ok(ApiProviderTurnAdmission::New(
             PreparedApiProviderTurnStart {
                 outcome,
@@ -6003,24 +6032,14 @@ impl MessageProcessor {
             let response_turn_id = params.turn_id.clone();
             pioneer_observability::turn_startup::set_runtime(
                 &response_turn_id,
-                match runtime_kind {
-                    CLIAgentRuntimeKind::Codex => {
-                        pioneer_observability::turn_startup::Runtime::Codex
-                    }
-                    CLIAgentRuntimeKind::Claude => {
-                        pioneer_observability::turn_startup::Runtime::Claude
-                    }
-                    CLIAgentRuntimeKind::OpenCode => {
-                        pioneer_observability::turn_startup::Runtime::OpenCode
-                    }
-                    CLIAgentRuntimeKind::Acp => pioneer_observability::turn_startup::Runtime::Acp,
-                },
+                startup_runtime(runtime_kind),
             );
             let response_thread_id = params.thread_id.clone();
             let submitted_model_provider = params.model_provider.clone();
             // Persist only the operation identifier, never a formatted CLI diagnostic.
             macro_rules! send_turn_start_failure {
                 ($operation:ident, $message:expr $(, $reason:expr)?) => {{
+                    pioneer_observability::turn_startup::failure_operation(&response_turn_id, stringify!($operation));
                     let failure: TurnStartFailure = ($message).into();
                     let failure = failure.with_task_operation(stringify!($operation));
                     $(let failure = if success_response.is_task() {
@@ -7653,6 +7672,10 @@ impl MessageProcessor {
                     block_cli_start_failure!($operation, $message, None)
                 };
                 ($operation:ident, $message:expr, $blocked_message:expr) => {{
+                    pioneer_observability::turn_startup::failure_operation(
+                        &response_turn_id,
+                        stringify!($operation),
+                    );
                     let failure: TurnStartFailure = ($message).into();
                     message_future(self.block_cli_start_failure(
                         connection_id,
@@ -8574,6 +8597,7 @@ impl MessageProcessor {
                 );
                 return;
             }
+            pioneer_observability::turn_startup::inputs_ready(&response_turn_id);
             if bootstrap_provider_context && starting.is_none()
                 && let Err(error) = manager.close_session(&session_key).await
             {
@@ -8586,6 +8610,7 @@ impl MessageProcessor {
             let session_result = {
                 let _acquire = pioneer_observability::turn_startup::stage(&response_turn_id, Stage::CliAcquire);
                 if let Some(handle) = reusable_acp {
+                    pioneer_observability::turn_startup::session_state(pioneer_observability::turn_startup::SessionState::Reused);
                     Ok((handle, PendingCliSession::reused()))
                 } else {
                     let spec = match runtime_kind {
@@ -8686,7 +8711,7 @@ impl MessageProcessor {
                 serde_json::json!(cli_runtime_thread_sandbox_label(sandbox_policy))
             });
             let native_thread =
-                { let _startup_part = pioneer_observability::turn_startup::stage(&response_turn_id, pioneer_observability::turn_startup::Stage::CliThread); match crate::cli_runtime::thread_binding::open_cli_runtime_thread_binding(
+                { match scope_current_stage(Stage::CliThread, crate::cli_runtime::thread_binding::open_cli_runtime_thread_binding(
                     self.crud_store.as_ref(),
                     &cli_session,
                     crate::cli_runtime::thread_binding::CLIAgentRuntimeThreadBindingOpenRequest {
@@ -8707,7 +8732,7 @@ impl MessageProcessor {
                         ),
                         opened_at: chrono::Utc::now().fixed_offset(),
                     },
-                )
+                ))
                 .await
                 {
                     Ok(opened) => opened,
@@ -9259,7 +9284,6 @@ impl MessageProcessor {
                 return;
             }
         }
-        pioneer_observability::turn_startup::dispatched(&pioneer_turn_id);
         let _startup_dispatch = pioneer_observability::turn_startup::stage(
             &pioneer_turn_id,
             pioneer_observability::turn_startup::Stage::CliDispatch,

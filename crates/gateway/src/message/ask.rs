@@ -376,7 +376,14 @@ impl AskCli {
             .context("Ask service is shutting down")?;
         let job = self.pending.lock().expect("Ask launch poisoned").take();
         let prepared = if let Some(mut job) = job {
-            match job.join().await.ok().flatten() {
+            match pioneer_observability::turn_startup::time_current_stage(
+                pioneer_observability::turn_startup::Stage::CliJoin,
+                job.join(),
+            )
+            .await
+            .ok()
+            .flatten()
+            {
                 Some(Preparation::Ask(ready)) => Some(*ready),
                 _ => None,
             }

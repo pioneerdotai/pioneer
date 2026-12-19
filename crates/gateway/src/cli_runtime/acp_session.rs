@@ -222,12 +222,19 @@ impl AcpSession {
         // are published to the same owner after the handshake.
         let client = session.client.clone();
         startup.retain_session(session.clone());
+        let handshake = pioneer_observability::turn_startup::current_stage(
+            pioneer_observability::turn_startup::Stage::CliHandshake,
+        );
         let (capabilities, initialize) = tokio::select! {
             result = AcpCapabilities::initialize_with(&client, json!({"fs":{"readTextFile":true,"writeTextFile":true},"terminal":true}), *parameterized_model_picker, timeout) => result?,
             _ = startup.cancelled() => bail!("ACP startup cancelled"),
         };
+        drop(handshake);
         if let Some(config) = managed_mcp {
             if let Some((admitted, cancelled)) = startup.binding_gate() {
+                let _wait = pioneer_observability::turn_startup::current_stage(
+                    pioneer_observability::turn_startup::Stage::CliBindingWait,
+                );
                 tokio::select! {
                     biased;
                     _ = cancelled.cancelled() => bail!("ACP preparation cancelled"),
@@ -548,6 +555,7 @@ impl AcpSession {
         state.terminal = None;
         // Hold the prompt state across the write. Reading continues independently,
         // but prompt updates/cancel cannot overtake registration and dispatch.
+        let _prompt = pioneer_observability::turn_startup::cli_prompt();
         if let Err(error) = self.client.send_frame(pending.frame, self.timeout).await {
             self.client.invalidate();
             state.active.take();

@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use futures_util::stream::BoxStream;
 use futures_util::{StreamExt, stream};
+use pioneer_observability::turn_startup::{self, Stage};
 use reqwest::{Client, Proxy, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 use std::cell::RefCell;
@@ -69,10 +70,15 @@ struct ObservedBody {
 pub(crate) struct ObservedRequestBuilder(RequestBuilder);
 impl ObservedRequestBuilder {
     pub(crate) async fn send(self) -> Result<Response> {
-        let observed = crate::usage::transport::before_send(&self.0).await?;
+        let observed = turn_startup::time_current_stage(
+            Stage::ProviderTransportPrepare,
+            crate::usage::transport::before_send(&self.0),
+        )
+        .await?;
         let dispatch_point = crate::usage::observation_point();
         let started = std::time::Instant::now();
-        let mut response = self.0.send().await?;
+        let mut response =
+            turn_startup::time_current_stage(Stage::ProviderHttpHeaders, self.0.send()).await?;
         if let Some(dispatch) = observed {
             crate::usage::transport::headers_received(
                 &dispatch,
@@ -104,10 +110,14 @@ pub(crate) async fn send_stream_request(
     policy: ProviderTimeoutPolicy,
 ) -> Result<Response> {
     let builder = stream_request(builder, policy);
-    let observed = crate::usage::transport::before_send(&builder).await?;
+    let observed = turn_startup::time_current_stage(
+        Stage::ProviderTransportPrepare,
+        crate::usage::transport::before_send(&builder),
+    )
+    .await?;
     let dispatch_point = crate::usage::observation_point();
     let started = std::time::Instant::now();
-    let send = builder.send();
+    let send = turn_startup::time_current_stage(Stage::ProviderHttpHeaders, builder.send());
     let mut response = tokio::time::timeout(policy.first_chunk_timeout, send)
         .await
         .map_err(|_| {

@@ -106,6 +106,11 @@ impl ClaudeService {
     }
 
     fn spawn_attempt(&self, request: &ClaudeServiceRequest) -> Result<Attempt> {
+        let _session = self.ask.then(|| {
+            pioneer_observability::turn_startup::current_stage(
+                pioneer_observability::turn_startup::Stage::CliInitialize,
+            )
+        });
         let directory = tempfile::tempdir()?;
         let mut config = process_config(&self.config, directory.path(), request)?;
         if self.ask {
@@ -212,7 +217,9 @@ impl ClaudeService {
                 *owner = Some(self.spawn_attempt(request)?);
             }
             let (stdout, mut stdin) = owner.as_mut().unwrap().process.take_stdio()?;
+            let ask = self.ask;
             let write = async move {
+                let _prompt = ask.then(pioneer_observability::turn_startup::cli_prompt);
                 stdin.write_all(input).await?;
                 stdin.shutdown().await
             };

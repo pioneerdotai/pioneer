@@ -118,6 +118,11 @@ impl CodexService {
     }
 
     fn spawn_attempt(&self, request: &CodexServiceRequest) -> Result<ServiceAttempt> {
+        let _session = self.ask_images.is_some().then(|| {
+            pioneer_observability::turn_startup::current_stage(
+                pioneer_observability::turn_startup::Stage::CliInitialize,
+            )
+        });
         let directory = tempfile::tempdir().context(ServiceStage("cli_directory"))?;
         // Instructions and transcript never go into process arguments.
         // The private file is removed together with the owned attempt.
@@ -233,7 +238,9 @@ impl CodexService {
                 .process
                 .take_stdio()
                 .context(ServiceStage("cli_stdio"))?;
+            let ask = self.ask_images.is_some();
             let write = async move {
+                let _prompt = ask.then(pioneer_observability::turn_startup::cli_prompt);
                 stdin.write_all(request.input.as_bytes()).await?;
                 stdin.shutdown().await
             };

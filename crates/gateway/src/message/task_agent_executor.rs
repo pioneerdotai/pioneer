@@ -2236,19 +2236,16 @@ impl TaskAgentExecutor {
             ),
         };
         let startup_runtime = match &selected_execution_backend {
-            Some(AgentExecutionBackend::CLIAgentRuntime { runtime_kind, .. }) => match runtime_kind
-            {
-                CLIAgentRuntimeKind::Codex => pioneer_observability::turn_startup::Runtime::Codex,
-                CLIAgentRuntimeKind::Claude => pioneer_observability::turn_startup::Runtime::Claude,
-                CLIAgentRuntimeKind::OpenCode => {
-                    pioneer_observability::turn_startup::Runtime::OpenCode
-                }
-                CLIAgentRuntimeKind::Acp => pioneer_observability::turn_startup::Runtime::Acp,
-            },
+            Some(AgentExecutionBackend::CLIAgentRuntime { runtime_kind, .. }) => {
+                super::turn_handlers::startup_runtime(*runtime_kind)
+            }
+            Some(AgentExecutionBackend::ACPAgentRuntime { .. }) => {
+                pioneer_observability::turn_startup::Runtime::Acp
+            }
             Some(AgentExecutionBackend::ApiProvider { .. }) => {
                 pioneer_observability::turn_startup::Runtime::Native
             }
-            _ => pioneer_observability::turn_startup::Runtime::Unknown,
+            None => pioneer_observability::turn_startup::Runtime::Unknown,
         };
         pioneer_observability::turn_startup::set_runtime(&child_turn_id, startup_runtime);
         if let Some(launch) = composer_launch.as_mut() {

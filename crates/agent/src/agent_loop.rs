@@ -2232,6 +2232,7 @@ async fn execute_turn_flow(
             ThreadMode::Image | ThreadMode::Video | ThreadMode::Speech,
             TurnExecutor::Media { provider, outputs },
         ) => {
+            let startup_key = Some(turn_id.clone());
             let context = OperationContext::new(
                 workspace_id,
                 thread_id,
@@ -2241,12 +2242,15 @@ async fn execute_turn_flow(
                 event_hub,
                 outputs,
             );
-            crate::execution::media::execute(
-                context,
-                mode.model_purpose(),
-                provider,
-                input,
-                resolved_artifacts,
+            pioneer_observability::turn_startup::scope(
+                startup_key,
+                crate::execution::media::execute(
+                    context,
+                    mode.model_purpose(),
+                    provider,
+                    input,
+                    resolved_artifacts,
+                ),
             )
             .await
         }

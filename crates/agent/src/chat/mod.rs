@@ -4264,14 +4264,17 @@ fn execute_standard_provider_response<'a>(
             compiled_prompt,
         };
 
-        let (mut request, receipt, _) = prepare_request_with_inventory(
-            apply_chat_attachment_policy,
-            context_session,
-            request,
-            event_tx.as_ref(),
-            workspace_id,
-            thread_id,
-            turn_id,
+        let (mut request, receipt, _) = pioneer_observability::turn_startup::time_current_stage(
+            pioneer_observability::turn_startup::Stage::ProviderRequest,
+            prepare_request_with_inventory(
+                apply_chat_attachment_policy,
+                context_session,
+                request,
+                event_tx.as_ref(),
+                workspace_id,
+                thread_id,
+                turn_id,
+            ),
         )
         .await?;
         if apply_chat_attachment_policy {
@@ -6474,8 +6477,11 @@ fn execute_agent_provider_response<'a>(
                 reasoning,
                 compiled_prompt: round_compiled_prompt,
             };
-            let (mut request, receipt, restoration) = prepare_request_with_inventory(
-                false, context_session, request, event_tx.as_ref(), workspace_id, thread_id, turn_id,
+            let (mut request, receipt, restoration) = pioneer_observability::turn_startup::time_current_stage(
+                pioneer_observability::turn_startup::Stage::ProviderRequest,
+                prepare_request_with_inventory(
+                    false, context_session, request, event_tx.as_ref(), workspace_id, thread_id, turn_id,
+                ),
             ).await.map_err(|error| (error, current_thinking_id.clone()))?;
             if let Some(message) = restoration {
                 retain_provider_history_message(&mut continuation_provider_history,

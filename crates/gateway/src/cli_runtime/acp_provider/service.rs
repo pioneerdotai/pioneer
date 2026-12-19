@@ -49,6 +49,7 @@ struct ServiceProcess {
 }
 
 pub(crate) struct AcpSummaryService {
+    ask: bool,
     instance: EffectiveGatewayCliAgentRuntimeInstanceConfig,
     environment: SensitiveEnvironment,
     owner: Mutex<Option<ServiceProcess>>,
@@ -69,11 +70,13 @@ impl AcpSummaryService {
             instance,
             environment,
             owner: Mutex::new(None),
+            ask: false,
             deltas: None,
         }
     }
 
     pub(crate) fn with_ask_deltas(mut self, deltas: Option<mpsc::Sender<String>>) -> Self {
+        self.ask = true;
         self.deltas = deltas;
         self
     }
@@ -83,7 +86,7 @@ impl AcpSummaryService {
     pub(crate) async fn prestart_ask(&self, model: &str, timeout: Duration) -> Result<()> {
         let mut owner = self.owner.lock().await;
         ensure!(owner.is_none(), "ACP service already owns a process");
-        tokio::time::timeout(timeout, self.initialize(&mut owner, model, timeout)).await?
+        tokio::time::timeout(timeout, self.initialize(&mut owner, model, timeout, true)).await?
     }
 
     async fn initialize(
@@ -91,7 +94,13 @@ impl AcpSummaryService {
         owner: &mut Option<ServiceProcess>,
         model: &str,
         timeout: Duration,
+        ask: bool,
     ) -> Result<()> {
+        let _session = ask.then(|| {
+            pioneer_observability::turn_startup::current_stage(
+                pioneer_observability::turn_startup::Stage::CliInitialize,
+            )
+        });
         let directory = tempfile::tempdir()?;
         let (mut config, scope) =
             spawn_config(&self.instance, &self.environment, directory.path())?;
@@ -127,6 +136,11 @@ impl AcpSummaryService {
             client: client.clone(),
             _directory: directory,
             ready: None,
+        });
+        let _handshake = ask.then(|| {
+            pioneer_observability::turn_startup::current_stage(
+                pioneer_observability::turn_startup::Stage::CliHandshake,
+            )
         });
         let handshake = AcpCapabilities::initialize_with(
             &client,
@@ -165,7 +179,8 @@ impl AcpSummaryService {
         let mut owner = self.owner.lock().await;
         let operation = async {
             if owner.is_none() {
-                self.initialize(&mut owner, model, timeout).await?;
+                self.initialize(&mut owner, model, timeout, self.ask)
+                    .await?;
             }
             let process = owner.as_mut().context("missing ACP service process")?;
             let ready = process.ready.take().context("ACP service already in use")?;
@@ -181,6 +196,7 @@ impl AcpSummaryService {
                 input,
                 timeout,
                 self.deltas.as_ref(),
+                self.ask,
             )
             .await
             .map_err(classify_service_error)
@@ -254,6 +270,7 @@ async fn run_prompt(
     input: String,
     timeout: Duration,
     deltas: Option<&mpsc::Sender<String>>,
+    ask: bool,
 ) -> Result<AcpServiceCompletion> {
     let active = OnceLock::<(String, JsonlRpcId)>::new();
     let send = async {
@@ -294,6 +311,7 @@ async fn run_prompt(
         active
             .set((session.to_owned(), frame.id()?))
             .map_err(|_| anyhow::anyhow!("ACP service prompt already sent"))?;
+        let _prompt = ask.then(pioneer_observability::turn_startup::cli_prompt);
         client.send_frame(frame, timeout).await
     };
     let collect = async {
