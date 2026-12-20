@@ -16,6 +16,8 @@ pub struct Model {
     #[sea_orm(column_type = "Text", nullable)]
     pub head: Option<String>,
     pub format_version: i64,
+    #[sea_orm(column_type = "JsonBinary", nullable)]
+    pub history_resume: Option<Json>,
     #[sea_orm(has_many)]
     pub compaction_operations: HasMany<super::compaction_operation::Entity>,
     #[sea_orm(

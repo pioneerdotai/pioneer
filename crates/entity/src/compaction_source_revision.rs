@@ -14,6 +14,8 @@ pub struct Model {
     pub revision: i64,
     pub present: i64,
     pub capture_order: i64,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub capture_thread: Option<String>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

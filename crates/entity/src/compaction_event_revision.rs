@@ -19,6 +19,8 @@ pub struct Model {
     pub item_id: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub projection_kind: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub capture_thread: Option<String>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

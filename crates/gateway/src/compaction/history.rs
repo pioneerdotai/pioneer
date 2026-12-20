@@ -2140,7 +2140,13 @@ async fn load_line_history_inner(
                 .map(str::to_owned)
                 .collect::<BTreeSet<_>>()
         });
-        let selected_turns = selected_turns.or(source_turns.as_ref());
+        let resume_turns = fence
+            .resume_turns
+            .as_ref()
+            .map(|ids| ids.iter().cloned().collect::<BTreeSet<_>>());
+        let selected_turns = selected_turns
+            .or(source_turns.as_ref())
+            .or(resume_turns.as_ref());
         let covered_identities = covered.map(|covered| {
             covered
                 .iter()

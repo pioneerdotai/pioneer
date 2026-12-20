@@ -3,7 +3,10 @@
 //! against today's canonical rows.
 use super::*;
 use pioneer_agent::compaction::composition::ScopedHistorySource;
-use pioneer_crud::compaction::{CheckpointBody, CheckpointEdges, CheckpointMetadata};
+use pioneer_crud::compaction::{
+    CheckpointBody, CheckpointEdges, CheckpointMetadata, HistoricalEventInputEvidence,
+    HistoricalReplayAlias,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
@@ -234,11 +237,24 @@ struct CachedBody {
     bytes: usize,
 }
 
+/// The exact native head and its tail proofs for this one capture. Nested
+/// references to that head must use the same boundary as the local summary.
+struct ResumeProjection {
+    workspace: String,
+    thread: String,
+    head: SourceRef,
+    graph: Arc<ResolvedCheckpointGraph>,
+    working: bool,
+}
+
 /// Metadata reuse belongs to one context preparation. Root closures are LRU
 /// bounded by their aggregate retained entries, while selected summary bodies
 /// are independently byte-bounded. A cached closure is historical boundary
 /// metadata; every reuse still rechecks the published root and accepted scope.
 pub(crate) struct CheckpointGraphResolver {
+    // All cached closures in this resolver share one immutable boundary.
+    // Grant validation walks the original edges independently.
+    resume: Option<ResumeProjection>,
     #[cfg(test)]
     test_identity: usize,
     edges: BTreeMap<(String, SourceRef), CheckpointEdges>,
@@ -260,6 +276,7 @@ impl Default for CheckpointGraphResolver {
         Self {
             #[cfg(test)]
             test_identity: NEXT_RESOLVER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            resume: None,
             edges: BTreeMap::new(),
             edges_by_id: BTreeMap::new(),
             graphs: BTreeMap::new(),
@@ -279,6 +296,7 @@ impl Default for CheckpointGraphResolver {
 impl CheckpointGraphResolver {
     #[cfg(test)]
     pub(crate) fn merge(&mut self, other: Self) {
+        assert!(self.resume.is_none() && other.resume.is_none());
         self.edges.extend(other.edges);
         self.edges_by_id.extend(other.edges_by_id);
         self.metadata.extend(other.metadata);
@@ -504,25 +522,141 @@ impl CheckpointGraphResolver {
         Ok(edges)
     }
 
+    pub(super) async fn prepare_resume(
+        &mut self,
+        store: &CrudStore,
+        workspace: &str,
+        thread: &str,
+        head: &str,
+        turns: &[String],
+        working: bool,
+    ) -> Result<()> {
+        ensure!(
+            self.resume.is_none() && self.graphs.is_empty(),
+            "resume boundary must precede checkpoint resolution"
+        );
+        let root = store
+            .compaction_checkpoint_source(workspace, thread, head)
+            .await?
+            .ok_or(super::delivered::FullDeliveryHistory)?;
+        let owner = super::native::native_owner(workspace, thread);
+        let mut ids = store.history_resume_proofs(thread, &owner, turns).await?;
+        if !ids.iter().any(|id| id == head) {
+            ids.push(head.to_owned())
+        }
+        let mut selected = Vec::new();
+        for id in ids {
+            let edges = store
+                .compaction_checkpoint_edges(&id)
+                .await?
+                .ok_or(super::delivered::FullDeliveryHistory)?;
+            ensure!(
+                edges.owner == owner
+                    && edges.workspace_id == workspace
+                    && edges.thread_id == thread,
+                "resume proof ownership mismatch"
+            );
+            if id != head {
+                selected.push((
+                    SourceRef {
+                        scope: root.scope.clone(),
+                        id: id.clone(),
+                        version: edges.identity_sha256.clone(),
+                    },
+                    thread.to_owned(),
+                    false,
+                ));
+            }
+            self.edges_by_id.insert((workspace.to_owned(), id), edges);
+        }
+        let graph = self
+            .discover(store, workspace, None, &root, Some(selected))
+            .await?
+            .ok_or(super::delivered::FullDeliveryHistory)?;
+        self.resume = Some(ResumeProjection {
+            workspace: workspace.to_owned(),
+            thread: thread.to_owned(),
+            head: root,
+            graph,
+            working,
+        });
+        Ok(())
+    }
+
+    fn resume_for(&self, workspace: &str, source: &SourceRef) -> Option<&ResumeProjection> {
+        self.resume
+            .as_ref()
+            .filter(|cut| cut.workspace == workspace && cut.head == *source)
+    }
+
     async fn discover(
         &mut self,
         store: &CrudStore,
         workspace: &str,
         allowed: Option<&BTreeSet<String>>,
         root: &SourceRef,
+        selection: Option<Vec<(SourceRef, String, bool)>>,
     ) -> Result<Option<Arc<ResolvedCheckpointGraph>>> {
         self.observe_closure_build(store, workspace);
         let mut leaves = BTreeSet::new();
         let mut aliases = pioneer_compaction::frozen::ReplayAliasGraph::default();
         let mut replay_item_aliases = BTreeSet::new();
         let mut event_input_evidence = BTreeMap::new();
+        let mut include_evidence = |claims: Vec<HistoricalReplayAlias>,
+                                    events: Vec<HistoricalEventInputEvidence>|
+         -> Result<()> {
+            for alias in claims {
+                if let (Some(turn), Some(item)) = (
+                    alias.covered.source.scope.strip_prefix("item:"),
+                    alias.tool_item_id.clone(),
+                ) {
+                    replay_item_aliases.insert((
+                        alias.covered.source_thread.clone(),
+                        turn.to_owned(),
+                        item,
+                    ));
+                }
+                let replay = pioneer_compaction::frozen::ScopedReplaySource {
+                    thread: alias.replay.source_thread,
+                    source: alias.replay.source,
+                };
+                let covered = pioneer_compaction::frozen::ScopedReplaySource {
+                    thread: alias.covered.source_thread,
+                    source: alias.covered.source,
+                };
+                aliases.insert(replay, covered, alias.tool_item_id.as_deref())?;
+            }
+            for evidence in events {
+                let source = ScopedHistorySource {
+                    thread: evidence.source.source_thread,
+                    source: evidence.source.source,
+                };
+                if let Some(previous) = event_input_evidence.insert(source, evidence.role.clone()) {
+                    ensure!(
+                        previous == evidence.role,
+                        "checkpoint event-input evidence is ambiguous"
+                    );
+                }
+            }
+            Ok(())
+        };
         let mut checkpoints = BTreeSet::new();
         let mut done = BTreeSet::new();
         let mut visiting = BTreeSet::new();
         let Some(root_thread) = store.compaction_reference_thread(workspace, root).await? else {
             return Ok(None);
         };
-        let mut pending = vec![(root.clone(), root_thread, false)];
+        let resuming = selection.is_some();
+        let mut pending = selection.unwrap_or_default();
+        if resuming {
+            // The published summary itself is the opaque part before the
+            // cut. It must not be dominated by a subset of its tail.
+            leaves.insert(ScopedHistorySource {
+                thread: root_thread.clone(),
+                source: root.clone(),
+            });
+        }
+        pending.push((root.clone(), root_thread, false));
         let mut visited = 0usize;
         while let Some((source, thread, exiting)) = pending.pop() {
             if exiting {
@@ -554,6 +688,38 @@ impl CheckpointGraphResolver {
                 done.insert(source);
                 continue;
             }
+            if let Some(cut) = self.resume_for(workspace, &source) {
+                ensure!(
+                    cut.thread == thread,
+                    "checkpoint historical ownership changed"
+                );
+                // The parent is already represented by its opaque head and the
+                // proofs touching live turns. Import those same leaves without
+                // following previous/coverage past the head. Replay the cached
+                // claims so cross-branch conflicts get the usual validation.
+                visited = visited
+                    .saturating_add(cut.graph.leaves.len())
+                    .saturating_add(cut.graph.checkpoints.len().saturating_sub(1));
+                ensure!(
+                    visited <= MAX_HISTORICAL_GRAPH_NODES,
+                    "checkpoint historical coverage exceeds supported quantum"
+                );
+                leaves.extend(cut.graph.leaves.iter().cloned());
+                for proof in &cut.graph.checkpoints {
+                    if checkpoints.insert(proof.clone()) {
+                        let edges = self
+                            .edges
+                            .get(&(cut.workspace.clone(), proof.clone()))
+                            .ok_or_else(|| anyhow::anyhow!("resume proof missing from capture"))?;
+                        include_evidence(
+                            edges.replay_aliases.clone(),
+                            edges.event_input_evidence.clone(),
+                        )?;
+                    }
+                }
+                done.insert(source);
+                continue;
+            }
             ensure!(
                 visiting.insert(source.clone()),
                 "cyclic checkpoint coverage"
@@ -564,41 +730,9 @@ impl CheckpointGraphResolver {
                 "checkpoint historical ownership changed"
             );
             checkpoints.insert(source.clone());
-            for alias in edges.replay_aliases.iter().cloned() {
-                if let (Some(turn), Some(item)) = (
-                    alias.covered.source.scope.strip_prefix("item:"),
-                    alias.tool_item_id.clone(),
-                ) {
-                    replay_item_aliases.insert((
-                        alias.covered.source_thread.clone(),
-                        turn.to_owned(),
-                        item,
-                    ));
-                }
-                let replay = pioneer_compaction::frozen::ScopedReplaySource {
-                    thread: alias.replay.source_thread,
-                    source: alias.replay.source,
-                };
-                let covered = pioneer_compaction::frozen::ScopedReplaySource {
-                    thread: alias.covered.source_thread,
-                    source: alias.covered.source,
-                };
-                aliases.insert(replay, covered, alias.tool_item_id.as_deref())?;
-            }
-            for evidence in edges.event_input_evidence {
-                let source = ScopedHistorySource {
-                    thread: evidence.source.source_thread,
-                    source: evidence.source.source,
-                };
-                if let Some(previous) = event_input_evidence.insert(source, evidence.role.clone()) {
-                    ensure!(
-                        previous == evidence.role,
-                        "checkpoint event-input evidence is ambiguous"
-                    );
-                }
-            }
+            include_evidence(edges.replay_aliases, edges.event_input_evidence)?;
             pending.push((source, thread.clone(), true));
-            if let Some(previous_id) = &edges.previous {
+            if !resuming && let Some(previous_id) = &edges.previous {
                 let previous_edges = self.edges_for_id(store, workspace, previous_id).await?;
                 ensure!(
                     previous_edges.owner == edges.owner
@@ -618,6 +752,7 @@ impl CheckpointGraphResolver {
                 edges
                     .coverage
                     .into_iter()
+                    .filter(|covered| !resuming || !covered.source.scope.starts_with("checkpoint:"))
                     .map(|covered| (covered.source, covered.source_thread, false)),
             );
         }
@@ -677,7 +812,12 @@ impl CheckpointGraphResolver {
         root: &SourceRef,
     ) -> Result<Option<Arc<ResolvedCheckpointGraph>>> {
         let key = (workspace.to_owned(), root.clone());
-        if let Some(graph) = self.graphs.get(&key).map(|cached| cached.graph.clone()) {
+        let selected = self
+            .resume_for(workspace, root)
+            .map(|cut| cut.graph.clone());
+        if let Some(graph) =
+            selected.or_else(|| self.graphs.get(&key).map(|cached| cached.graph.clone()))
+        {
             let Some(thread) = store.compaction_reference_thread(workspace, root).await? else {
                 return Ok(None);
             };
@@ -688,7 +828,7 @@ impl CheckpointGraphResolver {
             self.touch_graph(&key);
             return Ok(Some(graph));
         }
-        let graph = self.discover(store, workspace, allowed, root).await?;
+        let graph = self.discover(store, workspace, allowed, root, None).await?;
         if let Some(graph) = &graph {
             self.insert_graph(key, graph.clone());
         }
@@ -892,7 +1032,13 @@ impl CheckpointGraphResolver {
         graph: &ResolvedCheckpointGraph,
     ) -> Result<PreparedCheckpointMetadata> {
         let mut emergency_inputs = BTreeSet::new();
-        let mut coverage_domain = pioneer_compaction::CoverageDomain::OwnContribution;
+        let mut coverage_domain = if self.resume.as_ref().is_some_and(|cut| {
+            cut.working && cut.workspace == workspace && graph.checkpoints.contains(&cut.head)
+        }) {
+            pioneer_compaction::CoverageDomain::WorkingContext
+        } else {
+            pioneer_compaction::CoverageDomain::OwnContribution
+        };
         for source in &graph.checkpoints {
             let metadata = self.metadata_for_source(store, workspace, source).await?;
             let operation_key = (workspace.to_owned(), metadata.operation_id.clone());

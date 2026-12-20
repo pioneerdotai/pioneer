@@ -18808,6 +18808,55 @@ async fn accepted_working_context_projection_deduplicates_nested_summaries_in_bo
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn working_checkpoint_covers_the_same_resumed_parent_as_the_local_summary() {
+    let scenario = contained_checkpoint_fixture(
+        "working-descendant",
+        pioneer_compaction::CoverageDomain::WorkingContext,
+    )
+    .await;
+    let store = &scenario.fixture.store;
+    let mut resolver = super::coverage::CheckpointGraphResolver::default();
+    resolver
+        .prepare_resume(store, "ws", "thread", &scenario.a.id, &[], true)
+        .await
+        .unwrap();
+    // The local summary includes an opaque prefix. Expanding A to only its
+    // raw events inside B would leave both A and B's raw tail on screen.
+    let mut messages = scenario.initial.clone();
+    messages[0] = super::checkpoint::checkpoint_message_with_resolver(
+        store,
+        super::checkpoint::ProjectionContext {
+            workspace: "ws",
+            context_thread: "thread",
+            source_thread: "thread",
+            owner: &scenario.a.owner,
+            allowed: &scenario.allowed,
+            allow_historical_gaps: false,
+        },
+        &scenario.a.id,
+        &mut resolver,
+    )
+    .await
+    .unwrap();
+    super::checkpoint::project_accepted_working_context_checkpoints_with_resolver(
+        store,
+        "ws",
+        "thread",
+        &scenario.allowed,
+        &mut messages,
+        &mut resolver,
+    )
+    .await
+    .unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(
+        messages[0].provenance.as_ref().unwrap().sources[0].id,
+        scenario.b.id
+    );
+    assert_eq!(messages[1], scenario.initial[2]);
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn accepted_frozen_restore_prefers_contained_working_checkpoint_with_equal_leaves() {
     for child in ["aaa-equal-child", "zzz-equal-child"] {
         let f = fixture("A source", vec![], true, false).await;
