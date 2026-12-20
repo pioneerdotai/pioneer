@@ -42,7 +42,7 @@
           "const": "remove"
         },
         "params": {
-          "$ref": "#/$defs/AppsDetailsParams"
+          "$ref": "#/$defs/AppsDevRemoveParams"
         }
       },
       "required": [
@@ -85,7 +85,7 @@
         "workspace_id"
       ]
     },
-    "AppsDetailsParams": {
+    "AppsDevRemoveParams": {
       "type": "object",
       "properties": {
         "app_id": {

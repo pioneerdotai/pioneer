@@ -28,7 +28,7 @@ native architecture checks.
    [runtime-layout](../../crates/runtime-layout/src/lib.rs) resolves the service
    directory for standalone installations and the macOS app bundle.
 3. [PostgreSQL](../../crates/postgres/src/lib.rs) starts with Gateway when
-   configured for the bundled cluster. [KiviDB](../../crates/gateway/src/message/apps/resources/kivi.rs)
+   configured for the bundled cluster. [KiviDB](../../crates/kividb/src/server.rs)
    starts on first demand, including when Gateway uses an external database.
    Persistent data stays under the Gateway data home in `postgres/data` and
    `app-services/kividb` respectively.
@@ -40,3 +40,7 @@ release containing `runtime/kividb`, use the installer from the new archive
 or ship support for that directory in a preceding CLI release. The updated
 installer still accepts older packages without KiviDB. If the directory is
 present, the executable, license, notice and source archive must all be present.
+
+
+See [managed application resources](../../crates/app-resources/README.md) for
+installation, credential lifetimes, backups and recovery.

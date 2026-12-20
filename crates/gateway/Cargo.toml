@@ -43,6 +43,7 @@ pioneer-runtime-layout.workspace = true
 pioneer-tunnel.workspace = true
 pioneer-skills.workspace = true
 pioneer-app-contract.workspace = true
+pioneer-app-resources.workspace = true
 pioneer-apps.workspace = true
 pioneer-packages.workspace = true
 pioneer-plugins.workspace = true

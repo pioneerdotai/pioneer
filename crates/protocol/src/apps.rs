@@ -42,6 +42,8 @@ pub struct AppsListParams {
 pub struct AppsDetailsParams {
     pub workspace_id: String,
     pub app_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_resource_usage: Option<bool>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -468,6 +470,12 @@ pub struct AppsDevAddParams {
     pub url: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppsDevRemoveParams {
+    pub workspace_id: String,
+    pub app_id: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AppDevConnection {
     pub id: String,
     pub name: String,
@@ -482,7 +490,7 @@ pub struct AppDevConnection {
 pub enum DevAppOperation {
     Add(AppsDevAddParams),
     List(AppsListParams),
-    Remove(AppsDetailsParams),
+    Remove(AppsDevRemoveParams),
 }
 
 /// Identity attested by the configured Registry. Signing keys can rotate

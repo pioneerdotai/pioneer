@@ -292,6 +292,22 @@ async fn run_gateway_until_shutdown_inner(
     secrets_open_stage.succeed();
     let (database, mut postgres) = initialize_database(&runtime_home, &config, startup).await?;
 
+    // Retire previous executions before any package recovery or network admission.
+    let secrets = gateway_secrets.clone();
+    let mut resources = pioneer_app_resources::Manager::new(
+        runtime_home.join("app-services"),
+        postgres
+            .as_ref()
+            .map(|pg| pg.app_databases(config.gateway.database.max_connections)),
+        move || secrets.kividb_admin_key(),
+    );
+    resources.recover_postgres().await?;
+    if resources.recover_kividb().await.is_err() {
+        // The first KiviDB operation retries retirement before launching a replacement.
+        tracing::warn!("KiviDB recovery pending");
+    }
+    let app_resources = Arc::new(resources);
+
     let database_bootstrap_stage =
         startup.stage(pioneer_observability::GatewayStartupStage::DatabaseBootstrap);
     run_bootstrap(&database).await?;
@@ -818,10 +834,8 @@ async fn run_gateway_until_shutdown_inner(
     )
     .with_default_recent_window_hours(config.gateway.thread.recent_window_hours)
     .with_cli_mcp_limits(cli_mcp_limits)
-    .with_invitation_gateway_base_url(invitation_gateway_base_url);
-    message_processor
-        .configure_app_resources(postgres.as_ref(), config.gateway.database.max_connections)
-        .await?;
+    .with_invitation_gateway_base_url(invitation_gateway_base_url)
+    .with_app_resources(app_resources.clone());
     message_processor.apply_workspace_compaction_settings(&gateway_settings)?;
     message_processor.apply_app_idle_settings(&config.gateway, &gateway_settings);
     let cli_runtime_manager = build_cli_runtime_manager(
@@ -1220,7 +1234,7 @@ async fn run_gateway_until_shutdown_inner(
     message_processor.shutdown_mcp_service().await;
     self_improvement_supervisor.shutdown().await;
     auth_maintenance.shutdown().await;
-    message_processor.stop_app_resources().await;
+    app_resources.stop().await;
     let database_close_result = database
         .close()
         .await

@@ -1861,6 +1861,10 @@ impl MessageProcessor {
                     .await?;
                 self.save_update_phase(&guard, &mut action, "switching")
                     .await?;
+            } else if action.kind == "update" && action.update_phase.is_some() {
+                self.app_resources
+                    .require_checkpoint(&guard.parent, &action.target_fingerprint)
+                    .await?;
             }
             // A resumed activation must never launch the candidate without its
             // original pre-migration copy. Only "prepared" can make that copy.
@@ -2389,7 +2393,9 @@ impl MessageProcessor {
     ) -> anyhow::Result<()> {
         if guard.parent.kind == PackageKind::App {
             if action.purge_data {
-                self.app_resources.purge(&guard.parent).await?;
+                self.app_resources
+                    .purge(&guard.parent, action.failed_fresh_install)
+                    .await?;
             } else {
                 self.app_resources
                     .checkpoint(&guard.parent, "retained")
@@ -2952,6 +2958,15 @@ impl MessageProcessor {
             .map(|_| self.managed_update_data(&guard.parent))
             .transpose()?;
         if checkpoint_required {
+            let rollback_data = data.clone().context("apps.data_checkpoint_failed")?;
+            let prior = previous_state.clone();
+            guard
+                .fs_prepare(move |parent, _| {
+                    read_registry_links(Path::new(&parent.package_path), &prior)?;
+                    recovery::check_restore_data(&rollback_data, true)?;
+                    Ok(())
+                })
+                .await?;
             self.app_resources
                 .restore(&guard.parent, &action.target_fingerprint)
                 .await?;

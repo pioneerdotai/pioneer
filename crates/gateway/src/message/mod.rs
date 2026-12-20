@@ -812,7 +812,7 @@ pub struct MessageProcessor {
     mcp_service: Arc<McpService>,
     skills_write_lock: Arc<tokio::sync::Mutex<()>>,
     plugin_mutation_locks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
-    app_resources: Arc<apps::resources::Manager>,
+    app_resources: apps::resources::AppResources,
     app_runtime: Arc<apps::runtime::AppRuntime>,
     app_idle_settings: Arc<tokio::sync::watch::Sender<AppIdleSettings>>,
     app_storage: Arc<apps::storage::AppStorage>,
@@ -1505,7 +1505,7 @@ impl MessageProcessor {
             mcp_service,
             skills_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             plugin_mutation_locks,
-            app_resources: Arc::default(),
+            app_resources: Default::default(),
             app_runtime: Arc::new(apps::runtime::AppRuntime::default()),
             app_idle_settings: Arc::new(
                 tokio::sync::watch::Sender::new(AppIdleSettings::default()),
@@ -1965,6 +1965,14 @@ impl MessageProcessor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn with_app_resources(
+        mut self,
+        manager: Arc<pioneer_app_resources::Manager>,
+    ) -> Self {
+        self.app_resources = apps::resources::AppResources::new(manager);
+        self
     }
 
     pub(crate) fn with_default_recent_window_hours(mut self, hours: u16) -> Self {
@@ -6128,7 +6136,7 @@ impl MessageProcessor {
             mcp_service,
             skills_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             plugin_mutation_locks,
-            app_resources: Arc::default(),
+            app_resources: Default::default(),
             app_runtime: Arc::new(apps::runtime::AppRuntime::default()),
             app_idle_settings: Arc::new(
                 tokio::sync::watch::Sender::new(AppIdleSettings::default()),

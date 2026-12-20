@@ -10,6 +10,7 @@ mod management;
 mod marketplace;
 mod policy_settings;
 mod recovery;
+mod resource_usage;
 mod sidebar;
 mod upload;
 use gpui_kit::component::{button::*, scroll::ScrollableElement, theme::ActiveTheme, *};
@@ -148,6 +149,7 @@ pub type PluginComponentDetailsFactory = Box<
 pub struct PackageCatalogView {
     kind: pioneer_client::plugins::PackageKind,
     marketplace: marketplace::Marketplace,
+    usage: resource_usage::DetailsUsage,
     completed_install: Option<u64>,
     client: Arc<ClientCore>,
     binding: Arc<CatalogBinding>,

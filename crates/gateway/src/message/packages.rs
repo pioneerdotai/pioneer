@@ -679,6 +679,14 @@ impl MessageProcessor {
                 Ok(json!(PluginsListResponse { plugins }))
             }
             methods::PLUGINS_DETAILS => {
+                // App-only options were typed by apps_request. Keep the public
+                // Plugin decoder strict and normal status reads free of metrics.
+                let mut params = params;
+                let measure = kind == PackageKind::App
+                    && params
+                        .as_object_mut()
+                        .and_then(|p| p.remove("include_resource_usage"))
+                        .is_some_and(|v| v.as_bool() == Some(true));
                 let params: PluginsDetailsParams =
                     serde_json::from_value(params).map_err(|_| invalid())?;
                 let parent = self
@@ -703,6 +711,9 @@ impl MessageProcessor {
                         context.principal().role_key.as_ref(),
                     ) == Some(crate::authorization::RoleDisclosurePolicy::Administrative)
                 {
+                    if measure && item.resource_usage.is_some() {
+                        item.resource_usage = self.app_resources.usage(&parent).await;
+                    }
                     if self
                         .crud_store
                         .app_has_active_agents(&workspace, &parent.id)
@@ -1986,7 +1997,8 @@ impl MessageProcessor {
             && let Some(manifest) = app_manifest.as_ref()
             && !manifest.resources().empty()
         {
-            Some(self.app_resources.usage(parent, manifest.resources()).await)
+            // The catalog signals availability without contacting any service.
+            Some(pioneer_protocol::AppResourceUsage::default())
         } else {
             None
         };

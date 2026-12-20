@@ -1,6 +1,6 @@
 //! Local App authoring commands. The Gateway owns registration and observation.
 use anyhow::{Context, Result, bail, ensure};
-use pioneer_protocol::{AppsDetailsParams, AppsDevAddParams, AppsListParams, DevAppOperation};
+use pioneer_protocol::{AppsDevAddParams, AppsDevRemoveParams, AppsListParams, DevAppOperation};
 use std::path::PathBuf;
 
 struct DevAppArgs {
@@ -126,7 +126,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
         }
         "remove" => {
             ensure!(url.is_none(), "--url applies only to add");
-            DevAppOperation::Remove(AppsDetailsParams {
+            DevAppOperation::Remove(AppsDevRemoveParams {
                 workspace_id: workspace,
                 app_id: id.context("remove requires a dev connection ID")?,
             })

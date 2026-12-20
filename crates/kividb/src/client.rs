@@ -6,7 +6,7 @@ use tokio::{
     time::{Duration, timeout},
 };
 
-pub(super) struct Admin(BufReader<TcpStream>);
+pub(crate) struct Admin(BufReader<TcpStream>);
 const MAX: usize = 64 * 1024 * 1024;
 
 impl Admin {
@@ -32,16 +32,38 @@ impl Admin {
         })
         .await?
     }
-    async fn send(&mut self, args: &[&[u8]]) -> Result<()> {
-        let mut data = format!("*{}\r\n", args.len()).into_bytes();
+    fn encode(data: &mut Vec<u8>, args: &[&[u8]]) {
+        data.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
         for arg in args {
             data.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
             data.extend_from_slice(arg);
             data.extend_from_slice(b"\r\n");
         }
+    }
+
+    async fn send(&mut self, args: &[&[u8]]) -> Result<()> {
+        let mut data = zeroize::Zeroizing::new(Vec::new());
+        Self::encode(&mut data, args);
         self.0.get_mut().write_all(&data).await?;
         Ok(())
     }
+
+    /// The caller bounds both the key count and the combined scan size.
+    pub async fn memory_usage(&mut self, keys: &[Vec<u8>]) -> Result<i64> {
+        let mut data = Vec::new();
+        for key in keys {
+            Self::encode(&mut data, &[b"MEMORY", b"USAGE", key]);
+        }
+        self.0.get_mut().write_all(&data).await?;
+        let mut total = 0i64;
+        for _ in keys {
+            if let Some(size) = self.scalar().await? {
+                total = total.saturating_add(String::from_utf8(size)?.parse()?);
+            }
+        }
+        Ok(total)
+    }
+
     async fn header(&mut self) -> Result<(u8, String)> {
         let mut line = Vec::new();
         (&mut self.0)
@@ -99,6 +121,7 @@ impl Admin {
             ensure!(kind == b'*' && n <= 65536, "invalid KiviDB scan size");
             let mut keys = Vec::new();
             let start = format!("{prefix}:");
+            let mut total = 0usize;
             for _ in 0..n {
                 let key = self
                     .scalar()
@@ -108,6 +131,8 @@ impl Admin {
                     key.starts_with(start.as_bytes()),
                     "KiviDB namespace mismatch"
                 );
+                total = total.saturating_add(key.len());
+                ensure!(total <= MAX, "oversized KiviDB scan batch");
                 keys.push(key)
             }
             Ok((next, keys))

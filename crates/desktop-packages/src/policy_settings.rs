@@ -38,7 +38,7 @@ impl PackageCatalogView {
                             move |view, _, _, cx| view.set_enabled(plugin.clone(), cx)
                         })),
                 ))
-                .when_some(plugin.resource_usage.as_ref(), |group, usage| {
+                .when_some(self.usage.value.as_ref(), |group, usage| {
                     let mut values = Vec::new();
                     if let Some(bytes) = usage.postgres_bytes {
                         values.push(format!("PostgreSQL {:.2} MiB", bytes as f64 / 1048576.0));

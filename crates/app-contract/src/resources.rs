@@ -30,6 +30,14 @@ pub struct Kivi {
     pub lua: bool,
 }
 
+/// Shared by the manifest parser and the privileged extension installer.
+pub fn supported_postgres_extension(name: &str) -> bool {
+    matches!(
+        name,
+        "pg_trgm" | "vector" | "unaccent" | "citext" | "ltree" | "hstore"
+    )
+}
+
 impl Resources {
     pub fn empty(&self) -> bool {
         self.postgres.is_none() && self.kividb.is_none()
@@ -47,11 +55,7 @@ impl Resources {
         if let Some(pg) = &resources.postgres {
             let mut seen = std::collections::BTreeSet::new();
             for extension in &pg.extensions {
-                if !matches!(
-                    extension.as_str(),
-                    "pg_trgm" | "vector" | "unaccent" | "citext" | "ltree" | "hstore"
-                ) || !seen.insert(extension)
-                {
+                if !supported_postgres_extension(extension) || !seen.insert(extension) {
                     return Err(invalid());
                 }
             }
