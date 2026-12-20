@@ -80,6 +80,17 @@ Configurez Pioneer à votre façon. Installez les applications dont vous avez be
 <tr>
 <td width="100%" valign="middle">
 
+### Flux de travail
+
+Décrivez les étapes à suivre dans un fil de discussion et demandez à un agent de les enregistrer sous forme de flux de travail. Par exemple, confiez à un agent le soin de relever les tâches dans vos notes de réunion et à un autre de préparer un e-mail de suivi. Si une tâche n'est attribuée à personne, le flux peut s'interrompre avant la rédaction de l'e-mail pour vous demander qui s'en chargera. Après chaque réunion, relancez le même flux avec vos nouvelles notes et vérifiez chaque étape dans le fil.
+
+[Guide d'utilisation](https://docs.getpioneer.dev/workflows/overview) · [Essayer votre premier flux de travail](https://docs.getpioneer.dev/workflows/first-workflow) · [Architecture](https://docs.getpioneer.dev/architecture/workflows/overview)
+
+</td>
+</tr>
+<tr>
+<td width="100%" valign="middle">
+
 ### Agents et délégation
 
 Confiez une tâche récurrente à un agent que vous avez nommé. Pour un travail plus important, il peut en déléguer une partie à des sous-agents. Ouvrez leurs fiches de tâches pour voir où ils en sont. Quand un résultat est à examiner, vous pouvez l'accepter ou demander au même sous-agent de le retravailler.

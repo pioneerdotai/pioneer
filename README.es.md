@@ -80,6 +80,17 @@ Adapta Pioneer a tu forma de trabajar. Instala las aplicaciones que necesites y 
 <tr>
 <td width="100%" valign="middle">
 
+### Flujos de trabajo
+
+Describe un proceso en un hilo y pide a un agente que lo guarde como flujo de trabajo. Por ejemplo, encarga a un agente que extraiga las tareas pendientes de las notas de una reunión y a otro que prepare un correo de seguimiento. Si alguna tarea no tiene responsable, el flujo puede detenerse antes de redactar el correo y preguntarte quién se encargará de ella. Después de cada reunión, vuelve a ejecutar el mismo flujo con las nuevas notas y revisa cada paso en el hilo.
+
+[Guía de usuario](https://docs.getpioneer.dev/workflows/overview) · [Prueba tu primer flujo de trabajo](https://docs.getpioneer.dev/workflows/first-workflow) · [Arquitectura](https://docs.getpioneer.dev/architecture/workflows/overview)
+
+</td>
+</tr>
+<tr>
+<td width="100%" valign="middle">
+
 ### Agentes y delegación
 
 Asigna una tarea recurrente a un agente con nombre propio. Si el encargo es grande, el agente puede delegar parte del trabajo en subagentes. Abre sus tarjetas de tareas para ver cómo avanzan. Cuando toque revisar un resultado, puedes aceptarlo o pedirle al mismo subagente que lo ajuste.

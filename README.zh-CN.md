@@ -80,6 +80,17 @@
 <tr>
 <td width="100%" valign="middle">
 
+### 工作流
+
+在会话里说明一项工作要怎么做，请智能体把这些步骤保存为工作流。比如，让一个智能体从会议记录里整理出待办事项，再让另一个智能体起草会后跟进邮件。如果有事项还没指定负责人，工作流可以在起草邮件前暂停，先问你由谁负责。每次开完会，用新的会议记录运行同一个工作流，就能在会话里查看每一步的结果。
+
+[用户指南](https://docs.getpioneer.dev/workflows/overview) · [试用你的第一个工作流](https://docs.getpioneer.dev/workflows/first-workflow) · [架构](https://docs.getpioneer.dev/architecture/workflows/overview)
+
+</td>
+</tr>
+<tr>
+<td width="100%" valign="middle">
+
 ### 智能体与任务委派
 
 把需要反复做的工作交给一个有名字的智能体。工作量较大时，它可以把一部分交给子智能体。打开它们的任务卡片就能查看进度。需要审核结果时，你可以接受结果，也可以请原来的子智能体修改。

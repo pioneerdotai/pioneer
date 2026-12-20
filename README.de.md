@@ -80,6 +80,17 @@ Richtet Pioneer so ein, wie ihr es braucht. Installiert die passenden Apps und �
 <tr>
 <td width="100%" valign="middle">
 
+### Workflows
+
+Beschreibt in einem Thread, wie ihr eine Aufgabe erledigt, und bittet einen Agenten, den Ablauf als Workflow zu speichern. Lasst zum Beispiel einen Agenten die Aufgaben aus euren Besprechungsnotizen herausarbeiten und einen zweiten eine E-Mail mit den Ergebnissen entwerfen. Ist bei einer Aufgabe noch offen, wer sie übernimmt, kann der Workflow vor dem Schreiben der E-Mail anhalten und euch fragen. Nach jeder Besprechung könnt ihr denselben Workflow mit den neuen Notizen starten und jeden Schritt im Thread prüfen.
+
+[Benutzerhandbuch](https://docs.getpioneer.dev/workflows/overview) · [Euren ersten Workflow ausprobieren](https://docs.getpioneer.dev/workflows/first-workflow) · [Architektur](https://docs.getpioneer.dev/architecture/workflows/overview)
+
+</td>
+</tr>
+<tr>
+<td width="100%" valign="middle">
+
 ### Agenten und Delegation
 
 Weist einem benannten Agenten eine wiederkehrende Aufgabe zu. Bei größeren Aufträgen kann der Agent Teile der Arbeit an Unteragenten abgeben. Öffnet deren Aufgabenkarten, um den Fortschritt zu sehen. Wenn ein Ergebnis zur Prüfung ansteht, könnt ihr es annehmen oder beim selben Unteragenten eine Überarbeitung anfordern.

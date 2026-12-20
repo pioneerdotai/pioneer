@@ -80,6 +80,17 @@ Make Pioneer yours. Install the apps you need and open them in Pioneer. Work on 
 <tr>
 <td width="100%" valign="middle">
 
+### Workflows
+
+Describe a process in a thread and ask an agent to save it as a workflow. For example, have one agent pull action items from meeting notes and another draft a follow-up email. If an action item has no owner, the workflow can pause and ask you who’s responsible before drafting the email. After each meeting, run the same workflow with fresh notes and review each step in the thread.
+
+[User Guide](https://docs.getpioneer.dev/workflows/overview) · [Try your first workflow](https://docs.getpioneer.dev/workflows/first-workflow) · [Architecture](https://docs.getpioneer.dev/architecture/workflows/overview)
+
+</td>
+</tr>
+<tr>
+<td width="100%" valign="middle">
+
 ### Agents and delegation
 
 Give a recurring assignment to a named agent. For a bigger job, the agent can hand off parts to subagents. Open their task cards to see how the work is going. When a result needs review, accept it or ask the same subagent for a revision.
