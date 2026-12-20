@@ -12811,22 +12811,17 @@ impl MessageProcessor {
                 .map_err(|_| anyhow::anyhow!("workspace compaction settings unavailable"))?
                 .get(workspace_id)
                 .and_then(|workspace| workspace.cli_overrides.get(runtime_id).cloned());
-            let (catalog_provider, catalog_model) = match runtime_kind {
-                CLIAgentRuntimeKind::Codex => ("openai-codex", model),
-                CLIAgentRuntimeKind::Claude => ("anthropic", model),
-                CLIAgentRuntimeKind::Acp => ("acp", model),
-                CLIAgentRuntimeKind::OpenCode => model.split_once('/').unwrap_or(("opencode", model)),
-            };
-            let limits = pioneer_provider::catalog::model_catalog()?.limits(catalog_provider, catalog_model);
+            let budget = crate::compaction::native_budget::cli(self, workspace_id, &current).await?;
             let fraction = 2_u64.saturating_pow(attempt.saturating_add(1));
-            let desired = limits
-                .context_window
+            let desired = budget
+                .context
                 .checked_div(fraction)
                 .unwrap_or(0)
+                .min(budget.input_limit.unwrap_or(u64::MAX))
                 .min(max_input_tokens.unwrap_or(u64::MAX))
                 .min((crate::cli_runtime::context::MAX_CLI_TURN_INPUT_FRAME_BYTES / 8) as u64)
                 .max(1);
-            let fixed_input_tokens = limits.context_window.saturating_sub(desired);
+            let fixed_input_tokens = budget.context.saturating_sub(desired);
             let codex_history_budget = codex_history_budget
                 .map(|budget| budget.with_token_target(desired, fraction));
             let transfer_store = ordinary_history_store(self.crud_store.as_ref());

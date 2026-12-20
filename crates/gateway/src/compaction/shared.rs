@@ -9,6 +9,10 @@ use pioneer_compaction::{
 use pioneer_crud::compaction::{ManifestEntry, SummaryAccess};
 use sha2::{Digest, Sha256};
 
+// Limit persisted IDs and proofs to one existing admission quantum. Actual
+// join widths depend on the framed token budget and any overflow ceiling.
+const MAX_PENDING: usize = SOURCE_PAGE_ROWS as usize;
+
 pub(super) struct Prepared {
     pub reuse: Option<SummaryCompletion>,
     pub reduction: Option<Reduction>,
@@ -86,12 +90,135 @@ impl CompactionRunner {
         Ok(self.access(key, &[key]).await?.1)
     }
 
+    // The renderer already checked publication, workspace, thread, owner and
+    // immutable identity. Only adopt the entire, unmodified summary. We still
+    // commit a local candidate covering that one manifest source, never an
+    // edge to the other actor's private checkpoint chain.
+    async fn imported_summary(
+        &self,
+        state: &RunnerState,
+        first: &ManifestEntry,
+        p: &Portion,
+    ) -> Result<Option<SummaryCompletion>> {
+        if !is_whole_checkpoint(state, first, p) {
+            return Ok(None);
+        }
+        let metadata = self
+            .store
+            .compaction_checkpoint_body(&first.source.id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("imported checkpoint unavailable"))?;
+        ensure!(
+            metadata.identity_sha256 == first.source.version
+                && first.source.scope.strip_prefix("checkpoint:") == Some(metadata.owner.as_str()),
+            "imported checkpoint changed"
+        );
+        if metadata.format_version != 1 {
+            return Ok(None);
+        }
+        let rendered: String = p
+            .request
+            .input
+            .compact_units
+            .iter()
+            .map(|part| part.text.as_str())
+            .collect();
+        if rendered != metadata.summary {
+            return Ok(None);
+        }
+        let completion = SummaryCompletion {
+            text: rendered,
+            kind: CompletionKind::Complete,
+            input_tokens: Some(0),
+            output_tokens: Some(0),
+        };
+        Ok(
+            validate_summary_classified(&completion, p.request.output_cap)
+                .is_ok_and(|text| text == completion.text)
+                .then_some(completion),
+        )
+    }
+
+    // When the entire remaining tail fits alongside the sole private basis,
+    // a separate final join would only repeat this request. Never trim raw
+    // sources or retained context to make this optimization fit.
+    async fn finish_with_basis(
+        &self,
+        state: &RunnerState,
+        r: &Reduction,
+        p: &mut Portion,
+        references: u64,
+    ) -> Result<bool> {
+        if !p.final_portion
+            || r.continuing
+            || r.pending.len() != 1
+            || r.proofs.as_slice() != [None]
+            || !p.request.input.previous_summary.is_empty()
+            || state.overflow_rejections != 0
+            || p.completed
+                .iter()
+                .any(|source| source.scope.starts_with("checkpoint:"))
+        {
+            return Ok(false);
+        }
+        let id = &r.pending[0];
+        let basis = self
+            .store
+            .compaction_checkpoint_body(id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing local summary basis"))?;
+        ensure!(
+            basis.operation_id == self.snapshot.id
+                || Some(id) == self.snapshot.expected_checkpoint.as_ref(),
+            "unrelated reduction basis"
+        );
+        let mut combined = self.request(state, basis.summary);
+        combined.retry_feedback = p.request.retry_feedback;
+        if references > 0 {
+            let excerpts = self.reference_excerpts_for(&state.input_renderings).await?;
+            if excerpts.len() as u64 != references {
+                return Ok(false);
+            }
+            for e in excerpts {
+                ensure!(
+                    self.store
+                        .compaction_references_current(
+                            &self.workspace,
+                            &e.thread,
+                            std::slice::from_ref(&e.source)
+                        )
+                        .await?,
+                    "stale local reference"
+                );
+                combined.input.reference_only.push(ReferenceMaterial {
+                    source: e.source.clone(),
+                    text: e.text.clone(),
+                });
+            }
+        }
+        std::mem::swap(
+            &mut combined.input.compact_units,
+            &mut p.request.input.compact_units,
+        );
+        if self.portion_fits(
+            state,
+            self.summarizer.input_tokens(&combined)?,
+            combined.output_cap,
+        ) {
+            p.request = combined;
+            return Ok(true);
+        }
+        p.request.input.compact_units = combined.input.compact_units;
+        Ok(false)
+    }
+
     pub(super) async fn prepare_shared(
         &self,
         state: &RunnerState,
         purpose: AttemptPurpose,
         p: &mut Portion,
         reference_count: u64,
+        independent: bool,
     ) -> Result<Prepared> {
         let Some(mut r) = state
             .reduction
@@ -192,26 +319,39 @@ impl CompactionRunner {
                 && req.input.coverage_domain == pioneer_compaction::CoverageDomain::WorkingContext,
             "non-neutral portion"
         );
-        // The anchor selects a bounded bucket only. An exact prefix proof,
-        // including the actual prior output and projection, authorizes a hit.
+        let imported = self.imported_summary(state, first, p).await?;
+        let source_count = p.completed.len() + usize::from(p.cursor.character != 0);
+        let mixed = entries
+            .iter()
+            .take(source_count)
+            .any(|entry| entry.thread_id != first.thread_id);
+        // Keep private inputs out of the rendezvous, including continuations.
+        // They still undergo the same source-by-source order check below.
+        let private =
+            independent || mixed || imported.is_some() || (r.continuing && r.chain.is_none());
         let mut hash = Sha256::new();
-        extend(
-            &mut hash,
-            (
-                "neutral-v1",
-                &self.workspace,
-                &req.selection,
-                self.summarizer.model_budget(),
-                req.instructions(),
-                req.output_cap,
-                req.input.target_tokens,
-                req.input.mode,
-                req.input.coverage_domain,
-                state.source_text_projection_version,
-                r.chain,
-                &req.input.previous_summary,
-            ),
-        )?;
+        if !private {
+            // The anchor selects a bounded bucket only. An exact prefix proof,
+            // including the actual prior output and projection, authorizes a hit.
+
+            extend(
+                &mut hash,
+                (
+                    "neutral-v1",
+                    &self.workspace,
+                    &req.selection,
+                    self.summarizer.model_budget(),
+                    req.instructions(),
+                    req.output_cap,
+                    req.input.target_tokens,
+                    req.input.mode,
+                    req.input.coverage_domain,
+                    state.source_text_projection_version,
+                    r.chain,
+                    &req.input.previous_summary,
+                ),
+            )?;
+        }
         let mut cuts = Vec::new();
         let mut keys = Vec::new();
         let mut consumed = 0;
@@ -225,10 +365,16 @@ impl CompactionRunner {
                     && part.unit == entry.unit - first.unit,
                 "admitted source order changed"
             );
-            let epoch = self.snapshot.source_epochs.get(&entry.thread_id);
-            extend(&mut hash, (&entry.thread_id, epoch, part))?;
-            if i == 0 {
-                anchor = hash.clone().finalize().into();
+            ensure!(
+                entry.thread_id == first.thread_id || private,
+                "unexpected execution change"
+            );
+            if !private {
+                let epoch = self.snapshot.source_epochs.get(&entry.thread_id);
+                extend(&mut hash, (&entry.thread_id, epoch, part))?;
+                if i == 0 {
+                    anchor = hash.clone().finalize().into();
+                }
             }
             if consumed < p.completed.len()
                 && p.completed[consumed] == entry.source
@@ -240,41 +386,62 @@ impl CompactionRunner {
             {
                 consumed += 1;
             }
-            if part.last_part || i + 1 == req.input.compact_units.len() {
+            if !private && (part.last_part || i + 1 == req.input.compact_units.len()) {
                 cuts.push((i + 1, consumed));
                 keys.push(hash.clone().finalize().into());
             }
         }
         ensure!(consumed == p.completed.len(), "incomplete source proof");
-        // A shorter admitted sibling can end inside the longer request
-        // even when the longer actor reaches the provider first. Only
-        // honour hints at complete local unit boundaries, then prove the
-        // exact prefix as usual. A hint never supplies text or coverage.
-        if keys.len() > 1 {
-            let stops = cuts[..cuts.len() - 1]
-                .iter()
-                .map(|(_, count)| {
-                    let entry = &entries[count - 1];
-                    boundary_key(&self.workspace, &self.snapshot, entry)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            if let Some(stop) = self.store.compaction_first_boundary(&stops).await? {
-                keys.truncate(stop + 1);
+        if !independent
+            && self
+                .finish_with_basis(state, &r, p, reference_count)
+                .await?
+        {
+            return Ok(Prepared {
+                reuse: None,
+                reduction: None,
+            });
+        }
+        let (proof, reuse) = if private {
+            (None, imported)
+        } else {
+            // A shorter admitted sibling can end inside the longer request
+            // even when the longer actor reaches the provider first. Only
+            // honour hints at complete local unit boundaries, then prove the
+            // exact prefix as usual. A hint never supplies text or coverage.
+            if keys.len() > 1 {
+                let stops = cuts[..cuts.len() - 1]
+                    .iter()
+                    .map(|(_, count)| {
+                        let entry = &entries[count - 1];
+                        boundary_key(&self.workspace, &self.snapshot, entry)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                if let Some(stop) = self.store.compaction_first_boundary(&stops).await? {
+                    keys.truncate(stop + 1);
+                }
             }
-        }
-        let (index, reuse) = self.access(anchor, &keys).await?;
-        let (parts, count) = cuts[index];
-        if parts < req.input.compact_units.len() {
-            let next = &entries[count];
-            p.cursor = SourceCursor {
-                unit: next.unit,
-                source: 0,
-                character: 0,
-            };
-            p.completed.truncate(count);
-            p.request.input.compact_units.truncate(parts);
-            p.final_portion = false;
-        }
+            let (index, reuse) = self.access(anchor, &keys).await?;
+            let (parts, count) = cuts[index];
+            if parts < p.request.input.compact_units.len() {
+                let next = &entries[count];
+                p.cursor = SourceCursor {
+                    unit: next.unit,
+                    source: 0,
+                    character: 0,
+                };
+                p.completed.truncate(count);
+                p.request.input.compact_units.truncate(parts);
+                p.final_portion = false;
+            }
+            (Some(keys[index]), reuse)
+        };
+        let last = p
+            .completed
+            .len()
+            .checked_sub(1)
+            .and_then(|i| entries.get(i))
+            .unwrap_or(first);
         r.done = p.final_portion;
         r.continuing = if r.done {
             false
@@ -283,20 +450,20 @@ impl CompactionRunner {
         } else if isolate_first(&entries) {
             false
         } else if let Some(next) = entries.get(p.completed.len()) {
-            same_run(first, next)
+            same_run(last, next)
         } else {
             self.store
                 .compaction_manifest_page(&self.snapshot.id, false, p.cursor.unit, p.cursor.source)
                 .await?
                 .first()
-                .is_some_and(|next| same_run(first, next))
+                .is_some_and(|next| same_run(last, next))
         };
-        r.chain = r.continuing.then_some(keys[index]);
+        r.chain = if r.continuing { proof } else { None };
         if !r.continuing {
             r.pending.push(id);
-            r.proofs.push(Some(keys[index]));
-            r.join =
-                r.pending.len() >= 3 || (r.done && (r.pending.len() > 1 || reference_count > 0));
+            r.proofs.push(proof);
+            r.join = r.pending.len() >= MAX_PENDING
+                || (r.done && (r.pending.len() > 1 || reference_count > 0));
         }
         p.final_portion = r.done && !r.join;
         Ok(Prepared {
@@ -330,22 +497,23 @@ impl CompactionRunner {
         }
     }
 
-    /// Fold at most three bounded summaries. An intermediate join has no
+    /// Fold the longest ordered prefix that fits. An intermediate join has no
     /// coverage. It neither moves the raw cursor nor grants publication.
     pub(super) async fn join_summaries(&self, state: &RunnerState) -> Result<Portion> {
         let r = state.reduction.as_ref().unwrap();
         ensure!(
-            (1..=3).contains(&r.pending.len()) && !r.continuing,
+            (1..=MAX_PENDING).contains(&r.pending.len()) && !r.continuing,
             "invalid pending summary count"
         );
         let mut request = self.request(state, String::new());
         if !r.done && r.proofs.iter().all(Option::is_some) {
             request.input.coverage_domain = pioneer_compaction::CoverageDomain::WorkingContext;
         }
+        let mut sizing = PortionSizing::new(0);
         for (i, id) in r.pending.iter().enumerate() {
             let cp = self
                 .store
-                .compaction_checkpoint(id)
+                .compaction_checkpoint_body(id)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("reduction basis missing"))?;
             ensure!(
@@ -354,25 +522,38 @@ impl CompactionRunner {
                 "unrelated reduction basis"
             );
             if i == 0 {
-                request.input.previous_summary = cp.summary
-            } else {
-                request.input.compact_units.push(SummaryPart {
-                    sources: vec![],
-                    unit: i as u64,
-                    part: 0,
-                    last_part: true,
-                    text: cp.summary,
-                });
+                request.input.previous_summary = cp.summary;
+                let tokens = self.summarizer.input_tokens(&request)?;
+                ensure!(
+                    self.portion_fits(state, tokens, request.output_cap),
+                    SummaryInputCapacity
+                );
+                sizing = PortionSizing::new(tokens);
+                continue;
             }
-            if !self.portion_fits(
-                state,
-                self.summarizer.input_tokens(&request)?,
-                request.output_cap,
-            ) {
+            let part = SummaryPart {
+                sources: vec![],
+                unit: i as u64,
+                part: 0,
+                last_part: true,
+                text: cp.summary,
+            };
+            let units = summary_component_units(&part)?.saturating_add(u64::from(i > 1));
+            if !self.portion_fits(state, sizing.with(units), request.output_cap) {
                 ensure!(i >= 2, SummaryInputCapacity);
-                request.input.compact_units.pop();
                 break;
             }
+            sizing.add(units);
+            request.input.compact_units.push(part);
+        }
+        // Check the transport's full framing once, including custom transports.
+        while !self.portion_fits(
+            state,
+            self.summarizer.input_tokens(&request)?,
+            request.output_cap,
+        ) {
+            ensure!(request.input.compact_units.len() > 1, SummaryInputCapacity);
+            request.input.compact_units.pop();
         }
         if r.done && r.pending.len() == 1 + request.input.compact_units.len() {
             let mut sizing = PortionSizing::new(self.summarizer.input_tokens(&request)?);
@@ -412,28 +593,52 @@ pub(super) fn same_run(first: &ManifestEntry, next: &ManifestEntry) -> bool {
         && !next.source.scope.starts_with("checkpoint:")
 }
 
-// Deliveries may carry the initiating input via a separate copy or alias.
-// Keep a sizeable contiguous result independent of that input. Tiny turns
-// stay together to avoid an extra provider call per ordinary user message.
-// This is only a batching heuristic. It never affects the equivalence proof.
+fn is_whole_checkpoint(state: &RunnerState, first: &ManifestEntry, p: &Portion) -> bool {
+    first.source.scope.starts_with("checkpoint:")
+        && state.cursor.source == 0
+        && state.cursor.character == 0
+        && !state.reduction.as_ref().is_some_and(|r| r.continuing)
+        && p.request.input.previous_summary.is_empty()
+        && p.completed.as_slice() == std::slice::from_ref(&first.source)
+        && p.request
+            .input
+            .compact_units
+            .last()
+            .is_some_and(|part| part.last_part)
+        && p.request
+            .input
+            .compact_units
+            .iter()
+            .all(|part| part.sources.as_slice() == std::slice::from_ref(&first.source))
+}
+
 pub(super) fn isolate_first(page: &[ManifestEntry]) -> bool {
-    const LARGE_RUN: usize = 16;
-    let Some(first) = page.first() else {
+    page.first()
+        .is_some_and(|first| first.source.scope.starts_with("checkpoint:"))
+}
+
+// A new child must be independently admitted. Do not start a child whose
+// end is beyond this manifest page: it can run alongside the preceding tail.
+pub(super) fn can_pack(
+    snapshot: &OperationSnapshot,
+    origin: &str,
+    page: &[ManifestEntry],
+    full_page: bool,
+    continuing: bool,
+) -> bool {
+    let Some(next) = page.first() else {
         return false;
     };
-    if first.source.scope.starts_with("checkpoint:") {
+    if next.source.scope.starts_with("checkpoint:") {
+        return false;
+    }
+    if next.thread_id == origin {
         return true;
     }
-    let Some(turn) = first.source.scope.strip_prefix("input:") else {
-        return false;
-    };
-    page.get(1..=LARGE_RUN).is_some_and(|events| {
-        events.iter().all(|entry| {
-            entry.unit > first.unit
-                && entry.thread_id == first.thread_id
-                && entry.source.scope.strip_prefix("event:") == Some(turn)
-        })
-    })
+    !continuing
+        && snapshot.source_epochs.contains_key(origin)
+        && snapshot.source_epochs.contains_key(&next.thread_id)
+        && (!full_page || page.iter().any(|e| e.thread_id != next.thread_id))
 }
 
 fn boundary_key(

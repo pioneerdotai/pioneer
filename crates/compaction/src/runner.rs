@@ -28,6 +28,10 @@ pub struct Reduction {
     pub join: bool,
     pub done: bool,
     pub chain: Option<[u8; 32]>,
+    /// Reserved with the primary claim. Neither cursor advances until an
+    /// ordered candidate is durable. Recovery retries from the first cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrent_cursor: Option<SourceCursor>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -642,6 +646,9 @@ impl RunnerState {
     }
     fn next(&self) -> anyhow::Result<Self> {
         let mut next = self.clone();
+        if let Some(reduction) = &mut next.reduction {
+            reduction.concurrent_cursor = None;
+        }
         next.generation = self
             .generation
             .checked_add(1)
@@ -1101,6 +1108,43 @@ mod tests {
                 .unwrap()
                 .can_resume_invalid_completion()
         );
+    }
+
+    #[test]
+    fn interrupted_pair_retries_from_the_first_uncommitted_source() {
+        let mut initial = state();
+        initial.reduction = Some(Reduction::default());
+        let mut issued = initial.claim(1).unwrap();
+        issued.reduction.as_mut().unwrap().concurrent_cursor = Some(SourceCursor {
+            unit: 7,
+            ..Default::default()
+        });
+        let recovered = restart(&issued);
+        assert!(matches!(
+            recovered.action(2),
+            RunnerAction::RecoverInterruptedAttempt
+        ));
+        let retry = recovered
+            .attempt_failed(FailureKind::Transient, 2, None)
+            .unwrap();
+        assert_eq!(retry.cursor, initial.cursor);
+        assert_eq!(retry.reduction, initial.reduction);
+        assert_eq!(retry.previous_checkpoint, initial.previous_checkpoint);
+        assert_eq!(retry.retries, 1);
+        let accepted = recovered
+            .candidate(
+                1,
+                "first".into(),
+                SourceCursor {
+                    unit: 7,
+                    ..Default::default()
+                },
+                false,
+                3,
+            )
+            .unwrap();
+        assert_eq!(restart(&accepted).cursor.unit, 7);
+        assert!(accepted.reduction.unwrap().concurrent_cursor.is_none());
     }
 
     #[test]

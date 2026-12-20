@@ -359,6 +359,11 @@ impl std::error::Error for SummaryFailure {}
 /// cleanup so the runner can join resources before publication or retry.
 #[async_trait::async_trait]
 pub trait Summarizer: Send + Sync {
+    /// A second independent transport for disjoint raw portions. Implementations
+    /// with a single mutable session stay serial. Cleanup covers both lanes.
+    fn independent(&self) -> Option<&dyn Summarizer> {
+        None
+    }
     fn model_budget(&self) -> crate::ModelBudget;
     /// Local estimate of the complete framed input; never measured provider usage.
     fn input_tokens(&self, request: &SummaryRequest) -> anyhow::Result<u64>;

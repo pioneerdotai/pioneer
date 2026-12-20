@@ -31,6 +31,7 @@ mod service;
 pub(crate) use service::apply_cli_usage;
 #[cfg(test)]
 pub(crate) use service::finish_cli_summary;
+mod parallel;
 mod shared;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -781,6 +782,7 @@ impl CompactionRunner {
                 tracing::warn!("compaction observer unavailable");
             }
         }
+        let mut queued: Option<parallel::Completed> = None;
         loop {
             let durable = self
                 .store
@@ -895,55 +897,92 @@ impl CompactionRunner {
                             .await?;
                         continue;
                     }
-                    let mut portion = match self.portion(&state, purpose).await {
-                        Ok(portion) => portion,
-                        Err(error) => {
-                            let capacity = error.downcast_ref::<SummaryInputCapacity>().is_some();
-                            let (kind, code, explanation) = if capacity {
-                                (
-                                    FailureKind::InputOverflow,
-                                    "summary_input_capacity",
-                                    "Summary input cannot be reduced further while retaining checkpoint and source progress",
-                                )
-                            } else {
-                                (
-                                    FailureKind::Permanent,
-                                    "source_preparation_failed",
-                                    "Could not prepare the next portion from admitted source revisions",
-                                )
-                            };
-                            state = self
-                                .persist(
-                                    &state,
-                                    Self::diagnose(
-                                        state.terminate(kind)?,
-                                        FailureDiagnostic::new(
-                                            "portion_preparation",
-                                            code,
-                                            explanation,
+                    let (portion, prepared, ready) = if let Some(done) = queued.take() {
+                        ensure!(
+                            purpose == AttemptPurpose::Portion
+                                && done.pending.start == state.cursor,
+                            "independent portion lost its predecessor"
+                        );
+                        (
+                            done.pending.portion,
+                            done.pending.prepared,
+                            Some((done.result, done.started_ms, done.finished_ms)),
+                        )
+                    } else {
+                        let mut portion = match self.portion(&state, purpose).await {
+                            Ok(portion) => portion,
+                            Err(error) => {
+                                let capacity =
+                                    error.downcast_ref::<SummaryInputCapacity>().is_some();
+                                let (kind, code, explanation) = if capacity {
+                                    (
+                                        FailureKind::InputOverflow,
+                                        "summary_input_capacity",
+                                        "Summary input cannot be reduced further while retaining checkpoint and source progress",
+                                    )
+                                } else {
+                                    (
+                                        FailureKind::Permanent,
+                                        "source_preparation_failed",
+                                        "Could not prepare the next portion from admitted source revisions",
+                                    )
+                                };
+                                state = self
+                                    .persist(
+                                        &state,
+                                        Self::diagnose(
+                                            state.terminate(kind)?,
+                                            FailureDiagnostic::new(
+                                                "portion_preparation",
+                                                code,
+                                                explanation,
+                                            ),
                                         ),
-                                    ),
-                                    None,
-                                )
-                                .await?;
-                            continue;
-                        }
+                                        None,
+                                    )
+                                    .await?;
+                                continue;
+                            }
+                        };
+                        // Pick the portion using the original framing. The retry
+                        // instructions fit inside that framing and leave the input intact.
+                        portion.request.retry_feedback = state.retry_feedback;
+                        let prepared = self
+                            .prepare_shared(
+                                &state,
+                                purpose,
+                                &mut portion,
+                                plan.reference_count,
+                                false,
+                            )
+                            .await?;
+                        (portion, prepared, None)
                     };
-                    // Pick the portion using the original framing. The retry
-                    // instructions fit inside that framing and leave the input intact.
-                    portion.request.retry_feedback = state.retry_feedback;
-                    let prepared = self
-                        .prepare_shared(&state, purpose, &mut portion, plan.reference_count)
-                        .await?;
+                    let other = if ready.is_none() && purpose == AttemptPurpose::Portion {
+                        // A lookahead failure must not invalidate an otherwise
+                        // valid first portion. Normal preparation will classify it.
+                        self.independent_portion(&state, &portion, &prepared, plan.reference_count)
+                            .await
+                            .unwrap_or(None)
+                    } else {
+                        None
+                    };
                     if let Some(batch) = &background
                         && !batch.current().await?
                     {
                         return Ok(CompactionExit::Reconcile(FailureKind::Cancelled));
                     }
+                    let started_ms = ready
+                        .as_ref()
+                        .map(|(_, start, _)| *start)
+                        .unwrap_or_else(|| self.clock.now_ms());
                     let mut claimed = state.claim(self.clock.now_ms())?;
+                    if let Some(r) = &mut claimed.reduction {
+                        r.concurrent_cursor = other.as_ref().map(|job| job.start);
+                    }
                     claimed.observation = Some(pioneer_compaction::runner::AttemptObservation {
                         number: claimed.attempts,
-                        started_ms: self.clock.now_ms(),
+                        started_ms,
                         finished_ms: None,
                         estimated_input_tokens: self.summarizer.input_tokens(&portion.request)?,
                         output_cap: portion.request.output_cap,
@@ -957,7 +996,13 @@ impl CompactionRunner {
                     let RunnerPhase::Attempt { deadline_ms, .. } = state.phase else {
                         unreachable!()
                     };
-                    let mut result = if let Some(completion) = prepared.reuse {
+                    let output_cap = portion.request.output_cap;
+                    let mut following = None;
+                    let mut finished_ms = None;
+                    let mut result = if let Some((result, _, end)) = ready {
+                        finished_ms = Some(end);
+                        Some(result)
+                    } else if let Some(completion) = prepared.reuse {
                         Some(Ok(completion))
                     } else {
                         let remaining = {
@@ -972,7 +1017,11 @@ impl CompactionRunner {
                         tokio::select! { biased;
                             _=tokio::time::sleep(Duration::from_millis(remaining.unwrap_or(pioneer_compaction::ATTEMPT_MILLIS))), if remaining.is_some()=>None,
                             _=self.clock.sleep_until(deadline_ms)=>None,
-                            result=self.summarizer.summarize(portion.request.clone())=>Some(result),
+                            (result,end,second)=self.dispatch(portion.request,other,started_ms)=>{
+                                following = second;
+                                finished_ms = Some(end);
+                                Some(result)
+                            },
                         }
                     };
                     // No validation/publication/retry can get ahead of the
@@ -1030,15 +1079,14 @@ impl CompactionRunner {
                         }
                         Some(Ok(completion)) => {
                             if let Some(observation) = &mut state.observation {
-                                observation.finished_ms = Some(self.clock.now_ms());
+                                observation.finished_ms =
+                                    finished_ms.or_else(|| Some(self.clock.now_ms()));
                                 observation.completion = Some(completion.kind);
                                 observation.input_tokens = completion.input_tokens;
                                 observation.output_tokens = completion.output_tokens;
                             }
-                            let summary = match validate_summary_classified(
-                                &completion,
-                                portion.request.output_cap,
-                            ) {
+                            let summary = match validate_summary_classified(&completion, output_cap)
+                            {
                                 Ok(text) => text,
                                 Err(reason) => {
                                     let mut next = Self::diagnose(
@@ -1086,6 +1134,7 @@ impl CompactionRunner {
                             };
                             state = self.persist(&state, next, Some(&checkpoint)).await?;
                             self.release_summary(Some(&checkpoint)).await;
+                            queued = following;
                         }
                     }
                 }
@@ -1354,7 +1403,9 @@ impl CompactionRunner {
         // Save only positions at complete unit boundaries, not a full request
         // clone each time a unit finishes. Truncate once if the next unit fails.
         let mut boundary: Option<(usize, SourceCursor, usize, bool)> = None;
-        let origin = first.thread_id.clone();
+        let mut child_boundary = None;
+        let mut origin = first.thread_id.clone();
+        let continuing = state.reduction.as_ref().is_some_and(|r| r.continuing);
         let base = if neutral { first.unit } else { 0 };
         let isolate_first = neutral && shared::isolate_first(&window);
         let mut pos = 0usize;
@@ -1368,17 +1419,30 @@ impl CompactionRunner {
             }
             let page = &window[pos..];
             let Some(entry) = page.first() else { break };
-            // Separate actor-local history at complete unit boundaries. A checkpoint
-            // can be preceded or followed by different material in each actor.
+            // Adjacent admitted executions can share one private request.
+            // Checkpoints and dependent continuations retain their boundaries.
             if neutral
                 && boundary.is_some()
                 && cursor.source == 0
                 && cursor.character == 0
-                && (entry.thread_id != origin
-                    || isolate_first
-                    || entry.source.scope.starts_with("checkpoint:"))
+                && (isolate_first
+                    || !shared::can_pack(
+                        &self.snapshot,
+                        &origin,
+                        page,
+                        window.len() as u64 == SOURCE_PAGE_ROWS,
+                        continuing,
+                    ))
             {
                 break;
+            }
+            if neutral && entry.thread_id != origin {
+                // If this execution cannot fit, keep its whole run independent
+                // instead of making it depend on a mixed partial summary.
+                if cursor.source == 0 && cursor.character == 0 {
+                    child_boundary = boundary;
+                }
+                origin.clone_from(&entry.thread_id);
             }
             let fragment = self
                 .active_payload_window(
@@ -1408,7 +1472,9 @@ impl CompactionRunner {
             let separator = u64::from(!request.input.compact_units.is_empty());
             let units = summary_component_units(&part)?.saturating_add(separator);
             if !self.portion_fits(state, sizing.with(units), request.output_cap) {
-                if let Some((parts, saved_cursor, covered, final_portion)) = boundary {
+                if let Some((parts, saved_cursor, covered, final_portion)) =
+                    child_boundary.or(boundary)
+                {
                     request.input.compact_units.truncate(parts);
                     completed.truncate(covered);
                     return Ok(Portion {

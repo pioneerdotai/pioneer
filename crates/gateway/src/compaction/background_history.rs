@@ -365,40 +365,6 @@ pub(crate) async fn prepare_completed_history_owned(
         }
         let mut retry = lease.overlapped_batch().then(|| messages.clone());
         loop {
-            let catalog = match current.transport {
-                Transport::Codex => "openai-codex".to_owned(),
-                Transport::Claude => "anthropic".to_owned(),
-                Transport::Acp => "acp".to_owned(),
-                Transport::OpenCode => current
-                    .model
-                    .split_once('/')
-                    .map(|(provider, _)| provider)
-                    .unwrap_or("opencode")
-                    .to_owned(),
-                Transport::Api => processor
-                    .provider_registry()
-                    .get_or_create_for_workspace(workspace, &current.instance)?
-                    .name()
-                    .to_owned(),
-            };
-            let catalog_model = if current.transport == Transport::OpenCode {
-                current
-                    .model
-                    .split_once('/')
-                    .map(|(_, model)| model)
-                    .unwrap_or(&current.model)
-            } else {
-                &current.model
-            };
-            let limits = if current.transport == Transport::Api {
-                processor
-                    .provider_registry()
-                    .get_or_create_for_workspace(workspace, &current.instance)?
-                    .model_limits(catalog_model)
-                    .await?
-            } else {
-                pioneer_provider::catalog::model_catalog()?.limits(&catalog, catalog_model)
-            };
             let saved = if current.transport == Transport::Api {
                 let mut record = store.get_turn_execution_security_snapshot(turn).await?;
                 if record.as_ref().is_some_and(|record| {
@@ -422,7 +388,7 @@ pub(crate) async fn prepare_completed_history_owned(
                         super::native_budget::capture(
                             provider.as_ref(),
                             &current.instance,
-                            catalog_model,
+                            &current.model,
                             None,
                         )
                         .await?
@@ -469,17 +435,13 @@ pub(crate) async fn prepare_completed_history_owned(
                 super::native_budget::effective(
                     provider.as_ref(),
                     &current.instance,
-                    catalog_model,
+                    &current.model,
                     saved_context,
                     current.context_window,
                 )
                 .await?
             } else {
-                ModelBudget::new(
-                    Some(limits.context_window),
-                    limits.max_input,
-                    limits.max_output,
-                )
+                super::native_budget::cli(processor, workspace, current).await?
             };
             // This estimates only the retained Pioneer history. It makes no claim
             // about hidden CLI instructions/tokens and never controls its context.
@@ -522,7 +484,10 @@ pub(crate) async fn prepare_completed_history_owned(
                 compiled_prompt: None,
             };
             let request = if current.transport == Transport::Api {
-                pioneer_provider::history::project_request_for_provider(&catalog, request)?
+                let provider = processor
+                    .provider_registry()
+                    .get_or_create_for_workspace(workspace, &current.instance)?;
+                pioneer_provider::history::project_request_for_provider(provider.name(), request)?
             } else {
                 ChatRequest {
                     tool_declarations: None,
@@ -661,7 +626,7 @@ pub(crate) async fn prepare_completed_history_owned(
                 workspace,
                 thread,
                 selection,
-                current.transport == Transport::Api,
+                (current.transport != Transport::Api).then_some((current, &budget)),
                 saved_summary
                     .as_ref()
                     .map(|saved| &saved.budget)

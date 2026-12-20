@@ -25,59 +25,44 @@ pub(super) async fn make_summarizer(
     workspace: &str,
     thread: &str,
     selection: ModelSelection,
-    native_context: bool,
+    cli_working: Option<(&ModelSelection, &ModelBudget)>,
     saved: Option<&pioneer_protocol::NativeContextBudget>,
 ) -> Result<Arc<dyn Summarizer>> {
     if selection.transport == Transport::Api {
         let provider = providers.get_or_create_for_workspace(workspace, &selection.instance)?;
         let provider = crate::usage_journal::observe(provider, store, workspace, "summary", thread);
-        let budget = if native_context {
-            if saved.is_none() {
-                super::native_budget::validate_manual_authority(
+        let saved = saved.filter(|_| cli_working.is_none());
+        if saved.is_none() {
+            super::native_budget::validate_manual_authority(
+                provider.as_ref(),
+                &selection.model,
+                selection.context_window,
+                selection.context_authority.as_deref(),
+            )?;
+        }
+        let budget = super::native_budget::effective(
+            provider.as_ref(),
+            &selection.instance,
+            &selection.model,
+            saved,
+            selection.context_window,
+        )
+        .await?;
+        // effective() already validates any persisted service plan. CLI-owned
+        // requests retain their standard service mode and selection identity.
+        let plan = if cli_working.is_some() {
+            None
+        } else if let Some(plan) = saved.and_then(|budget| budget.service_mode.clone()) {
+            Some(plan)
+        } else {
+            Some(
+                pioneer_provider::catalog::service::capture_plan(
                     provider.as_ref(),
                     &selection.model,
-                    selection.context_window,
-                    selection.context_authority.as_deref(),
-                )?;
-            }
-            super::native_budget::effective(
-                provider.as_ref(),
-                &selection.instance,
-                &selection.model,
-                saved,
-                selection.context_window,
+                    None,
+                )
+                .await?,
             )
-            .await?
-        } else {
-            let limits = provider.model_limits(&selection.model).await?;
-            ModelBudget::new(
-                Some(limits.context_window),
-                limits.max_input,
-                limits.max_output,
-            )
-        };
-        let plan = if native_context {
-            match saved.and_then(|budget| budget.service_mode.clone()) {
-                Some(plan) => {
-                    pioneer_provider::catalog::service::validate_plan(
-                        provider.as_ref(),
-                        &selection.model,
-                        &plan,
-                    )
-                    .await?;
-                    Some(plan)
-                }
-                None => Some(
-                    pioneer_provider::catalog::service::capture_plan(
-                        provider.as_ref(),
-                        &selection.model,
-                        None, // missing admitted summary plan is legacy Standard, not current settings
-                    )
-                    .await?,
-                ),
-            }
-        } else {
-            None
         };
         return Ok(Arc::new(
             NativeSummarizer::new(provider, selection, budget)?.with_service_mode(plan),
@@ -96,7 +81,18 @@ pub(super) async fn make_summarizer(
         .await?;
     let opencode_data_home = (selection.transport == Transport::OpenCode)
         .then(|| processor.opencode_managed_data_home(&instance));
+    let budget = match cli_working {
+        Some((current, budget))
+            if current.transport == selection.transport
+                && current.instance == selection.instance
+                && current.model == selection.model =>
+        {
+            budget.clone()
+        }
+        _ => super::native_budget::cli(processor, workspace, &selection).await?,
+    };
     make_cli_summarizer(
+        budget,
         instance,
         selection,
         crate::cli_runtime::config::proxy_env(proxy.as_deref()),
@@ -106,6 +102,7 @@ pub(super) async fn make_summarizer(
 }
 
 fn make_cli_summarizer(
+    budget: ModelBudget,
     instance: pioneer_config::EffectiveGatewayCliAgentRuntimeInstanceConfig,
     selection: ModelSelection,
     environment: pioneer_cli_agent_runtime::process::SensitiveEnvironment,
@@ -131,59 +128,49 @@ fn make_cli_summarizer(
         "selected CLI service instance changed kind"
     );
     let home = crate::cli_runtime::config::service_home(&instance)?;
-    let (service, catalog) = match kind {
-        Transport::Codex => (
-            CliService::Codex(CodexService::new(CodexServiceConfig {
-                executable: instance.binary_path,
-                home_path: home,
-                environment,
+    // Each adapter owns its own process and cleanup handle. Constructing it
+    // starts no process and performs no additional discovery.
+    let adapter = || -> Result<CliService> {
+        Ok(match kind {
+            Transport::Codex => CliService::Codex(CodexService::new(CodexServiceConfig {
+                executable: instance.binary_path.clone(),
+                home_path: home.clone(),
+                environment: environment.clone(),
             })),
-            "openai-codex",
-        ),
-        Transport::Claude => (
-            CliService::Claude(ClaudeService::new(ClaudeServiceConfig {
-                executable: instance.binary_path,
-                config_dir: home,
-                environment,
+            Transport::Claude => CliService::Claude(ClaudeService::new(ClaudeServiceConfig {
+                executable: instance.binary_path.clone(),
+                config_dir: home.clone(),
+                environment: environment.clone(),
             })),
-            "anthropic",
-        ),
-        Transport::OpenCode => (
-            CliService::OpenCode(
+            Transport::OpenCode => CliService::OpenCode(
                 crate::cli_runtime::opencode_session::OpenCodeSummaryService::new(
-                    instance,
-                    environment,
-                    opencode_data_home.ok_or_else(|| {
+                    instance.clone(),
+                    environment.clone(),
+                    opencode_data_home.clone().ok_or_else(|| {
                         anyhow::anyhow!("OpenCode V2 summary data home is unavailable")
                     })?,
                 ),
             ),
-            "opencode",
-        ),
-        Transport::Acp => (
-            CliService::Acp(AcpSummaryService::new(instance, environment)),
-            "acp",
-        ),
-        Transport::Api => unreachable!(),
+            Transport::Acp => CliService::Acp(AcpSummaryService::new(
+                instance.clone(),
+                environment.clone(),
+            )),
+            Transport::Api => unreachable!(),
+        })
     };
-    let (catalog, catalog_model) = if kind == Transport::OpenCode {
-        selection
-            .model
-            .split_once('/')
-            .unwrap_or((catalog, &selection.model))
-    } else {
-        (catalog, selection.model.as_str())
-    };
-    let limits = pioneer_provider::catalog::model_catalog()?.limits(catalog, catalog_model);
+    let secondary = Box::new(CliSummarizer {
+        secondary: None,
+        usage_scope: usage_scope.clone(),
+        selection: selection.clone(),
+        service: adapter()?,
+        budget: budget.clone(),
+    });
     Ok(Arc::new(CliSummarizer {
+        secondary: Some(secondary),
         usage_scope,
         selection,
-        service,
-        budget: ModelBudget::new(
-            Some(limits.context_window),
-            limits.max_input,
-            limits.max_output,
-        ),
+        service: adapter()?,
+        budget,
     }))
 }
 
@@ -194,6 +181,7 @@ enum CliService {
     OpenCode(crate::cli_runtime::opencode_session::OpenCodeSummaryService),
 }
 struct CliSummarizer {
+    secondary: Option<Box<CliSummarizer>>,
     usage_scope: Option<(pioneer_crud::CrudStore, String, String)>,
     selection: ModelSelection,
     budget: ModelBudget,
@@ -434,6 +422,11 @@ fn failure(error: anyhow::Error) -> SummaryFailure {
 }
 #[async_trait]
 impl Summarizer for CliSummarizer {
+    fn independent(&self) -> Option<&dyn Summarizer> {
+        self.secondary
+            .as_deref()
+            .map(|lane| lane as &dyn Summarizer)
+    }
     fn model_budget(&self) -> ModelBudget {
         self.budget.clone()
     }
@@ -580,13 +573,19 @@ impl Summarizer for CliSummarizer {
         completion
     }
     async fn cleanup(&self) -> Result<(), SummaryFailure> {
-        match &self.service {
+        let primary = match &self.service {
             CliService::Codex(service) => service.cleanup().await,
             CliService::Claude(service) => service.cleanup().await,
             CliService::OpenCode(service) => service.cleanup().await,
             CliService::Acp(service) => service.cleanup().await,
         }
-        .map_err(failure)
+        .map_err(failure);
+        if let Some(other) = &self.secondary {
+            let secondary = other.cleanup().await;
+            primary.and(secondary)
+        } else {
+            primary
+        }
     }
 }
 
@@ -1083,6 +1082,7 @@ mod tests {
             effort: None,
         };
         let summarizer = CliSummarizer {
+            secondary: None,
             usage_scope: None,
             selection: selection.clone(),
             budget: ModelBudget::new(Some(128_000), None, None),
@@ -1185,6 +1185,7 @@ print(json.dumps([{'type':'system','subtype':'init','model':'claude-sonnet-4-6'}
             effort: Some("high".into()),
         };
         let summarizer = make_cli_summarizer(
+            ModelBudget::new(None, None, None),
             instance.clone(),
             selection.clone(),
             SensitiveEnvironment::new(),
@@ -1225,7 +1226,15 @@ print(json.dumps([{'type':'system','subtype':'init','model':'claude-sonnet-4-6'}
         let mut wrong = selection;
         wrong.transport = Transport::Codex;
         assert!(
-            make_cli_summarizer(instance, wrong, SensitiveEnvironment::new(), None, None).is_err()
+            make_cli_summarizer(
+                ModelBudget::new(None, None, None),
+                instance,
+                wrong,
+                SensitiveEnvironment::new(),
+                None,
+                None
+            )
+            .is_err()
         );
     }
 }

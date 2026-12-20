@@ -1,8 +1,125 @@
-//! One Native/API budget resolver. CLI callers retain their technical budgets.
+//! Effective context limits for working models and independent summary services.
 use anyhow::{Result, ensure};
 use pioneer_compaction::ModelBudget;
 use pioneer_protocol::NativeContextBudget;
 use pioneer_provider::Provider;
+
+/// CLI and ACP never inherit the working API model's window or manual choice.
+/// Use the selected runtime's existing metadata, without launching discovery.
+pub(crate) async fn cli(
+    processor: &crate::message::MessageProcessor,
+    workspace: &str,
+    selection: &pioneer_compaction::ModelSelection,
+) -> Result<ModelBudget> {
+    use pioneer_compaction::Transport;
+    use pioneer_provider::catalog::OriginKind;
+    let catalog = pioneer_provider::catalog::model_catalog()?;
+    let id = selection.model.as_str();
+    let (provider, model) = match selection.transport {
+        Transport::Codex => ("openai-codex", id),
+        Transport::Claude => ("anthropic", id),
+        Transport::OpenCode => id.split_once('/').unwrap_or(("opencode", id)),
+        Transport::Acp => catalog
+            .model("acp", id)
+            .or_else(|| catalog.external_model(id))
+            .map(|m| (m.provider.as_str(), m.id.as_str()))
+            .unwrap_or(("acp", id)),
+        Transport::Api => anyhow::bail!("API compaction requires a provider budget"),
+    };
+    let limits = catalog.limits(provider, model);
+    let (input, output) = processor
+        .cached_cli_model_limits(workspace, &selection.instance, id)
+        .await
+        .unwrap_or_default();
+    let mut window = limits.context_window;
+    if limits.context_origin == OriginKind::Fallback {
+        if selection.transport == Transport::Codex {
+            if let Some(home) = processor
+                .load_cli_runtime_instances()
+                .ok()
+                .and_then(|instances| {
+                    instances
+                        .iter()
+                        .find(|instance| instance.enabled && instance.id == selection.instance)
+                        .and_then(|instance| {
+                            crate::cli_runtime::config::selected_cli_profile_path(instance).ok()
+                        })
+                })
+            {
+                let slug = id.to_owned();
+                window = tokio::task::spawn_blocking(move || codex_window(&home, &slug))
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(window);
+            }
+        } else if let Some(input) = input.filter(|n| *n > 0) {
+            // A runtime input limit is a conservative total when no window is known.
+            window = input;
+        }
+    }
+    if let Some(tiers) = catalog.context_tiers(provider, model) {
+        window = tiers.resolve(window, None).map_err(anyhow::Error::msg)?;
+    }
+    let narrow = |a: Option<u64>, b: Option<u64>| a.into_iter().chain(b).filter(|n| *n > 0).min();
+    Ok(ModelBudget::new(
+        Some(window),
+        narrow(limits.max_input, input),
+        narrow(limits.max_output, output),
+    ))
+}
+
+// Codex may advertise a larger *optional* maximum. A service process starts
+// with its default window, including the model's own usable percentage.
+fn codex_window(home: &std::path::Path, slug: &str) -> Option<u64> {
+    use std::io::Read;
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+    let path = home.join("models_cache.json");
+    let metadata = path.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    codex_default_window(&bytes, slug)
+}
+
+fn codex_default_window(bytes: &[u8], slug: &str) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct Models {
+        models: Vec<Model>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Model {
+        slug: String,
+        context_window: Option<u64>,
+        effective_context_window_percent: Option<u64>,
+    }
+    let models: Models = serde_json::from_slice(bytes).ok()?;
+    let mut exact = models.models.iter().filter(|m| m.slug == slug);
+    let model = exact.next()?;
+    let percent = model.effective_context_window_percent.unwrap_or(100);
+    if exact.next().is_some() || !(1..=100).contains(&percent) {
+        return None;
+    }
+    let window = model.context_window?.checked_mul(percent)? / 100;
+    (window > 0).then_some(window)
+}
+
+#[test]
+fn codex_service_uses_only_the_selected_default_window() {
+    let cache = br#"{"models":[{"slug":"luna","context_window":272000,"max_context_window":872000,"effective_context_window_percent":95}]}"#;
+    assert_eq!(codex_default_window(cache, "luna"), Some(258400));
+    assert_eq!(codex_default_window(cache, "other"), None);
+    assert_eq!(codex_default_window(b"{}", "luna"), None);
+}
 
 /// Picker consent is scoped to the registry's endpoint/credential authority and model.
 pub(crate) fn validate_manual_authority(
@@ -138,12 +255,13 @@ pub(crate) async fn effective(
     saved: Option<&NativeContextBudget>,
     manual: Option<u64>,
 ) -> Result<ModelBudget> {
-    let owned;
-    let saved = if let Some(saved) = saved {
-        saved
-    } else {
-        owned = capture(provider, instance, model, manual).await?;
-        &owned
+    let Some(saved) = saved else {
+        let captured = capture(provider, instance, model, manual).await?;
+        return Ok(ModelBudget::new(
+            Some(captured.context_window),
+            captured.max_input,
+            captured.max_output,
+        ));
     };
     ensure!(
         saved.instance == instance

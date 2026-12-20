@@ -29,7 +29,6 @@ pub(super) fn cuts(
     let mut offset = 0;
     let mut start = 0;
     let mut tokens = 0_u64;
-    let mut runs = 0;
     let mut has_work = false;
     let mut cuts = Vec::new();
     for group in selected.chunk_by(|a, b| a.unit == b.unit) {
@@ -44,27 +43,22 @@ pub(super) fn cuts(
             group_tokens = group_tokens.saturating_add(layout.units[unit].tokens);
             units = rest;
         }
-        // The shared reducer joins at most three summaries at a time. Leave
-        // room for the previous head and up to two independent source runs.
-        let new_run =
-            offset == start || !super::super::shared::same_run(&selected[offset - 1], first);
+        // A change of child does not require publishing another head. Keep
+        // the existing work and token limits; the runner verifies exact frames.
         if has_work
             && locked_through
                 .is_none_or(|locked| layout.message_indexes[first.unit as usize][0] > locked)
             && basis_offset.is_none_or(|basis| offset > basis)
             && (next - start > SOURCE_PAGE_ROWS as usize
-                || tokens.saturating_add(group_tokens) > input_capacity
-                || (plan.mode == CompactionMode::Normal && new_run && runs >= 2))
+                || tokens.saturating_add(group_tokens) > input_capacity)
         {
             cuts.push(offset);
             start = offset;
             tokens = 0;
-            runs = 0;
             has_work = false;
         }
         // An oversized round stays intact. The runner streams its fragments
         // and validates the whole result before the next possible publication.
-        runs += usize::from(offset == start || new_run);
         tokens = tokens.saturating_add(group_tokens);
         has_work |= group.iter().any(|e| !is_basis(e));
         offset = next;
@@ -268,15 +262,16 @@ mod tests {
     }
 
     #[test]
-    fn independent_actors_do_not_delay_publication_until_the_entire_fanout_is_reduced() {
+    fn small_children_share_a_publication_until_the_budget_is_full() {
         let (messages, layout, plan) = fixture((0..6).map(|i| vec![i]).collect(), &[1; 6]);
         let mut manifest = history_manifest(&messages, &layout, &plan).unwrap();
         for entry in &mut manifest {
             entry.thread_id = format!("actor-{}", entry.ordinal);
         }
+        assert!(cuts(&messages, &layout, &plan, &manifest, Some("0"), 100).is_empty());
         assert_eq!(
-            cuts(&messages, &layout, &plan, &manifest, Some("0"), 100),
-            [2, 4]
+            cuts(&messages, &layout, &plan, &manifest, Some("0"), 3),
+            [3]
         );
     }
 }
