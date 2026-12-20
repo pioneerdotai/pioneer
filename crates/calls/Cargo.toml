@@ -9,6 +9,7 @@ authors.workspace = true
 anyhow.workspace = true
 jsonwebtoken.workspace = true
 pioneer-protocol.workspace = true
+pioneer-runtime-layout.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

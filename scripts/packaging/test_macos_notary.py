@@ -87,23 +87,34 @@ class MacosNotaryTests(unittest.TestCase):
         identity = "Developer ID Application: Fixture"
         expected_code = {
             "pioneer", "libonnxruntime.dylib", "runtime/postgres/lib/vector.so",
-            "runtime/livekit/livekit-server",
+            "runtime/livekit/livekit-server", "runtime/kividb/kividb",
             *(f"runtime/postgres/bin/{name}" for name in ("postgres", "initdb", "pg_ctl", "psql")),
         }
         extension = "runtime/postgres/share/extension/vector.control"
-        livekit_license = "runtime/livekit/LICENSE"
+        metadata = {extension, "runtime/livekit/LICENSE", "runtime/kividb/LICENSE",
+                    "runtime/kividb/NOTICE", "runtime/kividb/kividb-source.tar.gz"}
         signature = b"fixture Developer ID signature"
         transport = NotaryTransport()
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             args = SimpleNamespace(target="x86_64-apple-darwin", inputs=root/"inputs",
-                                   postgres=root/"inputs/runtime/postgres", livekit=root/"inputs/runtime/livekit",
+                                   postgres=root/"inputs/runtime/postgres",
+                                   kividb=root/"inputs/runtime/kividb",
+                                   livekit=root/"inputs/runtime/livekit",
                                    notary_log_dir=root/"notary")
-            for entry in expected_code | {extension, livekit_license}:
+            for entry in expected_code | metadata:
                 path = args.inputs / entry
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"\xcf\xfa\xed\xfe" if entry in expected_code else b"extension")
+            services = root / "services"
+            # Simulate artifact transfer losing executable bits before common staging.
+            for entry in expected_code:
+                (args.inputs / entry).chmod(0o644)
+            with (patch.dict(GATEWAY["POSTGRES"], validate=lambda *_: None),
+                  patch.dict(GATEWAY["KIVIDB"], validate=lambda *_: None),
+                  patch.dict(GATEWAY["LIVEKIT"], validate=lambda *_: None)):
+                GATEWAY["stage_services"](args, services)
             binary = args.inputs / "pioneer"
             binary.chmod(0o755)
             submitted = []
@@ -122,12 +133,14 @@ class MacosNotaryTests(unittest.TestCase):
                 if arguments[1:3] == ["notarytool", "submit"]:
                     archive = Path(arguments[3])
                     with zipfile.ZipFile(archive) as payload:
-                        self.assertEqual(set(payload.namelist()), expected_code | {extension, livekit_license})
+                        self.assertEqual(set(payload.namelist()), expected_code | metadata)
                         for entry in expected_code:
                             self.assertTrue(payload.read(entry).endswith(signature), entry)
                         self.assertEqual(payload.read(extension), b"extension")
-                        mode = payload.getinfo("runtime/postgres/bin/postgres").external_attr >> 16
-                        self.assertEqual(mode & 0o777, 0o755)
+                        for name in ("runtime/postgres/bin/postgres", "runtime/kividb/kividb",
+                                     "runtime/livekit/livekit-server"):
+                            mode = payload.getinfo(name).external_attr >> 16
+                            self.assertEqual(mode & 0o777, 0o755)
                     submitted.append(hashlib.sha256(archive.read_bytes()).hexdigest())
                 return transport.run(arguments, **options)
 
@@ -137,15 +150,15 @@ class MacosNotaryTests(unittest.TestCase):
                 archive = root / "published.zip"
                 transport.report_status = "Rejected"
                 with self.assertRaisesRegex(ValueError, "Notarization Rejected"):
-                    GATEWAY["package_macos_default"](args, binary, archive)
+                    GATEWAY["package_macos_default"](args, binary, archive, services)
                 self.assertFalse(archive.exists())
 
                 # A separate accepted release publishes the submitted bytes.
                 args.notary_log_dir = root / "accepted"
                 transport.report_status = "Accepted"
-                receipt = GATEWAY["package_macos_default"](args, binary, archive)
+                receipt = GATEWAY["package_macos_default"](args, binary, archive, services)
                 resumed = root / "resumed.zip"
-                self.assertEqual(GATEWAY["package_macos_default"](args, binary, resumed), receipt)
+                self.assertEqual(GATEWAY["package_macos_default"](args, binary, resumed, services), receipt)
                 self.assertEqual(resumed.read_bytes(), archive.read_bytes())
 
             self.assertEqual(receipt, dict(id=SUBMISSION_ID, status="Accepted", sha256=submitted[-1]))

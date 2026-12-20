@@ -82,22 +82,7 @@ struct Participant {
 
 impl LiveKit {
     pub fn bundled_executable(gateway: &Path) -> Result<PathBuf> {
-        let parent = gateway
-            .parent()
-            .context("Gateway executable has no directory")?;
-        let runtime = if cfg!(target_os = "macos")
-            && gateway.ends_with("Pioneer Gateway.app/Contents/MacOS/pioneer")
-        {
-            gateway
-                .ancestors()
-                .nth(4)
-                .context("invalid Gateway bundle path")?
-                .to_path_buf()
-        } else if parent.join("runtime").exists() {
-            parent.join("runtime")
-        } else {
-            parent.join("cua")
-        };
+        let runtime = pioneer_runtime_layout::companion_dir(gateway)?;
         let program = if cfg!(windows) {
             "livekit-server.exe"
         } else {

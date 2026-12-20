@@ -1,0 +1,37 @@
+name: Prepare bundled KiviDB
+description: Build the pinned standalone KiviDB server with Lua for Gateway.
+inputs:
+  target:
+    required: true
+    description: Rust target of the Gateway release.
+  out:
+    required: true
+    description: Directory to receive the KiviDB runtime.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.x'
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        toolchain: "1.100.1"
+        targets: ${{ inputs.target == 'aarch64-pc-windows-msvc' && 'x86_64-pc-windows-msvc' || inputs.target }}
+    - uses: ilammy/msvc-dev-cmd@v1
+      if: runner.os == 'Windows'
+      with:
+        arch: x64
+    - name: Build KiviDB on Windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        KIVIDB_TARGET: ${{ inputs.target }}
+        KIVIDB_OUTPUT: ${{ inputs.out }}
+      run: python scripts/packaging/kividb-runtime.py --target $env:KIVIDB_TARGET --out $env:KIVIDB_OUTPUT
+    - name: Build KiviDB on Unix
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        KIVIDB_TARGET: ${{ inputs.target }}
+        KIVIDB_OUTPUT: ${{ inputs.out }}
+      run: python scripts/packaging/kividb-runtime.py --target "$KIVIDB_TARGET" --out "$KIVIDB_OUTPUT"

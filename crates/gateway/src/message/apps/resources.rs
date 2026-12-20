@@ -22,7 +22,6 @@ use tokio::{fs, io::AsyncWriteExt, sync::Mutex};
 pub(crate) struct Manager {
     pg: Option<AppDatabases>,
     home: PathBuf,
-    bin: PathBuf,
     state: Mutex<State>,
 }
 #[derive(Default)]
@@ -88,10 +87,6 @@ impl super::super::MessageProcessor {
         if let Some(pg) = &pg {
             pg.recover().await?;
         }
-        let bin = match postgres {
-            Some(p) => p.companion_bin(),
-            None => pioneer_postgres::app_companion_bin().unwrap_or_default(),
-        };
         // Retire stale ACLs even if no KiviDB consumer starts on this boot.
         if Kivi::retire(&home.join("kividb")).await.is_err() {
             // The first KiviDB request retries recovery before it can start a
@@ -100,7 +95,6 @@ impl super::super::MessageProcessor {
         }
         self.app_resources = Arc::new(Manager {
             pg,
-            bin,
             home,
             ..Default::default()
         });
@@ -141,7 +135,7 @@ impl Manager {
     }
     async fn server<'a>(&self, state: &'a mut State) -> Result<&'a Kivi> {
         ensure!(
-            !state.closed && !self.bin.as_os_str().is_empty(),
+            !state.closed && !self.home.as_os_str().is_empty(),
             "apps.kividb_unavailable"
         );
         if let Some(server) = state.kivi.as_mut()
@@ -150,7 +144,8 @@ impl Manager {
             state.kivi = None;
         }
         if state.kivi.is_none() {
-            state.kivi = Some(Kivi::start(&self.bin, &self.home.join("kividb")).await?);
+            state.kivi =
+                Some(Kivi::start(&std::env::current_exe()?, &self.home.join("kividb")).await?);
         }
         Ok(state.kivi.as_ref().expect("started"))
     }

@@ -20,7 +20,7 @@ PLATFORMS = {
     "aarch64-pc-windows-msvc": ("windows", "arm64"),
     "x86_64-pc-windows-msvc": ("windows", "amd64"),
 }
-NATIVE = runpy.run_path(str(Path(__file__).with_name("cua-driver.py")))
+NATIVE = runpy.run_path(str(Path(__file__).with_name("runtime-build.py")))
 
 
 def executable(target):

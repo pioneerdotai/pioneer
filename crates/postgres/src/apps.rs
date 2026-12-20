@@ -20,10 +20,6 @@ impl BundledPostgres {
             reserve: gateway_pool_size.max(4).saturating_mul(2).saturating_add(6),
         }
     }
-
-    pub fn companion_bin(&self) -> PathBuf {
-        self.runtime.root.join("bin")
-    }
 }
 
 fn validate(id: &str) -> Result<()> {
@@ -372,15 +368,13 @@ mod bundled_tests {
     // An isolated temporary postmaster is essential here. Cluster-level SET
     // ROLE / REVOKE / DROP DATABASE must never target a developer's server.
     #[tokio::test]
-    #[ignore = "requires PIONEER_TEST_SERVICE_BIN pointing at the packaged service bin directory"]
+    #[ignore = "requires PIONEER_TEST_POSTGRES_RUNTIME pointing at the PostgreSQL runtime directory"]
     async fn bundled_app_roles_rotation_and_rollback() -> Result<()> {
         let home = tempfile::tempdir()?;
         let root = PathBuf::from(
-            std::env::var_os("PIONEER_TEST_SERVICE_BIN").context("missing service binaries")?,
-        )
-        .parent()
-        .context("missing runtime directory")?
-        .to_owned();
+            std::env::var_os("PIONEER_TEST_POSTGRES_RUNTIME")
+                .context("missing PostgreSQL runtime")?,
+        );
         let runtime = Runtime { root };
         let cluster = Cluster::open(home.path(), &runtime, true).await?;
         let server = BundledPostgres::launch(runtime, cluster).await?;

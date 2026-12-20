@@ -242,12 +242,18 @@ class CuaPayloadTests(unittest.TestCase):
                 root = Path(directory)
                 binary, prepared, upstream = ready_inputs(root, target)
                 archive = root / "full.zip"
+                services = root / "services"
+                service = "kividb/kividb" + (".exe" if "windows" in target else "")
+                (services / "kividb").mkdir(parents=True)
+                (services / service).write_bytes(b"service fixture")
+                (services / service).chmod(0o755)
                 with patch.dict(os.environ, PATH=""):
-                    CUA["package"](target, binary, prepared, archive)
+                    CUA["package"](target, binary, prepared, archive, services=services)
                     CUA["validate_archive"](target, archive)
                 with zipfile.ZipFile(archive) as container:
                     members = {name: container.read(name) for name in container.namelist()}
                 self.assertEqual(members[binary.name], binary.read_bytes())
+                self.assertEqual(members["runtime/" + service], b"service fixture")
                 for name, data in upstream.items():
                     self.assertEqual(members["runtime/cua/" + name], data)
                 for defect in ("version", "target", "architecture", "checksum", "companion"):

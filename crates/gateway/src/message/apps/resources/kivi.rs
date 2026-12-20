@@ -59,7 +59,14 @@ impl Kivi {
         fs::remove_file(owner).await?;
         Ok(())
     }
-    pub async fn start(bin: &Path, root: &Path) -> Result<Self> {
+    pub async fn start(gateway: &Path, root: &Path) -> Result<Self> {
+        let runtime = pioneer_runtime_layout::companion_dir(gateway)?.join("kividb");
+        Self::launch(&runtime, root).await
+    }
+
+    async fn launch(runtime: &Path, root: &Path) -> Result<Self> {
+        let program = runtime.join(format!("kividb{}", std::env::consts::EXE_SUFFIX));
+        ensure!(program.is_file(), "apps.kividb_unavailable");
         fs::create_dir_all(root).await?;
         #[cfg(unix)]
         {
@@ -79,7 +86,7 @@ impl Kivi {
             format!("user default on #{digest} ~* &* +@all\n"),
         )
         .await?;
-        let mut cmd = Command::new(bin.join(format!("kividb{}", std::env::consts::EXE_SUFFIX)));
+        let mut cmd = Command::new(program);
         cmd.current_dir(root)
             .env_clear()
             .args([
@@ -351,12 +358,12 @@ impl Drop for Kivi {
 mod tests {
     use super::*;
     #[tokio::test]
-    #[ignore = "requires PIONEER_TEST_SERVICE_BIN pointing at the packaged service bin directory"]
+    #[ignore = "requires PIONEER_TEST_KIVIDB_RUNTIME pointing at the KiviDB runtime directory"]
     async fn two_installations_survive_queue_rollback_and_revoke() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let bin =
-            std::env::var_os("PIONEER_TEST_SERVICE_BIN").context("missing service binaries")?;
-        let server = Kivi::start(Path::new(&bin), root.path()).await?;
+        let runtime =
+            std::env::var_os("PIONEER_TEST_KIVIDB_RUNTIME").context("missing KiviDB runtime")?;
+        let server = Kivi::launch(Path::new(&runtime), root.path()).await?;
         let a = "pa_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let b = "pa_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let pass = secret();

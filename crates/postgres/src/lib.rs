@@ -41,39 +41,13 @@ pub fn data_directory(home: &Path) -> PathBuf {
     home.join("postgres/data")
 }
 
-/// Locate the signed service payload even when the Gateway database is external.
-pub fn app_companion_bin() -> Result<PathBuf> {
-    Ok(Runtime::locate(&std::env::current_exe()?)?.root.join("bin"))
-}
-
 struct Runtime {
     root: PathBuf,
 }
 
 impl Runtime {
     fn locate(executable: &Path) -> Result<Self> {
-        let parent = executable
-            .parent()
-            .context("Gateway executable has no directory")?;
-        let companions = if cfg!(target_os = "macos")
-            && executable.ends_with("Pioneer Gateway.app/Contents/MacOS/pioneer")
-        {
-            // Both the signed Desktop archive and the standalone installer
-            // lay out macOS CU with the same companion directory.
-            executable
-                .ancestors()
-                .nth(4)
-                .context("invalid Gateway bundle path")?
-                .to_path_buf()
-        } else {
-            let runtime = parent.join("runtime");
-            if runtime.exists() {
-                runtime
-            } else {
-                parent.join("cua")
-            }
-        };
-        let root = companions.join("postgres");
+        let root = pioneer_runtime_layout::companion_dir(executable)?.join("postgres");
         for program in ["postgres", "initdb", "pg_ctl"] {
             ensure!(
                 program_path(&root, program).is_file(),

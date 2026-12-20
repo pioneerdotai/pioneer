@@ -2,15 +2,12 @@
 """Build a relocatable PostgreSQL and pgvector release input from pinned sources."""
 
 import argparse
-import hashlib
 import os
 from pathlib import Path
 import runpy
 import shutil
 import subprocess
-import tarfile
 import tempfile
-import urllib.request
 
 PG_VERSION = "19.0"
 VECTOR_VERSION = "0.8.7"
@@ -24,53 +21,13 @@ SOURCES = {
         "cac0b10c360f05b2d521200105ba3697e773d4cd3731f5a915a7e37ebe0bea85",
     ),
 }
-PG_PROGRAMS = ("postgres", "initdb", "pg_ctl", "psql")
-PROGRAMS = (*PG_PROGRAMS, "kividb")
-KIVI_VERSION = "1.2.2"
-KIVI_HASH = "ec4510eb6e35d0da19bec099100cdba40e77ac761e544dfe43d31d2cf1c6a35f"
-SOURCES[f"kividb-{KIVI_VERSION}"] = (
-    f"https://static.crates.io/crates/kividb/kividb-{KIVI_VERSION}.crate", KIVI_HASH
-)
-
-
-def install_kivi(work, destination, target, env, jobs):
-    # Package an independent AGPL executable, notices and its matching source
-    # archive. No KiviDB code is linked into Pioneer.
-    name = f"kividb-{KIVI_VERSION}"
-    src = source(work, name)
-    native = postgres_binary_target(target)
-    run("cargo", "build", "--release", "--locked", "--bin", "kividb",
-        "--features", "lua", "--target", native, "-j", str(jobs),
-        cwd=src, env={**env, "CARGO_TARGET_DIR": str(work / "kivi-target")})
-    binary = "kividb.exe" if "windows" in target else "kividb"
-    shutil.copyfile(work / "kivi-target" / native / "release" / binary,
-                    destination / "bin" / binary)
-    (destination / "bin" / binary).chmod(0o755)
-    for notice in ("LICENSE", "NOTICE"):
-        shutil.copyfile(src / notice, destination / f"{notice}.kividb")
-    with tarfile.open(destination / "kividb-source.tar.gz", "w:gz") as archive:
-        archive.add(src, arcname=name)
-
-
-def postgres_binary_target(target):
-    # Windows 11 ARM64 runs the bundled x64 server as a separate emulated process.
-    if target == "aarch64-pc-windows-msvc":
-        return "x86_64-pc-windows-msvc"
-    return target
+PROGRAMS = ("postgres", "initdb", "pg_ctl", "psql")
+EXTENSIONS = ("pg_trgm", "unaccent", "ltree", "hstore", "citext")
+BUILD = runpy.run_path(str(Path(__file__).with_name("runtime-build.py")))
 
 
 def source(work, name):
-    url, expected = SOURCES[name]
-    archive = work / f"{name}.tar"
-    with urllib.request.urlopen(url, timeout=60) as response, archive.open("wb") as output:
-        shutil.copyfileobj(response, output)
-    with archive.open("rb") as handle:
-        if hashlib.file_digest(handle, "sha256").hexdigest() != expected:
-            raise ValueError(f"Source checksum mismatch for {name}")
-    with tarfile.open(archive) as tar:
-        tar.extractall(work, filter="data")
-    archive.unlink()
-    return work / name
+    return BUILD["source"](work, name, *SOURCES[name])
 
 
 def run(*args, cwd, env):
@@ -136,7 +93,7 @@ def copy_runtime(pg, vector, prefix, destination, target):
     suffix = ".exe" if windows else ""
     (destination / "bin").mkdir(parents=True)
     (destination / "lib").mkdir()
-    for program in PG_PROGRAMS:
+    for program in PROGRAMS:
         name = program + suffix
         shutil.copyfile(prefix / "bin" / name, destination / "bin" / name)
     if windows:
@@ -156,30 +113,57 @@ def copy_runtime(pg, vector, prefix, destination, target):
         path.chmod(0o755)
 
 
-def validate(target, root):
+def executables(target):
     suffix = ".exe" if "windows" in target else ""
-    module = "vector.dll" if suffix else "vector.so"
-    if "apple-darwin" in target and (root / "lib/vector.dylib").is_file():
-        module = "vector.dylib"
-    architecture = runpy.run_path(str(Path(__file__).with_name("cua-driver.py")))["architecture"]
-    required = [
-        root / "lib" / module,
-        root / "share/extension/vector.control",
-        root / f"share/extension/vector--{VECTOR_VERSION}.sql",
-        root / "share/postgres.bki",
-        root / "LICENSE.postgresql",
-        root / "LICENSE.pgvector",
-        root / "LICENSE.kividb",
-        root / "NOTICE.kividb",
-        root / "kividb-source.tar.gz",
-        *(root / f"share/extension/{ext}.control" for ext in
-          ("pg_trgm", "unaccent", "ltree", "hstore", "citext")),
+    return [Path("bin") / (name + suffix) for name in PROGRAMS]
+
+
+def required_files(target):
+    return [
+        *executables(target),
+        Path("share/extension/vector.control"),
+        Path(f"share/extension/vector--{VECTOR_VERSION}.sql"),
+        Path("share/postgres.bki"),
+        Path("LICENSE.postgresql"),
+        Path("LICENSE.pgvector"),
+        *(Path(f"share/extension/{ext}.control") for ext in EXTENSIONS),
     ]
-    for path in required:
-        if not path.is_file():
-            raise ValueError(f"Missing bundled PostgreSQL input: {path.relative_to(root)}")
-    for path in [root / "lib" / module, *(root / "bin" / (name + suffix) for name in PROGRAMS)]:
-        architecture(path, postgres_binary_target(target))
+
+
+def vector_modules(target):
+    if "windows" in target:
+        return ["lib/vector.dll"]
+    if "apple-darwin" in target:
+        return ["lib/vector.dylib", "lib/vector.so"]
+    return ["lib/vector.so"]
+
+
+def validate(target, root):
+    expected = {"bin", "lib", "share", "LICENSE.postgresql", "LICENSE.pgvector"}
+    if {item.name for item in root.iterdir()} != expected:
+        raise ValueError("Unexpected PostgreSQL runtime inventory")
+    programs = executables(target)
+    for path in (root / "bin").iterdir():
+        if "windows" in target and path.suffix.lower() == ".dll":
+            continue
+        if path.relative_to(root) not in programs:
+            raise ValueError(f"Unexpected PostgreSQL program: {path.name}")
+    for path in required_files(target):
+        if not (root / path).is_file():
+            raise ValueError(f"Missing bundled PostgreSQL input: {path}")
+    module = next((root / name for name in vector_modules(target) if (root / name).is_file()), None)
+    if module is None:
+        raise ValueError("Missing pgvector module")
+    for path in [module, *(root / path for path in programs)]:
+        BUILD["architecture"](path, BUILD["server_target"](target))
+
+
+def validate_archive(target, archive):
+    prefix = "runtime/postgres/"
+    members = set(archive.namelist())
+    missing = {prefix + path.as_posix() for path in required_files(target)} - members
+    if missing or not any(prefix + module in members for module in vector_modules(target)):
+        raise ValueError(f"Incomplete PostgreSQL runtime in {archive.filename}: {sorted(missing)}")
 
 
 def prepare(target, destination, jobs):
@@ -202,12 +186,11 @@ def prepare(target, destination, jobs):
             build_unix(pg, vector, prefix, env, jobs)
         staged = work / "runtime"
         copy_runtime(pg, vector, prefix, staged, target)
-        install_kivi(work, staged, target, env, jobs)
         validate(target, staged)
         if "linux" in target:
             env["LD_LIBRARY_PATH"] = str(staged / "lib")
         suffix = ".exe" if "windows" in target else ""
-        for name in PG_PROGRAMS:
+        for name in PROGRAMS:
             binary = staged / "bin" / (name + suffix)
             version = subprocess.check_output([binary, "--version"], env=env, text=True)
             if version.split()[-1] != PG_VERSION:

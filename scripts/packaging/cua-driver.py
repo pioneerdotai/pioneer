@@ -22,6 +22,7 @@ import urllib.request
 import zipfile
 import tarfile
 
+architecture = runpy.run_path(str(Path(__file__).with_name("runtime-build.py")))["architecture"]
 BUNDLE_ID = "ai.pioneer.gateway"
 DEV_BUNDLE_ID = "ai.pioneer.gateway.dev"
 DECLARATION = Path(__file__).with_name("cua-release.json")
@@ -160,45 +161,6 @@ def download(url, path, expected):
     if digest(path) != expected:
         path.unlink()
         raise ValueError(f"CUA upstream checksum mismatch: {url}")
-
-
-def architecture(path, target):
-    """Read native headers without launching upstream or project binaries."""
-    with path.open("rb") as source:
-        data = source.read(4096)
-    arm = target.startswith("aarch64-")
-    if "linux" in target:
-        good = (data[:6] == b"\x7fELF\x02\x01" and len(data) >= 20
-                and int.from_bytes(data[18:20], "little") == (183 if arm else 62))
-    elif "windows" in target:
-        good = False
-        if data[:2] == b"MZ" and len(data) >= 64:
-            offset = int.from_bytes(data[60:64], "little")
-            with path.open("rb") as source:
-                source.seek(offset)
-                header = source.read(6)
-            good = header[:4] == b"PE\0\0" and int.from_bytes(header[4:6], "little") == (0xAA64 if arm else 0x8664)
-    else:
-        cpu = 0x100000C if arm else 0x1000007
-        good = False
-        if data[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf") and len(data) >= 8:
-            order = "little" if data[:4] == b"\xcf\xfa\xed\xfe" else "big"
-            good = int.from_bytes(data[4:8], order) == cpu
-        elif data[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf") and len(data) >= 8:
-            count = int.from_bytes(data[4:8], "big")
-            width = 32 if data[:4] == b"\xca\xfe\xba\xbf" else 20
-            with path.open("rb") as source:
-                if 8 + count * width <= os.fstat(source.fileno()).st_size:
-                    source.seek(8)
-                    for _ in range(count):
-                        entry = source.read(width)
-                        if len(entry) != width:
-                            break
-                        if int.from_bytes(entry[:4], "big") == cpu:
-                            good = True
-                            break
-    if not good:
-        raise ValueError(f"Native architecture mismatch for {target}: {path}")
 
 
 def file_inventory(root, excluded=()):
@@ -372,7 +334,7 @@ def zip_tree(root, archive):
                 output.write(path, path.relative_to(root).as_posix())
 
 
-def package(target, binary, prepared, archive, notary_log_dir=None, postgres=None, livekit=None):
+def package(target, binary, prepared, archive, notary_log_dir=None, *, services=None):
     if target not in TARGETS:
         raise ValueError(f"Unsupported CUA target: {target}")
     selected = release()
@@ -384,10 +346,8 @@ def package(target, binary, prepared, archive, notary_log_dir=None, postgres=Non
         raise ValueError("macOS packaging requires persistent --notary-log-dir")
     macos = "apple-darwin" in target
     inputs = dict(target=target, gateway_sha256=digest(binary), prepared=metadata)
-    if postgres is not None:
-        inputs["postgres"] = file_inventory(postgres)
-    if livekit is not None:
-        inputs["livekit"] = file_inventory(livekit)
+    if services is not None:
+        inputs["services"] = file_inventory(services)
     identity = os.environ.get("MACOS_DESKTOP_SIGN_IDENTITY", "") if macos else ""
     if macos:
         if not identity:
@@ -432,26 +392,14 @@ def package(target, binary, prepared, archive, notary_log_dir=None, postgres=Non
             state_file.write_text(json.dumps(dict(inputs=inputs), indent=2) + "\n")
         root.mkdir()
         payload = root / "runtime"
+        if services is not None:
+            shutil.copytree(services, payload)
+        sidecar_executables = []
+        if macos and services is not None:
+            notary = runpy.run_path(str(Path(__file__).with_name("macos-notary.py")))
+            sidecar_executables = list(notary["mach_o_files"](payload))
         shutil.copytree(prepared / "runtime", payload / "cua")
-        postgres_executables = []
-        if postgres is not None:
-            staged_postgres = payload / "postgres"
-            shutil.copytree(postgres, staged_postgres)
-            for program in (staged_postgres / "bin").iterdir():
-                program.chmod(0o755)
-                postgres_executables.append(program)
-            postgres_executables.extend(
-                library for library in (staged_postgres / "lib").iterdir()
-                if library.suffix in (".so", ".dylib", ".dll")
-            )
         suffix = ".exe" if "windows" in target else ""
-        sidecar_executables = postgres_executables
-        if livekit is not None:
-            staged_livekit = payload / "livekit"
-            shutil.copytree(livekit, staged_livekit)
-            program = staged_livekit / ("livekit-server" + suffix)
-            program.chmod(0o755)
-            sidecar_executables.append(program)
         daemon = payload / daemon_name(target)
         if macos:
             contents = payload / "Pioneer Gateway.app/Contents"

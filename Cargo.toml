@@ -58,6 +58,7 @@ members = [
   "crates/protocol",
   "crates/provider",
   "crates/runtime-events",
+  "crates/runtime-layout",
   "crates/tunnel",
   "crates/skills",
   "crates/plugins",
@@ -135,6 +136,7 @@ pioneer-memory = { path = "crates/memory" }
 pioneer-protocol = { path = "crates/protocol" }
 pioneer-provider = { path = "crates/provider" }
 pioneer-runtime-events = { path = "crates/runtime-events" }
+pioneer-runtime-layout = { path = "crates/runtime-layout" }
 pioneer-tunnel = { path = "crates/tunnel" }
 pioneer-skills = { path = "crates/skills" }
 pioneer-plugins = { path = "crates/plugins" }
