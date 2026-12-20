@@ -186,6 +186,9 @@ enabled_description = "現在のワークスペースでこのプラグインと
 implicit_description = "リクエストで明示的に指定されていなくても、エージェントがこのプラグインを自動的に使用できるようにします。"
 
 [apps.details_settings]
+resources = "データベース使用量"
+connections = "接続数 %{count}"
+unavailable = "測定値を取得できません"
 auto_unload = "自動アンロード"
 auto_unload_description = "使われていないアプリを停止し、必要になったときに再起動します。"
 title = "設定"

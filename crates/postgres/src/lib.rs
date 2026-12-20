@@ -20,6 +20,7 @@ use tokio::{process::Command, time::Instant};
 use url::Url;
 use uuid::Uuid;
 
+pub mod apps;
 mod tuning;
 
 #[cfg(windows)]
@@ -38,6 +39,11 @@ pub struct ClusterBusy;
 
 pub fn data_directory(home: &Path) -> PathBuf {
     home.join("postgres/data")
+}
+
+/// Locate the signed service payload even when the Gateway database is external.
+pub fn app_companion_bin() -> Result<PathBuf> {
+    Ok(Runtime::locate(&std::env::current_exe()?)?.root.join("bin"))
 }
 
 struct Runtime {

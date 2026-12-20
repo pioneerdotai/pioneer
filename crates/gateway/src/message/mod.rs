@@ -812,6 +812,7 @@ pub struct MessageProcessor {
     mcp_service: Arc<McpService>,
     skills_write_lock: Arc<tokio::sync::Mutex<()>>,
     plugin_mutation_locks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
+    app_resources: Arc<apps::resources::Manager>,
     app_runtime: Arc<apps::runtime::AppRuntime>,
     app_idle_settings: Arc<tokio::sync::watch::Sender<AppIdleSettings>>,
     app_storage: Arc<apps::storage::AppStorage>,
@@ -1504,6 +1505,7 @@ impl MessageProcessor {
             mcp_service,
             skills_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             plugin_mutation_locks,
+            app_resources: Arc::default(),
             app_runtime: Arc::new(apps::runtime::AppRuntime::default()),
             app_idle_settings: Arc::new(
                 tokio::sync::watch::Sender::new(AppIdleSettings::default()),
@@ -6126,6 +6128,7 @@ impl MessageProcessor {
             mcp_service,
             skills_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             plugin_mutation_locks,
+            app_resources: Arc::default(),
             app_runtime: Arc::new(apps::runtime::AppRuntime::default()),
             app_idle_settings: Arc::new(
                 tokio::sync::watch::Sender::new(AppIdleSettings::default()),

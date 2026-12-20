@@ -242,6 +242,16 @@
             "boolean",
             "null"
           ]
+        },
+        "resource_usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AppResourceUsage"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -607,6 +617,32 @@
         }
       },
       "required": []
+    },
+    "AppResourceUsage": {
+      "type": "object",
+      "properties": {
+        "kividb_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "postgres_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "postgres_connections": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        }
+      }
     }
   }
 }

@@ -157,6 +157,8 @@ pub struct PluginItem {
     pub allow_implicit_invocation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_unload: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_usage: Option<crate::AppResourceUsage>,
     pub state: String,
     pub revision: i64,
     pub status: String,

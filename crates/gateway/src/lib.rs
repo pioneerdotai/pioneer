@@ -819,6 +819,9 @@ async fn run_gateway_until_shutdown_inner(
     .with_default_recent_window_hours(config.gateway.thread.recent_window_hours)
     .with_cli_mcp_limits(cli_mcp_limits)
     .with_invitation_gateway_base_url(invitation_gateway_base_url);
+    message_processor
+        .configure_app_resources(postgres.as_ref(), config.gateway.database.max_connections)
+        .await?;
     message_processor.apply_workspace_compaction_settings(&gateway_settings)?;
     message_processor.apply_app_idle_settings(&config.gateway, &gateway_settings);
     let cli_runtime_manager = build_cli_runtime_manager(
@@ -1217,6 +1220,7 @@ async fn run_gateway_until_shutdown_inner(
     message_processor.shutdown_mcp_service().await;
     self_improvement_supervisor.shutdown().await;
     auth_maintenance.shutdown().await;
+    message_processor.stop_app_resources().await;
     let database_close_result = database
         .close()
         .await

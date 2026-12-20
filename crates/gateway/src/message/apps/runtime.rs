@@ -950,6 +950,8 @@ impl MessageProcessor {
             ))
             .catch_unwind()
             .await;
+            // Covers failed bootstrap, panic, cancellation and the final idle stop.
+            let revoked = owner.app_resources.revoke(&record).await;
             startup.finish(if token.is_cancelled() {
                 Outcome::CancelledWaiter
             } else {
@@ -960,6 +962,7 @@ impl MessageProcessor {
             } else {
                 Ok(())
             };
+            let cleanup = cleanup.and(revoked);
             if cleanup.is_ok() {
                 vm_reservation.lock().await.take();
                 pending.store(false, Ordering::Release);
@@ -990,6 +993,11 @@ impl MessageProcessor {
                             "apps.virtualization_unavailable" => "apps.virtualization_unavailable",
                             "apps.crash_budget_exhausted" => "apps.crash_budget_exhausted",
                             "apps.startup_timeout" => "apps.startup_timeout",
+                            "apps.connection_capacity" => "apps.connection_capacity",
+                            "apps.bundled_postgres_required" => "apps.bundled_postgres_required",
+                            "apps.kividb_start_failed"
+                            | "apps.kividb_unavailable"
+                            | "apps.kividb_lua_required" => "apps.kividb_unavailable",
                             MEMORY_HIERARCHY_UNAVAILABLE => MEMORY_HIERARCHY_UNAVAILABLE,
                             _ => "apps.execution_failed",
                         },
@@ -1425,6 +1433,9 @@ impl MessageProcessor {
                     api: self.host_api.clone(),
                     execution: execution_id.clone(),
                 };
+                let grant = self.app_resources
+                    .grant(&parent, package.resources(), &bootstrap_root)
+                    .await?;
                 let secret = credential.clone();
                 let host = serde_json::json!({"endpoint":format!("ws://host.microsandbox.internal:{port}/apps/host"),"credential":credential,"capabilities":["host.pty","host.render"]});
                 let proxy_credential =
@@ -1449,6 +1460,13 @@ impl MessageProcessor {
                     .build()?;
                 host_policy.rules.extend(policy.rules);
                 policy.rules = host_policy.rules;
+                for service in &grant.ports {
+                    let mut allow = microsandbox::NetworkPolicy::builder()
+                        .egress(|rule| rule.tcp().port(*service).allow_host())
+                        .build()?;
+                    allow.rules.extend(policy.rules);
+                    policy.rules = allow.rules;
+                }
                 let mut builder = backend.sandboxes().builder(&name)
                     .image(image.as_str())
                     .pull_policy(microsandbox::sandbox::PullPolicy::Never)
@@ -1475,6 +1493,9 @@ impl MessageProcessor {
                         address.port(),
                         runtime.port,
                     );
+                if !grant.ports.is_empty() {
+                    builder = builder.env("PIONEER_RESOURCES", "/pioneer/resources.json");
+                }
                 builder = builder.volume("/app", |m| {
                     m.bind(&package_root).readonly().owner(65532, 65532)
                 });
@@ -1492,17 +1513,27 @@ impl MessageProcessor {
                     bootstrap_cleanup,
                     lease,
                     secret,
+                    grant.service_exit,
+                    grant.secrets,
                     proxy_credential,
                 ))
             }
             .await;
-            let (address, builder, _bootstrap_cleanup, lease, secret, proxy_credential) =
-                startup_result(
-                    bootstrap_trace,
-                    "startup.bootstrap",
-                    Some(&execution_id),
-                    bootstrap_result,
-                )?;
+            let (
+                address,
+                builder,
+                _bootstrap_cleanup,
+                lease,
+                secret,
+                service_exit,
+                mut secrets,
+                proxy_credential,
+            ) = startup_result(
+                bootstrap_trace,
+                "startup.bootstrap",
+                Some(&execution_id),
+                bootstrap_result,
+            )?;
             if cancel.is_cancelled() {
                 return Ok(());
             }
@@ -1701,6 +1732,7 @@ impl MessageProcessor {
                     if cancel.is_cancelled() {
                         return Ok(());
                     }
+                    self.app_resources.revoke(&parent).await?;
                     attempt_trace.detail("sandbox_create_failed");
                     attempt_trace.finish(Outcome::Failed);
                     if provision::retryable(&error) && attempt < 4 {
@@ -1739,7 +1771,7 @@ impl MessageProcessor {
             };
             exec_trace.result(&process);
             let mut process = process?;
-            let secrets = vec![secret, proxy_credential.expose_secret().to_owned()];
+            secrets.extend([secret, proxy_credential.expose_secret().to_owned()]);
             let output_logs = logs.clone();
             let (exited_tx, mut exited) = tokio::sync::oneshot::channel();
             let mut started = Some(attempt_trace.stage("startup.process_started"));
@@ -1850,6 +1882,7 @@ impl MessageProcessor {
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err("cancelled"),
+                _ = service_exit.cancelled() => Err("service_exited"),
                 _ = &mut exited => Err("process_exited"),
                 result = tokio::time::timeout_at(deadline, ready) => {
                     result.unwrap_or(Err("deadline"))
@@ -1890,6 +1923,9 @@ impl MessageProcessor {
                     .await;
                 tokio::select! {
                     _ = self.wait_until_app_idle(&parent, cancel, activity) => {},
+                    // Restart dependents through normal App supervision. The next
+                    // attempt gets the new port, ACL and read-only resource file.
+                    _ = service_exit.cancelled() => {},
                     _ = &mut exited => {},
                     _ = sandbox.wait() => {},
                 }
@@ -1898,6 +1934,7 @@ impl MessageProcessor {
             *upstream.write().await = None;
             self.app_runtime.changed.send_replace(());
             drop(lease);
+            self.app_resources.revoke(&parent).await?;
             if let Some(views) = self.view_grant_service() {
                 views.invalidate_app_views(&parent.workspace_id, Some(&parent.id), None);
             }

@@ -24,7 +24,32 @@ SOURCES = {
         "cac0b10c360f05b2d521200105ba3697e773d4cd3731f5a915a7e37ebe0bea85",
     ),
 }
-PROGRAMS = ("postgres", "initdb", "pg_ctl", "psql")
+PG_PROGRAMS = ("postgres", "initdb", "pg_ctl", "psql")
+PROGRAMS = (*PG_PROGRAMS, "kividb")
+KIVI_VERSION = "1.2.2"
+KIVI_HASH = "ec4510eb6e35d0da19bec099100cdba40e77ac761e544dfe43d31d2cf1c6a35f"
+SOURCES[f"kividb-{KIVI_VERSION}"] = (
+    f"https://static.crates.io/crates/kividb/kividb-{KIVI_VERSION}.crate", KIVI_HASH
+)
+
+
+def install_kivi(work, destination, target, env, jobs):
+    # Package an independent AGPL executable, notices and its matching source
+    # archive. No KiviDB code is linked into Pioneer.
+    name = f"kividb-{KIVI_VERSION}"
+    src = source(work, name)
+    native = postgres_binary_target(target)
+    run("cargo", "build", "--release", "--locked", "--bin", "kividb",
+        "--features", "lua", "--target", native, "-j", str(jobs),
+        cwd=src, env={**env, "CARGO_TARGET_DIR": str(work / "kivi-target")})
+    binary = "kividb.exe" if "windows" in target else "kividb"
+    shutil.copyfile(work / "kivi-target" / native / "release" / binary,
+                    destination / "bin" / binary)
+    (destination / "bin" / binary).chmod(0o755)
+    for notice in ("LICENSE", "NOTICE"):
+        shutil.copyfile(src / notice, destination / f"{notice}.kividb")
+    with tarfile.open(destination / "kividb-source.tar.gz", "w:gz") as archive:
+        archive.add(src, arcname=name)
 
 
 def postgres_binary_target(target):
@@ -111,7 +136,7 @@ def copy_runtime(pg, vector, prefix, destination, target):
     suffix = ".exe" if windows else ""
     (destination / "bin").mkdir(parents=True)
     (destination / "lib").mkdir()
-    for program in PROGRAMS:
+    for program in PG_PROGRAMS:
         name = program + suffix
         shutil.copyfile(prefix / "bin" / name, destination / "bin" / name)
     if windows:
@@ -144,6 +169,11 @@ def validate(target, root):
         root / "share/postgres.bki",
         root / "LICENSE.postgresql",
         root / "LICENSE.pgvector",
+        root / "LICENSE.kividb",
+        root / "NOTICE.kividb",
+        root / "kividb-source.tar.gz",
+        *(root / f"share/extension/{ext}.control" for ext in
+          ("pg_trgm", "unaccent", "ltree", "hstore", "citext")),
     ]
     for path in required:
         if not path.is_file():
@@ -172,11 +202,12 @@ def prepare(target, destination, jobs):
             build_unix(pg, vector, prefix, env, jobs)
         staged = work / "runtime"
         copy_runtime(pg, vector, prefix, staged, target)
+        install_kivi(work, staged, target, env, jobs)
         validate(target, staged)
         if "linux" in target:
             env["LD_LIBRARY_PATH"] = str(staged / "lib")
         suffix = ".exe" if "windows" in target else ""
-        for name in PROGRAMS:
+        for name in PG_PROGRAMS:
             binary = staged / "bin" / (name + suffix)
             version = subprocess.check_output([binary, "--version"], env=env, text=True)
             if version.split()[-1] != PG_VERSION:

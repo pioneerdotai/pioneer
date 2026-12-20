@@ -10,6 +10,7 @@ mod prefetch;
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 pub(super) mod provision;
 pub(super) mod release;
+pub(super) mod resources;
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 pub(crate) mod runtime;
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]

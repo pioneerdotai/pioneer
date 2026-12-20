@@ -186,6 +186,9 @@ enabled_description = "在当前工作区中启用此插件及其功能。"
 implicit_description = "允许智能体自动使用此插件，即使请求中未明确提及它。"
 
 [apps.details_settings]
+resources = "数据库用量"
+connections = "%{count} 个连接"
+unavailable = "暂无用量数据"
 auto_unload = "自动卸载运行环境"
 auto_unload_description = "应用闲置后停止运行，并在需要时重新启动。"
 title = "设置"

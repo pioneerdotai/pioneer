@@ -1412,7 +1412,7 @@ impl MessageProcessor {
         self.skill_upload_owners.lock().await.remove(&source_id);
 
         if let Err(failure) = self
-            .prepare_fresh_app_mcp_storage(&parent, &pending.children)
+            .prepare_fresh_app_storage(&parent, &pending.children)
             .await
         {
             if let Some(code) = super::apps::storage::AppStorage::disk_error(&failure) {
@@ -1981,7 +1981,17 @@ impl MessageProcessor {
         } else {
             None
         };
+        let resource_usage = if !member
+            && has_managed_runtime
+            && let Some(manifest) = app_manifest.as_ref()
+            && !manifest.resources().empty()
+        {
+            Some(self.app_resources.usage(parent, manifest.resources()).await)
+        } else {
+            None
+        };
         Ok(PluginItem {
+            resource_usage,
             id: parent.id.clone(),
             name: parent.name.clone(),
             version: app_version.or_else(|| parent.version.clone()),
