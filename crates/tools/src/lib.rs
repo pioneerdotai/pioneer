@@ -107,8 +107,8 @@ pub use output_policy::{
     web_search_output_policy,
 };
 pub use output_projection::{
-    ToolProjectionInput, bounded_summary_for_chars, builtin_json_llm_payload_size,
-    project_tool_result,
+    MCP_METADATA_ALIASES, ToolProjectionInput, bounded_summary_for_chars,
+    builtin_json_llm_payload_size, project_tool_result,
 };
 pub use permissions::{
     PermissionActionKind, PermissionApprovalBroker, PermissionApprovalResolution,
@@ -150,8 +150,10 @@ pub use visibility::{
 };
 pub use web::{
     DownloadModelPayload, WebFetchLink, WebFetchModelPayload, WebFetchTruncation,
-    WebSearchModelPayload, WebSearchResultItem, default_favicon_url, render_download_ui_text,
-    render_web_fetch_ui_text, render_web_search_ui_text,
+    WebSearchModelPayload, WebSearchResultItem, default_favicon_url, download_title,
+    render_download_ui_text, render_web_fetch_ui_text, render_web_search_ui_text,
+    web_fetch_links_from_metadata, web_fetch_title, web_search_results_from_metadata,
+    web_search_title,
 };
 pub use windows_restricted_token_backend::{
     WindowsRestrictedTokenBackend, WindowsRestrictedTokenPlan, WindowsRestrictedTokenSupport,

@@ -232,11 +232,7 @@ fn project_web_fetch(input: ToolProjectionInput<'_>) -> ToolResultEnvelope {
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
     let summary = summary(
-        metadata
-            .get("url")
-            .and_then(JsonValue::as_str)
-            .map(|url| format!("Fetched {url}"))
-            .unwrap_or_else(|| "web_fetch completed".to_owned()),
+        crate::web::web_fetch_title(metadata.get("url").and_then(JsonValue::as_str)),
         vec![
             metadata
                 .get("statusCode")
@@ -292,9 +288,7 @@ fn project_web_search(input: ToolProjectionInput<'_>) -> ToolResultEnvelope {
         });
     let query = metadata.get("query").and_then(JsonValue::as_str);
     let summary = summary(
-        query
-            .map(|query| format!("web_search found {result_count} result(s) for {query}"))
-            .unwrap_or_else(|| format!("web_search found {result_count} result(s)")),
+        crate::web::web_search_title(query, result_count),
         Vec::new(),
         metadata,
         false,
@@ -331,11 +325,7 @@ fn project_download(input: ToolProjectionInput<'_>) -> ToolResultEnvelope {
         })
         .unwrap_or_else(|| safe_metadata_from_unknown(&input));
     let summary = summary(
-        metadata
-            .get("url")
-            .and_then(JsonValue::as_str)
-            .map(|url| format!("Downloaded {url}"))
-            .unwrap_or_else(|| "download completed".to_owned()),
+        crate::web::download_title(metadata.get("url").and_then(JsonValue::as_str)),
         metadata
             .get("path")
             .and_then(JsonValue::as_str)
@@ -1006,17 +996,11 @@ fn project_dynamic_mcp(input: ToolProjectionInput<'_>) -> ToolResultEnvelope {
         JsonValue::Object(map) => map,
         _ => serde_json::Map::new(),
     };
-    copy_mcp_metadata_alias(&mut mcp_metadata, &mcp, "serverId", "server_id");
-    copy_mcp_metadata_alias(&mut mcp_metadata, &mcp, "serverName", "server_name");
-    copy_mcp_metadata_alias(&mut mcp_metadata, &mcp, "rawToolName", "raw_tool_name");
-    copy_mcp_metadata_alias(&mut mcp_metadata, &mcp, "callableName", "callable_name");
-    copy_mcp_metadata_alias(&mut mcp_metadata, &mcp, "catalogVersion", "catalog_version");
-    copy_mcp_metadata_alias(
-        &mut mcp_metadata,
-        &mcp,
-        "snapshotVersion",
-        "snapshot_version",
-    );
+    for &(key, alias) in MCP_METADATA_ALIASES {
+        if let Some(value) = mcp.get(key) {
+            mcp_metadata.insert(alias.to_owned(), value.clone());
+        }
+    }
     mcp_metadata.insert("runtime_state".to_owned(), runtime_state);
     mcp_metadata.insert(
         "duration_ms".to_owned(),
@@ -1075,16 +1059,16 @@ fn project_dynamic_mcp(input: ToolProjectionInput<'_>) -> ToolResultEnvelope {
     )
 }
 
-fn copy_mcp_metadata_alias(
-    target: &mut serde_json::Map<String, JsonValue>,
-    source: &JsonValue,
-    source_key: &str,
-    target_key: &str,
-) {
-    if let Some(value) = source.get(source_key).cloned() {
-        target.insert(target_key.to_owned(), value);
-    }
-}
+/// Alternate field names recorded for MCP clients. The model projection
+/// may omit an alias only when the stored values agree exactly.
+pub const MCP_METADATA_ALIASES: &[(&str, &str)] = &[
+    ("serverId", "server_id"),
+    ("serverName", "server_name"),
+    ("rawToolName", "raw_tool_name"),
+    ("callableName", "callable_name"),
+    ("catalogVersion", "catalog_version"),
+    ("snapshotVersion", "snapshot_version"),
+];
 
 fn project_dynamic_function_proxy(
     input: ToolProjectionInput<'_>,

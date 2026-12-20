@@ -233,6 +233,38 @@ impl NativeRequestProjection {
             recovery,
         })
     }
+    /// Keep a single replacement slot when checking many successive summaries
+    /// against the same target. All validation and media sizing have already
+    /// used the original indices. No removed message precedes the first slot.
+    pub fn into_reusable_summary_frame(mut self) -> Self {
+        let Some(&first) = self.compact.first() else {
+            return self;
+        };
+        let size = self.request.messages.len() - self.compact.len() + 1;
+        let mut messages = Vec::with_capacity(size);
+        let mut sizes = Vec::with_capacity(size);
+        let mut selected = self.compact.into_iter().peekable();
+        for (index, (message, estimate)) in self
+            .request
+            .messages
+            .into_iter()
+            .zip(self.message_sizes)
+            .enumerate()
+        {
+            if selected.next_if_eq(&index).is_none() {
+                messages.push(message);
+                sizes.push(estimate);
+            } else if index == first {
+                messages.push(ChatMessage::user(""));
+                sizes.push((0, 0));
+            }
+        }
+        self.request.messages = messages;
+        self.message_sizes = sizes;
+        self.compact = BTreeSet::from([first]);
+        self
+    }
+
     /// An empty selection evaluates the unchanged full request at preflight.
     pub fn full(
         request: ChatRequest,
@@ -994,10 +1026,21 @@ mod tests {
             NativeRequestProjection::new(source.clone(), [0], vec![], budget.clone(), false)
                 .is_err()
         );
-        let projected = NativeRequestProjection::new(source, [1, 3], vec![], budget, false)
-            .unwrap()
-            .evaluate("summary")
-            .unwrap();
+        let full = NativeRequestProjection::new(source, [1, 3], vec![], budget, false).unwrap();
+        let frame = full.clone().into_reusable_summary_frame();
+        assert_eq!(frame.request.messages.len(), 4);
+        for summary in ["", "summary", "new \"summary\"\n🌍"] {
+            let expected = full.evaluate(summary).unwrap();
+            let actual = frame.evaluate(summary).unwrap();
+            assert_eq!(actual.request.messages, expected.request.messages);
+            assert_eq!(actual.message_input_tokens, expected.message_input_tokens);
+            assert_eq!(
+                actual.estimated_input_tokens,
+                expected.estimated_input_tokens
+            );
+            assert_eq!(actual.fits, expected.fits);
+        }
+        let projected = frame.evaluate("summary").unwrap();
         assert_eq!(projected.request.messages.len(), 4);
         assert_eq!(projected.request.messages[0].content, "authority");
         assert_eq!(projected.request.messages[2].content, "accepted steering");

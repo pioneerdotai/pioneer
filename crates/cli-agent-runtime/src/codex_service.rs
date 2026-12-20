@@ -65,7 +65,18 @@ pub struct CodexService {
     config: CodexServiceConfig,
     attempt: Mutex<Option<ServiceAttempt>>,
 }
+type AskLaunchKey = (String, Option<String>, String);
+impl CodexServiceRequest {
+    fn launch_key(&self) -> AskLaunchKey {
+        (
+            self.model.clone(),
+            self.effort.clone(),
+            self.instructions.clone(),
+        )
+    }
+}
 struct ServiceAttempt {
+    prepared: Option<AskLaunchKey>,
     process: CLIAgentProcess,
     _directory: tempfile::TempDir,
 }
@@ -89,6 +100,80 @@ impl CodexService {
             ..Self::new(config)
         }
     }
+    /// Launch only the isolated Ask command. No stdin or attachment bytes
+    /// are available before the authorized request consumes this attempt.
+    pub fn prestart_ask(&mut self, request: &CodexServiceRequest) -> Result<()> {
+        ensure!(
+            self.ask_images.as_ref().is_some_and(Vec::is_empty) && request.input.is_empty(),
+            "expected an empty Ask launch"
+        );
+        ensure!(
+            self.attempt.get_mut().is_none(),
+            "Ask process already started"
+        );
+        let mut attempt = self.spawn_attempt(request)?;
+        attempt.prepared = Some(request.launch_key());
+        *self.attempt.get_mut() = Some(attempt);
+        Ok(())
+    }
+
+    fn spawn_attempt(&self, request: &CodexServiceRequest) -> Result<ServiceAttempt> {
+        let _session = self.ask_images.is_some().then(|| {
+            pioneer_observability::turn_startup::current_stage(
+                pioneer_observability::turn_startup::Stage::CliInitialize,
+            )
+        });
+        let directory = tempfile::tempdir().context(ServiceStage("cli_directory"))?;
+        // Instructions and transcript never go into process arguments.
+        // The private file is removed together with the owned attempt.
+        std::fs::write(
+            directory.path().join("instructions.txt"),
+            &request.instructions,
+        )
+        .context(ServiceStage("cli_configuration"))?;
+        let mut config = process_config(&self.config, directory.path(), request)
+            .context(ServiceStage("cli_configuration"))?;
+        if let Some(images) = self.ask_images.as_ref() {
+            // Keep the selected account. Never import user MCP servers or
+            // plugins. A CLI lacking these controls must reject the invocation.
+            config.args.pop(); // stdin marker
+            config.args.push("--ignore-user-config".into());
+            for setting in [
+                "features.plugins=false",
+                "features.apps=false",
+                "features.memories=false",
+                "features.apply_patch_freeform=false",
+                "features.code_mode=false",
+                "mcp_servers={}",
+            ] {
+                config.args.extend(["--config".into(), setting.into()]);
+            }
+            for (index, bytes) in images.iter().enumerate() {
+                let extension = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    "png"
+                } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+                    "jpg"
+                } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(&b"WEBP"[..]) {
+                    "webp"
+                } else {
+                    bail!("Codex Ask requires a PNG, JPEG or WebP attachment");
+                };
+                let path = directory.path().join(format!("image-{index}.{extension}"));
+                std::fs::write(&path, bytes)?;
+                config
+                    .args
+                    .extend(["--image".into(), path.to_string_lossy().into_owned()]);
+            }
+            config.args.push("-".into());
+        }
+        let process = spawn_cli_agent_process(&config).context(ServiceStage("cli_spawn"))?;
+        Ok(ServiceAttempt {
+            process,
+            _directory: directory,
+            prepared: None,
+        })
+    }
+
     pub async fn summarize(
         &self,
         request: CodexServiceRequest,
@@ -134,61 +219,28 @@ impl CodexService {
     ) -> Result<CodexServiceCompletion> {
         let result = {
             let mut owner = self.attempt.lock().await;
-            ensure!(owner.is_none(), "previous service attempt needs cleanup");
+            if let Some(attempt) = owner.as_mut() {
+                let key = attempt
+                    .prepared
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("previous service attempt needs cleanup"))?;
+                ensure!(key == request.launch_key(), "Ask process arguments changed");
+            }
             if Instant::now() >= deadline {
                 return Err(CodexServiceDeadline.into());
             }
-            let directory = tempfile::tempdir().context(ServiceStage("cli_directory"))?;
-            // Instructions and transcript never go into process arguments.
-            // The private file is removed together with the owned attempt.
-            std::fs::write(
-                directory.path().join("instructions.txt"),
-                &request.instructions,
-            )
-            .context(ServiceStage("cli_configuration"))?;
-            let mut config = process_config(&self.config, directory.path(), request)
-                .context(ServiceStage("cli_configuration"))?;
-            if let Some(images) = self.ask_images.as_ref() {
-                // Keep the selected account. Never import user MCP servers or
-                // plugins. A CLI lacking these controls must reject the invocation.
-                config.args.pop(); // stdin marker
-                config.args.push("--ignore-user-config".into());
-                for setting in [
-                    "features.plugins=false",
-                    "features.apps=false",
-                    "features.memories=false",
-                    "features.apply_patch_freeform=false",
-                    "features.code_mode=false",
-                    "mcp_servers={}",
-                ] {
-                    config.args.extend(["--config".into(), setting.into()]);
-                }
-                for (index, bytes) in images.iter().enumerate() {
-                    let extension = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                        "png"
-                    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-                        "jpg"
-                    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(&b"WEBP"[..]) {
-                        "webp"
-                    } else {
-                        bail!("Codex Ask requires a PNG, JPEG or WebP attachment");
-                    };
-                    let path = directory.path().join(format!("image-{index}.{extension}"));
-                    std::fs::write(&path, bytes)?;
-                    config
-                        .args
-                        .extend(["--image".into(), path.to_string_lossy().into_owned()]);
-                }
-                config.args.push("-".into());
+            if owner.is_none() {
+                *owner = Some(self.spawn_attempt(request)?);
             }
-            let mut process =
-                spawn_cli_agent_process(&config).context(ServiceStage("cli_spawn"))?;
-            let (stdout, mut stdin) = process.take_stdio().context(ServiceStage("cli_stdio"))?;
-            *owner = Some(ServiceAttempt {
-                process,
-                _directory: directory,
-            });
+            let (stdout, mut stdin) = owner
+                .as_mut()
+                .unwrap()
+                .process
+                .take_stdio()
+                .context(ServiceStage("cli_stdio"))?;
+            let ask = self.ask_images.is_some();
             let write = async move {
+                let _prompt = ask.then(pioneer_observability::turn_startup::cli_prompt);
                 stdin.write_all(request.input.as_bytes()).await?;
                 stdin.shutdown().await
             };
@@ -692,6 +744,22 @@ mod exec_tests {
             input: "private fixture portion".into(),
         }
     }
+    #[test]
+    fn ask_prestart_pins_launch_options_but_allows_late_transcript() {
+        let mut req = request();
+        let key = req.launch_key();
+        req.input.clear();
+        assert_eq!(req.launch_key(), key);
+        req.model.push('x');
+        assert_ne!(req.launch_key(), key);
+        req = request();
+        req.effort = Some("other".to_owned());
+        assert_ne!(req.launch_key(), key);
+        req = request();
+        req.instructions.push('x');
+        assert_ne!(req.launch_key(), key);
+    }
+
     fn events() -> Vec<JsonValue> {
         vec![
             json!({"type":"thread.started","thread_id":"temporary"}),

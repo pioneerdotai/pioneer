@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ClaudeProviderSessionPrepareRequest {
+    pub proposed_id: Uuid,
     pub workspace_id: String,
     pub thread_id: String,
     pub runtime_id: String,
@@ -36,9 +37,8 @@ pub(crate) struct ClaudeProviderForkSource {
     pub boundary_message_uuid: Uuid,
 }
 
-/// Create or load the real Claude UUID before process allocation. This is the
-/// only place where a fresh provider session identity is minted for a Pioneer
-/// thread; a reload always reuses the durable value.
+/// Commit or load the authoritative Claude UUID before admitting a process.
+/// A provisional process may use the proposal only if the committed ID agrees.
 pub(crate) async fn prepare_claude_provider_session(
     store: &CrudStore,
     request: ClaudeProviderSessionPrepareRequest,
@@ -55,7 +55,7 @@ pub(crate) async fn prepare_claude_provider_session(
             }
         }
         let requested_fork = request.fork.clone();
-        let proposed_provider_session_id = Uuid::new_v4();
+        let proposed_provider_session_id = request.proposed_id;
         let (root, cursor) = if let Some(fork) = request.fork.as_ref() {
             if request.force_new
                 || fork.source_session_id.is_nil()

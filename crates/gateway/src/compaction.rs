@@ -14,6 +14,7 @@ pub(crate) use coverage::{CheckpointGraphResolver, observe_preparation_work};
 mod delivered;
 pub(crate) mod frozen;
 mod history;
+mod model_history;
 #[cfg(test)]
 pub(crate) use history::load_exact_line_history;
 #[cfg(test)]
@@ -35,7 +36,10 @@ mod shared;
 pub(crate) mod test_support;
 mod tool_outcomes;
 mod transfer;
-pub(crate) use admission::{PreparedOperation, admit_operation};
+mod working_items;
+pub(crate) use admission::PreparedOperation;
+#[cfg(test)]
+pub(crate) use admission::admit_operation;
 pub(crate) use background_history::{HistoryCheckDeadline, prepare_completed_history_owned};
 #[cfg(test)]
 pub(crate) use background_history::{
@@ -43,7 +47,6 @@ pub(crate) use background_history::{
 };
 #[cfg(test)]
 pub(crate) use history::{event_message, load_line_history, load_task_line_history};
-use pioneer_compaction::runner::TRANSFER_SOURCE_TEXT_PROJECTION_VERSION;
 #[cfg(test)]
 pub(crate) fn legacy_event_message(
     event: pioneer_crud::CanonicalTurnEventPayload,
@@ -60,9 +63,8 @@ pub(crate) use tool_outcomes::{
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use pioneer_compaction::runner::{
-    AttemptPurpose, COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION, FailureDiagnostic, FailureKind,
-    PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION,
-    PORTABLE_TASK_BASIS_SOURCE_TEXT_PROJECTION_VERSION, RunnerAction, RunnerPhase, RunnerState,
+    AttemptPurpose, FailureDiagnostic, FailureKind, InputRendering, InputRenderings,
+    MODEL_HISTORY_SOURCE_TEXT_PROJECTION_VERSION, RunnerAction, RunnerPhase, RunnerState,
     SourceCursor,
 };
 use pioneer_compaction::summary::{
@@ -270,6 +272,12 @@ impl CompactionObserver for HubCompactionObserver {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CompactionExit {
     Applied(String),
+    /// The durable runner owns the next call. Release the background batch
+    /// and return its wake time to the root history scheduler.
+    Deferred {
+        due: u64,
+        diagnostic: Option<FailureDiagnostic>,
+    },
     Failed(FailureKind),
     /// A deadline/Stop raced work. The owner must inspect durable operation/head
     /// state before reporting a commit outcome or attempting any continuation.
@@ -278,76 +286,12 @@ pub(crate) enum CompactionExit {
 struct Portion {
     request: SummaryRequest,
     cursor: SourceCursor,
-    source_text_projection_version: u32,
     completed: Vec<SourceRef>,
     final_portion: bool,
 }
 
 const RUNNER_FRAGMENT_CHARACTERS: u64 = 16_384;
 const RUNNER_INDEX_STRIDE: u64 = 1_024;
-
-fn historical_source_model_payload(
-    source: &SourceRef,
-    payload: String,
-    projection_version: u32,
-) -> Result<String> {
-    if projection_version == 0 {
-        return Ok(payload);
-    }
-    if projection_version >= PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION
-        && source.scope.starts_with("context:")
-    {
-        return Ok(pioneer_provider::history::portable_history_payload(
-            &payload,
-        ));
-    }
-    if projection_version >= PORTABLE_TASK_BASIS_SOURCE_TEXT_PROJECTION_VERSION
-        && source.scope.starts_with("task-basis:")
-    {
-        return pioneer_provider::history::portable_task_basis_payload(&payload);
-    }
-    ensure!(
-        projection_version == pioneer_protocol::HISTORICAL_COMMAND_LLM_PROJECTION_VERSION
-            || projection_version == PORTABLE_CONTEXT_SOURCE_TEXT_PROJECTION_VERSION
-            || projection_version == PORTABLE_TASK_BASIS_SOURCE_TEXT_PROJECTION_VERSION
-            || projection_version == COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-            || projection_version == TRANSFER_SOURCE_TEXT_PROJECTION_VERSION,
-        "unsupported historical source text projection"
-    );
-    if source.scope.starts_with("item:") {
-        let Ok(item) = serde_json::from_str::<pioneer_protocol::TurnItem>(&payload) else {
-            return Ok(payload);
-        };
-        return match item.historical_command_llm_projection() {
-            Some(projection) => Ok(serde_json::to_string(&projection)?),
-            None => Ok(payload),
-        };
-    }
-    if source.scope.starts_with("event:") {
-        let Ok(event) = serde_json::from_str::<pioneer_crud::CanonicalTurnEventPayload>(&payload)
-        else {
-            return Ok(payload);
-        };
-        return Ok(history::historical_command_event_json(&event)?.unwrap_or(payload));
-    }
-    Ok(payload)
-}
-
-fn source_text_projection_for_cursor(state: &RunnerState, source: &SourceRef) -> u32 {
-    if state.cursor.character > 0 {
-        state.source_text_projection_version
-    } else {
-        if state.reduction.is_some() {
-            TRANSFER_SOURCE_TEXT_PROJECTION_VERSION
-        } else {
-            source_text_projection_for_new_source(source)
-        }
-    }
-}
-
-fn source_text_projection_for_new_source(_source: &SourceRef) -> u32 {
-    COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION
-}
 
 struct IndexedPayload {
     text: String,
@@ -412,7 +356,7 @@ impl IndexedPayload {
 struct ActivePayload {
     thread: String,
     source: SourceRef,
-    projection_version: u32,
+    rendering: Option<InputRendering>,
     payload: Arc<IndexedPayload>,
 }
 
@@ -422,6 +366,27 @@ struct ReferenceExcerpt {
     source: SourceRef,
     text: String,
     summary_units: u64,
+}
+
+struct BackgroundPublication<'a> {
+    gate: Arc<coordination::Publication>,
+    processor: &'a crate::message::MessageProcessor,
+    authorization: Option<u64>,
+    check_cursor: Option<&'a std::sync::OnceLock<SourceCursor>>,
+}
+
+impl BackgroundPublication<'_> {
+    async fn current(&self) -> Result<bool> {
+        if self.gate.displaced() {
+            return Ok(false);
+        }
+        match self.authorization {
+            Some(revision) => {
+                Ok(self.processor.initialize_authorization_generation().await? == revision)
+            }
+            None => Ok(true),
+        }
+    }
 }
 
 pub(crate) struct CompactionRunner {
@@ -436,6 +401,7 @@ pub(crate) struct CompactionRunner {
     // Operation-local and revision-keyed. Only the active full object is kept;
     // reference-only material is retained as bounded excerpts.
     summary_lease: tokio::sync::Mutex<Option<pioneer_crud::compaction::SummaryTicket>>,
+    prepared_page: model_history::PreparedPage,
     active_payload: tokio::sync::Mutex<Option<ActivePayload>>,
     reference_excerpts: tokio::sync::OnceCell<Vec<ReferenceExcerpt>>,
     #[cfg(test)]
@@ -463,11 +429,17 @@ impl CompactionRunner {
             observer,
             clock,
             summary_lease: tokio::sync::Mutex::new(None),
+            prepared_page: Default::default(),
             active_payload: tokio::sync::Mutex::new(None),
             reference_excerpts: tokio::sync::OnceCell::new(),
             #[cfg(test)]
             active_payload_loads: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    fn with_prepared_page(mut self, page: model_history::PreparedPage) -> Self {
+        self.prepared_page = page;
+        self
     }
 
     pub fn with_execution_turn(mut self, turn: String) -> Self {
@@ -494,32 +466,42 @@ impl CompactionRunner {
         source: &SourceRef,
         character_offset: u64,
     ) -> Result<CanonicalFragment> {
-        self.active_payload_fragment_with_projection(
-            thread,
-            source,
-            character_offset,
-            pioneer_protocol::HISTORICAL_COMMAND_LLM_PROJECTION_VERSION,
-        )
-        .await
-    }
-
-    #[cfg(test)]
-    async fn active_payload_fragment_with_projection(
-        &self,
-        thread: &str,
-        source: &SourceRef,
-        character_offset: u64,
-        projection_version: u32,
-    ) -> Result<CanonicalFragment> {
         self.active_payload_window(
             thread,
             source,
             character_offset,
-            projection_version,
+            None,
             &[],
             SourceCursor::default(),
         )
         .await
+    }
+
+    /// Rebuild one source at a time. The owner is the manifest entry's
+    /// thread, even when a descendant is driving this operation.
+    async fn render_source(
+        &self,
+        thread: &str,
+        source: &SourceRef,
+        window: Option<(&[pioneer_crud::compaction::ManifestEntry], SourceCursor)>,
+        rendering: Option<InputRendering>,
+    ) -> Result<String> {
+        if rendering.is_none()
+            && let Some(text) = self.prepared_page.get(thread, source)
+        {
+            ensure!(
+                self.store
+                    .compaction_references_current(
+                        &self.workspace,
+                        thread,
+                        std::slice::from_ref(source)
+                    )
+                    .await?,
+                "source unavailable or stale"
+            );
+            return Ok(text.to_owned());
+        }
+        model_history::summary_source(self, thread, source, window, rendering).await
     }
 
     async fn active_payload_window(
@@ -527,7 +509,7 @@ impl CompactionRunner {
         thread: &str,
         source: &SourceRef,
         character_offset: u64,
-        projection_version: u32,
+        rendering: Option<InputRendering>,
         neighbors: &[pioneer_crud::compaction::ManifestEntry],
         cur: SourceCursor,
     ) -> Result<CanonicalFragment> {
@@ -536,7 +518,7 @@ impl CompactionRunner {
             if let Some(active) = cache.as_ref()
                 && active.thread == thread
                 && active.source == *source
-                && active.projection_version == projection_version
+                && active.rendering == rendering
             {
                 Some(active.payload.clone())
             } else {
@@ -562,32 +544,16 @@ impl CompactionRunner {
             }
             None => {
                 let text = self
-                    .store
-                    .compaction_reference_payload(&self.workspace, thread, source)
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("source unavailable or stale"))?;
-                let typed = projection_version == TRANSFER_SOURCE_TEXT_PROJECTION_VERSION
-                    && transfer::typed(source, &text);
-                let text = accepted_manifest_source_payload(source, text, projection_version)?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("compaction manifest contains non-model source")
-                    })?;
+                    .render_source(thread, source, Some((neighbors, cur)), rendering)
+                    .await?;
                 #[cfg(test)]
                 self.active_payload_loads
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                // Projection and index construction happen after the reader has
-                // been released. The cache is revision- and representation-keyed.
-                let text = historical_source_model_payload(source, text, projection_version)?;
-                let text = if typed {
-                    transfer::render(self, thread, source, text, neighbors, cur).await?
-                } else {
-                    text
-                };
                 let payload = Arc::new(IndexedPayload::new(text));
                 *self.active_payload.lock().await = Some(ActivePayload {
                     thread: thread.to_owned(),
                     source: source.clone(),
-                    projection_version,
+                    rendering,
                     payload: payload.clone(),
                 });
                 payload
@@ -596,7 +562,15 @@ impl CompactionRunner {
         payload.fragment(source, character_offset)
     }
 
+    #[cfg(test)]
     async fn reference_excerpts(&self) -> Result<&Vec<ReferenceExcerpt>> {
+        self.reference_excerpts_for(&InputRenderings::new()).await
+    }
+
+    async fn reference_excerpts_for(
+        &self,
+        renderings: &InputRenderings,
+    ) -> Result<&Vec<ReferenceExcerpt>> {
         self.reference_excerpts
             .get_or_try_init(|| async {
                 let entries = self
@@ -606,27 +580,13 @@ impl CompactionRunner {
                 let mut excerpts = Vec::with_capacity(entries.len());
                 for entry in entries {
                     let payload = self
-                        .store
-                        .compaction_reference_payload(
-                            &self.workspace,
+                        .render_source(
                             &entry.thread_id,
                             &entry.source,
+                            None,
+                            renderings.get(&entry.ordinal).copied(),
                         )
-                        .await?
-                        .ok_or_else(|| anyhow::anyhow!("reference source unavailable or stale"))?;
-                    let Some(payload) = accepted_manifest_source_payload(
-                        &entry.source,
-                        payload,
-                        COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION,
-                    )?
-                    else {
-                        anyhow::bail!("compaction reference manifest contains non-model source");
-                    };
-                    let payload = historical_source_model_payload(
-                        &entry.source,
-                        payload,
-                        COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION,
-                    )?;
+                        .await?;
                     let mut characters = payload.chars();
                     let excerpt = characters
                         .by_ref()
@@ -659,8 +619,16 @@ impl CompactionRunner {
     /// No provider, observer or source transformation runs while DB capacity is held.
     /// Dropping drive cancels queued DB work and the owned summarizer transport.
     pub async fn run(&self, cancel: CancellationToken) -> Result<CompactionExit> {
+        self.run_coordinated(cancel, None).await
+    }
+
+    async fn run_coordinated(
+        &self,
+        cancel: CancellationToken,
+        background: Option<BackgroundPublication<'_>>,
+    ) -> Result<CompactionExit> {
         let result = {
-            let work = self.drive();
+            let work = self.drive(background);
             tokio::pin!(work);
             let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
             loop {
@@ -711,7 +679,10 @@ impl CompactionRunner {
             )
             .await?;
         // The caller may have dropped run itself on its enclosing deadline.
-        self.summarizer.cleanup().await?;
+        // Settle its ticket even if the transport cleanup reports an error.
+        let cleanup = self.summarizer.cleanup().await;
+        self.release_summary(None).await;
+        cleanup?;
         let durable = self
             .store
             .compaction_operation(&self.snapshot.id)
@@ -763,7 +734,7 @@ impl CompactionRunner {
         Ok(CompactionExit::Failed(kind))
     }
 
-    async fn drive(&self) -> Result<CompactionExit> {
+    async fn drive(&self, background: Option<BackgroundPublication<'_>>) -> Result<CompactionExit> {
         let operation = &self.snapshot.id;
         let durable = self
             .store
@@ -785,7 +756,27 @@ impl CompactionRunner {
             .compaction_runner_state(operation)
             .await?
             .ok_or_else(|| anyhow::anyhow!("runner state missing"))?;
+        let check_cursor = background.as_ref().and_then(|b| b.check_cursor);
+        if let Some(cursor) = check_cursor {
+            let _ = cursor.set(state.cursor);
+        }
+        let background_cli = check_cursor.is_some()
+            && self.snapshot.admission.selection.transport != pioneer_compaction::Transport::Api;
+        let transport_failure = |state: &RunnerState, retry_after_ms| {
+            if background_cli {
+                state.background_transport_failure(
+                    self.clock.now_ms(),
+                    background_history::cli_retry_delay(state.retries, retry_after_ms),
+                )
+            } else {
+                self.attempt_failed(state, FailureKind::Transient, retry_after_ms)
+            }
+        };
         if !matches!(state.action(self.clock.now_ms()), RunnerAction::Terminal) {
+            ensure!(
+                state.has_current_projection(),
+                "incompatible compaction cursor"
+            );
             if self.observer.started(operation, &state).await.is_err() {
                 tracing::warn!("compaction observer unavailable");
             }
@@ -798,6 +789,9 @@ impl CompactionRunner {
                 .ok_or_else(|| anyhow::anyhow!("compaction operation missing"))?;
             self.ensure_execution(&durable)?;
             if durable.status == "completed" {
+                if let Some(batch) = &background {
+                    batch.gate.settled();
+                }
                 let applied = self
                     .store
                     .compaction_runner_state(operation)
@@ -841,12 +835,42 @@ impl CompactionRunner {
                         _ => unreachable!(),
                     });
                 }
-                RunnerAction::WaitUntil(deadline) => self.clock.sleep_until(deadline).await,
+                RunnerAction::WaitUntil(deadline) => {
+                    // A foreground request that needs this prefix must not
+                    // queue behind a sleeping CLI. The runner's persisted
+                    // Backoff phase is authoritative even after a crash.
+                    if background_cli
+                        && state.observation.as_ref().is_some_and(|observation| {
+                            observation.failure == Some(FailureKind::Transient)
+                        })
+                    {
+                        return Ok(CompactionExit::Deferred {
+                            due: deadline,
+                            diagnostic: state.diagnostic,
+                        });
+                    }
+                    if let Some(batch) = &background {
+                        tokio::select! { biased;
+                            _ = batch.gate.displaced_signal() => return Ok(CompactionExit::Reconcile(FailureKind::Cancelled)),
+                            _ = self.clock.sleep_until(deadline) => {}
+                        }
+                    } else {
+                        self.clock.sleep_until(deadline).await;
+                    }
+                }
                 RunnerAction::RecoverInterruptedAttempt => {
-                    let next = self.attempt_failed(&state, FailureKind::Transient, None)?;
+                    let next = transport_failure(&state, None)?;
                     state = self.persist(&state, next, None).await?;
                 }
                 RunnerAction::Prepare(purpose) => {
+                    // A conflicting writer never interrupts an issued provider
+                    // call. Persist its neutral result first, then yield before
+                    // any additional work, including corrections or retries.
+                    if let Some(batch) = &background
+                        && !batch.current().await?
+                    {
+                        return Ok(CompactionExit::Reconcile(FailureKind::Cancelled));
+                    }
                     // Corrections consume only the saved summary. Raw source
                     // freshness matters when preparing another raw portion.
                     if purpose == AttemptPurpose::Portion
@@ -911,6 +935,11 @@ impl CompactionRunner {
                     let prepared = self
                         .prepare_shared(&state, purpose, &mut portion, plan.reference_count)
                         .await?;
+                    if let Some(batch) = &background
+                        && !batch.current().await?
+                    {
+                        return Ok(CompactionExit::Reconcile(FailureKind::Cancelled));
+                    }
                     let mut claimed = state.claim(self.clock.now_ms())?;
                     claimed.observation = Some(pioneer_compaction::runner::AttemptObservation {
                         number: claimed.attempts,
@@ -963,7 +992,7 @@ impl CompactionRunner {
                                 .persist(
                                     &state,
                                     Self::diagnose(
-                                        self.attempt_failed(&state, FailureKind::Transient, None)?,
+                                        transport_failure(&state, None)?,
                                         FailureDiagnostic::new(
                                             "summarization",
                                             "attempt_deadline",
@@ -975,15 +1004,18 @@ impl CompactionRunner {
                                 .await?;
                         }
                         Some(Err(failure)) => {
+                            let next = if failure.kind == FailureKind::Transient
+                                || (background_cli && failure.code == service::CLI_INTERRUPTED)
+                            {
+                                transport_failure(&state, failure.retry_after_ms)?
+                            } else {
+                                self.attempt_failed(&state, failure.kind, failure.retry_after_ms)?
+                            };
                             state = self
                                 .persist(
                                     &state,
                                     Self::diagnose(
-                                        self.attempt_failed(
-                                            &state,
-                                            failure.kind,
-                                            failure.retry_after_ms,
-                                        )?,
+                                        next,
                                         failure.diagnostic.unwrap_or_else(|| {
                                             FailureDiagnostic::new(
                                                 "summarization",
@@ -1052,8 +1084,6 @@ impl CompactionRunner {
                             } else {
                                 prepared.reduction
                             };
-                            next.source_text_projection_version =
-                                portion.source_text_projection_version;
                             state = self.persist(&state, next, Some(&checkpoint)).await?;
                             self.release_summary(Some(&checkpoint)).await;
                         }
@@ -1074,16 +1104,36 @@ impl CompactionRunner {
                         .await?;
                 }
                 RunnerAction::Commit(checkpoint) => {
-                    match self
+                    // Serialize only the final CAS against a conflicting
+                    // foreground admission. No provider work or observer awaits
+                    // run inside this boundary.
+                    let publishing = if let Some(batch) = &background {
+                        if !batch.current().await? {
+                            return Ok(CompactionExit::Reconcile(FailureKind::Cancelled));
+                        }
+                        let Some(guard) = batch.gate.enter().await else {
+                            return Ok(CompactionExit::Reconcile(FailureKind::Cancelled));
+                        };
+                        Some(guard)
+                    } else {
+                        None
+                    };
+                    let committed = self
                         .store
                         .compaction_apply_runner(
                             operation,
                             &state,
                             self.snapshot.expected_checkpoint.as_deref(),
                         )
-                        .await?
-                    {
+                        .await?;
+                    drop(publishing);
+                    match committed {
                         CommitOutcome::Applied | CommitOutcome::AlreadyApplied => {
+                            if let Some(batch) = &background {
+                                // The CAS is durable. A matching reader need not
+                                // wait for terminal events or service cleanup.
+                                batch.gate.settled();
+                            }
                             let applied = state.applied(&checkpoint)?;
                             // Observer failures cannot roll back or regenerate a committed summary.
                             if self.observer.terminal(operation, &applied).await.is_err() {
@@ -1211,20 +1261,19 @@ impl CompactionRunner {
             return Ok(Portion {
                 request,
                 cursor: state.cursor,
-                source_text_projection_version: state.source_text_projection_version,
                 completed: vec![],
                 final_portion: true,
             });
         }
         // Build bounded reference-only excerpts before materializing the active
         // full payload. They are reused across portions and retries.
-        // Reference-only excerpts carry no cursor or coverage, so they can use
-        // current portable-text rules while retaining accepted service bodies.
         let reference_excerpts = if neutral {
             request.input.coverage_domain = pioneer_compaction::CoverageDomain::WorkingContext;
             &[][..]
         } else {
-            self.reference_excerpts().await?.as_slice()
+            self.reference_excerpts_for(&state.input_renderings)
+                .await?
+                .as_slice()
         };
         let mut reference_scopes = BTreeMap::<&str, Vec<SourceRef>>::new();
         for excerpt in reference_excerpts {
@@ -1254,8 +1303,6 @@ impl CompactionRunner {
         let first = window
             .first()
             .ok_or_else(|| anyhow::anyhow!("no source progress available"))?;
-        let mut source_text_projection_version =
-            source_text_projection_for_cursor(state, &first.source);
         if first.source.scope.starts_with("checkpoint:")
             && Some(first.source.id.as_str()) == self.snapshot.expected_checkpoint.as_deref()
             && state.previous_checkpoint == self.snapshot.expected_checkpoint
@@ -1269,7 +1316,7 @@ impl CompactionRunner {
                 &first.thread_id,
                 &first.source,
                 state.cursor.character,
-                source_text_projection_version,
+                state.input_renderings.get(&first.ordinal).copied(),
                 &window,
                 state.cursor,
             )
@@ -1306,7 +1353,7 @@ impl CompactionRunner {
         let mut completed = Vec::new();
         // Save only positions at complete unit boundaries, not a full request
         // clone each time a unit finishes. Truncate once if the next unit fails.
-        let mut boundary: Option<(usize, SourceCursor, u32, usize, bool)> = None;
+        let mut boundary: Option<(usize, SourceCursor, usize, bool)> = None;
         let origin = first.thread_id.clone();
         let base = if neutral { first.unit } else { 0 };
         let isolate_first = neutral && shared::isolate_first(&window);
@@ -1338,7 +1385,7 @@ impl CompactionRunner {
                     &entry.thread_id,
                     &entry.source,
                     cursor.character,
-                    source_text_projection_version,
+                    state.input_renderings.get(&entry.ordinal).copied(),
                     page,
                     cursor,
                 )
@@ -1361,13 +1408,12 @@ impl CompactionRunner {
             let separator = u64::from(!request.input.compact_units.is_empty());
             let units = summary_component_units(&part)?.saturating_add(separator);
             if !self.portion_fits(state, sizing.with(units), request.output_cap) {
-                if let Some((parts, saved_cursor, projection, covered, final_portion)) = boundary {
+                if let Some((parts, saved_cursor, covered, final_portion)) = boundary {
                     request.input.compact_units.truncate(parts);
                     completed.truncate(covered);
                     return Ok(Portion {
                         request,
                         cursor: saved_cursor,
-                        source_text_projection_version: projection,
                         completed,
                         final_portion,
                     });
@@ -1376,7 +1422,6 @@ impl CompactionRunner {
                     return Ok(Portion {
                         request,
                         cursor,
-                        source_text_projection_version,
                         completed,
                         final_portion: false,
                     });
@@ -1423,7 +1468,6 @@ impl CompactionRunner {
                         source: source_index,
                         character,
                     },
-                    source_text_projection_version,
                     completed,
                     final_portion: false,
                 });
@@ -1465,18 +1509,10 @@ impl CompactionRunner {
                         character: 0,
                     },
                 };
-                if let Some(next) = next {
-                    source_text_projection_version = if neutral {
-                        TRANSFER_SOURCE_TEXT_PROJECTION_VERSION
-                    } else {
-                        source_text_projection_for_new_source(&next.source)
-                    };
-                }
                 if finishes_unit {
                     boundary = Some((
                         request.input.compact_units.len(),
                         cursor,
-                        source_text_projection_version,
                         completed.len(),
                         next.is_none(),
                     ));
@@ -1485,20 +1521,18 @@ impl CompactionRunner {
                     return Ok(Portion {
                         request,
                         cursor,
-                        source_text_projection_version,
                         completed,
                         final_portion: true,
                     });
                 }
             }
         }
-        if let Some((parts, cursor, projection, covered, final_portion)) = boundary {
+        if let Some((parts, cursor, covered, final_portion)) = boundary {
             request.input.compact_units.truncate(parts);
             completed.truncate(covered);
             return Ok(Portion {
                 request,
                 cursor,
-                source_text_projection_version: projection,
                 completed,
                 final_portion,
             });
@@ -1510,7 +1544,6 @@ impl CompactionRunner {
         Ok(Portion {
             request,
             cursor,
-            source_text_projection_version,
             completed,
             final_portion: false,
         })
@@ -1586,104 +1619,6 @@ fn summary_character_units(ch: char) -> u64 {
         '\u{0}'..='\u{1f}' => 7,
         _ => ch.len_utf16() as u64,
     }
-}
-
-fn model_source_payload(source: &SourceRef, payload: String) -> Result<Option<String>> {
-    model_source_payload_for_version(source, payload, COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION)
-}
-
-fn model_source_payload_for_version(
-    source: &SourceRef,
-    payload: String,
-    projection_version: u32,
-) -> Result<Option<String>> {
-    source_model_payload(source, payload, projection_version, false)
-}
-
-// Membership was admitted before this runner started. Preserve the historical
-// service-event representation (including character offsets) for that accepted
-// work only. Payload/version authentication still precedes this transformation.
-// New manifests and execution history continue to use the current filter.
-fn accepted_manifest_source_payload(
-    source: &SourceRef,
-    payload: String,
-    projection_version: u32,
-) -> Result<Option<String>> {
-    source_model_payload(source, payload, projection_version, true)
-}
-
-fn source_model_payload(
-    source: &SourceRef,
-    payload: String,
-    projection_version: u32,
-    accepted_manifest: bool,
-) -> Result<Option<String>> {
-    use pioneer_crud::CanonicalEventModelProjection as Projection;
-    if source.scope.starts_with("event:") {
-        let event: pioneer_crud::CanonicalTurnEventPayload = serde_json::from_str(&payload)?;
-        let projection = if accepted_manifest {
-            pioneer_crud::canonical_event_model_projection_before_service_filter(&event)
-        } else {
-            pioneer_crud::canonical_event_model_projection(&event)
-        };
-        return Ok(match projection {
-            Projection::Omit => None,
-            Projection::Assistant(text) | Projection::User(text) => Some(text),
-            Projection::Commentary(text) => Some(
-                if projection_version >= COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION {
-                    pioneer_crud::portable_commentary_text(&text)
-                } else {
-                    text
-                },
-            ),
-            Projection::Input => Some(match &event {
-                pioneer_crud::CanonicalTurnEventPayload::TurnStarted(value) => {
-                    model_input_payload(&value.input)?
-                }
-                pioneer_crud::CanonicalTurnEventPayload::TurnMessageEdited(value) => {
-                    model_input_payload(&value.input)?
-                }
-                _ => anyhow::bail!("invalid input event model projection"),
-            }),
-            Projection::Default => Some(payload),
-        });
-    }
-    if source.scope.starts_with("item:") {
-        let item: pioneer_protocol::TurnItem = serde_json::from_str(&payload)?;
-        let projection = if accepted_manifest {
-            pioneer_crud::canonical_item_model_projection_before_service_filter(&item)
-        } else {
-            pioneer_crud::canonical_item_model_projection(&item)
-        };
-        return Ok(match projection {
-            Projection::Omit => None,
-            Projection::Assistant(text) | Projection::User(text) => Some(text),
-            Projection::Commentary(text) => Some(
-                if projection_version >= COMMENTARY_SOURCE_TEXT_PROJECTION_VERSION {
-                    pioneer_crud::portable_commentary_text(&text)
-                } else {
-                    text
-                },
-            ),
-            Projection::Input => anyhow::bail!("invalid item input model projection"),
-            Projection::Default => Some(payload),
-        });
-    }
-    Ok(Some(payload))
-}
-
-fn model_input_payload(inputs: &[pioneer_protocol::UserInput]) -> Result<String> {
-    let message = history::input_message(inputs)?;
-    if message.content_parts.is_empty() {
-        return Ok(message.content);
-    }
-    // SummaryInput is text-only, so serialize only the model-visible input
-    // body. Its typed attachment references and text share one representation
-    // for compact, reference_only, fragmentation and their token estimates.
-    Ok(serde_json::to_string(&serde_json::json!({
-        "content": message.content,
-        "content_parts": message.content_parts,
-    }))?)
 }
 
 #[cfg(test)]

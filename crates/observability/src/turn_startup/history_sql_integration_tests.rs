@@ -339,3 +339,143 @@ fn real_metric_stream_keeps_creator_or_absence_at_eof_and_early_drop() {
             .unwrap();
     });
 }
+
+#[test]
+fn timers_leave_history_counters_with_their_owner() {
+    with_sdk(|spans| {
+        use super::{Diagnostics, HistorySqlContext};
+        use std::time::Duration;
+
+        let parent = Startup("private-parent-turn");
+        let child = Startup("private-child-turn");
+        super::begin_inner(parent.0, Input::Text, Runtime::Acp, None, true);
+        super::delegated(parent.0);
+        super::delegated_child(parent.0, child.0);
+        super::scope_sync(Some(parent.0.into()), || {
+            assert!(Context::current().get::<Diagnostics>().is_none());
+            assert!(Context::current().get::<HistorySqlContext>().is_none());
+            super::stage_sync(Stage::HistoryCapture, || {
+                let timer = super::current_stage(Stage::CliInitialize);
+                let timer_cx = &timer.inner.as_ref().unwrap().0;
+                assert!(timer_cx.get::<Diagnostics>().is_none());
+                assert!(timer_cx.get::<HistorySqlContext>().is_none());
+                drop(timer);
+                // Dropping a timer must not close its enclosing capture.
+                super::record_work(super::Work::Pages, 2);
+                for _ in 0..40 {
+                    drop(super::current_stage(Stage::DbExecute));
+                    super::record_history_sql(Some(7), Duration::from_millis(2));
+                }
+            });
+            super::scope_sync(Some(child.0.into()), || {
+                for _ in 0..super::STAGE_LIMIT {
+                    drop(super::current_stage(Stage::ChildPrepare));
+                }
+                super::inputs_ready(child.0);
+                drop(super::cli_prompt());
+            });
+        });
+        super::runtime_output(child.0, super::Output::Text);
+        super::sent(parent.0);
+
+        let data = spans.0.lock().unwrap();
+        let span = |name: &str| data.iter().find(|sp| sp.name.as_ref() == name).unwrap();
+        let root = span("gateway.turn.startup");
+        let history = span("history.capture");
+        let timer = span("cli.session.start");
+        assert_eq!(timer.parent_span_id, history.span_context.span_id());
+        assert!(
+            !timer
+                .attributes
+                .iter()
+                .any(|a| a.key.as_str().starts_with("stage.db."))
+        );
+        assert!(
+            history
+                .attributes
+                .contains(&KeyValue::new("stage.work.pages", 2_i64))
+        );
+        assert!(
+            history
+                .attributes
+                .contains(&KeyValue::new("stage.db.execute.count", 40_i64))
+        );
+        assert!(
+            history
+                .attributes
+                .contains(&KeyValue::new("history.sql.observed.count", 40_i64))
+        );
+        assert!(
+            history
+                .attributes
+                .contains(&KeyValue::new("history.sql.observed.elapsed_ms", 80.))
+        );
+        assert_eq!(
+            data.iter()
+                .filter(|s| s
+                    .attributes
+                    .iter()
+                    .any(|a| a.key.as_str().contains(".sql.")))
+                .count(),
+            1
+        );
+        assert!(
+            root.attributes
+                .contains(&KeyValue::new("launch.path", "delegated"))
+        );
+        assert!(
+            root.attributes
+                .contains(&KeyValue::new("startup.db.spans_dropped", 16_i64))
+        );
+        assert!(
+            root.attributes
+                .contains(&KeyValue::new("startup.stage_limit_reached", true))
+        );
+        for key in [
+            "startup.ingress_to_ready_ms",
+            "startup.ingress_to_dispatch_ms",
+        ] {
+            assert!(
+                root.attributes.iter().any(|a| a.key.as_str() == key),
+                "{key}"
+            );
+        }
+    });
+}
+
+#[test]
+fn startup_spans_do_not_export_request_values() {
+    with_sdk(|spans| {
+        let turn = Startup("private-turn-key");
+        super::begin_inner(turn.0, Input::Text, Runtime::Native, None, true);
+        super::configure_request(
+            turn.0,
+            &serde_json::json!({
+                "context": {
+                    "model": "gpt-private-model",
+                    "reasoning": { "effort": "private-effort" },
+                    "workspace_id": "private-workspace",
+                    "thread_id": "private-thread",
+                    "input": [{"text": "private-message"}]
+                }
+            }),
+        );
+        super::inputs_ready(turn.0);
+        super::failure_operation(turn.0, "prepare_input");
+        super::finish(turn.0, Outcome::Failed);
+
+        let data = spans.0.lock().unwrap();
+        let root = data
+            .iter()
+            .find(|s| s.name.as_ref() == "gateway.turn.startup")
+            .unwrap();
+        for (key, value) in [
+            ("model.family", "gpt"),
+            ("reasoning.effort", "other"),
+            ("startup.failure_operation", "prepare_input"),
+        ] {
+            assert!(root.attributes.contains(&KeyValue::new(key, value)));
+        }
+        assert!(!format!("{data:?}").contains("private-"));
+    });
+}

@@ -51,7 +51,6 @@ async fn estimated_portions_preserve_escaped_unicode_and_source_cursor() {
         assert!(portion.cursor > state.cursor);
         assert_eq!(portion.cursor.character, rebuilt.chars().count() as u64);
         state.cursor = portion.cursor;
-        state.source_text_projection_version = portion.source_text_projection_version;
     }
     assert!(finished, "bounded Unicode source must finish");
     assert_eq!(rebuilt, f.model_text);

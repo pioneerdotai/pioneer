@@ -32,7 +32,6 @@ async fn recipient(f: &Fixture, name: &str, unit: u64) -> Arc<CompactionRunner> 
         .unwrap();
     let mut state = RunnerState::new(snap.admission.deadline_ms, &budget, 500, None).unwrap();
     state.reduction = Some(Default::default());
-    state.source_text_projection_version = TRANSFER_SOURCE_TEXT_PROJECTION_VERSION;
     f.store
         .compaction_activate_runner(name, &state)
         .await

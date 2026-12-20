@@ -108,6 +108,10 @@ pub(super) async fn answer(
 
 async fn drain_worker(processor: &MessageProcessor) {
     processor.poll_completed_history_checks().await.unwrap();
+    settle_worker(processor).await;
+}
+
+async fn settle_worker(processor: &MessageProcessor) {
     let settled = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if processor
@@ -154,6 +158,178 @@ async fn drain_worker(processor: &MessageProcessor) {
             .unwrap()
     );
     processor.poll_completed_history_checks().await.unwrap();
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn startup_after_an_expired_history_claim_reschedules_only_the_current_root() {
+    let provider = Arc::new(CaptureSummaryProvider::new("must not run"));
+    let mut harness =
+        setup_phase_13_compaction_harness(phase_13_provider_registry(provider.clone())).await;
+    let at = phase_13_now_secs();
+    let clock = Arc::new(ManualCompactionClock::new(at as u64 * 1000));
+    let mut processor = harness.processor.as_ref().clone();
+    processor.compaction_clock = clock.clone();
+    harness.processor = Arc::new(processor);
+    enable_worker(&harness).await;
+    let thread = "restart-root";
+    let turn = "restart-turn";
+    human_input(&harness, thread, turn, at, "question").await;
+    answer(&harness, thread, turn, at, "short answer").await;
+    let db = harness.crud_store.database_connection();
+    let processor = &harness.processor;
+    processor.arm_completed_history_preparation_barrier(turn);
+    processor.poll_completed_history_checks().await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        processor.wait_for_completed_history_preparation_barrier(),
+    )
+    .await
+    .unwrap();
+    processor.suspend_completed_history_checks().await;
+    let interrupted = check::Entity::find_by_id(turn)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    clock.set(interrupted.attempt_deadline_ms.unwrap() as u64 + 1);
+    drain_worker(processor).await;
+    let pending = check::Entity::find_by_id(turn)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.state, "pending");
+    assert_eq!(
+        pending.diagnostic.unwrap()["code"],
+        "expired_history_attempt"
+    );
+    assert_eq!(pending.descriptor, interrupted.descriptor);
+    assert!(pending.attempt_deadline_ms.is_none());
+    clock.set(pending.next_attempt_ms as u64);
+    drain_worker(processor).await;
+    let finished = check::Entity::find_by_id(turn)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(finished.outcome.as_deref(), Some("fits"));
+    assert_eq!(provider.call_count(), 0);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn background_deadline_before_first_candidate_resumes_without_another_turn() {
+    let summary = pioneer_compaction::summary::HEADINGS
+        .map(|heading| format!("{heading}\nRecovered root fact."))
+        .join("\n\n");
+    let provider = Arc::new(CaptureSummaryProvider::new(summary));
+    provider.pause_first.store(true, Ordering::SeqCst);
+    let mut harness =
+        setup_phase_13_compaction_harness(phase_13_provider_registry(provider.clone())).await;
+    let at = phase_13_now_secs();
+    let clock = Arc::new(ManualCompactionClock::new(at as u64 * 1000));
+    let mut processor = harness.processor.as_ref().clone();
+    processor.compaction_clock = clock.clone();
+    harness.processor = Arc::new(processor);
+    enable_worker(&harness).await;
+    let thread = "expired-root";
+    let turn = "expired-question";
+    human_input(&harness, thread, turn, at, "root question").await;
+    answer(&harness, thread, turn, at, &"🧪 ".repeat(200_000)).await;
+    let db = harness.crud_store.database_connection();
+    harness
+        .processor
+        .poll_completed_history_checks()
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        provider.request_recorded.notified(),
+    )
+    .await
+    .unwrap();
+    let claimed = check::Entity::find_by_id(turn)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let deadline = claimed.attempt_deadline_ms.unwrap();
+    clock.set(deadline as u64);
+    settle_worker(&harness.processor).await;
+    let pending = check::Entity::find_by_id(turn)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.state, "pending");
+    assert_eq!(pending.outcome.as_deref(), Some("retry_wait"));
+    assert_eq!(pending.failures, 1);
+    assert_eq!(pending.next_attempt_ms, deadline + 60_000);
+    assert!(pending.attempt_deadline_ms.is_none());
+    let original = pending.diagnostic.unwrap()["operation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        !harness
+            .crud_store
+            .with_maintenance_access()
+            .compaction_resume_background_deadline(
+                &original,
+                turn,
+                deadline as u64 + pioneer_compaction::OPERATION_MILLIS,
+                claimed.revision,
+            )
+            .await
+            .unwrap(),
+        "the expired claim cannot reopen its own operation"
+    );
+    let owner = crate::compaction::native_owner(&harness.workspace_id, thread);
+    assert!(
+        harness
+            .crud_store
+            .compaction_head(&owner)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    harness.processor.suspend_completed_history_checks().await;
+    clock.set(pending.next_attempt_ms as u64 - 1);
+    drain_worker(&harness.processor).await;
+    assert_eq!(provider.call_count(), 1);
+    clock.set(pending.next_attempt_ms as u64);
+    drain_worker(&harness.processor).await;
+    let done = check::Entity::find_by_id(turn)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        done.outcome.as_deref(),
+        Some("compacted"),
+        "{:?}",
+        done.diagnostic
+    );
+    assert!(
+        harness
+            .crud_store
+            .compaction_head(&owner)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let operations = pioneer_entity::compaction_operation::Entity::find()
+        .all(&db)
+        .await
+        .unwrap();
+    assert!(
+        operations
+            .iter()
+            .any(|op| op.id == original && op.status == "completed" && op.attempts >= 2)
+    );
+    let calls = provider.call_count();
+    drain_worker(&harness.processor).await;
+    assert_eq!(provider.call_count(), calls);
 }
 
 #[pioneer_postgres_test::postgres_test]
@@ -1521,7 +1697,7 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
 }
 
 #[tokio::test]
-async fn real_composer_native_start_preempts_background_owned_by_the_visible_root() {
+async fn composer_captures_history_while_the_visible_root_is_still_summarizing() {
     pioneer_postgres_test::with_database(async |fixture| {
     let provider = Arc::new(CaptureSummaryProvider::new(
         r#"<task_result>{"summary":"foreground completed","data":{"answer":"ready"}}</task_result>"#,
@@ -1545,7 +1721,7 @@ async fn real_composer_native_start_preempts_background_owned_by_the_visible_roo
         workspace_id: workspace,
     };
     // review_enabled_processor defaults to echo, while this registry exposes
-    // summary-capture. Admit the actual root summarizer before testing preemption.
+    // summary-capture. Admit the actual root summarizer before pausing the background call.
     harness
         .processor
         .apply_compaction_settings(pioneer_compaction::CompactionSettings {
@@ -1630,8 +1806,9 @@ async fn real_composer_native_start_preempts_background_owned_by_the_visible_roo
             .is_some_and(|handle| !handle.is_finished())
     }));
     drop(background);
-    // Do not release the summarizer double. The new foreground must cancel
-    // the root background owner, join its cleanup and enter its technical child.
+    // Capture must make progress even with the actual root provider paused.
+    // The oversized request may need that provider's result after sizing.
+    harness.processor.arm_completed_history_preparation_barrier("__native_history_captured__");
     let request = generate_test_request_id("priority-composer", "start");
     harness
         .processor
@@ -1648,6 +1825,19 @@ async fn real_composer_native_start_preempts_background_owned_by_the_visible_roo
         .await;
     let response = recv_response_by_id(&mut rx, &request).await;
     let _: TurnStartResponse = serde_json::from_value(response.result).unwrap();
+    tokio::time::timeout(Duration::from_secs(30),
+        harness.processor.wait_for_completed_history_preparation_barrier()
+    ).await.expect("Composer capture must not join root cleanup");
+    let jobs = harness.processor.completed_history_checks.lock().await;
+    let active = jobs.get(&(harness.workspace_id.clone(), "priority-composer-root".to_owned())).unwrap();
+    assert!(active.handle.as_ref().is_some_and(|handle| !handle.is_finished()));
+    drop(jobs);
+    let stopped = pioneer_entity::compaction_execution_stop::Entity::find()
+        .filter(pioneer_entity::compaction_execution_stop::Column::TurnId.eq("priority-old-answer"))
+        .one(&harness.crud_store.database_connection()).await.unwrap();
+    assert!(stopped.is_none(), "new human input is not an explicit Stop");
+    provider.release_paused_call();
+    harness.processor.release_completed_history_preparation_barrier();
     // The paused request contains the large root transcript. Avoid cloning
     // it on every poll of this current-thread runtime while the child starts.
     let foreground = tokio::time::timeout(Duration::from_secs(30), async {
@@ -1692,7 +1882,7 @@ async fn real_composer_native_start_preempts_background_owned_by_the_visible_roo
             .await
             .unwrap();
         panic!(
-            "technical Composer foreground must preempt root background without manual release, \
+            "technical Composer must complete with the accepted input, \
              background={:?}, runs={runs:?}, child turns={child_turns:?}, provider calls={}",
             old.and_then(|row| row.outcome),
             provider.call_count(),
@@ -1718,7 +1908,10 @@ async fn real_composer_native_start_preempts_background_owned_by_the_visible_roo
         }
     })
     .await
-    .expect("foreground must join the cancelled root owner, not bypass its physical key");
+    .expect("the admitted root batch must settle after releasing the provider");
+    assert!(harness.crud_store.compaction_head(&crate::compaction::native_owner(
+        &harness.workspace_id,"priority-composer-root"
+    )).await.unwrap().is_some(), "a superseded check can still publish its admitted prefix");
     let old = check::Entity::find_by_id("priority-old-answer")
         .one(&harness.crud_store.database_connection())
         .await
@@ -1759,4 +1952,274 @@ async fn real_composer_native_start_preempts_background_owned_by_the_visible_roo
     harness.processor.suspend_completed_history_checks().await;
     Ok(())
     }).await.unwrap();
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn native_and_cli_rebudget_a_publication_racing_the_accepted_capture() {
+    publication_racing_capture(PublishedHistory::QuestionAndAnswer).await;
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn native_finishes_only_the_uncovered_answer_and_cli_reuses_the_result() {
+    publication_racing_capture(PublishedHistory::QuestionOnly).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublishedHistory {
+    QuestionOnly,
+    QuestionAndAnswer,
+}
+
+async fn publication_racing_capture(published: PublishedHistory) {
+    let summary = [
+        "Goal and constraints",
+        "Decisions and rationale",
+        "Completed work and results",
+        "Failed attempts and unknowns",
+        "Current work and next step",
+        "Source references",
+    ]
+    .map(|heading| format!("## {heading}\nroot-prepared-checkpoint-fact"))
+    .join("\n\n");
+    let provider = Arc::new(CaptureSummaryProvider::new(&summary));
+    let harness =
+        setup_phase_13_compaction_harness(phase_13_provider_registry(provider.clone())).await;
+    enable_worker(&harness).await;
+    let at = phase_13_now_secs();
+
+    human_input(&harness, "warm-root", "first", at, "first question").await;
+    answer(
+        &harness,
+        "warm-root",
+        "first",
+        at,
+        &format!("old-answer-marker {}", "🧪 ".repeat(200_000)),
+    )
+    .await;
+    provider.pause_first.store(true, Ordering::SeqCst);
+    harness
+        .processor
+        .poll_completed_history_checks()
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        provider.request_recorded.notified(),
+    )
+    .await
+    .expect("the first batch should reach the provider");
+    // The oversized answer starts its own batch. Interrupting the first
+    // batch can publish only the question, even if the answer already exists.
+    let owner = crate::compaction::native_owner(&harness.workspace_id, "warm-root");
+    if published == PublishedHistory::QuestionAndAnswer {
+        provider.pause_first.store(true, Ordering::SeqCst);
+        provider.release_paused_call();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            provider.request_recorded.notified(),
+        )
+        .await
+        .expect("the answer batch should reach the provider");
+    }
+    let captured_head = harness.crud_store.compaction_head(&owner).await.unwrap();
+    assert_eq!(
+        captured_head.is_some(),
+        published == PublishedHistory::QuestionAndAnswer
+    );
+    human_input(
+        &harness,
+        "warm-root",
+        "warm-root-next",
+        at + 1,
+        "uncovered-next-input",
+    )
+    .await;
+    let deadline = u64::try_from(chrono::Utc::now().timestamp_millis())
+        .unwrap()
+        .saturating_add(pioneer_compaction::OPERATION_MILLIS);
+    let transfer = harness
+        .processor
+        .capture_cli_transfer_projection(
+            &harness.workspace_id,
+            "warm-root",
+            "warm-root-next",
+            deadline,
+        )
+        .await
+        .unwrap();
+    assert_eq!(transfer.expected_checkpoint, captured_head);
+    harness
+        .processor
+        .arm_completed_history_preparation_barrier("__native_history_captured__");
+    let events = Arc::new(pioneer_runtime_events::ExecutionEventHub::new());
+    let context = NativeContext {
+        context_budget: None,
+        summary_context: None,
+        overflow_recovery: false,
+        recovery_deadline_ms: None,
+        workspace_id: harness.workspace_id.clone(),
+        thread_id: "warm-root".into(),
+        turn_id: "warm-root-next".into(),
+        conversation_thread_id: None,
+        provider_instance: "openai".into(),
+        provider: provider.clone(),
+        events: events.clone(),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+    };
+    let controller =
+        crate::compaction::GatewayNativeContextController::new(Arc::downgrade(&harness.processor));
+    let prepare = controller.prepare(
+        &context,
+        ChatRequest {
+            tool_declarations: None,
+            service_mode: None,
+            model: "test-model".into(),
+            messages: vec![pioneer_provider::ChatMessage::user("uncovered-next-input")],
+            temperature: None,
+            max_tokens: Some(1024),
+            tools: None,
+            tool_choice: None,
+            parallel_tool_calls: None,
+            reasoning: None,
+            compiled_prompt: None,
+        },
+        None,
+        false,
+    );
+
+    tokio::pin!(prepare);
+    tokio::select! {
+        _ = harness.processor.wait_for_completed_history_preparation_barrier() => {}
+        _ = &mut prepare => panic!("foreground did not pause after capture"),
+        _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("foreground joined background before sizing"),
+    }
+    provider.release_paused_call();
+    drain_worker(&harness.processor).await;
+    let published_head = harness
+        .crud_store
+        .compaction_head(&owner)
+        .await
+        .unwrap()
+        .expect("old batch published");
+    assert_ne!(Some(&published_head), captured_head.as_ref());
+    {
+        let requests = provider.requests.lock().unwrap();
+        let saw = |marker: &str| {
+            requests
+                .iter()
+                .flat_map(|r| &r.messages)
+                .any(|m| m.content.contains(marker))
+        };
+        assert!(saw("first question"));
+        assert_eq!(
+            saw("old-answer-marker"),
+            published == PublishedHistory::QuestionAndAnswer
+        );
+    }
+    let background_calls = provider.call_count();
+    harness
+        .processor
+        .release_completed_history_preparation_barrier();
+    let prepared = prepare.await.unwrap();
+    let head = harness
+        .crud_store
+        .compaction_head(&owner)
+        .await
+        .unwrap()
+        .unwrap();
+    let calls = provider.call_count();
+    match published {
+        PublishedHistory::QuestionAndAnswer => {
+            assert_eq!(head, published_head);
+            assert_eq!(
+                calls, background_calls,
+                "the winning checkpoint already fits"
+            );
+        }
+        PublishedHistory::QuestionOnly => {
+            assert_ne!(
+                head, published_head,
+                "the oversized answer still needs a checkpoint"
+            );
+            let requests = provider.requests.lock().unwrap();
+            let foreground = &requests[background_calls..];
+            assert!(
+                foreground
+                    .iter()
+                    .flat_map(|r| &r.messages)
+                    .any(|m| m.content.contains("old-answer-marker")),
+                "the uncovered answer must reach the summarizer"
+            );
+            assert!(
+                foreground
+                    .iter()
+                    .flat_map(|r| &r.messages)
+                    .all(|m| !m.content.contains("first question")),
+                "the covered question must not be summarized twice"
+            );
+        }
+    }
+    let messages = prepared.request.messages;
+    assert!(
+        messages
+            .iter()
+            .any(|message| message.content.contains("uncovered-next-input"))
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| message.content.contains("old-answer-marker"))
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message
+                .provenance
+                .as_ref()
+                .is_some_and(|origin| origin.sources.iter().any(|source| source.id == head)))
+            .count(),
+        1
+    );
+    // CLI captured history before publication. It must adopt the final head
+    // without replaying either the covered prefix or the answer.
+    let mut diagnostic = pioneer_crud::compaction::HistoryCheckDiagnostic::default();
+    let outcome = crate::compaction::prepare_completed_history_owned(
+        &harness.processor,
+        &harness.crud_store,
+        &harness.workspace_id,
+        "warm-root",
+        "warm-root-next",
+        &pioneer_compaction::ModelSelection {
+            transport: pioneer_compaction::Transport::Claude,
+            instance: "fixture-cli".into(),
+            model: "unknown-cli-model".into(),
+            service_mode: None,
+            context_authority: None,
+            context_window: None,
+            effort: None,
+        },
+        &pioneer_compaction::CompactionSettings::default(),
+        None,
+        Arc::new(HistoricalCommandBackgroundObserver),
+        tokio_util::sync::CancellationToken::new(),
+        crate::compaction::ContextWorkPriority::Foreground,
+        Some(deadline),
+        None,
+        0,
+        None,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        Some(transfer),
+        None,
+        None,
+        &mut diagnostic,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, pioneer_crud::compaction::HistoryCheckOutcome::Fits);
+    assert_eq!(calls, provider.call_count());
+    assert_eq!(
+        harness.crud_store.compaction_head(&owner).await.unwrap(),
+        Some(head)
+    );
+    events.shutdown_progress().await;
 }

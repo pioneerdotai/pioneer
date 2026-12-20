@@ -127,6 +127,7 @@ impl Fixture {
                     params,
                     None,
                     admission,
+                    None,
                 )
                 .await
         })
@@ -1094,6 +1095,7 @@ async fn fresh_processor_replays_the_committed_turn_without_starting_provider_ag
             f.params(TURN),
             None,
             admission,
+            None,
         ),
     )
     .await

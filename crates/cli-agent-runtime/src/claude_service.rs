@@ -44,7 +44,19 @@ pub struct ClaudeService {
     config: ClaudeServiceConfig,
     attempt: Mutex<Option<Attempt>>,
 }
+type AskLaunchKey = (String, Option<String>, String, u64);
+impl ClaudeServiceRequest {
+    fn launch_key(&self) -> AskLaunchKey {
+        (
+            self.model.clone(),
+            self.effort.clone(),
+            self.instructions.clone(),
+            self.output_cap,
+        )
+    }
+}
 struct Attempt {
+    prepared: Option<AskLaunchKey>,
     process: CLIAgentProcess,
     _directory: tempfile::TempDir,
 }
@@ -76,6 +88,65 @@ impl ClaudeService {
             ..Self::new(config)
         }
     }
+    /// Launch only the isolated Ask command. No stdin or attachment bytes
+    /// are available before the authorized request consumes this attempt.
+    pub fn prestart_ask(&mut self, request: &ClaudeServiceRequest) -> Result<()> {
+        ensure!(
+            self.ask && request.input.is_empty(),
+            "expected an empty Ask launch"
+        );
+        ensure!(
+            self.attempt.get_mut().is_none(),
+            "Ask process already started"
+        );
+        let mut attempt = self.spawn_attempt(request)?;
+        attempt.prepared = Some(request.launch_key());
+        *self.attempt.get_mut() = Some(attempt);
+        Ok(())
+    }
+
+    fn spawn_attempt(&self, request: &ClaudeServiceRequest) -> Result<Attempt> {
+        let _session = self.ask.then(|| {
+            pioneer_observability::turn_startup::current_stage(
+                pioneer_observability::turn_startup::Stage::CliInitialize,
+            )
+        });
+        let directory = tempfile::tempdir()?;
+        let mut config = process_config(&self.config, directory.path(), request)?;
+        if self.ask {
+            // Even a non-streaming caller must validate the tool-free init frame.
+            let output_format = config
+                .args
+                .iter()
+                .position(|arg| arg == "--output-format")
+                .ok_or_else(|| anyhow::anyhow!("Missing Claude output format"))?;
+            config.args[output_format + 1] = "stream-json".into();
+            config.args.push("--include-partial-messages".into());
+            if self.structured_input {
+                config
+                    .args
+                    .extend(["--input-format".into(), "stream-json".into()]);
+            }
+            config.args.extend([
+                "--strict-mcp-config".into(),
+                "--mcp-config".into(),
+                r#"{"mcpServers":{}}"#.into(),
+                "--setting-sources=".into(),
+            ]);
+        }
+        let process = spawn_cli_agent_process(&config)?;
+        Ok(Attempt {
+            process,
+            _directory: directory,
+            prepared: None,
+        })
+    }
+
+    pub fn with_ask_deltas(mut self, deltas: Option<tokio::sync::mpsc::Sender<String>>) -> Self {
+        self.deltas = deltas;
+        self
+    }
+
     pub async fn summarize(
         &self,
         request: ClaudeServiceRequest,
@@ -131,41 +202,24 @@ impl ClaudeService {
     ) -> Result<Vec<u8>> {
         let result = {
             let mut owner = self.attempt.lock().await;
-            ensure!(owner.is_none(), "previous service attempt needs cleanup");
+            if let Some(attempt) = owner.as_mut() {
+                let key = attempt
+                    .prepared
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("previous service attempt needs cleanup"))?;
+                ensure!(key == request.launch_key(), "Ask process arguments changed");
+            }
             ensure!(
                 Instant::now() < deadline,
                 "Claude service deadline exceeded"
             );
-            let directory = tempfile::tempdir()?;
-            let mut config = process_config(&self.config, directory.path(), request)?;
-            if self.ask {
-                // Even a non-streaming caller must validate the tool-free init frame.
-                let output_format = config
-                    .args
-                    .iter()
-                    .position(|arg| arg == "--output-format")
-                    .ok_or_else(|| anyhow::anyhow!("Missing Claude output format"))?;
-                config.args[output_format + 1] = "stream-json".into();
-                config.args.push("--include-partial-messages".into());
-                if self.structured_input {
-                    config
-                        .args
-                        .extend(["--input-format".into(), "stream-json".into()]);
-                }
-                config.args.extend([
-                    "--strict-mcp-config".into(),
-                    "--mcp-config".into(),
-                    r#"{"mcpServers":{}}"#.into(),
-                    "--setting-sources=".into(),
-                ]);
+            if owner.is_none() {
+                *owner = Some(self.spawn_attempt(request)?);
             }
-            let mut process = spawn_cli_agent_process(&config)?;
-            let (stdout, mut stdin) = process.take_stdio()?;
-            *owner = Some(Attempt {
-                process,
-                _directory: directory,
-            });
+            let (stdout, mut stdin) = owner.as_mut().unwrap().process.take_stdio()?;
+            let ask = self.ask;
             let write = async move {
+                let _prompt = ask.then(pioneer_observability::turn_startup::cli_prompt);
                 stdin.write_all(input).await?;
                 stdin.shutdown().await
             };
@@ -580,6 +634,25 @@ mod tests {
             output_cap: 1024,
         }
     }
+    #[test]
+    fn ask_prestart_pins_launch_options_but_allows_late_transcript() {
+        let mut req = request();
+        let key = req.launch_key();
+        req.input.clear();
+        assert_eq!(req.launch_key(), key);
+        req.model.push('x');
+        assert_ne!(req.launch_key(), key);
+        req = request();
+        req.effort = Some("other".to_owned());
+        assert_ne!(req.launch_key(), key);
+        req = request();
+        req.instructions.push('x');
+        assert_ne!(req.launch_key(), key);
+        req = request();
+        req.output_cap += 1;
+        assert_ne!(req.launch_key(), key);
+    }
+
     #[test]
     fn rejects_incomplete_or_changed_model_and_counts_cached_input() {
         let value = json!({"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","result":"summary",

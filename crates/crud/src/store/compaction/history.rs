@@ -281,6 +281,17 @@ impl CrudStore {
             .await
     }
 
+    pub async fn compaction_context_payload(
+        &self,
+        workspace: &str,
+        thread: &str,
+        reference: &SourceRef,
+    ) -> Result<Option<(String, Option<String>)>> {
+        self.compaction_store()
+            .compaction_context_payload(workspace, thread, reference)
+            .await
+    }
+
     pub async fn compaction_reference_payload(
         &self,
         workspace: &str,
@@ -494,28 +505,18 @@ impl CrudStore {
         workspace: &str,
         thread: &str,
         root: &SourceRef,
-        fingerprint: &str,
         covered: &[SourceRef],
         item_aliases: &std::collections::BTreeSet<(String, String, String)>,
         covered_input_turns: &std::collections::BTreeSet<&str>,
         current_turn: &str,
         dispatch_item_prefix: &str,
         use_manifest: bool,
-    ) -> Result<
-        Option<(
-            i64,
-            pioneer_compaction::frozen::FrozenMessageRef,
-            serde_json::Value,
-            Vec<pioneer_crud_compaction::history::CheckpointPrefixEvent>,
-            Vec<pioneer_compaction::SourceRef>,
-        )>,
-    > {
+    ) -> Result<Option<pioneer_crud_compaction::history::CheckpointHistoryTail>> {
         self.compaction_store()
             .checkpoint_history_tail(
                 workspace,
                 thread,
                 root,
-                fingerprint,
                 covered,
                 item_aliases,
                 covered_input_turns,

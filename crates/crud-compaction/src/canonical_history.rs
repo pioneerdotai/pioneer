@@ -1115,6 +1115,40 @@ fn exact_canonical_revision(reference: &SourceRef, kind: CanonicalSource) -> Res
     Ok(revision)
 }
 
+/// Capture the tool locator with its revision-checked body. Only a canonical
+/// tool result can supply an item id, regardless of the shape of the JSON.
+pub async fn compaction_context_payload(
+    db: &PostgresDatabase,
+    workspace: &str,
+    thread: &str,
+    reference: &SourceRef,
+) -> Result<Option<(String, Option<String>)>> {
+    let turn = reference
+        .scope
+        .strip_prefix("context:")
+        .context("expected context source")?;
+    let revision = exact_canonical_revision(reference, CanonicalSource::ProviderContext)?;
+    let projection = turn_llm_context_projection(workspace, thread, &[turn]);
+    let row = projection
+        .query
+        .select_only()
+        .column(turn_llm_context::Column::Payload)
+        .expr(projection.paging.source_type)
+        .expr(projection.paging.item_id)
+        .filter(projection.id.eq(reference.id.as_str()))
+        .filter(projection.revision.eq(revision))
+        .filter(projection.present.eq(1_i64))
+        .into_tuple::<(String, String, Option<String>)>()
+        .one(db)
+        .await?;
+    Ok(row.map(|(payload, kind, item)| {
+        (
+            payload,
+            item.filter(|id| kind == "tool_result_v2" && !id.is_empty()),
+        )
+    }))
+}
+
 pub async fn compaction_reference_payload(
     db: &PostgresDatabase,
     workspace: &str,

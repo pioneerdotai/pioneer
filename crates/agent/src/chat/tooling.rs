@@ -853,67 +853,6 @@ fn metadata_string_array(metadata: &ToolMetadata, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn web_search_results_from_metadata(
-    metadata: &ToolMetadata,
-) -> Vec<pioneer_protocol::WebSearchResultItem> {
-    metadata
-        .get("results")
-        .and_then(ToolMetadataValue::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    serde_json::from_value::<WebSearchModelPayloadResult>(item.to_json()).ok()
-                })
-                .map(|result| pioneer_protocol::WebSearchResultItem {
-                    rank: result.rank,
-                    title: result.title,
-                    url: result.url,
-                    snippet: result.snippet,
-                    source: result.source,
-                    published_at: result.published_at,
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
-}
-
-#[derive(serde::Deserialize)]
-struct WebSearchModelPayloadResult {
-    rank: usize,
-    title: String,
-    url: String,
-    #[serde(default)]
-    snippet: String,
-    source: String,
-    #[serde(default)]
-    published_at: Option<String>,
-}
-
-fn web_fetch_links_from_metadata(metadata: &ToolMetadata) -> Vec<pioneer_protocol::WebFetchLink> {
-    metadata
-        .get("links")
-        .and_then(ToolMetadataValue::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let fields = item.as_object()?;
-                    let text = fields.get("text").and_then(ToolMetadataValue::as_str)?;
-                    let url = fields
-                        .get("url")
-                        .or_else(|| fields.get("href"))
-                        .and_then(ToolMetadataValue::as_str)?;
-                    Some(pioneer_protocol::WebFetchLink {
-                        text: text.to_owned(),
-                        url: url.to_owned(),
-                    })
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
-}
-
 #[derive(Debug, Clone)]
 pub(super) struct ProjectedToolItemInput {
     pub id: String,
@@ -1238,24 +1177,14 @@ pub(super) fn build_tool_turn_item(input: ProjectedToolItemInput) -> TurnItem {
             });
             let provider = metadata_string(&metadata, "provider");
             let took_ms = metadata_u64(&metadata, "tookMs");
-            let results = web_search_results_from_metadata(&metadata);
+            let results = pioneer_tools::web_search_results_from_metadata(&metadata);
             let result_count = metadata_usize(&metadata, "resultCount").or(Some(results.len()));
             let summary = storage_summary.clone().unwrap_or_else(|| {
                 summary_payload(
-                    query
-                        .as_ref()
-                        .map(|query| {
-                            format!(
-                                "web_search found {} result(s) for {query}",
-                                result_count.unwrap_or(results.len())
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            format!(
-                                "web_search found {} result(s)",
-                                result_count.unwrap_or(results.len())
-                            )
-                        }),
+                    pioneer_tools::web_search_title(
+                        query.as_deref(),
+                        result_count.unwrap_or(results.len()),
+                    ),
                     Vec::new(),
                     metadata.clone(),
                     metadata_bool(&metadata, "truncated").unwrap_or(false),
@@ -1304,12 +1233,10 @@ pub(super) fn build_tool_turn_item(input: ProjectedToolItemInput) -> TurnItem {
             let truncated = truncated_bool.then_some(JsonValue::Bool(true));
             let title = metadata_string(&metadata, "title");
             let word_count = metadata_usize(&metadata, "wordCount");
-            let links = web_fetch_links_from_metadata(&metadata);
+            let links = pioneer_tools::web_fetch_links_from_metadata(&metadata);
             let summary = storage_summary.clone().unwrap_or_else(|| {
                 summary_payload(
-                    url.as_ref()
-                        .map(|url| format!("Fetched {url}"))
-                        .unwrap_or_else(|| "web_fetch completed".to_owned()),
+                    pioneer_tools::web_fetch_title(url.as_deref()),
                     vec![
                         status_code
                             .map(|code| format!("HTTP {code}"))
@@ -1371,9 +1298,7 @@ pub(super) fn build_tool_turn_item(input: ProjectedToolItemInput) -> TurnItem {
             let truncated = metadata_bool(&metadata, "truncated");
             let summary = storage_summary.clone().unwrap_or_else(|| {
                 summary_payload(
-                    url.as_ref()
-                        .map(|url| format!("Downloaded {url}"))
-                        .unwrap_or_else(|| "download completed".to_owned()),
+                    pioneer_tools::download_title(url.as_deref()),
                     path.iter().cloned().collect::<Vec<_>>(),
                     metadata.clone(),
                     truncated.unwrap_or(false),

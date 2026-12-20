@@ -10295,7 +10295,18 @@ mod tests {
                 DomainRuntimeState::AuthRequired,
             )
             .await;
-            assert!(!service.task_exists(&id).await);
+            // The actor publishes AuthRequired before its owner joins it
+            // and removes the handle. Synchronize with the OAuth event
+            // handler through the same installation gate it holds across stop.
+            {
+                let _guard = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    service.installation_lifecycle_guard("workspace", &workspace_id, &row.name),
+                )
+                .await
+                .expect("OAuth loss handler should finish retiring the runtime");
+                assert!(!service.task_exists(&id).await);
+            }
             service.oauth().disconnect(&id).await.unwrap();
             service.stop_oauth_connection(&row).await;
             assert!(

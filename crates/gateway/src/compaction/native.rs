@@ -55,6 +55,7 @@ pub(super) async fn prepare_native_projection(
         clock,
         accepted_projection.map(AcceptedProjection::Descriptor),
         processor,
+        None,
     )
     .await
 }
@@ -294,6 +295,7 @@ async fn prepare_native_projection_with_prepared(
     clock: Arc<dyn CompactionClock>,
     mut accepted_projection: Option<AcceptedProjection>,
     processor: Option<&crate::message::MessageProcessor>,
+    foreground: Option<&ContextCompactionLease>,
 ) -> Result<NativePreparedRequest> {
     let workspace = context.workspace_id.as_str();
     let thread = context.thread_id.as_str();
@@ -321,7 +323,7 @@ async fn prepare_native_projection_with_prepared(
         let version = store
             .compaction_projection_version(workspace, thread)
             .await?;
-        let (head, projection_checkpoint) = match &accepted_projection {
+        let (mut head, projection_checkpoint) = match &accepted_projection {
             Some(AcceptedProjection::Prepared(prepared)) => (
                 prepared.expected_checkpoint.clone(),
                 prepared.checkpoint.clone(),
@@ -331,7 +333,7 @@ async fn prepare_native_projection_with_prepared(
                 (head.clone(), head)
             }
         };
-        let basis = if let Some(checkpoint) = &projection_checkpoint {
+        let mut basis = if let Some(checkpoint) = &projection_checkpoint {
             store
                 .compaction_checkpoint_source(workspace, thread, checkpoint)
                 .await?
@@ -473,367 +475,438 @@ async fn prepare_native_projection_with_prepared(
             super::frozen::order_history_by_creation(&store, workspace, &mut request.messages)
                 .await?;
         }
-        if request.messages.iter().any(|message| {
-            message.content_parts.iter().any(|part| match part {
-                pioneer_provider::MessageContentPart::File { file } => {
-                    file.artifact.is_some() || matches!(&file.source, pioneer_provider::AttachmentDataSource::Reference { reference } if reference.starts_with("pioneer-artifact:"))
-                }
-                pioneer_provider::MessageContentPart::Image { image } => {
-                    image.artifact.is_some() || matches!(&image.source, pioneer_provider::AttachmentDataSource::Reference { reference } if reference.starts_with("pioneer-artifact:"))
-                }
-                pioneer_provider::MessageContentPart::Text { .. }
-                | pioneer_provider::MessageContentPart::Audio { .. }
-                | pioneer_provider::MessageContentPart::Video { .. } => false,
-            })
-        }) {
-            let processor = processor.context(
-                "native historical artifacts require the authoritative Gateway resolver",
-            )?;
-            request.messages = processor
-                .materialize_historical_artifacts(workspace, request.messages)
-                .await?;
-        }
-        if matches!(&accepted_projection, Some(AcceptedProjection::Prepared(_))) {
-            observe_reused_projection(store, workspace, thread);
-        }
-        request.service_mode = match context
-            .context_budget
-            .as_ref()
-            .and_then(|budget| budget.service_mode.clone())
-        {
-            Some(plan) => Some(plan),
-            None => Some(
-                pioneer_provider::catalog::service::capture_plan(
-                    context.provider.as_ref(),
-                    &request.model,
-                    None,
-                )
-                .await?,
-            ),
-        };
-        let budget = super::native_budget::effective(
-            context.provider.as_ref(),
-            &context.provider_instance,
-            &request.model,
-            context.context_budget.as_ref(),
-            None,
-        )
-        .await?;
-        let api_identity = format!(
-            "{}:{}",
-            context.provider.name(),
-            context
-                .provider
-                .authority_fingerprint()
-                .unwrap_or("unbound")
-        );
-        // Freeze the adapter's media bytes and message positions once. The
-        // text-only alternatives keep the same media estimates and authority.
-        let mut candidates = Vec::new();
-        for message in &mut request.messages {
-            let Some((reference, check_dispatch)) = thread_pages::take_fresh_reference(message)?
-            else {
-                continue;
-            };
-            ensure!(
-                reference.workspace_id == workspace
-                    && reference.thread_id == thread
-                    && reference.turn_id == context.turn_id,
-                "thread page presentation crosses its execution scope"
-            );
-            if check_dispatch
-                && !super::thread_pages::recheck_pending_page(store, &reference, message).await?
+        // A foreground lease defers any new batch. Only a batch which was
+        // already live can advance this head. Retain the pre-adapter input
+        // for one re-budget in that case, before resolving media or tools.
+        let mut retry = foreground
+            .filter(|lease| lease.overlapped_batch())
+            .map(|_| request.clone());
+        loop {
+            if request.messages.iter().any(|message| {
+                message.content_parts.iter().any(|part| match part {
+                    pioneer_provider::MessageContentPart::File { file } => {
+                        file.artifact.is_some() || matches!(&file.source, pioneer_provider::AttachmentDataSource::Reference { reference } if reference.starts_with("pioneer-artifact:"))
+                    }
+                    pioneer_provider::MessageContentPart::Image { image } => {
+                        image.artifact.is_some() || matches!(&image.source, pioneer_provider::AttachmentDataSource::Reference { reference } if reference.starts_with("pioneer-artifact:"))
+                    }
+                    pioneer_provider::MessageContentPart::Text { .. }
+                    | pioneer_provider::MessageContentPart::Audio { .. }
+                    | pioneer_provider::MessageContentPart::Video { .. } => false,
+                })
+            }) {
+                let processor = processor.context(
+                    "native historical artifacts require the authoritative Gateway resolver",
+                )?;
+                request.messages = processor
+                    .materialize_historical_artifacts(workspace, request.messages)
+                    .await?;
+            }
+            if matches!(&accepted_projection, Some(AcceptedProjection::Prepared(_))) {
+                observe_reused_projection(store, workspace, thread);
+            }
+            request.service_mode = match context
+                .context_budget
+                .as_ref()
+                .and_then(|budget| budget.service_mode.clone())
             {
-                continue;
-            }
-            candidates.push((message.clone(), reference));
-        }
-        let confirmed_declarations = request.tool_declarations.clone();
-        let materialized = context.provider.prepare_input_budget(request).await?;
-        let media = materialized.media;
-        let mut prepared = materialized.request;
-        let uses_declarations = prepared.tool_declarations.is_some();
-        let mut replacements = Vec::new();
-        for (candidate, reference) in candidates {
-            let Some((index, message)) = prepared
-                .messages
-                .iter()
-                .enumerate()
-                .find(|(_, message)| thread_pages::same_result(message, &candidate))
-            else {
-                continue;
+                Some(plan) => Some(plan),
+                None => Some(
+                    pioneer_provider::catalog::service::capture_plan(
+                        context.provider.as_ref(),
+                        &request.model,
+                        None,
+                    )
+                    .await?,
+                ),
             };
-            // Preview follow-ups may have moved this result. Only its text
-            // changes, so every materialized media index remains valid.
-            let pointer = thread_pages::pointer_content(&reference);
-            let size = pioneer_compaction::estimator::json_string_content_size(&message.content)
-                .utf16_units;
-            let pointer_size =
-                pioneer_compaction::estimator::json_string_content_size(&pointer).utf16_units;
-            if size > pointer_size {
-                replacements.push((size - pointer_size, index, pointer, reference));
-            }
-        }
-        let mut selected = Vec::new();
-        let (full, mut receipt, input) = loop {
-            let full =
-                NativeRequestProjection::full(prepared, media.clone(), budget.clone(), recovery)?;
-            let receipt = NativeInputReceipt::for_request(
-                &full.request,
+            let budget = super::native_budget::effective(
+                context.provider.as_ref(),
                 &context.provider_instance,
-                &api_identity,
-                version,
-                basis.clone(),
-            )?;
-            let input = receipt.calibrated_estimate(
-                full.estimated_input_tokens,
-                &full.message_input_tokens,
-                measured.as_ref(),
-            )?;
-            if budget.fits_estimate(input, full.output_reserve, recovery) {
-                break (full, receipt, input);
-            }
-            let result_reader = "threads_tools_result_read";
-            let can_read = match full.request.tool_choice.as_ref() {
-                Some(pioneer_provider::ToolChoice::None) => false,
-                Some(pioneer_provider::ToolChoice::Tool { name }) => name == result_reader,
-                _ => full
-                    .request
-                    .tools
-                    .iter()
-                    .flatten()
-                    .any(|tool| tool.name == result_reader),
-            };
-            if !can_read {
-                break (full, receipt, input);
-            }
-            let measured_prefix = measured
-                .as_ref()
-                .and_then(|measurement| receipt.measured_prefix_len(measurement));
-            let Some((position, _)) = replacements
-                .iter()
-                .enumerate()
-                .filter_map(|(position, (units, index, ..))| {
-                    let saving = full.text_replacement_saving(*index, *units, measured_prefix)?;
-                    Some((position, (saving, std::cmp::Reverse(*index))))
-                })
-                .max_by_key(|(_, priority)| *priority)
-            else {
-                break (full, receipt, input);
-            };
-            let (_, index, pointer, reference) = replacements.swap_remove(position);
-            prepared = full.request;
-            prepared.messages[index].content = pointer;
-            if uses_declarations {
-                // The adapter already selected positional declarations. Only
-                // rebind their suffix; ordinary authority/schema fallback stays
-                // at the adapter and an invalid confirmed prefix still resets.
-                prepared.tool_declarations = Some(
-                    pioneer_provider::tool_declarations::ToolDeclarations::reconcile(
-                        confirmed_declarations.clone(),
-                        &prepared.messages,
-                        prepared.tools.as_deref().unwrap_or_default(),
-                    )?,
+                &request.model,
+                context.context_budget.as_ref(),
+                None,
+            )
+            .await?;
+            let api_identity = format!(
+                "{}:{}",
+                context.provider.name(),
+                context
+                    .provider
+                    .authority_fingerprint()
+                    .unwrap_or("unbound")
+            );
+            // Freeze the adapter's media bytes and message positions once. The
+            // text-only alternatives keep the same media estimates and authority.
+            let mut candidates = Vec::new();
+            for message in &mut request.messages {
+                let Some((reference, check_dispatch)) =
+                    thread_pages::take_fresh_reference(message)?
+                else {
+                    continue;
+                };
+                ensure!(
+                    reference.workspace_id == workspace
+                        && reference.thread_id == thread
+                        && reference.turn_id == context.turn_id,
+                    "thread page presentation crosses its execution scope"
                 );
+                if check_dispatch
+                    && !super::thread_pages::recheck_pending_page(store, &reference, message)
+                        .await?
+                {
+                    continue;
+                }
+                candidates.push((message.clone(), reference));
             }
-            selected.push(reference);
-        };
-        let message_tokens = &full.message_input_tokens;
-        let input_capacity = estimated_input_capacity(&budget, full.output_reserve, false);
-        receipt.remaining_input_tokens = Some(input_capacity.saturating_sub(input.total()));
-        // Canonical tool results have already been bounded at their owner (or
-        // rebuilt from the same durable source on restore). Preserve those
-        // representations under pressure and let whole-round compaction fit
-        // the history.
-        let history_check = history_check_metadata(&full)?;
-        if !recovery && budget.fits_estimate(input, full.output_reserve, false) {
-            return Ok::<_, anyhow::Error>((full.request, receipt, history_check, None, selected));
-        }
-        let _startup_compaction = pioneer_observability::turn_startup::current_stage(
-            pioneer_observability::turn_startup::Stage::CompactionWork,
-        );
-        let effort = match full.request.reasoning {
-            Some(pioneer_provider::ReasoningConfig::Effort(effort)) => {
-                Some(effort.as_str().to_owned())
+            let confirmed_declarations = request.tool_declarations.clone();
+            let materialized = context.provider.prepare_input_budget(request).await?;
+            let media = materialized.media;
+            let mut prepared = materialized.request;
+            let uses_declarations = prepared.tool_declarations.is_some();
+            let mut replacements = Vec::new();
+            for (candidate, reference) in candidates {
+                let Some((index, message)) = prepared
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .find(|(_, message)| thread_pages::same_result(message, &candidate))
+                else {
+                    continue;
+                };
+                // Preview follow-ups may have moved this result. Only its text
+                // changes, so every materialized media index remains valid.
+                let pointer = thread_pages::pointer_content(&reference);
+                let size =
+                    pioneer_compaction::estimator::json_string_content_size(&message.content)
+                        .utf16_units;
+                let pointer_size =
+                    pioneer_compaction::estimator::json_string_content_size(&pointer).utf16_units;
+                if size > pointer_size {
+                    replacements.push((size - pointer_size, index, pointer, reference));
+                }
             }
-            Some(pioneer_provider::ReasoningConfig::Disabled) => Some("none".into()),
-            None => None,
-        };
-        let current = ModelSelection {
-            service_mode: context
-                .context_budget
-                .as_ref()
-                .and_then(|saved| saved.service_choice()),
-            context_authority: context.context_budget.as_ref().and_then(|saved| {
-                saved.authority.as_deref().map(|authority| {
-                    pioneer_provider::catalog::context_choice_authority(authority, &saved.model)
-                })
-            }),
-            context_window: context
-                .context_budget
-                .as_ref()
-                .map(|saved| saved.context_window),
-            transport: Transport::Api,
-            instance: context.provider_instance.clone(),
-            model: full.request.model.clone(),
-            effort,
-        };
-        let selection = context
-            .summary_context
-            .as_ref()
-            .map(|saved| super::native_budget::summary_selection(saved, current.effort.clone()))
-            .unwrap_or_else(|| {
-                effective_selection(&current, settings.selection.as_ref(), None).clone()
-            });
-        // Admission and the service must consume the same durable choice.
-        let summary_settings = CompactionSettings {
-            selection: Some(selection.clone()),
-        };
-        let summarizer = super::service::make_summarizer(
-            providers,
-            store,
-            processor,
-            workspace,
-            thread,
-            selection,
-            true,
-            context
+            let mut selected = Vec::new();
+            let (full, mut receipt, input) = loop {
+                let full = NativeRequestProjection::full(
+                    prepared,
+                    media.clone(),
+                    budget.clone(),
+                    recovery,
+                )?;
+                let receipt = NativeInputReceipt::for_request(
+                    &full.request,
+                    &context.provider_instance,
+                    &api_identity,
+                    version,
+                    basis.clone(),
+                )?;
+                let input = receipt.calibrated_estimate(
+                    full.estimated_input_tokens,
+                    &full.message_input_tokens,
+                    measured.as_ref(),
+                )?;
+                if budget.fits_estimate(input, full.output_reserve, recovery) {
+                    break (full, receipt, input);
+                }
+                let result_reader = "threads_tools_result_read";
+                let can_read = match full.request.tool_choice.as_ref() {
+                    Some(pioneer_provider::ToolChoice::None) => false,
+                    Some(pioneer_provider::ToolChoice::Tool { name }) => name == result_reader,
+                    _ => full
+                        .request
+                        .tools
+                        .iter()
+                        .flatten()
+                        .any(|tool| tool.name == result_reader),
+                };
+                if !can_read {
+                    break (full, receipt, input);
+                }
+                let measured_prefix = measured
+                    .as_ref()
+                    .and_then(|measurement| receipt.measured_prefix_len(measurement));
+                let Some((position, _)) = replacements
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(position, (units, index, ..))| {
+                        let saving =
+                            full.text_replacement_saving(*index, *units, measured_prefix)?;
+                        Some((position, (saving, std::cmp::Reverse(*index))))
+                    })
+                    .max_by_key(|(_, priority)| *priority)
+                else {
+                    break (full, receipt, input);
+                };
+                let (_, index, pointer, reference) = replacements.swap_remove(position);
+                prepared = full.request;
+                prepared.messages[index].content = pointer;
+                if uses_declarations {
+                    // The adapter already selected positional declarations. Only
+                    // rebind their suffix; ordinary authority/schema fallback stays
+                    // at the adapter and an invalid confirmed prefix still resets.
+                    prepared.tool_declarations = Some(
+                        pioneer_provider::tool_declarations::ToolDeclarations::reconcile(
+                            confirmed_declarations.clone(),
+                            &prepared.messages,
+                            prepared.tools.as_deref().unwrap_or_default(),
+                        )?,
+                    );
+                }
+                selected.push(reference);
+            };
+            let message_tokens = &full.message_input_tokens;
+            let input_capacity = estimated_input_capacity(&budget, full.output_reserve, false);
+            receipt.remaining_input_tokens = Some(input_capacity.saturating_sub(input.total()));
+            // Canonical tool results have already been bounded at their owner (or
+            // rebuilt from the same durable source on restore). Preserve those
+            // representations under pressure and let whole-round compaction fit
+            // the history.
+            let history_check = history_check_metadata(&full)?;
+            if !recovery && budget.fits_estimate(input, full.output_reserve, false) {
+                return Ok::<_, anyhow::Error>((
+                    full.request,
+                    receipt,
+                    history_check,
+                    None,
+                    selected,
+                ));
+            }
+            let _startup_compaction = pioneer_observability::turn_startup::current_stage(
+                pioneer_observability::turn_startup::Stage::CompactionWork,
+            );
+            let effort = match full.request.reasoning {
+                Some(pioneer_provider::ReasoningConfig::Effort(effort)) => {
+                    Some(effort.as_str().to_owned())
+                }
+                Some(pioneer_provider::ReasoningConfig::Disabled) => Some("none".into()),
+                None => None,
+            };
+            let current = ModelSelection {
+                service_mode: context
+                    .context_budget
+                    .as_ref()
+                    .and_then(|saved| saved.service_choice()),
+                context_authority: context.context_budget.as_ref().and_then(|saved| {
+                    saved.authority.as_deref().map(|authority| {
+                        pioneer_provider::catalog::context_choice_authority(authority, &saved.model)
+                    })
+                }),
+                context_window: context
+                    .context_budget
+                    .as_ref()
+                    .map(|saved| saved.context_window),
+                transport: Transport::Api,
+                instance: context.provider_instance.clone(),
+                model: full.request.model.clone(),
+                effort,
+            };
+            let selection = context
                 .summary_context
                 .as_ref()
-                .map(|saved| &saved.budget)
-                .or_else(|| {
-                    if settings.selection.is_none() {
-                        context.context_budget.as_ref()
-                    } else {
-                        None
-                    }
-                }),
-        )
-        .await?;
-        let layout = NativeHistoryLayout::from_messages(
-            workspace,
-            thread,
-            &full.request.messages,
-            message_tokens,
-        )?;
-        // Compaction changes the measured prefix; its replacement candidates
-        // must use their local fixed framing, not reuse an old provider anchor.
-        let fixed = full.fixed_input_tokens;
-        let available =
-            estimated_input_capacity(&budget, full.output_reserve, recovery).saturating_sub(fixed);
-        let goal = summarizer
-            .model_budget()
-            .summarizer_cap(u64::MAX)?
-            .min(available / 2)
-            .max(1);
-        let mut plan = plan_compaction(
-            &layout.units,
-            &budget,
-            full.output_reserve,
-            fixed,
-            goal,
-            CompactionMode::Normal,
-            CoverageDomain::WorkingContext,
-            recovery,
-            &format!("{owner}:{version}:{head:?}"),
-        )
-        .or_else(|_| {
-            plan_compaction(
+                .map(|saved| super::native_budget::summary_selection(saved, current.effort.clone()))
+                .unwrap_or_else(|| {
+                    effective_selection(&current, settings.selection.as_ref(), None).clone()
+                });
+            // Admission and the service must consume the same durable choice.
+            let summary_settings = CompactionSettings {
+                selection: Some(selection.clone()),
+            };
+            let summarizer = super::service::make_summarizer(
+                providers,
+                store,
+                processor,
+                workspace,
+                thread,
+                selection,
+                true,
+                context
+                    .summary_context
+                    .as_ref()
+                    .map(|saved| &saved.budget)
+                    .or_else(|| {
+                        if settings.selection.is_none() {
+                            context.context_budget.as_ref()
+                        } else {
+                            None
+                        }
+                    }),
+            )
+            .await?;
+            let layout = NativeHistoryLayout::from_messages(
+                workspace,
+                thread,
+                &full.request.messages,
+                message_tokens,
+            )?;
+            // Compaction changes the measured prefix; its replacement candidates
+            // must use their local fixed framing, not reuse an old provider anchor.
+            let fixed = full.fixed_input_tokens;
+            let available = estimated_input_capacity(&budget, full.output_reserve, recovery)
+                .saturating_sub(fixed);
+            let goal = summarizer
+                .model_budget()
+                .summarizer_cap(u64::MAX)?
+                .min(available / 2)
+                .max(1);
+            let mut plan = plan_compaction(
                 &layout.units,
                 &budget,
                 full.output_reserve,
                 fixed,
                 goal,
-                CompactionMode::Emergency,
+                CompactionMode::Normal,
                 CoverageDomain::WorkingContext,
                 recovery,
                 &format!("{owner}:{version}:{head:?}"),
             )
-        })
-        .map_err(|e| {
-            anyhow::anyhow!("context has no fitting whole-round compaction plan: {e:?}")
-        })?;
-        // A new summary incorporates the old basis. Remove its old prompt slot
-        // as part of the same replacement, even if the tail planner retained it.
-        for (index, unit) in layout.units.iter().enumerate() {
-            if unit
-                .sources
-                .iter()
-                .any(|s| s.scope == format!("checkpoint:{owner}") && basis.as_ref() == Some(&s.id))
-            {
-                if !plan.compact.contains(&index) {
-                    plan.compact.push(index);
+            .or_else(|_| {
+                plan_compaction(
+                    &layout.units,
+                    &budget,
+                    full.output_reserve,
+                    fixed,
+                    goal,
+                    CompactionMode::Emergency,
+                    CoverageDomain::WorkingContext,
+                    recovery,
+                    &format!("{owner}:{version}:{head:?}"),
+                )
+            })
+            .map_err(|e| {
+                anyhow::anyhow!("context has no fitting whole-round compaction plan: {e:?}")
+            })?;
+            // A new summary incorporates the old basis. Remove its old prompt slot
+            // as part of the same replacement, even if the tail planner retained it.
+            for (index, unit) in layout.units.iter().enumerate() {
+                if unit.sources.iter().any(|s| {
+                    s.scope == format!("checkpoint:{owner}") && basis.as_ref() == Some(&s.id)
+                }) {
+                    if !plan.compact.contains(&index) {
+                        plan.compact.push(index);
+                    }
+                    plan.retain.retain(|i| *i != index);
                 }
-                plan.retain.retain(|i| *i != index);
             }
+            plan.compact.sort_unstable();
+            plan.coverage_domain = coverage_domain_for(&layout.units, &plan.compact);
+            plan.coverage = plan
+                .compact
+                .iter()
+                .flat_map(|i| layout.units[*i].sources.clone())
+                .collect();
+            super::admission::fit_checkpoint_replay_aliases(
+                &store,
+                workspace,
+                thread,
+                &context.turn_id,
+                source_projection.as_ref(),
+                &layout,
+                &mut plan,
+                &budget,
+                full.output_reserve,
+                fixed,
+                goal,
+                recovery,
+                basis.as_deref(),
+            )
+            .await?;
+            let indexes: BTreeSet<_> = plan
+                .compact
+                .iter()
+                .flat_map(|i| layout.message_indexes[*i].iter().copied())
+                .collect();
+            let first = *indexes
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("empty native compaction plan"))?;
+            let (manifest, mut prepared_history) =
+                super::model_history::prepare_manifest(&full.request.messages, &layout, &plan)?;
+            if let Some(lease) = foreground.filter(|_| retry.is_some()) {
+                lease
+                    .before_write(coordination::Work {
+                        head: head.as_deref(),
+                        basis: basis.as_deref(),
+                        selection: effective_selection(
+                            &current,
+                            summary_settings.selection.as_ref(),
+                            None,
+                        ),
+                        mode: plan.mode,
+                        manifest: &manifest,
+                    })
+                    .await?;
+                let latest = store.compaction_head(&owner).await?;
+                if latest != head {
+                    request = retry
+                        .take()
+                        .context("native checkpoint advanced outside the coordinated batch")?;
+                    let id = latest.context("native checkpoint disappeared during preparation")?;
+                    super::checkpoint::adopt_publication(
+                        store,
+                        workspace,
+                        thread,
+                        &authorized,
+                        &id,
+                        &mut request.messages,
+                        &mut checkpoint_graphs,
+                    )
+                    .await?;
+                    basis = Some(id.clone());
+                    head = Some(id);
+                    continue;
+                }
+            }
+            drop(retry);
+            let projection = NativeRequestProjection::new(
+                full.request.clone(),
+                indexes,
+                media,
+                budget,
+                recovery,
+            )?;
+            let snapshot = admission::admit_operation_for_check(
+                &store,
+                workspace,
+                thread,
+                &summary_settings,
+                &current,
+                None,
+                summarizer.as_ref(),
+                PreparedOperation {
+                    owner: owner.clone(),
+                    execution_turn: context.turn_id.clone(),
+                    user_initiated: true,
+                    source_projection,
+                    expected_checkpoint: head,
+                    summary_basis: basis,
+                    operation_deadline_ms: operation_deadline,
+                    projection_version: version,
+                    source_epochs,
+                    plan,
+                    manifest,
+                    target_identity: receipt.target_fingerprint()?,
+                    target_tokens: goal,
+                },
+                clock.now_ms(),
+                None,
+                &mut prepared_history,
+            )
+            .await?;
+            break Ok((
+                full.request,
+                receipt,
+                history_check,
+                Some((
+                    snapshot,
+                    summarizer,
+                    projection,
+                    first,
+                    input_capacity,
+                    prepared_history.page.take_verified(),
+                )),
+                selected,
+            ));
         }
-        plan.compact.sort_unstable();
-        plan.coverage_domain = coverage_domain_for(&layout.units, &plan.compact);
-        plan.coverage = plan
-            .compact
-            .iter()
-            .flat_map(|i| layout.units[*i].sources.clone())
-            .collect();
-        super::admission::fit_checkpoint_replay_aliases(
-            &store,
-            workspace,
-            thread,
-            &context.turn_id,
-            source_projection.as_ref(),
-            &layout,
-            &mut plan,
-            &budget,
-            full.output_reserve,
-            fixed,
-            goal,
-            recovery,
-            basis.as_deref(),
-        )
-        .await?;
-        let indexes: BTreeSet<_> = plan
-            .compact
-            .iter()
-            .flat_map(|i| layout.message_indexes[*i].iter().copied())
-            .collect();
-        let first = *indexes
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("empty native compaction plan"))?;
-        let projection =
-            NativeRequestProjection::new(full.request.clone(), indexes, media, budget, recovery)?;
-        let manifest = super::admission::history_manifest(&full.request.messages, &layout, &plan)?;
-        let snapshot = admit_operation(
-            &store,
-            workspace,
-            thread,
-            &summary_settings,
-            &current,
-            None,
-            summarizer.as_ref(),
-            PreparedOperation {
-                owner: owner.clone(),
-                execution_turn: context.turn_id.clone(),
-                user_initiated: true,
-                source_projection,
-                expected_checkpoint: head,
-                summary_basis: basis,
-                operation_deadline_ms: operation_deadline,
-                projection_version: version,
-                source_epochs,
-                plan,
-                manifest,
-                target_identity: receipt.target_fingerprint()?,
-                target_tokens: goal,
-            },
-            now,
-        )
-        .await?;
-        Ok((
-            full.request,
-            receipt,
-            history_check,
-            Some((snapshot, summarizer, projection, first, input_capacity)),
-            selected,
-        ))
     };
     let (request, receipt, history_check, operation, selected) = tokio::select! { biased;
         _ = context.cancellation.cancelled() => anyhow::bail!("native context preparation cancelled"),
@@ -865,7 +938,8 @@ async fn prepare_native_projection_with_prepared(
             Ok::<_, anyhow::Error>(())
         }
     };
-    let Some((snapshot, summarizer, projection, summary_index, input_capacity)) = operation else {
+    let Some((snapshot, summarizer, projection, summary_index, input_capacity, page)) = operation
+    else {
         tokio::select! { biased;
             _ = context.cancellation.cancelled() => anyhow::bail!("thread page presentation cancelled"),
             _ = clock.sleep_until(preparation_deadline) => anyhow::bail!("thread page presentation deadline exceeded"),
@@ -890,6 +964,7 @@ async fn prepare_native_projection_with_prepared(
         observer,
         clock.clone(),
     )
+    .with_prepared_page(page)
     .with_execution_turn(context.turn_id.clone());
     let execution = tokio::select! { biased;
         _ = clock.sleep_until(request_deadline) => CompactionExit::Reconcile(FailureKind::Deadline),
@@ -1003,6 +1078,7 @@ pub(super) async fn prepare_native_projection_from_history(
             checkpoint_graphs,
         })),
         None,
+        None,
     )
     .await
 }
@@ -1100,6 +1176,10 @@ impl pioneer_agent::compaction::controller::NativeContextController
             _ = clock.sleep_until(deadline) => anyhow::bail!("native context preparation deadline exceeded"),
             result = refresh => result?,
         };
+        #[cfg(test)]
+        processor
+            .wait_at_completed_history_preparation_barrier("__native_history_captured__")
+            .await;
         let mut context = context.clone();
         if context
             .context_budget
@@ -1184,6 +1264,7 @@ impl pioneer_agent::compaction::controller::NativeContextController
             clock,
             Some(AcceptedProjection::Prepared(projection)),
             Some(&processor),
+            Some(&lease),
         )
         .await?;
         // Registration is part of foreground preparation: a provider call can

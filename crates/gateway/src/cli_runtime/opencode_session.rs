@@ -1323,6 +1323,9 @@ async fn spawn_opencode_server_attempt(
         }
     };
     *owner.stdin.lock().await = Some(stdin);
+    let listen = pioneer_observability::turn_startup::current_stage(
+        pioneer_observability::turn_startup::Stage::CliListen,
+    );
     let mut reader = BufReader::new(stdout);
     let mut failure_stage = OpenCodeStartupStage::AddressRead;
     let base_url = timeout_at(deadline, async {
@@ -1378,6 +1381,7 @@ async fn spawn_opencode_server_attempt(
             return Err(owner.failed_attempt(failure, deadline).await.into());
         }
     };
+    drop(listen);
     let mut stdout_slot = owner.stdout_reader.lock().await;
     *stdout_slot = Some(tokio::spawn(async move {
         let mut line = String::new();
@@ -1399,6 +1403,9 @@ async fn spawn_opencode_server_attempt(
         catalog_rpc_id,
         bridge_name: Default::default(),
     };
+    let _handshake = pioneer_observability::turn_startup::current_stage(
+        pioneer_observability::turn_startup::Stage::CliHandshake,
+    );
     let health = timeout_at(
         deadline,
         api.health(deadline.saturating_duration_since(Instant::now())),
@@ -5242,6 +5249,7 @@ impl OpenCodeCLIAgentRuntimeSession {
         {
             return Ok(false);
         }
+        let _prompt = pioneer_observability::turn_startup::cli_prompt();
         if let Err(error) = self.server.api.prompt(session, &prompt, timeout).await {
             // Never resend on an uncertain response. Stop the owning process;
             // subsequent recovery reads this exact message ID from V2 history.

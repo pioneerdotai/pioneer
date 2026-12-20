@@ -973,6 +973,31 @@ pub(crate) async fn install_one_cli_runtime_skill<F: std::future::Future<Output 
     })
 }
 
+/// Only skills that depend on the process's native catalog can make it stale.
+/// Codex and OpenCode receive required guides by path and hash in the turn
+/// input. Claude builds its skill plugins at launch. ACP reads paths per turn.
+pub(crate) fn skill_session_refresh_cutoff(
+    kind: pioneer_protocol::CLIAgentRuntimeKind,
+    installed: &[CliRuntimeSkillInstallResult],
+    explicit_names: &[String],
+) -> Option<u64> {
+    use pioneer_protocol::CLIAgentRuntimeKind;
+
+    installed
+        .iter()
+        .filter(|skill| match kind {
+            CLIAgentRuntimeKind::Acp => false,
+            CLIAgentRuntimeKind::Claude => true,
+            CLIAgentRuntimeKind::Codex | CLIAgentRuntimeKind::OpenCode => {
+                skill.package_owner.is_some()
+                    || skill.plugin_id.is_some()
+                    || explicit_names.contains(&skill.install_name)
+            }
+        })
+        .map(|skill| skill.receipt_updated_at_unix_ms)
+        .max()
+}
+
 /// Exporting a skill does not invoke it. Only this turn's explicit selection
 /// becomes a native attachment; required service exports use progressive reads.
 /// We deliberately keep no "delivered" bit: native compaction can evict a read
@@ -1186,6 +1211,31 @@ mod tests {
             installed_path: PathBuf::from(path),
             receipt_updated_at_unix_ms: 1,
         }
+    }
+
+    #[test]
+    fn skill_session_refresh_uses_only_process_bound_receipts() {
+        use pioneer_protocol::CLIAgentRuntimeKind::{Acp, Claude, Codex, OpenCode};
+
+        let mut guide = installed_skill("pioneer-system-tasks", "/skills/pioneer-system-tasks");
+        guide.receipt_updated_at_unix_ms = 20;
+        let selected = installed_skill("pdf", "/skills/pdf");
+        let names = [selected.install_name.clone()];
+        let mut skills = [guide, selected];
+        for kind in [Codex, OpenCode] {
+            assert_eq!(skill_session_refresh_cutoff(kind, &skills[..1], &[]), None);
+            assert_eq!(skill_session_refresh_cutoff(kind, &skills, &names), Some(1));
+        }
+        assert_eq!(
+            skill_session_refresh_cutoff(Claude, &skills, &names),
+            Some(20)
+        );
+        assert_eq!(skill_session_refresh_cutoff(Acp, &skills, &names), None);
+        skills[0].plugin_id = Some("plugin".into());
+        assert_eq!(
+            skill_session_refresh_cutoff(Codex, &skills, &names),
+            Some(20)
+        );
     }
 
     #[test]

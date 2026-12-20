@@ -35,10 +35,24 @@ disallowedTools: [read_file, search_tool, use_tool]
 ---
 "#;
 
+struct PreparedConnection {
+    model: String,
+    scope: AcpMcpScope,
+    incoming: mpsc::Receiver<JsonlRpcIncomingMessage>,
+    initialize: Value,
+}
+
+struct ServiceProcess {
+    client: Arc<AcpClient>,
+    _directory: tempfile::TempDir,
+    ready: Option<PreparedConnection>,
+}
+
 pub(crate) struct AcpSummaryService {
+    ask: bool,
     instance: EffectiveGatewayCliAgentRuntimeInstanceConfig,
     environment: SensitiveEnvironment,
-    owner: Mutex<Option<(Arc<AcpClient>, tempfile::TempDir)>>,
+    owner: Mutex<Option<ServiceProcess>>,
     deltas: Option<mpsc::Sender<String>>,
 }
 
@@ -56,23 +70,37 @@ impl AcpSummaryService {
             instance,
             environment,
             owner: Mutex::new(None),
+            ask: false,
             deltas: None,
         }
     }
 
     pub(crate) fn with_ask_deltas(mut self, deltas: Option<mpsc::Sender<String>>) -> Self {
+        self.ask = true;
         self.deltas = deltas;
         self
     }
 
-    pub(crate) async fn summarize(
+    /// Stop at initialize. Opening a session and providing any user data
+    /// require the final no-action policy and a budgeted transcript.
+    pub(crate) async fn prestart_ask(&self, model: &str, timeout: Duration) -> Result<()> {
+        let mut owner = self.owner.lock().await;
+        ensure!(owner.is_none(), "ACP service already owns a process");
+        tokio::time::timeout(timeout, self.initialize(&mut owner, model, timeout, true)).await?
+    }
+
+    async fn initialize(
         &self,
+        owner: &mut Option<ServiceProcess>,
         model: &str,
-        effort: Option<&str>,
-        instructions: &str,
-        input: String,
         timeout: Duration,
-    ) -> Result<AcpServiceCompletion> {
+        ask: bool,
+    ) -> Result<()> {
+        let _session = ask.then(|| {
+            pioneer_observability::turn_startup::current_stage(
+                pioneer_observability::turn_startup::Stage::CliInitialize,
+            )
+        });
         let directory = tempfile::tempdir()?;
         let (mut config, scope) =
             spawn_config(&self.instance, &self.environment, directory.path())?;
@@ -100,24 +128,75 @@ impl AcpSummaryService {
             }
             _ => {}
         }
+        let (client, mut incoming, _) = AcpClient::spawn(&config, Default::default(), timeout)
+            .await
+            .context(ServiceStage("cli_process_start"))?;
+        let client = Arc::new(client);
+        let process = owner.insert(ServiceProcess {
+            client: client.clone(),
+            _directory: directory,
+            ready: None,
+        });
+        let _handshake = ask.then(|| {
+            pioneer_observability::turn_startup::current_stage(
+                pioneer_observability::turn_startup::Stage::CliHandshake,
+            )
+        });
+        let handshake = AcpCapabilities::initialize_with(
+            &client,
+            json!({}),
+            AcpCapabilities::parameterized_model_picker(Some(model)),
+            timeout,
+        );
+        tokio::pin!(handshake);
+        let initialize = loop {
+            tokio::select! {
+                result = &mut handshake => break result.map_err(classify_service_error)?.1,
+                message = incoming.recv() => match message {
+                    Some(JsonlRpcIncomingMessage::ServerRequest(request)) => reject_request(&client, request, timeout).await?,
+                    Some(_) => {},
+                    None => bail!("ACP service closed during initialize"),
+                },
+            }
+        };
+        process.ready = Some(PreparedConnection {
+            model: model.to_owned(),
+            scope,
+            incoming,
+            initialize,
+        });
+        Ok(())
+    }
+
+    pub(crate) async fn summarize(
+        &self,
+        model: &str,
+        effort: Option<&str>,
+        instructions: &str,
+        input: String,
+        timeout: Duration,
+    ) -> Result<AcpServiceCompletion> {
         let mut owner = self.owner.lock().await;
-        ensure!(owner.is_none(), "ACP service already owns a process");
         let operation = async {
-            let (client, incoming, _) = AcpClient::spawn(&config, Default::default(), timeout)
-                .await
-                .context(ServiceStage("cli_process_start"))?;
-            let client = Arc::new(client);
-            *owner = Some((client.clone(), directory));
+            if owner.is_none() {
+                self.initialize(&mut owner, model, timeout, self.ask)
+                    .await?;
+            }
+            let process = owner.as_mut().context("missing ACP service process")?;
+            let ready = process.ready.take().context("ACP service already in use")?;
+            ensure!(ready.model == model, "ACP service model changed");
             run_prompt(
-                &client,
-                incoming,
-                &scope,
+                &process.client,
+                ready.incoming,
+                &ready.scope,
+                ready.initialize,
                 model,
                 effort,
                 instructions,
                 input,
                 timeout,
                 self.deltas.as_ref(),
+                self.ask,
             )
             .await
             .map_err(classify_service_error)
@@ -143,9 +222,9 @@ impl AcpSummaryService {
         }
     }
 
-    async fn stop(owner: &mut Option<(Arc<AcpClient>, tempfile::TempDir)>) -> Result<()> {
-        if let Some((client, _)) = owner.as_ref() {
-            client.stop().await?;
+    async fn stop(owner: &mut Option<ServiceProcess>) -> Result<()> {
+        if let Some(process) = owner.as_ref() {
+            process.client.stop().await?;
             owner.take();
         }
         Ok(())
@@ -157,26 +236,44 @@ impl AcpSummaryService {
     }
 }
 
+async fn reject_request(
+    client: &AcpClient,
+    request: pioneer_cli_agent_runtime::driver::JsonlRpcRequest,
+    timeout: Duration,
+) -> Result<()> {
+    let id = serde_json::to_value(request.id)?;
+    if request.method == "session/request_permission" {
+        client
+            .respond(id, json!({"outcome":{"outcome":"cancelled"}}), timeout)
+            .await?;
+        bail!("ACP service requested permission to use a tool");
+    }
+    client
+        .fail(
+            id,
+            -32601,
+            "Client method unavailable in a text service",
+            timeout,
+        )
+        .await?;
+    Ok(())
+}
+
 async fn run_prompt(
     client: &AcpClient,
     mut incoming: mpsc::Receiver<JsonlRpcIncomingMessage>,
     scope: &AcpMcpScope,
+    init: Value,
     model: &str,
     effort: Option<&str>,
     instructions: &str,
     input: String,
     timeout: Duration,
     deltas: Option<&mpsc::Sender<String>>,
+    ask: bool,
 ) -> Result<AcpServiceCompletion> {
     let active = OnceLock::<(String, JsonlRpcId)>::new();
     let send = async {
-        let (_, init) = AcpCapabilities::initialize_with(
-            client,
-            json!({}),
-            AcpCapabilities::parameterized_model_picker(Some(model)),
-            timeout,
-        )
-        .await?;
         let mut delivery = AcpInstructionDelivery::new(
             scope.agent,
             &init,
@@ -214,6 +311,7 @@ async fn run_prompt(
         active
             .set((session.to_owned(), frame.id()?))
             .map_err(|_| anyhow::anyhow!("ACP service prompt already sent"))?;
+        let _prompt = ask.then(pioneer_observability::turn_startup::cli_prompt);
         client.send_frame(frame, timeout).await
     };
     let collect = async {
@@ -221,21 +319,7 @@ async fn run_prompt(
         while let Some(event) = incoming.recv().await {
             match event {
                 JsonlRpcIncomingMessage::ServerRequest(request) => {
-                    let id = serde_json::to_value(request.id)?;
-                    if request.method == "session/request_permission" {
-                        client
-                            .respond(id, json!({"outcome":{"outcome":"cancelled"}}), timeout)
-                            .await?;
-                        bail!("ACP service requested permission to use a tool");
-                    }
-                    client
-                        .fail(
-                            id,
-                            -32601,
-                            "Client method unavailable in a text service",
-                            timeout,
-                        )
-                        .await?;
+                    reject_request(client, request, timeout).await?;
                 }
                 JsonlRpcIncomingMessage::Notification(notice)
                     if notice.method == "session/update" =>
@@ -503,6 +587,19 @@ for line in sys.stdin:
                 },
                 SensitiveEnvironment::new(),
             );
+            service
+                .prestart_ask("selected-model", Duration::from_secs(5))
+                .await?;
+            assert!(!profile.join("opened").exists());
+            let prepared_directory = service
+                .owner
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                ._directory
+                .path()
+                .canonicalize()?;
             for _ in 0..2 {
                 let result = service
                     .summarize(
@@ -519,6 +616,10 @@ for line in sys.stdin:
             let opened = fs::read_to_string(profile.join("opened"))?;
             let directories: Vec<_> = opened.lines().collect();
             assert_eq!(directories.len(), 2);
+            assert_eq!(
+                std::path::Path::new(directories[0]),
+                prepared_directory.as_path()
+            );
             assert_ne!(directories[0], directories[1]);
             assert!(
                 directories
@@ -526,7 +627,21 @@ for line in sys.stdin:
                     .all(|path| !std::path::Path::new(path).exists())
             );
             fs::remove_file(profile.join("opened"))?;
+            service
+                .prestart_ask("selected-model", Duration::from_secs(5))
+                .await?;
+            let abandoned = service
+                .owner
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                ._directory
+                .path()
+                .to_owned();
             service.cleanup().await?;
+            assert!(!abandoned.exists());
+            assert!(!profile.join("opened").exists());
         }
         Ok(())
     }

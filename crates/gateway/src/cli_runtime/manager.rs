@@ -675,22 +675,51 @@ impl CLIAgentRuntimeCachedSession {
     }
 
     fn is_idle_codex(&self, now: Instant, ttl: Duration) -> bool {
-        matches!(
-            self.launch_spec.continuation,
-            crate::cli_runtime::continuation::CliProviderContinuation::CodexRpcThread { .. }
-        ) && Arc::strong_count(&self.last_used_at) == 1
+        self.owner.ready.load(Ordering::Acquire)
+            && matches!(
+                self.launch_spec.continuation,
+                crate::cli_runtime::continuation::CliProviderContinuation::CodexRpcThread { .. }
+            )
+            && Arc::strong_count(&self.last_used_at) == 1
             && self
                 .last_used_at
                 .lock()
                 .is_ok_and(|last_used_at| now.saturating_duration_since(*last_used_at) >= ttl)
     }
 }
+type SessionRegistry = StdMutex<HashMap<CLIAgentRuntimeSessionKey, CLIAgentRuntimeCachedSession>>;
+
+/// Only a newly created process is provisional. The caller owns its rollback
+/// through preparation, publication and (for deferred providers) MCP activation.
+#[must_use]
+pub(crate) struct PendingCliSession(Option<StartupWaitGuard>);
+
+impl PendingCliSession {
+    pub(crate) fn reused() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn dispatched(&mut self) {
+        if let Some(mut startup) = self.0.take() {
+            startup.1 = true;
+        }
+    }
+}
+
+/// Tracks an unpublished process. A request can abandon the candidate at
+/// any point without holding a manager lock over admission or history I/O.
+#[must_use]
+pub(crate) struct StartingCliSession {
+    ingress: bool,
+    waiter: StartupWaitGuard,
+}
+
 pub(crate) struct CLIAgentRuntimeManager {
     factory: Arc<dyn CLIAgentRuntimeSessionFactory>,
     lifecycle: Arc<dyn CLIAgentRuntimeSessionLifecycle>,
     idle_session_ttl: Duration,
     // Only synchronous map access. Never retain this guard over any await.
-    sessions: StdMutex<HashMap<CLIAgentRuntimeSessionKey, CLIAgentRuntimeCachedSession>>,
+    sessions: Arc<SessionRegistry>,
     start_locks: Mutex<HashMap<CLIAgentRuntimeSessionKey, Weak<Mutex<()>>>>,
     generations: CliSessionGenerationAllocator,
     shutting_down: AtomicBool,
@@ -720,7 +749,7 @@ impl CLIAgentRuntimeManager {
             factory,
             lifecycle,
             idle_session_ttl,
-            sessions: StdMutex::new(HashMap::new()),
+            sessions: Arc::default(),
             shutting_down: AtomicBool::new(false),
             start_locks: Mutex::new(HashMap::new()),
             generations: CliSessionGenerationAllocator::default(),
@@ -776,6 +805,130 @@ impl CLIAgentRuntimeManager {
         launch_spec: CliSessionLaunchSpec,
         now_ms: u64,
     ) -> Result<CLIAgentRuntimeSessionHandle> {
+        let (handle, mut pending) = self.acquire_session_at(key, launch_spec, now_ms).await?;
+        pending.dispatched();
+        Ok(handle)
+    }
+
+    pub(crate) fn has_session_owner(&self, key: &CLIAgentRuntimeSessionKey) -> bool {
+        self.sessions
+            .lock()
+            .expect("CLI registry poisoned")
+            .contains_key(key)
+    }
+
+    /// Speculation must never evict a live process, queue behind another
+    /// start, or expose an unverified process to management requests.
+    pub(crate) async fn begin_turn_session(
+        &self,
+        key: &CLIAgentRuntimeSessionKey,
+        launch_spec: CliSessionLaunchSpec,
+    ) -> Result<Option<StartingCliSession>> {
+        let Ok(_slot) = self.start_lock_for_key(key).await.try_lock_owned() else {
+            return Ok(None);
+        };
+        if self.has_session_owner(key) {
+            return Ok(None);
+        }
+        let waiter =
+            self.begin_start_locked(key.clone(), launch_spec, current_time_millis(), true)?;
+        Ok(Some(StartingCliSession {
+            waiter,
+            ingress: false,
+        }))
+    }
+
+    /// The caller has authorized process creation but has not committed the
+    /// turn yet. Only this private handle may bind the final execution scope.
+    pub(crate) async fn begin_ingress_session(
+        &self,
+        key: &CLIAgentRuntimeSessionKey,
+        spec: CliSessionLaunchSpec,
+    ) -> Result<Option<StartingCliSession>> {
+        anyhow::ensure!(
+            spec.options.authorization_scope_fingerprint.is_none(),
+            "ingress already bound"
+        );
+        let mut candidate = self.begin_turn_session(key, spec).await?;
+        if let Some(session) = &mut candidate {
+            session.ingress = true;
+        }
+        Ok(candidate)
+    }
+
+    pub(crate) async fn acquire_turn_session(
+        &self,
+        key: CLIAgentRuntimeSessionKey,
+        launch_spec: CliSessionLaunchSpec,
+        starting: Option<StartingCliSession>,
+    ) -> Result<(CLIAgentRuntimeSessionHandle, PendingCliSession)> {
+        if let Some(starting) = starting {
+            let _slot = self.start_lock_for_key(&key).await.lock_owned().await;
+            let owner = &starting.waiter.0;
+            let matches = self
+                .sessions
+                .lock()
+                .expect("CLI registry poisoned")
+                .get_mut(&key)
+                .is_some_and(|entry| {
+                    if entry.instance != owner.instance || owner.closing.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    if !starting.ingress {
+                        return entry.launch_spec == launch_spec;
+                    }
+                    if owner.ready.load(Ordering::Acquire)
+                        || entry
+                            .launch_spec
+                            .options
+                            .authorization_scope_fingerprint
+                            .is_some()
+                        || launch_spec
+                            .options
+                            .authorization_scope_fingerprint
+                            .is_none()
+                    {
+                        return false;
+                    }
+                    // Only the admitted scope and the validation phase can
+                    // change here. Require every plugin revision and child,
+                    // process argument and ACP isolation key to match.
+                    let mut candidate = entry.launch_spec.clone();
+                    if let Some(plugins) = &mut candidate.options.plugin_selection {
+                        if plugins.phase != "prepared" {
+                            return false;
+                        }
+                        plugins.phase = "ready".into();
+                    }
+                    candidate.options.authorization_scope_fingerprint =
+                        launch_spec.options.authorization_scope_fingerprint.clone();
+                    if candidate != launch_spec {
+                        return false;
+                    }
+                    entry.launch_spec = launch_spec.clone();
+                    true
+                });
+            if matches {
+                pioneer_observability::turn_startup::session_state(
+                    pioneer_observability::turn_startup::SessionState::New,
+                );
+                return self.finish_start_locked(starting.waiter).await;
+            }
+            // A changed launch cannot inherit an old permission set, provider
+            // continuation or tool inventory. Drain before admitting a retry.
+            owner.close_and_wait(self.lifecycle.clone()).await?;
+            self.release_stopped(owner)?;
+        }
+        self.acquire_session_at(key, launch_spec, current_time_millis())
+            .await
+    }
+
+    async fn acquire_session_at(
+        &self,
+        key: CLIAgentRuntimeSessionKey,
+        launch_spec: CliSessionLaunchSpec,
+        now_ms: u64,
+    ) -> Result<(CLIAgentRuntimeSessionHandle, PendingCliSession)> {
         if CLI_CALLBACK_INSTANCE
             .try_with(|id| id.key() == &key)
             .unwrap_or(false)
@@ -796,7 +949,7 @@ impl CLIAgentRuntimeManager {
             pioneer_observability::turn_startup::session_state(
                 pioneer_observability::turn_startup::SessionState::Reused,
             );
-            return Ok(handle);
+            return Ok((handle, PendingCliSession::reused()));
         }
         pioneer_observability::turn_startup::session_state(
             pioneer_observability::turn_startup::SessionState::New,
@@ -810,7 +963,9 @@ impl CLIAgentRuntimeManager {
                 stale.owner.begin_close(self.lifecycle.clone());
                 bail!("CLI callback replacement requires its own drain");
             }
-            if !stale.owner.closing.load(Ordering::Acquire) {
+            if stale.owner.ready.load(Ordering::Acquire)
+                && !stale.owner.closing.load(Ordering::Acquire)
+            {
                 validate_replacement_continuation(&stale.launch_spec, &launch_spec)?;
                 let session = stale
                     .owner
@@ -880,8 +1035,11 @@ impl CLIAgentRuntimeManager {
         if let Some(stale) = self.cached(&key) {
             self.close_cached(&stale).await?;
         }
-        self.start_and_publish_locked(key, launch_spec, now_ms)
-            .await
+        let (handle, mut pending) = self
+            .start_and_publish_locked(key, launch_spec, now_ms)
+            .await?;
+        pending.dispatched();
+        Ok(handle)
     }
 
     async fn start_and_publish_locked(
@@ -889,9 +1047,26 @@ impl CLIAgentRuntimeManager {
         key: CLIAgentRuntimeSessionKey,
         launch_spec: CliSessionLaunchSpec,
         now_ms: u64,
-    ) -> Result<CLIAgentRuntimeSessionHandle> {
+    ) -> Result<(CLIAgentRuntimeSessionHandle, PendingCliSession)> {
+        let waiter = self.begin_start_locked(key, launch_spec, now_ms, false)?;
+        self.finish_start_locked(waiter).await
+    }
+
+    fn begin_start_locked(
+        &self,
+        key: CLIAgentRuntimeSessionKey,
+        launch_spec: CliSessionLaunchSpec,
+        now_ms: u64,
+        provisional: bool,
+    ) -> Result<StartupWaitGuard> {
         let instance = self.generations.allocate(key.clone())?;
         let owner = CliSessionOwner::new(instance.clone());
+        if provisional {
+            owner
+                .startup
+                .binding_gate
+                .get_or_init(CancellationToken::new);
+        }
         {
             let mut sessions = self.sessions.lock().expect("CLI registry poisoned");
             if self.shutting_down.load(Ordering::Acquire) {
@@ -918,19 +1093,16 @@ impl CLIAgentRuntimeManager {
             let factory_owner = owner.clone();
             let lifecycle = self.lifecycle.clone();
             owner.spawn_start_task(async move {
-                let result = factory
-                    .start_session_with_launch_spec(&instance, &launch_spec, &startup)
-                    .await
-                    .map_err(|error| {
-                        // Capture the original typed failure before rollback can mask it.
-                        log_session_lifecycle_failure(
-                            &instance,
-                            "startup",
-                            "start_session",
-                            &error,
-                        );
-                        format!("{error:#}")
-                    });
+                let result = pioneer_observability::turn_startup::time_current_stage(
+                    pioneer_observability::turn_startup::Stage::CliInitialize,
+                    factory.start_session_with_launch_spec(&instance, &launch_spec, &startup),
+                )
+                .await
+                .map_err(|error| {
+                    // Capture the original typed failure before rollback can mask it.
+                    log_session_lifecycle_failure(&instance, "startup", "start_session", &error);
+                    format!("{error:#}")
+                });
                 let outcome = result.map(|session| {
                     startup.retain_session(session);
                 });
@@ -940,8 +1112,29 @@ impl CLIAgentRuntimeManager {
                 outcome
             });
         }
-        let mut waiter = StartupWaitGuard(owner.clone(), false, self.lifecycle.clone());
-        if let Err(error) = owner.finish_startup().await {
+        Ok(StartupWaitGuard(
+            owner,
+            false,
+            self.lifecycle.clone(),
+            Arc::downgrade(&self.sessions),
+        ))
+    }
+
+    async fn finish_start_locked(
+        &self,
+        waiter: StartupWaitGuard,
+    ) -> Result<(CLIAgentRuntimeSessionHandle, PendingCliSession)> {
+        let owner = waiter.0.clone();
+        if let Some(ready) = owner.startup.binding_gate.get() {
+            ready.cancel();
+        }
+        let key = owner.instance.key();
+        if let Err(error) = pioneer_observability::turn_startup::time_current_stage(
+            pioneer_observability::turn_startup::Stage::CliJoin,
+            owner.finish_startup(),
+        )
+        .await
+        {
             owner.request_stop();
             // Failed cleanup stays in this same registry entry for repeat.
             owner.close_and_wait(self.lifecycle.clone()).await?;
@@ -950,17 +1143,17 @@ impl CLIAgentRuntimeManager {
         }
         let sessions = self.sessions.lock().expect("CLI registry poisoned");
         let current = sessions
-            .get(&key)
+            .get(key)
             .filter(|cached| cached.instance == owner.instance)
             .ok_or_else(|| anyhow!("CLI startup identity changed"))?;
         if owner.closing.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
             bail!("CLI startup was stopped");
         }
         owner.ready.store(true, Ordering::Release);
-        waiter.1 = true;
-        current
+        let handle = current
             .handle()
-            .ok_or_else(|| anyhow!("CLI startup did not retain its session"))
+            .ok_or_else(|| anyhow!("CLI startup did not retain its session"))?;
+        Ok((handle, PendingCliSession(Some(waiter))))
     }
 
     fn cached(&self, key: &CLIAgentRuntimeSessionKey) -> Option<CLIAgentRuntimeCachedSession> {
@@ -974,14 +1167,18 @@ impl CLIAgentRuntimeManager {
         if !owner.stopped.load(Ordering::Acquire) {
             bail!("CLI native stop is unresolved");
         }
-        let mut sessions = self.sessions.lock().expect("CLI registry poisoned");
-        if sessions
-            .get(owner.instance.key())
-            .is_some_and(|current| current.instance == owner.instance)
-        {
-            sessions.remove(owner.instance.key());
-        }
+        Self::remove_generation(&self.sessions, &owner.instance);
         Ok(())
+    }
+
+    fn remove_generation(registry: &SessionRegistry, instance: &CliSessionInstanceId) {
+        let mut sessions = registry.lock().expect("CLI registry poisoned");
+        if sessions
+            .get(instance.key())
+            .is_some_and(|current| current.instance == *instance)
+        {
+            sessions.remove(instance.key());
+        }
     }
     /// Includes accepted factory startup and failed/closing native owners.
     pub(crate) fn stop_inventory(&self, workspace_id: &str) -> Vec<CliSessionStopOwner> {
@@ -1109,12 +1306,10 @@ impl CLIAgentRuntimeManager {
         }
         let lock = self.start_lock_for_key(key).await;
         let _guard = lock.lock().await;
-        let Some(current) = self.cached(key).filter(|current| {
-            current.instance == cached.instance && current.started_at_ms <= cutoff_ms
-        }) else {
-            return Ok(false);
-        };
-        self.close_cached(&current).await
+        // Cancelling startup can drain and unregister this owner before we
+        // acquire the lock. Acknowledge the captured generation even then.
+        // release_stopped only removes that generation, never a successor.
+        self.close_cached(&cached).await
     }
     async fn close_cached(&self, cached: &CLIAgentRuntimeCachedSession) -> Result<bool> {
         if CLI_CALLBACK_INSTANCE
@@ -1278,10 +1473,12 @@ impl CLIAgentRuntimeManager {
             };
             // The local candidate clone owns one timestamp reference in addition
             // to the registry. Issued handles each retain an additional pin.
-            if !matches!(
-                current.launch_spec.continuation,
-                crate::cli_runtime::continuation::CliProviderContinuation::CodexRpcThread { .. }
-            ) || Arc::strong_count(&current.last_used_at) != 2
+            if !current.owner.ready.load(Ordering::Acquire)
+                || !matches!(
+                    current.launch_spec.continuation,
+                    crate::cli_runtime::continuation::CliProviderContinuation::CodexRpcThread { .. }
+                )
+                || Arc::strong_count(&current.last_used_at) != 2
                 || !current.last_used_at.lock().is_ok_and(|last| {
                     Instant::now().saturating_duration_since(*last) >= self.idle_session_ttl
                 })
@@ -1837,6 +2034,292 @@ mod tests {
     fn manager_with_factory(factory: Arc<FakeFactory>) -> CLIAgentRuntimeManager {
         CLIAgentRuntimeManager::new(factory, Duration::from_millis(1_000))
             .expect("manager should build")
+    }
+
+    async fn assert_retired(manager: &CLIAgentRuntimeManager, factory: &FakeFactory) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while manager.session_count().await != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("abandoned process must be drained without a later caller");
+        assert_eq!(factory.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn early_cli_launch_overlaps_preparation_and_cleans_up_every_provider() {
+        let options = CLIAgentRuntimeSessionStartOptions::default();
+        for spec in [
+            CliSessionLaunchSpec::unmanaged_codex(options.clone()),
+            CliSessionLaunchSpec::claude_new(
+                options.clone(),
+                CliMcpSessionLaunch::Disabled,
+                uuid::Uuid::new_v4(),
+            ),
+            CliSessionLaunchSpec::opencode(options.clone(), CliMcpSessionLaunch::Disabled, None),
+            CliSessionLaunchSpec::acp(options.clone(), CliMcpSessionLaunch::Disabled, None, None),
+        ] {
+            let entered = Arc::new(Notify::new());
+            let factory = Arc::new(FakeFactory {
+                startup_entered: Some(entered.clone()),
+                ..Default::default()
+            });
+            let manager = manager_with_factory(factory.clone());
+            let key = key("early");
+            let starting = manager
+                .begin_turn_session(&key, spec.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), entered.notified())
+                .await
+                .unwrap();
+            assert!(manager.existing_session(&key).await.is_none());
+            assert!(
+                manager
+                    .begin_turn_session(&key, spec.clone())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let (handle, pending) = manager
+                .acquire_turn_session(key.clone(), spec, Some(starting))
+                .await
+                .unwrap();
+            assert_eq!(factory.starts.load(Ordering::SeqCst), 1);
+            drop((pending, handle));
+            assert_retired(&manager, &factory).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn early_cli_launch_acp_bridge_uses_admitted_child_and_isolated_inventory() {
+        use crate::cli_runtime::acp_mcp::AcpMcpProjection;
+        let spec = |turn: &str, contract: char| {
+            let projection = AcpMcpProjection::new(
+                codex_mcp_launch_projection(turn, 'a').canonical_projection,
+                contract.to_string().repeat(64),
+                "mcp__",
+            )
+            .unwrap();
+            CliSessionLaunchSpec::acp(
+                Default::default(),
+                CliMcpSessionLaunch::Acp(projection),
+                None,
+                Some("model"),
+            )
+        };
+        let factory = Arc::new(FakeFactory::default());
+        let manager = manager_with_factory(factory.clone());
+        let key = CLIAgentRuntimeSessionKey::new("ws", "acp", "parent").unwrap();
+        let initial = spec("child", 'a');
+        let starting = manager
+            .begin_ingress_session(&key, initial)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut final_spec = spec("child", 'a');
+        final_spec.options.authorization_scope_fingerprint = Some("committed".to_owned());
+        let (handle, pending) = manager
+            .acquire_turn_session(key, final_spec.clone(), Some(starting))
+            .await
+            .unwrap();
+        let actual = factory.launch_specs.lock().await;
+        assert_eq!(actual[0].mcp, final_spec.mcp);
+        assert_ne!(final_spec.mcp, spec("composer", 'a').mcp);
+        drop(actual);
+        assert_ne!(final_spec.mcp, spec("child", 'b').mcp);
+        assert_eq!(factory.starts.load(Ordering::SeqCst), 1);
+        drop((pending, handle));
+        assert_retired(&manager, &factory).await;
+    }
+
+    #[tokio::test]
+    async fn early_cli_launch_binds_only_an_admitted_matching_process() {
+        for changed in [false, true] {
+            let entered = Arc::new(Notify::new());
+            let factory = Arc::new(FakeFactory {
+                startup_entered: Some(entered.clone()),
+                ..Default::default()
+            });
+            let manager = manager_with_factory(factory.clone());
+            let key = key("ingress");
+            let mut spec = CliSessionLaunchSpec::unmanaged_codex(Default::default());
+            let starting = manager
+                .begin_ingress_session(&key, spec.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), entered.notified())
+                .await
+                .unwrap();
+            assert!(manager.existing_session(&key).await.is_none());
+            spec.options.authorization_scope_fingerprint = Some("admitted".to_owned());
+            if changed {
+                spec.options.cwd = Some("/another-project".into());
+            }
+            let (handle, pending) = manager
+                .acquire_turn_session(key.clone(), spec.clone(), Some(starting))
+                .await
+                .unwrap();
+            assert_eq!(
+                factory.starts.load(Ordering::SeqCst),
+                if changed { 2 } else { 1 }
+            );
+            assert_eq!(
+                manager
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .unwrap()
+                    .launch_spec,
+                spec
+            );
+            drop((pending, handle));
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while manager.session_count().await != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                factory.closes.load(Ordering::SeqCst),
+                factory.starts.load(Ordering::SeqCst)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn early_cli_launch_promotes_only_matching_ready_plugin_bindings() {
+        for changed in [false, true] {
+            let factory = Arc::new(FakeFactory::default());
+            let manager = manager_with_factory(factory.clone());
+            let key = key("plugin");
+            let mut spec = CliSessionLaunchSpec::unmanaged_codex(Default::default());
+            spec.options.plugin_selection = Some(pioneer_protocol::PluginSelectionSnapshot {
+                phase: "prepared".into(),
+                parents: vec![pioneer_protocol::PluginSelectedParent {
+                    kind: pioneer_protocol::PackageKind::Plugin,
+                    id: "p".into(),
+                    revision: 1,
+                }],
+                children: vec![pioneer_protocol::PluginSelectedChild {
+                    kind: "skill".into(),
+                    id: "s".into(),
+                    parent_id: "p".into(),
+                }],
+            });
+            let pending = manager
+                .begin_ingress_session(&key, spec.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            let original = pending.waiter.0.instance.clone();
+            let plugins = spec.options.plugin_selection.as_mut().unwrap();
+            plugins.phase = "ready".into();
+            if changed {
+                plugins.children.clear();
+            }
+            spec.options.authorization_scope_fingerprint = Some("admitted".into());
+            let (handle, lease) = manager
+                .acquire_turn_session(key, spec, Some(pending))
+                .await
+                .unwrap();
+            assert_eq!(handle.instance() != &original, changed);
+            let final_snapshot = manager
+                .plugin_selection_for_instance(handle.instance())
+                .unwrap()
+                .unwrap();
+            assert_eq!(final_snapshot.phase, "ready");
+            assert_eq!(final_snapshot.children.is_empty(), changed);
+            drop((lease, handle));
+        }
+    }
+
+    #[tokio::test]
+    async fn early_cli_launch_cancel_during_initialize_releases_slot_and_owner() {
+        let entered = Arc::new(Notify::new());
+        let factory = Arc::new(FakeFactory {
+            startup_entered: Some(entered.clone()),
+            startup_wait_for_cancel: true,
+            ..Default::default()
+        });
+        let manager = manager_with_factory(factory.clone());
+        let key = key("cancel");
+        let spec = CliSessionLaunchSpec::unmanaged_codex(Default::default());
+        let starting = manager
+            .begin_turn_session(&key, spec)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .unwrap();
+        drop(starting);
+        assert_retired(&manager, &factory).await;
+        assert!(manager.start_lock_for_key(&key).await.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn early_cli_launch_revalidates_exact_spec_and_keeps_dispatched_and_reused_sessions() {
+        let factory = Arc::new(FakeFactory::default());
+        let manager = manager_with_factory(factory.clone());
+        let key = key("revalidate");
+        let spec = CliSessionLaunchSpec::unmanaged_codex(Default::default());
+        let starting = manager
+            .begin_turn_session(&key, spec.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut changed = spec;
+        changed.options.authorization_scope_fingerprint = Some("changed".into());
+        let (first, mut pending) = manager
+            .acquire_turn_session(key.clone(), changed.clone(), Some(starting))
+            .await
+            .unwrap();
+        pending.dispatched();
+        drop(pending);
+        assert!(
+            manager
+                .begin_turn_session(&key, changed.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (second, pending) = manager
+            .acquire_turn_session(key.clone(), changed, None)
+            .await
+            .unwrap();
+        drop(pending);
+        assert!(first.ptr_eq(&second));
+        assert!(manager.existing_session(&key).await.is_some());
+        assert_eq!(factory.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(factory.closes.load(Ordering::SeqCst), 1);
+        manager.close_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn early_cli_launch_drop_cannot_close_a_replacement_generation() {
+        let factory = Arc::new(FakeFactory::default());
+        let manager = manager_with_factory(factory.clone());
+        let key = key("replace");
+        let spec = CliSessionLaunchSpec::unmanaged_codex(Default::default());
+        let (_, pending) = manager
+            .acquire_turn_session(key.clone(), spec.clone(), None)
+            .await
+            .unwrap();
+        manager.close_session(&key).await.unwrap();
+        let replacement = manager
+            .get_or_start_with_launch_spec(key.clone(), spec)
+            .await
+            .unwrap();
+        drop(pending);
+        assert!(manager.is_current_instance(replacement.instance()).await);
+        assert_eq!(factory.closes.load(Ordering::SeqCst), 1);
+        manager.close_all().await.unwrap();
     }
 
     #[tokio::test]

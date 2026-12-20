@@ -26,8 +26,17 @@ pub(crate) enum CliStartupProcessCleanup {
 pub(crate) struct CLIAgentRuntimeSessionStartup {
     session: StdMutex<Option<Arc<dyn CLIAgentRuntimeSession>>>,
     cancellation: CancellationToken,
+    pub(super) binding_gate: std::sync::OnceLock<CancellationToken>,
 }
 impl CLIAgentRuntimeSessionStartup {
+    // Claude may emit its session ID during initialize, before the owning
+    // turn has committed the binding. Never verify against an earlier binding.
+    pub(crate) fn binding_gate(&self) -> Option<(CancellationToken, CancellationToken)> {
+        self.binding_gate
+            .get()
+            .map(|ready| (ready.clone(), self.cancellation.clone()))
+    }
+
     pub(crate) fn check_admission(&self) -> Result<()> {
         if self.cancellation.is_cancelled() {
             bail!("CLI startup was stopped");
@@ -130,6 +139,8 @@ pub(super) struct CliSessionOwner {
     close: Mutex<Option<JoinHandle<Result<(), String>>>>,
     close_failure: StdMutex<Option<String>>,
     pub(super) stopped: AtomicBool,
+    // Cancellation has no caller left to remove the registry entry after drain.
+    abandoned: std::sync::OnceLock<std::sync::Weak<super::SessionRegistry>>,
     admitted_turns: StdMutex<std::collections::HashSet<String>>,
 }
 impl CliSessionOwner {
@@ -163,6 +174,7 @@ impl CliSessionOwner {
             close: Mutex::new(None),
             close_failure: StdMutex::new(None),
             stopped: AtomicBool::new(false),
+            abandoned: std::sync::OnceLock::new(),
         })
     }
     pub(super) fn spawn_start_task<F>(&self, future: F)
@@ -394,7 +406,14 @@ impl CliSessionOwner {
             session.cleanup_after_stop().await?;
         }
         self.stopped.store(true, Ordering::Release);
+        self.remove_abandoned();
         Ok(())
+    }
+
+    fn remove_abandoned(&self) {
+        if let Some(registry) = self.abandoned.get().and_then(std::sync::Weak::upgrade) {
+            super::CLIAgentRuntimeManager::remove_generation(&registry, &self.instance);
+        }
     }
 }
 
@@ -403,11 +422,16 @@ pub(super) struct StartupWaitGuard(
     pub(super) Arc<CliSessionOwner>,
     pub(super) bool,
     pub(super) Arc<dyn CLIAgentRuntimeSessionLifecycle>,
+    pub(super) std::sync::Weak<super::SessionRegistry>,
 );
 impl Drop for StartupWaitGuard {
     fn drop(&mut self) {
         if !self.1 {
+            let _ = self.0.abandoned.set(self.3.clone());
             self.0.begin_close(self.2.clone());
+            if self.0.stopped.load(Ordering::Acquire) {
+                self.0.remove_abandoned();
+            }
         }
     }
 }
@@ -623,6 +647,7 @@ mod tests {
                     owner.clone(),
                     false,
                     Arc::new(NoopCLIAgentRuntimeSessionLifecycle),
+                    std::sync::Weak::new(),
                 );
                 owner.finish_startup().await
             })

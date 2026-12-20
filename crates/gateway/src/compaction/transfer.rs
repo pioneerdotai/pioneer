@@ -6,11 +6,14 @@ use sha2::{Digest, Sha256};
 fn sum(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
+pub(super) const MIN_ENCODED_BYTES: usize = 8192;
 const TOOL: &str = "mcp_pioneer_sheets_files_upload_append";
+pub(super) fn is_append(item: &Value) -> bool {
+    item["type"] == "dynamicToolCall" && item["toolName"] == TOOL
+}
 fn append(item: &Value) -> Option<(String, Value)> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    if item["type"] != "dynamicToolCall"
-        || item["toolName"] != TOOL
+    if !is_append(item)
         || item["storage"]["metadata"]["canonicalCallableName"]["value"] != TOOL
         || item["storage"]["metadata"]["serverName"]["value"] != "pioneer-sheets"
         || item["storage"]["metadata"]["canonicalSchemaFingerprint"]["value"]
@@ -26,7 +29,7 @@ fn append(item: &Value) -> Option<(String, Value)> {
     }
     let offset = a["offset"].as_u64()?;
     let s = a["base64"].as_str()?;
-    if !(8192..=2097152).contains(&s.len()) {
+    if !(MIN_ENCODED_BYTES..=2097152).contains(&s.len()) {
         return None;
     }
     let raw = STANDARD.decode(s).ok()?;
@@ -39,21 +42,14 @@ fn append(item: &Value) -> Option<(String, Value)> {
         json!({"bytes":raw.len(),"sha256":sha,"offset":offset,"success":item["success"]}),
     ))
 }
-pub(super) async fn detect(
+pub(super) async fn detect_item(
     actor: &CompactionRunner,
     thread: &str,
     s: &SourceRef,
-    t: &str,
+    item: &Value,
     neighbors: &[pioneer_crud::compaction::ManifestEntry],
     cur: SourceCursor,
 ) -> Result<Option<Value>> {
-    if t.len() < 8192 || !s.scope.starts_with("event:") {
-        return Ok(None);
-    }
-    let Ok(j) = serde_json::from_str::<Value>(t) else {
-        return Ok(None);
-    };
-    let item = &j["payload"]["item"];
     if let Some((h, mut proof)) = append(item) {
         proof["uploadId"] = item["arguments"]["uploadId"].clone();
         proof["kind"] = json!("append");
@@ -74,7 +70,7 @@ pub(super) async fn detect(
         return Ok(None);
     };
     let b = raw.trim();
-    if !(8192..=2097152).contains(&b.len())
+    if !(MIN_ENCODED_BYTES..=2097152).contains(&b.len())
         || !b
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'+' | b'='))
@@ -126,68 +122,22 @@ pub(super) async fn detect(
     }
     Ok(None)
 }
-pub(super) fn typed(s: &SourceRef, raw: &str) -> bool {
+fn typed(s: &SourceRef, raw: &str) -> bool {
     if !s.scope.starts_with("event:")
         || !(raw.contains("dynamicToolCall") || raw.contains("commandExecution"))
     {
         return false;
     }
-    use pioneer_crud::CanonicalTurnEventPayload as E;
-    use pioneer_protocol::TurnItem as T;
-    let item = match serde_json::from_str::<E>(raw) {
-        Ok(E::ItemCompleted(v)) => v.item,
-        Ok(E::ItemUpdated(v)) => v.item,
-        _ => return false,
-    };
-    matches!(item, T::CommandExecution { .. } | T::DynamicToolCall { .. })
+    serde_json::from_str(raw).is_ok_and(|event| working_items::may_transfer(&event))
 }
-fn fold(t: String) -> Result<String> {
-    if !t.contains("dynamicToolCall") {
-        return Ok(t);
-    }
-    let Ok(mut j) = serde_json::from_str::<Value>(&t) else {
-        return Ok(t);
-    };
-    let Some(item) = j.pointer_mut("/payload/item") else {
-        return Ok(t);
-    };
-    if item["type"] != "dynamicToolCall"
-        || item["display"]["kind"] != "summary"
-        || item["storage"]["kind"] != "metadata"
-        || item["display"]["metadata"].is_null()
-        || item["display"]["metadata"] != item["storage"]["metadata"]
-        || item["display"].get("metadataFrom").is_some()
-    {
-        return Ok(t);
-    }
-    let Some(display) = item["display"].as_object_mut() else {
-        return Ok(t);
-    };
-    display.remove("metadata");
-    display.insert("metadataFrom".into(), json!("storage.metadata"));
-    let squashed = serde_json::to_string(&j)?;
-    if squashed.len() >= t.len() {
-        return Ok(t);
-    }
-    Ok(squashed)
-}
-pub(super) async fn render(
-    actor: &CompactionRunner,
-    thread: &str,
-    s: &SourceRef,
-    t: String,
-    neighbors: &[pioneer_crud::compaction::ManifestEntry],
-    cur: SourceCursor,
-) -> Result<String> {
-    let proof = detect(actor, thread, s, &t, neighbors, cur).await?;
-    let Some(v) = proof else { return fold(t) };
-    let mut j: Value = serde_json::from_str(&t)?;
+
+pub(super) fn apply_proof(item: &mut Value, v: &Value) -> Result<()> {
     let ptr = if v["kind"] == "append" {
-        "/payload/item/arguments/base64"
+        "/arguments/base64"
     } else {
-        "/payload/item/result/outputs/0/aggregatedOutput"
+        "/result/outputs/0/aggregatedOutput"
     };
-    let Some(field) = j.pointer_mut(ptr) else {
+    let Some(field) = item.pointer_mut(ptr) else {
         anyhow::bail!("unexpected transport field {}", ptr)
     };
     let orig = field.as_str().unwrap().trim();
@@ -200,7 +150,7 @@ pub(super) async fn render(
         "[binary transfer, {} bytes, SHA-256 {}, offset {}, upload {}, append accepted = {}, see original source under current access rights]",
         v["bytes"], v["sha256"], v["offset"], v["uploadId"], v["success"]
     ));
-    fold(serde_json::to_string(&j)?)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -233,26 +183,5 @@ mod tests {
             *bad.pointer_mut(path).unwrap() = Value::Null;
             assert!(append(&bad).is_none(), "{path}");
         }
-    }
-    #[test]
-    fn metadata_projection_is_reversible_and_keeps_distinct_display_values() {
-        let meta = json!({"id":"identifier","details":"record".repeat(50)});
-        let mut doc = json!({"payload":{"item":{"type":"dynamicToolCall","display":{"kind":"summary","metadata":meta},
-            "storage":{"kind":"metadata","metadata":meta},"status":"failed"}}});
-        let compact = fold(doc.to_string()).unwrap();
-        let mut restored: Value = serde_json::from_str(&compact).unwrap();
-        let item = &mut restored["payload"]["item"];
-        assert_eq!(
-            item["display"]
-                .as_object_mut()
-                .unwrap()
-                .remove("metadataFrom")
-                .unwrap(),
-            "storage.metadata"
-        );
-        item["display"]["metadata"] = item["storage"]["metadata"].clone();
-        assert_eq!(restored, doc);
-        doc["payload"]["item"]["display"]["metadata"]["id"] = json!("another");
-        assert_eq!(fold(doc.to_string()).unwrap(), doc.to_string());
     }
 }

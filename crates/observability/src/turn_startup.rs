@@ -46,6 +46,8 @@ pub enum Runtime {
     Native,
     Codex,
     Claude,
+    OpenCode,
+    Acp,
 }
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,11 +97,26 @@ macro_rules! stages { ($($variant:ident => $name:literal),* $(,)?) => {
     impl Stage { pub fn name(self)-> &'static str { match self { $(Self::$variant=>$name),* } } }
 }; }
 stages! {
+ CompactionBatchWait=>"compaction.batch.wait",
+ CompactionPublishWait=>"compaction.publish.wait",
+ CompactionSummaryAccess=>"compaction.summary.access",
+ CompactionReproject=>"compaction.checkpoint.reproject",
  ComposerPrepare=>"task.composer.prepare",
  ComposerMaterialize=>"task.composer.materialize",
  SkillsNormalize=>"turn.skills.normalize",
  SecurityResolve=>"turn.security.resolve",
  HistoryArtifacts=>"history.artifacts.materialize",
+ CliPreflightJoin=>"cli.preflight.join",
+ StartPublish=>"turn.start.publish",
+ CliListen=>"cli.server.listen",
+ CliJoin=>"cli.session.join",
+ CliBindingWait=>"cli.session.binding_wait",
+ ProviderPrepare=>"native.provider.prepare",
+ ProviderInputs=>"provider.inputs.prepare",
+ ProviderHttpHeaders=>"native.http.headers",
+ ProviderTransportPrepare=>"native.http.prepare",
+ ProviderRequest=>"native.request.prepare",
+ CliPrompt=>"cli.prompt.send",
  CliTransitionWait=>"cli.transition.wait",
  GatewayWorkerWait=>"gateway.worker.wait",
  TaskCliPrepare=>"task.cli.prepare",
@@ -110,7 +127,7 @@ stages! {
  DelegationCreate=>"task.create", DelegationWait=>"task.handoff.wait", ChildPrepare=>"task.child.prepare",
  GatewayDispatch=>"gateway.dispatch", Admission=>"turn.admission", Persist=>"turn.persist", History=>"turn.history", Artifacts=>"turn.artifacts", Skills=>"turn.skills", Security=>"turn.security", Environment=>"turn.environment",
  NativePrepare=>"native.prepare", ContextPrepare=>"native.context.prepare", Hooks=>"native.hooks", HookPolicy=>"native.hooks.policy", HookContext=>"native.hooks.context", HookCompile=>"native.hooks.compile", HookTools=>"native.hooks.tools", CompactionWait=>"native.compaction.wait", CompactionWork=>"native.compaction.work", ProviderConnect=>"native.provider.connect", RuntimeFirstOutput=>"runtime.wait_first_output",
- CliSessionWait=>"cli.session.wait", CliAcquire=>"cli.session.acquire", CliInitialize=>"cli.session.start", CliSpawn=>"cli.process.spawn", CliHandshake=>"cli.initialize", CliThread=>"cli.thread.start_resume", CliMcp=>"cli.mcp.prepare", CliDispatch=>"cli.dispatch", ReadinessWait=>"runtime.readiness.wait",
+ CliSessionWait=>"cli.session.wait", CliPrestart=>"cli.session.prestart", CliAcquire=>"cli.session.acquire", CliInitialize=>"cli.session.start", CliSpawn=>"cli.process.spawn", CliHandshake=>"cli.initialize", CliThread=>"cli.thread.start_resume", CliMcp=>"cli.mcp.prepare", CliDispatch=>"cli.dispatch", ReadinessWait=>"runtime.readiness.wait",
  ChildAuthority=>"task.child.authority",
  ChildReserve=>"task.child.reserve",
  ChildParent=>"task.child.parent",
@@ -339,6 +356,7 @@ struct Observation {
     dispatched: Option<Instant>,
     stages: usize,
     db_stages: usize,
+    db_dropped: usize,
     connection: Option<u64>,
     turn_key: Option<String>,
     delegation_parent: Option<String>,
@@ -383,6 +401,8 @@ impl Observation {
                     Runtime::Native => "native",
                     Runtime::Codex => "codex",
                     Runtime::Claude => "claude",
+                    Runtime::OpenCode => "opencode",
+                    Runtime::Acp => "acp",
                 },
             ),
             KeyValue::new(
@@ -465,20 +485,35 @@ impl Observation {
         self.cx
             .span()
             .set_attribute(KeyValue::new("startup.unattributed_ms", unattributed));
-        if super::telemetry_enabled() {
+        if self.eligible() {
             let mut attrs = self.attrs();
             attrs.push(KeyValue::new("outcome", outcome.name()));
             if let Some(m) = METRICS.get() {
                 m.outcomes.add(1, &attrs);
                 m.unattributed.record(unattributed, &attrs);
-                m.observation
-                    .record(self.start.elapsed().as_secs_f64() * 1000., &attrs);
+                m.observation.record(total, &attrs);
             }
             self.cx.span().set_attributes(attrs);
+            self.cx
+                .span()
+                .set_attribute(KeyValue::new("startup.duration_ms", total));
             self.cx.span().set_attribute(KeyValue::new(
-                "startup.duration_ms",
-                self.start.elapsed().as_secs_f64() * 1000.,
+                "startup.stage_limit_reached",
+                self.stages > STAGE_LIMIT,
             ));
+            if self.gateway && self.cx.span().is_recording() {
+                let span = self.cx.span();
+                span.set_attribute(KeyValue::new(
+                    "startup.db.spans_dropped",
+                    self.db_dropped as i64,
+                ));
+                if let Some(sent) = self.dispatched {
+                    span.set_attribute(KeyValue::new(
+                        "startup.ingress_to_dispatch_ms",
+                        sent.saturating_duration_since(self.start).as_secs_f64() * 1000.,
+                    ));
+                }
+            }
             if matches!(
                 outcome,
                 Outcome::Failed | Outcome::Rejected | Outcome::DeadlineExceeded
@@ -514,11 +549,13 @@ fn begin_inner(key: &str, input: Input, runtime: Runtime, parent: Option<Context
     let Some(state) = crate::telemetry::state() else {
         return;
     };
+    let consent_epoch = crate::telemetry_consent_snapshot().1;
+    let start = Instant::now();
     sweep();
     let Ok(mut map) = registry().lock() else {
         return;
     };
-    if !super::telemetry_enabled() {
+    if crate::telemetry_consent_snapshot() != (true, consent_epoch) {
         return;
     }
     if map.contains_key(key) {
@@ -544,14 +581,17 @@ fn begin_inner(key: &str, input: Input, runtime: Runtime, parent: Option<Context
         }),
         &parent.unwrap_or_default(),
     );
+    let cx = Context::new()
+        .with_value(StartupEpoch(consent_epoch))
+        .with_span(span);
     let o = Observation {
-        cx: Context::new().with_span(span),
-        start: Instant::now(),
+        cx,
+        start,
         input,
         runtime,
         gateway,
         registered: true,
-        consent_epoch: crate::telemetry_consent_snapshot().1,
+        consent_epoch,
         closed: false,
         first: false,
         text: false,
@@ -560,6 +600,7 @@ fn begin_inner(key: &str, input: Input, runtime: Runtime, parent: Option<Context
         dispatched: None,
         stages: 0,
         db_stages: 0,
+        db_dropped: 0,
         connection: None,
         turn_key: None,
         delegation_parent: None,
@@ -817,6 +858,17 @@ pub fn set_runtime(key: &str, runtime: Runtime) {
         }
     }
 }
+/// Caller supplies a source-code operation name only, never an error string.
+pub fn failure_operation(key: &str, operation: &'static str) {
+    if let Some(entry) = get(key) {
+        if let Ok(o) = entry.lock() {
+            if !o.closed {
+                o.cx.span()
+                    .set_attribute(KeyValue::new("startup.failure_operation", operation));
+            }
+        }
+    }
+}
 pub fn finish(key: &str, outcome: Outcome) {
     if let Some(e) = get(key) {
         if let Ok(mut o) = e.lock() {
@@ -824,6 +876,33 @@ pub fn finish(key: &str, outcome: Outcome) {
         }
     }
 }
+/// Gateway has prepared the turn input. Keep the local offset independent
+/// of the selected runtime and the spans that ran in parallel.
+pub fn inputs_ready(key: &str) {
+    if let Some(entry) = get(key)
+        && let Ok(o) = entry.lock()
+        && o.gateway
+        && !o.closed
+        && o.eligible()
+        && o.cx.span().is_recording()
+    {
+        o.cx.span().set_attribute(KeyValue::new(
+            "startup.ingress_to_ready_ms",
+            o.start.elapsed().as_secs_f64() * 1000.,
+        ));
+    }
+}
+
+/// Immediately before attempting a prompt write / RPC (including deferred
+/// activation). This is not an acknowledgement or a measurement of wire time.
+pub fn cli_prompt() -> StageGuard {
+    if let Some(key) = current_key() {
+        dispatched(&key);
+        return stage(&key, Stage::CliPrompt);
+    }
+    current_stage(Stage::CliPrompt)
+}
+
 pub fn dispatched(key: &str) {
     if let Some(e) = get(key) {
         if let Ok(mut o) = e.lock() {
@@ -1125,7 +1204,12 @@ pub struct StageGuard {
     completion: Option<bool>,
     history_sql: Option<HistorySqlContext>,
 }
+/// A timer never installs its context. Only scoped work can own child counters.
 pub fn stage(key: &str, stage: Stage) -> StageGuard {
+    open_stage(key, stage, false)
+}
+
+fn open_stage(key: &str, stage: Stage, scoped: bool) -> StageGuard {
     let mut coverage = None;
     let mut consent_epoch = crate::telemetry_consent_snapshot().1;
     let mut db = None;
@@ -1143,6 +1227,9 @@ pub fn stage(key: &str, stage: Stage) -> StageGuard {
         } else {
             o.cx.clone()
         };
+        if diagnostics::is_db(stage) && (o.stages >= STAGE_LIMIT || o.db_stages >= 24) {
+            o.db_dropped += 1;
+        }
         // Keep accumulating DB work even after the individual DB span budget
         // is exhausted. No SQL, fingerprints or local identifiers are retained.
         if diagnostics::is_db(stage) {
@@ -1176,6 +1263,11 @@ pub fn stage(key: &str, stage: Stage) -> StageGuard {
             SpanBuilder::from_name(stage.name()).with_attributes(attrs.clone()),
             &parent,
         );
+        if !scoped {
+            // The parent is already recorded on the SDK span. Do not inherit
+            // and close the parent's diagnostic state when this timer ends.
+            return Some((Context::new().with_span(span), Instant::now(), attrs));
+        }
         let diagnostics = Diagnostics::new(parent.get::<Diagnostics>().cloned());
         let mut context = parent.with_span(span).with_value(diagnostics);
         if matches!(stage, Stage::HistoryCapture) && context.span().is_recording() {
@@ -1514,8 +1606,17 @@ pub fn record_current_duration(stage_name: Stage, elapsed: Duration) {
             return;
         };
         if !o.closed && diagnostics::is_db(stage_name) {
+            if o.stages >= STAGE_LIMIT || o.db_stages >= 24 {
+                o.db_dropped += 1;
+            }
             if let Some(diagnostics) = Context::current().get::<Diagnostics>() {
                 diagnostics.record_db(stage_name, elapsed);
+            }
+        }
+        if !o.closed && o.stages == STAGE_LIMIT {
+            o.stages += 1;
+            if let Some(m) = METRICS.get() {
+                m.losses.add(1, &[KeyValue::new("reason", "stage_limit")]);
             }
         }
         if o.closed
@@ -1670,6 +1771,7 @@ mod regression_tests {
             dispatched: None,
             stages: 0,
             db_stages: 0,
+            db_dropped: 0,
             connection: None,
             turn_key: None,
             delegation_parent: None,
@@ -2423,7 +2525,7 @@ impl<F: std::future::Future> std::future::Future for Staged<F> {
             .expect("startup phase polled after completion");
         if !this.initialized {
             if let Some(name) = this.name.take() {
-                this.guard = inner.key.as_deref().map(|key| stage(key, name));
+                this.guard = inner.key.as_deref().map(|key| open_stage(key, name, true));
             }
             if let Some(guard) = this.guard.as_mut() {
                 guard.completion = Some(false);
@@ -2459,6 +2561,20 @@ pub fn scope_current_stage<F: std::future::Future>(
     staged(current_key(), Some(name), Box::pin(future))
 }
 
+/// Time a leaf operation without boxing its future or installing context
+/// on each poll. Use scope_current_stage when child work needs a parent.
+pub async fn time_current_stage<F: std::future::Future>(name: Stage, work: F) -> F::Output {
+    let mut guard = active().then(|| current_stage(name));
+    if let Some(guard) = &mut guard {
+        guard.completion = Some(false);
+    }
+    let output = work.await;
+    if let Some(guard) = &mut guard {
+        guard.completion = Some(true);
+    }
+    output
+}
+
 /// Adds a bounded numeric work count to the current phase's span only.
 pub fn record_work(work: Work, count: u64) {
     if !active() {
@@ -2478,7 +2594,7 @@ pub fn record_work(work: Work, count: u64) {
 /// an OpenTelemetry context across an await point.
 pub fn stage_sync<T>(name: Stage, work: impl FnOnce() -> T) -> T {
     let key = current_key();
-    let mut guard = key.as_deref().map(|key| stage(key, name));
+    let mut guard = key.as_deref().map(|key| open_stage(key, name, true));
     if let Some(guard) = guard.as_mut() {
         guard.completion = Some(false);
     }
@@ -2501,7 +2617,16 @@ pub fn client_write(payload: &str, connection: u64) -> Option<StageGuard> {
     let key = request_key(value.get("params")?)?;
     connection_owner(&key, connection);
     let entry = get(&key)?;
-    let queued = entry.lock().ok()?.queued_at.take();
+    let queued = {
+        let mut o = entry.lock().ok()?;
+        if !o.closed && !o.gateway {
+            o.cx.span().set_attribute(KeyValue::new(
+                "startup.intent_to_write_ms",
+                o.start.elapsed().as_secs_f64() * 1000.,
+            ));
+        }
+        o.queued_at.take()
+    };
     if let Some(queued) = queued {
         scope_sync(Some(key.clone()), || {
             record_current_duration(Stage::ClientQueue, queued.elapsed())
@@ -2771,6 +2896,8 @@ pub fn client_apply(key: &str) -> Option<StageGuard> {
 }
 
 pub(crate) const CONSENT_EPOCH_ATTRIBUTE: &str = "_pioneer.startup.consent_epoch";
+#[derive(Clone)]
+struct StartupEpoch(u64);
 fn build_span_with_consent(
     tracer: &opentelemetry_sdk::trace::SdkTracer,
     mut builder: SpanBuilder,
@@ -2781,7 +2908,9 @@ fn build_span_with_consent(
         .get_or_insert_with(Vec::new)
         .push(KeyValue::new(
             CONSENT_EPOCH_ATTRIBUTE,
-            crate::telemetry_consent_snapshot().1 as i64,
+            parent
+                .get::<StartupEpoch>()
+                .map_or_else(|| crate::telemetry_consent_snapshot().1, |v| v.0) as i64,
         ));
     tracer.build_with_context(builder, parent)
 }

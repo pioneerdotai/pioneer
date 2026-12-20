@@ -969,6 +969,163 @@ async fn legacy_portion_resumes_but_other_terminal_kinds_do_not() {
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn incompatible_progress_restarts_only_the_unpublished_tail() {
+    let f = fixture(
+        "already covered",
+        vec![
+            Reply::Success,
+            Reply::Success,
+            Reply::Invalid,
+            Reply::Invalid,
+            Reply::Invalid,
+        ],
+        true,
+        false,
+    )
+    .await;
+    let CompactionExit::Applied(head) = f.runner.run(CancellationToken::new()).await.unwrap()
+    else {
+        panic!("initial publication failed");
+    };
+    let published = f.store.compaction_checkpoint(&head).await.unwrap().unwrap();
+    let tail = "unpublished 漢字🌍 ".repeat(6000);
+    let payload = canonical_agent_message_event_payload("next", &tail);
+    let event: pioneer_crud::CanonicalTurnEventPayload = serde_json::from_str(&payload).unwrap();
+    let db = f.store.database_connection();
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO turn_event(id,thread_id,turn_id,sequence,event_type,payload,created_at)
+         VALUES ('next','thread','turn',2,$1,$2::text::json,CURRENT_TIMESTAMP)",
+        [event.event_type().into(), payload.into()],
+    ))
+    .await
+    .unwrap();
+    let source = f
+        .store
+        .compaction_source_page("ws", "thread", "turn", PagedSource::Event, 0)
+        .await
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|e| e.reference.id == "next")
+        .unwrap()
+        .reference;
+    let version = f
+        .store
+        .compaction_projection_version("ws", "thread")
+        .await
+        .unwrap();
+    let mut plan = f.runner.snapshot.plan.clone();
+    plan.coverage = vec![source.clone()];
+    let prepared = PreparedOperation {
+        owner: published.owner.clone(),
+        execution_turn: "turn".into(),
+        user_initiated: true,
+        source_projection: None,
+        expected_checkpoint: Some(head.clone()),
+        summary_basis: Some(head.clone()),
+        operation_deadline_ms: None,
+        projection_version: version,
+        source_epochs: std::collections::BTreeMap::from([("thread".into(), version)]),
+        plan,
+        manifest: vec![ManifestEntry {
+            ordinal: 0,
+            unit: 0,
+            reference_only: false,
+            thread_id: "thread".into(),
+            source: source.clone(),
+        }],
+        target_identity: "tail".into(),
+        target_tokens: 500,
+    };
+    // Admit the legacy plan under its own key before writing a portion.
+    // Published progress makes the admission snapshot immutable.
+    let mut legacy = prepared.clone();
+    legacy.plan.fingerprint = "previous-rendering".into();
+    let old = admit(&f, legacy, 10).await.unwrap();
+    assert_eq!(
+        run_until_invalid_completion(&f, old.clone(), true, "turn").await,
+        CompactionExit::Failed(FailureKind::InvalidCompletion)
+    );
+    let partial = f
+        .store
+        .compaction_runner_state(&old.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(partial.cursor.character > 0);
+    assert_ne!(partial.previous_checkpoint.as_ref(), Some(&head));
+    assert!(
+        f.store
+            .compaction_invalid_completion_progress("ws", "thread", &published.owner)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Preserve the candidate and its cursor, which used the old rendering.
+    db.execute_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+        "UPDATE compaction_runner_state SET state=jsonb_set(state::jsonb,'{source_text_projection_version}','1')::json WHERE operation_id=$1",
+        [old.id.clone().into()]
+    )).await.unwrap();
+    assert!(
+        !f.store
+            .compaction_resume_invalid_completion(&old.id, "turn", partial.deadline_ms + 1)
+            .await
+            .unwrap()
+    );
+    let calls = f.provider.calls.lock().unwrap().len();
+    let mut background = prepared.clone();
+    background.user_initiated = false;
+    let fresh = admit(&f, background, f.clock.now_ms()).await.unwrap();
+    assert_ne!(fresh.id, old.id);
+    assert_ne!(fresh.plan.fingerprint, old.plan.fingerprint);
+    assert_eq!(
+        admit(&f, prepared, f.clock.now_ms()).await.unwrap().id,
+        fresh.id
+    );
+    let state = f
+        .store
+        .compaction_runner_state(&fresh.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(state.has_current_projection());
+    assert_eq!(state.cursor, SourceCursor::default());
+    assert_eq!(state.previous_checkpoint.as_ref(), Some(&head));
+    assert_eq!(
+        state.reduction.as_ref().unwrap().pending,
+        vec![head.clone()]
+    );
+    let portion = runner(&f, fresh, true, "turn")
+        .portion(&state, AttemptPurpose::Portion)
+        .await
+        .unwrap();
+    let part = &portion.request.input.compact_units[0];
+    assert_eq!(part.sources, [source]);
+    assert_eq!(part.part, 0);
+    assert!(!part.text.is_empty() && tail.starts_with(&part.text));
+    assert_eq!(f.provider.calls.lock().unwrap().len(), calls);
+    assert_eq!(
+        f.store
+            .compaction_head(&published.owner)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&head)
+    );
+    assert_eq!(
+        f.store
+            .compaction_checkpoint(&head)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary,
+        published.summary
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn refreshed_source_plan_cannot_silently_recompute_saved_progress() {
     let (f, mut prepared, snapshot, before) = failed_progress(false).await;
     f.store

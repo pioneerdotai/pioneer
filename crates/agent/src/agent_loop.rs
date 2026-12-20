@@ -290,6 +290,7 @@ fn resolve_turn_executor(
     registry: &ProviderRegistry,
     dependencies: &NativeRuntimeDependencies,
     workspace: &str,
+    thread: &str,
     request: &ActiveTurnRequest,
 ) -> anyhow::Result<TurnExecutor> {
     if request.mode.is_media() {
@@ -341,8 +342,13 @@ fn resolve_turn_executor(
                 .ask_cli
                 .get()
                 .ok_or_else(|| anyhow::anyhow!("Isolated Ask CLI service is unavailable"))?;
-            return factory(workspace, &request.provider_name, &security.backend)
-                .map(TurnExecutor::Text);
+            return factory(
+                Some((thread, &request.turn_id)),
+                workspace,
+                &request.provider_name,
+                &security.backend,
+            )
+            .map(TurnExecutor::Text);
         }
         anyhow::ensure!(
             !request.provider_name.starts_with("cli_runtime:"),
@@ -650,6 +656,7 @@ pub(super) async fn run_agent_loop(
                     &provider_registry,
                     &runtime_dependencies,
                     &workspace_id,
+                    &thread_id,
                     &turn_request,
                 ) {
                     Ok(p) => p,
@@ -960,6 +967,7 @@ pub(super) async fn run_agent_loop(
                             &provider_registry,
                             &runtime_dependencies,
                             &workspace_id,
+                            &thread_id,
                             &next_turn_request,
                         ) {
                             Ok(executor) => executor,
@@ -1424,6 +1432,7 @@ pub(super) async fn run_agent_loop(
                         &provider_registry,
                         &runtime_dependencies,
                         &workspace_id,
+                        &thread_id,
                         &turn_request,
                     ) {
                         Ok(executor) => executor,
@@ -1551,6 +1560,7 @@ pub(super) async fn run_agent_loop(
                     &provider_registry,
                     &runtime_dependencies,
                     &workspace_id,
+                    &thread_id,
                     &turn_request,
                 ) {
                     Ok(executor) => executor,
@@ -1729,6 +1739,7 @@ pub(super) async fn run_agent_loop(
                     &provider_registry,
                     &runtime_dependencies,
                     &workspace_id,
+                    &thread_id,
                     &active_request,
                 ) {
                     Ok(executor) => executor,
@@ -2221,6 +2232,7 @@ async fn execute_turn_flow(
             ThreadMode::Image | ThreadMode::Video | ThreadMode::Speech,
             TurnExecutor::Media { provider, outputs },
         ) => {
+            let startup_key = Some(turn_id.clone());
             let context = OperationContext::new(
                 workspace_id,
                 thread_id,
@@ -2230,12 +2242,15 @@ async fn execute_turn_flow(
                 event_hub,
                 outputs,
             );
-            crate::execution::media::execute(
-                context,
-                mode.model_purpose(),
-                provider,
-                input,
-                resolved_artifacts,
+            pioneer_observability::turn_startup::scope(
+                startup_key,
+                crate::execution::media::execute(
+                    context,
+                    mode.model_purpose(),
+                    provider,
+                    input,
+                    resolved_artifacts,
+                ),
             )
             .await
         }

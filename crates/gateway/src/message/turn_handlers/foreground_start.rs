@@ -239,7 +239,7 @@ fn bounded_payload(value: &impl Serialize) -> Result<(), TurnStartFailure> {
 }
 
 impl MessageProcessor {
-    pub(crate) async fn accept_foreground_api_provider_start(
+    pub(in crate::message) async fn accept_foreground_api_provider_start(
         &self,
         connection_id: ConnectionId,
         request_actor: pioneer_protocol::PersistedActorRef,
@@ -247,6 +247,7 @@ impl MessageProcessor {
         params: TurnStartParams,
         reasoning_effort: Option<String>,
         execution_admission: ExecutionAuthorizationAdmission,
+        ingress: Option<cli_launch::IngressGuard>,
     ) -> Result<ForegroundAcceptance, TurnStartFailure> {
         // Replay continues to validate the canonical request digest through the
         // ordinary admission path. It must not race a delayed initial start.
@@ -305,46 +306,52 @@ impl MessageProcessor {
             if state.closed {
                 return Err(TurnStartFailure::unavailable("gateway is shutting down"));
             }
-            self.foreground_starts.tasks.spawn(async move {
-                let _guard = ownership_guard;
-                let result = AssertUnwindSafe(PREPARING_START.scope(
-                    entry.clone(),
-                    processor.prepare_and_dispatch_foreground_start(
-                        connection_id,
-                        request_actor,
-                        scoped_principal_id,
-                        params,
-                        reasoning_effort,
-                        execution_admission,
-                        entry,
-                    ),
-                ))
-                .catch_unwind()
-                .await;
-                let result = match result {
-                    Ok(result) => result,
-                    Err(_) => Err(TurnStartFailure::internal(
-                        "foreground startup owner panicked",
-                    )),
-                };
-                if result.is_err() {
-                    let execution = _guard
-                        .0
-                        .execution
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    if let Some(execution) = execution {
-                        processor
-                            .settle_foreground_start_failure(
-                                &execution,
-                                _guard.0.mandatory_ready.load(Ordering::Acquire),
-                            )
-                            .await;
-                    }
-                }
-                let _ = ready_tx.send(result);
-            });
+            self.foreground_starts
+                .tasks
+                .spawn(pioneer_observability::turn_startup::scope(
+                    Some(params.turn_id.clone()),
+                    async move {
+                        let _guard = ownership_guard;
+                        let _ingress = ingress;
+                        let result = AssertUnwindSafe(PREPARING_START.scope(
+                            entry.clone(),
+                            processor.prepare_and_dispatch_foreground_start(
+                                connection_id,
+                                request_actor,
+                                scoped_principal_id,
+                                params,
+                                reasoning_effort,
+                                execution_admission,
+                                entry,
+                            ),
+                        ))
+                        .catch_unwind()
+                        .await;
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(_) => Err(TurnStartFailure::internal(
+                                "foreground startup owner panicked",
+                            )),
+                        };
+                        if result.is_err() {
+                            let execution = _guard
+                                .0
+                                .execution
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(execution) = execution {
+                                processor
+                                    .settle_foreground_start_failure(
+                                        &execution,
+                                        _guard.0.mandatory_ready.load(Ordering::Acquire),
+                                    )
+                                    .await;
+                            }
+                        }
+                        let _ = ready_tx.send(result);
+                    },
+                ));
         }
         ready_rx
             .await
@@ -697,25 +704,29 @@ impl MessageProcessor {
         let guard = PublicationGuard(entry);
         guard.0.publisher_started.store(true, Ordering::Release);
         self.foreground_starts.tasks.spawn(async move {
-            let publish = async {
-                let _ = after_reply.await;
-                #[cfg(test)]
-                processor
-                    .completed_history_preparation_barrier
-                    .wait_if_armed(
-                        "__foreground_start_before_publication__",
-                        &processor.foreground_starts.shutdown,
-                    )
-                    .await;
-                processor
-                    .send_notification_to_authorized_thread_connections(
-                        &notification.thread_id,
-                        events::TURN_STARTED,
-                        &notification,
-                        recipients,
-                    )
-                    .await;
-            };
+            let publish = pioneer_observability::turn_startup::scope_stage(
+                Some(notification.turn.id.clone()),
+                pioneer_observability::turn_startup::Stage::StartPublish,
+                async {
+                    let _ = after_reply.await;
+                    #[cfg(test)]
+                    processor
+                        .completed_history_preparation_barrier
+                        .wait_if_armed(
+                            "__foreground_start_before_publication__",
+                            &processor.foreground_starts.shutdown,
+                        )
+                        .await;
+                    processor
+                        .send_notification_to_authorized_thread_connections(
+                            &notification.thread_id,
+                            events::TURN_STARTED,
+                            &notification,
+                            recipients,
+                        )
+                        .await;
+                },
+            );
             tokio::select! {
                 _ = processor.foreground_starts.shutdown.cancelled() => {},
                 _ = publish => {},

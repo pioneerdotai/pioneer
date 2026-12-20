@@ -33,6 +33,10 @@ pub enum HistoryCheckOutcome {
     Fits,
     Compacted,
     Preparing,
+    /// The head or the durable source cursor advanced during this quantum.
+    Advanced,
+    /// The runner has already consumed and scheduled its own transport retry.
+    RunnerBackoff(i64),
     WaitingCatalog,
     WaitingExecutor,
     WaitingSettings,
@@ -45,11 +49,11 @@ impl HistoryCheckOutcome {
         match self {
             Self::Fits => "fits",
             Self::Compacted => "compacted",
-            Self::Preparing => "preparing",
+            Self::Preparing | Self::Advanced => "preparing",
             Self::WaitingCatalog => "waiting_catalog",
             Self::WaitingExecutor => "waiting_executor",
             Self::WaitingSettings => "waiting_settings",
-            Self::Retryable => "retry_wait",
+            Self::Retryable | Self::RunnerBackoff(_) => "retry_wait",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
         }
@@ -61,7 +65,9 @@ impl HistoryCheckOutcome {
                 failures + 1,
                 now.saturating_add([60_000, 300_000, 900_000][failures.max(0) as usize]),
             ),
-            Self::Retryable => ("finished", failures + 1, 0),
+            Self::Retryable => ("finished", failures.saturating_add(1), 0),
+            Self::Advanced => ("pending", 0, now.saturating_add(60_000)),
+            Self::RunnerBackoff(due) => ("pending", failures, due.max(now)),
             Self::Preparing
             | Self::WaitingCatalog
             | Self::WaitingExecutor

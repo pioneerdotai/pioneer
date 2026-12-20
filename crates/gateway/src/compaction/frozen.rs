@@ -1941,7 +1941,7 @@ async fn capture_history_line_prepared(
         use super::delivered::PrefixProbe;
         let (mut checkpoint_graphs, may_restore_prefix) = match prefix {
             Some(PrefixProbe::Candidate(graph)) => (*graph, true),
-            Some(PrefixProbe::NoSnapshot) => (Default::default(), false),
+            Some(PrefixProbe::NoBoundary) => (Default::default(), false),
             None => (Default::default(), true),
         };
         if let Some(outputs) = outputs {
@@ -2025,7 +2025,6 @@ async fn capture_history_line_prepared(
                 "checkpoint projection made no progress"
             );
             fence.checkpoint_tail_from = None;
-            let mut retained_summary = None;
             let mut retained_prefix = Vec::new();
             let mut prefix_modes = serde_json::json!([]);
             let mut covered_history = BTreeSet::new();
@@ -2084,11 +2083,6 @@ async fn capture_history_line_prepared(
                     && outputs.is_some()
                     && line.before.is_none()
                 {
-                    let body = checkpoint_graphs
-                        .projection_body(store, workspace, &root)
-                        .await?;
-                    let fingerprint =
-                        wire_digest(&super::checkpoint::summary_message(&body.summary))?;
                     // The ordinary reader suppresses primary sources by stable identity
                     // and replay aliases only at their exact revision.
                     let covered = primary_covered_history
@@ -2104,12 +2098,11 @@ async fn capture_history_line_prepared(
                                 .map(|alias| alias.source.clone()),
                         )
                         .collect::<Vec<_>>();
-                    if let Some((boundary, reference, mut modes, events, early)) = store
+                    if let Some(mut tail) = store
                         .checkpoint_history_tail(
                             workspace,
                             thread,
                             &root,
-                            &fingerprint,
                             &covered,
                             &covered_item_aliases,
                             &super::history::covered_input_event_turns(
@@ -2121,19 +2114,19 @@ async fn capture_history_line_prepared(
                             inherited.is_none(),
                         )
                         .await?
-                        && (events.is_empty()
+                        && (tail.events.is_empty()
                             || (inherited.is_none()
                                 && prefix_events_are_represented(
                                     store,
                                     workspace,
                                     thread,
                                     outputs.expect("outputs checked"),
-                                    &events,
-                                    &mut modes,
+                                    &tail.events,
+                                    &mut tail.modes,
                                 )
                                 .await?))
                     {
-                        let selected = early.into_iter().collect::<BTreeSet<_>>();
+                        let selected = tail.early.into_iter().collect::<BTreeSet<_>>();
                         if !selected.is_empty() {
                             let originals = super::history::load_exact_line_history(
                                 store, workspace, thread, &fence, &selected,
@@ -2150,9 +2143,8 @@ async fn capture_history_line_prepared(
                             .flat_map(|origin| origin.sources.iter().map(source))
                             .collect::<BTreeSet<_>>();
                         if restored == selected {
-                            fence.checkpoint_tail_from = Some(boundary);
-                            retained_summary = Some(reference);
-                            prefix_modes = modes;
+                            fence.checkpoint_tail_from = Some(tail.first);
+                            prefix_modes = tail.modes;
                         } else {
                             retained_prefix.clear();
                         }
@@ -2162,7 +2154,7 @@ async fn capture_history_line_prepared(
             // A different temporal head or an unverified prefix can expose a
             // previously covered acknowledgement. Re-select all its bindings.
             if fence.delivery_checkpoint.is_some()
-                && (retained_summary.is_none() || projection_head != captured_head)
+                && (fence.checkpoint_tail_from.is_none() || projection_head != captured_head)
             {
                 return Err(super::delivered::FullDeliveryHistory.into());
             }
@@ -2624,18 +2616,16 @@ async fn capture_history_line_prepared(
                     }
                 }
             }
-            let mut prepared = capture_with_imports_prepared_using_renderer(
-                &store,
+            // Freeze the selected checkpoint message with its current provenance,
+            // just like every other message in the newly accepted history.
+            let mut prepared = capture_with_imports_prepared(
+                store,
                 workspace,
                 thread,
                 &allowed,
                 &messages,
                 &imports,
-                CaptureRenderer {
-                    event_input_roles: true,
-                    checkpoint_graphs,
-                    retained_summary,
-                },
+                checkpoint_graphs,
             )
             .await?;
 
@@ -3708,7 +3698,6 @@ pub(crate) async fn capture_task_runtime_prepared(
 }
 
 struct CaptureRenderer {
-    retained_summary: Option<FrozenMessageRef>,
     event_input_roles: bool,
     checkpoint_graphs: super::coverage::CheckpointGraphResolver,
 }
@@ -3733,7 +3722,6 @@ pub(crate) async fn capture_legacy_event_references(
         messages,
         &BTreeMap::new(),
         CaptureRenderer {
-            retained_summary: None,
             event_input_roles: false,
             checkpoint_graphs: super::coverage::CheckpointGraphResolver::default(),
         },
@@ -3759,7 +3747,6 @@ pub(super) async fn capture_with_imports_prepared(
         messages,
         imports,
         CaptureRenderer {
-            retained_summary: None,
             event_input_roles: true,
             checkpoint_graphs,
         },
@@ -3779,7 +3766,6 @@ async fn capture_with_imports_prepared_using_renderer(
     scope_current_stage(Stage::HistoryFreeze, async {
         record_work(Work::Messages, messages.len() as u64);
         let mut checkpoint_graphs = renderer.checkpoint_graphs;
-        let mut retained_summary = renderer.retained_summary;
         ensure!(
             allowed_threads.contains(owner_thread),
             "frozen history owner is not authorized"
@@ -3798,64 +3784,40 @@ async fn capture_with_imports_prepared_using_renderer(
                     anyhow::anyhow!("new frozen history requires canonical source identities")
                 })?;
                 let wire_sha256 = wire_digest(message)?;
-                let same_summary = retained_summary.as_ref().is_some_and(|saved| {
-                    if origin.sources.len() != 1
-                        || !origin.sources[0].scope.starts_with("checkpoint:")
-                        || saved.wire_sha256 != wire_sha256
-                        || saved.event_input_role.is_some()
-                        || saved.replay_source.is_some()
-                        || saved.tool_item_id.is_some()
-                        || saved.tool_call_id != message.tool_call_id
-                        || saved.tool_name != message.name
-                    {
-                        return false;
-                    }
-                    let mut recorded = reference_metadata_provenance(workspace, saved);
-                    append_reference_input_evidence(
-                        saved,
-                        &mut recorded.source_aliases,
-                        &mut recorded.ambiguous_input_aliases,
-                    );
-                    &recorded == origin
-                });
-                let mut reference = if same_summary {
-                    retained_summary.take().expect("matched retained summary")
-                } else {
-                    FrozenMessageRef {
-                        logical_turn_id: origin.logical_turn_id.clone(),
-                        source_thread: origin.thread_id.clone(),
-                        context_thread: origin.context_thread.clone(),
-                        unit_id: origin.unit_id.clone(),
-                        sources: origin.sources.iter().map(source).collect(),
-                        event_input_role: None,
-                        source_aliases: origin
-                            .source_aliases
-                            .iter()
-                            .map(|alias| FrozenSourceAlias {
-                                represented_thread: alias.represented_thread_id.clone(),
-                                represented_source: source(&alias.represented_source),
-                                source_thread: alias.thread_id.clone(),
-                                source: source(&alias.source),
-                            })
-                            .collect(),
-                        ambiguous_input_aliases: origin
-                            .ambiguous_input_aliases
-                            .iter()
-                            .map(|alias| FrozenInputAliasConflict {
-                                source_thread: alias.thread_id.clone(),
-                                source: source(&alias.source),
-                            })
-                            .collect(),
-                        publication_aliases: None,
-                        inherited: origin.inherited,
-                        complete: origin.complete,
-                        protected_input: origin.protected_input,
-                        wire_sha256,
-                        replay_source: None,
-                        tool_item_id: None,
-                        tool_call_id: message.tool_call_id.clone(),
-                        tool_name: message.name.clone(),
-                    }
+                let mut reference = FrozenMessageRef {
+                    logical_turn_id: origin.logical_turn_id.clone(),
+                    source_thread: origin.thread_id.clone(),
+                    context_thread: origin.context_thread.clone(),
+                    unit_id: origin.unit_id.clone(),
+                    sources: origin.sources.iter().map(source).collect(),
+                    event_input_role: None,
+                    source_aliases: origin
+                        .source_aliases
+                        .iter()
+                        .map(|alias| FrozenSourceAlias {
+                            represented_thread: alias.represented_thread_id.clone(),
+                            represented_source: source(&alias.represented_source),
+                            source_thread: alias.thread_id.clone(),
+                            source: source(&alias.source),
+                        })
+                        .collect(),
+                    ambiguous_input_aliases: origin
+                        .ambiguous_input_aliases
+                        .iter()
+                        .map(|alias| FrozenInputAliasConflict {
+                            source_thread: alias.thread_id.clone(),
+                            source: source(&alias.source),
+                        })
+                        .collect(),
+                    publication_aliases: None,
+                    inherited: origin.inherited,
+                    complete: origin.complete,
+                    protected_input: origin.protected_input,
+                    wire_sha256,
+                    replay_source: None,
+                    tool_item_id: None,
+                    tool_call_id: message.tool_call_id.clone(),
+                    tool_name: message.name.clone(),
                 };
                 if let [checkpoint] = reference.sources.as_slice()
                     && checkpoint.scope.starts_with("checkpoint:")
@@ -7773,34 +7735,43 @@ async fn restore_entry_from_payloads(
             if let Some(message) = super::history::legacy_event_message(event.clone())? {
                 candidates.push(FrozenModelCandidate::exact(message));
             }
-            if let Some(message) = super::history::pre_commentary_event_message(event.clone())? {
-                candidates.push(FrozenModelCandidate::exact(message));
+            // Tool events have exactly two relevant forms: the literal event
+            // above and the shared model projection. Commentary, service
+            // filters and input media policies cannot change a tool event.
+            // Avoid folding the same potentially large metadata for each.
+            if !super::working_items::is_tool_event(&event) {
+                if let Some(message) = super::history::pre_commentary_event_message(event.clone())?
+                {
+                    candidates.push(FrozenModelCandidate::exact(message));
+                }
+                if let Some(message) =
+                    super::history::pre_service_filter_event_message(event.clone())?
+                {
+                    candidates.push(FrozenModelCandidate::exact(message));
+                }
+                if let Some(message) =
+                    super::history::pre_commentary_event_message_suppressing_input_copy_media(
+                        event.clone(),
+                    )?
+                {
+                    candidates.push(FrozenModelCandidate::exact(message));
+                }
+                if let Some(message) =
+                    super::history::pre_service_filter_event_message_suppressing_input_copy_media(
+                        event.clone(),
+                    )?
+                {
+                    candidates.push(FrozenModelCandidate::exact(message));
+                }
+                if let Some(message) =
+                    super::history::event_message_suppressing_input_copy_media(event.clone())?
+                {
+                    candidates.push(FrozenModelCandidate::exact(message));
+                }
             }
-            if let Some(message) = super::history::pre_service_filter_event_message(event.clone())?
-            {
-                candidates.push(FrozenModelCandidate::exact(message));
-            }
-            if let Some(message) =
-                super::history::pre_commentary_event_message_suppressing_input_copy_media(
-                    event.clone(),
-                )?
-            {
-                candidates.push(FrozenModelCandidate::exact(message));
-            }
-            if let Some(message) =
-                super::history::pre_service_filter_event_message_suppressing_input_copy_media(
-                    event.clone(),
-                )?
-            {
-                candidates.push(FrozenModelCandidate::exact(message));
-            }
-            if let Some(message) = super::history::event_message(event.clone())? {
-                candidates.push(FrozenModelCandidate::exact(message));
-            }
-            if let Some(message) =
-                super::history::event_message_suppressing_input_copy_media(event.clone())?
-            {
-                candidates.push(FrozenModelCandidate::exact(message));
+            let current = super::history::event_message(event.clone())?;
+            if let Some(message) = &current {
+                candidates.push(FrozenModelCandidate::exact(message.clone()));
             }
             let event_turn = event.turn_id().to_owned();
             let authoritative_input = matches!(
@@ -7812,19 +7783,14 @@ async fn restore_entry_from_payloads(
                 pioneer_crud::CanonicalTurnEventPayload::TurnMessageEdited(value)
                     if !value.input.is_empty()
             );
-            let input_copy = matches!(
-                &event,
-                pioneer_crud::CanonicalTurnEventPayload::ItemCompleted(value)
-                    if matches!(&value.item, pioneer_protocol::TurnItem::UserMessage { .. })
-            );
-            let suppress_copy = input_copy
+            let suppress_copy = super::model_history::is_input_copy(&event)
                 && state
                     .authoritative_inputs
                     .contains(&(reference.source_thread.clone(), event_turn.clone()));
             let execution = if suppress_copy {
                 super::history::event_message_suppressing_input_copy_media(event)?
             } else {
-                super::history::event_message(event)?
+                current
             };
             let restored = finish_restored_entry(
                 store,

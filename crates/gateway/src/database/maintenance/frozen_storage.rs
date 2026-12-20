@@ -1191,6 +1191,7 @@ mod tests {
             corrections: 0,
             target_tokens: 10,
             source_text_projection_version: 0,
+            input_renderings: Default::default(),
             cursor: Default::default(),
             previous_checkpoint: None,
             phase: RunnerPhase::Failed {

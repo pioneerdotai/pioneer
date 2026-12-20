@@ -966,6 +966,8 @@ impl CLIAgentRuntimeSessionFactory for ClaudeCLIAgentRuntimeSessionFactory {
             stdin,
             event_tx,
             ClaudeProviderSessionVerifier {
+                startup_key: pioneer_observability::turn_startup::current_key(),
+                binding_gate: startup.binding_gate(),
                 crud_store: self.crud_store.clone(),
                 thread_id: key.thread_id.clone(),
                 expected_provider_session_id: provider_session_id,
@@ -1024,6 +1026,13 @@ impl CLIAgentRuntimeSessionFactory for ClaudeCLIAgentRuntimeSessionFactory {
             result = session.client.initialize(Duration::from_millis(instance.startup_probe_timeout_ms)) => result,
         };
         if let Err(error) = initialize {
+            if startup.check_admission().is_err()
+                || startup
+                    .binding_gate()
+                    .is_some_and(|(ready, _)| !ready.is_cancelled())
+            {
+                return Err(error).context("Claude initialize handshake failed");
+            }
             let _ = self
                 .crud_store
                 .verify_claude_provider_session_binding(
@@ -2092,6 +2101,11 @@ impl CLIAgentRuntimeSession for ClaudeCLIAgentRuntimeSession {
 
 #[derive(Clone)]
 struct ClaudeProviderSessionVerifier {
+    startup_key: Option<String>,
+    binding_gate: Option<(
+        tokio_util::sync::CancellationToken,
+        tokio_util::sync::CancellationToken,
+    )>,
     crud_store: Arc<CrudStore>,
     thread_id: String,
     expected_provider_session_id: uuid::Uuid,
@@ -2379,8 +2393,8 @@ impl ClaudeStreamClient {
             }
             // Claude 2.1.197 does not emit its stream-owned session identity
             // until the first user frame starts the provider stream. The UUID
-            // is still prepared durably and supplied through typed
-            // `--session-id` before spawn. Permit only that pristine first-turn
+            // supplied via --session-id must match the durable binding before
+            // the manager admits the session. Permit only that pristine first-turn
             // state to stage the MCP lease; every provider event remains gated
             // by `verify_provider_session_message`, so no model/tool event is
             // accepted and no MCP permission can succeed before the emitted
@@ -2461,6 +2475,7 @@ impl ClaudeStreamClient {
         }))
         .await;
 
+        let _prompt = pioneer_observability::turn_startup::cli_prompt();
         self.write_json_line(provider_request).await
     }
 
@@ -2770,6 +2785,19 @@ impl ClaudeStreamClient {
             self.state_changed.notify_waiters();
             bail!("Claude test stream emitted an invalid provider session identity");
         };
+        if let Some((ready, stopped)) = &verifier.binding_gate {
+            let _wait = verifier.startup_key.as_deref().map(|k| {
+                pioneer_observability::turn_startup::stage(
+                    k,
+                    pioneer_observability::turn_startup::Stage::CliBindingWait,
+                )
+            });
+            tokio::select! {
+                biased;
+                _ = stopped.cancelled() => bail!("Claude session stopped before binding"),
+                _ = ready.cancelled() => {}
+            }
+        }
         let process_generation = i64::try_from(verifier.process_generation)
             .context("Claude process generation exceeds durable range")?;
         let result = verifier
