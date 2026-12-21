@@ -20,6 +20,7 @@ use tokio::{process::Command, time::Instant};
 use url::Url;
 use uuid::Uuid;
 
+pub mod apps;
 mod tuning;
 
 #[cfg(windows)]
@@ -46,28 +47,7 @@ struct Runtime {
 
 impl Runtime {
     fn locate(executable: &Path) -> Result<Self> {
-        let parent = executable
-            .parent()
-            .context("Gateway executable has no directory")?;
-        let companions = if cfg!(target_os = "macos")
-            && executable.ends_with("Pioneer Gateway.app/Contents/MacOS/pioneer")
-        {
-            // Both the signed Desktop archive and the standalone installer
-            // lay out macOS CU with the same companion directory.
-            executable
-                .ancestors()
-                .nth(4)
-                .context("invalid Gateway bundle path")?
-                .to_path_buf()
-        } else {
-            let runtime = parent.join("runtime");
-            if runtime.exists() {
-                runtime
-            } else {
-                parent.join("cua")
-            }
-        };
-        let root = companions.join("postgres");
+        let root = pioneer_runtime_layout::companion_dir(executable)?.join("postgres");
         for program in ["postgres", "initdb", "pg_ctl"] {
             ensure!(
                 program_path(&root, program).is_file(),

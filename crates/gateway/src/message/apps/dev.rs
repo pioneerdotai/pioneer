@@ -395,7 +395,7 @@ impl MessageProcessor {
                     Ok(serde_json::to_value(items)?)
                 }
                 constants::methods::APPS_DEV_REMOVE => {
-                    let params: AppsDetailsParams = serde_json::from_value(params)?;
+                    let params: AppsDevRemoveParams = serde_json::from_value(params)?;
                     let Some(parent) = self
                         .crud_store
                         .find_package_installation(&params.app_id)

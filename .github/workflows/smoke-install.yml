@@ -77,6 +77,11 @@ jobs:
           target: aarch64-apple-darwin
           out: postgres-runtime
 
+      - uses: ./.github/actions/prepare-kividb-runtime
+        with:
+          target: aarch64-apple-darwin
+          out: kividb-runtime
+
       - name: build-cli-and-prepare-local-assets
         shell: bash
         run: |
@@ -88,7 +93,7 @@ jobs:
 
           asset_name="pioneer-gateway-macos-aarch64-computer-use-package.zip"
           asset_path="${smoke_dir}/${asset_name}"
-          python3 scripts/packaging/smoke-gateway-asset.py --binary target/release/pioneer --archive "${asset_path}" --target aarch64-apple-darwin --postgres postgres-runtime
+          python3 scripts/packaging/smoke-gateway-asset.py --binary target/release/pioneer --archive "${asset_path}" --target aarch64-apple-darwin --postgres postgres-runtime --kividb kividb-runtime
           sha="$(shasum -a 256 "${asset_path}" | awk '{print $1}')"
           printf 'sha256:%s %s\n' "${sha}" "${asset_name}" > "${smoke_dir}/SHA256SUMS"
 
@@ -189,6 +194,11 @@ jobs:
           target: x86_64-unknown-linux-gnu
           out: postgres-runtime
 
+      - uses: ./.github/actions/prepare-kividb-runtime
+        with:
+          target: x86_64-unknown-linux-gnu
+          out: kividb-runtime
+
       - name: build-cli-and-prepare-local-assets
         shell: bash
         run: |
@@ -200,7 +210,7 @@ jobs:
 
           asset_name="pioneer-gateway-linux-x86_64-computer-use-package.zip"
           asset_path="${smoke_dir}/${asset_name}"
-          python3 scripts/packaging/smoke-gateway-asset.py --binary target/release/pioneer --archive "${asset_path}" --target x86_64-unknown-linux-gnu --postgres postgres-runtime
+          python3 scripts/packaging/smoke-gateway-asset.py --binary target/release/pioneer --archive "${asset_path}" --target x86_64-unknown-linux-gnu --postgres postgres-runtime --kividb kividb-runtime
           sha="$(sha256sum "${asset_path}" | awk '{print $1}')"
           printf 'sha256:%s %s\n' "${sha}" "${asset_name}" > "${smoke_dir}/SHA256SUMS"
 
@@ -284,6 +294,11 @@ jobs:
           target: x86_64-pc-windows-msvc
           out: postgres-runtime
 
+      - uses: ./.github/actions/prepare-kividb-runtime
+        with:
+          target: x86_64-pc-windows-msvc
+          out: kividb-runtime
+
       - name: build-cli-and-prepare-local-assets
         shell: pwsh
         run: |
@@ -294,7 +309,7 @@ jobs:
 
           $assetName = "pioneer-gateway-windows-x86_64-computer-use-package.zip"
           $assetPath = Join-Path $smokeDir $assetName
-          python scripts/packaging/smoke-gateway-asset.py --binary target/x86_64-pc-windows-msvc/release/pioneer.exe --archive $assetPath --target x86_64-pc-windows-msvc --postgres postgres-runtime
+          python scripts/packaging/smoke-gateway-asset.py --binary target/x86_64-pc-windows-msvc/release/pioneer.exe --archive $assetPath --target x86_64-pc-windows-msvc --postgres postgres-runtime --kividb kividb-runtime
 
           $sha = (Get-FileHash -Path $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
           "sha256:$sha $assetName" | Set-Content -Path (Join-Path $smokeDir "SHA256SUMS") -NoNewline
@@ -405,6 +420,11 @@ jobs:
           target: x86_64-unknown-linux-gnu
           out: postgres-runtime
 
+      - uses: ./.github/actions/prepare-kividb-runtime
+        with:
+          target: x86_64-unknown-linux-gnu
+          out: kividb-runtime
+
       - name: build-cli-and-prepare-local-assets
         shell: bash
         run: |
@@ -416,7 +436,7 @@ jobs:
 
           asset_name="pioneer-gateway-linux-x86_64-computer-use-package.zip"
           asset_path="${smoke_dir}/${asset_name}"
-          python3 scripts/packaging/smoke-gateway-asset.py --binary target/release/pioneer --archive "${asset_path}" --target x86_64-unknown-linux-gnu --postgres postgres-runtime
+          python3 scripts/packaging/smoke-gateway-asset.py --binary target/release/pioneer --archive "${asset_path}" --target x86_64-unknown-linux-gnu --postgres postgres-runtime --kividb kividb-runtime
           sha="$(sha256sum "${asset_path}" | awk '{print $1}')"
           printf 'sha256:%s %s\n' "${sha}" "${asset_name}" > "${smoke_dir}/SHA256SUMS"
 
@@ -498,6 +518,11 @@ jobs:
           target: x86_64-pc-windows-msvc
           out: postgres-runtime
 
+      - uses: ./.github/actions/prepare-kividb-runtime
+        with:
+          target: x86_64-pc-windows-msvc
+          out: kividb-runtime
+
       - name: build-cli-and-prepare-local-assets
         shell: pwsh
         run: |
@@ -508,7 +533,7 @@ jobs:
 
           $assetName = "pioneer-gateway-windows-x86_64-computer-use-package.zip"
           $assetPath = Join-Path $smokeDir $assetName
-          python scripts/packaging/smoke-gateway-asset.py --binary target/x86_64-pc-windows-msvc/release/pioneer.exe --archive $assetPath --target x86_64-pc-windows-msvc --postgres postgres-runtime
+          python scripts/packaging/smoke-gateway-asset.py --binary target/x86_64-pc-windows-msvc/release/pioneer.exe --archive $assetPath --target x86_64-pc-windows-msvc --postgres postgres-runtime --kividb kividb-runtime
 
           $sha = (Get-FileHash -Path $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
           "sha256:$sha $assetName" | Set-Content -Path (Join-Path $smokeDir "SHA256SUMS") -NoNewline
@@ -642,6 +667,11 @@ jobs:
           target: x86_64-unknown-linux-gnu
           out: postgres-runtime
 
+      - uses: ./.github/actions/prepare-kividb-runtime
+        with:
+          target: x86_64-unknown-linux-gnu
+          out: kividb-runtime
+
       - name: build-binaries-and-test-assets
         shell: bash
         run: |
@@ -653,7 +683,7 @@ jobs:
 
           asset_name="pioneer-gateway-linux-x86_64-computer-use-package.zip"
           asset_path="${smoke_dir}/${asset_name}"
-          python3 scripts/packaging/smoke-gateway-asset.py --binary target/release/pioneer --archive "${asset_path}" --target x86_64-unknown-linux-gnu --postgres postgres-runtime
+          python3 scripts/packaging/smoke-gateway-asset.py --binary target/release/pioneer --archive "${asset_path}" --target x86_64-unknown-linux-gnu --postgres postgres-runtime --kividb kividb-runtime
           sha="$(sha256sum "${asset_path}" | awk '{print $1}')"
           printf 'sha256:%s %s\n' "${sha}" "${asset_name}" > "${smoke_dir}/SHA256SUMS"
 

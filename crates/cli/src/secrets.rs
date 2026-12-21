@@ -134,6 +134,11 @@ pub(crate) fn format_status_human(report: &SecretsStatusReport) -> String {
         "Desktop gateway sessions: {}",
         report.counts.desktop_gateway_session
     );
+    let _ = writeln!(
+        output,
+        "KiviDB admin credentials: {}",
+        report.counts.kividb_admin
+    );
     let _ = writeln!(output, "Unknown entries: {}", report.counts.unknown);
     let _ = writeln!(output, "Permissions:");
     for permission in &report.permissions {
@@ -401,6 +406,7 @@ mod tests {
                 gateway_auth_credential_hmac_key: 1,
                 gateway_remote_access_secret: 0,
                 user_secret: 0,
+                kividb_admin: 0,
                 task_webhook_secret: 0,
                 desktop_gateway_session: 1,
                 unknown: 0,

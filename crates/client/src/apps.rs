@@ -1194,13 +1194,13 @@ mod view_tests {
 }
 
 impl crate::core::ClientCore {
-    /// Read only. The mutation repeats this check under package admission.
-    pub fn app_has_active_agents(
+    fn managed_app_details(
         &self,
         origin: &crate::packages::runtime::PluginCommandOrigin,
         workspace: &str,
         target: &pioneer_protocol::AppPreviewTarget,
-    ) -> anyhow::Result<bool> {
+        include_resource_usage: bool,
+    ) -> anyhow::Result<pioneer_protocol::AppItem> {
         anyhow::ensure!(
             self.plugins_management_allowed(workspace),
             "permission_denied"
@@ -1211,6 +1211,7 @@ impl crate::core::ClientCore {
             &pioneer_protocol::AppsDetailsParams {
                 workspace_id: workspace.into(),
                 app_id: target.app_id.clone(),
+                include_resource_usage: include_resource_usage.then_some(true),
             },
             crate::rpc::RPC_REQUEST_TIMEOUT,
         )?;
@@ -1224,7 +1225,29 @@ impl crate::core::ClientCore {
                         .any(|d| d.code == "app_update_pending")),
             "app_catalog_stale"
         );
+        Ok(item)
+    }
+
+    /// Read only. The mutation repeats this check under package admission.
+    pub fn app_has_active_agents(
+        &self,
+        origin: &crate::packages::runtime::PluginCommandOrigin,
+        workspace: &str,
+        target: &pioneer_protocol::AppPreviewTarget,
+    ) -> anyhow::Result<bool> {
+        let item = self.managed_app_details(origin, workspace, target, false)?;
         Ok(item.diagnostics.iter().any(|d| d.code == "app_in_use"))
+    }
+
+    pub fn app_resource_usage(
+        &self,
+        origin: &crate::packages::runtime::PluginCommandOrigin,
+        workspace: &str,
+        target: &pioneer_protocol::AppPreviewTarget,
+    ) -> anyhow::Result<Option<pioneer_protocol::AppResourceUsage>> {
+        Ok(self
+            .managed_app_details(origin, workspace, target, true)?
+            .resource_usage)
     }
 
     pub fn app_catalog_page(

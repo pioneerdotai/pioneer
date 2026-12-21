@@ -42,6 +42,8 @@ pub struct AppsListParams {
 pub struct AppsDetailsParams {
     pub workspace_id: String,
     pub app_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_resource_usage: Option<bool>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -134,6 +136,8 @@ pub struct AppItem {
     pub allow_implicit_invocation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_unload: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_usage: Option<crate::AppResourceUsage>,
     pub state: String,
     pub revision: i64,
     pub status: String,
@@ -160,6 +164,7 @@ impl AppItem {
             enabled: summary.enabled,
             allow_implicit_invocation: summary.allow_implicit_invocation,
             auto_unload: summary.auto_unload,
+            resource_usage: summary.resource_usage,
             state: summary.state,
             revision: summary.revision,
             status: summary.status,
@@ -178,6 +183,7 @@ impl AppItem {
             enabled: self.enabled,
             allow_implicit_invocation: self.allow_implicit_invocation,
             auto_unload: self.auto_unload,
+            resource_usage: self.resource_usage,
             state: self.state,
             revision: self.revision,
             status: self.status,
@@ -464,6 +470,12 @@ pub struct AppsDevAddParams {
     pub url: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppsDevRemoveParams {
+    pub workspace_id: String,
+    pub app_id: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AppDevConnection {
     pub id: String,
     pub name: String,
@@ -478,7 +490,7 @@ pub struct AppDevConnection {
 pub enum DevAppOperation {
     Add(AppsDevAddParams),
     List(AppsListParams),
-    Remove(AppsDetailsParams),
+    Remove(AppsDevRemoveParams),
 }
 
 /// Identity attested by the configured Registry. Signing keys can rotate
@@ -599,4 +611,11 @@ mod relay_app_view_tests {
             assert!(relay_app_view_host(&url::Url::parse(control).unwrap(), id).is_none());
         }
     }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+pub struct AppResourceUsage {
+    pub postgres_bytes: Option<i64>,
+    pub postgres_connections: Option<i64>,
+    pub kividb_bytes: Option<i64>,
 }

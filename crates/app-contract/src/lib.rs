@@ -4,6 +4,7 @@ pub mod components;
 mod json;
 mod manifest;
 pub mod metadata;
+pub mod resources;
 pub mod runtime;
 mod selection;
 

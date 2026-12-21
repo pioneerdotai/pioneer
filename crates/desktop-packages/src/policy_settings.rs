@@ -38,6 +38,29 @@ impl PackageCatalogView {
                             move |view, _, _, cx| view.set_enabled(plugin.clone(), cx)
                         })),
                 ))
+                .when_some(self.usage.value.as_ref(), |group, usage| {
+                    let mut values = Vec::new();
+                    if let Some(bytes) = usage.postgres_bytes {
+                        values.push(format!("PostgreSQL {:.2} MiB", bytes as f64 / 1048576.0));
+                    }
+                    if let Some(count) = usage.postgres_connections {
+                        values.push(
+                            t!("apps.details_settings.connections", count = count).to_string(),
+                        );
+                    }
+                    if let Some(bytes) = usage.kividb_bytes {
+                        values.push(format!("KiviDB ≈ {:.2} MiB", bytes as f64 / 1048576.0));
+                    }
+                    group.child(settings_divider(cx)).child(settings_row(
+                        t!("apps.details_settings.resources").to_string(),
+                        if values.is_empty() {
+                            t!("apps.details_settings.unavailable").to_string()
+                        } else {
+                            values.join(" · ")
+                        },
+                        div(),
+                    ))
+                })
                 .when_some(plugin.auto_unload, |group, auto_unload| {
                     group.child(settings_divider(cx)).child(settings_row(
                         t!("apps.details_settings.auto_unload").to_string(),

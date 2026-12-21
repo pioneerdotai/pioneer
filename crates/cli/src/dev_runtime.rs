@@ -31,6 +31,10 @@ pub(crate) fn prepare(config: &AppConfig, source: &Path) -> Result<PreparedRunti
         helper.path().join("cua-release.json"),
         include_str!("../../../scripts/packaging/cua-release.json"),
     )?;
+    std::fs::write(
+        helper.path().join("runtime-build.py"),
+        include_str!("../../../scripts/packaging/runtime-build.py"),
+    )?;
     #[cfg(windows)]
     let interpreters = [("py", Some("-3")), ("python3", None), ("python", None)];
     #[cfg(not(windows))]

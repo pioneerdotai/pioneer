@@ -6,6 +6,12 @@
     "app_id": {
       "type": "string"
     },
+    "include_resource_usage": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "workspace_id": {
       "type": "string"
     }

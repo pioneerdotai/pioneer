@@ -2,15 +2,12 @@
 """Build a relocatable PostgreSQL and pgvector release input from pinned sources."""
 
 import argparse
-import hashlib
 import os
 from pathlib import Path
 import runpy
 import shutil
 import subprocess
-import tarfile
 import tempfile
-import urllib.request
 
 PG_VERSION = "19.0"
 VECTOR_VERSION = "0.8.7"
@@ -25,27 +22,12 @@ SOURCES = {
     ),
 }
 PROGRAMS = ("postgres", "initdb", "pg_ctl", "psql")
-
-
-def postgres_binary_target(target):
-    # Windows 11 ARM64 runs the bundled x64 server as a separate emulated process.
-    if target == "aarch64-pc-windows-msvc":
-        return "x86_64-pc-windows-msvc"
-    return target
+EXTENSIONS = ("pg_trgm", "unaccent", "ltree", "hstore", "citext")
+BUILD = runpy.run_path(str(Path(__file__).with_name("runtime-build.py")))
 
 
 def source(work, name):
-    url, expected = SOURCES[name]
-    archive = work / f"{name}.tar"
-    with urllib.request.urlopen(url, timeout=60) as response, archive.open("wb") as output:
-        shutil.copyfileobj(response, output)
-    with archive.open("rb") as handle:
-        if hashlib.file_digest(handle, "sha256").hexdigest() != expected:
-            raise ValueError(f"Source checksum mismatch for {name}")
-    with tarfile.open(archive) as tar:
-        tar.extractall(work, filter="data")
-    archive.unlink()
-    return work / name
+    return BUILD["source"](work, name, *SOURCES[name])
 
 
 def run(*args, cwd, env):
@@ -131,25 +113,57 @@ def copy_runtime(pg, vector, prefix, destination, target):
         path.chmod(0o755)
 
 
-def validate(target, root):
+def executables(target):
     suffix = ".exe" if "windows" in target else ""
-    module = "vector.dll" if suffix else "vector.so"
-    if "apple-darwin" in target and (root / "lib/vector.dylib").is_file():
-        module = "vector.dylib"
-    architecture = runpy.run_path(str(Path(__file__).with_name("cua-driver.py")))["architecture"]
-    required = [
-        root / "lib" / module,
-        root / "share/extension/vector.control",
-        root / f"share/extension/vector--{VECTOR_VERSION}.sql",
-        root / "share/postgres.bki",
-        root / "LICENSE.postgresql",
-        root / "LICENSE.pgvector",
+    return [Path("bin") / (name + suffix) for name in PROGRAMS]
+
+
+def required_files(target):
+    return [
+        *executables(target),
+        Path("share/extension/vector.control"),
+        Path(f"share/extension/vector--{VECTOR_VERSION}.sql"),
+        Path("share/postgres.bki"),
+        Path("LICENSE.postgresql"),
+        Path("LICENSE.pgvector"),
+        *(Path(f"share/extension/{ext}.control") for ext in EXTENSIONS),
     ]
-    for path in required:
-        if not path.is_file():
-            raise ValueError(f"Missing bundled PostgreSQL input: {path.relative_to(root)}")
-    for path in [root / "lib" / module, *(root / "bin" / (name + suffix) for name in PROGRAMS)]:
-        architecture(path, postgres_binary_target(target))
+
+
+def vector_modules(target):
+    if "windows" in target:
+        return ["lib/vector.dll"]
+    if "apple-darwin" in target:
+        return ["lib/vector.dylib", "lib/vector.so"]
+    return ["lib/vector.so"]
+
+
+def validate(target, root):
+    expected = {"bin", "lib", "share", "LICENSE.postgresql", "LICENSE.pgvector"}
+    if {item.name for item in root.iterdir()} != expected:
+        raise ValueError("Unexpected PostgreSQL runtime inventory")
+    programs = executables(target)
+    for path in (root / "bin").iterdir():
+        if "windows" in target and path.suffix.lower() == ".dll":
+            continue
+        if path.relative_to(root) not in programs:
+            raise ValueError(f"Unexpected PostgreSQL program: {path.name}")
+    for path in required_files(target):
+        if not (root / path).is_file():
+            raise ValueError(f"Missing bundled PostgreSQL input: {path}")
+    module = next((root / name for name in vector_modules(target) if (root / name).is_file()), None)
+    if module is None:
+        raise ValueError("Missing pgvector module")
+    for path in [module, *(root / path for path in programs)]:
+        BUILD["architecture"](path, BUILD["server_target"](target))
+
+
+def validate_archive(target, archive):
+    prefix = "runtime/postgres/"
+    members = set(archive.namelist())
+    missing = {prefix + path.as_posix() for path in required_files(target)} - members
+    if missing or not any(prefix + module in members for module in vector_modules(target)):
+        raise ValueError(f"Incomplete PostgreSQL runtime in {archive.filename}: {sorted(missing)}")
 
 
 def prepare(target, destination, jobs):

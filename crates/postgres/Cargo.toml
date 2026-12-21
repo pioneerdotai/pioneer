@@ -9,7 +9,9 @@ authors.workspace = true
 anyhow.workspace = true
 fs4.workspace = true
 pgconfig = { git = "https://github.com/momoi-labs/pgconfig.git", rev = "de1c43a5aa2689104172a5923c5c8617357baad3" }
+pioneer-app-contract.workspace = true
 pioneer-migration.workspace = true
+pioneer-runtime-layout.workspace = true
 process-wrap = { workspace = true, features = ["tokio1"] }
 sea-orm = { workspace = true, features = ["sqlx-postgres", "runtime-tokio-rustls"] }
 sysinfo.workspace = true

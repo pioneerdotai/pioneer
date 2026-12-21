@@ -679,6 +679,14 @@ impl MessageProcessor {
                 Ok(json!(PluginsListResponse { plugins }))
             }
             methods::PLUGINS_DETAILS => {
+                // App-only options were typed by apps_request. Keep the public
+                // Plugin decoder strict and normal status reads free of metrics.
+                let mut params = params;
+                let measure = kind == PackageKind::App
+                    && params
+                        .as_object_mut()
+                        .and_then(|p| p.remove("include_resource_usage"))
+                        .is_some_and(|v| v.as_bool() == Some(true));
                 let params: PluginsDetailsParams =
                     serde_json::from_value(params).map_err(|_| invalid())?;
                 let parent = self
@@ -703,6 +711,9 @@ impl MessageProcessor {
                         context.principal().role_key.as_ref(),
                     ) == Some(crate::authorization::RoleDisclosurePolicy::Administrative)
                 {
+                    if measure && item.resource_usage.is_some() {
+                        item.resource_usage = self.app_resources.usage(&parent).await;
+                    }
                     if self
                         .crud_store
                         .app_has_active_agents(&workspace, &parent.id)
@@ -1412,7 +1423,7 @@ impl MessageProcessor {
         self.skill_upload_owners.lock().await.remove(&source_id);
 
         if let Err(failure) = self
-            .prepare_fresh_app_mcp_storage(&parent, &pending.children)
+            .prepare_fresh_app_storage(&parent, &pending.children)
             .await
         {
             if let Some(code) = super::apps::storage::AppStorage::disk_error(&failure) {
@@ -1981,7 +1992,18 @@ impl MessageProcessor {
         } else {
             None
         };
+        let resource_usage = if !member
+            && has_managed_runtime
+            && let Some(manifest) = app_manifest.as_ref()
+            && !manifest.resources().empty()
+        {
+            // The catalog signals availability without contacting any service.
+            Some(pioneer_protocol::AppResourceUsage::default())
+        } else {
+            None
+        };
         Ok(PluginItem {
+            resource_usage,
             id: parent.id.clone(),
             name: parent.name.clone(),
             version: app_version.or_else(|| parent.version.clone()),
