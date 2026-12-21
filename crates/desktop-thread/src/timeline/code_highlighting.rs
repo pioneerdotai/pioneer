@@ -29,6 +29,35 @@ pub(crate) struct MarkdownHighlightController {
     task: Option<Task<()>>,
 }
 impl MarkdownHighlightController {
+    /// For an immutable snippet whose element key includes its revision and theme.
+    pub(crate) fn snippet(
+        source: String,
+        language: &str,
+        revision: u64,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let dark = cx.theme().mode.is_dark();
+        let input = HighlightInput {
+            revision,
+            theme_revision: u64::from(dark),
+            typography: window.text_style(),
+            engine: crate::code_highlight::HIGHLIGHT_ENGINE_REVISION,
+            theme: if dark {
+                CodeThemeId::Dark
+            } else {
+                CodeThemeId::Light
+            },
+            source,
+            language: Some(language.to_owned()),
+        };
+        Self::new(input, cx)
+    }
+
+    pub(crate) fn source(&self) -> &str {
+        &self.input.source
+    }
+
     fn new(input: HighlightInput, cx: &mut Context<Self>) -> Self {
         let mut owner = Self {
             input,

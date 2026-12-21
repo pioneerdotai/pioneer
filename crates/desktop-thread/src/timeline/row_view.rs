@@ -851,6 +851,19 @@ impl RowActivityInput {
                         TurnItem::WebSearch { .. } => Some(Source::WebSearch),
                         TurnItem::WebFetch { .. } => Some(Source::WebFetch),
                         TurnItem::Download { .. } => Some(Source::Download),
+                        TurnItem::SystemEvent {
+                            code: Some(code),
+                            details: Some(details),
+                            ..
+                        } if code == "workflow_run" && details["status"] == "running" => {
+                            activity.dino = true;
+                            // The run timestamp is stable across progress updates and reloads.
+                            activity.started_at = details["createdAt"]
+                                .as_i64()
+                                .filter(|time| *time > 0)
+                                .or(item.started_at_unix_ms);
+                            None
+                        }
                         TurnItem::Task { item: task } => {
                             activity.dino = true;
                             activity.started_at = task

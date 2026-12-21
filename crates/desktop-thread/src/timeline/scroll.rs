@@ -202,37 +202,6 @@ fn scroll_to_bottom(handle: &gpui_kit::component::VirtualListScrollHandle, sizes
 }
 
 impl TimelineView {
-    pub(super) fn scroll_to_timeline_item(&self, item_id: &str, cx: &mut Context<Self>) -> bool {
-        let state = &self.thread_timeline_view_state;
-        let model = &state.model;
-        let Some(index) = model.rows.iter().position(|row| {
-            let TimelineRenderRow::Timeline(TimelineRow {
-                kind: TimelineRowKind::Item { timeline_index },
-                ..
-            }) = row
-            else {
-                return false;
-            };
-            model
-                .projection
-                .timeline
-                .get(*timeline_index)
-                .is_some_and(|entry| entry.item_id == item_id)
-        }) else {
-            return false;
-        };
-        {
-            let mut presentation = state.borrow_mut();
-            presentation.pending_follow_bottom = false;
-            presentation.autoscroll_paused_by_user = true;
-        }
-        state
-            .scroll_handle
-            .scroll_to_item(index, ScrollStrategy::Top);
-        cx.notify();
-        true
-    }
-
     pub(super) fn sync_timeline_scroll(
         &self,
         active_thread_id: Option<&str>,

@@ -11,6 +11,7 @@ qualification-diagnostics = ["pioneer-client/qualification-diagnostics"]
 [dependencies]
 cpal.workspace = true
 symphonia = { version = "0.6", default-features = false, features = ["mp3", "id3v2", "wav", "pcm"] }
+gpui-flow.workspace = true
 gpui-kit = { workspace = true, features = ["component"] }
 gpui-webview.workspace = true
 wry.workspace = true

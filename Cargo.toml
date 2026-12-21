@@ -192,6 +192,9 @@ opentelemetry_sdk = { version = "0.32", default-features = false, features = ["i
 opentelemetry-otlp = { version = "0.32", default-features = false, features = ["internal-logs", "metrics", "trace", "http-proto", "reqwest-blocking-client", "experimental-http-retry"] }
 
 # UI
+# Keep the revision before gpui-flow #75 until upstream uses the public
+# FontFeatures API required by gpui-fast 0.1.24.
+gpui-flow = { git = "https://github.com/aiconsultancy/gpui-flow", rev = "64ae7b2547ce7496fdd3fad6d923f17ca9fb8e90" }
 gpui-kit = { git = "https://github.com/longbridge/gpui-kit", default-features = false, features = ["gpui-fast"] }
 gpui-webview = { git = "https://github.com/longbridge/gpui-kit", features = ["gpui-fast"] }
 wry = "0.57.3"

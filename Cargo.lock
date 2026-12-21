@@ -6356,6 +6356,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui-flow"
+version = "0.1.0"
+source = "git+https://github.com/aiconsultancy/gpui-flow?rev=64ae7b2547ce7496fdd3fad6d923f17ca9fb8e90#64ae7b2547ce7496fdd3fad6d923f17ca9fb8e90"
+dependencies = [
+ "gpui-fast",
+ "resvg",
+ "serde",
+]
+
+[[package]]
 name = "gpui-kit"
 version = "1.1.0"
 source = "git+https://github.com/longbridge/gpui-kit#cdd12bfc3f744a39e615bf3cc522c8b8fdf63254"
@@ -12952,6 +12962,7 @@ dependencies = [
  "chrono",
  "cpal",
  "futures-util",
+ "gpui-flow",
  "gpui-kit",
  "gpui-webview",
  "image",
