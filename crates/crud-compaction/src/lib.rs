@@ -25,6 +25,7 @@ pub mod frozen_views;
 pub mod history;
 pub mod history_check_result;
 pub mod history_fence;
+mod history_resume;
 pub mod history_turn_pages;
 pub mod input_copy_aliases;
 pub mod lifecycle;

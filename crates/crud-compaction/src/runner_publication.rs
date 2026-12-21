@@ -297,6 +297,16 @@ pub(crate) async fn compaction_apply_runner(
         )
     })
     .await?;
+    // Build before reserving a writer. The three cursors precede selection:
+    // any racing append remains above them. Candidate generation and the
+    // old head are checked again by the publication CAS below.
+    let resume = if prepared.identity_current && prepared.coverage_exact {
+        store
+            .prepare_history_resume(checkpoint, expected_head)
+            .await?
+    } else {
+        None
+    };
     #[cfg(any(test, feature = "test-support"))]
     pause_publication_test_hook(
         store.connection.runtime_identity(),
@@ -520,6 +530,10 @@ pub(crate) async fn compaction_apply_runner(
             }
 
             let changed = compaction_context::Entity::update_many()
+                .col_expr(
+                    compaction_context::Column::HistoryResume,
+                    Expr::val(resume.clone()),
+                )
                 .col_expr(
                     compaction_context::Column::Head,
                     Expr::Value(checkpoint.clone().into()),

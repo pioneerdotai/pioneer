@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 mod credentials;
 mod guest;
+mod resources;
 mod workflow;
 
 const ROOT_DISK_MIB: u32 = 1024;
@@ -83,6 +84,7 @@ struct AppUpstream {
 }
 
 struct Execution {
+    services: Option<pioneer_app_resources::Lease>,
     activity: Arc<AppActivity>,
     reservation: Arc<Mutex<Option<VmReservation>>>,
     vm_pending: Arc<AtomicBool>,
@@ -96,6 +98,17 @@ struct Execution {
     status: Arc<RwLock<RuntimeStatus>>,
     upstream: Arc<RwLock<Option<AppUpstream>>>,
 }
+
+impl Execution {
+    fn cleanup_pending(&self) -> bool {
+        self.vm_pending.load(Ordering::Acquire)
+            || self
+                .services
+                .as_ref()
+                .is_some_and(|lease| lease.needs_revoke())
+    }
+}
+
 struct VmReservation {
     bytes: u64,
 }
@@ -138,6 +151,7 @@ impl AppRuntime {
         self.executions.lock().await.insert(
             parent.id.clone(),
             Execution {
+                services: None,
                 activity: Arc::new(AppActivity::default()),
                 reservation: Arc::new(Mutex::new(None)),
                 vm_pending: Arc::new(AtomicBool::new(false)),
@@ -177,12 +191,11 @@ impl AppRuntime {
             (
                 execution.cancel.is_cancelled(),
                 execution.status.clone(),
-                execution.vm_pending.clone(),
+                execution.cleanup_pending(),
             )
         });
         if let Some((stopping, status, pending)) = execution {
-            return stopping
-                || (status.read().await.state == "failed" && pending.load(Ordering::Acquire));
+            return stopping || (status.read().await.state == "failed" && pending);
         }
         false
     }
@@ -405,9 +418,10 @@ impl MessageProcessor {
                 e.vm_pending.clone(),
                 e.task.clone(),
                 e.status.clone(),
+                e.services.clone(),
             )
         });
-        let Some((cancel, pending, task, status)) = execution else {
+        let Some((cancel, pending, task, status, services)) = execution else {
             self.app_runtime.failures.lock().await.remove(app);
             return Ok(false);
         };
@@ -422,19 +436,16 @@ impl MessageProcessor {
         }
         join.finish(Outcome::Returned);
         let retried_cleanup = pending.load(Ordering::Acquire);
-        if retried_cleanup {
-            let trace = AppTrace::start("stop.cleanup_pending_vm");
-            let cleanup = self.cleanup_app_vm(app).await;
-            trace.result(&cleanup);
-            if cleanup.is_err() {
-                *status.write().await = RuntimeStatus {
-                    state: "failed".into(),
-                    failure: Some("apps.runtime_cleanup_not_confirmed".into()),
-                    execution_id: None,
-                };
-                bail!("apps.runtime_cleanup_not_confirmed");
-            }
-            pending.store(false, Ordering::Release);
+        let trace = AppTrace::start("stop.cleanup_execution");
+        let cleanup = self.cleanup_execution(app, &pending, &services).await;
+        trace.result(&cleanup);
+        if cleanup.is_err() {
+            *status.write().await = RuntimeStatus {
+                state: "failed".into(),
+                failure: Some("apps.runtime_cleanup_not_confirmed".into()),
+                execution_id: None,
+            };
+            bail!("apps.runtime_cleanup_not_confirmed");
         }
         let mut executions = self.app_runtime.executions.lock().await;
         if executions
@@ -651,12 +662,11 @@ impl MessageProcessor {
                     .lock()
                     .await
                     .values()
-                    .any(|e| e.cancel.is_cancelled() && e.vm_pending.load(Ordering::Acquire));
+                    .any(|e| e.cancel.is_cancelled() && e.cleanup_pending());
                 tokio::select! {
                     _ = child.cancelled() => break,
                     _ = changes.changed() => {},
-                    // A stop with an uncertain SDK outcome still owns its
-                    // reservation. Retry reconciliation only while it exists.
+                    // Retry while a VM or resource grant remains unconfirmed.
                     _ = tokio::time::sleep(Duration::from_secs(10)), if has_pending_stop => {}
                 }
             }
@@ -865,12 +875,10 @@ impl MessageProcessor {
             .await
             .get(&parent.id)
             .filter(|e| e.revision == parent.revision && !e.cancel.is_cancelled())
-            .map(|e| (e.status.clone(), e.vm_pending.clone()));
+            .map(|e| (e.status.clone(), e.cleanup_pending()));
         if active
             && let Some((status, pending)) = same
-            && (!retry_failed
-                || status.read().await.state != "failed"
-                || pending.load(Ordering::Acquire))
+            && (!retry_failed || status.read().await.state != "failed" || pending)
         {
             return Ok(());
         }
@@ -925,6 +933,8 @@ impl MessageProcessor {
         let sandbox_handle = sandbox.clone();
         let creation_handle = creation.clone();
         let output = logs.clone();
+        let lease = self.app_resources.execution(&record);
+        let services = lease.clone();
         // Publish the execution before its spawned owner can inspect the
         // catalog or run cleanup after a failed creation.
         let mut executions = self.app_runtime.executions.lock().await;
@@ -936,6 +946,7 @@ impl MessageProcessor {
             let workspace_id = record.workspace_id.clone();
             let result = std::panic::AssertUnwindSafe(owner.run_app(
                 record.clone(),
+                &services,
                 validation,
                 &token,
                 &progress,
@@ -950,19 +961,15 @@ impl MessageProcessor {
             ))
             .catch_unwind()
             .await;
+            // Covers failed bootstrap, panic, cancellation and the final idle stop.
+            let mut cleanup = owner.cleanup_execution(&app_id, &pending, &services).await;
             startup.finish(if token.is_cancelled() {
                 Outcome::CancelledWaiter
             } else {
                 Outcome::Failed
             });
-            let cleanup = if pending.load(Ordering::Acquire) {
-                owner.cleanup_app_vm(&app_id).await
-            } else {
-                Ok(())
-            };
-            if cleanup.is_ok() {
+            if !pending.load(Ordering::Acquire) {
                 vm_reservation.lock().await.take();
-                pending.store(false, Ordering::Release);
             }
             *endpoint.write().await = None;
             owner.app_runtime.changed.send_replace(());
@@ -990,6 +997,11 @@ impl MessageProcessor {
                             "apps.virtualization_unavailable" => "apps.virtualization_unavailable",
                             "apps.crash_budget_exhausted" => "apps.crash_budget_exhausted",
                             "apps.startup_timeout" => "apps.startup_timeout",
+                            "apps.connection_capacity" => "apps.connection_capacity",
+                            "apps.bundled_postgres_required" => "apps.bundled_postgres_required",
+                            "apps.kividb_start_failed"
+                            | "apps.kividb_unavailable"
+                            | "apps.kividb_lua_required" => "apps.kividb_unavailable",
                             MEMORY_HIERARCHY_UNAVAILABLE => MEMORY_HIERARCHY_UNAVAILABLE,
                             _ => "apps.execution_failed",
                         },
@@ -1001,17 +1013,14 @@ impl MessageProcessor {
             drop(state);
             owner.app_runtime.changed.send_replace(());
             owner.publish_app_runtime_changed(&record, None).await;
-            // A failed SDK stop does not prove the VM is gone. Keep its
-            // charge and retry cleanup without respawning the application.
-            while pending.load(Ordering::Acquire) {
+            // The stop barrier inherits any unconfirmed grants and VM cleanup.
+            while cleanup.is_err() {
                 tokio::select! {
                     biased;
                     _ = token.cancelled() => break,
                     _ = tokio::time::sleep(provision::CLEANUP_RETRY) => {},
                 }
-                if owner.cleanup_app_vm(&app_id).await.is_ok() {
-                    pending.store(false, Ordering::Release);
-                }
+                cleanup = owner.cleanup_execution(&app_id, &pending, &services).await;
             }
             owner
                 .crud_store
@@ -1022,6 +1031,7 @@ impl MessageProcessor {
         executions.insert(
             parent.id,
             Execution {
+                services: lease,
                 activity,
                 reservation,
                 vm_pending,
@@ -1038,6 +1048,20 @@ impl MessageProcessor {
         );
         Ok(())
     }
+    async fn cleanup_execution(
+        &self,
+        app: &str,
+        pending: &AtomicBool,
+        services: &Option<pioneer_app_resources::Lease>,
+    ) -> Result<()> {
+        let revoked = resources::revoke(services).await;
+        if pending.load(Ordering::Acquire) {
+            self.cleanup_app_vm(app).await?;
+            pending.store(false, Ordering::Release);
+        }
+        revoked
+    }
+
     async fn cleanup_app_vm(&self, app: &str) -> Result<()> {
         let execution = self
             .app_runtime
@@ -1262,6 +1286,7 @@ impl MessageProcessor {
     async fn run_app(
         &self,
         parent: pioneer_crud::PackageRecord,
+        services: &Option<pioneer_app_resources::Lease>,
         mut validation: Option<Arc<AppInstallAdmission>>,
         cancel: &CancellationToken,
         status: &Arc<RwLock<RuntimeStatus>>,
@@ -1425,6 +1450,8 @@ impl MessageProcessor {
                     api: self.host_api.clone(),
                     execution: execution_id.clone(),
                 };
+                let grant = resources::grant(services, package.resources(), &bootstrap_root)
+                    .await?;
                 let secret = credential.clone();
                 let host = serde_json::json!({"endpoint":format!("ws://host.microsandbox.internal:{port}/apps/host"),"credential":credential,"capabilities":["host.pty","host.render"]});
                 let proxy_credential =
@@ -1449,6 +1476,13 @@ impl MessageProcessor {
                     .build()?;
                 host_policy.rules.extend(policy.rules);
                 policy.rules = host_policy.rules;
+                for service in &grant.ports {
+                    let mut allow = microsandbox::NetworkPolicy::builder()
+                        .egress(|rule| rule.tcp().port(*service).allow_host())
+                        .build()?;
+                    allow.rules.extend(policy.rules);
+                    policy.rules = allow.rules;
+                }
                 let mut builder = backend.sandboxes().builder(&name)
                     .image(image.as_str())
                     .pull_policy(microsandbox::sandbox::PullPolicy::Never)
@@ -1475,6 +1509,9 @@ impl MessageProcessor {
                         address.port(),
                         runtime.port,
                     );
+                if !grant.ports.is_empty() {
+                    builder = builder.env("PIONEER_RESOURCES", "/pioneer/resources.json");
+                }
                 builder = builder.volume("/app", |m| {
                     m.bind(&package_root).readonly().owner(65532, 65532)
                 });
@@ -1492,17 +1529,27 @@ impl MessageProcessor {
                     bootstrap_cleanup,
                     lease,
                     secret,
+                    grant.service_exit,
+                    grant.secrets,
                     proxy_credential,
                 ))
             }
             .await;
-            let (address, builder, _bootstrap_cleanup, lease, secret, proxy_credential) =
-                startup_result(
-                    bootstrap_trace,
-                    "startup.bootstrap",
-                    Some(&execution_id),
-                    bootstrap_result,
-                )?;
+            let (
+                address,
+                builder,
+                _bootstrap_cleanup,
+                lease,
+                secret,
+                service_exit,
+                mut secrets,
+                proxy_credential,
+            ) = startup_result(
+                bootstrap_trace,
+                "startup.bootstrap",
+                Some(&execution_id),
+                bootstrap_result,
+            )?;
             if cancel.is_cancelled() {
                 return Ok(());
             }
@@ -1701,6 +1748,7 @@ impl MessageProcessor {
                     if cancel.is_cancelled() {
                         return Ok(());
                     }
+                    resources::revoke(services).await?;
                     attempt_trace.detail("sandbox_create_failed");
                     attempt_trace.finish(Outcome::Failed);
                     if provision::retryable(&error) && attempt < 4 {
@@ -1739,7 +1787,7 @@ impl MessageProcessor {
             };
             exec_trace.result(&process);
             let mut process = process?;
-            let secrets = vec![secret, proxy_credential.expose_secret().to_owned()];
+            secrets.extend([secret, proxy_credential.expose_secret().to_owned()]);
             let output_logs = logs.clone();
             let (exited_tx, mut exited) = tokio::sync::oneshot::channel();
             let mut started = Some(attempt_trace.stage("startup.process_started"));
@@ -1850,6 +1898,7 @@ impl MessageProcessor {
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err("cancelled"),
+                _ = service_exit.cancelled() => Err("service_exited"),
                 _ = &mut exited => Err("process_exited"),
                 result = tokio::time::timeout_at(deadline, ready) => {
                     result.unwrap_or(Err("deadline"))
@@ -1890,6 +1939,9 @@ impl MessageProcessor {
                     .await;
                 tokio::select! {
                     _ = self.wait_until_app_idle(&parent, cancel, activity) => {},
+                    // Restart dependents through normal App supervision. The next
+                    // attempt gets the new port, ACL and read-only resource file.
+                    _ = service_exit.cancelled() => {},
                     _ = &mut exited => {},
                     _ = sandbox.wait() => {},
                 }
@@ -1898,6 +1950,7 @@ impl MessageProcessor {
             *upstream.write().await = None;
             self.app_runtime.changed.send_replace(());
             drop(lease);
+            resources::revoke(services).await?;
             if let Some(views) = self.view_grant_service() {
                 views.invalidate_app_views(&parent.workspace_id, Some(&parent.id), None);
             }

@@ -15,11 +15,39 @@ RUNTIME = runpy.run_path(str(Path(__file__).with_name("runtime-inputs.py")))
 CUA = runpy.run_path(str(Path(__file__).with_name("cua-driver.py")))
 SYMBOLS = Path(__file__).with_name("symbol-inputs.py")
 POSTGRES = runpy.run_path(str(Path(__file__).with_name("postgres-runtime.py")))
+KIVIDB = runpy.run_path(str(Path(__file__).with_name("kividb-runtime.py")))
 LIVEKIT = runpy.run_path(str(Path(__file__).with_name("livekit-runtime.py")))
 NOTARY = runpy.run_path(str(Path(__file__).with_name("macos-notary.py")))
 
 
-def package_macos_default(args, binary, archive):
+def stage_services(args, runtime):
+    """Use one service layout for both Gateway variants on every platform."""
+    inputs = (
+        ("postgres", args.postgres, POSTGRES, POSTGRES["executables"](args.target)),
+        ("kividb", args.kividb, KIVIDB, [KIVIDB["executable"](args.target)]),
+        ("livekit", args.livekit, LIVEKIT, [LIVEKIT["executable"](args.target)]),
+    )
+    for name, source, builder, programs in inputs:
+        if source.is_symlink() or any(path.is_symlink() for path in source.rglob("*")):
+            raise ValueError(f"{name} runtime requires regular files")
+        builder["validate"](args.target, source)
+        destination = runtime / name
+        shutil.copytree(source, destination)
+        # GitHub artifact transfers flatten Unix modes.
+        for program in programs:
+            (destination / program).chmod(0o755)
+    if "windows" in args.target:
+        sign_windows(runtime / "kividb" / KIVIDB["executable"](args.target))
+        sign_windows(runtime / "livekit" / LIVEKIT["executable"](args.target))
+
+
+def sign_windows(program):
+    subprocess.run(["pwsh", "-NoProfile", "-File",
+                    str(Path(__file__).with_name("sign-windows.ps1")),
+                    "-Path", str(program)], check=True)
+
+
+def package_macos_default(args, binary, archive, runtime):
     identity = os.environ.get("MACOS_DESKTOP_SIGN_IDENTITY")
     if not identity:
         raise ValueError("macOS Gateway requires a Developer ID signing identity")
@@ -28,8 +56,7 @@ def package_macos_default(args, binary, archive):
         raise ValueError("Gateway Intel ONNX Runtime inputs missing")
     inputs = dict(target=args.target, signing_identity=identity,
                   gateway_sha256=RUNTIME["digest"](args.inputs / binary.name),
-                  postgres=RUNTIME["file_inventory"](args.postgres),
-                  livekit=RUNTIME["file_inventory"](args.livekit),
+                  services=RUNTIME["file_inventory"](runtime),
                   onnx={path.name: RUNTIME["digest"](path) for path in libraries})
     logs = args.notary_log_dir
     logs.mkdir(parents=True, exist_ok=True)
@@ -49,13 +76,7 @@ def package_macos_default(args, binary, archive):
             root = work / "payload"
             root.mkdir()
             shutil.copy2(binary, root / binary.name)
-            postgres = root / "runtime/postgres"
-            shutil.copytree(args.postgres, postgres)
-            for program in POSTGRES["PROGRAMS"]:
-                (postgres / "bin" / program).chmod(0o755)
-            livekit = root / "runtime/livekit"
-            shutil.copytree(args.livekit, livekit)
-            (livekit / LIVEKIT["executable"](args.target)).chmod(0o755)
+            shutil.copytree(runtime, root / "runtime")
             for library in libraries:
                 shutil.copy2(library, root / library.name)
             for executable in NOTARY["mach_o_files"](root):
@@ -79,8 +100,6 @@ def package(args):
     metadata = RUNTIME["read"](args.inputs, args.target, args.variant, [name])
     if args.variant == "computer-use" and args.prepared is None:
         raise ValueError("CU packaging requires --prepared verified CUA inputs")
-    POSTGRES["validate"](args.target, args.postgres)
-    LIVEKIT["validate"](args.target, args.livekit)
     args.out.mkdir(parents=True, exist_ok=False)
     assets = args.out / "assets"
     assets.mkdir()
@@ -99,24 +118,16 @@ def package(args):
         elif "linux" in args.target:
             subprocess.run(["strip", "--strip-debug", str(binary)], check=True)
         elif "windows" in args.target:
-            subprocess.run(["pwsh", "-NoProfile", "-File",
-                            str(Path(__file__).with_name("sign-windows.ps1")),
-                            "-Path", str(binary)], check=True)
-        livekit = work / "livekit"
-        shutil.copytree(args.livekit, livekit)
-        livekit_executable = livekit / LIVEKIT["executable"](args.target)
-        livekit_executable.chmod(0o755)
-        if "windows" in args.target:
-            subprocess.run(["pwsh", "-NoProfile", "-File",
-                            str(Path(__file__).with_name("sign-windows.ps1")),
-                            "-Path", str(livekit_executable)], check=True)
+            sign_windows(binary)
+        services = work / "runtime"
+        stage_services(args, services)
         if args.variant == "computer-use":
             # Intel libraries come from the exact compile producer, never from
             # the signing runner's independently selected installation.
             if args.target == "x86_64-apple-darwin":
                 os.environ["PIONEER_ONNXRUNTIME_DYLIB_DIR"] = str(args.inputs.resolve())
             CUA["package"](args.target, binary, args.prepared, archive, args.notary_log_dir,
-                           postgres=args.postgres, livekit=livekit)
+                           services=services)
             CUA["validate_archive"](args.target, archive,
                                      verify_signatures="apple-darwin" in args.target)
             runtime = args.out / "runtime"
@@ -143,7 +154,7 @@ def package(args):
                              gateway_asset=archive.name, gateway_sha256=RUNTIME["digest"](archive))
             packaged_binary = binary
         elif "apple-darwin" in args.target:
-            notarization = package_macos_default(args, binary, archive)
+            notarization = package_macos_default(args, binary, archive, services)
             # Record the actual distribution-signed binary's native identity.
             with zipfile.ZipFile(archive) as complete:
                 binary.write_bytes(complete.read(binary.name))
@@ -157,20 +168,9 @@ def package(args):
             with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED,
                                  compresslevel=9) as destination:
                 destination.write(binary, binary.name)
-                for entry in sorted(livekit.iterdir()):
-                    destination.write(entry, (Path("runtime/livekit") / entry.name).as_posix())
-                for path in sorted(args.postgres.rglob("*")):
-                    if path.is_symlink():
-                        raise ValueError("PostgreSQL runtime archive requires regular files")
+                for path in sorted(services.rglob("*")):
                     if path.is_file():
-                        member = Path("runtime/postgres") / path.relative_to(args.postgres)
-                        # GitHub artifact transfers flatten Unix modes.
-                        entry = zipfile.ZipInfo.from_file(path, member.as_posix())
-                        if path.parent == args.postgres / "bin":
-                            entry.external_attr = (0o100755 << 16)
-                        entry.compress_type = zipfile.ZIP_DEFLATED
-                        with path.open("rb") as source, destination.open(entry, "w") as output:
-                            shutil.copyfileobj(source, output)
+                        destination.write(path, path.relative_to(work).as_posix())
             packaged_binary = binary
         subprocess.run([sys.executable, str(SYMBOLS), "record", str(packaged_binary),
                         str(symbols / "packaged.json")], check=True)
@@ -189,6 +189,7 @@ if __name__ == "__main__":
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--prepared", type=Path)
     parser.add_argument("--postgres", type=Path, required=True)
+    parser.add_argument("--kividb", type=Path, required=True)
     parser.add_argument("--livekit", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--notary-log-dir", type=Path, default=Path("notary-logs/gateway"))

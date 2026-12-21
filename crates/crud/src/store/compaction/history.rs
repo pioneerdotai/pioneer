@@ -9,6 +9,31 @@ use pioneer_crud_compaction::source_revision::HistoricalEventProjection;
 use pioneer_crud_compaction::task_output::{DeliveredTaskOutputCursor, DeliveredTaskOutputPage};
 
 impl CrudStore {
+    pub async fn history_resume_proofs(
+        &self,
+        thread: &str,
+        owner: &str,
+        turns: &[String],
+    ) -> Result<Vec<String>> {
+        self.compaction_store()
+            .history_resume_proofs(thread, owner, turns)
+            .await
+    }
+
+    pub async fn history_resume(
+        &self,
+        workspace: &str,
+        thread: &str,
+        head: &str,
+        launch: &str,
+        epoch: u64,
+        fence: &HistoryReadFence,
+    ) -> Result<Option<(Vec<String>, bool)>> {
+        self.compaction_store()
+            .history_resume(workspace, thread, head, launch, epoch, fence)
+            .await
+    }
+
     pub async fn compaction_assert_history_scope(
         &self,
         workspace: &str,

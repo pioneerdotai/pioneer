@@ -1939,9 +1939,13 @@ async fn capture_history_line_prepared(
     let policy = line.policy.as_ref();
     scope_current_stage(Stage::HistoryCapture, async {
         use super::delivered::PrefixProbe;
+        let resume = match &prefix {
+            Some(PrefixProbe::Resume(working)) => Some(*working),
+            _ => None,
+        };
         let (mut checkpoint_graphs, may_restore_prefix) = match prefix {
             Some(PrefixProbe::Candidate(graph)) => (*graph, true),
-            Some(PrefixProbe::NoBoundary) => (Default::default(), false),
+            Some(PrefixProbe::NoBoundary | PrefixProbe::Resume(_)) => (Default::default(), false),
             None => (Default::default(), true),
         };
         if let Some(outputs) = outputs {
@@ -1998,7 +2002,20 @@ async fn capture_history_line_prepared(
         };
         fence.before = line.before;
         fence.source_turn = line.source_turn.clone();
-        let mut projection_head = if let Some(Some(head)) = captured_head.as_ref() {
+        let mut projection_head = if let Some(working) = resume {
+            let head = captured_head
+                .as_ref()
+                .and_then(Option::as_ref)
+                .ok_or(super::delivered::FullDeliveryHistory)?;
+            let turns = fence
+                .resume_turns
+                .as_deref()
+                .ok_or(super::delivered::FullDeliveryHistory)?;
+            checkpoint_graphs
+                .prepare_resume(store, workspace, thread, head, turns, working)
+                .await?;
+            captured_head.clone()
+        } else if let Some(Some(head)) = captured_head.as_ref() {
             Some(
                 select_captured_head_for_history_lines(
                     store,
@@ -2439,6 +2456,9 @@ async fn capture_history_line_prepared(
                 )
                 .await?;
                 if selected_head.as_deref() != Some(head.as_str()) {
+                    if resume.is_some() {
+                        return Err(super::delivered::FullDeliveryHistory.into());
+                    }
                     projection_head = Some(match selected_head {
                         Some(head) => {
                             select_captured_head_for_history_lines(

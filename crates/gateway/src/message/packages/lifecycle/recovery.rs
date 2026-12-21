@@ -430,7 +430,7 @@ pub(super) fn checkpoint_data(
     sync_dir(data.parent().context("apps.invalid_path")?)
 }
 
-pub(super) fn restore_data(data: &Path, checkpoint_required: bool) -> anyhow::Result<()> {
+pub(super) fn check_restore_data(data: &Path, checkpoint_required: bool) -> anyhow::Result<bool> {
     verify_data_root(data)?;
     let backup = data.with_file_name("data-before-update");
     let rejected = data.with_file_name("data-rejected");
@@ -443,18 +443,29 @@ pub(super) fn restore_data(data: &Path, checkpoint_required: bool) -> anyhow::Re
             },
             "apps.data_checkpoint_failed"
         );
-        return Ok(());
+        return Ok(false);
     }
     anyhow::ensure!(
         backup.symlink_metadata()?.is_dir(),
         "apps.data_checkpoint_failed"
     );
-    let root = data.parent().context("apps.invalid_path")?;
     if data.try_exists()? {
         anyhow::ensure!(
             !rejected.try_exists()? && data.symlink_metadata()?.is_dir(),
             "apps.data_checkpoint_failed"
         );
+    }
+    Ok(true)
+}
+
+pub(super) fn restore_data(data: &Path, checkpoint_required: bool) -> anyhow::Result<()> {
+    if !check_restore_data(data, checkpoint_required)? {
+        return Ok(());
+    }
+    let backup = data.with_file_name("data-before-update");
+    let rejected = data.with_file_name("data-rejected");
+    let root = data.parent().context("apps.invalid_path")?;
+    if data.try_exists()? {
         fs::rename(data, &rejected)?;
         sync_dir(root)?;
     }

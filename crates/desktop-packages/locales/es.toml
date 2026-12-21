@@ -186,6 +186,9 @@ enabled_description = "Activa este complemento y sus funciones en el espacio de 
 implicit_description = "Permite a los agentes usar este complemento automáticamente aunque no se mencione explícitamente en la solicitud."
 
 [apps.details_settings]
+resources = "Uso de bases de datos"
+connections = "%{count} conexiones"
+unavailable = "Mediciones no disponibles"
 auto_unload = "Descarga automática"
 auto_unload_description = "Detiene la aplicación tras un periodo de inactividad y la reinicia cuando se necesita."
 title = "Ajustes"

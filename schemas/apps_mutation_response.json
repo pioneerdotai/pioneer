@@ -91,6 +91,16 @@
         "name": {
           "type": "string"
         },
+        "resource_usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AppResourceUsage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "revision": {
           "type": "integer",
           "format": "int64"
@@ -223,6 +233,32 @@
         "categories",
         "localizations"
       ]
+    },
+    "AppResourceUsage": {
+      "type": "object",
+      "properties": {
+        "kividb_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "postgres_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "postgres_connections": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        }
+      }
     },
     "AppThemedIcon": {
       "type": "object",

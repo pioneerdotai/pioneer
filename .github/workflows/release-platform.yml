@@ -65,6 +65,24 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  prepare-kividb:
+    runs-on: ${{ fromJSON(inputs.platform).target == 'aarch64-pc-windows-msvc' && 'windows-latest' || fromJSON(inputs.platform).os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/prepare-kividb-runtime
+        with:
+          target: ${{ fromJSON(inputs.platform).target }}
+          out: kividb-runtime
+      - uses: actions/upload-artifact@v6
+        with:
+          name: kividb-runtime-${{ fromJSON(inputs.platform).target }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: kividb-runtime/
+          retention-days: 7
+          if-no-files-found: error
+
   prepare-livekit:
     runs-on: ${{ contains(fromJSON(inputs.platform).target, 'apple-darwin') && fromJSON(inputs.platform).os || 'ubuntu-latest' }}
     timeout-minutes: 25
@@ -274,7 +292,7 @@ jobs:
           compression-level: 0
 
   package-gateway-default:
-    needs: [build-gateway-default, prepare-postgres, prepare-livekit]
+    needs: [build-gateway-default, prepare-postgres, prepare-kividb, prepare-livekit]
     runs-on: ${{ fromJSON(inputs.platform).os }}
     env:
       MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
@@ -321,13 +339,18 @@ jobs:
           path: postgres-runtime
       - uses: ./.github/actions/download-release-input
         with:
+          role: kividb-runtime-${{ fromJSON(inputs.platform).target }}
+          path: kividb-runtime
+      - uses: ./.github/actions/download-release-input
+        with:
           role: livekit-runtime-${{ fromJSON(inputs.platform).target }}
           path: livekit-runtime
       - name: package-ready-gateway
         run: >-
           python scripts/packaging/package-gateway.py --target "${{ fromJSON(inputs.platform).target }}"
           --variant default --asset "${{ fromJSON(inputs.platform).asset }}"
-          --inputs gateway-inputs --postgres postgres-runtime --livekit livekit-runtime --out gateway-final
+          --inputs gateway-inputs --postgres postgres-runtime
+          --kividb kividb-runtime --livekit livekit-runtime --out gateway-final
       - uses: actions/upload-artifact@v6
         with:
           name: symbol-mapping-gateway-${{ fromJSON(inputs.platform).target }}-default-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
@@ -350,7 +373,7 @@ jobs:
           if-no-files-found: ignore
 
   package-gateway-computer-use:
-    needs: [build-gateway-computer-use, prepare-cua, prepare-postgres, prepare-livekit]
+    needs: [build-gateway-computer-use, prepare-cua, prepare-postgres, prepare-kividb, prepare-livekit]
     runs-on: ${{ fromJSON(inputs.platform).os }}
     env:
       MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
@@ -421,13 +444,18 @@ jobs:
           path: postgres-runtime
       - uses: ./.github/actions/download-release-input
         with:
+          role: kividb-runtime-${{ fromJSON(inputs.platform).target }}
+          path: kividb-runtime
+      - uses: ./.github/actions/download-release-input
+        with:
           role: livekit-runtime-${{ fromJSON(inputs.platform).target }}
           path: livekit-runtime
       - name: package-ready-gateway
         run: >-
           python scripts/packaging/package-gateway.py --target "${{ fromJSON(inputs.platform).target }}"
           --variant computer-use --asset "${{ fromJSON(inputs.platform).cu_asset }}"
-          --inputs gateway-inputs --prepared cua-prepared --postgres postgres-runtime --livekit livekit-runtime --out gateway-final
+          --inputs gateway-inputs --prepared cua-prepared --postgres postgres-runtime
+          --kividb kividb-runtime --livekit livekit-runtime --out gateway-final
       - uses: actions/upload-artifact@v6
         with:
           name: symbol-mapping-gateway-${{ fromJSON(inputs.platform).target }}-computer-use-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}

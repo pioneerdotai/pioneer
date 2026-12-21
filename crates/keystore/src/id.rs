@@ -13,6 +13,7 @@ pub const USER_JWT_TOKEN_SERVICE: &str = "pioneer.gateway.user_jwt_token";
 pub const GATEWAY_ACCESS_JWT_SIGNING_KEY_SERVICE: &str = "pioneer.gateway.access_jwt_signing_key";
 pub const GATEWAY_AUTH_CREDENTIAL_HMAC_KEY_SERVICE: &str =
     "pioneer.gateway.auth_credential_hmac_key";
+const KIVIDB_ADMIN_SERVICE: &str = "pioneer.gateway.kividb_admin";
 pub const GATEWAY_REMOTE_ACCESS_SECRET_SERVICE: &str = "pioneer.gateway.remote_access_secret";
 pub const USER_SECRET_SERVICE: &str = "pioneer.user_secret";
 pub const TASK_WEBHOOK_SECRET_SERVICE: &str = "pioneer.gateway.task_webhook_secret";
@@ -79,6 +80,13 @@ impl SecretId {
     pub fn user_jwt_token(token_id: &str) -> Result<Self> {
         let token_id = validate_user("user jwt token id", token_id)?;
         Self::from_service_user(USER_JWT_TOKEN_SERVICE, token_id)
+    }
+
+    pub fn kividb_admin() -> Self {
+        Self {
+            service: KIVIDB_ADMIN_SERVICE.to_owned(),
+            user: GATEWAY_AUTH_KEY_USER.to_owned(),
+        }
     }
 
     pub fn gateway_access_jwt_signing_key() -> Self {
@@ -173,6 +181,7 @@ pub enum SecretKind {
     GatewayAccessJwtSigningKey,
     GatewayAuthCredentialHmacKey,
     GatewayRemoteAccessSecret,
+    KiviDbAdmin,
     DesktopGatewaySession,
     TaskWebhookSecret,
 }
@@ -190,6 +199,7 @@ impl SecretKind {
             SecretKind::UserJwtToken => USER_JWT_TOKEN_SERVICE,
             SecretKind::GatewayAccessJwtSigningKey => GATEWAY_ACCESS_JWT_SIGNING_KEY_SERVICE,
             SecretKind::GatewayAuthCredentialHmacKey => GATEWAY_AUTH_CREDENTIAL_HMAC_KEY_SERVICE,
+            SecretKind::KiviDbAdmin => KIVIDB_ADMIN_SERVICE,
             SecretKind::GatewayRemoteAccessSecret => GATEWAY_REMOTE_ACCESS_SECRET_SERVICE,
             SecretKind::DesktopGatewaySession => DESKTOP_GATEWAY_SESSION_SERVICE,
             SecretKind::UserSecret => USER_SECRET_SERVICE,
@@ -211,6 +221,7 @@ impl SecretKind {
             GATEWAY_AUTH_CREDENTIAL_HMAC_KEY_SERVICE => {
                 Some(SecretKind::GatewayAuthCredentialHmacKey)
             }
+            KIVIDB_ADMIN_SERVICE => Some(SecretKind::KiviDbAdmin),
             GATEWAY_REMOTE_ACCESS_SECRET_SERVICE => Some(SecretKind::GatewayRemoteAccessSecret),
             DESKTOP_GATEWAY_SESSION_SERVICE => Some(SecretKind::DesktopGatewaySession),
             USER_SECRET_SERVICE => Some(SecretKind::UserSecret),
@@ -401,6 +412,13 @@ mod tests {
                 GATEWAY_ACCESS_JWT_SIGNING_KEY_SERVICE,
                 GATEWAY_AUTH_KEY_USER,
                 SecretKind::GatewayAccessJwtSigningKey,
+            ),
+            (
+                "kividb_maps_to_dedicated_stable_pair",
+                SecretId::kividb_admin(),
+                KIVIDB_ADMIN_SERVICE,
+                GATEWAY_AUTH_KEY_USER,
+                SecretKind::KiviDbAdmin,
             ),
             (
                 "desktop_session_maps_to_dedicated_stable_pair",

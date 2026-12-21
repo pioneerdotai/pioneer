@@ -388,6 +388,10 @@ impl PreparedCheckpointApplication<'_> {
         }
         let changed = compaction_context::Entity::update_many()
             .col_expr(
+                compaction_context::Column::HistoryResume,
+                Expr::val(None::<serde_json::Value>),
+            )
+            .col_expr(
                 compaction_context::Column::Head,
                 Expr::Value(checkpoint.id.clone().into()),
             )

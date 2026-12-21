@@ -11,7 +11,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 NATIVE = runpy.run_path(str(Path(__file__).with_name("collect-symbols.py")))
-CUA = runpy.run_path(str(Path(__file__).with_name("cua-driver.py")))
+BUILD = runpy.run_path(str(Path(__file__).with_name("runtime-build.py")))
 PLATFORMS = {
     "x86_64-unknown-linux-gnu": ("linux-x86_64", "zip"),
     "aarch64-unknown-linux-gnu": ("linux-aarch64", "zip"),
@@ -100,7 +100,7 @@ def write(directory, target, variant, binaries, **extra):
     metadata = context(target, variant)
     rows = []
     for binary in binaries:
-        CUA["architecture"](binary, target)
+        BUILD["architecture"](binary, target)
         data = binary.read_bytes()
         fmt, module = NATIVE["identity"](data)
         check_build(binary, data, metadata)
@@ -146,7 +146,7 @@ def read(directory, target, variant, names=None):
         if (digest(binary) != row["sha256"]
                 or NATIVE["identity"](binary.read_bytes()) != (row["format"], row["module_id"])):
             raise ValueError("Runtime executable hash/module identity mismatch")
-        CUA["architecture"](binary, target)
+        BUILD["architecture"](binary, target)
         check_build(binary, binary.read_bytes(), metadata)
     check_link_metadata(directory, metadata)
     return metadata

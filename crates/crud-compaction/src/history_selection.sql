@@ -6,7 +6,7 @@
 WITH tail AS MATERIALIZED (
     SELECT t.id,t.created_at,t.turn_kind,t.send_mode,t.message_revision
     FROM thread th CROSS JOIN LATERAL (
-     SELECT t.id,t.created_at,t.turn_kind,t.send_mode,t.message_revision FROM turn t
+     SELECT t.id,t.created_at,t.turn_kind,t.send_mode,t.message_revision FROM {turn_relation}
      WHERE t.thread_id=w.thread
        AND t.insertion_ordinal>=coalesce(w.first, '-9223372036854775808'::bigint)
        AND t.id IS DISTINCT FROM w.excluded AND (w.cutoff IS NULL OR t.created_at<w.cutoff)

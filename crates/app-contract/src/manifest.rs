@@ -30,6 +30,7 @@ type Result<T> = std::result::Result<T, ManifestError>;
 #[derive(Debug, Clone)]
 pub struct AppManifest {
     document: Value,
+    resources: crate::resources::Resources,
     locales: BTreeMap<String, String>,
     runtime: Option<crate::runtime::Runtime>,
     ui: Option<crate::runtime::Ui>,
@@ -67,6 +68,7 @@ impl AppManifest {
                 "mcp",
                 "locales",
                 "defaultLocale",
+                "resources",
                 "runtime",
                 "ui",
             ],
@@ -206,12 +208,24 @@ impl AppManifest {
         {
             return Err(ManifestError::new("invalid_ui", "app.json/ui/path"));
         }
+        let resources = m
+            .get("resources")
+            .map(crate::resources::Resources::parse)
+            .transpose()?
+            .unwrap_or_default();
+        if !resources.empty() && runtime.is_none() {
+            return Err(ManifestError::new("runtime_required", "app.json/resources"));
+        }
         Ok(Self {
+            resources,
             document,
             locales,
             runtime,
             ui,
         })
+    }
+    pub fn resources(&self) -> &crate::resources::Resources {
+        &self.resources
     }
     pub fn runtime(&self) -> Option<&crate::runtime::Runtime> {
         self.runtime.as_ref()

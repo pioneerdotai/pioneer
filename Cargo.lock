@@ -12152,6 +12152,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "pioneer-app-resources"
+version = "1.10.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "pioneer-app-contract",
+ "pioneer-kividb",
+ "pioneer-postgres",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "zeroize",
+]
+
+[[package]]
 name = "pioneer-app-updater"
 version = "1.10.0"
 dependencies = [
@@ -12236,6 +12255,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "pioneer-protocol",
+ "pioneer-runtime-layout",
  "process-wrap 10.0.2",
  "reqwest 0.13.5",
  "serde",
@@ -13032,6 +13052,7 @@ dependencies = [
  "ort",
  "pioneer-agent",
  "pioneer-app-contract",
+ "pioneer-app-resources",
  "pioneer-apps",
  "pioneer-artifacts",
  "pioneer-call-service",
@@ -13062,6 +13083,7 @@ dependencies = [
  "pioneer-protocol",
  "pioneer-provider",
  "pioneer-runtime-events",
+ "pioneer-runtime-layout",
  "pioneer-skills",
  "pioneer-tasks",
  "pioneer-tools",
@@ -13129,6 +13151,24 @@ dependencies = [
  "tempfile",
  "turso",
  "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "pioneer-kividb"
+version = "1.10.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "hmac 0.13.0",
+ "pioneer-runtime-layout",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tokio-util",
  "zeroize",
 ]
 
@@ -13291,7 +13331,9 @@ dependencies = [
  "fs4",
  "libc",
  "pgconfig",
+ "pioneer-app-contract",
  "pioneer-migration",
+ "pioneer-runtime-layout",
  "process-wrap 10.0.2",
  "sea-orm",
  "sysinfo",
@@ -13425,6 +13467,14 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "pioneer-runtime-layout"
+version = "1.10.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
 ]
 
 [[package]]

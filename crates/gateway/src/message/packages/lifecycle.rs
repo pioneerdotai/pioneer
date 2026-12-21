@@ -1029,12 +1029,13 @@ impl MessageProcessor {
             .ok_or_else(|| plugin_error(request, "apps.registry_installation_changed"))
     }
 
-    pub(super) async fn prepare_fresh_app_mcp_storage(
+    pub(super) async fn prepare_fresh_app_storage(
         &self,
         parent: &pioneer_crud::PackageRecord,
         children: &[ReservedChild],
     ) -> anyhow::Result<()> {
         if parent.kind == PackageKind::App {
+            self.app_resources.prepare(parent).await?;
             let oauth = self.gateway_secrets.mcp_oauth_persistence();
             for child in children.iter().filter(|child| child.kind == "mcp") {
                 if let Err(error @ pioneer_keystore::KeystoreError::StorageFull) =
@@ -1846,7 +1847,7 @@ impl MessageProcessor {
                 return Ok::<_, anyhow::Error>(true);
             }
             if action.kind == "install" {
-                self.prepare_fresh_app_mcp_storage(&guard.parent, &action.children)
+                self.prepare_fresh_app_storage(&guard.parent, &action.children)
                     .await?;
             }
             if action.kind == "update" && action.update_phase.as_deref() == Some("prepared") {
@@ -1855,7 +1856,14 @@ impl MessageProcessor {
                 guard
                     .fs_prepare(move |_, cancel| recovery::checkpoint_data(&data, cancel))
                     .await?;
+                self.app_resources
+                    .checkpoint(&guard.parent, &action.target_fingerprint)
+                    .await?;
                 self.save_update_phase(&guard, &mut action, "switching")
+                    .await?;
+            } else if action.kind == "update" && action.update_phase.is_some() {
+                self.app_resources
+                    .require_checkpoint(&guard.parent, &action.target_fingerprint)
                     .await?;
             }
             // A resumed activation must never launch the candidate without its
@@ -2007,6 +2015,7 @@ impl MessageProcessor {
                             && current.package_fingerprint == action.target_fingerprint,
                         "plugins.stale"
                     );
+                    self.app_resources.prepare(&current).await?;
                     if self.app_update_needs_probe(&current)? {
                         let deadline =
                             context.deadline_after(pioneer_protocol::APPS_CATALOG_INSTALL_TIMEOUT);
@@ -2382,6 +2391,17 @@ impl MessageProcessor {
         guard: &PluginMutationGuard,
         action: &PackageAction,
     ) -> anyhow::Result<()> {
+        if guard.parent.kind == PackageKind::App {
+            if action.purge_data {
+                self.app_resources
+                    .purge(&guard.parent, action.failed_fresh_install)
+                    .await?;
+            } else {
+                self.app_resources
+                    .checkpoint(&guard.parent, "retained")
+                    .await?;
+            }
+        }
         if action.failed_fresh_install {
             // This durable Remove owns a never-activated package. Reclaim its
             // files before a native uninstall needs room for a shared TOML.
@@ -2937,6 +2957,20 @@ impl MessageProcessor {
             .as_ref()
             .map(|_| self.managed_update_data(&guard.parent))
             .transpose()?;
+        if checkpoint_required {
+            let rollback_data = data.clone().context("apps.data_checkpoint_failed")?;
+            let prior = previous_state.clone();
+            guard
+                .fs_prepare(move |parent, _| {
+                    read_registry_links(Path::new(&parent.package_path), &prior)?;
+                    recovery::check_restore_data(&rollback_data, true)?;
+                    Ok(())
+                })
+                .await?;
+            self.app_resources
+                .restore(&guard.parent, &action.target_fingerprint)
+                .await?;
+        }
         let (plan, journal) = guard
             .fs(move |parent| {
                 let _admission = admission;

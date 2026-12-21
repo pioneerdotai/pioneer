@@ -35,6 +35,7 @@ impl PackageCatalogView {
             let mut view = Self {
                 kind: pioneer_client::plugins::PackageKind::Plugin,
                 marketplace: Default::default(),
+                usage: Default::default(),
                 completed_install: None,
                 client,
                 binding,
@@ -327,6 +328,7 @@ impl PackageCatalogView {
                     )
                 }));
         self.input = next;
+        self.sync_resource_usage(cx);
         if refresh_store {
             self.invalidate_marketplace(cx);
         } else if self.marketplace.visible

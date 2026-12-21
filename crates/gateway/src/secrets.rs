@@ -819,6 +819,16 @@ impl GatewaySecrets {
             .map(|(_, runtime_id)| runtime_id.to_owned())
     }
 
+    pub(crate) fn kividb_admin_key(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let key = self.load_or_create_auth_key(
+            SecretId::kividb_admin(),
+            SecretKind::KiviDbAdmin,
+            "KiviDB administrator",
+            32,
+        )?;
+        Ok(Zeroizing::new(key.as_bytes().to_vec()))
+    }
+
     pub(crate) fn load_or_create_access_jwt_signing_key(
         &self,
         size_bytes: usize,
@@ -1339,6 +1349,18 @@ mod tests {
         sync::{Arc, Barrier},
         thread,
     };
+
+    #[test]
+    fn kividb_admin_key_survives_gateway_restart_and_is_separate_from_auth() {
+        let store = Arc::new(MemorySecretStore::new());
+        let first = GatewaySecrets::new(store.clone());
+        let key = first.kividb_admin_key().unwrap();
+        let auth = first.load_or_create_auth_credential_hmac_key(32).unwrap();
+        assert_eq!(key.len(), 32);
+        assert!(key.as_slice() != auth.as_bytes());
+        let reopened = GatewaySecrets::new(store);
+        assert!(key.as_slice() == reopened.kividb_admin_key().unwrap().as_slice());
+    }
 
     #[test]
     fn task_webhook_secret_survives_failed_creation_retries_and_keystore_reopen() {

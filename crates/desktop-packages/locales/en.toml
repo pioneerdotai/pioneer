@@ -191,6 +191,9 @@ enabled_description = "Enable this plugin and its capabilities in the current wo
 implicit_description = "Allow agents to use this plugin automatically even when it is not explicitly named in a request."
 
 [apps.details_settings]
+resources = "Database usage"
+connections = "%{count} connections"
+unavailable = "Measurements unavailable"
 auto_unload = "Auto unload"
 auto_unload_description = "Stop the app after inactivity and restart it when needed."
 title = "Settings"

@@ -24,6 +24,10 @@ pub struct HistoryReadFence {
     /// Checkpoint against which delivery output omissions must be revalidated.
     #[sea_orm(skip)]
     pub delivery_checkpoint: Option<String>,
+    /// Exact local rendering units retained at publication or appended later.
+    /// None selects the legacy reader. An empty set is an authoritative cut.
+    #[sea_orm(skip)]
+    pub resume_turns: Option<Vec<String>>,
 }
 
 /// One read fixes the append boundary before enumerating any turns. Source

@@ -207,6 +207,7 @@ jobs:
           }
           asset_name = runpy.run_path('scripts/packaging/runtime-inputs.py')['asset_name']
           postgres = runpy.run_path('scripts/packaging/postgres-runtime.py')
+          kividb = runpy.run_path('scripts/packaging/kividb-runtime.py')
           expected = {}
           for target, desktop in platforms.items():
               for variant in ('default', 'computer-use'):
@@ -236,18 +237,9 @@ jobs:
                       raise ValueError(f'Missing accepted notarization for exact Gateway archive: {name}')
               receipts[name] = receipt
               if variant in ('default', 'computer-use'):
-                  prefix = 'runtime/postgres/'
-                  suffix = '.exe' if 'windows' in target else ''
-                  programs = {prefix + f'bin/{program}{suffix}' for program in postgres['PROGRAMS']}
-                  extension = {prefix + 'share/extension/vector.control',
-                               prefix + f"share/extension/vector--{postgres['VECTOR_VERSION']}.sql"}
-                  modules = ('vector.dll',) if suffix else (
-                      ('vector.so', 'vector.dylib') if 'apple-darwin' in target else ('vector.so',))
                   with zipfile.ZipFile(path) as archive:
-                      members = set(archive.namelist())
-                      missing = (programs | extension) - members
-                      if missing or not any(prefix + 'lib/' + module in members for module in modules):
-                          raise ValueError(f'Incomplete PostgreSQL runtime in {name}: {sorted(missing)}')
+                      postgres['validate_archive'](target, archive)
+                      kividb['validate_archive'](target, archive)
               if variant == 'computer-use':
                   subprocess.run(['python3', 'scripts/packaging/cua-driver.py', 'validate', '--target', target,
                                   '--archive', str(path)], check=True)

@@ -81,6 +81,7 @@ pub struct SecretKindCounts {
     pub user_jwt_token: usize,
     pub gateway_remote_access_secret: usize,
     pub user_secret: usize,
+    pub kividb_admin: usize,
     pub task_webhook_secret: usize,
     pub desktop_gateway_session: usize,
     pub unknown: usize,
@@ -366,6 +367,9 @@ fn count_secret_kinds(entries: &[SecretEntryMeta]) -> SecretKindCounts {
             }
             Some(SecretKind::UserSecret) => {
                 counts.user_secret = counts.user_secret.saturating_add(1)
+            }
+            Some(SecretKind::KiviDbAdmin) => {
+                counts.kividb_admin = counts.kividb_admin.saturating_add(1)
             }
             Some(SecretKind::TaskWebhookSecret) => {
                 counts.task_webhook_secret = counts.task_webhook_secret.saturating_add(1)

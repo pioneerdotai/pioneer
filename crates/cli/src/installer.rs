@@ -1784,6 +1784,12 @@ fn copy_zip_member<R: Read>(
     Ok(())
 }
 
+const KIVIDB_FILES: [&str; 3] = ["LICENSE", "NOTICE", "kividb-source.tar.gz"];
+
+fn kividb_program() -> String {
+    format!("kividb{}", std::env::consts::EXE_SUFFIX)
+}
+
 fn unpack_zip_asset(asset_path: &Path, target_binary: &Path) -> Result<GatewayLayout> {
     let input = File::open(asset_path)
         .with_context(|| format!("failed to open asset `{}`", asset_path.display()))?;
@@ -1877,7 +1883,18 @@ fn unpack_zip_asset(asset_path: &Path, target_binary: &Path) -> Result<GatewayLa
                     "Gateway bundle executable is not executable"
                 );
             }
-            if companion.starts_with("livekit") {
+            if let Ok(member) = companion.strip_prefix("kividb") {
+                if member == Path::new(&kividb_program()) {
+                    #[cfg(unix)]
+                    anyhow::ensure!(mode & 0o111 != 0, "KiviDB runtime is not executable");
+                } else {
+                    anyhow::ensure!(
+                        KIVIDB_FILES.iter().any(|name| member == Path::new(name)),
+                        "unexpected KiviDB runtime member"
+                    );
+                }
+                anyhow::ensure!(entry.size() > 0, "empty KiviDB runtime member");
+            } else if companion.starts_with("livekit") {
                 let program = format!("livekit/livekit-server{}", std::env::consts::EXE_SUFFIX);
                 anyhow::ensure!(
                     companion == Path::new(&program) || companion == Path::new("livekit/LICENSE"),
@@ -1992,6 +2009,15 @@ fn unpack_zip_asset(asset_path: &Path, target_binary: &Path) -> Result<GatewayLa
         anyhow::ensure!(
             postgres.join("share/extension/vector.control").is_file(),
             "Gateway runtime is missing pgvector"
+        );
+    }
+    // Older releases predate KiviDB. If supplied, the entire service must be present.
+    let kividb = payload.join("kividb");
+    if kividb.exists() {
+        anyhow::ensure!(
+            kividb.join(kividb_program()).is_file()
+                && KIVIDB_FILES.iter().all(|name| kividb.join(name).is_file()),
+            "Gateway runtime contains an incomplete KiviDB payload"
         );
     }
     let livekit = payload.join("livekit");
@@ -4445,6 +4471,51 @@ printf '%s\n' '{"version":"candidate","compiled_database_migrations":["candidate
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    #[cfg(not(feature = "computer-use"))]
+    fn server_installs_kividb_as_a_separate_runtime() {
+        for defect in ["none", "incomplete", "unexpected"] {
+            let temp = tempfile::tempdir().unwrap();
+            let asset = temp.path().join("gateway.zip");
+            let mut zip = zip::ZipWriter::new(fs::File::create(&asset).unwrap());
+            let suffix = std::env::consts::EXE_SUFFIX;
+            let mut add = |name: &str, mode| {
+                zip.start_file(
+                    name,
+                    zip::write::SimpleFileOptions::default().unix_permissions(mode),
+                )
+                .unwrap();
+                zip.write_all(b"fixture").unwrap();
+            };
+            add(&format!("pioneer{suffix}"), 0o755);
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            add("libonnxruntime.dylib", 0o755);
+            for name in ["postgres", "initdb", "pg_ctl", "psql"] {
+                add(&format!("runtime/postgres/bin/{name}{suffix}"), 0o755);
+            }
+            add("runtime/postgres/share/extension/vector.control", 0o644);
+            add(&format!("runtime/kividb/kividb{suffix}"), 0o755);
+            add("runtime/kividb/LICENSE", 0o644);
+            add("runtime/kividb/NOTICE", 0o644);
+            if defect != "incomplete" {
+                add("runtime/kividb/kividb-source.tar.gz", 0o644);
+            }
+            if defect == "unexpected" {
+                add("runtime/kividb/extra", 0o755);
+            }
+            zip.finish().unwrap();
+            let result = super::unpack_zip_asset(&asset, &temp.path().join("candidate"));
+            if defect == "none" {
+                result.unwrap();
+                let staged = temp.path().join(super::STAGED_RUNTIME);
+                assert!(staged.join(format!("kividb/kividb{suffix}")).is_file());
+                assert!(!staged.join(format!("postgres/bin/kividb{suffix}")).exists());
+            } else {
+                assert!(result.unwrap_err().to_string().contains("KiviDB"));
+            }
+        }
     }
 
     #[test]

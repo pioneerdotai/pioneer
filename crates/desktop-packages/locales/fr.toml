@@ -186,6 +186,9 @@ enabled_description = "Active ce plugin et ses fonctionnalités dans l’espace 
 implicit_description = "Autorise les agents à utiliser automatiquement ce plugin même s’il n’est pas explicitement nommé dans la demande."
 
 [apps.details_settings]
+resources = "Utilisation des bases de données"
+connections = "%{count} connexions"
+unavailable = "Mesures indisponibles"
 auto_unload = "Arrêt automatique"
 auto_unload_description = "Arrête l’application après une période d’inactivité et la redémarre au besoin."
 title = "Paramètres"

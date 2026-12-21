@@ -186,6 +186,9 @@ enabled_description = "Aktiviert dieses Plugin und seine Funktionen im aktuellen
 implicit_description = "Erlaubt Agenten, dieses Plugin automatisch zu verwenden, auch wenn es in der Anfrage nicht ausdrücklich genannt wird."
 
 [apps.details_settings]
+resources = "Datenbanknutzung"
+connections = "%{count} Verbindungen"
+unavailable = "Messdaten nicht verfügbar"
 auto_unload = "Automatisch beenden"
 auto_unload_description = "Beendet die App bei Inaktivität und startet sie bei Bedarf erneut."
 title = "Einstellungen"

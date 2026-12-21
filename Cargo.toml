@@ -11,6 +11,7 @@ members = [
   "crates/promt",
   "crates/config",
   "crates/keystore",
+  "crates/kividb",
   "crates/gateway",
   "crates/hooks",
   "crates/observability",
@@ -58,12 +59,14 @@ members = [
   "crates/protocol",
   "crates/provider",
   "crates/runtime-events",
+  "crates/runtime-layout",
   "crates/tunnel",
   "crates/skills",
   "crates/plugins",
   "crates/packages",
   "crates/apps",
   "crates/app-contract",
+  "crates/app-resources",
   "crates/postgres-pools",
   "crates/tasks",
   "crates/triggers",
@@ -89,6 +92,7 @@ pioneer-client-ffi = { path = "crates/client-ffi" }
 pioneer-cli-agent-runtime = { path = "crates/cli-agent-runtime" }
 pioneer-cli-mcp-bridge = { path = "crates/cli-mcp-bridge" }
 pioneer-keystore = { path = "crates/keystore" }
+pioneer-kividb = { path = "crates/kividb" }
 pioneer-gateway = { path = "crates/gateway" }
 pioneer-hooks = { path = "crates/hooks" }
 pioneer-observability = { path = "crates/observability" }
@@ -135,12 +139,14 @@ pioneer-memory = { path = "crates/memory" }
 pioneer-protocol = { path = "crates/protocol" }
 pioneer-provider = { path = "crates/provider" }
 pioneer-runtime-events = { path = "crates/runtime-events" }
+pioneer-runtime-layout = { path = "crates/runtime-layout" }
 pioneer-tunnel = { path = "crates/tunnel" }
 pioneer-skills = { path = "crates/skills" }
 pioneer-plugins = { path = "crates/plugins" }
 pioneer-packages = { path = "crates/packages" }
 pioneer-apps = { path = "crates/apps" }
 pioneer-app-contract = { path = "crates/app-contract" }
+pioneer-app-resources = { path = "crates/app-resources" }
 pioneer-tasks = { path = "crates/tasks" }
 pioneer-triggers = { path = "crates/triggers" }
 pioneer-tools = { path = "crates/tools" }

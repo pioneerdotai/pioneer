@@ -27,6 +27,7 @@ mod status_precedence_tests {
             enabled: true,
             allow_implicit_invocation: false,
             auto_unload: Some(true),
+            resource_usage: None,
             state: "installed".into(),
             revision: 1,
             status: "installed".into(),

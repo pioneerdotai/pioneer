@@ -1,0 +1,21 @@
+[package]
+name = "pioneer-app-resources"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+hex.workspace = true
+pioneer-app-contract.workspace = true
+pioneer-kividb.workspace = true
+pioneer-postgres.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+zeroize.workspace = true
