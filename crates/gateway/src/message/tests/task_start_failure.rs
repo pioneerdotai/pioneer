@@ -321,9 +321,11 @@ async fn run_gateway_start_failure(
     };
     let saved = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let response = store.get_task(&created.task.id).await.unwrap().unwrap();
-            if response.runs[0].status == expected_status {
-                return response;
+            // get_task reads the Task before its runs. Wait for the terminal
+            // commit first so those reads can't straddle it and miss the Task error.
+            let runs = store.get_task_runs(&created.task.id).await.unwrap();
+            if runs[0].status == expected_status {
+                return store.get_task(&created.task.id).await.unwrap().unwrap();
             }
             assert_ne!(
                 wakes.recv().await,
@@ -333,6 +335,7 @@ async fn run_gateway_start_failure(
     })
     .await
     .expect("preparation must commit its terminal Task state within 30 seconds");
+    assert_eq!(saved.runs[0].status, expected_status);
     // Only the CLI terminal branch sends this notification. An error returned
     // before that branch is completed and reported by scheduler fail_run.
     if saved.runs[0].status == TaskRunStatus::Blocked {
