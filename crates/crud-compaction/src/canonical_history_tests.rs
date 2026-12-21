@@ -314,3 +314,80 @@ async fn context_boundary_respects_capture_time_and_turn_scope() {
     let empty = compaction_history_read_fence(&db).await.unwrap();
     assert_eq!(at(empty).await, 0);
 }
+
+#[pioneer_postgres_test::postgres_test]
+async fn empty_resume_includes_late_appends_to_covered_turns_only_after_the_fence() {
+    use crate::{plan_test_support::seed_portable_event, store::CompactionStore};
+    let db = fixture().await;
+    let store = CompactionStore::for_test(db.clone());
+    seed_portable_event(&db, "covered", 1, "{}").await;
+    db.execute_unprepared(
+        "INSERT INTO turn(id,thread_id,status) VALUES ('launch','thread','completed');
+         INSERT INTO compaction_context(workspace_id,thread_id,owner,format_version)
+            VALUES ('ws','thread','native:2:ws:6:thread',1);
+         INSERT INTO compaction_operation(id,owner,fingerprint,status,snapshot,deadline_ms,outcome)
+            VALUES ('old-op','native:2:ws:6:thread','old','completed','{}',1,'applied'),
+                   ('op','native:2:ws:6:thread','fingerprint','completed','{}',1,'applied');
+         INSERT INTO compaction_checkpoint(id,operation_id,owner,portion,summary,identity_sha256,selection,projection_version,format_version,status)
+            VALUES ('old','old-op','native:2:ws:6:thread',0,'old','old-identity','{}',0,1,'applied'),
+                   ('head','op','native:2:ws:6:thread',0,'summary','identity','{}',0,1,'applied');
+         INSERT INTO compaction_coverage(checkpoint_id,source_scope,source_id,source_version)
+            VALUES ('head','event:turn','covered','event-revision:1');
+         UPDATE compaction_context SET head='old' WHERE owner='native:2:ws:6:thread';"
+    ).await.unwrap();
+    let epoch = store
+        .compaction_projection_version("ws", "thread")
+        .await
+        .unwrap();
+    let old = store.compaction_history_read_fence().await.unwrap();
+    assert_eq!(
+        store
+            .history_resume("ws", "thread", "old", "launch", epoch, &old)
+            .await
+            .unwrap(),
+        None
+    );
+    let resume = store
+        .prepare_history_resume("head", Some("old"))
+        .await
+        .unwrap()
+        .expect("the next checkpoint can start a continuation for an existing thread");
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE compaction_context SET head='head', history_resume=$1
+         WHERE owner='native:2:ws:6:thread' AND head='old'",
+        [resume.into()],
+    ))
+    .await
+    .unwrap();
+    seed_portable_event(&db, "late", 2, "{}").await;
+    seed_portable_event(&db, "late-again", 3, "{}").await;
+    let new = store.compaction_history_read_fence().await.unwrap();
+    assert_eq!(
+        store
+            .history_resume("ws", "thread", "head", "launch", epoch, &old)
+            .await
+            .unwrap(),
+        Some((vec![], false))
+    );
+    assert_eq!(
+        store
+            .history_resume("ws", "thread", "head", "launch", epoch, &new)
+            .await
+            .unwrap(),
+        Some((vec!["turn".to_owned()], false))
+    );
+    for (head, launch, version) in [
+        ("other", "launch", epoch),
+        ("head", "turn", epoch),
+        ("head", "launch", epoch + 1),
+    ] {
+        assert!(
+            store
+                .history_resume("ws", "thread", head, launch, version, &new)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}

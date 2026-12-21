@@ -31,6 +31,7 @@ pub(crate) struct AuthorizedOutputBranch {
 /// that capture once, without caching anything across retries.
 pub(crate) enum PrefixProbe {
     NoBoundary,
+    Resume(bool),
     Candidate(Box<super::coverage::CheckpointGraphResolver>),
 }
 
@@ -143,7 +144,13 @@ impl MessageProcessor {
             if use_checkpoint
                 && let (Some(head), Some(turn)) = (checkpoint.as_deref(), excluded_turn)
             {
-                if store
+                if let Some((turns, working)) = store
+                    .history_resume(workspace, destination, head, turn, epoch, &fence)
+                    .await?
+                {
+                    fence.resume_turns = Some(turns);
+                    prefix = Some(PrefixProbe::Resume(working));
+                } else if store
                     .compaction_history_tail_available(workspace, destination, head, turn)
                     .await?
                 {

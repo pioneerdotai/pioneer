@@ -63,16 +63,19 @@ pub struct LaneHistoryRead {
 // SeaQuery cannot expand a JSON array as a named table. Pass the
 // per-request dependency sets as parameters; PostgreSQL compares real keys.
 const LINE_QUERY: &str = "SELECT v->>'thread' AS thread, v->>'excluded' AS excluded, v->>'delivery_checkpoint' AS delivery_checkpoint,
-    (v->>'cutoff')::timestamptz AS cutoff,(v->>'first')::bigint AS first,
+    v->'resume' AS resume, (v->>'cutoff')::timestamptz AS cutoff,(v->>'first')::bigint AS first,
     (v->>'turn_order')::bigint AS turn_order,(v->>'input_order')::bigint AS input_order,
     (v->>'event_order')::bigint AS event_order,(v->>'context_order')::bigint AS context_order,
     (v->>'deliveries')::boolean AS deliveries,(v->>'causal')::boolean AS causal,v->'expected' AS expected,v->'modes' AS modes,
     (v->>'expected_count')::bigint AS expected_count,v->>'no_head_owner' AS no_head_owner
     FROM jsonb_array_elements($2::text::jsonb) lines(v)";
 // Bound the primary delivery locators before expanding their output dependencies.
-fn selection_sql(delivery_bound: &str, checkpoint: bool) -> String {
+fn selection_sql(delivery_bound: &str, checkpoint: bool, resume: bool) -> String {
     let candidates;
-    let delivery_relation = if checkpoint {
+    let delivery_relation = if resume {
+        "jsonb_array_elements_text(w.resume) k(id) CROSS JOIN LATERAL
+        (SELECT * FROM public.task_delivery WHERE delivered_turn_id=k.id AND target_thread_id=w.thread AND workspace_id=$1 OFFSET 0) d"
+    } else if checkpoint {
         candidates = format!(
             "({}) k CROSS JOIN LATERAL (SELECT * FROM public.task_delivery WHERE id=k.id OFFSET 0) d",
             include_str!("history_delivery_candidates.sql")
@@ -84,6 +87,12 @@ fn selection_sql(delivery_bound: &str, checkpoint: bool) -> String {
     format!(
         include_str!("history_selection.sql"),
         delivery_bound = delivery_bound,
+        turn_relation = if resume {
+            r#"jsonb_array_elements_text(w.resume) k(id) CROSS JOIN LATERAL
+                (SELECT * FROM public.turn WHERE id=k.id OFFSET 0) t"#
+        } else {
+            "turn t"
+        },
         delivery_relation = delivery_relation
     )
 }
@@ -98,7 +107,7 @@ fn line_parameters(
     modes: Option<&serde_json::Value>,
 ) -> serde_json::Value {
     serde_json::json!({
-        "delivery_checkpoint": deliveries.then_some(&fence.delivery_checkpoint), "thread": thread, "excluded": excluded, "cutoff": fence.before, "first": fence.checkpoint_tail_from,
+        "resume": fence.resume_turns, "delivery_checkpoint": deliveries.then_some(&fence.delivery_checkpoint), "thread": thread, "excluded": excluded, "cutoff": fence.before, "first": fence.checkpoint_tail_from,
         "turn_order": fence.turn_order, "input_order": fence.input_order, "event_order": fence.event_order,
         "context_order": fence.context_order, "deliveries": deliveries,
         "expected": expected,
@@ -158,7 +167,11 @@ impl HistoryPublication {
             .lanes
             .iter()
             .any(|lane| lane.fence.delivery_checkpoint.is_some());
-        let selection = selection_sql("", checkpoint);
+        let resume = self
+            .lanes
+            .iter()
+            .any(|lane| lane.fence.resume_turns.is_some());
+        let selection = selection_sql("", checkpoint, resume);
         let mismatch = format!("NOT EXISTS (SELECT 1 FROM thread th WHERE th.id=w.thread AND th.workspace_id=$1)
                OR EXISTS (SELECT 1 FROM compaction_context c WHERE c.owner=w.no_head_owner AND c.head IS NOT NULL)
                OR (w.deliveries AND ({APPENDS}))
@@ -193,6 +206,7 @@ impl HistoryPublication {
                 .sum::<usize>();
         let page_check = if publishing
             && !checkpoint
+            && !resume
             && lines.len() <= crate::SOURCE_PAGE_ROWS as usize
             && dependencies <= crate::SOURCE_PAGE_ROWS as usize
             && encoded.len() + epochs.len() <= crate::SOURCE_PAGE_BYTES
@@ -427,6 +441,7 @@ impl CompactionStore {
         let selection = selection_sql(
             r#"AND ($3::text IS NULL OR d.id COLLATE "C" > $4::text) ORDER BY d.id COLLATE "C" LIMIT $5"#,
             deliveries && fence.delivery_checkpoint.is_some(),
+            fence.resume_turns.is_some(),
         );
         let sql = format!("WITH page AS MATERIALIZED (
             SELECT d.* FROM ({LINE_QUERY}) w CROSS JOIN LATERAL ({selection}) d
@@ -485,7 +500,11 @@ impl CompactionStore {
         expected: Option<&serde_json::Value>,
     ) -> Result<bool> {
         let line = line_parameters(thread, excluded, fence, true, None, None);
-        let selection = selection_sql("AND d.id=$3", fence.delivery_checkpoint.is_some());
+        let selection = selection_sql(
+            "AND d.id=$3",
+            fence.delivery_checkpoint.is_some(),
+            fence.resume_turns.is_some(),
+        );
         let sql = format!(
             "SELECT (SELECT d.value FROM ({LINE_QUERY}) w CROSS JOIN LATERAL ({selection}) d
                            WHERE d.kind='d') IS NOT DISTINCT FROM $4::text::jsonb AS matches"
