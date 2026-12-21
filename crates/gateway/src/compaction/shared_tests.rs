@@ -237,6 +237,7 @@ async fn imported_tail(f: &Fixture, separate: bool, heavy: usize) -> Arc<Compact
         source: checkpoint,
     }];
     let db = f.store.database_connection();
+    let mut inherited = Vec::new();
     for index in 0..4 + heavy {
         let thread = if separate {
             format!("child-{index}")
@@ -292,6 +293,27 @@ async fn imported_tail(f: &Fixture, separate: bool, heavy: usize) -> Arc<Compact
             .entries
             .remove(0)
             .reference;
+        let mut message = crate::compaction::history::event_message(event)
+            .unwrap()
+            .unwrap();
+        message.provenance = Some(pioneer_provider::MessageProvenance {
+            workspace_id: "ws".into(),
+            thread_id: thread.clone(),
+            context_thread: None,
+            logical_turn_id: Some(turn.clone()),
+            unit_id: turn,
+            sources: vec![pioneer_provider::MessageSourceRef {
+                scope: source.scope.clone(),
+                id: source.id.clone(),
+                version: source.version.clone(),
+            }],
+            source_aliases: vec![],
+            ambiguous_input_aliases: vec![],
+            inherited: true,
+            complete: true,
+            protected_input: false,
+        });
+        inherited.push(message);
         manifest.push(ManifestEntry {
             ordinal: index as u64 + 1,
             unit: index as u64 + 1,
@@ -307,9 +329,22 @@ async fn imported_tail(f: &Fixture, separate: bool, heavy: usize) -> Arc<Compact
         .iter()
         .map(|entry| entry.source.clone())
         .collect();
+    // Lineage alone doesn't grant access to child results. Bind the exact
+    // inherited events to the recipient before preparing its runner.
+    let allowed = snapshot.source_epochs.keys().cloned().collect();
+    let basis = crate::compaction::frozen::capture(&f.store, "ws", "thread", &allowed, &inherited)
+        .await
+        .unwrap();
+    let mut admitted = snapshot.clone();
+    admitted.plan.compact.clear();
+    admitted.plan.coverage.clear();
     let budget = f.runner.summarizer.model_budget();
     f.store
-        .compaction_admit("ws", "thread", &snapshot)
+        .compaction_admit_for_turn("ws", "thread", &admitted, Some("turn"))
+        .await
+        .unwrap();
+    f.store
+        .compaction_bind_source_projection(&snapshot.id, &basis)
         .await
         .unwrap();
     f.store
@@ -320,6 +355,13 @@ async fn imported_tail(f: &Fixture, separate: bool, heavy: usize) -> Arc<Compact
         .compaction_append_manifest(&snapshot.id, &manifest)
         .await
         .unwrap();
+    assert!(
+        f.store
+            .compaction_manifest_sources_current(&snapshot.id)
+            .await
+            .unwrap(),
+        "the recipient must have an accepted basis for every child result"
+    );
     let mut state = RunnerState::new(snapshot.admission.deadline_ms, &budget, 500, None).unwrap();
     state.reduction = Some(Default::default());
     f.store
