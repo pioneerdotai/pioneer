@@ -52,6 +52,7 @@ pub mod methods {
     pub const THREAD_AGENTS_DOC_ARCHIVE: &str = "thread/agents_doc/archive";
     pub const THREAD_AGENTS_DOC_RESOLVE_FOR_THREAD: &str = "thread/agents_doc/resolve_for_thread";
     pub const THREADS_TOOLS_RESULT_READ: &str = "threads/tools/result/read";
+    pub const WORKFLOW_GET: &str = "workflow/get";
     pub const THREAD_GET: &str = "thread/get";
     pub const WORKSPACE_EXECUTION_RECONCILE: &str = "workspace/execution/reconcile";
     pub const WORKSPACE_EXECUTION_OBSERVABILITY: &str = "workspace/execution/observability";
@@ -258,6 +259,7 @@ pub mod methods {
         THREAD_AGENTS_DOC_ARCHIVE,
         THREAD_AGENTS_DOC_RESOLVE_FOR_THREAD,
         THREAD_CALL,
+        WORKFLOW_GET,
         THREAD_GET,
         THREADS_TOOLS_RESULT_READ,
         THREAD_TIMELINE_PAGE,

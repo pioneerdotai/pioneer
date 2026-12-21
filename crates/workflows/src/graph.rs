@@ -398,8 +398,8 @@ pub struct Plan {
     pub pins: crate::bundle::Pins,
     // Flat registry of immutable dependencies, populated only on the root.
     pub children: BTreeMap<String, Plan>,
-    outputs: BTreeMap<String, Value>,
-    connections: Vec<Value>,
+    pub(crate) outputs: BTreeMap<String, Value>,
+    pub(crate) connections: Vec<Value>,
 }
 fn source(id: Option<&str>, path: &Value, via: &str) -> Value {
     json!({"kind":if id.is_some(){"step"}else{"input"},"stepId":id,"path":path,"via":via})

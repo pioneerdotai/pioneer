@@ -156,6 +156,47 @@ impl Revision {
     }
 }
 
+/// Read a pinned revision in a server-authorized scope. No live agent, tool
+/// resolution or invocation is required to inspect a saved document.
+pub async fn workflow_snapshot(
+    store: &CrudStore,
+    scope: &Scope,
+    id: &str,
+    revision: i64,
+) -> Result<pioneer_protocol::WorkflowGetResponse> {
+    let head = load(store, scope, id, "workflow").await?;
+    ensure!((1..=head.version).contains(&revision), "not_found");
+    let row = load(store, scope, &revision_key(id, revision), "revision").await?;
+    let saved = Revision::decode(&row)?;
+    let plan = saved.compile()?;
+    Ok(pioneer_protocol::WorkflowGetResponse {
+        workflow_id: id.to_owned(),
+        head_revision: head.version,
+        revision,
+        definition: serde_json::from_str(&saved.document)?,
+        pinned_revisions: plan
+            .pins
+            .iter()
+            .map(|(id, pin)| (id.clone(), pin.revision))
+            .collect(),
+        tool_effects: plan
+            .executables()
+            .filter_map(|step| match &step.op {
+                Op::Tool(spec) => {
+                    let id = step
+                        .repeat
+                        .as_ref()
+                        .map_or(&step.id, |repeat| &repeat.body_id);
+                    Some((id.clone(), spec.effect.clone()))
+                }
+                _ => None,
+            })
+            .collect(),
+        connections: plan.connections,
+        step_outputs: plan.outputs,
+    })
+}
+
 pub(crate) async fn definition(
     store: &CrudStore,
     scope: &Scope,

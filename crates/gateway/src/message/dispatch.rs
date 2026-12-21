@@ -2011,6 +2011,7 @@ impl MessageProcessor {
                 if matches!(
                     request.method.as_str(),
                     methods::THREAD_OPEN
+                        | methods::WORKFLOW_GET
                         | methods::THREAD_GET
                         | methods::THREAD_CALL
                         | methods::THREADS_TOOLS_RESULT_READ
@@ -2110,6 +2111,48 @@ impl MessageProcessor {
                 return match resolution {
                     ProofResolution::Authorized(proof) => {
                         record_method_decision(entry, proof.decision());
+                        // Timeline visibility and permission to inspect the saved
+                        // workflow in the root capsule are independent grants.
+                        if request.method == methods::WORKFLOW_GET {
+                            let action = ResourceAction::TaskRead;
+                            let gate = service.authorize_action(
+                                context.principal().kind,
+                                context.role_key(),
+                                action,
+                            );
+                            match resolver
+                                .authorize_thread(
+                                    context.principal(),
+                                    &gate,
+                                    action,
+                                    proof.collaboration_root_thread_id(),
+                                    Some(proof.workspace_id()),
+                                )
+                                .await
+                            {
+                                Ok(ProofResolution::Authorized(root)) => {
+                                    record_method_decision_for_action(
+                                        entry,
+                                        action,
+                                        root.decision(),
+                                    );
+                                }
+                                Ok(ProofResolution::Denied(decision)) => {
+                                    record_method_decision_for_action(entry, action, &decision);
+                                    return Err(AuthorizationExternalError::NotFound
+                                        .response(request.id.clone()));
+                                }
+                                Err(_) => {
+                                    record_authorization_unavailable(
+                                        action.safe_name(),
+                                        entry.resolver.safe_name(),
+                                        entry.audit.safe_name(),
+                                    );
+                                    return Err(AuthorizationExternalError::Unavailable
+                                        .response(request.id.clone()));
+                                }
+                            }
+                        }
                         Ok(RequestAdmission::Thread(proof))
                     }
                     ProofResolution::Denied(decision)
@@ -4935,6 +4978,13 @@ impl MessageProcessor {
                             connection_id,
                             JsonRpcErrorResponse::new(Some(request.id), INVALID_PARAMS_CODE, "invalid call parameters"),
                         ).await,
+                    }
+                }
+                methods::WORKFLOW_GET => {
+                    let proof = admission.thread().expect("central admission supplies thread proof");
+                    match serde_json::from_value::<pioneer_protocol::WorkflowGetParams>(request.params.unwrap_or_else(empty_object_value)) {
+                        Ok(params) => self.workflow_get(&context, proof, request.id, params).await,
+                        Err(_) => self.send_error(connection_id, JsonRpcErrorResponse::new(Some(request.id), INVALID_PARAMS_CODE, "invalid workflow/get params")).await,
                     }
                 }
                 methods::THREAD_GET => {

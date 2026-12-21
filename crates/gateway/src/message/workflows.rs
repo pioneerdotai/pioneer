@@ -343,3 +343,60 @@ impl MessageProcessor {
         Ok(())
     }
 }
+
+impl MessageProcessor {
+    pub(super) async fn workflow_get(
+        &self,
+        context: &super::RequestContext,
+        proof: &crate::authorization::AuthorizedThread,
+        request_id: pioneer_protocol::RequestId,
+        params: pioneer_protocol::WorkflowGetParams,
+    ) {
+        use crate::authorization::AuthorizationExternalError;
+        let connection = context.connection_id();
+        // Only the authenticated author's scope is addressable, even when
+        // someone else can see the same card in a shared thread.
+        let scope = WorkflowScope {
+            workspace: proof.workspace_id().to_owned(),
+            root: proof.collaboration_root_thread_id().to_owned(),
+            owner: context.principal().principal_id.to_string(),
+        };
+        if params.thread_id != proof.thread_id() || params.workspace_id != scope.workspace {
+            self.send_error(
+                connection,
+                AuthorizationExternalError::NotFound.response(request_id),
+            )
+            .await;
+            return;
+        }
+        let Ok(snapshot) = pioneer_workflows::workflow_snapshot(
+            &self.crud_store,
+            &scope,
+            &params.workflow_id,
+            params.revision,
+        )
+        .await
+        else {
+            self.send_error(
+                connection,
+                AuthorizationExternalError::NotFound.response(request_id),
+            )
+            .await;
+            return;
+        };
+        match super::JsonRpcResponse::from_result(request_id.clone(), &snapshot) {
+            Ok(response) => {
+                if let Err(error) = self.send_json(connection, &response).await {
+                    tracing::warn!(%error, "failed to send workflow snapshot");
+                }
+            }
+            Err(_) => {
+                self.send_error(
+                    connection,
+                    AuthorizationExternalError::Unavailable.response(request_id),
+                )
+                .await
+            }
+        }
+    }
+}

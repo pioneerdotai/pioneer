@@ -1,3 +1,5 @@
+mod workflow;
+pub use workflow::{WorkflowGetParams, WorkflowGetResponse};
 mod thread_search;
 pub use thread_search::{
     ThreadsSearchFragment, ThreadsSearchPageFragment, ThreadsSearchParams, ThreadsSearchResponse,

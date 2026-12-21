@@ -26,6 +26,7 @@ mod issue;
 mod script;
 pub use issue::Issue;
 pub use service::WorkflowService;
+pub use service::workflow_snapshot;
 mod service;
 pub mod task;
 mod tools;

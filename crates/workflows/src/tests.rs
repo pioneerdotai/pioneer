@@ -1110,6 +1110,29 @@ async fn edit_one_mapping_across_clients_without_losing_an_old_revision() {
     edit["requestId"] = json!("edit");
     let saved = user.command("workflow_update", &edit).await.unwrap();
     assert_eq!(saved["revision"], 2);
+    let mut scope = user
+        .host
+        .authorize(&user.origin, "workflow_get")
+        .await
+        .unwrap();
+    let workflow_id = head["workflowId"].as_str().unwrap();
+    let snapshot = workflow_snapshot(&store, &scope, workflow_id, 1)
+        .await
+        .unwrap();
+    assert_eq!((snapshot.revision, snapshot.head_revision), (1, 2));
+    assert_eq!(snapshot.definition, original["definition"]);
+    assert_eq!(json!(snapshot.connections), original["connections"]);
+    assert!(
+        workflow_snapshot(&store, &scope, workflow_id, 3)
+            .await
+            .is_err()
+    );
+    scope.owner = "other".into();
+    assert!(
+        workflow_snapshot(&store, &scope, workflow_id, 1)
+            .await
+            .is_err()
+    );
     assert_eq!(user.command("workflow_update", &edit).await.unwrap(), saved);
     edit["requestId"] = json!("stale");
     assert_eq!(
