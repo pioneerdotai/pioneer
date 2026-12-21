@@ -12811,19 +12811,11 @@ impl MessageProcessor {
                 .map_err(|_| anyhow::anyhow!("workspace compaction settings unavailable"))?
                 .get(workspace_id)
                 .and_then(|workspace| workspace.cli_overrides.get(runtime_id).cloned());
-            let budget = crate::compaction::native_budget::cli(self, workspace_id, &current).await?;
-            let fraction = 2_u64.saturating_pow(attempt.saturating_add(1));
-            let desired = budget
-                .context
-                .checked_div(fraction)
-                .unwrap_or(0)
-                .min(budget.input_limit.unwrap_or(u64::MAX))
-                .min(max_input_tokens.unwrap_or(u64::MAX))
-                .min((crate::cli_runtime::context::MAX_CLI_TURN_INPUT_FRAME_BYTES / 8) as u64)
-                .max(1);
-            let fixed_input_tokens = budget.context.saturating_sub(desired);
-            let codex_history_budget = codex_history_budget
-                .map(|budget| budget.with_token_target(desired, fraction));
+            let transfer_budget = crate::cli_runtime::context::CliTransferHistoryBudget {
+                max_input_tokens,
+                attempt,
+                codex: codex_history_budget,
+            };
             let transfer_store = ordinary_history_store(self.crud_store.as_ref());
             let owner = std::sync::Arc::new(self.clone());
             let hub = std::sync::Arc::new(pioneer_runtime_events::ExecutionEventHub::new());
@@ -12855,8 +12847,8 @@ impl MessageProcessor {
                     crate::compaction::ContextWorkPriority::Foreground,
                     Some(deadline_ms),
                     None,
-                    fixed_input_tokens,
-                    codex_history_budget,
+                    0,
+                    Some(transfer_budget),
                     std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     Some(accepted),
                     cli_cwd,

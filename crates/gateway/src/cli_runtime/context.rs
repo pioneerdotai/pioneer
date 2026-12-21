@@ -41,11 +41,37 @@ pub(crate) fn codex_input_text_chars(input: &[CLIRuntimeTurnInputItem]) -> usize
     })
 }
 
+pub(crate) struct CliTransferHistoryBudget {
+    pub max_input_tokens: Option<u64>,
+    pub attempt: u32,
+    pub codex: Option<CodexTransferHistoryBudget>,
+}
+
+impl CliTransferHistoryBudget {
+    pub(crate) fn fixed_input_tokens(
+        &self,
+        budget: &pioneer_compaction::ModelBudget,
+        history_tokens: u64,
+        output_reserve: u64,
+    ) -> u64 {
+        // The planner charges fixed tokens against usable input, not the full
+        // context window. A runtime can cap input far below context.
+        let capacity = crate::compaction::estimated_input_capacity(budget, output_reserve, false);
+        let fraction = 2_u64.saturating_pow(self.attempt.saturating_add(1));
+        let ceiling = capacity
+            .min(self.max_input_tokens.unwrap_or(u64::MAX))
+            .min((MAX_CLI_TURN_INPUT_FRAME_BYTES / 8) as u64);
+        let mut target = ceiling / fraction;
+        if let Some(codex) = &self.codex {
+            target = target.min(codex.history_token_target(history_tokens, fraction));
+        }
+        capacity.saturating_sub(target.max(1))
+    }
+}
+
 pub(crate) struct CodexTransferHistoryBudget {
     history_chars: usize,
     available_chars: usize,
-    token_ceiling: u64,
-    fraction: u64,
 }
 
 impl CodexTransferHistoryBudget {
@@ -61,51 +87,17 @@ impl CodexTransferHistoryBudget {
         Some(Self {
             history_chars: full_chars.saturating_sub(current_chars).max(1),
             available_chars: MAX_CODEX_INPUT_TEXT_CHARS.saturating_sub(current_chars),
-            token_ceiling: u64::MAX,
-            fraction: 1,
         })
     }
 
-    pub(crate) fn with_token_target(mut self, ceiling: u64, fraction: u64) -> Self {
-        self.token_ceiling = ceiling;
-        self.fraction = fraction.max(1);
-        self
-    }
-
-    fn history_token_target(&self, history_tokens: u64) -> u64 {
+    fn history_token_target(&self, history_tokens: u64, fraction: u64) -> u64 {
         // A planning hint based on the measured request, not a characters/token
         // conversion or admission proof. Summaries can have another density;
         // the caller MUST rebuild and validate the actual input after the runner.
         (history_tokens as u128 * self.available_chars as u128
             / self.history_chars as u128
-            / u128::from(self.fraction))
-        .min(u128::from(self.token_ceiling))
+            / u128::from(fraction))
         .max(1) as u64
-    }
-
-    pub(crate) fn fixed_input_tokens(
-        &self,
-        budget: &pioneer_compaction::ModelBudget,
-        history_tokens: u64,
-        output_reserve: u64,
-    ) -> u64 {
-        // Use the shared runner's existing measurement. No extra tokenization
-        // or history reconstruction is needed to choose the transfer target.
-        let desired = self.history_token_target(history_tokens);
-        Self::input_capacity(budget, output_reserve).saturating_sub(desired)
-    }
-
-    pub(crate) fn available_input_tokens(
-        &self,
-        budget: &pioneer_compaction::ModelBudget,
-        output_reserve: u64,
-        fixed_input_tokens: u64,
-    ) -> u64 {
-        Self::input_capacity(budget, output_reserve).saturating_sub(fixed_input_tokens)
-    }
-
-    fn input_capacity(budget: &pioneer_compaction::ModelBudget, output_reserve: u64) -> u64 {
-        crate::compaction::estimated_input_capacity(budget, output_reserve, false)
     }
 }
 
@@ -1499,24 +1491,44 @@ mod tests {
         let tight =
             super::CodexTransferHistoryBudget::from_prepared_input(&tight_full, &near_limit)
                 .unwrap();
-        assert!(tight.history_token_target(10_000) < small.history_token_target(10_000));
-        let retry = super::CodexTransferHistoryBudget::from_prepared_input(&full, &current)
-            .unwrap()
-            .with_token_target(u64::MAX, 4);
-        assert!(retry.history_token_target(10_000) < small.history_token_target(10_000));
-        let desired = tight.history_token_target(10_000);
+        let desired = tight.history_token_target(10_000, 2);
+        assert!(desired < small.history_token_target(10_000, 2));
+        assert!(small.history_token_target(10_000, 4) < small.history_token_target(10_000, 2));
+        let transfer = super::CliTransferHistoryBudget {
+            max_input_tokens: None,
+            attempt: 0,
+            codex: Some(tight),
+        };
         for input_limit in [None, Some(900_000)] {
             let model = pioneer_compaction::ModelBudget::new(Some(1_000_000), input_limit, None);
             let reserve = model.output_reserve(None).unwrap();
-            let fixed = tight.fixed_input_tokens(&model, 10_000, reserve);
+            let fixed = transfer.fixed_input_tokens(&model, 10_000, reserve);
             assert!(model.fits(fixed + desired, reserve, false));
             assert!(!model.fits(fixed + 10_000, reserve, false));
             assert_eq!(
-                tight.available_input_tokens(&model, reserve, fixed),
+                crate::compaction::estimated_input_capacity(&model, reserve, false) - fixed,
                 desired
             );
         }
         assert_eq!(small.available_chars, super::MAX_CODEX_INPUT_TEXT_CHARS - 7);
+    }
+
+    #[test]
+    fn cli_transfer_retries_shrink_history_within_the_runtime_input_limit() {
+        let model = pioneer_compaction::ModelBudget::new(Some(400_000), Some(50_000), None);
+        let reserve = model.output_reserve(None).unwrap();
+        let capacity = crate::compaction::estimated_input_capacity(&model, reserve, false);
+        for attempt in 0..3 {
+            let transfer = super::CliTransferHistoryBudget {
+                max_input_tokens: Some(50_000),
+                attempt,
+                codex: None,
+            };
+            let fixed = transfer.fixed_input_tokens(&model, 120_000, reserve);
+            let target = capacity >> (attempt + 1);
+            assert!(model.fits(fixed + target, reserve, false));
+            assert!(!model.fits(fixed + target + 1, reserve, false));
+        }
     }
 
     #[test]

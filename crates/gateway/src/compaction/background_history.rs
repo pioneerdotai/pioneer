@@ -189,7 +189,7 @@ pub(crate) async fn prepare_completed_history_owned(
     original_deadline: Option<u64>,
     target_output_cap: Option<u32>,
     fixed_input_tokens: u64,
-    codex_history_budget: Option<crate::cli_runtime::context::CodexTransferHistoryBudget>,
+    transfer_budget: Option<crate::cli_runtime::context::CliTransferHistoryBudget>,
     suspending: Arc<std::sync::atomic::AtomicBool>,
     accepted_projection: Option<super::frozen::PreparedHistory>,
     cli_cwd: Option<&str>,
@@ -542,8 +542,8 @@ pub(crate) async fn prepare_completed_history_owned(
             if let Some(runtime) = cli {
                 apply_cli_budget(&mut full, workspace, cwd.as_deref(), runtime, &budget)?;
             }
-            let fixed_input_tokens = if current.transport == Transport::Codex {
-                codex_history_budget
+            let fixed_input_tokens =
+                transfer_budget
                     .as_ref()
                     .map_or(fixed_input_tokens, |transfer| {
                         transfer.fixed_input_tokens(
@@ -551,10 +551,7 @@ pub(crate) async fn prepare_completed_history_owned(
                             full.estimated_input_tokens,
                             full.output_reserve,
                         )
-                    })
-            } else {
-                fixed_input_tokens
-            };
+                    });
             diagnostic.estimated_input_tokens = Some(
                 full.estimated_input_tokens
                     .saturating_add(fixed_input_tokens),
@@ -659,13 +656,6 @@ pub(crate) async fn prepare_completed_history_owned(
             // fixed framing. Raw context room omits padding and input-only limits.
             let available =
                 estimated_input_capacity(&budget, full.output_reserve, false).saturating_sub(fixed);
-            let available = if current.transport == Transport::Codex {
-                codex_history_budget.as_ref().map_or(available, |transfer| {
-                    transfer.available_input_tokens(&budget, full.output_reserve, fixed)
-                })
-            } else {
-                available
-            };
             let goal = summarizer
                 .model_budget()
                 .summarizer_cap(u64::MAX)?
