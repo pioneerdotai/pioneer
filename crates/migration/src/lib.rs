@@ -25,6 +25,7 @@ mod m20261215_000020_image_turns;
 mod m20261215_000021_workflows;
 mod m20261219_000022_compaction_input_priority;
 mod m20261220_000023_history_resume;
+mod m20261220_000024_pioneer_root_compaction;
 
 pub struct Migrator;
 
@@ -57,6 +58,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261215_000021_workflows::Migration),
             Box::new(m20261219_000022_compaction_input_priority::Migration),
             Box::new(m20261220_000023_history_resume::Migration),
+            Box::new(m20261220_000024_pioneer_root_compaction::Migration),
         ]
     }
 }

@@ -699,3 +699,29 @@ async fn new_input_retires_discovery_without_stopping_the_execution() -> Result<
     })
     .await
 }
+
+#[tokio::test]
+async fn pioneer_root_checks_upgrade_and_rollback_preserve_input_priority() -> Result<()> {
+    with_empty_database(async |database| {
+        let db = database.connection();
+        let preceding = Migrator::migrations()
+            .iter()
+            .position(|m| m.name() == "m20261220_000024_pioneer_root_compaction")
+            .context("Pioneer root compaction migration")?;
+        let definitions = "SELECT string_agg(pg_get_functiondef(oid), chr(10) ORDER BY proname) AS value
+            FROM pg_proc WHERE pronamespace = current_schema()::regnamespace
+            AND proname IN ('compaction_root_human_input', 'compaction_root_answer_completed', 'compaction_root_task_delivered')";
+        Migrator::up(db, Some(u32::try_from(preceding)?)).await?;
+        let before = scalar::<String>(db, definitions, []).await?;
+        assert!(!before.contains("'pioneer'"));
+        Migrator::up(db, Some(1)).await?;
+        let after = scalar::<String>(db, definitions, []).await?;
+        assert_eq!(after.matches("'pioneer'").count(), 4);
+        assert_eq!(after.replace(", 'pioneer'", ""), before);
+        Migrator::down(db, Some(1)).await?;
+        assert_eq!(scalar::<String>(db, definitions, []).await?, before);
+        Migrator::up(db, None).await?;
+        assert_eq!(scalar::<String>(db, definitions, []).await?, after);
+        Ok(())
+    }).await
+}

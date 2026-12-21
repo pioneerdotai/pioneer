@@ -4,7 +4,7 @@ use pioneer_agent::compaction::controller::{NativeContext, NativeContextControll
 use pioneer_entity::compaction_history_check as check;
 use sea_orm::{ConnectionTrait, EntityTrait};
 
-async fn enable_worker(harness: &Phase13CompactionHarness) {
+pub(super) async fn enable_worker(harness: &Phase13CompactionHarness) {
     crate::compaction::load_test_catalog();
     harness
         .processor
@@ -15,6 +15,33 @@ async fn enable_worker(harness: &Phase13CompactionHarness) {
             )),
         )))
         .await;
+}
+
+pub(super) async fn personal_root(harness: &Phase13CompactionHarness) -> pioneer_protocol::Thread {
+    ensure_test_superuser_execution_authority(&harness.crud_store).await;
+    harness
+        .crud_store
+        .ensure_pioneer_threads(
+            std::slice::from_ref(&harness.workspace_id),
+            &authenticated_test_superuser().principal_id,
+            None,
+            ("test-model", "openai"),
+        )
+        .await
+        .unwrap();
+    let thread = harness
+        .crud_store
+        .list_threads_for_workspace(&harness.workspace_id, 20)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.origin_kind == ThreadOriginKind::Pioneer)
+        .unwrap();
+    assert_eq!(
+        thread.visibility,
+        Some(pioneer_protocol::ThreadVisibility::Private)
+    );
+    thread
 }
 
 pub(super) async fn human_input(
@@ -28,6 +55,7 @@ pub(super) async fn human_input(
     let mut record = phase_13_test_thread(&harness.workspace_id, thread, at);
     if let Some(existing) = harness.crud_store.get_thread_model(thread).await.unwrap() {
         record.origin_kind = existing.origin_kind;
+        record.visibility = existing.visibility;
     }
     harness
         .crud_store
@@ -106,7 +134,7 @@ pub(super) async fn answer(
         .unwrap();
 }
 
-async fn drain_worker(processor: &MessageProcessor) {
+pub(super) async fn drain_worker(processor: &MessageProcessor) {
     processor.poll_completed_history_checks().await.unwrap();
     settle_worker(processor).await;
 }
@@ -158,6 +186,42 @@ async fn settle_worker(processor: &MessageProcessor) {
             .unwrap()
     );
     processor.poll_completed_history_checks().await.unwrap();
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn personal_root_new_input_retires_the_old_check_without_stopping_the_new_turn() {
+    let provider = Arc::new(CaptureSummaryProvider::new("must not run"));
+    let harness =
+        setup_phase_13_compaction_harness(phase_13_provider_registry(provider.clone())).await;
+    let root = personal_root(&harness).await;
+    let at = phase_13_now_secs();
+    human_input(&harness, &root.id, "old-question", at, "first").await;
+    answer(&harness, &root.id, "old-question", at, "first answer").await;
+    human_input(&harness, &root.id, "new-question", at + 1, "next").await;
+    let old = check::Entity::find_by_id("old-question")
+        .one(&harness.crud_store.database_connection())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.outcome.as_deref(), Some("cancelled"));
+    assert!(
+        harness
+            .crud_store
+            .compaction_pending_history_checks()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    answer(&harness, &root.id, "new-question", at + 1, "short answer").await;
+    let due = harness
+        .crud_store
+        .compaction_pending_history_checks()
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].turn_id, "new-question");
+    assert_eq!(due[0].thread_id, root.id);
+    assert_eq!(provider.call_count(), 0);
 }
 
 #[pioneer_postgres_test::postgres_test]
@@ -334,6 +398,15 @@ async fn background_deadline_before_first_candidate_resumes_without_another_turn
 
 #[pioneer_postgres_test::postgres_test]
 async fn published_human_answer_prepares_root_once_and_next_cli_and_native_reuse_checkpoint() {
+    published_root_reuse(false).await;
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn private_pioneer_answer_prepares_one_checkpoint_for_cli_and_native() {
+    published_root_reuse(true).await;
+}
+
+async fn published_root_reuse(personal: bool) {
     let summary = [
         "Goal and constraints",
         "Decisions and rationale",
@@ -348,15 +421,14 @@ async fn published_human_answer_prepares_root_once_and_next_cli_and_native_reuse
     let harness =
         setup_phase_13_compaction_harness(phase_13_provider_registry(provider.clone())).await;
     enable_worker(&harness).await;
+    let root_id = if personal {
+        personal_root(&harness).await.id
+    } else {
+        "warm-root".to_string()
+    };
+    let root = root_id.as_str();
     let at = phase_13_now_secs();
-    human_input(
-        &harness,
-        "warm-root",
-        "warm-root-answer",
-        at,
-        "root question",
-    )
-    .await;
+    human_input(&harness, root, "warm-root-answer", at, "root question").await;
     assert!(
         harness
             .crud_store
@@ -368,7 +440,7 @@ async fn published_human_answer_prepares_root_once_and_next_cli_and_native_reuse
     );
     answer(
         &harness,
-        "warm-root",
+        root,
         "warm-root-answer",
         at,
         // Exceed the 128k model window with UTF-16 estimation as well as the
@@ -382,14 +454,14 @@ async fn published_human_answer_prepares_root_once_and_next_cli_and_native_reuse
         .await
         .unwrap();
     assert_eq!(due.len(), 1);
-    assert_eq!(due[0].thread_id, "warm-root");
+    assert_eq!(due[0].thread_id, root);
     assert_eq!(due[0].turn_id, "warm-root-answer");
     drain_worker(&harness.processor).await;
     let checkpoint = harness
         .crud_store
         .compaction_head(&crate::compaction::native_owner(
             &harness.workspace_id,
-            "warm-root",
+            root,
         ))
         .await
         .unwrap()
@@ -408,7 +480,7 @@ async fn published_human_answer_prepares_root_once_and_next_cli_and_native_reuse
 
     human_input(
         &harness,
-        "warm-root",
+        root,
         "warm-root-next",
         at + 1,
         "uncovered-next-input",
@@ -417,7 +489,7 @@ async fn published_human_answer_prepares_root_once_and_next_cli_and_native_reuse
     assert!(
         harness
             .crud_store
-            .compaction_root_history_activity(&harness.workspace_id, "warm-root", "warm-root-next")
+            .compaction_root_history_activity(&harness.workspace_id, root, "warm-root-next")
             .await
             .unwrap()
             .is_some(),
@@ -428,7 +500,11 @@ async fn published_human_answer_prepares_root_once_and_next_cli_and_native_reuse
     harness
         .crud_store
         .database_connection()
-        .execute_unprepared("DELETE FROM compaction_root_activity WHERE thread_id='warm-root'")
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "DELETE FROM compaction_root_activity WHERE thread_id=$1",
+            [root.into()],
+        ))
         .await
         .unwrap();
     let deadline = u64::try_from(chrono::Utc::now().timestamp_millis())
@@ -436,12 +512,7 @@ async fn published_human_answer_prepares_root_once_and_next_cli_and_native_reuse
         .saturating_add(pioneer_compaction::OPERATION_MILLIS);
     let cli = harness
         .processor
-        .capture_cli_transfer_projection(
-            &harness.workspace_id,
-            "warm-root",
-            "warm-root-next",
-            deadline,
-        )
+        .capture_cli_transfer_projection(&harness.workspace_id, root, "warm-root-next", deadline)
         .await
         .unwrap();
     assert!(
@@ -464,7 +535,7 @@ async fn published_human_answer_prepares_root_once_and_next_cli_and_native_reuse
         overflow_recovery: false,
         recovery_deadline_ms: None,
         workspace_id: harness.workspace_id.clone(),
-        thread_id: "warm-root".into(),
+        thread_id: root.into(),
         turn_id: "warm-root-next".into(),
         conversation_thread_id: None,
         provider_instance: "openai".into(),
@@ -522,7 +593,7 @@ async fn published_human_answer_prepares_root_once_and_next_cli_and_native_reuse
     assert_eq!(
         harness
             .crud_store
-            .compaction_root_history_activity(&harness.workspace_id, "warm-root", "warm-root-next")
+            .compaction_root_history_activity(&harness.workspace_id, root, "warm-root-next")
             .await
             .unwrap(),
         None,
@@ -530,7 +601,7 @@ async fn published_human_answer_prepares_root_once_and_next_cli_and_native_reuse
     );
     answer(
         &harness,
-        "warm-root",
+        root,
         "warm-root-next",
         at + 2,
         "new published answer",
@@ -539,7 +610,7 @@ async fn published_human_answer_prepares_root_once_and_next_cli_and_native_reuse
     assert_eq!(
         harness
             .crud_store
-            .compaction_root_history_activity(&harness.workspace_id, "warm-root", "warm-root-next")
+            .compaction_root_history_activity(&harness.workspace_id, root, "warm-root-next")
             .await
             .unwrap(),
         Some((at + 2) * 1000)
@@ -1239,11 +1310,16 @@ async fn accepted_deliveries_with_late_parent_work() {
 fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered() {
     run_large_history_message_test(
         "hidden-composer-root-warmup",
-        hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl(),
+        hidden_composer_delivery(false),
     );
 }
 
-async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl() {
+#[test]
+fn private_pioneer_root_waits_for_composer_and_skips_a_fitting_history() {
+    run_large_history_message_test("private-pioneer-composer", hidden_composer_delivery(true));
+}
+
+async fn hidden_composer_delivery(personal: bool) {
     let provider = Arc::new(CaptureSummaryProvider::new(
         r#"<task_result>{"summary":"composer and ordinary work","data":{"answer":"ready"}}</task_result>"#,
     ));
@@ -1276,6 +1352,16 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
     };
     enable_worker(&harness).await;
     harness.processor.bind_task_bridge().await;
+    let seed = if personal {
+        Some(personal_root(&harness).await)
+    } else {
+        None
+    };
+    let root_id = seed
+        .as_ref()
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| "composer-warm-root".to_owned());
+    let root = root_id.as_str();
     let started = harness
         .processor
         .thread_manager
@@ -1283,32 +1369,39 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
             connection,
             harness.workspace_id.clone(),
             ThreadStartParams {
-                thread_id: "composer-warm-root".into(),
+                thread_id: root.into(),
                 workspace_id: harness.workspace_id.clone(),
                 name: None,
                 model: Some("test-model".into()),
                 model_provider: Some("openai".into()),
                 sandbox: Some(SandboxMode::FullAccess),
                 mode: Some(ThreadMode::Agent),
-                origin_kind: Some(ThreadOriginKind::Collaborative),
+                origin_kind: (!personal).then_some(ThreadOriginKind::Collaborative),
                 sidebar_visibility: Some(ThreadSidebarVisibility::Visible),
                 visibility: None,
                 agent_nickname: None,
                 agent_role: None,
             },
-            None,
+            seed,
             None,
         )
         .await
         .unwrap();
-    harness
-        .crud_store
-        .upsert_thread_model(
-            &started.response.thread,
-            pioneer_protocol::PersistedActorRef::System,
-        )
-        .await
-        .unwrap();
+    if personal {
+        assert_eq!(
+            started.response.thread.origin_kind,
+            ThreadOriginKind::Pioneer
+        );
+    } else {
+        harness
+            .crud_store
+            .upsert_thread_model(
+                &started.response.thread,
+                pioneer_protocol::PersistedActorRef::System,
+            )
+            .await
+            .unwrap();
+    }
     // The double blocks the actual Composer provider call, after its real
     // hidden task, frozen history and execution authority have been admitted.
     provider.pause_first.store(true, Ordering::SeqCst);
@@ -1319,7 +1412,7 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
             connection,
             &json!({
                 "jsonrpc":"2.0","id":request,"method":"turn/start",
-                "params":{"thread_id":"composer-warm-root","turn_id":"composer-human-question",
+                "params":{"thread_id":root,"turn_id":"composer-human-question",
                     "input":[{"type":"text","text":"composer-current-question"}],
                     "model":"test-model","model_provider":"openai","mode":"Agent"}
             })
@@ -1354,28 +1447,23 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
         "UPDATE turn_event SET created_at=$1 WHERE turn_id='composer-human-question' AND event_type='turn/started'",
         [input_timestamp.into()],
     )).await.unwrap();
-    db.execute_raw(sea_orm::Statement::from_sql_and_values(sea_orm::DbBackend::Postgres,
-        "UPDATE compaction_root_activity SET last_user_activity_ms=$1 WHERE thread_id='composer-warm-root'",
-        [(original_input * 1000).into()],
-    )).await.unwrap();
+    db.execute_raw(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DbBackend::Postgres,
+        "UPDATE compaction_root_activity SET last_user_activity_ms=$1 WHERE thread_id=$2",
+        [(original_input * 1000).into(), root.into()],
+    ))
+    .await
+    .unwrap();
     let activity = harness
         .crud_store
-        .compaction_root_history_activity(
-            &harness.workspace_id,
-            "composer-warm-root",
-            "composer-human-question",
-        )
+        .compaction_root_history_activity(&harness.workspace_id, root, "composer-human-question")
         .await
         .unwrap()
         .unwrap();
     assert_eq!(activity, original_input * 1000);
     let tasks = harness
         .crud_store
-        .list_tasks_created_by_turn(
-            &harness.workspace_id,
-            "composer-warm-root",
-            "composer-human-question",
-        )
+        .list_tasks_created_by_turn(&harness.workspace_id, root, "composer-human-question")
         .await
         .unwrap();
     let composer = tasks
@@ -1395,7 +1483,19 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
         .unwrap();
     let run_id = state.runs.last().unwrap().id.clone();
     let lineage = wait_for_child_lineage_for_run(harness.crud_store.clone(), &run_id).await;
-    assert_ne!(lineage.child_thread_id, "composer-warm-root");
+    assert_ne!(lineage.child_thread_id, root);
+    let child_has_activity: bool = db
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT EXISTS(SELECT 1 FROM compaction_root_activity WHERE thread_id=$1) AS active",
+            [lineage.child_thread_id.clone().into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "active")
+        .unwrap();
+    assert!(!child_has_activity);
     assert!(
         harness
             .crud_store
@@ -1410,10 +1510,10 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
     // actual foreground Composer or extend the eight-hour window.
     let (ordinary, candidate) = reviewed_task_in(
         &harness,
-        "composer-warm-root",
+        root,
         "composer-human-question",
         "ordinary-during-composer",
-        Some("composer-warm-root"),
+        Some(root),
     )
     .await;
     accept_candidate(
@@ -1456,7 +1556,7 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
             .crud_store
             .compaction_root_history_activity(
                 &harness.workspace_id,
-                "composer-warm-root",
+                root,
                 "composer-human-question"
             )
             .await
@@ -1478,17 +1578,19 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
     );
     // Now represent an old conversation whose question preceded the policy:
     // ordinary publication must not reconstruct activity or create work.
-    db.execute_unprepared(
-        "DELETE FROM compaction_root_activity WHERE thread_id='composer-warm-root'",
-    )
+    db.execute_raw(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DbBackend::Postgres,
+        "DELETE FROM compaction_root_activity WHERE thread_id=$1",
+        [root.into()],
+    ))
     .await
     .unwrap();
     let (cold_report, cold_candidate) = reviewed_task_in(
         &harness,
-        "composer-warm-root",
+        root,
         "composer-human-question",
         "cold-monitor-result",
-        Some("composer-warm-root"),
+        Some(root),
     )
     .await;
     accept_candidate(
@@ -1511,7 +1613,7 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
             .crud_store
             .compaction_root_history_activity(
                 &harness.workspace_id,
-                "composer-warm-root",
+                root,
                 "composer-human-question"
             )
             .await
@@ -1534,7 +1636,7 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
         .capture_current_context_basis_prepared(
             &harness.crud_store,
             &harness.workspace_id,
-            "composer-warm-root",
+            root,
             "composer-human-question",
             None,
         )
@@ -1562,7 +1664,7 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
             .crud_store
             .compaction_root_history_activity(
                 &harness.workspace_id,
-                "composer-warm-root",
+                root,
                 "composer-human-question"
             )
             .await
@@ -1585,7 +1687,7 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
             .crud_store
             .compaction_root_history_activity(
                 &harness.workspace_id,
-                "composer-warm-root",
+                root,
                 "composer-human-question"
             )
             .await
@@ -1600,11 +1702,7 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
         .unwrap();
     let delivered_activity = harness
         .crud_store
-        .compaction_root_history_activity(
-            &harness.workspace_id,
-            "composer-warm-root",
-            "composer-human-question",
-        )
+        .compaction_root_history_activity(&harness.workspace_id, root, "composer-human-question")
         .await
         .unwrap()
         .unwrap();
@@ -1657,7 +1755,7 @@ async fn hidden_composer_defers_root_warmup_until_its_answer_is_delivered_impl()
             .crud_store
             .compaction_root_history_activity(
                 &harness.workspace_id,
-                "composer-warm-root",
+                root,
                 "composer-human-question"
             )
             .await

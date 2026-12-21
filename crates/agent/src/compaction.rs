@@ -120,6 +120,9 @@ impl NativeSummarizer {
 }
 #[async_trait]
 impl Summarizer for NativeSummarizer {
+    fn independent(&self) -> Option<&dyn Summarizer> {
+        Some(self)
+    }
     fn model_budget(&self) -> ModelBudget {
         self.budget.clone()
     }

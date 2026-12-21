@@ -1023,6 +1023,25 @@ impl MessageProcessor {
         }
     }
 
+    pub(crate) async fn cached_cli_model_limits(
+        &self,
+        workspace: &str,
+        runtime: &str,
+        model: &str,
+    ) -> Option<(Option<u64>, Option<u64>)> {
+        let catalog = self
+            .cli_runtime_probe_snapshot(workspace, runtime)
+            .await
+            .ok()??
+            .models?;
+        let entry = catalog
+            .result
+            .models
+            .iter()
+            .find(|m| m.id == model && m.active != Some(false))?;
+        Some((entry.max_input_tokens, entry.max_output_tokens))
+    }
+
     pub(super) async fn cli_runtime_probe_snapshot(
         &self,
         workspace_id: &str,

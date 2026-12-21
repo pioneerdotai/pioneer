@@ -719,7 +719,7 @@ async fn prepare_native_projection_with_prepared(
                 workspace,
                 thread,
                 selection,
-                true,
+                None,
                 context
                     .summary_context
                     .as_ref()

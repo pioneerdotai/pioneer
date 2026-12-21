@@ -73,11 +73,20 @@ async fn start_runtime_switch_composer_turn(
 fn composer_runtime_can_switch_cli_native_cli_without_blocking_history() {
     run_standard_stack_message_test(
         "Composer CLI-native-CLI history switch",
-        check_composer_runtime_can_switch_cli_native_cli_without_blocking_history(),
+        check_composer_runtime_switch(false),
     );
 }
 
-async fn check_composer_runtime_can_switch_cli_native_cli_without_blocking_history() {
+#[test]
+fn private_pioneer_cli_delivery_prepares_history_before_switching_to_native() {
+    run_standard_stack_message_test(
+        "Pioneer CLI delivery and native continuation",
+        check_composer_runtime_switch(true),
+    );
+}
+
+async fn check_composer_runtime_switch(personal: bool) {
+    use sea_orm::EntityTrait;
     let (tx, mut rx) = crate::session::test_support::outbound_channel(256);
     let sessions = Arc::new(SessionManager::new());
     let connection = register_authenticated_test_connection(sessions.as_ref(), tx).await;
@@ -95,7 +104,7 @@ async fn check_composer_runtime_can_switch_cli_native_cli_without_blocking_histo
     let processor = Arc::new(with_enabled_test_cli_runtime_catalog(
         MessageProcessor::new(
             threads.clone(),
-            phase_13_provider_registry(provider),
+            phase_13_provider_registry(provider.clone()),
             sessions,
             workspaces,
             store.clone(),
@@ -116,7 +125,22 @@ async fn check_composer_runtime_can_switch_cli_native_cli_without_blocking_histo
     processor.bind_task_bridge().await;
     processor.start_task_event_listener().await;
 
-    let parent = "composer_runtime_switch_parent";
+    let harness = Phase13CompactionHarness {
+        processor: processor.clone(),
+        crud_store: store.clone(),
+        workspace_id: workspace.clone(),
+    };
+    root_conversation_compaction::enable_worker(&harness).await;
+    let seed = if personal {
+        Some(root_conversation_compaction::personal_root(&harness).await)
+    } else {
+        None
+    };
+    let root = seed
+        .as_ref()
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| "composer_runtime_switch_parent".into());
+    let parent = root.as_str();
     let started = threads
         .thread_start_seeded(
             connection,
@@ -129,25 +153,31 @@ async fn check_composer_runtime_can_switch_cli_native_cli_without_blocking_histo
                 model_provider: Some("openai".into()),
                 sandbox: Some(SandboxMode::FullAccess),
                 mode: Some(ThreadMode::Agent),
-                origin_kind: Some(ThreadOriginKind::Collaborative),
+                origin_kind: (!personal).then_some(ThreadOriginKind::Collaborative),
                 sidebar_visibility: Some(ThreadSidebarVisibility::Visible),
                 visibility: None,
                 agent_nickname: None,
                 agent_role: None,
             },
-            None,
+            seed,
             None,
         )
         .await
         .unwrap();
-    store
-        .upsert_thread_model(
-            &started.response.thread,
-            pioneer_protocol::PersistedActorRef::System,
-        )
-        .await
-        .unwrap();
-
+    if personal {
+        assert_eq!(
+            started.response.thread.origin_kind,
+            ThreadOriginKind::Pioneer
+        );
+    } else {
+        store
+            .upsert_thread_model(
+                &started.response.thread,
+                pioneer_protocol::PersistedActorRef::System,
+            )
+            .await
+            .unwrap();
+    }
     cli.set_next_native_turn_id("runtime_switch_cli_first_native")
         .await;
     let (first_task, _, _) = start_runtime_switch_composer_turn(
@@ -184,6 +214,22 @@ async fn check_composer_runtime_can_switch_cli_native_cli_without_blocking_histo
         .await
         .unwrap();
 
+    root_conversation_compaction::drain_worker(&processor).await;
+    let check =
+        pioneer_entity::compaction_history_check::Entity::find_by_id("runtime_switch_cli_first")
+            .one(&store.database_connection())
+            .await
+            .unwrap()
+            .expect("check belongs to the human turn");
+    assert_eq!(check.purpose, "root_conversation");
+    assert_eq!(check.outcome.as_deref(), Some("fits"));
+    assert!(!provider.snapshot_requests().iter().any(|request| {
+        request
+            .messages
+            .first()
+            .is_some_and(|message| message.content == pioneer_compaction::summary::INSTRUCTIONS)
+    }));
+
     let (native_task, _, _) = start_runtime_switch_composer_turn(
         &processor,
         connection,
@@ -199,6 +245,13 @@ async fn check_composer_runtime_can_switch_cli_native_cli_without_blocking_histo
         wait_for_task_status(store.clone(), &native_task, TaskStatus::Completed).await,
         TaskStatus::Completed,
         "the intervening native turn must complete"
+    );
+    assert!(
+        provider.snapshot_requests().iter().any(|request| request
+            .messages
+            .iter()
+            .any(|m| m.content.contains("first CLI runtime completed"))),
+        "the native request retains the delivered CLI answer"
     );
     processor
         .process_due_task_deliveries(super::now_timestamp_secs().saturating_add(60), 10)
