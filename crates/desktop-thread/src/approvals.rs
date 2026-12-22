@@ -258,7 +258,7 @@ impl Render for PendingRequestView {
                 buttons = buttons.child(
                     div()
                         .text_xs()
-                        .text_color(cx.theme().destructive)
+                        .text_color(cx.theme().danger)
                         .child(t!("chat.composer.send_failed").to_string()),
                 );
             }

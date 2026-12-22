@@ -1,5 +1,5 @@
 //! Format only patterns whose meaning is unambiguous. Keep other cron expressions intact.
-use super::{details::duration, *};
+use super::details::duration;
 use pioneer_client::workflows::{WorkflowOverlapPolicy as Policy, WorkflowTimer};
 
 pub(super) fn describe(timer: &WorkflowTimer) -> (String, Option<String>, Option<String>) {

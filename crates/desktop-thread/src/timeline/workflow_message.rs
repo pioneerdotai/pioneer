@@ -8,8 +8,6 @@ use crate::{
     screen::TimelineView,
 };
 use gpui_kit::component::{
-    StyledExt,
-    button::*,
     h_flex,
     menu::{ContextMenuExt, PopupMenuItem},
     separator::Separator,
