@@ -186,6 +186,18 @@ where
     TTransport: ComposerTurnPrepareTransport,
     TFileSystem: ClientFileSystem + ?Sized,
 {
+    prepare_composer_payload(transport, file_system, request, true)
+}
+
+pub(super) fn prepare_composer_payload<
+    TTransport: ComposerTurnPrepareTransport,
+    TFileSystem: ClientFileSystem + ?Sized,
+>(
+    transport: &TTransport,
+    file_system: &TFileSystem,
+    request: PrepareComposerTurnRequest,
+    for_turn: bool,
+) -> Result<PreparedComposerTurn> {
     if request.workspace_id.trim().is_empty() {
         return Err(anyhow!(
             "workspace_id is required before uploading attachments"
@@ -197,10 +209,11 @@ where
         !request.attachments.is_empty(),
     )
     .and_then(|params| transport.artifact_capabilities(params).ok());
-    let upload_required = local_attachments_require_artifact_upload(
-        request.endpoint_kind,
-        artifact_capabilities.as_ref(),
-    );
+    let upload_required = !for_turn
+        || local_attachments_require_artifact_upload(
+            request.endpoint_kind,
+            artifact_capabilities.as_ref(),
+        );
     let mut prepared_attachments = Vec::with_capacity(request.attachments.len());
 
     for (index, attachment) in request.attachments.into_iter().enumerate() {
@@ -217,7 +230,7 @@ where
                     ArtifactUploadFileRequest {
                         workspace_id: request.workspace_id.clone(),
                         thread_id: Some(request.thread_id.clone()),
-                        planned_turn_id: Some(request.turn_id.clone()),
+                        planned_turn_id: for_turn.then(|| request.turn_id.clone()),
                         client_attachment_id,
                         path: ClientPath::new(attachment.path.clone()),
                         mime_type: None,

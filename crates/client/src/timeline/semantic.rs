@@ -610,8 +610,9 @@ pub fn remove_pending_request_blocks(state: &mut SemanticTimelineState, request_
             .filter_map(|(block_id, block)| match &block.kind {
                 TimelineBlockKind::PendingRequest {
                     request_id: block_request_id,
+                    status,
                     ..
-                } if block_request_id == request_id => Some(block_id.clone()),
+                } if block_request_id == request_id && status.is_open() => Some(block_id.clone()),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -4981,6 +4982,27 @@ mod tests {
                 .contains_key("unrelated")
         );
         assert!(!remove_pending_request_blocks(&mut state, "request_a"));
+        // A terminal block can arrive before the matching resolved notification.
+        let mut history = pending_block("parent", "answer", "request_a");
+        if let TimelineBlockKind::PendingRequest {
+            status, runtime_id, ..
+        } = &mut history.kind
+        {
+            *status = CLIRuntimePendingRequestStatus::Answered;
+            *runtime_id = pioneer_protocol::constants::runtime_ids::WORKFLOW.into();
+        }
+        let parent = &mut state.thread_mut("parent").top_level;
+        parent.ordered_block_ids.push("answer".into());
+        parent.blocks_by_id.insert("answer".into(), history);
+        assert!(!remove_pending_request_blocks(&mut state, "request_a"));
+        assert!(
+            state
+                .thread("parent")
+                .unwrap()
+                .top_level
+                .blocks_by_id
+                .contains_key("answer")
+        );
     }
 
     #[test]

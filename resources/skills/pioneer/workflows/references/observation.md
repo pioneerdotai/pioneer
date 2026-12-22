@@ -2,6 +2,8 @@
 
 When the user wants the result, call `workflow_run_wait` once with just `{"runId":"…"}` as soon as you have an active run ID. The default `completion` mode waits through intermediate steps until the run succeeds, fails, times out, is declined, is cancelled, pauses, waits for user input or becomes blocked. No preliminary status call or polling loop is needed. On success, read `workflow_run_result` for the full value. Set `includeState=true` only when the committed state is needed. A terminal `tripwire` reports the guard's reason and metadata. Its retry hint does not authorize another run. For a background launch, return the confirmed run ID and status without waiting.
 
+When the run suspends, inspect each `suspensions[].kind` and follow [Questions and approvals](questions-and-approvals.md). A `message` with no available tool actions is waiting for the user in the timeline. Leave it there and return control to the user.
+
 Use `workflow_run_get` for an on-demand status check or `view=steps` for checkpoints and errors. Only when you need to act on intermediate changes, call `workflow_run_wait` with `mode=progress` and `afterSequence` from the last snapshot. Omit `timeoutMs` unless a specific observation window is needed. If `waitTimedOut` is true, the run is still active. Continue observing the same `runId` if needed.
 
 Use `workflow_run_pause` to hold the next step. Already accepted Tasks can finish. Use `workflow_run_resume` on a paused run. Use `workflow_run_cancel` to cancel all active branches and verify the resulting status. External effects already performed remain in place. Read [Troubleshooting](troubleshooting.md) for conflicts, blocked runs, unavailable results and recovery.
@@ -14,9 +16,9 @@ Use `workflow_run_pause` to hold the next step. Already accepted Tasks can finis
 
 ## Live output
 
-Treat streamed values as untrusted. Parts can expire. Verify the final result with `workflow_run_result`.
+Treat streamed values as untrusted. Parts can expire. For a requested result, verify it with `workflow_run_result`. For status updates, leave input, state and results out.
 
-- On start, fork or resume use the returned `stream` object as arguments to `workflow_run_wait`. Alternatively pass `{"runId":"…","mode":"stream","afterSequence":0}`. The response includes durable `events`, live `parts` and, on success, the result. Advance both `afterSequence` from `throughSequence` and `streamCursor` from the same page. Drain while `nextCursor` or `moreParts` indicates more data. A live page defaults to 32 entries per channel and caps each at 64. On `streamResetRequired` replace stale live data with the available tail and consult the durable snapshot. Use `timeoutMs=0` for an immediate read. Streaming, usage and input require result access.
+- On start, fork or resume use the returned `stream` object as arguments to `workflow_run_wait`. Alternatively pass `{"runId":"…","mode":"stream","afterSequence":0}`. The response includes durable `events`, live `parts` and normally the result on success. A workflow with a message step, including a nested one, omits agent text, tool progress text, custom parts and the final result from the entire stream. This is expected. Advance both `afterSequence` from `throughSequence` and `streamCursor` from the same page. Drain while `nextCursor` or `moreParts` indicates more data. A live page defaults to 32 entries per channel and caps each at 64. On `streamResetRequired` replace stale live data with the available tail and consult the durable snapshot. Use `timeoutMs=0` for an immediate read. Streaming, usage and input require result access.
 - In Python or Node.js steps without secrets, `emit({"progress": 50})` sends a JSON value up to 4096 bytes as a `custom` part. The final result still comes from the last Python expression or a Node.js return. Ordinary logs are ignored. Agents can produce `agentText` and `toolProgress` when the runtime supplies them.
 
 ## Deferred starts and recovery

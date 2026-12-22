@@ -26,6 +26,7 @@ const MAX_REPLY_PREVIEW_CHARS: usize = 160;
 
 #[derive(Debug, Clone, Default)]
 pub struct SemanticTimelineRenderModel {
+    pub(crate) pending_positions: HashMap<String, usize>,
     pub projection: ConversationViewState,
     pub rows: Vec<TimelineRow>,
     pub semantic_row_ids: HashMap<String, SemanticTimelineRowId>,
@@ -38,6 +39,7 @@ pub fn render_semantic_timeline_rows(
     projection.items.clear();
     projection.timeline.clear();
 
+    let mut pending_positions = HashMap::new();
     let live_work = live_work_by_turn(semantic_rows);
     let mut inserted_running_rows = std::collections::HashSet::<String>::new();
     let mut rows = Vec::<TimelineRow>::new();
@@ -45,6 +47,9 @@ pub fn render_semantic_timeline_rows(
 
     for (index, row) in semantic_rows.iter().enumerate() {
         let rows_before = rows.len();
+        if let SemanticTimelineRowKind::PendingRequest { block } = &row.kind {
+            pending_positions.insert(block.block_id.clone(), rows_before);
+        }
         push_semantic_row(&mut projection, &mut rows, row);
         for render_row in &rows[rows_before..] {
             semantic_row_ids.insert(render_row.key.clone(), row.id.clone());
@@ -91,6 +96,7 @@ pub fn render_semantic_timeline_rows(
     }
 
     SemanticTimelineRenderModel {
+        pending_positions,
         projection,
         rows,
         semantic_row_ids,

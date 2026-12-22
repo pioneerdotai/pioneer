@@ -116,9 +116,11 @@ impl ComposerView {
         let policy = self.composer_domain().mode_policy();
         let speech_voice = self.speech_voice_picker(cx);
         let app_context = self.app_context_state();
-        let unsupported_image_input = self.composer_domain().has_unsupported_attachments()
+        let workflow_reply = self.composer_domain().workflow_answer().is_some();
+        let unsupported_image_input = !workflow_reply
+            && self.composer_domain().has_unsupported_attachments()
             || (policy.mode.is_media() && app_context.attachment().is_some());
-        let ask_unavailable = self.ask_runtime_unavailable();
+        let ask_unavailable = !workflow_reply && self.ask_runtime_unavailable();
         let composer_error = self
             .composer_edit_target()
             .and_then(|target| {
@@ -158,7 +160,9 @@ impl ComposerView {
             active_turn_state.can_stop && self.can_cancel_active_thread_agent_presentation();
         let has_in_flight_turn = active_turn_state.has_in_flight_turn;
         let composer_text = composer_state.read(cx).value().trim().to_owned();
-        let show_app_context = !editing_message && app_context.attachment().is_some();
+        let show_app_context = self.composer_domain().workflow_answer().is_none()
+            && !editing_message
+            && app_context.attachment().is_some();
         let can_send = if let Some(target) = self.composer_edit_target() {
             gateway_connected
                 && !self.message_mutation_pending()
@@ -167,7 +171,14 @@ impl ComposerView {
         } else {
             self.can_submit_message(cx)
         };
-        let has_cli_runtime_steer_target = policy.allows_steering
+        let workflow_target = workflow_reply
+            || self
+                .composer_domain()
+                .reply_target
+                .as_ref()
+                .is_some_and(|target| target.workflow_quote.is_some());
+        let has_cli_runtime_steer_target = !workflow_target
+            && policy.allows_steering
             && has_in_flight_turn
             && self
                 .client
@@ -198,7 +209,8 @@ impl ComposerView {
         let desktop_voice_context_locked = self.desktop_voice_context_locked();
         let desktop_voice_hold_ui_active = self.voice.read(cx).desktop_voice_hold_ui_active();
         let desktop_voice_send_processing = self.voice.read(cx).desktop_voice_send_processing();
-        let voice_entry_availability = if !policy.allows_attachments
+        let voice_entry_availability = if workflow_target
+            || !policy.allows_attachments
             || unsupported_image_input
             || (policy.mode.is_media() && !attachments.is_empty())
             || ask_unavailable
@@ -234,7 +246,7 @@ impl ComposerView {
         } else {
             "send-message"
         };
-        let mention_picker = if message_mode {
+        let mention_picker = if message_mode && self.composer_domain().workflow_answer().is_none() {
             self.render_composer_mention_picker()
         } else {
             None

@@ -215,6 +215,7 @@ impl Worker {
         }
         if !retry_card {
             run.closed_forms.clear();
+            run.message_answers.clear();
         }
         if row.active && !matches!(run.status, Status::Suspended | Status::Paused) {
             let key = (row.workflow_id.clone(), run.revision);
@@ -1140,6 +1141,7 @@ impl Worker {
             use suspension::{Prompt, Reply};
             let mut value = value.clone();
             let reply = if let Op::Input(prompt) = &step.op
+                && !prompt.message()
                 && run.feedback(id).is_none()
                 && let Some(data) = run.override_for(id, "resumeData").cloned()
             {
@@ -1204,7 +1206,14 @@ impl Worker {
             match reply {
                 None => {
                     let prompt = match &step.op {
-                        Op::Input(p) => p.clone(),
+                        Op::Input(p) => {
+                            let Some(prompt) = p.render(&value) else {
+                                run.reject(id, Status::Failed, "invalid_message_path");
+                                self.save_tick(scope, row, run).await?;
+                                return Ok(());
+                            };
+                            prompt
+                        }
                         _ => {
                             Prompt::for_action(step.approval.as_ref().context("missing approval")?)
                         }

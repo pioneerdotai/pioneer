@@ -170,6 +170,13 @@ impl ComposerView {
             .as_deref()
             .map(str::to_owned)
             .unwrap_or_else(|| t!("timeline.message.unknown_author").to_string());
+        let label = if target.workflow_request_id.is_some() {
+            t!("timeline.workflow.answer_to", title = label).to_string()
+        } else if target.workflow_quote.is_some() {
+            t!("timeline.workflow.quote_from", title = label).to_string()
+        } else {
+            label
+        };
         let preview = target
             .preview
             .unwrap_or_else(|| t!("timeline.message.reply_unavailable").to_string());

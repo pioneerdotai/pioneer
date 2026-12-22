@@ -40,18 +40,36 @@ impl MessageProcessor {
                 "binding_changed"
             );
         }
+        // A delayed worker must not reopen an already answered message.
+        if previous
+            .as_ref()
+            .is_some_and(|old| old.is_workflow_message() && old.status.is_terminal())
+            && !form.questions.is_empty()
+        {
+            return Ok(());
+        }
+        let message = form
+            .questions
+            .first()
+            .is_some_and(|q| q["control"] == "message");
         if form.questions.is_empty() {
             let Some(mut record) = previous else {
                 return Ok(());
             };
-            let resolution = CLIRuntimeRequestResolution::Answered { response: None };
+            let answer = form.answer.filter(|_| record.is_workflow_message());
+            let status = if answer.is_some() {
+                CliRuntimePendingRequestStatus::Answered
+            } else {
+                CliRuntimePendingRequestStatus::Resolved
+            };
+            let resolution = CLIRuntimeRequestResolution::Answered { response: answer };
             if record.status == CliRuntimePendingRequestStatus::Pending {
                 record = self
                     .crud_store
                     .resolve_cli_runtime_pending_request(
                         pioneer_crud::ResolveCliRuntimePendingRequest {
                             request_id: form.request_id,
-                            status: CliRuntimePendingRequestStatus::Resolved,
+                            status,
                             response_json: Some(serde_json::to_string(&resolution)?),
                             updated_at: now,
                             resolved_at: now,
@@ -60,8 +78,11 @@ impl MessageProcessor {
                     .await?
                     .context("missing workflow request")?;
             }
-            self.emit_cli_runtime_request_resolved(record, resolution)
-                .await;
+            self.emit_cli_runtime_request_resolved(
+                record,
+                CLIRuntimeRequestResolution::Answered { response: None },
+            )
+            .await;
             return Ok(());
         }
         let context = crate::authorization::ExecutionAuthorizationContext::from_persisted_json(
@@ -101,14 +122,27 @@ impl MessageProcessor {
             initiating_session_generation: 0,
             authorization_context_fingerprint: context.authorization_fingerprint()?,
         };
+        let mut data = json!({"runId":run_id,"sequence":form.sequence,"questions":form.questions});
+        if message {
+            let question = &data["questions"][0];
+            let body = [
+                question["question"].as_str(),
+                question["description"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+            data["markdown"] = json!(super::markdown::parse_markdown_document(&body));
+            data["owner"] = json!(scope.owner);
+        }
         let payload = CLIRuntimePendingRequest {
             kind: CLIRuntimeRequestKind::UserInput,
             title: Some("Workflow".into()),
             message: None,
             native_request_id: Some(form.request_id.clone()),
-            payload: Some(
-                json!({"runId":run_id,"sequence":form.sequence,"questions":form.questions}),
-            ),
+            payload: Some(data),
         };
         let producer = self
             .pending_delivery_order
@@ -124,7 +158,12 @@ impl MessageProcessor {
             native_thread_id: Some(scope.root.clone()),
             native_turn_id: Some(run_id.into()),
             native_item_id: None,
-            request_kind: "workflow_questionnaire".into(),
+            request_kind: if message {
+                "workflow_message"
+            } else {
+                "workflow_questionnaire"
+            }
+            .into(),
             payload_json: serde_json::to_string(&payload)?,
             created_at: now,
             updated_at: now,
@@ -157,7 +196,8 @@ impl MessageProcessor {
             .context("access_denied")?;
         let turn = pending.turn_id.as_deref().context("access_denied")?;
         ensure!(
-            pending.request_kind == "workflow_questionnaire"
+            (pending.request_kind == "workflow_questionnaire" || pending.is_workflow_message())
+                && pending.is_workflow_message() == (response["decision"] == "message")
                 && binding.initiating_principal_id == principal,
             "access_denied"
         );
@@ -179,6 +219,57 @@ impl MessageProcessor {
             root: context.root_thread_id().to_owned(),
             owner: principal.to_owned(),
         };
+        let mut response = response.clone();
+        if pending.is_workflow_message() {
+            let files = response["attachments"]
+                .as_array_mut()
+                .context("invalid_resume_data")?;
+            ensure!(files.len() <= 32, "invalid_resume_data");
+            if !files.is_empty() {
+                use crate::authorization::{
+                    AuthorizationResolver, AuthorizationService, ProofResolution, ResourceAction,
+                };
+                let action = ResourceAction::ArtifactRead;
+                let current = self
+                    .revalidate_post_turn_execution_authorization(
+                        &scope.workspace,
+                        &pending.thread_id,
+                        turn,
+                        Some(principal),
+                        action,
+                    )
+                    .await?;
+                let gate = AuthorizationService::new().authorize_action(
+                    current.principal().kind,
+                    current.principal().role_key.as_ref(),
+                    action,
+                );
+                let resolver = AuthorizationResolver::new(self.crud_store.as_ref().clone());
+                for file in files {
+                    let id = file["artifactId"].as_str().context("invalid_resume_data")?;
+                    let version = file["versionId"].as_str().context("invalid_resume_data")?;
+                    let proof = resolver
+                        .authorize_artifact(
+                            current.principal(),
+                            &gate,
+                            action,
+                            id,
+                            Some(&scope.workspace),
+                            Some(&scope.root),
+                        )
+                        .await?;
+                    ensure!(
+                        matches!(proof, ProofResolution::Authorized(_)),
+                        "access_denied"
+                    );
+                    let snapshot = self
+                        .artifact_service
+                        .exact_content_snapshot(&scope.workspace, id, version)
+                        .await?;
+                    *file = json!({"artifactId":id,"versionId":version,"displayName":snapshot.artifact().display_name});
+                }
+            }
+        }
         pioneer_workflows::respond_to_questionnaire(
             &self.crud_store,
             &scope,
@@ -186,7 +277,7 @@ impl MessageProcessor {
             &pending.thread_id,
             turn,
             &pending.request_id,
-            response,
+            &response,
         )
         .await
     }

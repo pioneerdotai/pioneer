@@ -709,6 +709,12 @@ mod tests {
                     .text
                     .contains("pioneer-system-workflows")
             );
+            for term in ["textarea", "control=message", "resumeData"] {
+                assert!(
+                    first.provider_instructions.text.contains(term),
+                    "missing workflow guidance for {term}"
+                );
+            }
             assert!(!first.provider_instructions.text.contains("workflow_get"));
             input.cwd = Some("/other".to_owned());
             input.turn_id = "turn_2".to_owned();

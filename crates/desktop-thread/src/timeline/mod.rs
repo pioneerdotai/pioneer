@@ -18,6 +18,7 @@ mod semantic_requests;
 pub(crate) mod state;
 pub(crate) mod terminal_registry;
 mod view;
+mod workflow_message;
 
 use self::layout::TIMELINE_CONTENT_MAX_WIDTH;
 use self::layout::TIMELINE_ROW_MEASUREMENT_GUARD;

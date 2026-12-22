@@ -171,6 +171,10 @@ enum Node {
         #[serde(rename = "suspendSchema")]
         suspend_schema: Option<Schema>,
         question: String,
+        #[serde(rename = "messagePath")]
+        message_path: Option<String>,
+        #[serde(default)]
+        actions: Vec<crate::suspension::MessageAction>,
         #[serde(default)]
         control: Option<String>,
         #[serde(rename = "resumeSchema")]
@@ -1205,10 +1209,19 @@ impl Compiler {
                 suspend_data,
                 suspend_schema,
                 question,
+                message_path,
+                actions,
                 control,
                 schema,
                 expires,
             } => {
+                let message = control.as_deref() == Some("message");
+                ensure!(if message {
+                    schema.is_none() && crate::suspension::valid_message(&actions, message_path.as_deref())
+                } else {
+                    actions.is_empty() && message_path.is_none()
+                }, Issue::new("invalid-control",format!("{path}.control"),
+                    "Use control=message with unique action IDs and an optional JSON pointer messagePath. Its response schema is fixed.").step(&id));
                 let mut prompt = crate::suspension::Prompt::new(
                     question,
                     raw["description"].as_str(),
@@ -1241,6 +1254,8 @@ impl Compiler {
                         .step(&id)
                     );
                 }
+                prompt.actions = actions;
+                prompt.message_path = message_path;
                 prompt.suspend_data = suspend_data;
                 prompt.resume_label = label;
                 let shape = prompt.schema.0.clone();

@@ -1168,6 +1168,17 @@ mod tests {
         );
         assert!(compiled.dynamic_system_text.contains("### Subagents"));
         assert!(compiled.dynamic_system_text.contains("### Tasks"));
+        let workflows = compiled
+            .sections
+            .iter()
+            .find(|section| section.id == PromptSectionId::WorkflowsPolicy)
+            .expect("workflows section should be present");
+        for term in ["textarea", "control=message", "resumeData"] {
+            assert!(
+                workflows.content.contains(term),
+                "missing workflow guidance for {term}"
+            );
+        }
         assert!(
             compiled
                 .dynamic_system_text

@@ -49,6 +49,21 @@ pub struct ApprovalActionPublication {
     pub can_respond: bool,
     pub state: ApprovalActionState,
 }
+impl ApprovalActionPublication {
+    pub fn can_answer_workflow_message(&self) -> bool {
+        self.can_respond
+            && self.request_generation.is_some()
+            && matches!(
+                self.state,
+                ApprovalActionState::Idle | ApprovalActionState::Failed { .. }
+            )
+            && self
+                .request
+                .as_ref()
+                .is_some_and(|request| request.workflow_message().is_some())
+    }
+}
+
 #[derive(Clone)]
 struct ActionRequest {
     thread_id: String,
@@ -163,7 +178,11 @@ impl ClientCore {
             vec![],
         )
     }
-    fn can_respond_to_approval(&self, thread_id: &str, request: &PendingRequest) -> bool {
+    pub(crate) fn can_respond_to_approval(
+        &self,
+        thread_id: &str,
+        request: &PendingRequest,
+    ) -> bool {
         if self
             .authorization_snapshot(None, None)
             .is_some_and(|snapshot| {

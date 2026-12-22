@@ -62,6 +62,7 @@ pub fn public_failure(label: &str) -> String {
         | "suspension_expired"
         | "invalid_resume_data"
         | "human_approval_required"
+        | "human_reply_required"
         | "invalid_transition"
         | "access_denied"
         | "archived"

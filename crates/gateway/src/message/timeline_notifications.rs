@@ -237,7 +237,14 @@ impl MessageProcessor {
         let (changed_block_ids, removed_block_ids) = if is_pending {
             (vec![work_block_id(turn_id), approval_block_id], Vec::new())
         } else {
-            (vec![work_block_id(turn_id)], vec![approval_block_id])
+            let mut ids = request.workflow_history_ids(&request.thread_id, &approval_block_id);
+            let removed = if ids.is_empty() {
+                vec![approval_block_id]
+            } else {
+                vec![]
+            };
+            ids.push(work_block_id(turn_id));
+            (ids, removed)
         };
         let _ = self
             .notify_semantic_timeline_blocks_changed_for_turn(
@@ -332,7 +339,10 @@ impl MessageProcessor {
             let (changed_block_ids, removed_block_ids) = if is_pending {
                 (vec![block_id.clone()], Vec::new())
             } else {
-                (Vec::new(), vec![block_id.clone()])
+                (
+                    request.workflow_history_ids(&ancestor_thread_id, &block_id),
+                    vec![block_id.clone()],
+                )
             };
             self.notify_semantic_timeline_blocks_changed(
                 request.workspace_id.as_str(),

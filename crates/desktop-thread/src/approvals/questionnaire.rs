@@ -94,7 +94,7 @@ fn workflow_item(
 const DECISION: &str = "decision";
 
 pub(super) fn uses_questionnaire(request: &PendingRequest) -> bool {
-    request.workflow_form().is_some()
+    (request.workflow_form().is_some() && request.workflow_message().is_none())
         || matches!(request.origin, PendingRequestOrigin::NativePermissionGate)
         || matches!(
             request.kind,

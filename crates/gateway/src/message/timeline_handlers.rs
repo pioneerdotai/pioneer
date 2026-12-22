@@ -2169,7 +2169,7 @@ impl MessageProcessor {
         if !cli_runtime_pending_request_visible_to_scope(&record, approval_scope) {
             return Ok(None);
         }
-        let request =
+        let mut request =
             serde_json::from_str::<CLIRuntimePendingRequest>(record.payload_json.as_str())
                 .with_context(|| {
                     format!(
@@ -2178,6 +2178,53 @@ impl MessageProcessor {
                     )
                 })?;
 
+        if record.is_workflow_message() && record.status.is_terminal() {
+            let data = request
+                .payload
+                .as_mut()
+                .context("missing workflow message")?;
+            data["closed"] = true.into();
+            data["answered"] =
+                (record.status == pioneer_crud::CliRuntimePendingRequestStatus::Answered).into();
+            data["questions"][0]["actions"] = serde_json::Value::Null;
+        }
+        if row.source_kind.as_deref() == Some("workflow_answer") {
+            anyhow::ensure!(
+                record.is_workflow_message()
+                    && record.status == pioneer_crud::CliRuntimePendingRequestStatus::Answered,
+                "invalid workflow answer"
+            );
+            let pioneer_protocol::CLIRuntimeRequestResolution::Answered {
+                response: Some(answer),
+            } = serde_json::from_str(
+                record
+                    .response_json
+                    .as_deref()
+                    .context("missing workflow answer")?,
+            )?
+            else {
+                anyhow::bail!("missing workflow answer")
+            };
+            let payload = request
+                .payload
+                .as_mut()
+                .context("missing workflow message")?;
+            // Only a bounded citation travels with the answer, not the report.
+            payload["markdown"] = serde_json::to_value(markdown::parse_markdown_document(
+                answer["text"].as_str().unwrap_or_default(),
+            ))?;
+            let question = &mut payload["questions"][0];
+            let preview = question["question"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(120)
+                .collect::<String>();
+            question["question"] = preview.into();
+            question["description"] = serde_json::Value::Null;
+            question["actions"] = serde_json::Value::Null;
+            question["answer"] = answer;
+        }
         Ok(Some(TimelineBlockKind::PendingRequest {
             runtime_id: record.runtime_id,
             request_id: record.request_id,

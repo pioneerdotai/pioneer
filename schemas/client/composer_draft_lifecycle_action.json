@@ -830,6 +830,18 @@
         },
         "turn_id": {
           "type": "string"
+        },
+        "workflow_quote": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workflow_request_id": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,

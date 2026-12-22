@@ -10,7 +10,6 @@ use super::{
     },
     turn_prepare::{
         ComposerTurnPrepareTransport, PrepareComposerTurnRequest, PreparedComposerTurn,
-        prepare_composer_turn,
     },
 };
 use crate::{
@@ -599,6 +598,93 @@ impl ClientCore {
         let thread_id = Some(operation.target_thread_id().to_owned());
         let text = plan.draft.text;
         let domain = plan.draft.domain;
+        // Resolve the destination from the captured draft before selecting a
+        // provider, constructing a TurnStart, or publishing optimistic history.
+        // An expired or missing target must never fall back to a normal send.
+        if let Some(request_id) = domain.workflow_answer() {
+            anyhow::ensure!(
+                app_context.is_none()
+                    && domain.attachments.len() <= 32
+                    && (!text.trim().is_empty() || !domain.attachments.is_empty()),
+                "Invalid workflow reply"
+            );
+            let thread = operation.target_thread_id().to_owned();
+            let (request, generation) = self
+                .pending_request_for_action(&thread, request_id)
+                .ok_or_else(|| anyhow::anyhow!("Workflow message closed"))?;
+            anyhow::ensure!(
+                self.can_respond_to_approval(&thread, &request)
+                    && requested_workspace_id
+                        .as_ref()
+                        .is_none_or(|id| id == &request.workspace_id)
+                    && request.workflow_message().is_some(),
+                "Workflow message unavailable"
+            );
+            let workspace_id = request.workspace_id.clone();
+            let connection = self.ensure_thread_subscription(&thread, &workspace_id, budget)?;
+            let transport = budget.bind(connection.clone());
+            let prepared = self.prepare_composer_send(
+                &operation,
+                &transport,
+                file_system,
+                ComposerPreparationContext {
+                    workspace_id: workspace_id.clone(),
+                    // A unique upload namespace only. No turn ID is attached to these files.
+                    turn_id: plan_turn_start_ids().turn_id,
+                    endpoint_kind: None,
+                    skill_picker,
+                },
+            )?;
+            let mut files = Vec::new();
+            for attachment in &prepared.attachments {
+                let file = attachment
+                    .artifact
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("Missing uploaded artifact"))?;
+                let version = file
+                    .version_id
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("Unversioned artifact"))?;
+                files.push(serde_json::json!({"artifactId":file.artifact_id,"versionId":version}));
+            }
+            budget.check()?;
+            anyhow::ensure!(
+                connection.is_current()
+                    && self.composer_operation_plan(&operation).is_some()
+                    && self
+                        .pending_request_for_action(&thread, request_id)
+                        .is_some_and(|(current, g)| g == generation
+                            && current == request
+                            && self.can_respond_to_approval(&thread, &current)),
+                "Workflow message changed"
+            );
+            let question = request.workflow_message().expect("checked above");
+            ws_commands::cli_runtime_request_respond(
+                &transport,
+                pioneer_protocol::CLIRuntimeRequestRespondParams {
+                    workspace_id: workspace_id.clone(),
+                    runtime_id: pioneer_protocol::constants::runtime_ids::WORKFLOW.into(),
+                    request_id: request_id.to_owned(),
+                    resolution: pioneer_protocol::CLIRuntimeRequestResolution::Answered {
+                        response: Some(serde_json::json!({
+                            "suspensionId":question["id"],"decision":"message","text":text,"attachments":files
+                        })),
+                    },
+                },
+            )?;
+            self.complete_composer_operation(operation.clone(), ComposerOperationCompletion::Sent);
+            self.retire_composer_send_budget(&operation);
+            return Ok(ComposerSendResult {
+                turn_id: request.turn_id.unwrap_or_default(),
+                pending_request_id: request_id.to_owned(),
+                semantic_timeline_patch: crate::timeline::semantic::SemanticTimelineCachePatch {
+                    workspace_id,
+                    thread_id: thread.clone(),
+                    ..Default::default()
+                },
+                thread_id: thread,
+            });
+        }
         let mut speech_voice = domain.selected_speech_voice.clone();
         if domain.selected_mode == ThreadMode::Speech {
             anyhow::ensure!(
@@ -646,7 +732,10 @@ impl ClientCore {
         let selected_context_window = domain.selected_context_window;
         let selected_reasoning_effort = domain.selected_reasoning_effort;
         let selected_mode = Some(domain.selected_mode);
-        let reply_to_turn_id = domain.reply_target.map(|target| target.turn_id);
+        let reply_to_turn_id = domain
+            .reply_target
+            .filter(|target| target.workflow_quote.is_none())
+            .map(|target| target.turn_id);
         let mentioned_principal_ids = domain
             .selected_mentions
             .iter()
@@ -1215,7 +1304,21 @@ impl ClientCore {
             &identity.startup_observation_key(),
             pioneer_observability::turn_startup::Stage::ClientUpload,
         );
-        let result = prepare_composer_turn(
+        let answer = domain.workflow_answer().is_some();
+        let text = if let Some(quote) = domain
+            .reply_target
+            .as_ref()
+            .and_then(|t| t.workflow_quote.as_ref())
+        {
+            anyhow::ensure!(
+                !answer && domain.selected_mode == ThreadMode::Agent,
+                "Invalid quote destination"
+            );
+            format!("> {}\n\n{}", quote.replace('\n', "\n> "), plan.draft.text)
+        } else {
+            plan.draft.text
+        };
+        let result = super::turn_prepare::prepare_composer_payload(
             &transport,
             file_system,
             PrepareComposerTurnRequest {
@@ -1227,12 +1330,21 @@ impl ClientCore {
                 } else {
                     context.endpoint_kind
                 },
-                text: plan.draft.text,
+                text,
                 attachments: domain.attachments,
-                capabilities: submission.capabilities,
-                skill_selections: domain.skill_selections,
+                capabilities: if answer {
+                    vec![]
+                } else {
+                    submission.capabilities
+                },
+                skill_selections: if answer {
+                    vec![]
+                } else {
+                    domain.skill_selections
+                },
                 skill_picker: context.skill_picker,
             },
+            !answer,
         );
         match result {
             Ok(prepared) => {
@@ -1732,6 +1844,94 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn workflow_draft(quote: bool) -> (Arc<ClientCore>, ComposerOperationIdentity) {
+        use crate::composer::state_machine::ComposerReplyTarget;
+        let core = Arc::new(ClientCore::new());
+        core.composer_intent(ComposerIntent::Open {
+            thread_id: "a".into(),
+            defaults: ComposerDomainState::default(),
+        });
+        let draft_id = core.composer_snapshot("a").unwrap().draft_id();
+        core.composer_intent(ComposerIntent::EditText {
+            thread_id: "a".into(),
+            draft_id,
+            text: "private reply".into(),
+        });
+        core.composer_intent(ComposerIntent::Domain {
+            thread_id: "a".into(),
+            draft_id,
+            action: ComposerDomainAction::SetReplyTarget {
+                target: ComposerReplyTarget {
+                    turn_id: "request".into(),
+                    author_display_name: None,
+                    preview: Some("short".into()),
+                    workflow_request_id: (!quote).then(|| "request".into()),
+                    workflow_quote: quote.then(|| "full report\nsecond line".into()),
+                },
+            },
+        });
+        core.composer_intent(ComposerIntent::BeginOperation {
+            thread_id: "a".into(),
+            draft_id,
+            operation: ComposerOperationKind::Send,
+        });
+        let identity = core
+            .composer_snapshot("a")
+            .unwrap()
+            .operation()
+            .unwrap()
+            .identity
+            .clone();
+        (core, identity)
+    }
+
+    #[test]
+    fn a_missing_workflow_request_never_falls_through_to_agent_send() {
+        let (core, identity) = workflow_draft(false);
+        assert!(
+            core.composer_snapshot("a")
+                .unwrap()
+                .preparing_send()
+                .is_none()
+        );
+        let budget = crate::rpc::RequestBudget::new(
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        );
+        let result = core.prepare_and_send_composer(
+            identity,
+            &Files,
+            ComposerSendContext {
+                workspace_id: Some("workspace".into()),
+                endpoint_kind: None,
+                failure_message: "failed".into(),
+            },
+            &budget,
+            None,
+        );
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Workflow message closed")
+        );
+        assert_eq!(
+            core.composer_snapshot("a").unwrap().draft().text,
+            "private reply"
+        );
+    }
+
+    #[test]
+    fn only_a_deliberate_workflow_quote_embeds_the_entire_markdown_in_turn_input() {
+        let (core, identity) = workflow_draft(true);
+        let prepared = core
+            .prepare_composer_send(&identity, &Transport::new(|| {}), &Files, context())
+            .unwrap();
+        assert!(
+            matches!(&prepared.input[0],UserInput::Text{text,..} if text=="> full report\n> second line\n\nprivate reply")
+        );
     }
 
     #[test]

@@ -14094,6 +14094,17 @@ fn cli_runtime_request_resolved_notification_from_record(
 fn cli_runtime_replay_resolution(
     record: &CliRuntimePendingRequestRecord,
 ) -> CLIRuntimeRequestResolution {
+    // Match the live acknowledgement. The answer is read only through the
+    // access-checked timeline projection, including during reconnect races.
+    if record.is_workflow_message()
+        && matches!(
+            record.status,
+            StoredCliRuntimePendingRequestStatus::Answered
+                | StoredCliRuntimePendingRequestStatus::Resolved
+        )
+    {
+        return CLIRuntimeRequestResolution::Answered { response: None };
+    }
     if let Some(response_json) = record.response_json.as_deref()
         && let Ok(resolution) = pioneer_crud::deserialize_cli_runtime_json(response_json)
     {

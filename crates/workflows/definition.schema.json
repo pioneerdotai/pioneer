@@ -126,12 +126,17 @@
     },
     "input": {
       "dependentRequired": { "suspendSchema": ["suspendData"] },
+      "if": { "required": ["control"], "properties": { "control": { "const": "message" } } },
+      "then": { "not": { "required": ["resumeSchema"] } },
+      "else": { "not": { "anyOf": [{ "required": ["actions"] }, { "required": ["messagePath"] }] } },
       "type": "object", "additionalProperties": false, "required": ["type", "id", "question"],
       "properties": {
         "stateSchema": { "$ref": "#/$defs/schema" }, "requestContextSchema": { "$ref": "#/$defs/schema" },
         "type": { "const": "input" }, "id": { "$ref": "#/$defs/id" },
         "question": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
-        "control": { "enum": ["input", "textarea", "select"] },
+        "control": { "enum": ["input", "textarea", "select", "message"] },
+        "messagePath": { "type":"string","pattern":"^($|/)", "description":"JSON pointer to Markdown in the previous output. Empty selects the entire string." },
+        "actions": { "type":"array", "maxItems":12, "items":{"type":"object","additionalProperties":false,"required":["id","label"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"label":{"type":"string","minLength":1,"maxLength":80}}} },
         "suspendData": { "not": {"type":"null"} }, "suspendSchema": { "$ref": "#/$defs/schema" },
         "resumeLabel": { "$ref": "#/$defs/id" },
         "resumeSchema": { "$ref": "#/$defs/schema", "description": "Schema of the answer and step output. Defaults to a string. An enum supplies choices." },

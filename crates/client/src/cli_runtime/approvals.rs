@@ -85,6 +85,11 @@ pub struct PendingRequest {
 }
 
 impl PendingRequest {
+    pub fn workflow_message(&self) -> Option<&JsonValue> {
+        let q = self.workflow_form()?.get("questions")?.get(0)?;
+        (q["control"] == "message").then_some(q)
+    }
+
     pub fn workflow_form(&self) -> Option<&JsonValue> {
         if let (
             PendingRequestOrigin::CLIRuntime { runtime_id },

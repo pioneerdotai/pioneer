@@ -88,6 +88,33 @@ pub struct CliRuntimePendingRequestRecord {
     pub resolved_at: Option<DateTimeWithTimeZone>,
 }
 
+impl CliRuntimePendingRequestRecord {
+    pub fn is_workflow_message(&self) -> bool {
+        self.runtime_id == pioneer_protocol::constants::runtime_ids::WORKFLOW
+            && self.request_kind == "workflow_message"
+    }
+
+    // The source thread replaces its live request. A collaboration root
+    // replaces the temporary descendant proxy with its own paginated history.
+    pub fn workflow_history_ids(&self, thread: &str, live_id: &str) -> Vec<String> {
+        if !self.is_workflow_message() || !self.status.is_terminal() {
+            return vec![];
+        }
+        let id = if thread == self.thread_id {
+            live_id.to_owned()
+        } else if Some(thread) == self.native_thread_id.as_deref() {
+            format!("{live_id}:root")
+        } else {
+            return vec![];
+        };
+        if self.status == CliRuntimePendingRequestStatus::Answered {
+            vec![id.clone(), format!("{id}:answer")]
+        } else {
+            vec![id]
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliRuntimeRequestAuthorizationBinding {
     pub initiating_principal_id: String,
