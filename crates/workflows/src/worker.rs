@@ -11,7 +11,7 @@ type Plans = BTreeMap<(String, i64), Arc<Plan>>;
 /// One dispatcher per Gateway database. A durable claim fences command races.
 /// Only this owner dispatches, and it never retries an ambiguous launch.
 pub struct Worker {
-    store: CrudStore,
+    pub(super) store: CrudStore,
     host: Arc<dyn Host>,
     jobs: program::Jobs,
     clocks: triggers::Clocks,
@@ -341,7 +341,12 @@ use batch::Tick;
 use graph::Step;
 
 impl Worker {
-    async fn save_tick(&self, scope: &Scope, tick: &mut Tick<'_>, run: &mut Run) -> Result<bool> {
+    pub(super) async fn save_tick(
+        &self,
+        scope: &Scope,
+        tick: &mut Tick<'_>,
+        run: &mut Run,
+    ) -> Result<bool> {
         let (next, event) = tick.snapshot(scope, run)?;
         self.store
             .workflow_commit(scope, None, triggers::transition(next, event)?)
@@ -1064,6 +1069,18 @@ impl Worker {
             self.save_tick(scope, row, run).await?;
             return Ok(());
         }
+        if let Op::ReadMessage(key) = &step.op {
+            if row.local.is_some() {
+                run.reject(id, Status::Failed, "invalid_message_scope");
+            } else {
+                let snapshot = self
+                    .read_review(scope, &row.workflow_id, run.revision, key)
+                    .await?;
+                finish_invocation(run, plan, step, snapshot);
+            }
+            self.save_tick(scope, row, run).await?;
+            return Ok(());
+        }
         if let Op::Bail(predicate, _) | Op::Tripwire(predicate, _) = &step.op {
             let input = value.clone();
             let extra = run.data.lookup(id);
@@ -1088,23 +1105,7 @@ impl Worker {
                     self.save_tick(scope, row, run).await?;
                     return Ok(());
                 }
-                run.checkpoint(result);
-                run.status = Status::Succeeded;
-                run.step_boundary = false;
-                run.early_exit = Some("bail".into());
-                let tail = plan
-                    .steps
-                    .iter()
-                    .skip(run.outputs.len())
-                    .flat_map(|s| {
-                        let branches = match &s.op {
-                            Op::Parallel(children) => children.as_slice(),
-                            _ => &[],
-                        };
-                        std::iter::once(s.id.clone()).chain(branches.iter().map(|b| b.id.clone()))
-                    })
-                    .collect();
-                run.decisions.insert(id.clone(), tail);
+                run.finish_early(plan, id, "bail", result);
             }
             self.save_tick(scope, row, run).await?;
             return Ok(());
@@ -1218,6 +1219,9 @@ impl Worker {
                             Prompt::for_action(step.approval.as_ref().context("missing approval")?)
                         }
                     };
+                    if prompt.edit.is_some() {
+                        return self.publish_review(scope, row, run, id, prompt).await;
+                    }
                     run.suspend(id, prompt, action);
                 }
 
@@ -1351,6 +1355,26 @@ impl Run {
             || self.status == Status::Cancelling
             || self.reconcile_to == Some(Status::Cancelling)
     }
+    pub(super) fn finish_early(&mut self, plan: &Plan, id: &str, reason: &str, result: Value) {
+        self.checkpoint(result);
+        self.status = Status::Succeeded;
+        self.step_boundary = false;
+        self.early_exit = Some(reason.into());
+        let tail = plan
+            .steps
+            .iter()
+            .skip(self.outputs.len())
+            .flat_map(|s| {
+                let branches = match &s.op {
+                    Op::Parallel(children) => children.as_slice(),
+                    _ => &[],
+                };
+                std::iter::once(s.id.clone()).chain(branches.iter().map(|b| b.id.clone()))
+            })
+            .collect();
+        self.decisions.insert(id.to_owned(), tail);
+    }
+
     pub(super) fn reject(&mut self, id: &str, status: Status, code: &str) {
         if self.branches().is_none() {
             fail(self, status, code);

@@ -207,10 +207,19 @@ pub async fn create_pending_request<C: ConnectionTrait>(
     db: &C,
     request: NewCliRuntimePendingRequest,
 ) -> Result<CliRuntimePendingRequestRecord> {
-    if let Some(existing) = find_pending_request(db, &request.request_id).await?
-        && existing.status != CliRuntimePendingRequestStatus::Pending
-    {
-        return Ok(existing);
+    if let Some(existing) = find_pending_request(db, &request.request_id).await? {
+        if existing.status != CliRuntimePendingRequestStatus::Pending {
+            return Ok(existing);
+        }
+        // Authorized writes hold the turn's transaction lock. A delayed
+        // projection must not replace a newer review with stale buttons.
+        if existing.is_workflow_message() && request.request_kind == "workflow_message" {
+            let old: serde_json::Value = serde_json::from_str(&existing.payload_json)?;
+            let new: serde_json::Value = serde_json::from_str(&request.payload_json)?;
+            if old["payload"]["sequence"].as_i64() > new["payload"]["sequence"].as_i64() {
+                return Ok(existing);
+            }
+        }
     }
 
     use cli_runtime_pending_request::Column;

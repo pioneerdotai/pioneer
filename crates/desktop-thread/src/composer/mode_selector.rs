@@ -177,9 +177,21 @@ impl ComposerView {
         } else {
             label
         };
-        let preview = target
-            .preview
-            .unwrap_or_else(|| t!("timeline.message.reply_unavailable").to_string());
+        let changed = target.workflow_request_id.as_deref().is_some_and(|id| {
+            self.client
+                .approval_action_snapshot(&self.thread_id, id)
+                .is_some_and(|p| {
+                    p.request.is_some()
+                        && p.workflow_message_version() != target.workflow_message_version
+                })
+        });
+        let preview = if changed {
+            t!("timeline.workflow.changed").to_string()
+        } else {
+            target
+                .preview
+                .unwrap_or_else(|| t!("timeline.message.reply_unavailable").to_string())
+        };
 
         h_flex()
             .id(SharedString::from(format!(

@@ -87,6 +87,7 @@ workflow_commands!(
     "workflow_run_wait",
     "workflow_run_result",
     "workflow_run_pause",
+    "workflow_message_update",
     "workflow_run_resume",
     "workflow_run_cancel",
 );

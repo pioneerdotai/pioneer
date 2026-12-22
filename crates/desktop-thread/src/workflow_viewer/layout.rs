@@ -329,6 +329,7 @@ mod tests {
             .collect();
         WorkflowGraph {
             head_revision: 1,
+            schedules: vec![],
             nodes,
             sequence: vec![0, 1, 5],
             bindings: [(0, 4), (4, 4), (4, 3), (3, 1), (1, 5)]

@@ -735,6 +735,14 @@
         "turn_id": {
           "type": "string"
         },
+        "workflow_message_version": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "workflow_quote": {
           "type": [
             "string",

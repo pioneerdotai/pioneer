@@ -831,6 +831,7 @@ mod publication_tests {
             ComposerDomainAction::SetReplyTarget {
                 target: pioneer_client::composer::state_machine::ComposerReplyTarget {
                     workflow_request_id: None,
+                    workflow_message_version: None,
                     workflow_quote: None,
                     turn_id: "reply".into(),
                     author_display_name: None,

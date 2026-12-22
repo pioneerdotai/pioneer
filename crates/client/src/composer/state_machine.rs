@@ -44,6 +44,8 @@ pub struct ComposerReplyTarget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_message_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_quote: Option<String>,
     pub turn_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -757,6 +759,7 @@ pub fn composer_reply_target_from_visible_message(
         .flatten();
     Some(ComposerReplyTarget {
         workflow_request_id: None,
+        workflow_message_version: None,
         workflow_quote: None,
         turn_id,
         author_display_name,
@@ -792,6 +795,7 @@ fn mention_selection_from_candidate(
 fn normalize_reply_target(target: ComposerReplyTarget) -> Option<ComposerReplyTarget> {
     Some(ComposerReplyTarget {
         workflow_request_id: target.workflow_request_id,
+        workflow_message_version: target.workflow_message_version,
         workflow_quote: target.workflow_quote,
         turn_id: non_empty_text(target.turn_id.as_str())?,
         author_display_name: target
@@ -1347,6 +1351,7 @@ mod tests {
             mode_manually_selected: true,
             reply_target: Some(ComposerReplyTarget {
                 workflow_request_id: None,
+                workflow_message_version: None,
                 workflow_quote: None,
                 turn_id: "turn-parent".to_owned(),
                 author_display_name: Some("Alice".to_owned()),
@@ -1379,6 +1384,12 @@ mod tests {
     #[test]
     fn workflow_answer_keeps_the_destination_and_quote_is_explicit() {
         let state = ComposerDomainState {
+            attachments: vec![ComposerAttachment {
+                path: "/tmp/trace.txt".into(),
+                file_name: "trace.txt".into(),
+                kind: super::super::attachments::ComposerAttachmentKind::File,
+                upload_state: super::super::attachments::ComposerAttachmentUploadState::Local,
+            }],
             selected_mode: ThreadMode::Agent,
             selected_model: Some("model".into()),
             ..Default::default()
@@ -1386,6 +1397,7 @@ mod tests {
         let target = ComposerReplyTarget {
             turn_id: "request".into(),
             workflow_request_id: Some("request".into()),
+            workflow_message_version: Some(3),
             workflow_quote: None,
             author_display_name: Some("Review".into()),
             preview: Some("Question".into()),
@@ -1402,6 +1414,36 @@ mod tests {
         let restored: ComposerDomainState =
             serde_json::from_value(serde_json::to_value(&reply).unwrap()).unwrap();
         assert_eq!(restored.workflow_answer(), Some("request"));
+        assert_eq!(
+            restored
+                .reply_target
+                .as_ref()
+                .unwrap()
+                .workflow_message_version,
+            Some(3)
+        );
+        let failed =
+            reduce_composer_domain_state(&restored, ComposerDomainAction::SendFailed).state;
+        assert_eq!(failed, restored);
+        let refreshed = reduce_composer_domain_state(
+            &failed,
+            ComposerDomainAction::SetReplyTarget {
+                target: ComposerReplyTarget {
+                    workflow_message_version: Some(4),
+                    ..target.clone()
+                },
+            },
+        )
+        .state;
+        assert_eq!(refreshed.attachments, state.attachments);
+        assert_eq!(
+            refreshed
+                .reply_target
+                .as_ref()
+                .unwrap()
+                .workflow_message_version,
+            Some(4)
+        );
         let cleared =
             reduce_composer_domain_state(&restored, ComposerDomainAction::ClearReplyTarget).state;
         assert_eq!(cleared.selected_model, state.selected_model);
@@ -1411,6 +1453,7 @@ mod tests {
             ComposerDomainAction::SetReplyTarget {
                 target: ComposerReplyTarget {
                     workflow_request_id: None,
+                    workflow_message_version: None,
                     workflow_quote: Some("Full report".into()),
                     ..target
                 },

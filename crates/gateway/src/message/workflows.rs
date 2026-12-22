@@ -108,10 +108,11 @@ impl MessageProcessor {
             && old.status == CliRuntimePendingRequestStatus::Pending
             && let Ok(payload) = serde_json::from_str::<CLIRuntimePendingRequest>(&old.payload_json)
             && payload.payload.as_ref().is_some_and(|data| {
-                data["sequence"]
-                    .as_i64()
-                    .is_some_and(|seq| seq < form.sequence)
-                    && data["questions"].as_array() == Some(&form.questions)
+                data["sequence"].as_i64().is_some_and(|seq| {
+                    (message && seq > form.sequence)
+                        || (seq < form.sequence
+                            && data["questions"].as_array() == Some(&form.questions))
+                })
             })
         {
             return Ok(());
@@ -165,7 +166,7 @@ impl MessageProcessor {
             }
             .into(),
             payload_json: serde_json::to_string(&payload)?,
-            created_at: now,
+            created_at: previous.as_ref().map_or(now, |old| old.created_at),
             updated_at: now,
         };
         let record = self
@@ -221,6 +222,20 @@ impl MessageProcessor {
         };
         let mut response = response.clone();
         if pending.is_workflow_message() {
+            // Validate the version actually delivered before reading files.
+            // The engine compares again under the run CAS in case an update
+            // wins during the artifact checks or has not been projected yet.
+            let payload: CLIRuntimePendingRequest = serde_json::from_str(&pending.payload_json)?;
+            let question =
+                &payload.payload.as_ref().context("invalid_resume_data")?["questions"][0];
+            ensure!(
+                question["id"] == response["suspensionId"],
+                "suspension_not_found"
+            );
+            ensure!(
+                question["messageVersion"] == response["messageVersion"],
+                "message_version_conflict"
+            );
             let files = response["attachments"]
                 .as_array_mut()
                 .context("invalid_resume_data")?;

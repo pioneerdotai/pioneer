@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str) {
     match name {
         "workflow_catalog" => (
-            "Use kind=decisions with provider for supported Decision models or kind=classifiers for shared resources. Discover roles, tools, questions, mappings and predicates. Use kind=example with query=input for a form or query=message for Markdown review, quick replies and files. Use kind=triggers for schedules, webhooks and event subscriptions. Use kind=code for Python and Node.js availability, inputs and outputs. Use kind=tools for authorized tool schemas. Use kind=schema for the JSON schema. Other examples include timers, product, manifest, classify, recheck, batch, group-issues and github.",
+            "Use kind=decisions with provider for supported Decision models or kind=classifiers for shared resources. Discover roles, tools, questions, mappings and predicates. Use kind=example with query=input for a form or query=message for Markdown review, quick replies and files. Use query=live-review for an editable message shared across runs. Use kind=triggers for schedules, webhooks and event subscriptions. Use kind=code for Python and Node.js availability, inputs and outputs. Use kind=tools for authorized tool schemas. Use kind=schema for the JSON schema. Other examples include timers, product, manifest, classify, recheck, batch, group-issues and github.",
             "",
             "kind query ids cursor provider",
         ),
@@ -54,9 +54,9 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "preview previewHash overrides itemIndex childRunId perStep",
         ),
         "workflow_run_get" => (
-            "Read status, progress and available actions. Use view=steps for execution outcomes and checkpoints or view=events for changes after a sequence. Both accept pageSize and nextCursor as cursor. Use view=diagnostics for timing and errors. includeUsage adds provider totals. fields selects response keys, withNestedWorkflows adds child summaries, stateKeys filters included state.",
+            "Read status, progress and available actions. Use view=steps for execution outcomes and checkpoints or view=events for changes after a sequence. Both accept pageSize and nextCursor as cursor. Use view=diagnostics for timing and errors. includeUsage adds provider totals. fields selects response keys, withNestedWorkflows adds child summaries, stateKeys filters included state. To read one private review revision explicitly use view=message, suspensionId and messageVersion.",
             "runId",
-            "view afterSequence cursor pageSize includeState includeUsage fields stateKeys withNestedWorkflows",
+            "view afterSequence cursor pageSize includeState includeUsage fields stateKeys withNestedWorkflows suspensionId messageVersion",
         ),
         "workflow_run_wait" => (
             "Call once with runId to wait for completion, suspension, pause or a blocked run. On suspension inspect kind. Messages await the user in the timeline. No default timeout. For the next change only, set mode=progress and pass afterSequence. For live parts use mode=stream with afterSequence and continue with throughSequence and streamCursor. Runs with messages omit live text, custom parts and the final result from the stream. For durable events use mode=events with afterSequence, then continue from throughSequence. timeoutMs ends only this wait.",
@@ -72,6 +72,11 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "Stop before dispatching the next step. Already accepted work can finish.",
             "runId requestId",
             "",
+        ),
+        "workflow_message_update" => (
+            "Update the Markdown of a pending editable workflow message at expectedVersion. For append send only new text. For replace send the entire revised report. Set notify=true for urgent updates. Returns the new version. Never submits a reply.",
+            "runId suspensionId expectedVersion markdown requestId",
+            "notify",
         ),
         "workflow_run_resume" => (
             "Resume a pause by runId. To recheck active work without replay use recover=true with runId or a workflowId and optional cursor. Pass expectedSequence for conditional resume, required in per-step mode. With expectedSequence, perStep=true advances one stage and pauses again, false continues automatically. Only for a form (kind=input), relay the user's answer with suspensionId or a unique resumeLabel and schema-valid resumeData. Messages require a human reply in the timeline. Protected actions require human approval.",
@@ -101,13 +106,15 @@ pub(crate) fn schema(name: &str) -> Value {
                 json!({"type":"integer","minimum":1,"maximum":100,"default":50})
             }
             "view" if name == "workflow_list" => json!({"type":"string","enum":["runs","stats"]}),
-            "pageSize" | "otherRevision" | "expectedSequence" => {
+            "pageSize" | "otherRevision" | "expectedSequence" | "messageVersion"
+            | "expectedVersion" => {
                 json!({"type":"integer","minimum":1})
             }
             "includeUsage" => {
                 json!({"type":"boolean","description":"Read current provider totals by step and purpose. Background work can add charges after completion. Report externalUsage.samples separately as non-additive CLI counters."})
             }
-            "recover"
+            "notify"
+            | "recover"
             | "withNestedWorkflows"
             | "startPaused"
             | "includeInput"
@@ -158,7 +165,7 @@ pub(crate) fn schema(name: &str) -> Value {
                 json!({"type":"integer","minimum":0,"description":"Optional observation window in milliseconds. Omit to keep waiting. Zero returns immediately."})
             }
             "definition" => {
-                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of bail, tripwire, sleep, sleepUntil, input, agent, classifier, state, mapping, tool, Python or Node.js code, parallel, conditional, loop, foreach and pinned workflow steps with optional retryConfig. See workflow_catalog."})
+                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of bail, tripwire, sleep, sleepUntil, input, readMessage, agent, classifier, state, mapping, tool, Python or Node.js code, parallel, conditional, loop, foreach and pinned workflow steps with optional retryConfig. See workflow_catalog."})
             }
             "bundle" => {
                 json!({"type":"object","required":["root","workflows"],"additionalProperties":false,"properties":{
@@ -193,6 +200,13 @@ pub(crate) fn schema(name: &str) -> Value {
         shape["if"] = json!({"required":["stateKeys"]});
         shape["then"] =
             json!({"required":["includeState"],"properties":{"includeState":{"const":true}}});
+    }
+    if name == "workflow_run_get" {
+        shape["allOf"] = json!([{
+            "if":{"anyOf":[{"required":["suspensionId"]},{"required":["messageVersion"]},
+                {"required":["view"],"properties":{"view":{"const":"message"}}}]},
+            "then":{"required":["view","suspensionId","messageVersion"],"properties":{"view":{"const":"message"}},"maxProperties":4}
+        }]);
     }
     if name == "workflow_run_resume" {
         shape["dependentRequired"] = json!({"suspensionId":["resumeData"],"resumeLabel":["resumeData"],"perStep":["expectedSequence"]});
@@ -246,6 +260,19 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
         }
         if args.get(key).is_none() {
             return Err(InvalidArguments(format!("missing {key}")));
+        }
+    }
+    if name == "workflow_run_get" {
+        let message = args.get("view").and_then(Value::as_str) == Some("message");
+        if (message || args.contains_key("messageVersion") || args.contains_key("suspensionId"))
+            && !(message
+                && args.contains_key("messageVersion")
+                && args.contains_key("suspensionId")
+                && args.len() == 4)
+        {
+            return Err(invalid(
+                "Use runId, view=message, suspensionId and messageVersion together",
+            ));
         }
     }
     if name == "workflow_run_resume" {

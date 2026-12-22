@@ -1,0 +1,26 @@
+{
+  "id": "sentry-review",
+  "description": "Review the latest error report",
+  "inputSchema": {
+    "type": "object",
+    "required": ["report"],
+    "properties": {"report": {"type": "string", "minLength": 1}}
+  },
+  "outputSchema": {"type": "object"},
+  "graph": [
+    {
+      "type": "input",
+      "id": "review",
+      "control": "message",
+      "question": "Which issues should I fix?",
+      "messagePath": "/report",
+      "messageKey": "sentry-review",
+      "updatePolicy": "replace",
+      "notifyOnUpdate": false,
+      "actions": [
+        {"id": "fix", "label": "Fix all"},
+        {"id": "skip", "label": "Skip"}
+      ]
+    }
+  ]
+}

@@ -221,16 +221,26 @@ pub async fn project_cli_runtime_pending_request<C: ConnectionTrait>(
             .await;
     }
 
-    let original = approval_block_sort_key(&turn_model, request);
-    let suffix = format!("approval:{}", request.request_id);
-    let after_prompt = projected_turn_block_sort_key(db, &turn_model, 150, &suffix).await?;
-    let sort_key = if after_prompt > turn_block_sort_key(&turn_model, 150, &suffix) {
-        original.max(after_prompt)
+    let block_id = approval_block_id(&turn_model.id, &request.request_id);
+    let sort_key = if request.is_workflow_message()
+        && let Some(previous) =
+            timeline_repository::find_thread_timeline_block_by_id(db, &thread_model.id, &block_id)
+                .await?
+    {
+        // Revisions and closure retain the position of the original report.
+        previous.sort_key
     } else {
-        original
+        let original = approval_block_sort_key(&turn_model, request);
+        let suffix = format!("approval:{}", request.request_id);
+        let after_prompt = projected_turn_block_sort_key(db, &turn_model, 150, &suffix).await?;
+        if after_prompt > turn_block_sort_key(&turn_model, 150, &suffix) {
+            original.max(after_prompt)
+        } else {
+            original
+        }
     };
     let block = ThreadTimelineBlockRecord {
-        block_id: approval_block_id(turn_model.id.as_str(), request.request_id.as_str()),
+        block_id,
         workspace_id: thread_model.workspace_id.clone(),
         thread_id: thread_model.id.clone(),
         turn_id: Some(turn_model.id.clone()),

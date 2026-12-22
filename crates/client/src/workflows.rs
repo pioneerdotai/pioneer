@@ -5,6 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use pioneer_protocol::{WorkflowGetParams, WorkflowGetResponse, constants::methods};
+pub use pioneer_protocol::{WorkflowOverlapPolicy, WorkflowSchedule, WorkflowTimer};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -77,6 +78,7 @@ impl WorkflowRead {
 /// Indices are local to a revision. Synthetic boundaries never share an ID
 /// namespace with user-defined steps, even when a step is named "input".
 pub struct WorkflowGraph {
+    pub schedules: Vec<WorkflowSchedule>,
     pub head_revision: i64,
     pub nodes: Vec<WorkflowNode>,
     pub sequence: Vec<usize>,
@@ -93,6 +95,33 @@ pub struct WorkflowNode {
     pub predicate: Option<Value>,
 }
 
+impl WorkflowNode {
+    pub fn is_message(&self) -> bool {
+        self.kind == "input" && self.fields["control"] == "message"
+    }
+
+    pub fn choices(&self) -> Option<&[Value]> {
+        if self.kind != "input"
+            || self.fields["control"]
+                .as_str()
+                .is_some_and(|c| c != "select")
+        {
+            return None;
+        }
+        let schema = &self.fields["resumeSchema"];
+        if let Some(values) = schema["enum"].as_array() {
+            return Some(values);
+        }
+        let fields = schema["properties"].as_object()?;
+        if fields.len() != 1 {
+            return None;
+        }
+        fields.values().next()?["enum"]
+            .as_array()
+            .map(Vec::as_slice)
+    }
+}
+
 pub struct Binding {
     pub source: usize,
     pub target: usize,
@@ -104,6 +133,7 @@ fn path(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
         Value::String(s) => s.clone(),
+        Value::Array(parts) => parts.iter().map(path).collect::<Vec<_>>().join("."),
         _ => v.to_string(),
     }
 }
@@ -119,10 +149,17 @@ impl WorkflowGraph {
             .as_str()
             .context("missing step type")?
             .to_owned();
+        // The description on a question can contain a whole Markdown report.
         let title = fields["metadata"]["title"]
             .as_str()
             .or_else(|| fields["metadata"]["label"].as_str())
-            .or_else(|| fields["description"].as_str())
+            .or_else(|| match kind.as_str() {
+                "input" if fields["control"] == "message" => fields["question"].as_str(),
+                "input" => fields["description"]
+                    .as_str()
+                    .filter(|s| !s.contains('\n') && s.chars().count() <= 80),
+                _ => fields["description"].as_str(),
+            })
             .or_else(|| fields["id"].as_str())
             .unwrap_or_default()
             .to_owned();
@@ -162,6 +199,7 @@ impl WorkflowGraph {
     fn from_response(mut response: WorkflowGetResponse) -> Result<Self> {
         let mut graph = Self {
             head_revision: response.head_revision,
+            schedules: response.schedules,
             nodes: vec![],
             sequence: vec![],
             bindings: vec![],
@@ -251,6 +289,34 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn distinguishes_forms_from_messages_without_using_a_report_as_the_title() {
+        // A server released before the calendar projection omitted schedules.
+        let response = serde_json::from_value(json!({
+            "workflow_id":"w","revision":1,"head_revision":1,"step_outputs":{},
+            "definition":{"id":"w","inputSchema":true,"outputSchema":true,"graph":[
+                {"id":"direct","type":"input","question":"Which?", "resumeSchema":{"enum":["a","b"]}},
+                {"id":"wrapped","type":"input","control":"select","question":"Which?",
+                    "resumeSchema":{"properties":{"choice":{"enum":["a","b","c"]}}}},
+                {"id":"typed","type":"input","control":"input","question":"Which?", "resumeSchema":{"enum":["a","b"]}},
+                {"id":"review","type":"input","control":"message","question":"Proceed?",
+                    "description":"Long report","messagePath":"/report"}
+            ]},
+            "connections":[{"target":{"stepId":"review","path":"messagePath"},
+                "sources":[{"stepId":"typed","path":"/report"}]}]
+        })).unwrap();
+        let graph = WorkflowGraph::from_response(response).unwrap();
+        assert!(graph.schedules.is_empty());
+        assert_eq!(graph.nodes[1].choices().unwrap().len(), 2);
+        assert_eq!(graph.nodes[2].choices().unwrap().len(), 3);
+        assert!(graph.nodes[3].choices().is_none());
+        assert!(!graph.nodes[3].is_message());
+        assert!(graph.nodes[4].is_message());
+        assert_eq!(graph.nodes[4].title, "Proceed?");
+        assert_eq!(graph.bindings[0].from, "/report");
+        assert_eq!(graph.bindings[0].to, "messagePath");
+    }
+
+    #[test]
     fn displays_resolved_details_only_on_the_matching_step() {
         let graph = WorkflowGraph::from_response(WorkflowGetResponse {
             workflow_id: "w".into(),
@@ -260,6 +326,7 @@ mod tests {
                 {"id":"child","type":"workflow","workflowId":"w2"},
                 {"id":"read","type":"tool","toolId":"orders.get"}
             ]}),
+            schedules: vec![],
             connections: vec![],
             pinned_revisions: [("child".to_owned(), 2)].into(),
             tool_effects: [("read".to_owned(), "read".to_owned())].into(),
@@ -281,6 +348,7 @@ mod tests {
                     {"id":"input","type":"agent","inputMapping":{"id":"m","type":"mapping"}}
                 ]}
             ]}),
+            schedules: vec![],
             connections: vec![json!({"target":{"kind":"output","path":"result"},"sources":[{"stepId":"input","path":"answer"}]})],
             pinned_revisions: Default::default(),
             tool_effects: Default::default(),

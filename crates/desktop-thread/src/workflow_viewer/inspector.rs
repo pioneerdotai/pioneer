@@ -58,7 +58,11 @@ impl Viewer {
                     .text_xl()
                     .line_height(rems(1.75))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(if node.title.is_empty() {
+                    .child(if matches!(node.kind.as_str(), "start" | "end") {
+                        boundary(node).0
+                    } else if node.title.is_empty()
+                        || (node.is_message() && f["question"] == node.title.as_str())
+                    {
                         name.clone()
                     } else {
                         node.title.clone()
@@ -231,6 +235,44 @@ impl Viewer {
                     el.child(rows_view.children(rows))
                 })
         };
+        if node.kind == "start" && !doc.schedules.is_empty() {
+            let pair = |key: String, text: String| {
+                field_value(
+                    key,
+                    div().font_weight(FontWeight::MEDIUM).child(text),
+                    muted,
+                )
+            };
+            let mut rows = Vec::new();
+            for (index, schedule) in doc.schedules.iter().enumerate() {
+                if index > 0 {
+                    rows.push(div().w_full().h_px().bg(border).my_1());
+                }
+                if doc.schedules.len() > 1 || schedule.title.is_some() {
+                    let title = schedule.title.clone().unwrap_or_else(|| {
+                        t!("workflow.schedule_index", index = index + 1).to_string()
+                    });
+                    rows.push(labeled_icon("calendar-clock", 16., muted, title));
+                }
+                let (description, zone, overlap) = schedules::describe(&schedule.timer);
+                rows.push(pair(t!("workflow.schedule").to_string(), description));
+                if let Some(zone) = zone {
+                    rows.push(pair(t!("workflow.timezone").to_string(), zone));
+                }
+                if let Some(policy) = overlap {
+                    rows.push(pair(t!("workflow.overlap").to_string(), policy));
+                }
+                let state = match schedule.state.as_str() {
+                    "paused" => Some(t!("timeline.workflow.trigger.paused").to_string()),
+                    "finished" => Some(t!("timeline.workflow.trigger.finished").to_string()),
+                    _ => None,
+                };
+                if let Some(state) = state {
+                    rows.push(pair(t!("workflow.state").to_string(), state));
+                }
+            }
+            body = body.child(section("launch", t!("workflow.launch").to_string(), rows));
+        }
         if !params.is_empty() {
             body = body.child(section(
                 "parameters",
@@ -303,26 +345,28 @@ impl Viewer {
     }
 }
 
+fn field_value(key: String, value: Div, muted: Hsla) -> Div {
+    v_flex()
+        .w_full()
+        .flex_none()
+        .gap_2()
+        .text_sm()
+        .line_height(rems(1.25))
+        .child(
+            div()
+                .text_xs()
+                .line_height(rems(1.))
+                .text_color(muted)
+                .child(key),
+        )
+        .child(value.w_full().min_w_0().whitespace_normal())
+}
+
 fn properties(id: usize, doc: &WorkflowGraph, muted: Hsla) -> Vec<Div> {
     let node = &doc.nodes[id];
     let f = &node.fields;
     let mut rows = Vec::new();
-    let parameter = |key: String, value: Div| {
-        v_flex()
-            .w_full()
-            .flex_none()
-            .gap_2()
-            .text_sm()
-            .line_height(rems(1.25))
-            .child(
-                div()
-                    .text_xs()
-                    .line_height(rems(1.))
-                    .text_color(muted)
-                    .child(key),
-            )
-            .child(value.w_full().min_w_0().whitespace_normal())
-    };
+    let parameter = |key, value| field_value(key, value, muted);
     let pair = |key: String, text: String| {
         parameter(key, div().font_weight(FontWeight::MEDIUM).child(text))
     };
@@ -440,10 +484,147 @@ fn properties(id: usize, doc: &WorkflowGraph, muted: Hsla) -> Vec<Div> {
                 rows.push(details(t!("workflow.approval").to_string(), q.to_owned()));
             }
         }
-        "input" => rows.push(details(
-            t!("workflow.input").to_string(),
-            scalar(&f["question"]),
-        )),
+        "input" if node.is_message() => {
+            rows.push(pair(
+                t!("workflow.input").to_string(),
+                scalar(&f["question"]),
+            ));
+            let mut content = Vec::new();
+            if let Some(lead) = f["description"].as_str().filter(|s| !s.is_empty()) {
+                content.push(lead.to_owned());
+            }
+            if let Some(binding) = doc
+                .bindings
+                .iter()
+                .find(|b| b.target == id && b.to == "messagePath")
+            {
+                let origin = &doc.nodes[binding.source];
+                let name = if origin.kind == "start" {
+                    boundary(origin).0
+                } else {
+                    origin.title.clone()
+                };
+                content.push(if binding.from.is_empty() {
+                    name
+                } else {
+                    format!("{name} → {}", message_source(origin, &binding.from, false))
+                });
+            } else if let Some(path) = f["messagePath"].as_str() {
+                content.push(pointer_label(path));
+            }
+            if !content.is_empty() {
+                rows.push(details(
+                    t!("workflow.content").to_string(),
+                    content.join("\n\n"),
+                ));
+            }
+            // Inert copies of the timeline's wrapped ghost actions. They must
+            // never focus, send a reply or look disabled in the read-only view.
+            let labels = f["actions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["label"].as_str().map(str::to_owned))
+                .chain(std::iter::once(format!("{}…", t!("approval.answer"))));
+            rows.push(parameter(
+                t!("workflow.actions").to_string(),
+                h_flex().flex_wrap().gap_2().children(labels.map(|label| {
+                    h_flex()
+                        .min_h_8()
+                        .px_4()
+                        .rounded_full()
+                        .max_w_full()
+                        .items_center()
+                        .justify_center()
+                        .child(div().min_w_0().whitespace_normal().child(label))
+                })),
+            ));
+            let policy = f["updatePolicy"].as_str().unwrap_or("locked");
+            let mode = match policy {
+                "append" => t!("workflow.append_report"),
+                "replace" => t!("workflow.replace_report"),
+                _ => t!("workflow.locked"),
+            };
+            rows.push(pair(t!("workflow.updates").to_string(), mode.to_string()));
+            if let Some(key) = f["messageKey"].as_str() {
+                rows.push(pair(t!("workflow.message_key").to_string(), key.to_owned()));
+            }
+            if policy != "locked" {
+                let notify = if let Some(pointer) = f["notifyPath"].as_str() {
+                    let field = doc
+                        .bindings
+                        .iter()
+                        .find(|b| b.target == id && b.to == "notifyPath")
+                        .map(|b| message_source(&doc.nodes[b.source], pointer, true))
+                        .unwrap_or_else(|| pointer_label(pointer));
+                    t!("workflow.when_true", field = field).to_string()
+                } else if f["notifyOnUpdate"] == true {
+                    t!("workflow.each_update").to_string()
+                } else {
+                    t!("workflow.silent").to_string()
+                };
+                rows.push(pair(t!("workflow.notify").to_string(), notify));
+            }
+        }
+        "input" => {
+            rows.push(pair(
+                t!("workflow.input").to_string(),
+                scalar(&f["question"]),
+            ));
+            if let Some(description) = f["description"]
+                .as_str()
+                .filter(|s| !s.is_empty() && *s != node.title.as_str())
+            {
+                rows.push(details(
+                    t!("workflow.content").to_string(),
+                    description.to_owned(),
+                ));
+            }
+            let choices = node.choices();
+            let control = if choices.is_some() {
+                t!("workflow.single_choice")
+            } else if f["control"] == "textarea" {
+                t!("workflow.multiline")
+            } else {
+                t!("workflow.text")
+            };
+            rows.push(pair(
+                t!("workflow.response_type").to_string(),
+                control.to_string(),
+            ));
+            if let Some(options) = choices {
+                rows.push(parameter(
+                    t!("workflow.options").to_string(),
+                    v_flex().gap_3().children(options.iter().map(|value| {
+                        let label = value
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| value.to_string());
+                        labeled_icon("circle", 16., muted, label)
+                    })),
+                ));
+            }
+        }
+        "readMessage" => {
+            rows.push(pair(
+                t!("workflow.message_key").to_string(),
+                scalar(&f["messageKey"]),
+            ));
+            if let Some(review) = doc
+                .nodes
+                .iter()
+                .find(|n| n.is_message() && n.fields["messageKey"] == f["messageKey"])
+            {
+                rows.push(pair(
+                    t!("workflow.related_step").to_string(),
+                    review.title.clone(),
+                ));
+            }
+            rows.push(details(
+                t!("workflow.read_which").to_string(),
+                t!("workflow.read_pending").to_string(),
+            ));
+        }
         "mapping" => {
             if let Some(config) = f["mapConfig"].as_object() {
                 for (name, v) in config {
@@ -536,6 +717,25 @@ fn connections(id: usize, doc: &WorkflowGraph, input: bool, muted: Hsla) -> Vec<
         } else {
             target.title.clone()
         };
+        if input && node.is_message() && matches!(local.as_str(), "messagePath" | "notifyPath") {
+            let notify = local == "notifyPath";
+            let key = pointer_label(remote);
+            let detail = if remote.is_empty() {
+                origin
+            } else {
+                format!("{origin} / {key}")
+            };
+            rows.push(row(
+                if notify {
+                    "toggle-right"
+                } else {
+                    "text-align-start"
+                },
+                message_source(target, remote, notify),
+                detail,
+            ));
+            continue;
+        }
         // One binding can carry an entire object. Show its individual fields
         // using the declared names and the schema of the source step.
         if input && local.is_empty() && remote.is_empty() {
@@ -548,7 +748,16 @@ fn connections(id: usize, doc: &WorkflowGraph, input: bool, muted: Hsla) -> Vec<
                     .unwrap_or(&target.fields["outputSchema"])
             };
             if let Some(props) = upstream["properties"].as_object().filter(|p| !p.is_empty()) {
-                for (key, def) in props {
+                for (key, def) in ordered_fields(target, props) {
+                    if let Some((icon, label)) = feedback_field(target, key) {
+                        // kind distinguishes clicks from text replies and is
+                        // listed on the producer's output and in technical data.
+                        if key != "kind" {
+                            rows.push(row(icon, label, format!("{origin} / {key}")));
+                        }
+                        linked.insert(key.as_str());
+                        continue;
+                    }
                     let field = fields.and_then(|m| m.get(key)).unwrap_or(def);
                     let label = field["title"]
                         .as_str()
@@ -567,6 +776,16 @@ fn connections(id: usize, doc: &WorkflowGraph, input: bool, muted: Hsla) -> Vec<
         // The result section describes the emitted value. Its consumers
         // are already visible on the data layer.
         if !input && !schema.is_null() {
+            continue;
+        }
+        if input && let Some((icon, label)) = feedback_field(target, remote) {
+            let label = if local.is_empty() || local == remote {
+                label
+            } else {
+                local.clone()
+            };
+            rows.push(row(icon, label, format!("{origin} / {remote}")));
+            linked.insert(local.as_str());
             continue;
         }
         let def = fields.and_then(|m| m.get(local)).unwrap_or(schema);
@@ -588,7 +807,24 @@ fn connections(id: usize, doc: &WorkflowGraph, input: bool, muted: Hsla) -> Vec<
         }
     }
     if let Some(props) = fields {
-        for (name, def) in props {
+        for (name, def) in ordered_fields(node, props) {
+            if !input && node.choices().is_some() {
+                let detail = if def["type"] == "string" {
+                    t!("workflow.text").to_string()
+                } else {
+                    shape(def)
+                };
+                rows.push(row(
+                    shape_icon(def),
+                    t!("workflow.chosen").to_string(),
+                    format!("{detail} / {name}"),
+                ));
+                continue;
+            }
+            if !input && let Some((icon, label)) = feedback_field(node, name) {
+                rows.push(row(icon, label, format!("{} / {name}", shape(def))));
+                continue;
+            }
             if linked.contains(name.as_str()) {
                 continue;
             }
@@ -621,10 +857,16 @@ fn connections(id: usize, doc: &WorkflowGraph, input: bool, muted: Hsla) -> Vec<
                 t!("workflow.reply").to_string()
             } else if input {
                 t!("workflow.inputs").to_string()
+            } else if node.choices().is_some() {
+                t!("workflow.chosen").to_string()
             } else {
                 t!("workflow.outputs").to_string()
             },
-            shape(schema),
+            if node.choices().is_some() && schema["type"] == "string" {
+                t!("workflow.text").to_string()
+            } else {
+                shape(schema)
+            },
         ));
     }
     rows

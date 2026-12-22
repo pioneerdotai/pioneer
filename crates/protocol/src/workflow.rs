@@ -25,4 +25,45 @@ pub struct WorkflowGetResponse {
     #[serde(default)]
     pub tool_effects: std::collections::BTreeMap<String, String>,
     pub step_outputs: std::collections::BTreeMap<String, Value>,
+    /// Current calendar bindings pinned to this revision, separate from the saved graph.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedules: Vec<WorkflowSchedule>,
+}
+
+/// Only display fields may cross this boundary. In particular this omits
+/// launch arguments, subscription details, credentials and run history.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkflowSchedule {
+    pub title: Option<String>,
+    pub state: String,
+    pub timer: WorkflowTimer,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkflowTimer {
+    ScheduledAt {
+        at: i64,
+        timezone: Option<String>,
+    },
+    Interval {
+        seconds: i64,
+        overlap: WorkflowOverlapPolicy,
+    },
+    Cron {
+        expression: String,
+        timezone: String,
+        overlap: WorkflowOverlapPolicy,
+    },
+}
+
+// Bindings persisted before the policy existed permitted concurrent runs.
+// New recurring schedules explicitly select Skip when created.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowOverlapPolicy {
+    #[default]
+    Allow,
+    Skip,
+    QueueLatest,
 }

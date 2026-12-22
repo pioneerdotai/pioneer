@@ -2,7 +2,9 @@
 //! of the questions still open in this run, never a unit of execution.
 use super::*;
 use crate::schema::Schema;
+pub(super) mod messages;
 use anyhow::{Context, ensure};
+use messages::Edit;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -19,6 +21,8 @@ pub struct Prompt {
     pub(super) actions: Vec<MessageAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) message_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) edit: Option<Edit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,11 +79,22 @@ impl Prompt {
 
     pub(super) fn render(&self, input: &Value) -> Option<Self> {
         let mut prompt = self.clone();
+        if let Some(edit) = prompt.edit.as_mut()
+            && let Some(path) = edit.notify_path.take()
+        {
+            edit.notify = input.pointer(&path)?.as_bool()?;
+        }
         if let Some(path) = prompt.message_path.take() {
             let report = input
                 .pointer(&path)?
                 .as_str()
                 .filter(|s| !s.trim().is_empty())?;
+            // Only append the fresh part on later scans, without the static lead.
+            if let Some(edit) = prompt.edit.as_mut()
+                && edit.policy == messages::Policy::Append
+            {
+                edit.lead_bytes = prompt.description.as_ref().map_or(0, |lead| lead.len() + 2);
+            }
             prompt.description = Some(match prompt.description {
                 Some(lead) => format!("{lead}\n\n{report}"),
                 None => report.to_owned(),
@@ -134,6 +149,7 @@ impl Prompt {
         Ok(Self {
             actions: vec![],
             message_path: None,
+            edit: None,
             resume_label: None,
             suspend_data: None,
             question,
@@ -160,6 +176,7 @@ impl Prompt {
         Self {
             actions: vec![],
             message_path: None,
+            edit: None,
             resume_label: None,
             suspend_data: None,
             question: approval.question.clone(),
@@ -179,6 +196,7 @@ pub(super) enum Reply {
     Text(String),
     Choice(usize),
     Message {
+        version: Option<u64>,
         action: Option<String>,
         text: String,
         attachments: Vec<Value>,
@@ -211,8 +229,13 @@ impl Suspension {
         // Only the timeline projection may see a report. This view also feeds
         // canonical workflow_run events, wait/stream, tool results and history.
         if self.message() {
-            return json!({"suspensionId":self.id,"stepPath":self.step,"kind":"message",
+            let mut view = json!({"suspensionId":self.id,"stepPath":self.step,"kind":"message",
                 "availableActions":[],"expiresAt":self.prompt.expires_at});
+            if let Some(edit) = &self.prompt.edit {
+                view["messageVersion"] = json!(edit.version);
+                view["updatePolicy"] = json!(edit.policy);
+            }
+            return view;
         }
         let mut v = json!(self.prompt);
         v["suspensionId"] = json!(self.id);
@@ -430,11 +453,19 @@ impl Run {
             .flat_map(|run| &run.waits)
             .filter(|w| w.pending() && w.message())
         {
+            let mut question = json!({"control":"message","id":w.id,"stepPath":w.step,
+                "title":self.title,"question":w.prompt.question,"description":w.prompt.description,
+                "actions":w.prompt.actions,"expiresAt":w.prompt.expires_at});
+            if let Some(edit) = &w.prompt.edit {
+                question["messageVersion"] = json!(edit.version);
+                question["updatedAtMs"] = json!(edit.updated_at);
+                question["notify"] = json!(edit.notify);
+            }
             forms.push(Questionnaire {
-                request_id: w.form.clone(), sequence, answer: None,
-                questions: vec![json!({"control":"message","id":w.id,"stepPath":w.step,
-                  "title":self.title,"question":w.prompt.question,"description":w.prompt.description,
-                  "actions":w.prompt.actions,"expiresAt":w.prompt.expires_at})],
+                request_id: w.form.clone(),
+                sequence,
+                answer: None,
+                questions: vec![question],
             });
         }
         forms
@@ -560,6 +591,7 @@ impl Run {
         ensure!(!w.prompt.expired(), "suspension_expired");
         let reply = if w.message() {
             let Reply::Message {
+                version,
                 action,
                 text,
                 attachments,
@@ -568,7 +600,11 @@ impl Run {
                 anyhow::bail!("human_reply_required");
             };
             ensure!(form.is_some(), "human_reply_required");
-            let data = if let Some(id) = action {
+            ensure!(
+                version == w.prompt.edit.as_ref().map(|edit| edit.version),
+                "message_version_conflict"
+            );
+            let mut data = if let Some(id) = action {
                 let button = w
                     .prompt
                     .actions
@@ -587,6 +623,9 @@ impl Run {
                 );
                 json!({"kind":"reply","action":"","text":text,"attachments":attachments})
             };
+            if let Some(edit) = &w.prompt.edit {
+                data["reviewedMessage"] = w.prompt.reviewed(edit);
+            }
             Reply::Data(data)
         } else {
             match reply {
@@ -623,7 +662,12 @@ impl Run {
             (None, Reply::Data(data)) => {
                 ensure!(w.prompt.schema.check(data).is_ok(), "invalid_resume_data");
                 if w.message() {
-                    self.message_answers.insert(w.form.clone(), data.clone());
+                    let mut answer = data.clone();
+                    answer
+                        .as_object_mut()
+                        .expect("message reply")
+                        .remove("reviewedMessage");
+                    self.message_answers.insert(w.form.clone(), answer);
                 }
             }
             _ => anyhow::bail!("invalid_resume_data"),
@@ -663,6 +707,7 @@ pub async fn respond_to_questionnaire(
         .context("invalid_resume_data")?;
     let reply = match response["decision"].as_str() {
         Some("message") => Reply::Message {
+            version: response["messageVersion"].as_u64(),
             action: response
                 .get("action")
                 .map(|v| v.as_str().map(str::to_owned).context("invalid_resume_data"))

@@ -4,6 +4,7 @@
 use super::*;
 use anyhow::{Context, bail, ensure};
 use pioneer_crud::{CrudStore, WORKFLOW_PAGE};
+use pioneer_protocol::{WorkflowOverlapPolicy as OverlapPolicy, WorkflowSchedule, WorkflowTimer};
 use pioneer_triggers::{CatchUpPolicy, Schedule, Scheduler, TriggerSpec};
 use service::{load, string};
 use std::sync::Mutex;
@@ -201,16 +202,6 @@ enum State {
     Paused,
     Finished,
     Deleted,
-}
-// A missing field in an existing binding preserves the pre-policy behavior.
-// New recurring schedules choose Skip explicitly at creation.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum OverlapPolicy {
-    #[default]
-    Allow,
-    Skip,
-    QueueLatest,
 }
 
 #[derive(Deserialize)]
@@ -418,6 +409,75 @@ async fn binding_page(
         }
     }
 }
+/// Project the calendar only. Never return the trigger view or the run template.
+pub(super) async fn viewer_schedules(
+    store: &CrudStore,
+    scope: &Scope,
+    workflow: &str,
+    revision: i64,
+) -> Result<Vec<WorkflowSchedule>> {
+    let mut schedules = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let (page, next) = binding_page(store, scope, Some(workflow), &cursor).await?;
+        for (_, binding) in page {
+            if binding.template.revision != revision {
+                continue;
+            }
+            let overlap = binding.overlap_policy;
+            let timer = match binding.spec.timer() {
+                Some(TriggerSpec::ScheduledAt {
+                    scheduled_at,
+                    timezone,
+                    ..
+                }) => WorkflowTimer::ScheduledAt {
+                    at: scheduled_at,
+                    timezone,
+                },
+                Some(TriggerSpec::Interval {
+                    interval_seconds, ..
+                }) => WorkflowTimer::Interval {
+                    seconds: interval_seconds,
+                    overlap,
+                },
+                Some(TriggerSpec::Cron {
+                    cron_expr,
+                    timezone,
+                    ..
+                }) => WorkflowTimer::Cron {
+                    expression: cron_expr,
+                    timezone,
+                    overlap,
+                },
+                _ => continue,
+            };
+            let state = match binding.state {
+                State::Active => "active",
+                State::Paused => "paused",
+                State::Finished => "finished",
+                State::Deleted => continue,
+            };
+            let title = binding.metadata.as_ref().and_then(|m| {
+                ["title", "name"].into_iter().find_map(|k| {
+                    m.get(k)?
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+            });
+            schedules.push(WorkflowSchedule {
+                title,
+                state: state.into(),
+                timer,
+            });
+        }
+        let Some(next) = next else { break };
+        cursor = next;
+    }
+    Ok(schedules)
+}
+
 impl WorkflowService {
     // URLs are issued only for explicit management/detail, never stored in
     // receipts, cards, graph revisions or the schedule collection.

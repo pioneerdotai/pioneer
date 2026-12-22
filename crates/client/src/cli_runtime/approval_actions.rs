@@ -50,6 +50,10 @@ pub struct ApprovalActionPublication {
     pub state: ApprovalActionState,
 }
 impl ApprovalActionPublication {
+    pub fn workflow_message_version(&self) -> Option<u64> {
+        self.request.as_ref()?.workflow_message()?["messageVersion"].as_u64()
+    }
+
     pub fn can_answer_workflow_message(&self) -> bool {
         self.can_respond
             && self.request_generation.is_some()

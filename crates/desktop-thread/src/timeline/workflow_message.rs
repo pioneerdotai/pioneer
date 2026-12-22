@@ -75,13 +75,19 @@ impl RowPresentation {
                     .collect(),
             ),
             workflow_request_id: None,
+            workflow_message_version: None,
             workflow_quote: None,
         };
-        let pending = view.filter(|_| open);
+        let pending = view.filter(|view| {
+            open && view
+                .read(cx)
+                .matches_message(question["messageVersion"].as_u64())
+        });
         let reply = pending
             .filter(|view| view.read(cx).can_answer_message())
             .map(|_| ComposerReplyTarget {
                 workflow_request_id: Some(row.request.request_id.clone()),
+                workflow_message_version: question["messageVersion"].as_u64(),
                 ..target.clone()
             });
         let quick_replies = pending.filter(|view| view.read(cx).has_workflow_quick_replies());
@@ -90,6 +96,22 @@ impl RowPresentation {
             workflow_quote: Some(format!("{heading}\n{body}")),
             ..target
         });
+        let heading = match question["updatedAtMs"]
+            .as_i64()
+            .and_then(chrono::DateTime::from_timestamp_millis)
+        {
+            Some(date) => {
+                let time = date
+                    .with_timezone(&chrono::Local)
+                    .format("%H:%M")
+                    .to_string();
+                format!(
+                    "{heading} · {}",
+                    t!("timeline.workflow.updated", time = time)
+                )
+            }
+            None => heading,
+        };
         let menu_reply = reply.clone();
         let owner = self.actions.owner.clone();
         let copy = body.clone();

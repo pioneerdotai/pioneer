@@ -12960,6 +12960,7 @@ version = "1.11.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "chrono-tz",
  "cpal",
  "futures-util",
  "gpui-flow",

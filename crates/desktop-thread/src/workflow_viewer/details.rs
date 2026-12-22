@@ -166,12 +166,14 @@ pub(super) fn shape_icon(v: &Value) -> &'static str {
     }
 }
 
-enum Count {
+pub(super) enum Count {
+    Actions,
+    Options,
     Fields,
     Branches,
 }
 
-fn counted(what: Count, count: usize) -> String {
+pub(super) fn counted(what: Count, count: usize) -> String {
     let ending = if &*rust_i18n::locale() == "ru" && !(11..=14).contains(&(count % 100)) {
         count % 10
     } else if count == 1 {
@@ -180,6 +182,12 @@ fn counted(what: Count, count: usize) -> String {
         0
     };
     match (what, ending) {
+        (Count::Actions, 1) => t!("workflow.actions_one", count = count),
+        (Count::Actions, 2..=4) => t!("workflow.actions_few", count = count),
+        (Count::Actions, _) => t!("workflow.actions_many", count = count),
+        (Count::Options, 1) => t!("workflow.options_one", count = count),
+        (Count::Options, 2..=4) => t!("workflow.options_few", count = count),
+        (Count::Options, _) => t!("workflow.options_many", count = count),
         (Count::Fields, 1) => t!("workflow.fields_one", count = count),
         (Count::Fields, 2..=4) => t!("workflow.fields_few", count = count),
         (Count::Fields, _) => t!("workflow.fields_many", count = count),
@@ -401,10 +409,107 @@ pub(super) fn state_action(node: &WorkflowNode, doc: &WorkflowGraph) -> String {
     }
 }
 
+/// A JSON pointer is relative to the upstream value. Split before decoding
+/// so a literal slash in a field name cannot turn into an extra path segment.
+pub(super) fn pointer_label(pointer: &str) -> String {
+    if pointer.is_empty() {
+        return t!("workflow.inputs").to_string();
+    }
+    pointer
+        .strip_prefix('/')
+        .unwrap_or(pointer)
+        .split('/')
+        .map(|s| s.replace("~1", "/").replace("~0", "~"))
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+pub(super) fn message_source(origin: &WorkflowNode, pointer: &str, notify: bool) -> String {
+    let schema = &origin.fields[if origin.kind == "start" {
+        "inputSchema"
+    } else {
+        "outputSchema"
+    }];
+    let mut def = schema;
+    if let Some(p) = pointer.strip_prefix('/') {
+        for token in p.split('/') {
+            let key = token.replace("~1", "/").replace("~0", "~");
+            def = if def["type"] == "array" {
+                &def["items"]
+            } else {
+                &def["properties"][&key]
+            };
+        }
+    }
+    if let Some(title) = def["title"].as_str() {
+        return title.to_owned();
+    }
+    match (pointer, notify) {
+        ("/report", false) => t!("workflow.report").to_string(),
+        ("/urgent", true) => t!("workflow.urgency").to_string(),
+        _ => pointer_label(pointer),
+    }
+}
+
+/// Human names for the engine-defined fields only. Other steps can use
+/// identical keys for unrelated data and retain their own schema titles.
+pub(super) fn feedback_field(node: &WorkflowNode, name: &str) -> Option<(&'static str, String)> {
+    let (icon, label) = if node.is_message() {
+        match name {
+            "action" => ("mouse-pointer-click", t!("workflow.action")),
+            "text" => ("text-align-start", t!("workflow.reply_text")),
+            "attachments" => ("paperclip", t!("workflow.attachments")),
+            "reviewedMessage" => ("file-text", t!("workflow.reviewed")),
+            "kind" => ("layers-2", t!("workflow.response_type")),
+            _ => return None,
+        }
+    } else if node.kind == "readMessage" {
+        match name {
+            "open" => ("toggle-right", t!("timeline.workflow.suspended")),
+            "suspensionId" => ("fingerprint-pattern", t!("workflow.request_id")),
+            "version" => ("hash", t!("workflow.message_version")),
+            "markdown" => ("file-text", t!("workflow.report_body")),
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    Some((icon, label.to_string()))
+}
+
+pub(super) fn ordered_fields<'a>(
+    node: &WorkflowNode,
+    fields: &'a serde_json::Map<String, Value>,
+) -> Vec<(&'a String, &'a Value)> {
+    let mut pairs = fields.iter().collect::<Vec<_>>();
+    let keys: &[&str] = if node.is_message() {
+        &["action", "text", "attachments", "reviewedMessage", "kind"]
+    } else if node.kind == "readMessage" {
+        &["open", "suspensionId", "version", "markdown"]
+    } else {
+        return pairs;
+    };
+    pairs.sort_by_key(|(name, _)| {
+        keys.iter()
+            .position(|k| *k == name.as_str())
+            .unwrap_or(keys.len())
+    });
+    pairs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn escaped_message_keys_do_not_split_into_extra_levels() {
+        assert_eq!(
+            pointer_label("/monitoring/errors~1day/a~0b"),
+            "monitoring / errors/day / a~b"
+        );
+        assert_eq!(pointer_label("/~01"), "~1");
+    }
 
     #[test]
     fn branch_labels_keep_empty_values_and_group_nested_expressions() {

@@ -2252,6 +2252,7 @@ mod tests {
             ("workflow_run_wait", PermissionActionKind::Internal),
             ("workflow_run_result", PermissionActionKind::Internal),
             ("workflow_run_pause", PermissionActionKind::Internal),
+            ("workflow_message_update", PermissionActionKind::Internal),
             ("workflow_run_resume", PermissionActionKind::Internal),
             ("workflow_run_cancel", PermissionActionKind::Internal),
             ("secrets_list", PermissionActionKind::Internal),

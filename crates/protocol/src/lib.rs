@@ -1,5 +1,7 @@
 mod workflow;
-pub use workflow::{WorkflowGetParams, WorkflowGetResponse};
+pub use workflow::{
+    WorkflowGetParams, WorkflowGetResponse, WorkflowOverlapPolicy, WorkflowSchedule, WorkflowTimer,
+};
 mod thread_search;
 pub use thread_search::{
     ThreadsSearchFragment, ThreadsSearchPageFragment, ThreadsSearchParams, ThreadsSearchResponse,

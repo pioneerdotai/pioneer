@@ -435,7 +435,24 @@ pub(crate) fn project(
     // keeps the original insertion point, including after a reload or resolution.
     let mut positioned = Vec::new();
     let mut floating = Vec::new();
-    for (request, author, source) in pending {
+    for (mut request, author, position_source) in pending {
+        // A live edit can arrive before its semantic block refresh. Keep the
+        // block's position, but render the freshest open body and buttons together.
+        if position_source.is_some()
+            && let Some(message) = request.workflow_message()
+            && !message["answer"].is_object()
+            && request
+                .workflow_form()
+                .is_some_and(|form| form["closed"] != true)
+            && let Some(live) = source
+                .pending()
+                .iter()
+                .find(|p| p.request_id == request.request_id)
+            && let Some(newer) = live.workflow_message()
+            && newer["messageVersion"].as_u64() > message["messageVersion"].as_u64()
+        {
+            request = live.clone();
+        }
         let message = request.workflow_message();
         let suffix = if message.is_some_and(|q| q["answer"].is_object()) {
             ":answer"
@@ -446,21 +463,28 @@ pub(crate) fn project(
         if !seen.insert(key.clone()) {
             continue;
         }
-        let position = message.and(source).and_then(|(block, semantic_id)| {
-            model
-                .semantic_row_ids
-                .insert(key.clone(), semantic_id.clone());
-            model.pending_positions.get(block).copied()
-        });
+        let position = message
+            .and(position_source)
+            .and_then(|(block, semantic_id)| {
+                model
+                    .semantic_row_ids
+                    .insert(key.clone(), semantic_id.clone());
+                model.pending_positions.get(block).copied()
+            });
         let markdown = message.and_then(|_| {
             let data = request.workflow_form()?.get("markdown")?;
             let old = previous_by_id
                 .get(key.as_str())
                 .and_then(|old| match &old.value {
-                    TimelineRenderRow::PendingRequest(row) => row.markdown.as_ref(),
+                    TimelineRenderRow::PendingRequest(row)
+                        if row.request.workflow_message()?["messageVersion"]
+                            == request.workflow_message()?["messageVersion"] =>
+                    {
+                        row.markdown.as_ref()
+                    }
                     _ => None,
                 });
-            // A request and its answer are immutable and have distinct identities.
+            // A revision changes the Markdown, never the identity of the row.
             if let Some(old) = old {
                 return Some(old.clone());
             }

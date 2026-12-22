@@ -1185,6 +1185,7 @@ impl ClientCore {
                         target:
                             super::state_machine::ComposerReplyTarget {
                                 workflow_request_id: None,
+                                workflow_message_version: None,
                                 workflow_quote: None,
                                 ..
                             },

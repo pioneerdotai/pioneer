@@ -620,6 +620,15 @@ impl ClientCore {
                     && request.workflow_message().is_some(),
                 "Workflow message unavailable"
             );
+            let question = request.workflow_message().expect("checked above");
+            anyhow::ensure!(
+                question["messageVersion"].as_u64()
+                    == domain
+                        .reply_target
+                        .as_ref()
+                        .and_then(|t| t.workflow_message_version),
+                "Workflow message changed. Review it and choose Answer again."
+            );
             let workspace_id = request.workspace_id.clone();
             let connection = self.ensure_thread_subscription(&thread, &workspace_id, budget)?;
             let transport = budget.bind(connection.clone());
@@ -658,7 +667,6 @@ impl ClientCore {
                             && self.can_respond_to_approval(&thread, &current)),
                 "Workflow message changed"
             );
-            let question = request.workflow_message().expect("checked above");
             ws_commands::cli_runtime_request_respond(
                 &transport,
                 pioneer_protocol::CLIRuntimeRequestRespondParams {
@@ -667,7 +675,7 @@ impl ClientCore {
                     request_id: request_id.to_owned(),
                     resolution: pioneer_protocol::CLIRuntimeRequestResolution::Answered {
                         response: Some(serde_json::json!({
-                            "suspensionId":question["id"],"decision":"message","text":text,"attachments":files
+                            "suspensionId":question["id"],"messageVersion":question["messageVersion"],"decision":"message","text":text,"attachments":files
                         })),
                     },
                 },
@@ -1868,6 +1876,7 @@ mod tests {
                     author_display_name: None,
                     preview: Some("short".into()),
                     workflow_request_id: (!quote).then(|| "request".into()),
+                    workflow_message_version: None,
                     workflow_quote: quote.then(|| "full report\nsecond line".into()),
                 },
             },

@@ -1337,6 +1337,23 @@ impl ClientCore {
             }
         }
         let mut drafts = Vec::new();
+        // Keep alerts independent of the mounted timeline. Do not copy
+        // report contents, user replies or even a title into shell state.
+        if let Some(principal) = registry.current_principal_id.as_deref()
+            && after
+                .iter()
+                .any(|request| request.should_alert_workflow_review(principal, &before))
+        {
+            let scope = ClientScope::WorkflowReviewAlert;
+            let version = self
+                .snapshot(&scope)
+                .map_or(1, |p| p.revisions().scoped().get() + 1);
+            drafts.push(ClientMutationAuthority { _private: () }.publication(
+                scope,
+                revisions(version),
+                Arc::new(version),
+            ));
+        }
         for (workspace, thread) in scopes {
             if let Some(id) = &thread {
                 if registry

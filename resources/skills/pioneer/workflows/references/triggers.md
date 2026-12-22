@@ -47,7 +47,23 @@ For an interval or cron, set `overlapPolicy` at the top level of `workflow_sched
 | `queue_latest` | A fresh check should follow a long review. | Keep one pending time across restarts. New ticks replace it. Start once when all earlier calendar runs finish. |
 | `allow` | Each tick needs a separate run and concurrent execution is safe. | Admit each eligible tick, even during a review. |
 
-For a half-hourly error report, eight hours without a reply means one open review under either guarded policy. Use `queue_latest` if you want to check again as soon as the reviewed work ends. Neither policy collects errors from skipped ticks. Fetch changes since a durable cursor, or schedule collection separately when continuous monitoring is required.
+For a half-hourly error report, eight hours without a reply means one open review under either guarded policy. Use `queue_latest` if you want to check again as soon as the reviewed work ends. Neither policy collects errors from skipped ticks. For continuous monitoring, use `allow` with an [editable timeline report](questions-and-approvals.md#keep-one-report-current). Keep collection safe to run concurrently. Place any fixes after the review. Read from a durable cursor or a complete active-issues query. A key groups pending reviews, so it cannot deduplicate source events by itself.
+
+For example, attach this timer to a workflow that fetches its own issues, accepts an empty object as input and uses `messageKey=sentry-review` on its review step.
+
+```json
+{
+  "action": "create",
+  "workflowId": "WORKFLOW_ID",
+  "revision": 1,
+  "requestId": "monitor-every-30m",
+  "trigger": {"kind":"cron","cronExpr":"*/30 * * * *","timezone":"Europe/Moscow"},
+  "overlapPolicy": "allow",
+  "inputData": {}
+}
+```
+
+A later run may finish successfully with `kind=message_updated` while the first run still waits. A success event from the producer carries no permission to act. Gate side effects on the waiting run's actual decision. Keep this schedule on one revision until the pending review closes.
 
 Inspect `workflow_schedule_list` first. Legacy timers retain `allow`. To change an existing timer without moving its next deadline, use the actual IDs and current generation.
 

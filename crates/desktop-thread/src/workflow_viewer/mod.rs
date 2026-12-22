@@ -1,9 +1,11 @@
 //! Window-local, read-only view over a pinned workflow. The thread stays mounted.
+mod captions;
 mod details;
 mod inspector;
 mod layout;
 mod minimap;
 mod nodes;
+mod schedules;
 
 use crate::{
     buttons::header_button,
@@ -69,6 +71,7 @@ struct Viewer {
     head: i64,
     document: Option<WorkflowGraph>,
     state: Entity<FlowState>,
+    captions: Vec<gpui_flow::edges::PlacedEdgeLabel>,
     graph: Entity<FlowGraph>,
     map_drag: bool,
     selected: Option<usize>,
@@ -150,6 +153,7 @@ impl Viewer {
             document: None,
             state,
             graph,
+            captions: Vec::new(),
             map_drag: false,
             selected: None,
             collapsed: HashSet::new(),
@@ -172,6 +176,17 @@ impl Viewer {
         self.selected = id;
         self.collapsed.clear();
         self.collapsed.insert("technical");
+        if let Some(doc) = self.document.as_ref()
+            && let Some(id) = id
+            && (doc.nodes[id].is_message()
+                || doc.nodes[id].kind == "agent"
+                    && doc
+                        .bindings
+                        .iter()
+                        .any(|b| b.target == id && doc.nodes[b.source].is_message()))
+        {
+            self.collapsed.insert("outputs");
+        }
         self.rebuild(cx);
     }
 
@@ -206,15 +221,16 @@ impl Viewer {
         cx.notify();
     }
 
-    fn rebuild(&self, cx: &mut Context<Self>) {
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
         let Some(doc) = &self.document else { return };
-        let next = layout::project(
+        let mut next = layout::project(
             doc,
             &self.folded,
             self.data,
             self.selected,
             cx.theme().mode.is_dark(),
         );
+        self.captions = captions::project(doc, &mut next, self.data);
         self.state.update(cx, |state, cx| {
             let viewport = state.viewport;
             *state = next;
@@ -445,6 +461,7 @@ impl Viewer {
                     }))
                     .child(self.graph.clone()),
             )
+            .children(self.edge_captions(cx))
             .child(layers)
             .child(bar)
             .child(

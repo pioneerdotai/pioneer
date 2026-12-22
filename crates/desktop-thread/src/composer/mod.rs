@@ -44,7 +44,15 @@ impl ComposerView {
                 && self
                     .client
                     .approval_action_snapshot(&self.thread_id, id)
-                    .is_some_and(|p| p.can_answer_workflow_message())
+                    .is_some_and(|p| {
+                        p.can_answer_workflow_message()
+                            && p.workflow_message_version()
+                                == self
+                                    .composer_domain()
+                                    .reply_target
+                                    .as_ref()
+                                    .and_then(|t| t.workflow_message_version)
+                    })
                 && (!self.composer_state.read(cx).value().trim().is_empty()
                     || !self.composer_domain().attachments.is_empty());
         }

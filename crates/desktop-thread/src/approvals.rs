@@ -76,6 +76,7 @@ pub(crate) struct PendingRequestView {
     workflow: questionnaire::WorkflowDrafts,
     dialog_open: Rc<Cell<bool>>,
     dialog_generation: Cell<Option<u64>>,
+    rendered_message_version: Cell<Option<u64>>,
 }
 impl PendingRequestView {
     pub(crate) fn new(
@@ -133,6 +134,7 @@ impl PendingRequestView {
                 workflow: Default::default(),
                 dialog_open: Rc::new(Cell::new(false)),
                 dialog_generation: Cell::new(None),
+                rendered_message_version: Cell::new(None),
             };
             view.reconcile_publication(window, cx);
             view
@@ -154,6 +156,17 @@ impl PendingRequestView {
             window.close_dialog(cx);
         }
     }
+    pub(crate) fn matches_message(&self, version: Option<u64>) -> bool {
+        // The buttons can redraw before the timeline text. Only offer the
+        // actions that belong to the body actually rendered by the parent.
+        self.rendered_message_version.set(version);
+        self.binding
+            .input
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.workflow_message_version() == version)
+    }
+
     pub(crate) fn can_answer_message(&self) -> bool {
         self.binding
             .input
@@ -209,7 +222,9 @@ impl Render for PendingRequestView {
             return div().into_any_element();
         };
         if let Some(message) = request.workflow_message() {
-            if !input.can_respond {
+            if !input.can_respond
+                || self.rendered_message_version.get() != input.workflow_message_version()
+            {
                 return div().into_any_element();
             }
             let id = message["id"].as_str().unwrap_or_default();
@@ -222,7 +237,7 @@ impl Render for PendingRequestView {
                 .enumerate()
             {
                 let response = serde_json::json!({
-                    "decision":"message", "suspensionId":id, "action":action["id"],
+                    "decision":"message", "suspensionId":id, "messageVersion":message["messageVersion"], "action":action["id"],
                     "text":"", "attachments":[],
                 });
                 let button =

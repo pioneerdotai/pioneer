@@ -90,6 +90,29 @@ impl PendingRequest {
         (q["control"] == "message").then_some(q)
     }
 
+    pub(crate) fn should_alert_workflow_review(
+        &self,
+        principal: &str,
+        before: &[PendingRequest],
+    ) -> bool {
+        let Some(message) = self.workflow_message() else {
+            return false;
+        };
+        message["notify"] == true
+            && self
+                .workflow_form()
+                .is_some_and(|form| form["owner"] == principal)
+            && before
+                .iter()
+                .find(|old| {
+                    old.request_id == self.request_id && old.workspace_id == self.workspace_id
+                })
+                .and_then(Self::workflow_message)
+                .is_some_and(|old| {
+                    message["messageVersion"].as_u64() > old["messageVersion"].as_u64()
+                })
+    }
+
     pub fn workflow_form(&self) -> Option<&JsonValue> {
         if let (
             PendingRequestOrigin::CLIRuntime { runtime_id },
@@ -1643,6 +1666,29 @@ mod tests {
                 .pending_for_scope(Some("ws"), Some("other_thread"))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn only_a_new_urgent_review_revision_alerts_its_owner() {
+        let revision = |version: u64, notify: bool| {
+            let mut event = user_input_request_opened(
+                "workflow:message:r",
+                "ws",
+                pioneer_protocol::constants::runtime_ids::WORKFLOW,
+                Some("thread"),
+                Some("turn"),
+            );
+            event.request.payload = Some(serde_json::json!({"owner":"author","sequence":version,
+                "questions":[{"id":"r","control":"message","messageVersion":version,"notify":notify}]}));
+            PendingRequest::from_cli_runtime_opened_notification(event)
+        };
+        let old = [revision(1, false)];
+        let urgent = revision(2, true);
+        assert!(urgent.should_alert_workflow_review("author", &old));
+        assert!(!urgent.should_alert_workflow_review("other", &old));
+        assert!(!urgent.should_alert_workflow_review("author", &[]));
+        assert!(!urgent.should_alert_workflow_review("author", std::slice::from_ref(&urgent)));
+        assert!(!revision(2, false).should_alert_workflow_review("author", &old));
     }
 
     #[test]

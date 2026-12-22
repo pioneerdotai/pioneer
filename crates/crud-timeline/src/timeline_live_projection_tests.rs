@@ -334,8 +334,7 @@ async fn workflow_correspondence_survives_resolution_without_creating_model_hist
     let created_at = unix_to_datetime(1_800_000_000);
     let at = unix_to_datetime(1_800_000_030);
     let tx = db.begin().await.unwrap();
-    let opened = open_pending_request(
-        &tx,
+    let revision = |version: u64, time| {
         NewCliRuntimePendingRequest {
             request_id: "workflow:message:one".into(),
             runtime_id: pioneer_protocol::constants::runtime_ids::WORKFLOW.into(),
@@ -347,14 +346,28 @@ async fn workflow_correspondence_survives_resolution_without_creating_model_hist
             native_turn_id: Some("run".into()),
             native_item_id: None,
             request_kind: "workflow_message".into(),
-            payload_json: serde_json::json!({"question":"private report"}).to_string(),
-            created_at,
-            updated_at: created_at,
-        },
-    )
-    .await
-    .unwrap();
+            payload_json: serde_json::json!({"payload":{"sequence":version,"questions":[{"control":"message","messageVersion":version,"description":format!("private report {version}")}]}}).to_string(),
+            created_at:time,
+            updated_at: time,
+        }
+    };
+    let opened = open_pending_request(&tx, revision(1, created_at))
+        .await
+        .unwrap();
     super::project_cli_runtime_pending_request(&tx, &opened)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(history().await, before);
+    let tx = db.begin().await.unwrap();
+    let edited = open_pending_request(&tx, revision(2, at)).await.unwrap();
+    let replay = open_pending_request(&tx, revision(1, created_at))
+        .await
+        .unwrap();
+    assert_eq!(edited.created_at, opened.created_at);
+    assert_eq!(edited.payload_json, replay.payload_json);
+    assert!(edited.payload_json.contains("private report 2"));
+    super::project_cli_runtime_pending_request(&tx, &edited)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -382,9 +395,15 @@ async fn workflow_correspondence_survives_resolution_without_creating_model_hist
     assert_eq!(history().await, before);
     for thread in ["thread", "root"] {
         let rows=db.query_all_raw(Statement::from_sql_and_values(DbBackend::Postgres,
-            "SELECT source_kind,metadata_json FROM thread_timeline_block WHERE thread_id=$1 AND source_key=$2 ORDER BY sort_key",
+            "SELECT source_kind,metadata_json,sort_key FROM thread_timeline_block WHERE thread_id=$1 AND source_key=$2 ORDER BY sort_key",
             [thread.into(),record.request_id.clone().into()])).await.unwrap();
         assert_eq!(rows.len(), 2);
+        assert!(
+            rows[0]
+                .try_get::<String>("", "sort_key")
+                .unwrap()
+                .starts_with(&format!("{:020}:", created_at.timestamp_millis()))
+        );
         assert_eq!(
             rows[0].try_get::<String>("", "source_kind").unwrap(),
             "workflow_message"

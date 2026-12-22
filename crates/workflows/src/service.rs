@@ -194,6 +194,7 @@ pub async fn workflow_snapshot(
             .collect(),
         connections: plan.connections,
         step_outputs: plan.outputs,
+        schedules: triggers::viewer_schedules(store, scope, id, revision).await?,
     })
 }
 
@@ -480,6 +481,10 @@ impl WorkflowService {
 
     async fn execute(&self, name: &str, args: &Value, scope: Scope) -> Result<Value> {
         match name {
+            "workflow_message_update" => return self.update_message(&scope, args).await,
+            "workflow_run_get" if args["view"] == "message" => {
+                return self.message_version(&scope, args).await;
+            }
             "workflow_schedule_list" => return self.schedules(&scope, args).await,
             "workflow_schedule_set" => return self.set_schedule(&scope, args).await,
             "workflow_catalog" => {
@@ -1483,7 +1488,7 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
         "loop":"Run step once, then evaluate predicate against the body result (inputData). dountil exits on true, dowhile on false. A continuation feeds the result back into the same step. Use the outer id downstream. See example recheck.",
         "retry":"Defaults to zero. retryConfig.attempts sets extra attempts for transient failures, delay is milliseconds and backoff is fixed or exponential. A step's retries overrides its loop and workflow, including zero.",
         "fork":"Pass sourceRunId, targetPath, its beforeCheckpointId as checkpointId, revision and preview=true to workflow_run_fork. Check reusedSteps, repeatedSteps, conditionalSteps and approvals. Execute with a fresh requestId and previewHash. The source run is unchanged.",
-        "message":"For Markdown review, quick replies or files use type=input, control=message with a short question. Use description for static text or messagePath (JSON pointer, e.g. /text) for a generated report. Optional actions:[{id,label}] add shortcuts. Omit resumeSchema. Pioneer adds Answer automatically. Only the user can reply in the timeline. See example message. Output {kind:action|reply, action:button ID or empty string, text:label or human text, attachments:[{artifactId,versionId,displayName}]}. Use artifact_read on exact versions. Branch on kind and action. Ask again after revisions. This never approves a tool. Never copy a private report or answer into a thread summary.",
+        "message":"For Markdown review, quick replies or files use type=input, control=message with a short question. Use description for static text or messagePath (JSON pointer, e.g. /text) for a generated report. Optional actions:[{id,label}] add shortcuts. Omit resumeSchema. Pioneer adds Answer automatically. Only the user can reply in the timeline. See example message. updatePolicy defaults to locked. With append (delta) or replace (full report), use workflow_message_update with expectedVersion. Use a messageKey on an ordered root step to share a pending review across runs. Use readMessage with the same key before generating a revised report. notifyPath can select a boolean from the step input for urgent updates. See live-review. Only the waiting run consumes the answer with reviewedMessage, other producers finish with kind=message_updated. Output {kind:action|reply, action:button ID or empty string, text:label or human text, attachments:[{artifactId,versionId,displayName}]}. Use artifact_read on exact versions. Branch on kind and action. Ask again after revisions. This never approves a tool. Never copy a private report or answer into a thread summary.",
         "input":"For a form use type=input with question, optional description and control=input for one line, textarea for notes or select with resumeSchema.enum for a fixed choice. The answer matches resumeSchema (default string). Group independent fields in parallel. Optional expiresAt uses Unix milliseconds. Form steps may set resumeLabel, public suspendData and suspendSchema. Use approval on a tool for a human decision on the exact arguments. See example input. apply_patch always requires confirmation.","predicates":predicate::OPS,"agentIds":"Examples only. Describe any specialization. Permissions are resolved through launch and Tasks.","agents":agents,
         "launch":"Each agent step accepts an optional Task launch. Omit to inherit the launch settings at run start. Use workflow_start_options and workflow_identity_models_list for identity, provider, model and reasoning choices. Running requires permission to create and schedule Tasks. Steps start without parent chat history. Include instructions and required data in the JSON input or prompt object. Each parallel branch receives the same input and can apply its own inputMapping. Join by branch ID.",
         "limits":limits(),
@@ -1492,7 +1497,7 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
         "state":"Pass requestContext and initialState when starting. Optional requestContextSchema and stateSchema on the workflow and individual steps. State step {type:state,id,action,path} uses its mapped input for set, merge, append or increment. Joins apply changes in graph/item order. Nested workflow fields requestContext and initialState take mapping sources.",
         "context":"Use requestContextPath, systemContextPath or statePath. System fields workspace, conversation, workflow, run, trigger, step, execution, time are read-only. Select only fields needed by each step. Use inputMapping on agent, classifier, code, tool, workflow and state steps.",
         "mapping":["requestContextPath","systemContextPath","statePath","value","initData + path","inputData + path","step + path","An ordered step array selects the first non-null completed output before applying path. In templates null becomes empty text. Use dollar braces.","Use source for a whole value. Paths accept JSON Pointer, dot notation or an array of exact keys. Empty path selects the root.","template: ${initData.field}, ${inputData.field}, ${stepResults.id.field}"],
-        "examples":["product","group-issues","manifest","github","input","message","classify","recheck","batch"],"commands":pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES,"nextCursor":null});
+        "examples":["product","group-issues","manifest","github","input","message","live-review","classify","recheck","batch"],"commands":pioneer_tools::WORKFLOW_DOMAIN_TOOL_NAMES,"nextCursor":null});
     let available = host.code_available();
     out["code"] = json!({"available":available,"runtime":"microsandbox","languages":["python","node"],"cpus":1,"memoryMiB":512,"input":"input_data","events":"Use emit(JSON value) in steps without secrets. Read via workflow_run_wait mode=stream.","output":"Python last expression or Node.js async function body with return","secrets":"Use secret_urls[NAME] as the base URL. Declare computed names in secrets."});
     if !available {
@@ -1510,7 +1515,7 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
                "delivery":"Every accepted POST starts a separate run. Empty bodies are allowed. Protect webhookUrl as a credential. Event subscriptions start from activation, including after a resume.",
                "scheduleKey":"Optional stable key on create, scoped to this workflow. Use the resulting scheduleId for edits.",
                "time":"Cron supports named months and weekdays, @hourly, @daily, @weekly, @monthly and @yearly. Unix seconds for scheduledAt, intervalAnchorAt and inclusive endAt on interval/cron. Recurring interval (at least 10 seconds, as in Tasks) or five-field cron in an IANA timezone. Optional catchUpPolicy.mode: skip_missed, run_once_for_latest_missed (default), run_all_missed. Optional schedule on either event subscription.",
-               "overlapPolicy":"Set beside trigger on create or update for recurring timers. While an earlier calendar run of this schedule is unfinished (including suspended, paused or blocked), skip drops ticks, queue_latest runs only the latest pending tick after completion, allow starts each independently. New timers default to skip. Legacy timers retain allow until changed. catchUpPolicy selects missed ticks first. Manual, event and webhook deliveries are independent. Check queuedAt in schedule detail and reason=overlap in history.",
+               "overlapPolicy":"Set beside trigger on create or update for recurring timers. While an earlier calendar run of this schedule is unfinished (including suspended, paused or blocked), skip drops ticks, queue_latest runs only the latest pending tick after completion, allow starts each independently. Use allow with messageKey to keep updating a pending report. New timers default to skip. Legacy timers retain allow until changed. catchUpPolicy selects missed ticks first. Manual, event and webhook deliveries are independent. Check queuedAt in schedule detail and reason=overlap in history.",
                "manual":"Use run_now on an active timer with a fresh requestId only for an intentional extra run. It bypasses overlapPolicy and preserves nextFireAt, the pending slot and generation. Optional schedule metadata is descriptive.",
                "actions":["create","update","pause","resume","finish","delete","run_now"]
             });
@@ -1525,6 +1530,10 @@ fn catalog(args: &Value, host: &dyn Host) -> Result<Value> {
                     json!({"message":"ready"}),
                 ),
                 "input" => (include_bytes!("../examples/input.json"), json!({})),
+                "live-review" => (
+                    include_bytes!("../examples/live-review.json"),
+                    json!({"report":"## Desktop crash\nThree occurrences since midnight."}),
+                ),
                 "message" => (
                     include_bytes!("../examples/message.json"),
                     json!({"text":"## 1. Desktop\nReproduce the crash when opening a thread.\n\n## 2. Gateway\nInvestigate reconnect delays."}),

@@ -22,6 +22,20 @@ use std::sync::Arc;
 
 struct DesktopUpdateApplyFailedNotification;
 
+struct ReviewAlerts(tokio::sync::watch::Sender<u64>);
+impl pioneer_desktop_foundation::ClientPublicationSink for ReviewAlerts {
+    fn publish(&self, publication: pioneer_client::core::ClientPublicationReference) {
+        let sequence = publication.snapshot().sequence().get();
+        self.0.send_if_modified(|previous| {
+            if sequence <= *previous {
+                return false;
+            }
+            *previous = sequence;
+            true
+        });
+    }
+}
+
 pub(crate) fn new_desktop_update_banner(
     cx: &mut App,
     manual_fallback: bool,
@@ -127,6 +141,7 @@ pub(crate) struct DesktopShellView {
     _layout_subscription: Subscription,
     _activation_subscription: Subscription,
     route_task: Option<Task<()>>,
+    _review_alerts: Task<()>,
     close_task: Option<Task<()>>,
     mounted_route: Arc<DesktopRouteSnapshot>,
 }
@@ -656,6 +671,33 @@ impl DesktopShellView {
             view.sync_sidebar_width(cx);
             cx.notify();
         });
+        let scope = pioneer_client::core::ClientScope::WorkflowReviewAlert;
+        let initial = client
+            .snapshot(&scope)
+            .map_or(0, |p| p.snapshot().sequence().get());
+        let (sender, mut alerts) = tokio::sync::watch::channel(initial);
+        let sink: Arc<dyn pioneer_desktop_foundation::ClientPublicationSink> =
+            Arc::new(ReviewAlerts(sender));
+        let registration = registrar.register(scope, Arc::downgrade(&sink));
+        let review_alerts = cx.spawn_in(window, async move |view, cx| {
+            let _binding = (registration, sink);
+            while alerts.changed().await.is_ok() {
+                if view
+                    .update_in(cx, |view, window, cx| {
+                        if view.can_notify && !view.setup_required {
+                            window.push_notification(
+                                gpui_kit::component::notification::Notification::new()
+                                    .title(t!("timeline.workflow.attention").to_string()),
+                                cx,
+                            );
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let mut changes = navigation.watch();
         let route_task = cx.spawn_in(window, async move |view, cx| {
             while changes.changed().await.is_ok() {
@@ -718,6 +760,7 @@ impl DesktopShellView {
         let mut view = Self {
             thread: None,
             thread_events: None,
+            _review_alerts: review_alerts,
             file_viewer: None,
             main_app_contexts: MainAppContexts::default(),
             floating_chats: Vec::new(),

@@ -134,6 +134,7 @@ macro_rules! workflows_policy {
             "Ordinary multi-step work can stay in this turn. The engine dispatches agent steps through Tasks. Do not launch them a second time. ",
             "For workflow feedback use a `type=input` step. Choose a form (`input`, `textarea`, `select`) for fields or a fixed choice. ",
             "Choose `control=message` for a plan or report to review, optional quick replies, or feedback with files. ",
+            "Keep reports locked by default. For a live report choose append or replace, a stable messageKey and overlapping runs. Use workflow_message_update only on an editable pending version. ",
             "Let the user answer messages in the timeline. Never supply `resumeData` for a message or treat feedback as tool approval. ",
             $loading
         )

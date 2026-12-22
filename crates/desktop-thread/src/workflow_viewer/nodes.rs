@@ -17,6 +17,16 @@ pub(super) fn kind(node: &WorkflowNode) -> (&'static str, String, (u32, u32)) {
         "tool" => ("wrench", t!("workflow.tool"), (0x008464, 0x5fd3ab)),
         "code" => ("code-xml", t!("workflow.code"), (0x007b95, 0x47c3d9)),
         "workflow" => ("workflow", t!("workflow.workflow"), (0x008464, 0x5fd3ab)),
+        "input" if node.is_message() => (
+            "message-square",
+            t!("workflow.message"),
+            (0xb06500, 0xfbbf24),
+        ),
+        "readMessage" => (
+            "message-square-text",
+            t!("workflow.read_message"),
+            (0xb06500, 0xfbbf24),
+        ),
         "input" => (
             "message-circle-question-mark",
             t!("workflow.input"),
@@ -349,7 +359,7 @@ impl Viewer {
                     .rounded_full()
                     .bg(if expanded && !top { muted } else { card })
                     .border_1()
-                    .border_color(if selected {
+                    .border_color(if selected || self.data {
                         rgb(0x1071ff).into()
                     } else {
                         themed(0x909090, 0x989898, cx)
@@ -554,6 +564,41 @@ fn footer(id: usize, doc: &WorkflowGraph, s: f32, cx: &App) -> Div {
                 .child(text(script.trim().to_owned()))
                 .child(note(language.to_owned()))
         }
+        "readMessage" => row
+            .child(icon("key-round"))
+            .child(text(scalar(&f["messageKey"]))),
+        "input" if node.is_message() => {
+            let editable = matches!(f["updatePolicy"].as_str(), Some("replace" | "append"));
+            let count = f["actions"].as_array().map_or(0, Vec::len);
+            let summary = if count == 0 {
+                t!("workflow.free_reply").to_string()
+            } else {
+                counted(Count::Actions, count)
+            };
+            row.child(icon(if count == 0 {
+                "message-square"
+            } else {
+                "mouse-pointer-click"
+            }))
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(relative(0.44))
+                    .truncate()
+                    .child(summary),
+            )
+            .child(div().flex_none().w(px(s)).h_4().bg(theme.border))
+            .child(icon(if editable {
+                "refresh-cw"
+            } else {
+                "lock-keyhole"
+            }))
+            .child(text(if editable {
+                t!("workflow.editable").to_string()
+            } else {
+                t!("workflow.locked").to_string()
+            }))
+        }
         "input" => row
             .h_8()
             .justify_between()
@@ -565,11 +610,19 @@ fn footer(id: usize, doc: &WorkflowGraph, s: f32, cx: &App) -> Div {
                     .px_3()
                     .py_2(),
             )
-            .child(note(if f["resumeSchema"].is_null() {
-                t!("workflow.text").to_string()
-            } else {
-                shape(&f["resumeSchema"])
-            })),
+            .child(
+                note(if let Some(choices) = node.choices() {
+                    counted(Count::Options, choices.len())
+                } else if f["control"] == "textarea" {
+                    t!("workflow.multiline").to_string()
+                } else if f["resumeSchema"].is_null() {
+                    t!("workflow.text").to_string()
+                } else {
+                    shape(&f["resumeSchema"])
+                })
+                .max_w(px(144. * s))
+                .flex_none(),
+            ),
         "mapping" => {
             let pair = f["mapConfig"].as_object().and_then(|m| m.iter().next());
             let (to, from) = pair
