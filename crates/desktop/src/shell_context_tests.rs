@@ -348,10 +348,10 @@ fn task_positions_belong_only_to_the_current_navigation_path(cx: &mut TestAppCon
         cx.run_until_parked();
         shell.read_with(cx, |shell, _| {
             assert_eq!(shell.thread.as_ref().unwrap().0, active);
-            assert_eq!(shell.parent_positions.len(), parents.len());
-            for id in parents {
-                assert!(shell.parent_positions.contains_key(id));
-            }
+            assert_eq!(
+                shell.parent_positions.saved_threads(),
+                parents.into_iter().collect()
+            );
         });
     }
 }

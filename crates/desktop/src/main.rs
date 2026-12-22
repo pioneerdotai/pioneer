@@ -28,6 +28,7 @@ mod state;
 mod tests;
 mod theme;
 mod thread_platform;
+mod thread_positions;
 
 mod window;
 
