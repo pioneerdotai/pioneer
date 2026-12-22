@@ -146,3 +146,69 @@ async fn composer_alias_requires_exact_accepted_input_and_current_source() -> Re
     );
     Ok(())
 }
+
+async fn bind_occurrence(db: &sea_orm::DatabaseConnection) -> Result<()> {
+    db.execute_unprepared(
+        "INSERT INTO turn(id,thread_id,status,turn_kind)
+           VALUES ('run-history','parent-history','completed','task_run');
+         UPDATE thread_lineage SET origin_kind='task_run',created_by_thread_id='parent-history',
+            created_by_turn_id='run-history' WHERE child_thread_id='child-history';
+         INSERT INTO task_run_thread_binding(id,task_id,run_id,thread_id,binding_kind,created_at)
+           VALUES ('binding','task-history','run-history','child-history','primary_executor',CURRENT_TIMESTAMP)"
+    ).await?;
+    Ok(())
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn routed_history_uses_the_bound_occurrence_without_importing_the_creator() -> Result<()> {
+    let fixture = pioneer_postgres_test::scoped_database().await?;
+    let db = fixture.connection();
+    seed_child_history(db).await?;
+    bind_occurrence(db).await?;
+    db.execute_unprepared(
+        "INSERT INTO thread(id,workspace_id,preview,mode,model,model_provider,status)
+         VALUES('creator','ws-history','','agent','m','p','active');
+         INSERT INTO thread_lineage(child_thread_id,parent_thread_id,root_thread_id,depth,created_at)
+         VALUES('creator','parent-history','parent-history',1,CURRENT_TIMESTAMP);
+         UPDATE turn SET thread_id='creator' WHERE id='source-history';
+         UPDATE task SET created_by_thread_id='creator' WHERE id='task-history'"
+    ).await?;
+    let read = || compaction_child_history_parent(db, "ws-history", "child-history");
+    let parent = read().await?.unwrap();
+    assert_eq!(parent.parent_occurrence.as_deref(), Some("run-history"));
+    assert_eq!(parent.source_turn.as_deref(), Some("source-history"));
+    assert_eq!(parent.parent_thread, "parent-history");
+    db.execute_unprepared(
+        "UPDATE thread_lineage SET root_thread_id='creator' WHERE child_thread_id='creator'",
+    )
+    .await?;
+    assert!(read().await.is_err());
+    db.execute_unprepared("UPDATE thread_lineage SET root_thread_id='parent-history' WHERE child_thread_id='creator';
+        UPDATE thread_lineage SET created_by_turn_id='source-history' WHERE child_thread_id='child-history'").await?;
+    assert!(read().await.is_err());
+    Ok(())
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn only_cancelled_initial_children_can_end_the_line_without_a_snapshot() -> Result<()> {
+    let fixture = pioneer_postgres_test::scoped_database().await?;
+    let db = fixture.connection();
+    seed_child_history(db).await?;
+    bind_occurrence(db).await?;
+    let read = || compaction_child_history_parent(db, "ws-history", "child-history");
+    db.execute_unprepared("DELETE FROM task_run_conversation_snapshot WHERE run_id='run-history'")
+        .await?;
+    assert!(read().await.is_err());
+    db.execute_unprepared(
+        "UPDATE task SET status='cancelled' WHERE id='task-history';
+        UPDATE task_run SET status='cancelled' WHERE id='run-history';
+        UPDATE task_run_turn SET status='cancelled' WHERE id='run-turn-history';
+        UPDATE turn SET status='interrupted' WHERE id='turn-history'",
+    )
+    .await?;
+    assert!(read().await?.is_none());
+    db.execute_unprepared("UPDATE task_run_turn SET kind='revision' WHERE id='run-turn-history'")
+        .await?;
+    assert!(read().await.is_err());
+    Ok(())
+}

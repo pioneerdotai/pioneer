@@ -21,6 +21,18 @@ impl CrudStore {
             .await
     }
 
+    pub async fn represented_history_turns(
+        &self,
+        workspace: &str,
+        thread: &str,
+        fence: &HistoryReadFence,
+        proofs: &std::collections::BTreeMap<&str, Vec<&SourceRef>>,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        self.compaction_store()
+            .represented_history_turns(workspace, thread, fence, proofs)
+            .await
+    }
+
     pub async fn history_resume_aliases(
         &self,
         workspace: &str,

@@ -591,3 +591,62 @@ async fn inherited_date_page_matches_individual_cutoffs_and_scope() {
         }
     }
 }
+
+#[pioneer_postgres_test::postgres_test]
+async fn resume_reconsiders_exact_text_replays_when_the_next_head_disagrees() {
+    use crate::store::CompactionStore;
+    let db = fixture().await;
+    let store = CompactionStore::for_test(db.clone());
+    db.execute_unprepared(
+        "UPDATE turn SET turn_kind='conversation',send_mode='agent' WHERE id='turn';
+         INSERT INTO turn_input(id,turn_id,input_index,input_type,text,payload,created_at)
+            VALUES ('copy','turn',0,'text','body','{\"type\":\"text\",\"text\":\"body\"}',CURRENT_TIMESTAMP);
+         UPDATE compaction_input_revision SET capture_thread=NULL WHERE source_id='copy';
+         INSERT INTO compaction_context(workspace_id,thread_id,owner,format_version)
+            VALUES ('ws','thread','native:2:ws:6:thread',1);
+         INSERT INTO compaction_operation(id,owner,fingerprint,status,snapshot,deadline_ms,outcome,next_portion)
+            VALUES ('op','native:2:ws:6:thread','local','completed','{}',1,'applied',0);
+         INSERT INTO compaction_checkpoint(id,operation_id,owner,portion,summary,identity_sha256,selection,projection_version,format_version,status,proof_version)
+            VALUES ('head','op','native:2:ws:6:thread',0,'summary','identity','{}',0,1,'applied',0);
+         INSERT INTO compaction_coverage(checkpoint_id,source_scope,source_id,source_version)
+            VALUES ('head','input:old','original','input-revision:1');
+         INSERT INTO compaction_manifest(operation_id,ordinal,unit_ordinal,reference_only,source_thread,source_scope,source_id,source_version)
+            VALUES ('op',0,0,0,'other','input:old','original','input-revision:1');
+         INSERT INTO compaction_checkpoint_replay_alias(checkpoint_id,covered_thread,covered_scope,covered_id,covered_version,replay_thread,replay_scope,replay_id,replay_version)
+            VALUES ('head','other','input:old','original','input-revision:1','thread','input:turn','copy','input-revision:1');
+         UPDATE compaction_operation SET next_portion=1;
+         UPDATE compaction_checkpoint SET proof_version=1;
+         UPDATE compaction_context SET head='head';"
+    ).await.unwrap();
+    let cut = store
+        .prepare_history_resume("head", Some("head"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cut["turns"], serde_json::json!([]));
+    assert_eq!(cut["recheck"], serde_json::json!(["turn"]));
+    db.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE compaction_context SET history_resume=$1 WHERE head='head'",
+        [cut.into()],
+    ))
+    .await
+    .unwrap();
+    // A self claim is the durable ambiguity marker. No canonical input changed.
+    db.execute_unprepared(
+        "INSERT INTO compaction_operation(id,owner,fingerprint,status,snapshot,deadline_ms,outcome,next_portion)
+            VALUES ('op2','native:2:ws:6:thread','second','completed','{}',1,'applied',0);
+         INSERT INTO compaction_checkpoint(id,operation_id,owner,portion,summary,identity_sha256,selection,projection_version,format_version,status,proof_version)
+            VALUES ('next','op2','native:2:ws:6:thread',0,'summary','identity2','{}',0,1,'applied',0);
+         INSERT INTO compaction_checkpoint_replay_alias(checkpoint_id,covered_thread,covered_scope,covered_id,covered_version,replay_thread,replay_scope,replay_id,replay_version)
+            VALUES ('next','thread','input:turn','copy','input-revision:1','thread','input:turn','copy','input-revision:1');
+         UPDATE compaction_operation SET next_portion=1 WHERE id='op2';
+         UPDATE compaction_checkpoint SET proof_version=1 WHERE id='next';"
+    ).await.unwrap();
+    let next = store
+        .prepare_history_resume("next", Some("head"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next["turns"], serde_json::json!(["turn"]));
+}

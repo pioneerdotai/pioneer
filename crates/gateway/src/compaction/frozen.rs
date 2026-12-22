@@ -1467,6 +1467,7 @@ pub(crate) async fn conversation_history_lines(
         }
         let source_turn = composer
             .map(|work| work.launch.turn_id.as_str())
+            .or(parent.parent_occurrence.as_deref())
             .or(parent.source_turn.as_deref())
             .or(parent.task_source_turn.as_deref());
         if let Some(source_turn) = source_turn {
@@ -2221,12 +2222,65 @@ async fn capture_history_line_prepared(
                     item_aliases: &covered_item_aliases,
                     event_input_evidence: &covered_event_input_evidence,
                 });
+                // Keep the entire causal and authorization witness, including
+                // the original lane fence. Only the renderer can omit proven
+                // copies. Never reuse the parent's current head across a fork.
+                let mut render_fence = fence.clone();
+                if (line.before.is_some() || fence.resume_turns.is_some())
+                    && let (Some(outputs), Some(keys)) = (
+                        outputs,
+                        turn_selection
+                            .as_ref()
+                            .and_then(serde_json::Value::as_object),
+                    )
+                {
+                    let units = keys
+                        .keys()
+                        .filter_map(|k| k.strip_prefix("t:"))
+                        .collect::<BTreeSet<_>>();
+                    let mut proofs = BTreeMap::<&str, Vec<&SourceRef>>::new();
+                    for reference in primary_covered_history
+                        .iter()
+                        .filter(|leaf| leaf.thread == thread && line.before.is_some())
+                        .map(|leaf| &leaf.source)
+                        .chain(
+                            outputs
+                                .branches
+                                .iter()
+                                .flat_map(|branch| &branch.acknowledgements),
+                        )
+                    {
+                        if let Some(id) = reference
+                            .scope
+                            .strip_prefix("input:")
+                            .or_else(|| reference.scope.strip_prefix("event:"))
+                            && units.contains(id)
+                            && fence.source_turn.as_deref() != Some(id)
+                        {
+                            proofs.entry(id).or_default().push(reference);
+                        }
+                    }
+                    if !proofs.is_empty() {
+                        let omit = store
+                            .represented_history_turns(workspace, thread, &fence, &proofs)
+                            .await?;
+                        if !omit.is_empty() {
+                            render_fence.resume_turns = Some(
+                                units
+                                    .into_iter()
+                                    .filter(|id| !omit.contains(*id))
+                                    .map(str::to_owned)
+                                    .collect(),
+                            );
+                        }
+                    }
+                }
                 super::history::read_task_line(
                     store,
                     workspace,
                     thread,
                     excluded_turn,
-                    &fence,
+                    &render_fence,
                     coverage,
                     turn_selection
                         .as_mut()

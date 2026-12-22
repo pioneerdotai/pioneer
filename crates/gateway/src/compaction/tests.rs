@@ -18431,10 +18431,10 @@ async fn checkpoint_tail_requires_coverage_but_no_previous_task_snapshot() {
     db.execute_unprepared(
         "DELETE FROM turn_event WHERE id='card-change';
          UPDATE compaction_operation SET status='completed',outcome='applied',next_portion=1
-         WHERE id='applied-tail-operation';
-         INSERT INTO turn_input(id,turn_id,input_index,input_type,text,payload,created_at)
-         VALUES ('late-input','lane-turn',1,'text','late','{\"type\":\"text\",\"text\":\"late\"}',CURRENT_TIMESTAMP)",
-    ).await.unwrap();
+         WHERE id='applied-tail-operation'",
+    )
+    .await
+    .unwrap();
     let with_retained = prepare().await;
     assert_eq!(
         with_retained.publication.lanes[0]
@@ -18444,6 +18444,45 @@ async fn checkpoint_tail_requires_coverage_but_no_previous_task_snapshot() {
     );
     assert_eq!(with_retained.messages, fallback.messages);
 
+    // Appending to the same turn leaves the insertion boundary unchanged.
+    // The old manifest only describes the first input, so it must no longer
+    // authorize skipping the prefix.
+    db.execute_unprepared(
+        "INSERT INTO turn_input(id,turn_id,input_index,input_type,text,payload,created_at)
+         VALUES ('late-input','lane-turn',1,'text','late','{\"type\":\"text\",\"text\":\"late\"}',CURRENT_TIMESTAMP)",
+    ).await.unwrap();
+    assert!(select().await.unwrap().is_none());
+    let late = prepare().await;
+    assert_eq!(late.publication.lanes[0].fence.checkpoint_tail_from, None);
+    let inputs = late
+        .messages
+        .iter()
+        .filter(|m| {
+            m.provenance.as_ref().is_some_and(|p| {
+                p.sources
+                    .iter()
+                    .any(|s| s.id == "early-input" || s.id == "late-input")
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].content, "visible\nlate");
+    assert_eq!(
+        inputs[0]
+            .provenance
+            .as_ref()
+            .unwrap()
+            .sources
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["early-input", "late-input"])
+    );
+    f.store
+        .verify_history_for_dispatch("ws", &late.publication)
+        .await
+        .unwrap();
+
     // The snapshot-independent lookup must still reject a superseded head.
     db.execute_unprepared("UPDATE compaction_context SET head=NULL WHERE head='applied-tail'")
         .await
@@ -18451,7 +18490,7 @@ async fn checkpoint_tail_requires_coverage_but_no_previous_task_snapshot() {
     assert!(select().await.unwrap().is_none());
     assert!(
         f.store
-            .verify_history_for_dispatch("ws", &with_retained.publication)
+            .verify_history_for_dispatch("ws", &late.publication)
             .await
             .unwrap_err()
             .is::<pioneer_crud::compaction::HistoryPreparationChanged>()
