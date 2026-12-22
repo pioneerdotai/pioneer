@@ -205,9 +205,11 @@ impl Viewer {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use pioneer_client::workflows::{Binding, WorkflowNode};
+    use super::{labels, project};
+    use crate::workflow_viewer::layout;
+    use pioneer_client::workflows::{Binding, WorkflowGraph, WorkflowNode};
     use serde_json::json;
+    use std::collections::HashSet;
 
     #[test]
     fn message_links_group_fields_and_keep_the_same_node_positions() {

@@ -1225,6 +1225,9 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
+        // The last frame can retain the screen until the empty host is drawn.
+        // Let GPUI release the entity and its subscriptions before redelivery.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(weak.upgrade().is_none());
         deliver();
         assert!(

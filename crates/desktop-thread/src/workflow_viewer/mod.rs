@@ -83,6 +83,7 @@ struct Viewer {
     palette: Option<[u32; 4]>,
     previous_canvas_width: Option<f32>,
     _observer: Subscription,
+    _theme: Subscription,
 }
 
 #[derive(Clone, Copy)]
@@ -164,7 +165,9 @@ impl Viewer {
             palette: None,
             previous_canvas_width: None,
             _observer: observer,
+            _theme: cx.observe_global::<gpui_kit::component::Theme>(Self::sync_theme),
         };
+        viewer.sync_theme(cx);
         viewer.load(revision, cx);
         viewer
     }
@@ -194,6 +197,7 @@ impl Viewer {
         self.revision = revision;
         self.document = None;
         self.selected = None;
+        self.fit = false;
         self.previous_canvas_width = None;
         self.folded.clear();
         let read = self.read.clone();
@@ -474,10 +478,8 @@ impl Viewer {
             )
             .into_any_element()
     }
-}
 
-impl Render for Viewer {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sync_theme(&mut self, cx: &mut Context<Self>) {
         let theme = cx.theme();
         // gpui-flow takes opaque RGB, so composite the dots over the canvas first.
         let dot_opacity = if theme.mode.is_dark() { 0.14 } else { 0.22 };
@@ -502,8 +504,17 @@ impl Render for Viewer {
                 self.rebuild(cx);
             }
         }
-        if let Some(previous_width) = self.previous_canvas_width.take() {
-            cx.on_next_frame(window, move |this, _, cx| {
+    }
+}
+
+impl Render for Viewer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Only consume viewport changes once the graph has laid out its canvas.
+        if self.previous_canvas_width.is_some() {
+            cx.on_next_frame(window, |this, _, cx| {
+                let Some(previous_width) = this.previous_canvas_width.take() else {
+                    return;
+                };
                 let selected = this.selected;
                 this.state.update(cx, |state, cx| {
                     let Some((w, h)) = state.canvas_size() else {
@@ -531,8 +542,11 @@ impl Render for Viewer {
             });
         }
         if self.fit {
-            self.fit = false;
-            cx.on_next_frame(window, |this, _, cx| this.zoom(Zoom::Fit, cx));
+            cx.on_next_frame(window, |this, _, cx| {
+                if std::mem::take(&mut this.fit) {
+                    this.zoom(Zoom::Fit, cx);
+                }
+            });
         }
         let body = if self.document.is_some() && self.read.current(&self.client) {
             h_flex()
