@@ -94,6 +94,34 @@ impl CliRuntimePendingRequestRecord {
             && self.request_kind == "workflow_message"
     }
 
+    /// The report's last content change. The record's updated_at also
+    /// advances on delivery, response and cancellation.
+    pub fn workflow_message_time_ms(&self) -> i64 {
+        let created = self.created_at.timestamp_millis();
+        if !self.is_workflow_message() {
+            return created;
+        }
+        // Skip the report body and the pre-parsed Markdown tree.
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            payload: Report,
+        }
+        #[derive(serde::Deserialize)]
+        struct Report {
+            questions: [Clock; 1],
+        }
+        #[derive(serde::Deserialize)]
+        struct Clock {
+            #[serde(rename = "updatedAtMs")]
+            updated_at: Option<i64>,
+        }
+        let updated = serde_json::from_str::<Envelope>(&self.payload_json)
+            .ok()
+            .and_then(|v| v.payload.questions[0].updated_at)
+            .unwrap_or(created);
+        std::cmp::max(created, updated)
+    }
+
     // The source thread replaces its live request. A collaboration root
     // replaces the temporary descendant proxy with its own paginated history.
     pub fn workflow_history_ids(&self, thread: &str, live_id: &str) -> Vec<String> {

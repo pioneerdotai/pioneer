@@ -222,13 +222,10 @@ pub async fn project_cli_runtime_pending_request<C: ConnectionTrait>(
     }
 
     let block_id = approval_block_id(&turn_model.id, &request.request_id);
-    let sort_key = if request.is_workflow_message()
-        && let Some(previous) =
-            timeline_repository::find_thread_timeline_block_by_id(db, &thread_model.id, &block_id)
-                .await?
-    {
-        // Revisions and closure retain the position of the original report.
-        previous.sort_key
+    let sort_key = if request.is_workflow_message() {
+        // Use the same content clock as the live collaboration-root proxy.
+        // An answer gets its own, later key below.
+        approval_block_sort_key(&turn_model, request)
     } else {
         let original = approval_block_sort_key(&turn_model, request);
         let suffix = format!("approval:{}", request.request_id);
@@ -326,7 +323,7 @@ fn approval_block_sort_key(
 ) -> String {
     format!(
         "{:020}:{}:150:approval:{}",
-        request.created_at.timestamp_millis().max(0),
+        request.workflow_message_time_ms().max(0),
         turn_model.id,
         request.request_id
     )

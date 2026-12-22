@@ -407,7 +407,7 @@ pub(crate) fn project(
                 }
                 .into_pending_request(),
                 row.author.clone(),
-                Some((&block.block_id, &row.id)),
+                Some((block, &row.id)),
             )
         })
     });
@@ -418,26 +418,14 @@ pub(crate) fn project(
             .cloned()
             .map(|request| (request, None, None)),
     );
-    let running_ix = render_rows
-        .iter()
-        .position(|row| {
-            matches!(
-                row,
-                TimelineRenderRow::Timeline(TimelineRow {
-                    kind: TimelineRowKind::RunningTurn(_),
-                    ..
-                })
-            )
-        })
-        .unwrap_or(render_rows.len());
     let mut seen = HashSet::new();
-    // Ordinary prompts float next to the running turn. Workflow correspondence
-    // keeps the original insertion point, including after a reload or resolution.
+    // A report follows its last text update even before the semantic page
+    // catches up. Ordinary approvals keep their composer-adjacent placement.
     let mut positioned = Vec::new();
     let mut floating = Vec::new();
+    let mut questionnaires = Vec::new();
     for (mut request, author, position_source) in pending {
-        // A live edit can arrive before its semantic block refresh. Keep the
-        // block's position, but render the freshest open body and buttons together.
+        // The text, time and buttons must all belong to the same revision.
         if position_source.is_some()
             && let Some(message) = request.workflow_message()
             && !message["answer"].is_object()
@@ -463,14 +451,34 @@ pub(crate) fn project(
         if !seen.insert(key.clone()) {
             continue;
         }
-        let position = message
-            .and(position_source)
-            .and_then(|(block, semantic_id)| {
+        let position = message.map(|question| {
+            let block = position_source.map(|(block, semantic_id)| {
                 model
                     .semantic_row_ids
                     .insert(key.clone(), semantic_id.clone());
-                model.pending_positions.get(block).copied()
+                block
             });
+            let original = block.and_then(|b| model.pending_positions.get(&b.block_id).copied());
+            let created = request
+                .workflow_form()
+                .and_then(|data| data["postedAtMs"].as_i64())
+                .or_else(|| block.and_then(|b| b.started_at_unix_ms));
+            let at = if question["answer"].is_object() {
+                block.and_then(|b| b.started_at_unix_ms)
+            } else {
+                question["updatedAtMs"].as_i64().max(created)
+            };
+            let index = match at {
+                Some(ms) => {
+                    let boundaries = &model.block_positions;
+                    let next = boundaries.partition_point(|(time, _)| *time <= ms);
+                    boundaries.get(next).map(|(_, index)| *index)
+                }
+                None => original,
+            }
+            .unwrap_or(render_rows.len());
+            (index, at)
+        });
         let markdown = message.and_then(|_| {
             let data = request.workflow_form()?.get("markdown")?;
             let old = previous_by_id
@@ -496,6 +504,7 @@ pub(crate) fn project(
                 revision,
             )))
         });
+        let questionnaire = message.is_none() && request.workflow_form().is_some();
         let row = TimelineRenderRow::PendingRequest(TimelinePendingRequestRow {
             key,
             request,
@@ -504,16 +513,18 @@ pub(crate) fn project(
         });
         if let Some(index) = position {
             positioned.push((index, row));
+        } else if questionnaire {
+            questionnaires.push(row);
         } else {
             floating.push(row);
         }
     }
-    render_rows.splice(running_ix..running_ix, floating);
     if !positioned.is_empty() {
+        positioned.sort_by_key(|(position, _)| *position);
         let mut merged = Vec::with_capacity(render_rows.len() + positioned.len());
         let mut rows = render_rows.into_iter();
         let mut previous = 0;
-        for (index, row) in positioned {
+        for ((index, _), row) in positioned {
             merged.extend(rows.by_ref().take(index - previous));
             previous = index;
             merged.push(row);
@@ -521,6 +532,20 @@ pub(crate) fn project(
         merged.extend(rows);
         render_rows = merged;
     }
+    let running_ix = render_rows
+        .iter()
+        .position(|row| {
+            matches!(
+                row,
+                TimelineRenderRow::Timeline(TimelineRow {
+                    kind: TimelineRowKind::RunningTurn(_),
+                    ..
+                })
+            )
+        })
+        .unwrap_or(render_rows.len());
+    render_rows.splice(running_ix..running_ix, floating);
+    render_rows.extend(questionnaires);
 
     let mut inserted = Vec::new();
     let mut replaced = Vec::new();
