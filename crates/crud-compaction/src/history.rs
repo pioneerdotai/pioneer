@@ -23,6 +23,18 @@ pub use crate::history_turn_pages::{
 };
 pub use crate::history_turn_pages::{history_before, history_event_before, history_input_before};
 
+/// Imported checkpoint id -> (immutable owner, identity digest).
+pub type HistoryResumeLinks = std::collections::BTreeMap<String, (String, String)>;
+
+/// Local rendering units and the graph checks required for this cut.
+/// The cut conveys no authorization to open referenced threads.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HistoryResume {
+    pub turns: Vec<String>,
+    pub working: bool,
+    pub links: HistoryResumeLinks,
+}
+
 /// Candidate read boundary and the earlier sources the Gateway must reconcile
 /// before restricting the turn reader to that boundary.
 #[derive(Debug, PartialEq)]

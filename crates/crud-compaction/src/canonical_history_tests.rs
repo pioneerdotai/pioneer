@@ -368,14 +368,22 @@ async fn empty_resume_includes_late_appends_to_covered_turns_only_after_the_fenc
             .history_resume("ws", "thread", "head", "launch", epoch, &old)
             .await
             .unwrap(),
-        Some((vec![], false))
+        Some(crate::history::HistoryResume {
+            turns: vec![],
+            working: false,
+            links: Default::default()
+        })
     );
     assert_eq!(
         store
             .history_resume("ws", "thread", "head", "launch", epoch, &new)
             .await
             .unwrap(),
-        Some((vec!["turn".to_owned()], false))
+        Some(crate::history::HistoryResume {
+            turns: vec!["turn".to_owned()],
+            working: false,
+            links: Default::default()
+        })
     );
     for (head, launch, version) in [
         ("other", "launch", epoch),
@@ -389,5 +397,197 @@ async fn empty_resume_includes_late_appends_to_covered_turns_only_after_the_fenc
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn resume_follows_only_new_unchanged_first_message_completions() {
+    let db = fixture().await;
+    db.execute_unprepared(
+        "INSERT INTO compaction_context(workspace_id,thread_id,owner,format_version)
+            VALUES ('ws','thread','native:2:ws:6:thread',1);
+         INSERT INTO compaction_operation(id,owner,fingerprint,status,snapshot,deadline_ms,outcome)
+            VALUES ('op','native:2:ws:6:thread','fingerprint','completed','{}',1,'applied');
+         INSERT INTO compaction_checkpoint(id,operation_id,owner,portion,summary,identity_sha256,selection,projection_version,format_version,status)
+            VALUES ('head','op','native:2:ws:6:thread',0,'summary','identity','{}',0,1,'applied');
+         UPDATE compaction_context SET head='head', history_resume=
+            jsonb_build_object('head','head','epoch',coalesce(
+               (SELECT version FROM compaction_projection_epoch WHERE thread_id='thread'),0),
+               'orders',jsonb_build_array(0,0,0))
+            WHERE thread_id='thread';"
+    ).await.unwrap();
+    for (scenario, follows) in [
+        ("new", true),
+        ("stale", false),
+        ("edit", false),
+        ("old_input", false),
+        ("other_head", false),
+        ("missing_input", false),
+        ("repeat", false),
+    ] {
+        let tx = db.begin().await.unwrap();
+        tx.execute_unprepared(
+            "INSERT INTO turn(id,thread_id,status) VALUES ('incoming','thread','in_progress');
+             INSERT INTO turn_input(id,turn_id,input_index,input_type,text)
+                VALUES ('new-input','incoming',0,'text','question');
+             INSERT INTO turn_item(id,turn_id,item_id,item_type,status,payload,created_at,updated_at)
+                VALUES ('user','incoming','message','user_message','in_progress','{}',now(),now());"
+        ).await.unwrap();
+        let change = match scenario {
+            "stale" => "UPDATE compaction_context SET history_resume=jsonb_set(history_resume,'{epoch}','-1')",
+            "other_head" => "UPDATE compaction_context SET history_resume=jsonb_set(history_resume,'{head}','\"other\"')",
+            "old_input" => "UPDATE compaction_context SET history_resume=jsonb_set(history_resume,'{orders,0}', (SELECT to_jsonb(capture_order) FROM compaction_input_revision WHERE source_id='new-input'))",
+            "missing_input" => "DELETE FROM turn_input WHERE id='new-input'",
+            "repeat" => "UPDATE turn_item SET status='completed' WHERE id='user';
+                UPDATE turn_item SET status='in_progress' WHERE id='user';
+                UPDATE compaction_context SET history_resume=jsonb_set(history_resume,'{epoch}',(SELECT to_jsonb(version) FROM compaction_projection_epoch WHERE thread_id='thread'))",
+            _ => "SELECT 1",
+        };
+        tx.execute_unprepared(change).await.unwrap();
+        let complete = if scenario == "edit" {
+            "UPDATE turn_item SET status='completed',payload='{\"text\":\"edited\"}' WHERE id='user'"
+        } else {
+            "UPDATE turn_item SET status='completed' WHERE id='user'"
+        };
+        tx.execute_unprepared(complete).await.unwrap();
+        let row=tx.query_one_raw(Statement::from_string(DbBackend::Postgres,
+            "SELECT history_resume->'epoch'=to_jsonb(version) AS follows FROM compaction_context JOIN compaction_projection_epoch USING(thread_id) WHERE thread_id='thread'")).await.unwrap().unwrap();
+        assert_eq!(
+            row.try_get::<bool>("", "follows").unwrap(),
+            follows,
+            "{scenario}"
+        );
+        tx.rollback().await.unwrap();
+    }
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn resume_follows_only_the_imported_checkpoint_and_rechecks_its_identity() {
+    use crate::{plan_test_support::seed_portable_event, store::CompactionStore};
+    let db = fixture().await;
+    let store = CompactionStore::for_test(db.clone());
+    seed_portable_event(&db, "covered", 1, "{}").await;
+    seed_portable_event(&db, "unrelated", 2, "{}").await;
+    db.execute_unprepared(
+        "INSERT INTO thread(id,workspace_id,preview,mode,model,model_provider,status)
+            VALUES ('other','ws','','agent','m','p','active');
+         INSERT INTO turn(id,thread_id,status) VALUES ('launch','thread','completed');
+         INSERT INTO compaction_context(workspace_id,thread_id,owner,format_version)
+            VALUES ('ws','thread','native:2:ws:6:thread',1),('ws','other','native:2:ws:5:other',1);
+         INSERT INTO compaction_operation(id,owner,fingerprint,status,snapshot,deadline_ms,outcome,next_portion)
+            VALUES ('op','native:2:ws:6:thread','local','completed','{}',1,'applied',0),
+                   ('import','native:2:ws:5:other','foreign','completed','{}',1,'applied',0);
+         INSERT INTO compaction_checkpoint(id,operation_id,owner,portion,summary,identity_sha256,selection,projection_version,format_version,status,proof_version)
+            VALUES ('head','op','native:2:ws:6:thread',0,'summary','identity','{}',0,1,'applied',0),
+                   ('linked','import','native:2:ws:5:other',0,'earlier','exact','{}',0,1,'retained',0),
+                   ('newer','import','native:2:ws:5:other',1,'later','unrelated','{}',0,1,'applied',0);
+         INSERT INTO compaction_coverage(checkpoint_id,source_scope,source_id,source_version)
+            VALUES ('head','checkpoint:native:2:ws:5:other','linked','exact'),
+                   ('linked','event:turn','covered','event-revision:1'),
+                   ('newer','event:turn','unrelated','event-revision:1');
+         INSERT INTO compaction_coverage(checkpoint_id,source_scope,source_id,source_version)
+            VALUES ('linked','input:old','original','input-revision:1');
+         INSERT INTO compaction_manifest(operation_id,ordinal,unit_ordinal,reference_only,source_thread,source_scope,source_id,source_version)
+            VALUES ('import',0,0,0,'other','input:old','original','input-revision:1');
+         INSERT INTO compaction_checkpoint_replay_alias(checkpoint_id,covered_thread,covered_scope,covered_id,covered_version,replay_thread,replay_scope,replay_id,replay_version)
+            SELECT 'head','other','input:old','original','input-revision:1',
+                   'thread','input:copy','copy-'||i,'input-revision:1' FROM generate_series(1,129) i;
+         UPDATE compaction_operation SET next_portion=CASE WHEN id='op' THEN 1 ELSE 2 END;
+         UPDATE compaction_checkpoint SET proof_version=1;
+         UPDATE compaction_context SET head=CASE WHEN thread_id='thread' THEN 'head' ELSE 'newer' END;"
+    ).await.unwrap();
+    let epoch = store
+        .compaction_projection_version("ws", "thread")
+        .await
+        .unwrap();
+    assert!(
+        store
+            .refresh_history_resume("ws", "thread", "head", epoch)
+            .await
+            .unwrap()
+    );
+    let fence = store.compaction_history_read_fence().await.unwrap();
+    let read = || store.history_resume("ws", "thread", "head", "launch", epoch, &fence);
+    let cut = read().await.unwrap().unwrap();
+    assert_eq!(
+        cut.turns,
+        ["turn"],
+        "a sibling proof cannot retire the unit"
+    );
+    assert_eq!(cut.links.len(), 1);
+    assert_eq!(cut.links["linked"].1, "exact");
+    // All summary aliases must survive even if their source turns and
+    // targets lie outside the live tail and span multiple metadata pages.
+    let aliases = store
+        .history_resume_aliases("ws", "native:2:ws:6:thread", &cut.links)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(aliases.len(), 129);
+    assert!(
+        aliases
+            .iter()
+            .all(|a| a.covered.source_thread == "other" && a.covered.source.id == "original")
+    );
+    assert!(
+        store
+            .history_resume_aliases("ws", "native:2:ws:6:thread", &Default::default())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .history_resume_proofs("thread", "native:2:ws:6:thread", &cut.turns, &cut.links)
+            .await
+            .unwrap(),
+        ["linked"]
+    );
+    db.execute_unprepared("UPDATE compaction_context SET history_resume=jsonb_set(history_resume,'{links,linked,1}','\"wrong\"') WHERE thread_id='thread'").await.unwrap();
+    assert!(read().await.unwrap().is_none());
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn inherited_date_page_matches_individual_cutoffs_and_scope() {
+    use crate::{plan_test_support::seed_portable_event, store::CompactionStore};
+    let db = fixture().await;
+    let store = CompactionStore::for_test(db.clone());
+    seed_portable_event(&db, "event", 1, "{}").await;
+    db.execute_unprepared("INSERT INTO turn_input(id,turn_id,input_index,input_type,text) VALUES ('input','turn',0,'text','question')").await.unwrap();
+    let event = SourceRef {
+        scope: "event:turn".into(),
+        id: "event".into(),
+        version: "event-revision:1".into(),
+    };
+    let input = SourceRef {
+        scope: "input:turn".into(),
+        id: "input".into(),
+        version: "input-revision:1".into(),
+    };
+    let missing = SourceRef {
+        scope: "event:missing".into(),
+        ..event.clone()
+    };
+    let page = [
+        ("thread", &input),
+        ("other", &event),
+        ("thread", &event),
+        ("thread", &missing),
+        ("thread", &event),
+    ];
+    for workspace in ["ws", "other"] {
+        let dates = store
+            .compaction_history_source_dates(workspace, &page)
+            .await
+            .unwrap();
+        for ((thread, source), date) in page.iter().zip(dates) {
+            assert_eq!(
+                store
+                    .compaction_history_source_created_at(workspace, thread, source)
+                    .await
+                    .unwrap(),
+                date
+            );
+        }
     }
 }

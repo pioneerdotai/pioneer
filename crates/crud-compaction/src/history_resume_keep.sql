@@ -26,12 +26,12 @@ WITH units AS MATERIALIZED (
         EXISTS (SELECT 1 FROM compaction_coverage k JOIN compaction_checkpoint c ON c.id=k.checkpoint_id
             JOIN compaction_operation op ON op.id=c.operation_id
             WHERE k.source_id=x.sid AND k.source_scope=x.scope AND k.source_version=x.version
-              AND c.owner=$3 AND c.status IN ('applied','retained')
+              AND (c.owner=$3 OR c.id IN (SELECT jsonb_array_elements_text($5::jsonb))) AND c.status IN ('applied','retained')
               AND (c.operation_id=$4 OR (op.status='completed' AND op.outcome='applied')))
         OR EXISTS (SELECT 1 FROM compaction_checkpoint_replay_alias a
             JOIN compaction_checkpoint c ON c.id=a.checkpoint_id JOIN compaction_operation op ON op.id=c.operation_id
             WHERE a.replay_scope=x.scope AND a.replay_id=x.sid AND a.replay_version=x.version
-              AND c.owner=$3 AND c.status IN ('applied','retained')
+              AND (c.owner=$3 OR c.id IN (SELECT jsonb_array_elements_text($5::jsonb))) AND c.status IN ('applied','retained')
               AND (c.operation_id=$4 OR (op.status='completed' AND op.outcome='applied'))))
 ), local_sources AS (
     SELECT t.id AS parent,'input:'||t.id AS scope,i.id AS sid
@@ -57,7 +57,7 @@ SELECT DISTINCT s.parent AS id FROM local_sources s
 WHERE NOT EXISTS (
     SELECT 1 FROM compaction_coverage k JOIN compaction_checkpoint c ON c.id=k.checkpoint_id
     JOIN compaction_operation op ON op.id=c.operation_id
-    WHERE k.source_id=s.sid AND k.source_scope=s.scope AND c.owner=$3 AND c.status IN ('applied','retained')
+    WHERE k.source_id=s.sid AND k.source_scope=s.scope AND (c.owner=$3 OR c.id IN (SELECT jsonb_array_elements_text($5::jsonb))) AND c.status IN ('applied','retained')
       AND (c.operation_id=$4 OR (op.status='completed' AND op.outcome='applied'))
 )
 UNION SELECT parent FROM receipts d WHERE NOT EXISTS (SELECT 1 FROM represented p WHERE p.id=d.id)
@@ -74,7 +74,7 @@ UNION SELECT parent FROM receipts d WHERE NOT EXISTS (SELECT 1 FROM represented 
           JOIN compaction_checkpoint c ON c.id=k.checkpoint_id
           JOIN compaction_operation op ON op.id=c.operation_id
           WHERE k.source_scope='event:'||t.id AND k.source_id=r.source_id
-            AND c.owner=$3 AND c.status IN ('applied','retained')
+            AND (c.owner=$3 OR c.id IN (SELECT jsonb_array_elements_text($5::jsonb))) AND c.status IN ('applied','retained')
             AND (c.operation_id=$4 OR (op.status='completed' AND op.outcome='applied')))
     GROUP BY t.id
 )

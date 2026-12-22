@@ -9,14 +9,39 @@ use pioneer_crud_compaction::source_revision::HistoricalEventProjection;
 use pioneer_crud_compaction::task_output::{DeliveredTaskOutputCursor, DeliveredTaskOutputPage};
 
 impl CrudStore {
+    pub async fn refresh_history_resume(
+        &self,
+        workspace: &str,
+        thread: &str,
+        head: &str,
+        epoch: u64,
+    ) -> Result<bool> {
+        self.compaction_store()
+            .refresh_history_resume(workspace, thread, head, epoch)
+            .await
+    }
+
+    pub async fn history_resume_aliases(
+        &self,
+        workspace: &str,
+        owner: &str,
+        links: &pioneer_crud_compaction::history::HistoryResumeLinks,
+    ) -> Result<Option<Vec<pioneer_crud_compaction::checkpoint_proofs::HistoricalReplayAlias>>>
+    {
+        self.compaction_store()
+            .history_resume_aliases(workspace, owner, links)
+            .await
+    }
+
     pub async fn history_resume_proofs(
         &self,
         thread: &str,
         owner: &str,
         turns: &[String],
+        links: &pioneer_crud_compaction::history::HistoryResumeLinks,
     ) -> Result<Vec<String>> {
         self.compaction_store()
-            .history_resume_proofs(thread, owner, turns)
+            .history_resume_proofs(thread, owner, turns, links)
             .await
     }
 
@@ -28,7 +53,7 @@ impl CrudStore {
         launch: &str,
         epoch: u64,
         fence: &HistoryReadFence,
-    ) -> Result<Option<(Vec<String>, bool)>> {
+    ) -> Result<Option<pioneer_crud_compaction::history::HistoryResume>> {
         self.compaction_store()
             .history_resume(workspace, thread, head, launch, epoch, fence)
             .await
@@ -474,6 +499,16 @@ impl CrudStore {
     ) -> Result<Option<pioneer_crud_compaction::history::ChildHistoryParent>> {
         self.compaction_store()
             .compaction_child_history_parent(workspace, child)
+            .await
+    }
+
+    pub async fn compaction_history_source_dates(
+        &self,
+        workspace: &str,
+        sources: &[(&str, &SourceRef)],
+    ) -> Result<Vec<Option<sea_orm::prelude::DateTimeWithTimeZone>>> {
+        self.compaction_store()
+            .compaction_history_source_dates(workspace, sources)
             .await
     }
 

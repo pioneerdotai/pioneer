@@ -1,0 +1,2 @@
+DROP TRIGGER compaction_resume_message_publication ON turn_item;
+DROP FUNCTION compaction_resume_message_publication();

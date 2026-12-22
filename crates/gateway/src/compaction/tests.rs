@@ -18817,7 +18817,15 @@ async fn working_checkpoint_covers_the_same_resumed_parent_as_the_local_summary(
     let store = &scenario.fixture.store;
     let mut resolver = super::coverage::CheckpointGraphResolver::default();
     resolver
-        .prepare_resume(store, "ws", "thread", &scenario.a.id, &[], true)
+        .prepare_resume(
+            store,
+            "ws",
+            "thread",
+            &scenario.a.id,
+            &[],
+            true,
+            &Default::default(),
+        )
         .await
         .unwrap();
     // The local summary includes an opaque prefix. Expanding A to only its
