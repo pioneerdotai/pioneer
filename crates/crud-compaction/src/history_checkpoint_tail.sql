@@ -27,7 +27,7 @@ WITH boundary AS (
     FROM completed_plan p JOIN compaction_manifest m ON m.operation_id=p.id AND m.reference_only=1
     LEFT JOIN turn t ON t.id=substr(m.source_scope,strpos(m.source_scope,':')+1)
       AND t.thread_id=m.source_thread AND split_part(m.source_scope,':',1) IN ('input','event','context','item')
-), manifest_selection AS MATERIALIZED (
+), planned AS MATERIALIZED (
     SELECT coalesce(jsonb_agg(jsonb_build_object('scope',r.source_scope,'id',r.source_id,
                'version',r.source_version) ORDER BY r.ordinal)
                FILTER (WHERE r.source_thread=$2 AND r.insertion_ordinal<b.first),'[]') AS early
@@ -39,7 +39,7 @@ WITH boundary AS (
 ), prefix AS (
     -- The source tables index their turn_id foreign keys under the database collation.
     SELECT t.id COLLATE "default" AS id,t.send_mode FROM turn t, boundary b
-    WHERE t.thread_id = $2 AND t.insertion_ordinal < b.first AND NOT EXISTS (SELECT 1 FROM manifest_selection)
+    WHERE t.thread_id = $2 AND t.insertion_ordinal < b.first
 ), covered AS (
     SELECT r->>'scope' AS scope,r->>'id' AS id,r->>'version' AS version
     FROM jsonb_array_elements($6::text::jsonb) AS leaves(r)
@@ -92,6 +92,16 @@ WITH boundary AS (
     SELECT p.* FROM possible p WHERE NOT EXISTS (
         SELECT 1 FROM covered c WHERE c.scope=p.scope AND c.id=p.id
           AND (c.version='' OR c.version=p.version)
+    )
+), manifest_selection AS MATERIALIZED (
+    -- A sealed plan describes the publication snapshot only. A new source on
+    -- an older turn has no effect on the turn's insertion ordinal. Reuse the
+    -- plan only if every live exception still has its exact retained identity.
+    SELECT p.early FROM planned p WHERE NOT EXISTS (
+        SELECT 1 FROM uncovered u WHERE u.visible AND NOT EXISTS (
+            SELECT 1 FROM retained r WHERE r.source_thread=$2
+              AND r.source_scope=u.scope AND r.source_id=u.id AND r.source_version=u.version
+        )
     )
 ),
 -- Only exact event revisions can be reconciled by the canonical event projector.

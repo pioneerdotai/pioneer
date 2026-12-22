@@ -870,19 +870,7 @@ fn completed_item(
             let mut message = ChatMessage::user(String::new());
             let mut capability_metadata = Vec::new();
             for attachment in attachments {
-                if suppress_non_artifact_input_copy_media
-                    && matches!(
-                        &attachment,
-                        pioneer_protocol::UserMessageAttachment::Image { .. }
-                            | pioneer_protocol::UserMessageAttachment::LocalImage { .. }
-                            | pioneer_protocol::UserMessageAttachment::File { .. }
-                            | pioneer_protocol::UserMessageAttachment::LocalFile { .. }
-                            | pioneer_protocol::UserMessageAttachment::Audio { .. }
-                            | pioneer_protocol::UserMessageAttachment::LocalAudio { .. }
-                            | pioneer_protocol::UserMessageAttachment::Video { .. }
-                            | pioneer_protocol::UserMessageAttachment::LocalVideo { .. }
-                            | pioneer_protocol::UserMessageAttachment::AppContext { .. }
-                    )
+                if suppress_non_artifact_input_copy_media && attachment.represented_by_user_input()
                 {
                     // Canonical input is authoritative for ordinary media
                     // and installed-app context. The linked input_copy event remains

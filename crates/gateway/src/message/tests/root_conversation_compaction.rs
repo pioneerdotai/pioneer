@@ -495,6 +495,7 @@ async fn published_root_reuse(personal: bool) {
             .is_some(),
         "a new input participates in the permanent live policy"
     );
+    check_resume_after_publication(&harness, root, &checkpoint).await;
     // Model an upgraded cold conversation with a compatible checkpoint and a
     // question already present before the activity policy was installed.
     harness
@@ -1796,6 +1797,15 @@ async fn hidden_composer_delivery(personal: bool) {
 
 #[tokio::test]
 async fn composer_captures_history_while_the_visible_root_is_still_summarizing() {
+    composer_during_or_after_compaction(false).await;
+}
+
+#[tokio::test]
+async fn composer_turn_start_uses_resume_after_real_checkpoint_publication() {
+    composer_during_or_after_compaction(true).await;
+}
+
+async fn composer_during_or_after_compaction(published: bool) {
     pioneer_postgres_test::with_database(async |fixture| {
     let provider = Arc::new(CaptureSummaryProvider::new(
         r#"<task_result>{"summary":"foreground completed","data":{"answer":"ready"}}</task_result>"#,
@@ -1885,6 +1895,37 @@ async fn composer_captures_history_while_the_visible_root_is_still_summarizing()
         &"prior-root-work ".repeat(80_000),
     )
     .await;
+    if published {
+        drain_worker(&harness.processor).await;
+        let owner = crate::compaction::native_owner(&harness.workspace_id, "priority-composer-root");
+        assert!(harness.crud_store.compaction_head(&owner).await.unwrap().is_some());
+        let before = harness.processor.resumed_capture_count.load(Ordering::SeqCst);
+        let request = generate_test_request_id("resume-composer", "start");
+        harness.processor.process_request_for_connection(connection, &json!({
+            "jsonrpc":"2.0","id":request,"method":"turn/start",
+            "params":{"thread_id":"priority-composer-root","turn_id":"resume-question",
+                "input":[{"type":"text","text":"resume-composer-command"}],
+                "model":"test-model","model_provider":"openai","mode":"Agent"}
+        }).to_string()).await;
+        let response = recv_response_by_id(&mut rx, &request).await;
+        let accepted: TurnStartResponse = serde_json::from_value(response.result).unwrap();
+        assert_eq!(accepted.turn.id, "resume-question");
+        let tasks = harness.crud_store.list_tasks_created_by_turn(
+            &harness.workspace_id, "priority-composer-root", "resume-question"
+        ).await.unwrap();
+        let task = tasks.first().expect("composer task").id.clone();
+        let status = wait_for_task_status(harness.crud_store.clone(), &task, TaskStatus::Completed).await;
+        assert_eq!(status, TaskStatus::Completed);
+        assert!(harness.processor.resumed_capture_count.load(Ordering::SeqCst)>before,
+            "turn/start must actually accept a resumed capture");
+        let requests = provider.requests.lock().unwrap();
+        assert!(requests.iter().any(|request| {
+            request.messages.first().is_none_or(|m| m.content != pioneer_compaction::summary::INSTRUCTIONS)
+                && request.messages.iter().any(|m| m.content.contains("resume-composer-command"))
+                && !request.messages.iter().any(|m| m.content.contains("prior-root-work"))
+        }));
+        return Ok(());
+    }
     provider.pause_first.store(true, Ordering::SeqCst);
     harness
         .processor
@@ -2320,4 +2361,129 @@ async fn publication_racing_capture(published: PublishedHistory) {
         Some(head)
     );
     events.shutdown_progress().await;
+}
+
+/// Exercise the same item/started -> item/completed pair as turn/start.
+/// Capturing directly after materialize_turn_start masks epoch invalidation.
+async fn check_resume_after_publication(h: &Phase13CompactionHarness, root: &str, head: &str) {
+    let store = &h.crud_store;
+    let ws = h.workspace_id.as_str();
+    let turn = "warm-root-next";
+    let before = store.compaction_projection_version(ws, root).await.unwrap();
+    h.processor
+        .emit_user_message_item_lifecycle_with_live_delivery(
+            ws,
+            root,
+            turn,
+            &[UserInput::Text {
+                text: "uncovered-next-input".into(),
+                text_elements: vec![],
+            }],
+            &[],
+            true,
+        )
+        .await
+        .unwrap();
+    let epoch = store.compaction_projection_version(ws, root).await.unwrap();
+    assert_eq!(
+        epoch,
+        before + 1,
+        "dispatch fences still observe the item change"
+    );
+    let principal = authenticated_test_superuser();
+    let capture = || {
+        h.processor.capture_authorized_task_basis_prepared(
+            store,
+            &principal,
+            ws,
+            root,
+            Some(turn),
+            Some(turn),
+            None,
+        )
+    };
+    let fast = capture().await.unwrap();
+    assert!(
+        fast.publication
+            .lanes
+            .last()
+            .unwrap()
+            .fence
+            .resume_turns
+            .is_some()
+    );
+    store
+        .verify_history_for_dispatch(ws, &fast.publication)
+        .await
+        .unwrap();
+    let denied = authenticated_test_member_collaborator();
+    assert!(
+        h.processor
+            .capture_authorized_task_basis_prepared(
+                store,
+                &denied,
+                ws,
+                root,
+                Some(turn),
+                Some(turn),
+                None
+            )
+            .await
+            .is_err()
+    );
+    // Simulate an existing installation without a continuation. The same
+    // request must yield identical messages, provenance and accepted scopes.
+    store
+        .database_connection()
+        .execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "UPDATE compaction_context SET history_resume=NULL WHERE thread_id=$1 AND head=$2",
+            [root.into(), head.into()],
+        ))
+        .await
+        .unwrap();
+    let full = capture().await.unwrap();
+    assert!(
+        full.publication
+            .lanes
+            .last()
+            .unwrap()
+            .fence
+            .resume_turns
+            .is_none()
+    );
+    assert_eq!(fast.messages, full.messages);
+    assert_eq!(fast.accepted_scopes, full.accepted_scopes);
+    assert_eq!(fast.checkpoint, full.checkpoint);
+    let maintenance = store.with_maintenance_access();
+    assert!(
+        !maintenance
+            .refresh_history_resume(ws, root, head, before)
+            .await
+            .unwrap()
+    );
+    assert!(
+        maintenance
+            .refresh_history_resume(ws, root, head, epoch)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !maintenance
+            .refresh_history_resume(ws, root, head, epoch)
+            .await
+            .unwrap()
+    );
+    let rebuilt = capture().await.unwrap();
+    assert!(
+        rebuilt
+            .publication
+            .lanes
+            .last()
+            .unwrap()
+            .fence
+            .resume_turns
+            .is_some()
+    );
+    assert_eq!(rebuilt.messages, full.messages);
 }

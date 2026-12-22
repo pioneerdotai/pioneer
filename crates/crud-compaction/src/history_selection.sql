@@ -25,7 +25,8 @@ WITH tail AS MATERIALIZED (
 SELECT 't'::text COLLATE "C" AS kind, t.id COLLATE "C" AS id,
        jsonb_build_array((extract(epoch FROM t.created_at)*1000000)::bigint,t.turn_kind,
        (t.send_mode IN ('agent','chat')) IS TRUE,w.cutoff IS NOT NULL AND t.message_revision>0) AS value
-FROM tail t WHERE NOT w.deliveries AND w.expected <> 'null'::jsonb
+-- Narrowing the rendering set must not narrow the publication witness.
+FROM tail t WHERE NOT w.deliveries AND (w.expected <> 'null'::jsonb OR w.cutoff IS NOT NULL OR w.resume <> 'null'::jsonb)
 UNION ALL
 SELECT 'a', a.id, jsonb_build_array(a.created_by_turn_id)
 FROM tail t CROSS JOIN LATERAL (

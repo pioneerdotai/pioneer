@@ -706,6 +706,8 @@ pub struct MessageProcessor {
     turn_preparation: turn_handlers::cli_launch::TurnPreparation,
     cli_history_shutdown: tokio_util::sync::CancellationToken,
     #[cfg(test)]
+    pub(crate) resumed_capture_count: Arc<AtomicU64>,
+    #[cfg(test)]
     cli_transfer_capture_count: Arc<AtomicU64>,
     #[cfg(test)]
     cli_transfer_test_deadline: Arc<tokio::sync::Notify>,
@@ -1404,6 +1406,8 @@ impl MessageProcessor {
             ),
             turn_preparation: Default::default(),
             cli_history_shutdown: tokio_util::sync::CancellationToken::new(),
+            #[cfg(test)]
+            resumed_capture_count: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             cli_transfer_capture_count: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
@@ -6043,6 +6047,8 @@ impl MessageProcessor {
             ),
             turn_preparation: Default::default(),
             cli_history_shutdown: tokio_util::sync::CancellationToken::new(),
+            #[cfg(test)]
+            resumed_capture_count: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             cli_transfer_capture_count: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]

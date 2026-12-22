@@ -239,7 +239,13 @@ struct CachedBody {
 
 /// The exact native head and its tail proofs for this one capture. Nested
 /// references to that head must use the same boundary as the local summary.
+struct ResumeSelection {
+    proofs: Vec<(SourceRef, String, bool)>,
+    aliases: Vec<HistoricalReplayAlias>,
+}
+
 struct ResumeProjection {
+    aliases: Vec<HistoricalReplayAlias>,
     workspace: String,
     thread: String,
     head: SourceRef,
@@ -530,6 +536,7 @@ impl CheckpointGraphResolver {
         head: &str,
         turns: &[String],
         working: bool,
+        links: &BTreeMap<String, (String, String)>,
     ) -> Result<()> {
         ensure!(
             self.resume.is_none() && self.graphs.is_empty(),
@@ -540,7 +547,9 @@ impl CheckpointGraphResolver {
             .await?
             .ok_or(super::delivered::FullDeliveryHistory)?;
         let owner = super::native::native_owner(workspace, thread);
-        let mut ids = store.history_resume_proofs(thread, &owner, turns).await?;
+        let mut ids = store
+            .history_resume_proofs(thread, &owner, turns, links)
+            .await?;
         if !ids.iter().any(|id| id == head) {
             ids.push(head.to_owned())
         }
@@ -551,29 +560,42 @@ impl CheckpointGraphResolver {
                 .await?
                 .ok_or(super::delivered::FullDeliveryHistory)?;
             ensure!(
-                edges.owner == owner
-                    && edges.workspace_id == workspace
-                    && edges.thread_id == thread,
+                edges.workspace_id == workspace
+                    && ((edges.owner == owner && edges.thread_id == thread)
+                        || links
+                            .get(&id)
+                            .is_some_and(|(owner, version)| edges.owner == *owner
+                                && edges.identity_sha256 == *version
+                                && id != head)),
                 "resume proof ownership mismatch"
             );
             if id != head {
                 selected.push((
                     SourceRef {
-                        scope: root.scope.clone(),
+                        scope: format!("checkpoint:{}", edges.owner),
                         id: id.clone(),
                         version: edges.identity_sha256.clone(),
                     },
-                    thread.to_owned(),
+                    edges.thread_id.clone(),
                     false,
                 ));
             }
             self.edges_by_id.insert((workspace.to_owned(), id), edges);
         }
+        let aliases = store
+            .history_resume_aliases(workspace, &owner, links)
+            .await?
+            .ok_or(super::delivered::FullDeliveryHistory)?;
+        let selection = ResumeSelection {
+            proofs: selected,
+            aliases: aliases.clone(),
+        };
         let graph = self
-            .discover(store, workspace, None, &root, Some(selected))
+            .discover(store, workspace, None, &root, Some(selection))
             .await?
             .ok_or(super::delivered::FullDeliveryHistory)?;
         self.resume = Some(ResumeProjection {
+            aliases,
             workspace: workspace.to_owned(),
             thread: thread.to_owned(),
             head: root,
@@ -595,7 +617,7 @@ impl CheckpointGraphResolver {
         workspace: &str,
         allowed: Option<&BTreeSet<String>>,
         root: &SourceRef,
-        selection: Option<Vec<(SourceRef, String, bool)>>,
+        selection: Option<ResumeSelection>,
     ) -> Result<Option<Arc<ResolvedCheckpointGraph>>> {
         self.observe_closure_build(store, workspace);
         let mut leaves = BTreeSet::new();
@@ -647,7 +669,24 @@ impl CheckpointGraphResolver {
             return Ok(None);
         };
         let resuming = selection.is_some();
-        let mut pending = selection.unwrap_or_default();
+        let mut pending = if let Some(selection) = selection {
+            // Targets have been checked against immutable scoped coverage.
+            // A self-alias denotes ambiguity only, never another graph leaf.
+            leaves.extend(
+                selection
+                    .aliases
+                    .iter()
+                    .filter(|a| a.covered != a.replay)
+                    .map(|a| ScopedHistorySource {
+                        thread: a.covered.source_thread.clone(),
+                        source: a.covered.source.clone(),
+                    }),
+            );
+            include_evidence(selection.aliases, Vec::new())?;
+            selection.proofs
+        } else {
+            Vec::new()
+        };
         if resuming {
             // The published summary itself is the opaque part before the
             // cut. It must not be dominated by a subset of its tail.
@@ -705,6 +744,7 @@ impl CheckpointGraphResolver {
                     "checkpoint historical coverage exceeds supported quantum"
                 );
                 leaves.extend(cut.graph.leaves.iter().cloned());
+                include_evidence(cut.aliases.clone(), Vec::new())?;
                 for proof in &cut.graph.checkpoints {
                     if checkpoints.insert(proof.clone()) {
                         let edges = self
