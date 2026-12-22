@@ -1108,7 +1108,10 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        assert!(weak.upgrade().is_none());
+        // Redrawing the host can drop the last screen handle. Flush the next
+        // GPUI effect cycle so TimelineView::drop runs before we publish again.
+        cx.update(|_, _| {});
+        weak.assert_released();
         deliver();
         assert!(
             binding
