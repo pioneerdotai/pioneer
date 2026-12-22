@@ -519,6 +519,21 @@ fn create_params(spec: TaskTriggerSpec) -> TaskCreateParams {
 }
 
 #[test]
+fn oversized_task_title_is_a_definitive_admission_error() {
+    let mut params = create_params(TaskTriggerSpec::Immediate);
+    params.title = "я".repeat(crate::MAX_TASK_TITLE_BYTES / 2);
+    let validator = crate::admission::TaskAdmissionNormalizer::new();
+    validator.validate_create(&params).unwrap();
+    params.title.push('!');
+    assert!(
+        validator
+            .validate_create(&params)
+            .unwrap_err()
+            .is::<crate::TaskContractLimit>()
+    );
+}
+
+#[test]
 fn task_create_budget_counts_utf8_and_json_escaping_at_exact_boundary() {
     let validator = crate::admission::TaskAdmissionNormalizer::new();
     for sample in ["Ж", "\\", "\"", "\u{0001}", "Ж\\\"\u{0001}"] {
@@ -534,7 +549,12 @@ fn task_create_budget_counts_utf8_and_json_escaping_at_exact_boundary() {
             .expect("exactly 512 KiB must fit");
         params.goal.push('x');
         assert_eq!(serde_json::to_vec(&params).unwrap().len(), 524_289);
-        assert!(validator.validate_create(&params).is_err());
+        assert!(
+            validator
+                .validate_create(&params)
+                .unwrap_err()
+                .is::<crate::TaskContractLimit>()
+        );
     }
 }
 

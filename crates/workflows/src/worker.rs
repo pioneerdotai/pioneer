@@ -814,7 +814,8 @@ impl Worker {
                     .as_ref()
                     .is_some_and(|m| m.labels.contains(&marker))
         });
-        if let (Some(task), None) = (found.next(), found.next()) {
+        let matches = (found.next(), found.next());
+        if let (Some(task), None) = matches {
             run.bind(
                 id,
                 Binding {
@@ -822,6 +823,11 @@ impl Worker {
                     run: None,
                 },
             );
+        } else if matches.0.is_none() && task::oversized_title(&launch.ticket) {
+            // Legacy workers passed this exact title to admission, which
+            // rejected it before any write. Only that proven no-op can be
+            // retired without a binding. Never retry an ambiguous dispatch.
+            run.reject_dispatch(id, Status::Failed, "task_title_too_long");
         } else if run.reconcile_to.is_none() {
             run.reconcile_to = Some(run.status);
             run.transition_at(id, Status::Blocked, Some("outcome_unknown"));
@@ -1269,9 +1275,14 @@ impl Worker {
         };
         let launch = run
             .launches
-            .iter()
+            .iter_mut()
             .find(|l| l.step == *id)
             .context("missing ticket")?;
+        // Persist the corrected title with the claim, including for old
+        // schedules and runs that were already awaiting user input.
+        if task::oversized_title(&launch.ticket) {
+            launch.ticket["params"]["title"] = json!(task::step_title(id));
+        }
         let ticket = launch.ticket.clone();
         let nonce = launch.nonce.clone();
         let marker = record(
@@ -1325,16 +1336,13 @@ impl Worker {
             match &result {
                 Ok(binding) => current.bind(id, binding.clone()),
                 Err(err) if err.is::<pioneer_crud::ExecutionAdmissionQuotaExhausted>() => {
-                    current.dispatching = false;
-                    current.sending = None;
-                    current.reconcile_to = None;
-                    current.reject(id, Status::Failed, "quota_exhausted");
+                    current.reject_dispatch(id, Status::Failed, "quota_exhausted");
+                }
+                Err(err) if err.is::<pioneer_tasks::TaskContractLimit>() => {
+                    current.reject_dispatch(id, Status::Failed, "task_contract_too_large");
                 }
                 Err(err) if err.is::<LaunchDenied>() => {
-                    current.dispatching = false;
-                    current.sending = None;
-                    current.reconcile_to = None;
-                    current.reject(id, Status::Blocked, "access_denied");
+                    current.reject_dispatch(id, Status::Blocked, "access_denied");
                 }
                 Err(_) => {
                     tracing::warn!(run_id=%row.id,"Task launch outcome unknown, reconciling the existing claim");
@@ -1373,6 +1381,21 @@ impl Run {
             })
             .collect();
         self.decisions.insert(id.to_owned(), tail);
+    }
+
+    pub(super) fn reject_dispatch(&mut self, id: &str, status: Status, code: &str) {
+        let cancelling = self.cancelling();
+        self.clear_dispatch();
+        if cancelling {
+            self.transition_at(id, Status::Cancelled, Some("cancelled_by_request"));
+            if !self.accepted() {
+                self.transition(Status::Cancelled, Some("cancelled_by_request"));
+                self.status = Status::Cancelled;
+                self.error = None;
+            }
+        } else {
+            self.reject(id, status, code);
+        }
     }
 
     pub(super) fn reject(&mut self, id: &str, status: Status, code: &str) {

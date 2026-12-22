@@ -8,7 +8,18 @@ use std::io::{self, Write};
 
 const MAX_TASK_REVIEWERS: usize = 128;
 const MAX_DURABLE_TASK_CONTRACT_BYTES: usize = 512 * 1024;
-const MAX_TASK_TITLE_BYTES: usize = 512;
+pub const MAX_TASK_TITLE_BYTES: usize = 512;
+
+/// A deterministic rejection before the Task creation transaction.
+#[derive(Debug)]
+pub struct TaskContractLimit(String);
+
+impl std::fmt::Display for TaskContractLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for TaskContractLimit {}
 
 pub(crate) struct TaskAdmissionNormalizer;
 
@@ -65,7 +76,10 @@ impl TaskAdmissionNormalizer {
 
     fn validate_title(&self, title: &str) -> TaskRuntimeResult<()> {
         if title.len() > MAX_TASK_TITLE_BYTES {
-            bail!("task title exceeds {MAX_TASK_TITLE_BYTES} bytes");
+            return Err(TaskContractLimit(format!(
+                "task title exceeds {MAX_TASK_TITLE_BYTES} bytes"
+            ))
+            .into());
         }
         Ok(())
     }
@@ -96,8 +110,11 @@ impl TaskAdmissionNormalizer {
             bytes: 0,
             limit: MAX_DURABLE_TASK_CONTRACT_BYTES,
         };
-        serde_json::to_writer(&mut counter, value)
-            .map_err(|_| anyhow!("{field} exceeds or cannot satisfy the durable size limit"))?;
+        serde_json::to_writer(&mut counter, value).map_err(|_| {
+            TaskContractLimit(format!(
+                "{field} exceeds or cannot satisfy the durable size limit"
+            ))
+        })?;
         Ok(())
     }
 }

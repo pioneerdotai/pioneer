@@ -8,6 +8,24 @@ fn review() -> Value {
 }
 
 #[test]
+fn long_utf8_agent_instructions_do_not_overflow_the_task_title() {
+    let instructions = "Проверь выбранные ошибки и составь план. ".repeat(12);
+    let params = task::template(&instructions, "plan", &json!({}), "nonce", 0).unwrap();
+    assert_eq!(params["agentRole"], instructions);
+    assert_eq!(params["title"], "Workflow · plan");
+    assert!(!task::oversized_title(&json!({"params":params})));
+    let short = task::template("reviewer", "check", &json!({}), "nonce", 0).unwrap();
+    assert_eq!(short["title"], "reviewer · check");
+    assert!(task::step_title(&"界".repeat(300)).len() <= pioneer_tasks::MAX_TASK_TITLE_BYTES);
+    assert!(task::oversized_title(
+        &json!({"params":{"title":"я".repeat(257)}})
+    ));
+    assert!(!task::oversized_title(
+        &json!({"params":{"title":"я".repeat(256)}})
+    ));
+}
+
+#[test]
 fn task_prompt_shows_the_complete_response_for_each_catalog_check() {
     let product = parse_json(include_bytes!("../examples/product.json")).unwrap();
     let checks = product["graph"]
@@ -420,6 +438,50 @@ fn rejects_incompatible_or_malformed_launch_fields_before_dispatch() {
     let mut doc = review();
     doc["graph"][0]["launch"] = json!({});
     assert!(Plan::parse(doc).is_err());
+}
+
+#[tokio::test]
+async fn a_definitive_task_rejection_releases_a_cancelled_dispatch() {
+    for cancel in [false, true] {
+        let mut run = Plan::parse(review())
+            .unwrap()
+            .prepare(
+                &Fake::default(),
+                &origin(),
+                1,
+                "review".into(),
+                json!({"brief":"abc"}),
+                &mut vec![],
+            )
+            .await
+            .unwrap();
+        run.checkpoint(json!({"prompt":"abc"}));
+        run.start_step("analyze");
+        run.dispatching = true;
+        run.sending = Some("analyze".into());
+        run.reconcile_to = Some(Status::Running);
+        run.status = Status::Blocked;
+        run.error = Some("outcome_unknown".into());
+        if cancel {
+            run.control("workflow_run_cancel", None).unwrap();
+        }
+        run.reject_dispatch("analyze", Status::Failed, "task_title_too_long");
+        assert!(!run.accepted());
+        assert_eq!(run.dispatch_id(), None);
+        assert!(run.reconcile_to.is_none());
+        assert_eq!(
+            run.status,
+            if cancel {
+                Status::Cancelled
+            } else {
+                Status::Failed
+            }
+        );
+        assert_eq!(
+            run.error.as_deref(),
+            (!cancel).then_some("task_title_too_long")
+        );
+    }
 }
 
 #[tokio::test]

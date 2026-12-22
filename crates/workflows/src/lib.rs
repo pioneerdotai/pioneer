@@ -655,7 +655,7 @@ impl Run {
             event,
         ))
     }
-    fn bind(&mut self, id: &str, binding: Binding) {
+    fn clear_dispatch(&mut self) {
         self.dispatching = false;
         self.sending = None;
         if let Some(status) = self.reconcile_to.take() {
@@ -667,6 +667,10 @@ impl Run {
             }
             self.error = None;
         }
+    }
+
+    fn bind(&mut self, id: &str, binding: Binding) {
+        self.clear_dispatch();
         self.transition_at(id, Status::Running, None);
         self.bindings.insert(id.to_owned(), binding);
         if let Some((_, code)) = self.first_failure() {
