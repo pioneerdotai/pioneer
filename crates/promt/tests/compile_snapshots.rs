@@ -430,7 +430,6 @@ section_ids:
 
 ## Hidden Tool Domains
 Call request_tools to open a domain.
-
 - threads: threads_tools_result_read threads_list threads_history_read threads_search threads_children_list threads_start_options threads_identity_models_list thread_message_send thread_create threads_turn_start.
 - memory: memory_search memory_list memory_get memory_remember memory_forget.
 - task: task_start_options task_identity_models_list task_create task_wait task_result task_accept task_revise task_cancel task_finish task_update task_detach task_list task_get task_reschedule task_run_now task_pause task_resume.
@@ -496,7 +495,6 @@ section_ids:
 
 ## Hidden Tool Domains
 Call request_tools to open a domain.
-
 - threads: threads_tools_result_read threads_list threads_history_read threads_search threads_children_list threads_start_options threads_identity_models_list thread_message_send thread_create threads_turn_start.
 - memory: memory_search memory_list memory_get memory_remember memory_forget.
 - task: task_start_options task_identity_models_list task_create task_wait task_result task_accept task_revise task_cancel task_finish task_update task_detach task_list task_get task_reschedule task_run_now task_pause task_resume.

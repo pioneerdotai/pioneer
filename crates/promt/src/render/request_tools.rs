@@ -4,10 +4,7 @@ pub const REQUEST_TOOLS_HIDDEN_DOMAIN_SECTION_ID: &str = "request_tools.hidden_d
 pub const REQUEST_TOOLS_HIDDEN_DOMAIN_SECTION_TITLE: &str = "Hidden Tool Domains";
 
 pub fn render_request_tools_hidden_domain_catalog_prompt(computer_use_available: bool) -> String {
-    let mut lines = vec![
-        "Call request_tools to open a domain.".to_owned(),
-        String::new(),
-    ];
+    let mut lines = vec!["Call request_tools to open a domain.".to_owned()];
 
     for (domain, tool_names) in pioneer_tools::builtin_tool_domain_map() {
         if *domain == pioneer_tools::BuiltinToolDomain::ComputerUse
