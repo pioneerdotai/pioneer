@@ -231,6 +231,7 @@
 "timeline.elapsed.minutes_seconds" = "%{minutes} min %{seconds} sec"
 "timeline.elapsed.seconds" = "%{seconds} sec"
 "timeline.empty.start_thread" = "Send a message to start this thread"
+"timeline.jump_to_latest" = "Jump to latest"
 "timeline.file_change.blocked" = "Blocked"
 "timeline.file_change.cancelled" = "Cancelled"
 "timeline.file_change.completed" = "Files changed"

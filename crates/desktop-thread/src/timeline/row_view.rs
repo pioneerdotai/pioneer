@@ -1,5 +1,10 @@
 //! Retained row rendering. Screen handles are used only to dispatch user actions.
-use super::{layout_store::RowMeasurementKey, row_registry::TimelineRowSlotView, *};
+use super::{
+    layout_store::RowMeasurementKey,
+    model::{TimelineRow, TimelineRowKind},
+    row_registry::TimelineRowSlotView,
+    *,
+};
 use crate::screen::TimelineView;
 use gpui_kit::{prelude::*, *};
 use pioneer_client::timeline::types::TurnAuthorSnapshot;
@@ -1553,7 +1558,10 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| {
             timeline.update(cx, |view, cx| {
-                super::super::controller::DesktopTimelineController::viewport(view, window, cx);
+                let bounds = view.thread_timeline_view_state.viewport;
+                super::super::controller::DesktopTimelineController::viewport(
+                    view, bounds, window, cx,
+                );
                 cx.notify();
             });
             window.draw(cx).clear(cx);
@@ -2498,8 +2506,7 @@ mod tests {
                 assert_eq!(
                     prepared.list_width,
                     view.thread_timeline_view_state
-                        .scroll_handle
-                        .bounds()
+                        .viewport
                         .size
                         .width
                         .max(px(280.))

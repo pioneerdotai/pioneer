@@ -1,7 +1,5 @@
 use super::TimelineRowTopSpacing;
 use super::items::format_elapsed_ms;
-use super::model::TimelineRow;
-use super::model::TimelineRowKind;
 use crate::screen::TimelineView;
 use gpui_kit::ImageSource;
 use gpui_kit::RenderImage;
@@ -680,21 +678,6 @@ impl TimelineView {
         _: &mut Context<Self>,
     ) -> Option<Entity<RunningDinoView>> {
         self.avatar_activities.borrow().dino.get(&id).cloned()
-    }
-    pub(super) fn semantic_timeline_has_running_turn_row(&self) -> bool {
-        self.thread_timeline_view_state
-            .model
-            .rows
-            .iter()
-            .any(|row| {
-                matches!(
-                    row,
-                    super::TimelineRenderRow::Timeline(TimelineRow {
-                        kind: TimelineRowKind::RunningTurn(_),
-                        ..
-                    })
-                )
-            })
     }
 }
 impl super::row_view::RowPresentation {

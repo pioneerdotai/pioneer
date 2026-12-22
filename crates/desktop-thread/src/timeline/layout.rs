@@ -253,6 +253,17 @@ impl TimelineLayoutIndex {
     ) -> Rc<Self> {
         Rc::new(Self { grouping, index })
     }
+    /// Convert GPUI's top row into content coordinates for sibling overlays.
+    pub(super) fn viewport_origin(&self, top: gpui_kit::ListOffset, height: Pixels) -> Pixels {
+        let index = self.index.borrow();
+        if top.item_ix >= index.len() {
+            // Before the first layout and immediately after scroll_to_end,
+            // GPUI reports a position just past the last row.
+            return (index.origin(index.len()).unwrap_or_default() - height).max(px(0.));
+        }
+        index.origin(top.item_ix).unwrap_or_default() + top.offset_in_item
+    }
+
     pub(crate) fn visible_range(&self, offset: Pixels, height: Pixels) -> std::ops::Range<usize> {
         super::layout_index::visible_range(&self.index.borrow(), offset, height)
     }
@@ -875,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn layout_index_uses_the_same_item_sizes_as_the_virtual_list() {
+    fn layout_index_uses_the_same_item_sizes_as_the_message_scroller() {
         let rows = vec![
             left_message("one", "PAAAAAAAAAAAAAAAAAAAA"),
             left_message("two", "PAAAAAAAAAAAAAAAAAAAA"),

@@ -27,15 +27,11 @@ pub(crate) use self::layout::TimelineGrouping;
 pub(crate) use self::layout::TimelineLayoutIndex;
 pub(crate) use self::layout::TimelineRowLayout;
 pub(crate) use self::layout::TimelineRowTopSpacing;
-use self::model::TimelineRow;
-use self::model::TimelineRowKind;
 pub(crate) use self::running_indicator::TimelineAvatarActivities;
-pub(crate) use self::scroll::TimelineScrollState;
 use crate::screen::TimelineView;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use pioneer_client::conversation::reducer::ConversationViewState;
-use pioneer_client::conversation::reducer::ItemView;
 use pioneer_client::timeline::rows::UserMessagePresentation;
 pub(super) use pioneer_client::timeline::semantic::timeline_cli_runtime_execution_author;
 use pioneer_client::timeline::types::MemberSummary;
@@ -43,8 +39,6 @@ use pioneer_client::timeline::types::PersistedActorRef;
 use pioneer_client::timeline::types::PrincipalId;
 use pioneer_client::timeline::types::TurnAuthorSnapshot;
 use std::collections::HashMap;
-use std::collections::HashSet;
-use std::rc::Rc;
 
 // Prepared in update, measured during stock draw, committed by the layout store.
 // Keep presentations here: elements created outside draw use GPUI's fallback
@@ -287,59 +281,6 @@ impl TimelineView {
         resolve_timeline_author_presentation(author, directory_member.or(workspace_member))
     }
 
-    pub(super) fn update_timeline_layout_width(&self, measured_width: Pixels) -> bool {
-        if measured_width <= px(1.) {
-            return false;
-        }
-
-        let mut state = self.thread_timeline_view_state.borrow_mut();
-        if state.measured_list_width == measured_width {
-            return false;
-        }
-
-        let previous_content_width = state
-            .measured_list_width
-            .max(px(1.))
-            .min(TIMELINE_CONTENT_MAX_WIDTH);
-        let next_content_width = measured_width.max(px(1.)).min(TIMELINE_CONTENT_MAX_WIDTH);
-        state.measured_list_width = measured_width;
-
-        let content_width_changed = previous_content_width != next_content_width;
-        content_width_changed
-    }
-
-    fn timeline_entry_text(item_view: &ItemView) -> &str {
-        pioneer_client::timeline::labels::timeline_entry_text(item_view)
-    }
-
-    fn timeline_content_width(&self, window: &Window) -> Pixels {
-        let measured_width = self
-            .thread_timeline_view_state
-            .scroll_handle
-            .bounds()
-            .size
-            .width;
-        if measured_width > px(1.) {
-            return measured_width.max(px(280.));
-        }
-
-        let cached_width = self.thread_timeline_view_state.borrow().measured_list_width;
-        if cached_width > px(1.) {
-            return cached_width.max(px(280.));
-        }
-
-        let fallback_window_width = match window.window_bounds() {
-            WindowBounds::Windowed(bounds)
-            | WindowBounds::Maximized(bounds)
-            | WindowBounds::Fullscreen(bounds) => bounds.size.width,
-        };
-        if fallback_window_width > px(1.) {
-            return fallback_window_width.max(px(280.));
-        }
-
-        px(320.)
-    }
-
     fn timeline_entry_content_width(&self, list_width: Pixels) -> Pixels {
         list_width.max(px(1.)).min(TIMELINE_CONTENT_MAX_WIDTH)
     }
@@ -355,7 +296,7 @@ impl TimelineView {
     ) -> TimelineLayoutMeasurement {
         let mut entries = Vec::new();
         let mut row_inputs = Vec::new();
-        let expanded = self.thread_timeline_view_state.expanded.borrow();
+        let expanded = &self.thread_timeline_view_state.expanded;
         let principal = self
             .identity_input
             .as_ref()
@@ -409,20 +350,6 @@ impl TimelineView {
             entries,
             row_width,
             row_inputs,
-        }
-    }
-
-    fn timeline_render_row_text_len(
-        projection: &ConversationViewState,
-        row: &TimelineRenderRow,
-    ) -> usize {
-        match row {
-            TimelineRenderRow::Timeline(row) => model::timeline_row_text_len(projection, row),
-            TimelineRenderRow::PendingRequest(row) => {
-                row.request.title.as_deref().unwrap_or_default().len()
-                    + row.request.message.as_deref().unwrap_or_default().len()
-                    + row.request.request_id.len()
-            }
         }
     }
 

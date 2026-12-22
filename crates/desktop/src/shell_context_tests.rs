@@ -321,6 +321,42 @@ fn parent_and_child_window(
 }
 
 #[gpui_kit::test]
+fn task_positions_belong_only_to_the_current_navigation_path(cx: &mut TestAppContext) {
+    use pioneer_client::navigation::{NavigationIntent, TaskThreadLineage};
+    let (core, shell, cx) = parent_and_child_window(cx);
+    let push = |parent: &str, child: &str| NavigationIntent::PushTaskThread {
+        entry: TaskThreadLineage::new(
+            parent.into(),
+            child.into(),
+            "workspace".into(),
+            "Task".into(),
+        ),
+    };
+    for (intent, active, parents) in [
+        (push("parent", "child"), "child", vec!["parent"]),
+        (
+            push("child", "grandchild"),
+            "grandchild",
+            vec!["parent", "child"],
+        ),
+        (NavigationIntent::PopTaskThread, "child", vec!["parent"]),
+        (NavigationIntent::PopTaskThread, "parent", vec![]),
+        (push("parent", "child"), "child", vec!["parent"]),
+        (NavigationIntent::ClearLineage, "child", vec![]),
+    ] {
+        core.navigate(intent, None);
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| {
+            assert_eq!(shell.thread.as_ref().unwrap().0, active);
+            assert_eq!(shell.parent_positions.len(), parents.len());
+            for id in parents {
+                assert!(shell.parent_positions.contains_key(id));
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn viewer_replaces_the_body_and_restores_the_same_thread_and_focus(cx: &mut TestAppContext) {
     use pioneer_desktop_thread::ThreadNavigationEvent;
     let (core, shell, cx) = parent_and_child_window(cx);

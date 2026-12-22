@@ -231,6 +231,7 @@
 "timeline.elapsed.minutes_seconds" = "%{minutes} min %{seconds} s"
 "timeline.elapsed.seconds" = "%{seconds} s"
 "timeline.empty.start_thread" = "Envía un mensaje para iniciar este hilo"
+"timeline.jump_to_latest" = "Ir a los últimos mensajes"
 "timeline.file_change.blocked" = "Bloqueado"
 "timeline.file_change.cancelled" = "Cancelado"
 "timeline.file_change.completed" = "Archivos modificados"

@@ -18,6 +18,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use pioneer_desktop_apps::{AppPlacement, AppThreadRequest};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 struct DesktopUpdateApplyFailedNotification;
@@ -104,6 +105,7 @@ fn thread_view_target(
 
 pub(crate) struct DesktopShellView {
     thread: Option<(String, Entity<pioneer_desktop_thread::ThreadView>)>,
+    parent_positions: HashMap<String, pioneer_desktop_thread::ThreadReadingPosition>,
     thread_events: Option<Subscription>,
     file_viewer: Option<crate::file_viewer::FileViewer>,
     main_app_contexts: MainAppContexts,
@@ -759,6 +761,7 @@ impl DesktopShellView {
         });
         let mut view = Self {
             thread: None,
+            parent_positions: HashMap::new(),
             thread_events: None,
             _review_alerts: review_alerts,
             file_viewer: None,
@@ -868,6 +871,15 @@ impl DesktopShellView {
         };
         self.main_app_contexts.retain_current(&client);
         let target = thread_view_target(&self.navigation, &client, window.is_window_active());
+        // Client navigation owns the path. Keep only its ancestors and a parent
+        // being remounted, including a return while the thread pane is hidden.
+        let route = self.navigation.snapshot();
+        let lineage = route.navigation().lineage();
+        self.parent_positions.retain(|id, _| {
+            target.as_ref().is_some_and(|next| {
+                id == next || lineage.iter().any(|entry| entry.parent_thread_id() == id)
+            })
+        });
         if self.thread.as_ref().map(|(id, _)| id) == target.as_ref() {
             if let Some((_, thread)) = &self.thread
                 && thread.read(cx).is_visible() != visible
@@ -876,6 +888,13 @@ impl DesktopShellView {
             }
             return;
         }
+        if let Some((id, thread)) = &self.thread
+            && target.is_some()
+            && lineage.iter().any(|entry| entry.parent_thread_id() == id)
+        {
+            self.parent_positions
+                .insert(id.clone(), thread.read(cx).reading_position(cx));
+        }
         self.retire_thread(window, cx);
         let Some(thread_id) = target.filter(|_| visible) else {
             return;
@@ -883,7 +902,9 @@ impl DesktopShellView {
         let Some(config) = thread_view_config(client, registrar, thread_id.clone()) else {
             return;
         };
-        let config = config.with_pending_app_context(self.main_app_contexts.for_mount(&thread_id));
+        let config = config
+            .with_pending_app_context(self.main_app_contexts.for_mount(&thread_id))
+            .with_reading_position(self.parent_positions.remove(&thread_id));
         let thread = pioneer_desktop_thread::ThreadView::new(config, window, cx);
         self.thread_events = Some(cx.subscribe_in(
             &thread,
@@ -1294,6 +1315,7 @@ impl DesktopShellView {
             .update(cx, |layout, cx| layout.persist(window, cx));
         self.route_task.take();
         self.retire_thread(window, cx);
+        self.parent_positions.clear();
         self.main_app_contexts.clear();
         self.identity_task.take();
         self.identity.take();

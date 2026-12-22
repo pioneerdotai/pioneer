@@ -63,15 +63,6 @@ impl TimelineView {
             })
             .unwrap_or(false);
 
-        {
-            let mut state = self.thread_timeline_view_state.borrow_mut();
-            state.scroll.set_work_expansion_anchor(
-                &thread_id,
-                toggle_key,
-                !is_expanded,
-                &self.thread_timeline_view_state.scroll_handle,
-            );
-        }
         self.consume_all_semantic_prefetch_scroll_intents();
         self.client
             .set_thread_turn_work_expanded(&thread_id, turn_id, !is_expanded);

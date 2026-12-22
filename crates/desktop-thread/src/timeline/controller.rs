@@ -13,7 +13,6 @@ pub(crate) struct DesktopTimelineController;
 #[action(namespace = thread_timeline, no_json)]
 pub(crate) enum TimelineAction {
     Expand { entry_id: String },
-    Scroll { delta_y: Pixels },
 }
 
 impl DesktopTimelineController {
@@ -55,7 +54,7 @@ impl DesktopTimelineController {
         view.thread_timeline_view_state.model = model;
         applied.finish(pioneer_observability::updates::Fact::Accepted);
         view.reconcile_timeline(window, cx);
-        Self::schedule(view, window, cx);
+        Self::schedule(view, cx);
         true
     }
     pub(crate) fn dispatch(
@@ -66,10 +65,6 @@ impl DesktopTimelineController {
     ) {
         match action {
             TimelineAction::Expand { entry_id } => Self::expand(view, entry_id, window, cx),
-            TimelineAction::Scroll { delta_y } => {
-                view.on_timeline_scroll_delta(*delta_y, cx);
-                Self::schedule(view, window, cx);
-            }
         }
     }
     pub(crate) fn expand(
@@ -78,39 +73,18 @@ impl DesktopTimelineController {
         window: &mut Window,
         cx: &mut Context<TimelineView>,
     ) {
-        {
-            let mut expanded = view.thread_timeline_view_state.expanded.borrow_mut();
-            if !expanded.remove(entry_id) {
-                expanded.insert(entry_id.to_owned());
-            }
-            let mut state = view.thread_timeline_view_state.borrow_mut();
-            state.expanded_revision = state.expanded_revision.saturating_add(1);
+        let expanded = &mut view.thread_timeline_view_state.expanded;
+        if !expanded.remove(entry_id) {
+            expanded.insert(entry_id.to_owned());
         }
         view.reconcile_timeline(window, cx);
-        Self::schedule(view, window, cx);
-        cx.notify();
+        Self::schedule(view, cx);
     }
-    pub(crate) fn schedule(
-        view: &mut TimelineView,
-        window: &mut Window,
-        cx: &mut Context<TimelineView>,
-    ) {
-        if view.thread_timeline_view_state.reconciliation_pending {
-            return;
-        }
+
+    /// The pane canvas reports geometry after the scroller has laid out its rows.
+    pub(crate) fn schedule(view: &mut TimelineView, cx: &mut Context<TimelineView>) {
         view.thread_timeline_view_state.reconciliation_pending = true;
-        // Read the stock handle after its next committed layout, never from prepaint.
-        let entity = cx.weak_entity();
-        window.on_next_frame(move |window, _| {
-            window.on_next_frame(move |window, cx| {
-                let _ = entity.update(cx, |view, cx| {
-                    view.thread_timeline_view_state.reconciliation_pending = false;
-                    if view.thread_timeline_view_state.visible {
-                        Self::viewport(view, window, cx);
-                    }
-                });
-            });
-        });
+        cx.notify();
     }
 
     pub(crate) fn reconcile(
@@ -125,11 +99,12 @@ impl DesktopTimelineController {
             view.thread_timeline_view_state.model = model;
         }
         view.reconcile_timeline(window, cx);
-        Self::schedule(view, window, cx);
+        Self::schedule(view, cx);
     }
 
     pub(crate) fn viewport(
         view: &mut TimelineView,
+        bounds: Bounds<Pixels>,
         window: &mut Window,
         cx: &mut Context<TimelineView>,
     ) {
@@ -147,21 +122,18 @@ impl DesktopTimelineController {
         } else {
             view.avatar_activities.borrow_mut().set_active(true, cx);
         }
-        let bounds = view.thread_timeline_view_state.scroll_handle.bounds();
-        let rem_changed = view.thread_timeline_view_state.layout_rem != window.rem_size();
-        if rem_changed {
-            view.thread_timeline_view_state.layout_rem = window.rem_size();
-            view.layout_store.context_changed();
-        }
-        let width_changed = view.update_timeline_layout_width(bounds.size.width) || rem_changed;
-        let bounds_changed = bounds != view.thread_timeline_view_state.viewport;
-        view.thread_timeline_view_state.viewport = bounds;
-        view.thread_timeline_view_state.viewport_offset =
-            view.thread_timeline_view_state.scroll_handle.offset();
-        if width_changed {
+        let state = &mut view.thread_timeline_view_state;
+        state.reconciliation_pending = false;
+        let bounds_changed = state.viewport != bounds;
+        let width_changed = state.viewport.size.width != bounds.size.width;
+        let rem_changed = state.layout_rem != window.rem_size();
+        state.viewport = bounds;
+        state.layout_rem = window.rem_size();
+        if width_changed || rem_changed {
             view.layout_store.context_changed();
             view.reconcile_timeline(window, cx);
-            Self::schedule(view, window, cx);
+            Self::schedule(view, cx);
+            return;
         }
         if view.measurement_coordinator.draw.is_some() {
             return;
@@ -169,7 +141,17 @@ impl DesktopTimelineController {
         let Some(prepared) = view.thread_timeline_view_state.prepared.clone() else {
             return;
         };
-        let offset = -view.thread_timeline_view_state.scroll_handle.offset().y;
+        let state = &mut view.thread_timeline_view_state;
+        let scroller = state.scroller.read(cx);
+        let top = scroller.logical_scroll_top();
+        let following = scroller.is_following_tail();
+        if top != state.viewport_top && !following {
+            state.prefetch_scroll_generation = state.prefetch_scroll_generation.saturating_add(1);
+        }
+        state.viewport_top = top;
+        let offset = prepared
+            .layout_index
+            .viewport_origin(top, bounds.size.height);
         let range = prepared
             .layout_index
             .visible_range(offset, bounds.size.height);
@@ -348,8 +330,13 @@ impl DesktopTimelineController {
                 }) => Some(presentation.turn_id.clone()),
                 _ => None,
             });
-            let scroll = view.thread_timeline_view_state.scroll_handle.clone();
-            let maximum = scroll.max_offset().y;
+            let scrollable = view
+                .layout_store
+                .index
+                .borrow()
+                .origin(prepared.item_sizes.len())
+                .unwrap_or_default()
+                > bounds.size.height;
             let demand = TimelineDemand {
                 thread_id: view.thread_id.clone(),
                 consumer_id: format!("desktop:{}", view.mount),
@@ -359,18 +346,12 @@ impl DesktopTimelineController {
                 viewed_through_block: None,
                 row_ids: ids,
                 threshold: pioneer_client::timeline::semantic::DEFAULT_PREFETCH_THRESHOLD_ROWS,
-                before: maximum > px(1.) && scroll.offset().y >= px(-24.),
-                after: maximum > px(1.) && view.timeline_is_near_bottom(),
-                work: maximum > px(1.),
+                before: scrollable && offset <= px(24.),
+                after: scrollable && following,
+                work: scrollable,
                 presented_rows: false,
-                scroll_generation: view
-                    .thread_timeline_view_state
-                    .borrow()
-                    .semantic_prefetch_scroll_generation,
-                viewed_through_turn_id: view
-                    .timeline_is_near_bottom()
-                    .then(|| latest.clone())
-                    .flatten(),
+                scroll_generation: view.thread_timeline_view_state.prefetch_scroll_generation,
+                viewed_through_turn_id: if following { latest.clone() } else { None },
                 latest_user_turn_id: latest,
                 read_requires_unread: false,
                 prefetch_on_visibility: true,
@@ -380,7 +361,7 @@ impl DesktopTimelineController {
             view.client
                 .timeline_intent(TimelineIntent::Update { demand });
         }
-        if width_changed || bounds_changed || range_changed {
+        if bounds_changed || range_changed {
             cx.notify();
         }
     }

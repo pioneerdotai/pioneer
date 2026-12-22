@@ -1,11 +1,28 @@
-use gpui_kit::*;
+use crate::screen::TimelineView;
+use gpui_kit::component::message_scroller::MessageScrollerState;
+use gpui_kit::{AppContext, Bounds, Context, Entity, ListOffset, Pixels, TextStyle, px};
+use pioneer_client::timeline::presentation::RowId;
+use std::collections::HashSet;
+
+/// Window-local state for a trip into a task thread. No mounted views or
+/// message content need to survive the trip.
+pub struct ThreadReadingPosition {
+    pub(crate) thread_id: String,
+    pub(crate) authorization: u64,
+    pub(crate) anchor: Option<(RowId, Pixels)>,
+    pub(crate) expanded: HashSet<String>,
+}
+
 pub(crate) struct TimelineViewState {
-    pub(crate) scroll_handle: gpui_kit::component::VirtualListScrollHandle,
-    pub(crate) expanded: std::cell::RefCell<std::collections::HashSet<String>>,
+    pub(crate) scroller: Entity<MessageScrollerState>,
+    pub(crate) return_anchor: Option<(RowId, Pixels)>,
+    pub(crate) expanded: HashSet<String>,
+    // Used only by the client's page admission policy.
+    pub(crate) prefetch_scroll_generation: u64,
     pub(crate) model: super::TimelineRenderModel,
     pub(crate) prepared: Option<super::view::PreparedTimeline>,
     pub(crate) viewport: Bounds<Pixels>,
-    pub(crate) viewport_offset: Point<Pixels>,
+    pub(crate) viewport_top: ListOffset,
     pub(crate) visible_range: std::ops::Range<usize>,
     pub(crate) viewport_revision: u64,
     pub(crate) layout_rem: Pixels,
@@ -15,17 +32,23 @@ pub(crate) struct TimelineViewState {
     pub(crate) demand_generation: u64,
     pub(crate) demand_active: bool,
     pub(crate) reconciliation_pending: bool,
-    presentation: std::cell::RefCell<TimelinePresentationState>,
 }
-impl Default for TimelineViewState {
-    fn default() -> Self {
+impl TimelineViewState {
+    pub(crate) fn new(cx: &mut Context<TimelineView>) -> Self {
+        let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        cx.observe(&scroller, |view, _, cx| {
+            super::controller::DesktopTimelineController::schedule(view, cx);
+        })
+        .detach();
         Self {
-            scroll_handle: gpui_kit::component::VirtualListScrollHandle::new(),
+            scroller,
+            return_anchor: None,
+            prefetch_scroll_generation: 0,
             expanded: Default::default(),
             model: super::TimelineRenderModel::empty(),
             prepared: None,
             viewport: Default::default(),
-            viewport_offset: Default::default(),
+            viewport_top: Default::default(),
             visible_range: 0..0,
             viewport_revision: 0,
             layout_rem: px(0.),
@@ -35,26 +58,6 @@ impl Default for TimelineViewState {
             demand_generation: 1,
             demand_active: false,
             reconciliation_pending: false,
-            presentation: Default::default(),
         }
     }
-}
-impl std::ops::Deref for TimelineViewState {
-    type Target = std::cell::RefCell<TimelinePresentationState>;
-    fn deref(&self) -> &Self::Target {
-        &self.presentation
-    }
-}
-#[derive(Default)]
-pub(crate) struct TimelinePresentationState {
-    pub(crate) active_thread_id: Option<String>,
-    pub(crate) item_count: usize,
-    pub(crate) tail_entry_id: Option<String>,
-    pub(crate) tail_text_len: usize,
-    pub(crate) autoscroll_paused_by_user: bool,
-    pub(crate) pending_follow_bottom: bool,
-    pub(crate) measured_list_width: Pixels,
-    pub(crate) expanded_revision: u64,
-    pub(crate) scroll: super::TimelineScrollState,
-    pub(crate) semantic_prefetch_scroll_generation: u64,
 }

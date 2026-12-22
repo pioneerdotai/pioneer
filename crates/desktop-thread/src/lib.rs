@@ -37,6 +37,7 @@ pub use artifacts::format_local_timestamp;
 pub use calls::init_thread_calls;
 pub use media_file::{CloseFileViewer, FileViewerControls, media_icon_button};
 pub use thread::{ThreadNavigationEvent, ThreadView, ThreadViewConfig};
+pub use timeline::state::ThreadReadingPosition;
 
 pub use ports::{
     ThreadAudioCompletion, ThreadAudioError, ThreadAudioErrorKind, ThreadAudioPort,

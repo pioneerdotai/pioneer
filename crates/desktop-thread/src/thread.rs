@@ -30,6 +30,7 @@ use pioneer_client::composer::app_context::PendingAppContext;
 
 pub struct ThreadViewConfig {
     pending_app_context: Option<PendingAppContext>,
+    reading_position: Option<crate::ThreadReadingPosition>,
     client: Arc<ClientCore>,
     thread_id: String,
     initial: Vec<ClientPublicationReference>,
@@ -61,6 +62,7 @@ impl ThreadViewConfig {
             initial: Vec::new(),
             composer_surface: None,
             pending_app_context: None,
+            reading_position: None,
             task_lineage: None,
             footer_start: None,
             api_provider_title: None,
@@ -76,6 +78,11 @@ impl ThreadViewConfig {
 
     pub fn with_pending_app_context(mut self, context: Option<PendingAppContext>) -> Self {
         self.pending_app_context = context;
+        self
+    }
+
+    pub fn with_reading_position(mut self, position: Option<crate::ThreadReadingPosition>) -> Self {
+        self.reading_position = position;
         self
     }
 
@@ -174,6 +181,11 @@ impl ThreadView {
     pub fn is_visible(&self) -> bool {
         self.visible
     }
+
+    pub fn reading_position(&self, cx: &App) -> crate::ThreadReadingPosition {
+        self.screen.read(cx).reading_position(cx)
+    }
+
     pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.visible == visible {
             return;
@@ -193,17 +205,14 @@ impl ThreadView {
     }
     /// Temporarily cover the viewport without retiring the composer, its pending
     /// operations, or the timeline's retained layout and scroll position.
-    pub fn set_file_viewer_open(&self, open: bool, window: &mut Window, cx: &mut App) {
+    pub fn set_file_viewer_open(&self, open: bool, _window: &mut Window, cx: &mut App) {
         if !self.visible {
             return;
         }
         self.screen.update(cx, |screen, cx| {
             screen.set_viewport_visible(!open, cx);
             if !open {
-                crate::timeline::controller::DesktopTimelineController::schedule(
-                    screen, window, cx,
-                );
-                cx.notify();
+                crate::timeline::controller::DesktopTimelineController::schedule(screen, cx);
             }
         });
     }
@@ -278,6 +287,16 @@ impl ThreadView {
             window,
             cx,
         );
+        if let Some(position) = config.reading_position
+            && position.thread_id == config.thread_id
+            && position.authorization == config.client.authorization_connection_generation()
+        {
+            screen.update(cx, |screen, _| {
+                let state = &mut screen.thread_timeline_view_state;
+                state.return_anchor = position.anchor;
+                state.expanded = position.expanded;
+            });
+        }
         if let Some(entry) = config.task_lineage.clone() {
             screen.update(cx, |screen, cx| screen.set_task_lineage(entry, window, cx));
         }
@@ -331,10 +350,10 @@ impl ThreadView {
         let footer = cx.new(|cx| ThreadFooterView::new(layout.clone(), config.footer_start, cx));
         cx.new(|cx: &mut Context<Self>| {
             let subscriptions = vec![
-                cx.observe_in(&layout, window, |view, _, window, cx| {
+                cx.observe(&layout, |view, _, cx| {
                     view.screen.update(cx, |timeline, cx| {
                         crate::timeline::controller::DesktopTimelineController::schedule(
-                            timeline, window, cx,
+                            timeline, cx,
                         )
                     });
                     cx.notify();
@@ -900,12 +919,6 @@ mod tests {
         });
         cx.update(|window, cx| {
             timeline.update(cx, |view, cx| {
-                {
-                    let mut state = view.thread_timeline_view_state.borrow_mut();
-
-                    // A follow request from the preceding content publication.
-                    state.pending_follow_bottom = true;
-                }
                 view.layout_store.theme_revision += 1;
                 view.layout_store.context_changed();
                 view.reconcile_timeline(window, cx);
@@ -920,7 +933,7 @@ mod tests {
             });
             let timeline = timeline.clone();
             let previous_sizes = previous_sizes.clone();
-            window.defer(cx, move |window, cx| {
+            window.defer(cx, move |_, cx| {
                 timeline.update(cx, |view, cx| {
                     // The stale commit has run, but Test mode has not yet drawn
                     // the notified replacement generation.
@@ -934,24 +947,11 @@ mod tests {
                             .item_sizes
                     ));
                     assert!(view.measurement_coordinator.draw.is_some());
-                    assert!(
-                        view.thread_timeline_view_state
-                            .borrow()
-                            .pending_follow_bottom
-                    );
-                    // A gesture between measure and commit wins over the follow.
-                    crate::timeline::controller::DesktopTimelineController::dispatch(
-                        view,
-                        &crate::timeline::controller::TimelineAction::Scroll { delta_y: px(12.) },
-                        window,
-                        cx,
-                    );
-                    assert!(
-                        !view
-                            .thread_timeline_view_state
-                            .borrow()
-                            .pending_follow_bottom
-                    );
+                    let scroller = view.thread_timeline_view_state.scroller.clone();
+                    assert!(scroller.read(cx).is_following_tail());
+                    // Reading history between measurement and commit pauses following.
+                    scroller.update(cx, |state, cx| assert!(state.scroll_to_item(0, cx)));
+                    assert!(!scroller.read(cx).is_following_tail());
                 });
             });
         });
@@ -1051,6 +1051,106 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn task_return_restores_the_parent_row_after_history_changes(cx: &mut TestAppContext) {
+        use gpui_kit::{ListOffset, VisualTestContext};
+        use pioneer_client::timeline::semantic::TopLevelPageMergeMode;
+        cx.update(gpui_kit::init);
+        let client = Arc::new(ClientCore::new());
+        install_thread_timeline(&client, "parent", "Initial");
+        install_thread_timeline(&client, "child", "Child");
+        let history = |start: usize, revision: i64| {
+            let blocks = (start..30).map(|id| serde_json::json!({
+                "workspaceId": "workspace", "threadId": "parent",
+                "blockId": format!("message-{id}"), "turnId": format!("turn-{id}"),
+                "sortKey": format!("{id:03}"),
+                "kind": {"kind":"user_message","text":format!("Message {id}\nSecond line\nThird line"),
+                         "mode":"Message","revision":1}
+            })).collect::<Vec<_>>();
+            client.apply_thread_timeline_page(
+                serde_json::from_value(serde_json::json!({
+                    "workspaceId":"workspace","threadId":"parent","projectionVersion":revision,
+                    "blocks":blocks,"page":{"hasMoreBefore":false,"hasMoreAfter":false}
+                }))
+                .unwrap(),
+                TopLevelPageMergeMode::Reset,
+            );
+        };
+        history(3, 2);
+        let (registrar, deliver) = binding_router(client.clone());
+        let (root, cx) =
+            cx.add_window_view(|window, cx| Root::new(cx.new(|_| Host(None)), window, cx));
+        let host = root.read_with(cx, |root, _| {
+            root.view().clone().downcast::<Host>().unwrap()
+        });
+        let mount = |id: &str, position, cx: &mut VisualTestContext| {
+            let config = ThreadViewConfig::new(
+                client.clone(),
+                id.into(),
+                registrar.clone(),
+                Arc::new(ThreadPorts),
+                Arc::new(ThreadPorts),
+                Arc::new(ThreadPorts),
+            )
+            .with_reading_position(position);
+            let thread = cx.update(|window, cx| {
+                let thread = ThreadView::new(config, window, cx);
+                host.update(cx, |host, cx| {
+                    if let Some(old) = host.0.replace(thread.clone()) {
+                        old.update(cx, |view, cx| view.set_visible(false, window, cx));
+                    }
+                    cx.notify();
+                });
+                thread
+            });
+            // The empty frame before the initial publication must not consume the position.
+            cx.run_until_parked();
+            deliver();
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+            thread
+        };
+        let parent = mount("parent", None, cx);
+        let saved = cx.update(|_, cx| {
+            let view = parent.read(cx);
+            let scroller = view
+                .screen
+                .read(cx)
+                .thread_timeline_view_state
+                .scroller
+                .clone();
+            scroller.update(cx, |state, cx| {
+                assert!(state.scroll_to_offset(
+                    ListOffset {
+                        item_ix: 2,
+                        offset_in_item: px(11.)
+                    },
+                    cx
+                ));
+            });
+            parent.read(cx).reading_position(cx)
+        });
+        drop(parent);
+        let child = mount("child", None, cx);
+        assert!(child.read_with(cx, |view, cx| view.reading_position(cx).anchor.is_none()));
+        history(0, 3);
+        let parent = mount("parent", Some(saved), cx);
+        parent.read_with(cx, |view, cx| {
+            let state = &view.screen.read(cx).thread_timeline_view_state;
+            let scroller = state.scroller.read(cx);
+            assert!(!scroller.is_following_tail());
+            assert_eq!(
+                scroller.logical_scroll_top(),
+                ListOffset {
+                    item_ix: 5,
+                    offset_in_item: px(11.)
+                }
+            );
+            assert!(state.return_anchor.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
     fn mounted_root_keeps_window_layout_and_replaces_all_thread_content(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let client = Arc::new(ClientCore::new());
@@ -1108,12 +1208,14 @@ mod tests {
                 )
             });
         cx.update(|window, cx| {
-            a.read(cx)
+            let scroller = a
+                .read(cx)
                 .screen
                 .read(cx)
                 .thread_timeline_view_state
-                .borrow_mut()
-                .autoscroll_paused_by_user = true;
+                .scroller
+                .clone();
+            scroller.update(cx, |state, cx| assert!(state.scroll_to_item(0, cx)));
             a.update(cx, |view, cx| view.set_visible(false, window, cx));
             host.update(cx, |host, cx| {
                 host.0 = None;
@@ -1126,12 +1228,13 @@ mod tests {
         assert!(weak_screen.upgrade().is_some());
         cx.update(|window, cx| {
             assert!(
-                a.read(cx)
+                !a.read(cx)
                     .screen
                     .read(cx)
                     .thread_timeline_view_state
-                    .borrow()
-                    .autoscroll_paused_by_user
+                    .scroller
+                    .read(cx)
+                    .is_following_tail()
             );
             a.update(cx, |view, cx| view.set_visible(true, window, cx));
             host.update(cx, |host, cx| {

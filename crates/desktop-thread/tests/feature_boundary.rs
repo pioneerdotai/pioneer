@@ -73,13 +73,13 @@ fn shell_mounts_the_opaque_root_without_retaining_thread_domain_fields() {
 }
 
 #[test]
-fn timeline_keeps_the_stock_list_and_existing_scroll_owner() {
+fn timeline_uses_the_kit_message_scroller_with_per_view_state() {
     let view = include_str!("../src/timeline/view.rs");
     let screen = include_str!("../src/screen.rs");
     let state = include_str!("../src/timeline/state.rs");
     let controller = include_str!("../src/timeline/controller.rs");
-    assert!(view.contains("v_virtual_list("));
-    assert!(state.contains("VirtualListScrollHandle::new()"));
+    assert!(view.contains("MessageScroller::new("));
+    assert!(state.contains("MessageScrollerState::new("));
     assert!(!view.contains("sync_timeline_layout_width"));
     assert!(view.contains("TimelineLayoutIndex::from_store"));
     assert!(controller.contains("struct DesktopTimelineController;"));
@@ -100,7 +100,7 @@ fn timeline_composition_reads_prepared_input_without_running_effects() {
         .next()
         .unwrap();
     // Event handler registration is allowed; these operations must never occur
-    // in composition or the virtual list's row/measurement callback.
+    // in composition or the message scroller's row callback.
     for forbidden in [
         "cx.spawn",
         "cx.defer",
@@ -111,7 +111,8 @@ fn timeline_composition_reads_prepared_input_without_running_effects() {
         "request_semantic",
         ".read(cx)",
         ".update(cx",
-        "reconcile_scroll(",
+        ".scroll_to_end(",
+        ".scroll_to_offset(",
     ] {
         assert!(!render.contains(forbidden), "render contains {forbidden}");
     }

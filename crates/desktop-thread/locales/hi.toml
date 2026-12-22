@@ -231,6 +231,7 @@
 "timeline.elapsed.minutes_seconds" = "%{minutes} मि %{seconds} से"
 "timeline.elapsed.seconds" = "%{seconds} से"
 "timeline.empty.start_thread" = "यह थ्रेड शुरू करने के लिए संदेश भेजें"
+"timeline.jump_to_latest" = "नए संदेशों पर जाएँ"
 "timeline.file_change.blocked" = "ब्लॉक किया गया"
 "timeline.file_change.cancelled" = "रद्द"
 "timeline.file_change.completed" = "फाइलें बदली गईं"

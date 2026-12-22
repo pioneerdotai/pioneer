@@ -231,6 +231,7 @@
 "timeline.elapsed.minutes_seconds" = "%{minutes} 分 %{seconds} 秒"
 "timeline.elapsed.seconds" = "%{seconds} 秒"
 "timeline.empty.start_thread" = "发送消息以开始此线程"
+"timeline.jump_to_latest" = "跳到最新消息"
 "timeline.file_change.blocked" = "已阻止"
 "timeline.file_change.cancelled" = "已取消"
 "timeline.file_change.completed" = "文件已更改"

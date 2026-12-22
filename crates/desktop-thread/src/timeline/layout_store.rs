@@ -82,6 +82,9 @@ pub(crate) struct TimelineLayoutStore {
     pub theme_revision: u64,
 }
 impl TimelineLayoutStore {
+    pub(super) fn order(&self) -> &[RowId] {
+        &self.order
+    }
     pub fn height(&self, key: &RowMeasurementKey) -> Option<Pixels> {
         self.entries
             .get(&key.id)
@@ -124,7 +127,7 @@ impl TimelineLayoutStore {
             }
             self.order = order;
         }
-        // The stock public list requires its complete size vector at each commit.
+        // The row renderer and visibility index use the same committed heights.
         Rc::new(
             self.order
                 .iter()
