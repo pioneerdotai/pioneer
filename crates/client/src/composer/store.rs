@@ -1734,12 +1734,9 @@ impl ClientCore {
                         if store.suspended.contains(&next.thread_id) {
                             return self.reject_intent();
                         }
-                        if next.draft.domain.reply_target.as_ref().is_some_and(|t| {
-                            t.workflow_request_id.is_some() || t.workflow_quote.is_some()
-                        }) && matches!(
-                            operation,
-                            ComposerOperationKind::Voice | ComposerOperationKind::Steer
-                        ) {
+                        if operation == ComposerOperationKind::Voice
+                            && next.draft.domain.has_workflow_target()
+                        {
                             return self.reject_intent();
                         }
                         if operation == ComposerOperationKind::Steer

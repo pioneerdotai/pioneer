@@ -171,14 +171,7 @@ impl ComposerView {
         } else {
             self.can_submit_message(cx)
         };
-        let workflow_target = workflow_reply
-            || self
-                .composer_domain()
-                .reply_target
-                .as_ref()
-                .is_some_and(|target| target.workflow_quote.is_some());
-        let has_cli_runtime_steer_target = !workflow_target
-            && policy.allows_steering
+        let has_cli_runtime_steer_target = policy.allows_steering
             && has_in_flight_turn
             && self
                 .client
@@ -209,7 +202,7 @@ impl ComposerView {
         let desktop_voice_context_locked = self.desktop_voice_context_locked();
         let desktop_voice_hold_ui_active = self.voice.read(cx).desktop_voice_hold_ui_active();
         let desktop_voice_send_processing = self.voice.read(cx).desktop_voice_send_processing();
-        let voice_entry_availability = if workflow_target
+        let voice_entry_availability = if self.composer_domain().has_workflow_target()
             || !policy.allows_attachments
             || unsupported_image_input
             || (policy.mode.is_media() && !attachments.is_empty())

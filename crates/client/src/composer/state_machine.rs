@@ -187,6 +187,13 @@ impl ComposerDomainState {
     pub fn workflow_answer(&self) -> Option<&str> {
         self.reply_target.as_ref()?.workflow_request_id.as_deref()
     }
+
+    pub fn has_workflow_target(&self) -> bool {
+        self.reply_target.as_ref().is_some_and(|target| {
+            target.workflow_request_id.is_some() || target.workflow_quote.is_some()
+        })
+    }
+
     pub fn has_unsupported_attachments(&self) -> bool {
         (self.selected_mode == ThreadMode::Speech && !self.attachments.is_empty())
             || self.selected_mode.is_media()
@@ -196,11 +203,17 @@ impl ComposerDomainState {
     }
 
     pub fn mode_policy(&self) -> ComposerModePolicy {
-        ComposerModePolicy::for_mode(if self.workflow_answer().is_some() {
+        let mut policy = ComposerModePolicy::for_mode(if self.workflow_answer().is_some() {
             ThreadMode::Message
         } else {
             self.selected_mode
-        })
+        });
+        // Answers resume the waiting workflow and quotes start a new agent turn.
+        // Neither can be sent as an instruction to an already running turn.
+        if self.has_workflow_target() {
+            policy.allows_steering = false;
+        }
+        policy
     }
 
     pub fn model_selection_state(&self) -> ComposerModelSelectionState {
@@ -1448,6 +1461,7 @@ mod tests {
             reduce_composer_domain_state(&restored, ComposerDomainAction::ClearReplyTarget).state;
         assert_eq!(cleared.selected_model, state.selected_model);
         assert!(cleared.mode_policy().uses_model);
+        assert!(cleared.mode_policy().allows_steering);
         let quoted = reduce_composer_domain_state(
             &restored,
             ComposerDomainAction::SetReplyTarget {
@@ -1462,6 +1476,8 @@ mod tests {
         .state;
         assert!(quoted.workflow_answer().is_none());
         assert_eq!(quoted.selected_mode, ThreadMode::Agent);
+        assert!(quoted.mode_policy().uses_model);
+        assert!(!quoted.mode_policy().allows_steering);
         assert_eq!(
             quoted.reply_target.unwrap().workflow_quote.as_deref(),
             Some("Full report")

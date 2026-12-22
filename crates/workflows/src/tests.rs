@@ -5673,7 +5673,7 @@ async fn paused_calendar_keeps_the_latest_tick_and_rechecks_authority_before_rel
         json!({"type":"sleep","id":"copy","duration":0}),
     )
     .await;
-    let args = json!({"workflowId":wf,"revision":1,"requestId":"weekly","action":"create",
+    let args = json!({"workflowId":wf,"revision":1,"requestId":"schedule-weekly","action":"create",
         "overlapPolicy":"queue_latest","trigger":{"kind":"cron","cronExpr":"0 9 * * MON","timezone":"UTC"}});
     let schedule = h.command("workflow_schedule_set", &args).await.unwrap();
     let sid = schedule["scheduleId"].as_str().unwrap();
@@ -6108,17 +6108,26 @@ async fn recurring_review_has_one_owner_and_only_a_current_human_decision_contin
             assert_eq!(answer.unwrap_err().to_string(), "message_version_conflict");
         }
     }
+    // The worker clears the pending answer after publishing the closed form.
+    let pending = service::load(&h.store, &scope, &id, "run").await.unwrap();
+    let answered: Run = serde_json::from_str(&pending.body).unwrap();
+    let closed = answered
+        .forms(pending.version)
+        .into_iter()
+        .find(|item| item.request_id == form.request_id)
+        .expect("the answered report must be ready for publication");
+    assert!(closed.questions.is_empty());
+    let answer = closed.answer.expect("missing timeline answer");
+    assert_eq!(answer["kind"], "action");
+    assert_eq!(answer["action"], "fix");
+    assert!(answer.get("reviewedMessage").is_none());
     let after = drive_until_parked(&h, &id).await;
     assert_eq!(after["suspensions"][0]["kind"], "input");
     let saved = service::load(&h.store, &scope, &id, "run").await.unwrap();
     let run: Run = serde_json::from_str(&saved.body).unwrap();
     assert_eq!(run.outputs[2]["reviewedMessage"]["markdown"], "private two");
     assert_eq!(run.outputs[2]["reviewedMessage"]["version"], 2);
-    assert!(
-        run.message_answers[&form.request_id]
-            .get("reviewedMessage")
-            .is_none()
-    );
+    assert!(!run.message_answers.contains_key(&form.request_id));
     let edit = json!({"runId":id,"suspensionId":sid,"requestId":"late","expectedVersion":2,"markdown":"too late"});
     assert_eq!(
         h.command("workflow_message_update", &edit)
