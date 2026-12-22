@@ -27,11 +27,15 @@ pub(crate) struct AuthorizedOutputBranch {
     pub(super) source_threads: BTreeSet<String>,
 }
 
-/// Only the single-line shortcut performs this probe. Move its result into
+/// Probe only the destination, never a temporal ancestor. Move the result into
 /// that capture once, without caching anything across retries.
 pub(crate) enum PrefixProbe {
     NoBoundary,
-    Resume(bool),
+    Resume {
+        working: bool,
+        local_graph: bool,
+        links: BTreeMap<String, (String, String)>,
+    },
     Candidate(Box<super::coverage::CheckpointGraphResolver>),
 }
 
@@ -110,6 +114,7 @@ impl MessageProcessor {
         workspace: &str,
         destination: &str,
         use_checkpoint: bool,
+        single_line: bool,
         before: Option<chrono::DateTime<chrono::FixedOffset>>,
         excluded_turn: Option<&str>,
     ) -> Result<(AuthorizedOutputSet, Option<PrefixProbe>)> {
@@ -144,18 +149,23 @@ impl MessageProcessor {
             if use_checkpoint
                 && let (Some(head), Some(turn)) = (checkpoint.as_deref(), excluded_turn)
             {
-                if let Some((turns, working)) = store
+                if let Some(cut) = store
                     .history_resume(workspace, destination, head, turn, epoch, &fence)
                     .await?
                 {
-                    fence.resume_turns = Some(turns);
-                    prefix = Some(PrefixProbe::Resume(working));
-                } else if store
-                    .compaction_history_tail_available(workspace, destination, head, turn)
-                    .await?
+                    fence.resume_turns = Some(cut.turns);
+                    prefix = Some(PrefixProbe::Resume {
+                        working: cut.working,
+                        local_graph: single_line,
+                        links: cut.links,
+                    });
+                } else if single_line
+                    && store
+                        .compaction_history_tail_available(workspace, destination, head, turn)
+                        .await?
                 {
                     fence.delivery_checkpoint.clone_from(&checkpoint);
-                } else {
+                } else if single_line {
                     prefix = Some(PrefixProbe::NoBoundary);
                 }
             }
@@ -508,13 +518,12 @@ impl MessageProcessor {
             )
             .await?;
             lines.last_mut().expect("destination line").source_turn = basis_turn.map(str::to_owned);
-            let mut use_checkpoint = lines.len() == 1
-                && excluded_turn.is_some()
-                && policy.is_none_or(|p| p.include_parent_summary);
+            let mut use_checkpoint =
+                excluded_turn.is_some() && policy.is_none_or(|p| p.include_parent_summary);
             loop {
                 let mut outputs = Vec::with_capacity(lines.len());
                 let mut prefix = None;
-                for line in &lines {
+                for (index, line) in lines.iter().enumerate() {
                     if super::frozen::policy_omits_history(line.policy.as_ref()) {
                         outputs.push(None);
                         continue;
@@ -525,7 +534,8 @@ impl MessageProcessor {
                             principal,
                             workspace,
                             &line.thread,
-                            use_checkpoint && line.before.is_none(),
+                            use_checkpoint && index + 1 == lines.len() && line.before.is_none(),
+                            lines.len() == 1,
                             line.before,
                             line.excluded_turn.as_deref(),
                         )
@@ -596,6 +606,13 @@ impl MessageProcessor {
                     )
                 );
                 prepared.publication.authority = Some(authority);
+                #[cfg(test)]
+                if prepared.publication.lanes.last().is_some_and(|lane| {
+                    lane.thread == destination && lane.fence.resume_turns.is_some()
+                }) {
+                    self.resumed_capture_count
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 return Ok(prepared);
             }
         })

@@ -1467,6 +1467,7 @@ pub(crate) async fn conversation_history_lines(
         }
         let source_turn = composer
             .map(|work| work.launch.turn_id.as_str())
+            .or(parent.parent_occurrence.as_deref())
             .or(parent.source_turn.as_deref())
             .or(parent.task_source_turn.as_deref());
         if let Some(source_turn) = source_turn {
@@ -1816,14 +1817,23 @@ pub(crate) async fn capture_conversation_lines_prepared(
     mut prefix: Option<super::delivered::PrefixProbe>,
 ) -> Result<PreparedHistory> {
     ensure!(
-        !lines.is_empty() && lines.len() == outputs.len() && (prefix.is_none() || lines.len() == 1),
+        !lines.is_empty()
+            && lines.len() == outputs.len()
+            && (lines.len() == 1
+                || matches!(
+                    prefix,
+                    None | Some(super::delivered::PrefixProbe::Resume {
+                        local_graph: false,
+                        ..
+                    })
+                )),
         "invalid conversation history selection"
     );
     // Keep the previous pin until the next descriptor has acquired its own
     // hold. Each handoff retains the accepted references without keeping a
     // complete transcript copy for every ancestor. No DB capacity spans it.
     let mut prepared = None;
-    for (line, outputs) in lines.iter().zip(outputs) {
+    for (index, (line, outputs)) in lines.iter().zip(outputs).enumerate() {
         let next = capture_history_line_prepared(
             store,
             workspace,
@@ -1831,7 +1841,11 @@ pub(crate) async fn capture_conversation_lines_prepared(
             lines,
             prepared.as_ref(),
             *outputs,
-            prefix.take(),
+            if index + 1 == lines.len() {
+                prefix.take()
+            } else {
+                None
+            },
         )
         .await?;
         prepared = Some(next);
@@ -1940,12 +1954,18 @@ async fn capture_history_line_prepared(
     scope_current_stage(Stage::HistoryCapture, async {
         use super::delivered::PrefixProbe;
         let resume = match &prefix {
-            Some(PrefixProbe::Resume(working)) => Some(*working),
+            Some(PrefixProbe::Resume {
+                working,
+                local_graph: true,
+                links,
+            }) => Some((*working, links.clone())),
             _ => None,
         };
         let (mut checkpoint_graphs, may_restore_prefix) = match prefix {
             Some(PrefixProbe::Candidate(graph)) => (*graph, true),
-            Some(PrefixProbe::NoBoundary | PrefixProbe::Resume(_)) => (Default::default(), false),
+            Some(PrefixProbe::NoBoundary | PrefixProbe::Resume { .. }) => {
+                (Default::default(), false)
+            }
             None => (Default::default(), true),
         };
         if let Some(outputs) = outputs {
@@ -2002,7 +2022,7 @@ async fn capture_history_line_prepared(
         };
         fence.before = line.before;
         fence.source_turn = line.source_turn.clone();
-        let mut projection_head = if let Some(working) = resume {
+        let mut projection_head = if let Some((working, links)) = resume {
             let head = captured_head
                 .as_ref()
                 .and_then(Option::as_ref)
@@ -2012,7 +2032,7 @@ async fn capture_history_line_prepared(
                 .as_deref()
                 .ok_or(super::delivered::FullDeliveryHistory)?;
             checkpoint_graphs
-                .prepare_resume(store, workspace, thread, head, turns, working)
+                .prepare_resume(store, workspace, thread, head, turns, working, &links)
                 .await?;
             captured_head.clone()
         } else if let Some(Some(head)) = captured_head.as_ref() {
@@ -2032,6 +2052,13 @@ async fn capture_history_line_prepared(
         } else {
             captured_head.clone()
         };
+        // A cut only proves omissions for its exact head. Linked and inherited
+        // histories still use the ordinary graph and temporal checks above.
+        if fence.resume_turns.is_some()
+            && (projection_head != captured_head || !matches!(projection_head, Some(Some(_))))
+        {
+            return Err(super::delivered::FullDeliveryHistory.into());
+        }
         // Whole-round compatibility may select an earlier temporal candidate.
         // Re-read its uncovered tail under the SAME fence instead of losing
         // rows omitted for the rejected candidate's larger coverage.
@@ -2195,12 +2222,65 @@ async fn capture_history_line_prepared(
                     item_aliases: &covered_item_aliases,
                     event_input_evidence: &covered_event_input_evidence,
                 });
+                // Keep the entire causal and authorization witness, including
+                // the original lane fence. Only the renderer can omit proven
+                // copies. Never reuse the parent's current head across a fork.
+                let mut render_fence = fence.clone();
+                if (line.before.is_some() || fence.resume_turns.is_some())
+                    && let (Some(outputs), Some(keys)) = (
+                        outputs,
+                        turn_selection
+                            .as_ref()
+                            .and_then(serde_json::Value::as_object),
+                    )
+                {
+                    let units = keys
+                        .keys()
+                        .filter_map(|k| k.strip_prefix("t:"))
+                        .collect::<BTreeSet<_>>();
+                    let mut proofs = BTreeMap::<&str, Vec<&SourceRef>>::new();
+                    for reference in primary_covered_history
+                        .iter()
+                        .filter(|leaf| leaf.thread == thread && line.before.is_some())
+                        .map(|leaf| &leaf.source)
+                        .chain(
+                            outputs
+                                .branches
+                                .iter()
+                                .flat_map(|branch| &branch.acknowledgements),
+                        )
+                    {
+                        if let Some(id) = reference
+                            .scope
+                            .strip_prefix("input:")
+                            .or_else(|| reference.scope.strip_prefix("event:"))
+                            && units.contains(id)
+                            && fence.source_turn.as_deref() != Some(id)
+                        {
+                            proofs.entry(id).or_default().push(reference);
+                        }
+                    }
+                    if !proofs.is_empty() {
+                        let omit = store
+                            .represented_history_turns(workspace, thread, &fence, &proofs)
+                            .await?;
+                        if !omit.is_empty() {
+                            render_fence.resume_turns = Some(
+                                units
+                                    .into_iter()
+                                    .filter(|id| !omit.contains(*id))
+                                    .map(str::to_owned)
+                                    .collect(),
+                            );
+                        }
+                    }
+                }
                 super::history::read_task_line(
                     store,
                     workspace,
                     thread,
                     excluded_turn,
-                    &fence,
+                    &render_fence,
                     coverage,
                     turn_selection
                         .as_mut()
@@ -2456,7 +2536,7 @@ async fn capture_history_line_prepared(
                 )
                 .await?;
                 if selected_head.as_deref() != Some(head.as_str()) {
-                    if resume.is_some() {
+                    if fence.resume_turns.is_some() {
                         return Err(super::delivered::FullDeliveryHistory.into());
                     }
                     projection_head = Some(match selected_head {
@@ -2764,6 +2844,7 @@ async fn checkpoint_fits_history_lines(
     resolver: &mut super::coverage::CheckpointGraphResolver,
 ) -> Result<bool> {
     let mut dated_checkpoints = BTreeMap::new();
+    let mut constrained = Vec::new();
     for leaf in &graph.leaves {
         let constraint = lines
             .iter()
@@ -2780,58 +2861,69 @@ async fn checkpoint_fits_history_lines(
         let Some(before) = constraint.before else {
             continue;
         };
-        if let Some(created_at) = store
-            .compaction_history_source_created_at(workspace, &leaf.thread, &leaf.source)
-            .await?
-        {
-            if created_at >= before {
-                return Ok(false);
+        constrained.push((leaf, before));
+    }
+    for page in constrained.chunks(pioneer_crud::compaction::SOURCE_PAGE_ROWS as usize) {
+        let sources = page
+            .iter()
+            .map(|(leaf, _)| (leaf.thread.as_str(), &leaf.source))
+            .collect::<Vec<_>>();
+        let dates = store
+            .compaction_history_source_dates(workspace, &sources)
+            .await?;
+        for (&(leaf, before), date) in page.iter().zip(dates) {
+            if let Some(created_at) = date {
+                if created_at >= before {
+                    return Ok(false);
+                }
+                continue;
             }
-            continue;
-        }
-        let mut bounded = false;
-        for checkpoint in &graph.checkpoints {
-            if !dated_checkpoints.contains_key(checkpoint) {
-                let metadata = store
-                    .compaction_checkpoint_metadata(&checkpoint.id)
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("checkpoint boundary metadata disappeared"))?;
-                let operation = store
-                    .compaction_operation(&metadata.operation_id)
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("checkpoint operation disappeared"))?;
-                let snapshot: serde_json::Value = serde_json::from_str(&operation.snapshot)?;
-                ensure!(
-                    snapshot.is_object()
-                        && snapshot
-                            .get("owner")
-                            .is_none_or(|owner| owner.as_str() == Some(metadata.owner.as_str()))
-                        && snapshot
-                            .get("id")
-                            .is_none_or(|id| id.as_str() == Some(operation.id.as_str())),
-                    "checkpoint boundary operation identity mismatch"
-                );
-                let admitted_at = snapshot
-                    .get("admission")
-                    .and_then(|admission| admission.get("admitted_at_ms"))
-                    .and_then(serde_json::Value::as_u64);
-                dated_checkpoints.insert(checkpoint.clone(), admitted_at);
-            }
-            if dated_checkpoints[checkpoint]
-                .is_some_and(|admitted_at| admitted_at < before.timestamp_millis().max(0) as u64)
-            {
-                let covered = resolver
-                    .resolve(store, workspace, None, checkpoint)
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("checkpoint predecessor disappeared"))?;
-                if covered.leaves.contains(leaf) {
-                    bounded = true;
-                    break;
+            let mut bounded = false;
+            for checkpoint in &graph.checkpoints {
+                if !dated_checkpoints.contains_key(checkpoint) {
+                    let metadata = store
+                        .compaction_checkpoint_metadata(&checkpoint.id)
+                        .await?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("checkpoint boundary metadata disappeared")
+                        })?;
+                    let operation = store
+                        .compaction_operation(&metadata.operation_id)
+                        .await?
+                        .ok_or_else(|| anyhow::anyhow!("checkpoint operation disappeared"))?;
+                    let snapshot: serde_json::Value = serde_json::from_str(&operation.snapshot)?;
+                    ensure!(
+                        snapshot.is_object()
+                            && snapshot
+                                .get("owner")
+                                .is_none_or(|owner| owner.as_str() == Some(metadata.owner.as_str()))
+                            && snapshot
+                                .get("id")
+                                .is_none_or(|id| id.as_str() == Some(operation.id.as_str())),
+                        "checkpoint boundary operation identity mismatch"
+                    );
+                    let admitted_at = snapshot
+                        .get("admission")
+                        .and_then(|admission| admission.get("admitted_at_ms"))
+                        .and_then(serde_json::Value::as_u64);
+                    dated_checkpoints.insert(checkpoint.clone(), admitted_at);
+                }
+                if dated_checkpoints[checkpoint].is_some_and(|admitted_at| {
+                    admitted_at < before.timestamp_millis().max(0) as u64
+                }) {
+                    let covered = resolver
+                        .resolve(store, workspace, None, checkpoint)
+                        .await?
+                        .ok_or_else(|| anyhow::anyhow!("checkpoint predecessor disappeared"))?;
+                    if covered.leaves.contains(leaf) {
+                        bounded = true;
+                        break;
+                    }
                 }
             }
-        }
-        if !bounded {
-            return Ok(false);
+            if !bounded {
+                return Ok(false);
+            }
         }
     }
     Ok(true)

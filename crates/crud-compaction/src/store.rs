@@ -2555,6 +2555,54 @@ impl CompactionStore {
         crate::history::compaction_child_history_parent(&self.connection, workspace, child).await
     }
 
+    /// The PostgreSQL table function keeps the page's ordinality, including
+    /// absent sources. SeaQuery cannot build WITH ORDINALITY on JSON values.
+    pub async fn compaction_history_source_dates(
+        &self,
+        workspace: &str,
+        sources: &[(&str, &SourceRef)],
+    ) -> Result<Vec<Option<sea_orm::prelude::DateTimeWithTimeZone>>> {
+        use pioneer_protocol::constants::events::{TURN_MESSAGE_DELETED, TURN_MESSAGE_EDITED};
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        anyhow::ensure!(
+            sources.len() <= crate::SOURCE_PAGE_ROWS as usize,
+            "oversized history date page"
+        );
+        let keys = sources
+            .iter()
+            .map(|(thread, source)| {
+                let (kind, turn) = source.scope.split_once(':').unwrap_or_default();
+                [*thread, kind, turn, source.id.as_str()]
+            })
+            .collect::<Vec<_>>();
+        let rows = self
+            .connection
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                include_str!("history_source_dates.sql"),
+                [
+                    workspace.into(),
+                    serde_json::to_value(keys)?.into(),
+                    TURN_MESSAGE_EDITED.into(),
+                    TURN_MESSAGE_DELETED.into(),
+                ],
+            ))
+            .await?;
+        anyhow::ensure!(rows.len() == sources.len(), "incomplete history date page");
+        let mut dates = Vec::with_capacity(rows.len());
+        for (row, (thread, source)) in rows.into_iter().zip(sources) {
+            let at = match source.scope.split_once(':') {
+                Some(("input" | "event" | "context", _)) => row.try_get("", "at")?,
+                _ => {
+                    self.compaction_history_source_created_at(workspace, thread, source)
+                        .await?
+                }
+            };
+            dates.push(at);
+        }
+        Ok(dates)
+    }
+
     pub async fn compaction_history_source_created_at(
         &self,
         workspace: &str,

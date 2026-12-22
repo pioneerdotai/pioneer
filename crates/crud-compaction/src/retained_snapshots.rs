@@ -73,7 +73,7 @@ const LINE_QUERY: &str = "SELECT v->>'thread' AS thread, v->>'excluded' AS exclu
 fn selection_sql(delivery_bound: &str, checkpoint: bool, resume: bool) -> String {
     let candidates;
     let delivery_relation = if resume {
-        "jsonb_array_elements_text(w.resume) k(id) CROSS JOIN LATERAL
+        "jsonb_array_elements_text(nullif(w.resume,'null'::jsonb)) k(id) CROSS JOIN LATERAL
         (SELECT * FROM public.task_delivery WHERE delivered_turn_id=k.id AND target_thread_id=w.thread AND workspace_id=$1 OFFSET 0) d"
     } else if checkpoint {
         candidates = format!(
@@ -88,7 +88,7 @@ fn selection_sql(delivery_bound: &str, checkpoint: bool, resume: bool) -> String
         include_str!("history_selection.sql"),
         delivery_bound = delivery_bound,
         turn_relation = if resume {
-            r#"jsonb_array_elements_text(w.resume) k(id) CROSS JOIN LATERAL
+            r#"jsonb_array_elements_text(nullif(w.resume,'null'::jsonb)) k(id) CROSS JOIN LATERAL
                 (SELECT * FROM public.turn WHERE id=k.id OFFSET 0) t"#
         } else {
             "turn t"
@@ -171,7 +171,23 @@ impl HistoryPublication {
             .lanes
             .iter()
             .any(|lane| lane.fence.resume_turns.is_some());
-        let selection = selection_sql("", checkpoint, resume);
+        // Keep one statement snapshot across the inherited lines and the
+        // destination. An ancestor has its own cutoff and no resume list.
+        let selection = if resume
+            && self
+                .lanes
+                .iter()
+                .any(|lane| lane.fence.resume_turns.is_none())
+        {
+            let full = selection_sql("", false, false);
+            let tail = selection_sql("", false, true);
+            format!(
+                "SELECT * FROM ({full}) x WHERE w.resume='null'::jsonb
+                UNION ALL SELECT * FROM ({tail}) x WHERE w.resume<>'null'::jsonb"
+            )
+        } else {
+            selection_sql("", checkpoint, resume)
+        };
         let mismatch = format!("NOT EXISTS (SELECT 1 FROM thread th WHERE th.id=w.thread AND th.workspace_id=$1)
                OR EXISTS (SELECT 1 FROM compaction_context c WHERE c.owner=w.no_head_owner AND c.head IS NOT NULL)
                OR (w.deliveries AND ({APPENDS}))

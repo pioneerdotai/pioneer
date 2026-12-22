@@ -302,6 +302,19 @@ pub(crate) async fn prepare_completed_history_owned(
         let version = *source_epochs
             .get(thread)
             .ok_or_else(|| anyhow::anyhow!("prepared history lost its owner epoch"))?;
+        // Older installations can have a valid head without a usable cut.
+        // Prepare it even when this conversation still fits its model budget.
+        // Only the completed-turn worker may pay for this optional work.
+        if priority == ContextWorkPriority::Background
+            && let Some(id) = projection_checkpoint.as_deref()
+            && head.as_deref() == Some(id)
+            && store
+                .refresh_history_resume(workspace, thread, id, version)
+                .await
+                .is_err()
+        {
+            tracing::warn!("could not prepare history continuation for published checkpoint");
+        }
         let mut basis = if let Some(checkpoint) = &projection_checkpoint {
             store
                 .compaction_checkpoint_source(workspace, thread, checkpoint)

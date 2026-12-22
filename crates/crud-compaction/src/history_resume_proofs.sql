@@ -20,4 +20,4 @@ units AS (
 )
 SELECT c.id FROM hits h JOIN compaction_checkpoint c ON c.id=h.checkpoint_id
 JOIN compaction_operation op ON op.id=c.operation_id
-WHERE c.owner=$3 AND c.status IN ('applied','retained') AND op.status='completed' AND op.outcome='applied'
+WHERE (c.owner=$3 OR c.id IN (SELECT jsonb_array_elements_text($4::jsonb))) AND c.status IN ('applied','retained') AND op.status='completed' AND op.outcome='applied'

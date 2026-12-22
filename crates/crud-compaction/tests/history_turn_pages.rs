@@ -179,3 +179,64 @@ async fn source(
     .await?;
     Ok(())
 }
+
+#[pioneer_postgres_test::postgres_test]
+async fn historical_omissions_require_all_current_revisions_and_the_exact_lane()
+-> anyhow::Result<()> {
+    use pioneer_compaction::SourceRef;
+    use pioneer_crud_compaction::store::CompactionStore;
+    use pioneer_postgres_pools::PostgresDatabase;
+    use std::collections::BTreeMap;
+
+    let fixture = pioneer_postgres_test::scoped_database().await?;
+    let db = fixture.connection();
+    seed(db).await;
+    let store = CompactionStore::new(
+        PostgresDatabase::new(
+            fixture.connect_read_only().await?,
+            fixture.connect_with_limit(1).await?,
+        ),
+        Default::default(),
+    );
+    db.execute_unprepared("UPDATE turn SET send_mode='agent' WHERE id='turn';
+        INSERT INTO turn_input(id,turn_id,input_index,input_type,text,payload,created_at)
+        VALUES ('in','turn',0,'text','body','{\"type\":\"text\",\"text\":\"body\"}',CURRENT_TIMESTAMP);
+        UPDATE compaction_input_revision SET capture_thread=NULL WHERE source_id='in'").await?;
+    source(db, "start", 1, "{}").await?;
+    db.execute_unprepared("UPDATE compaction_event_revision SET projection_kind='input',projection_revision=revision WHERE source_id='start'").await?;
+    let mut fence = compaction_history_read_fence(db).await?;
+    fence.before = Some("2099-01-01T00:00:00Z".parse()?);
+    let input = SourceRef {
+        scope: "input:turn".into(),
+        id: "in".into(),
+        version: "input-revision:1".into(),
+    };
+    let proof = BTreeMap::from([("turn", vec![&input])]);
+    let read = || store.represented_history_turns("ws", "thread", &fence, &proof);
+    assert!(read().await?.contains("turn"));
+    assert!(
+        store
+            .represented_history_turns("other", "thread", &fence, &proof)
+            .await?
+            .is_empty()
+    );
+    let wrong = SourceRef {
+        version: "input-revision:2".into(),
+        ..input.clone()
+    };
+    assert!(
+        store
+            .represented_history_turns(
+                "ws",
+                "thread",
+                &fence,
+                &BTreeMap::from([("turn", vec![&wrong])])
+            )
+            .await?
+            .is_empty()
+    );
+    db.execute_unprepared("INSERT INTO turn_input(id,turn_id,input_index,input_type,text,payload,created_at)
+        VALUES ('later','turn',1,'text','extra','{\"type\":\"text\",\"text\":\"extra\"}',CURRENT_TIMESTAMP)").await?;
+    assert!(read().await?.is_empty());
+    Ok(())
+}

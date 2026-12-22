@@ -5280,6 +5280,25 @@ pub enum UserMessageAttachment {
     },
 }
 
+impl UserMessageAttachment {
+    /// The canonical input already carries these parts. Versioned artifacts
+    /// and capability references still need the exact UI event.
+    pub fn represented_by_user_input(&self) -> bool {
+        matches!(
+            self,
+            Self::Image { .. }
+                | Self::LocalImage { .. }
+                | Self::File { .. }
+                | Self::LocalFile { .. }
+                | Self::Audio { .. }
+                | Self::LocalAudio { .. }
+                | Self::Video { .. }
+                | Self::LocalVideo { .. }
+                | Self::AppContext { .. }
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppContextAttachment {
