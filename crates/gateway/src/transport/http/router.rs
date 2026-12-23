@@ -15,6 +15,7 @@ pub(crate) fn gateway_router(state: GatewayHttpState) -> Router {
         Some(state.message_processor.clone()),
     )
         .route("/", get(crate::transport::ws::root_websocket))
+        .route(pioneer_gateway_links::PATH, get(crate::transport::ws::gateway_link))
         .route("/rtc", get(super::calls::upgrade))
         .route("/rtc/v1", get(super::calls::upgrade))
         .route("/rtc/validate", get(super::calls::validate))

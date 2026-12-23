@@ -36,6 +36,7 @@ pub use calls::*;
 mod cli_runtime;
 mod client_projection;
 mod gateway_endpoint;
+pub mod gateway_links;
 mod webhook;
 pub use webhook::{WebhookEncoding, WebhookInput, WebhookTarget};
 mod id;

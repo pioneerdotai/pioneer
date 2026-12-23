@@ -5,6 +5,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 mod account;
 mod binding;
 mod buttons;
+mod links;
 mod model_selector;
 mod platform;
 mod profile_presentation;

@@ -62,6 +62,14 @@ impl std::fmt::Debug for AuthAbuseLimiter {
 }
 
 impl AuthAbuseLimiter {
+    pub(super) async fn acquire(self: &Arc<Self>, address: IpAddr) -> Option<AuthAttemptPermit> {
+        let permit = self.try_acquire(address)?;
+        if !permit.penalty.is_zero() {
+            tokio::time::sleep(permit.penalty).await;
+        }
+        Some(permit)
+    }
+
     fn try_acquire(self: &Arc<Self>, address: IpAddr) -> Option<AuthAttemptPermit> {
         let now = Instant::now();
         let mut state = self.state.lock().ok()?;
@@ -185,11 +193,9 @@ pub(crate) async fn admit(
 
     let permit = state
         .auth_abuse_limiter
-        .try_acquire(client_ip)
+        .acquire(client_ip)
+        .await
         .ok_or_else(|| bounded_error(StatusCode::TOO_MANY_REQUESTS, "connection rejected"))?;
-    if !permit.penalty.is_zero() {
-        tokio::time::sleep(permit.penalty).await;
-    }
 
     let admission = state.auth.capture_headers(headers).map_err(|error| {
         permit.record_failure();

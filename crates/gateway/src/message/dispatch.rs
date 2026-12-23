@@ -528,6 +528,8 @@ impl MessageProcessor {
                                 self.dispatch_turn_start(context, request, admission)
                             } else if request.method == methods::THREAD_START {
                                 self.dispatch_thread_start(context, request, admission)
+                            } else if request.method == methods::GATEWAY_LINKS {
+                                self.dispatch_gateway_links(context, request)
                             } else if request.method == methods::SETTINGS_UPDATE {
                                 self.dispatch_settings_update(context, request)
                             } else {
@@ -3553,6 +3555,50 @@ impl MessageProcessor {
                 .await;
             }),
         }
+    }
+
+    fn dispatch_gateway_links<'a>(
+        &'a self,
+        context: crate::request_context::RequestContext,
+        request: JsonRpcRequest,
+    ) -> MessageFuture<'a, ()> {
+        use pioneer_protocol::gateway_links::{Command, Problem, Reply};
+        message_future(async move {
+            let connection_id = context.connection_id();
+            let Ok(command) = serde_json::from_value::<Command>(request.params.unwrap_or_default())
+            else {
+                // Deserialization diagnostics may contain an invitation or address.
+                self.send_error(
+                    connection_id,
+                    JsonRpcErrorResponse::new(
+                        Some(request.id),
+                        INVALID_PARAMS_CODE,
+                        "invalid link command".to_owned(),
+                    ),
+                )
+                .await;
+                return;
+            };
+            let reply = if let Some(service) = &self.gateway_links {
+                let address = if matches!(command, Command::Invite) {
+                    self.webhook_base_url()
+                        .await
+                        .ok()
+                        .map(|(url, _)| url.as_str().to_owned())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                service.execute(command, address).await
+            } else {
+                Reply::Failed {
+                    problem: Problem::Storage,
+                }
+            };
+            if let Ok(response) = JsonRpcResponse::from_result(request.id, &reply) {
+                let _ = self.send_json(connection_id, &response).await;
+            }
+        })
     }
 
     fn dispatch_settings_update<'a>(

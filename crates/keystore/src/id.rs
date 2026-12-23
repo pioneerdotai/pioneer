@@ -14,6 +14,7 @@ pub const GATEWAY_ACCESS_JWT_SIGNING_KEY_SERVICE: &str = "pioneer.gateway.access
 pub const GATEWAY_AUTH_CREDENTIAL_HMAC_KEY_SERVICE: &str =
     "pioneer.gateway.auth_credential_hmac_key";
 const KIVIDB_ADMIN_SERVICE: &str = "pioneer.gateway.kividb_admin";
+const GATEWAY_LINKS_SERVICE: &str = "pioneer.gateway.links";
 pub const GATEWAY_REMOTE_ACCESS_SECRET_SERVICE: &str = "pioneer.gateway.remote_access_secret";
 pub const USER_SECRET_SERVICE: &str = "pioneer.user_secret";
 pub const TASK_WEBHOOK_SECRET_SERVICE: &str = "pioneer.gateway.task_webhook_secret";
@@ -120,6 +121,13 @@ impl SecretId {
         Self::from_service_user(DESKTOP_GATEWAY_SESSION_SERVICE, session_ref)
     }
 
+    pub fn gateway_links(gateway_id: &str) -> Result<Self> {
+        Self::from_service_user(
+            GATEWAY_LINKS_SERVICE,
+            validate_user("gateway id", gateway_id)?,
+        )
+    }
+
     pub fn gateway_remote_access_secret(secret_ref: &str) -> Result<Self> {
         let secret_ref = validate_user("gateway remote access secret ref", secret_ref)?;
         Self::from_service_user(GATEWAY_REMOTE_ACCESS_SECRET_SERVICE, secret_ref)
@@ -180,6 +188,7 @@ pub enum SecretKind {
     UserJwtToken,
     GatewayAccessJwtSigningKey,
     GatewayAuthCredentialHmacKey,
+    GatewayLinks,
     GatewayRemoteAccessSecret,
     KiviDbAdmin,
     DesktopGatewaySession,
@@ -200,6 +209,7 @@ impl SecretKind {
             SecretKind::GatewayAccessJwtSigningKey => GATEWAY_ACCESS_JWT_SIGNING_KEY_SERVICE,
             SecretKind::GatewayAuthCredentialHmacKey => GATEWAY_AUTH_CREDENTIAL_HMAC_KEY_SERVICE,
             SecretKind::KiviDbAdmin => KIVIDB_ADMIN_SERVICE,
+            SecretKind::GatewayLinks => GATEWAY_LINKS_SERVICE,
             SecretKind::GatewayRemoteAccessSecret => GATEWAY_REMOTE_ACCESS_SECRET_SERVICE,
             SecretKind::DesktopGatewaySession => DESKTOP_GATEWAY_SESSION_SERVICE,
             SecretKind::UserSecret => USER_SECRET_SERVICE,
@@ -222,6 +232,7 @@ impl SecretKind {
                 Some(SecretKind::GatewayAuthCredentialHmacKey)
             }
             KIVIDB_ADMIN_SERVICE => Some(SecretKind::KiviDbAdmin),
+            GATEWAY_LINKS_SERVICE => Some(SecretKind::GatewayLinks),
             GATEWAY_REMOTE_ACCESS_SECRET_SERVICE => Some(SecretKind::GatewayRemoteAccessSecret),
             DESKTOP_GATEWAY_SESSION_SERVICE => Some(SecretKind::DesktopGatewaySession),
             USER_SECRET_SERVICE => Some(SecretKind::UserSecret),

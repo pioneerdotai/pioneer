@@ -404,6 +404,7 @@ mod tests {
                 user_jwt_token: 0,
                 gateway_access_jwt_signing_key: 1,
                 gateway_auth_credential_hmac_key: 1,
+                gateway_links: 0,
                 gateway_remote_access_secret: 0,
                 user_secret: 0,
                 kividb_admin: 0,

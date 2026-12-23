@@ -248,6 +248,7 @@ pub enum ClientScope {
     Settings,
     AuthSessions,
     DeviceActivation,
+    GatewayLinks,
     Profile,
     SettingsModelPicker {
         picker_id: String,

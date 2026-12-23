@@ -17,6 +17,7 @@ pub enum AdministrationRoute {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum SettingsRoute {
     General,
+    LinkedGateways,
     #[default]
     Account,
     Memory,
@@ -666,11 +667,15 @@ impl ClientCore {
             &intent,
             NavigationIntent::BackFromPlugin
                 | NavigationIntent::SetSettingsRoute {
-                    route: SettingsRoute::Memory | SettingsRoute::SelfImprovement
+                    route: SettingsRoute::LinkedGateways
+                        | SettingsRoute::Memory
+                        | SettingsRoute::SelfImprovement
                 }
                 | NavigationIntent::Navigate {
                     destination: SemanticDestination::Settings {
-                        route: SettingsRoute::Memory | SettingsRoute::SelfImprovement
+                        route: SettingsRoute::LinkedGateways
+                            | SettingsRoute::Memory
+                            | SettingsRoute::SelfImprovement
                     }
                 }
         );
@@ -680,14 +685,20 @@ impl ClientCore {
                 .is_some_and(|s| s.global.can_manage_gateway_settings);
         let intent = match intent {
             NavigationIntent::SetSettingsRoute {
-                route: SettingsRoute::Memory | SettingsRoute::SelfImprovement,
+                route:
+                    SettingsRoute::LinkedGateways
+                    | SettingsRoute::Memory
+                    | SettingsRoute::SelfImprovement,
             } if !allowed => NavigationIntent::SetSettingsRoute {
                 route: SettingsRoute::Account,
             },
             NavigationIntent::Navigate {
                 destination:
                     SemanticDestination::Settings {
-                        route: SettingsRoute::Memory | SettingsRoute::SelfImprovement,
+                        route:
+                            SettingsRoute::LinkedGateways
+                            | SettingsRoute::Memory
+                            | SettingsRoute::SelfImprovement,
                     },
             } if !allowed => NavigationIntent::Navigate {
                 destination: SemanticDestination::Settings {
@@ -762,7 +773,9 @@ impl crate::threads::registry::ThreadRegistry {
             if matches!(
                 self.navigation.plugin_return,
                 Some(SemanticDestination::Settings {
-                    route: SettingsRoute::Memory | SettingsRoute::SelfImprovement
+                    route: SettingsRoute::LinkedGateways
+                        | SettingsRoute::Memory
+                        | SettingsRoute::SelfImprovement
                 })
             ) {
                 self.navigation.plugin_return = Some(SemanticDestination::Settings {
@@ -771,7 +784,9 @@ impl crate::threads::registry::ThreadRegistry {
             }
             if matches!(
                 self.navigation.settings_route(),
-                SettingsRoute::Memory | SettingsRoute::SelfImprovement
+                SettingsRoute::LinkedGateways
+                    | SettingsRoute::Memory
+                    | SettingsRoute::SelfImprovement
             ) {
                 self.navigation.apply(NavigationIntent::SetSettingsRoute {
                     route: SettingsRoute::Account,

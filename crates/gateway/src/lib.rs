@@ -858,6 +858,23 @@ async fn run_gateway_until_shutdown_inner(
     message_processor =
         message_processor.with_remote_access_supervisor(remote_access_supervisor.clone());
     message_processor = message_processor.with_auth_service(auth_service.clone());
+    let gateway_id = &identity_snapshot.gateway.id;
+    let link_vault = secrets::GatewayLinkVault(
+        gateway_secrets.clone(),
+        pioneer_keystore::SecretId::gateway_links(gateway_id.as_str())?,
+    );
+    message_processor.gateway_links = match pioneer_gateway_links::Links::start(
+        pioneer_gateway_links::Links::machine(gateway_id),
+        Arc::new(link_vault),
+    )
+    .await
+    {
+        Ok(links) => Some(links),
+        Err(_) => {
+            tracing::error!("Gateway link storage unavailable");
+            None
+        }
+    };
     if config.gateway.calls.enabled {
         match prepare_thread_calls(&config.gateway, runtime_home.as_path(), crud_store.as_ref())
             .await
@@ -1218,6 +1235,9 @@ async fn run_gateway_until_shutdown_inner(
         duplicate_suppressions = patch_telemetry.duplicate_suppressions,
         "gateway daemon stopping with apply_patch telemetry snapshot"
     );
+    if let Some(links) = &message_processor.gateway_links {
+        links.shutdown();
+    }
     message_processor.shutdown_remote_access_supervisor().await;
     if let Some(calls) = message_processor.calls() {
         calls.shutdown.cancel();

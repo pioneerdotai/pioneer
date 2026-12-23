@@ -12,6 +12,7 @@ default = []
 computer-use = ["dep:cua-driver-sdk", "pioneer-tools/computer-use"]
 
 [dependencies]
+pioneer-gateway-links.workspace = true
 portable-pty = "0.9"
 cua-driver-sdk = { workspace = true, optional = true }
 pioneer-compaction.workspace = true

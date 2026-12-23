@@ -56,6 +56,9 @@ impl SettingsScreenView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match self.settings_content_view() {
+            SettingsContentView::LinkedGateways => {
+                unreachable!("links have a separate settings surface")
+            }
             SettingsContentView::General => self.render_settings_general(window, cx),
             SettingsContentView::Account => self.render_settings_account(window, cx),
             SettingsContentView::Memory => self.render_settings_memory(window, cx),
