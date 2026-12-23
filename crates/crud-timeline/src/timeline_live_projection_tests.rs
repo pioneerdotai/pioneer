@@ -296,3 +296,128 @@ async fn timeline_approval_action_filters_before_pagination_and_anchor_lookup() 
     .await
     .unwrap();
 }
+
+#[pioneer_postgres_test::postgres_test]
+async fn workflow_correspondence_survives_resolution_without_creating_model_history() {
+    use pioneer_crud_execution::cli_runtime_binding::{
+        CliRuntimePendingRequestStatus, NewCliRuntimePendingRequest,
+        ResolveCliRuntimePendingRequest, open_pending_request, resolve_pending_request,
+    };
+    let fixture = pioneer_postgres_test::scoped_database().await.unwrap();
+    let db = PostgresDatabase::new(
+        fixture.connect_read_only().await.unwrap(),
+        fixture.connection().clone(),
+    );
+    for sql in [
+        "INSERT INTO workspace(id,name,is_active,is_current) VALUES ('ws','fixture',TRUE,FALSE)",
+        "INSERT INTO thread(id,workspace_id,preview,mode,model,model_provider,status,origin_kind,access_class,created_at,updated_at) VALUES ('thread','ws','','agent','m','p','active','user','workspace',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),('root','ws','','agent','m','p','active','user','workspace',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+        "INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at) VALUES ('turn','thread','completed','conversation','user',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+    ] {
+        db.execute_unprepared(sql).await.unwrap();
+    }
+    let history = || async {
+        let row = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT (SELECT count(*) FROM turn_input) + (SELECT count(*) FROM turn_item) +
+             (SELECT count(*) FROM turn_event) + (SELECT count(*) FROM turn_llm_context) +
+             (SELECT count(*) FROM compaction_source_revision) +
+             (SELECT count(*) FROM compaction_input_revision) +
+             (SELECT count(*) FROM compaction_event_revision) AS records",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        row.try_get::<i64>("", "records").unwrap()
+    };
+    let before = history().await;
+    let created_at = unix_to_datetime(1_800_000_000);
+    let at = unix_to_datetime(1_800_000_030);
+    let tx = db.begin().await.unwrap();
+    let revision = |version: u64, time| {
+        NewCliRuntimePendingRequest {
+            request_id: "workflow:message:one".into(),
+            runtime_id: pioneer_protocol::constants::runtime_ids::WORKFLOW.into(),
+            runtime_kind: "workflow".into(),
+            workspace_id: "ws".into(),
+            thread_id: "thread".into(),
+            turn_id: Some("turn".into()),
+            native_thread_id: Some("root".into()),
+            native_turn_id: Some("run".into()),
+            native_item_id: None,
+            request_kind: "workflow_message".into(),
+            payload_json: serde_json::json!({"payload":{"sequence":version,"questions":[{"control":"message","messageVersion":version,"description":format!("private report {version}")}]}}).to_string(),
+            created_at:time,
+            updated_at: time,
+        }
+    };
+    let opened = open_pending_request(&tx, revision(1, created_at))
+        .await
+        .unwrap();
+    super::project_cli_runtime_pending_request(&tx, &opened)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(history().await, before);
+    let tx = db.begin().await.unwrap();
+    let edited = open_pending_request(&tx, revision(2, at)).await.unwrap();
+    let replay = open_pending_request(&tx, revision(1, created_at))
+        .await
+        .unwrap();
+    assert_eq!(edited.created_at, opened.created_at);
+    assert_eq!(edited.payload_json, replay.payload_json);
+    assert!(edited.payload_json.contains("private report 2"));
+    super::project_cli_runtime_pending_request(&tx, &edited)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(history().await, before);
+    let tx = db.begin().await.unwrap();
+    let record = resolve_pending_request(
+        &tx,
+        ResolveCliRuntimePendingRequest {
+            request_id: opened.request_id,
+            status: CliRuntimePendingRequestStatus::Answered,
+            response_json: Some(serde_json::json!({"text":"private reply"}).to_string()),
+            updated_at: at,
+            resolved_at: at,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for _ in 0..2 {
+        super::project_cli_runtime_pending_request(&tx, &record)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(history().await, before);
+    for thread in ["thread", "root"] {
+        let rows=db.query_all_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+            "SELECT source_kind,metadata_json,sort_key FROM thread_timeline_block WHERE thread_id=$1 AND source_key=$2 ORDER BY sort_key",
+            [thread.into(),record.request_id.clone().into()])).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows[0]
+                .try_get::<String>("", "sort_key")
+                .unwrap()
+                .starts_with(&format!("{:020}:", created_at.timestamp_millis()))
+        );
+        assert_eq!(
+            rows[0].try_get::<String>("", "source_kind").unwrap(),
+            "workflow_message"
+        );
+        assert_eq!(
+            rows[1].try_get::<String>("", "source_kind").unwrap(),
+            "workflow_answer"
+        );
+        for row in rows {
+            assert!(
+                !row.try_get::<String>("", "metadata_json")
+                    .unwrap()
+                    .contains("private")
+            );
+        }
+    }
+}

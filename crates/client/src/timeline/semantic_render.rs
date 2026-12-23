@@ -26,6 +26,10 @@ const MAX_REPLY_PREVIEW_CHARS: usize = 160;
 
 #[derive(Debug, Clone, Default)]
 pub struct SemanticTimelineRenderModel {
+    pub(crate) pending_positions: HashMap<String, usize>,
+    // Top-level time boundaries in rendered-row coordinates. Expanded
+    // children stay with their parent when a live report is inserted.
+    pub(crate) block_positions: Vec<(i64, usize)>,
     pub projection: ConversationViewState,
     pub rows: Vec<TimelineRow>,
     pub semantic_row_ids: HashMap<String, SemanticTimelineRowId>,
@@ -38,6 +42,8 @@ pub fn render_semantic_timeline_rows(
     projection.items.clear();
     projection.timeline.clear();
 
+    let mut pending_positions = HashMap::new();
+    let mut block_positions = Vec::new();
     let live_work = live_work_by_turn(semantic_rows);
     let mut inserted_running_rows = std::collections::HashSet::<String>::new();
     let mut rows = Vec::<TimelineRow>::new();
@@ -45,6 +51,29 @@ pub fn render_semantic_timeline_rows(
 
     for (index, row) in semantic_rows.iter().enumerate() {
         let rows_before = rows.len();
+        match &row.kind {
+            SemanticTimelineRowKind::PendingRequest { block } => {
+                pending_positions.insert(block.block_id.clone(), rows_before);
+            }
+            SemanticTimelineRowKind::WorkItem { .. } => {}
+            SemanticTimelineRowKind::UserBlock { block }
+            | SemanticTimelineRowKind::WorkHeader { block, .. }
+            | SemanticTimelineRowKind::DetachedTaskRun { block }
+            | SemanticTimelineRowKind::AssistantMessage { block }
+            | SemanticTimelineRowKind::TurnState { block } => {
+                if let Some(at) = block
+                    .sort_key
+                    .split_once(':')
+                    .and_then(|(ms, _)| ms.parse::<i64>().ok())
+                    .or(block.started_at_unix_ms)
+                    // Only the first boundary beyond a given time can be an
+                    // insertion point, including for legacy unsorted clocks.
+                    && block_positions.last().is_none_or(|(last, _)| at > *last)
+                {
+                    block_positions.push((at, rows_before));
+                }
+            }
+        }
         push_semantic_row(&mut projection, &mut rows, row);
         for render_row in &rows[rows_before..] {
             semantic_row_ids.insert(render_row.key.clone(), row.id.clone());
@@ -91,6 +120,8 @@ pub fn render_semantic_timeline_rows(
     }
 
     SemanticTimelineRenderModel {
+        pending_positions,
+        block_positions,
         projection,
         rows,
         semantic_row_ids,

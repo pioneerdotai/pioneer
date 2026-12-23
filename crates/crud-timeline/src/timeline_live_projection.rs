@@ -211,7 +211,7 @@ pub async fn project_cli_runtime_pending_request<C: ConnectionTrait>(
         return Ok(());
     };
 
-    if request.status.is_terminal() {
+    if request.status.is_terminal() && !request.is_workflow_message() {
         timeline_repository::delete_thread_timeline_block(
             db,
             approval_block_id(turn_model.id.as_str(), request.request_id.as_str()).as_str(),
@@ -221,39 +221,83 @@ pub async fn project_cli_runtime_pending_request<C: ConnectionTrait>(
             .await;
     }
 
-    let original = approval_block_sort_key(&turn_model, request);
-    let suffix = format!("approval:{}", request.request_id);
-    let after_prompt = projected_turn_block_sort_key(db, &turn_model, 150, &suffix).await?;
-    let sort_key = if after_prompt > turn_block_sort_key(&turn_model, 150, &suffix) {
-        original.max(after_prompt)
+    let block_id = approval_block_id(&turn_model.id, &request.request_id);
+    let sort_key = if request.is_workflow_message() {
+        // Use the same content clock as the live collaboration-root proxy.
+        // An answer gets its own, later key below.
+        approval_block_sort_key(&turn_model, request)
     } else {
-        original
+        let original = approval_block_sort_key(&turn_model, request);
+        let suffix = format!("approval:{}", request.request_id);
+        let after_prompt = projected_turn_block_sort_key(db, &turn_model, 150, &suffix).await?;
+        if after_prompt > turn_block_sort_key(&turn_model, 150, &suffix) {
+            original.max(after_prompt)
+        } else {
+            original
+        }
     };
-    timeline_repository::upsert_thread_timeline_block(
-        db,
-        ThreadTimelineBlockRecord {
-            block_id: approval_block_id(turn_model.id.as_str(), request.request_id.as_str()),
-            workspace_id: thread_model.workspace_id.clone(),
-            thread_id: thread_model.id.clone(),
-            turn_id: Some(turn_model.id.clone()),
-            block_kind: timeline_repository::BLOCK_KIND_APPROVAL.to_owned(),
-            sort_key,
-            source_kind: Some("cli_runtime_pending_request".to_owned()),
-            source_key: Some(request.request_id.clone()),
-            started_at: Some(request.created_at),
-            completed_at: request.resolved_at,
-            metadata_json: json!({
-                "turnId": turn_model.id,
-                "requestId": request.request_id,
-                "requestKind": request.request_kind,
-                "status": request.status.as_str(),
-            })
-            .to_string(),
-            created_at: request.created_at,
-            updated_at: request.updated_at,
-        },
-    )
-    .await?;
+    let block = ThreadTimelineBlockRecord {
+        block_id,
+        workspace_id: thread_model.workspace_id.clone(),
+        thread_id: thread_model.id.clone(),
+        turn_id: Some(turn_model.id.clone()),
+        block_kind: timeline_repository::BLOCK_KIND_APPROVAL.to_owned(),
+        sort_key,
+        source_kind: Some("cli_runtime_pending_request".to_owned()),
+        source_key: Some(request.request_id.clone()),
+        started_at: Some(request.created_at),
+        completed_at: request.resolved_at,
+        metadata_json: json!({
+            "turnId": turn_model.id,
+            "requestId": request.request_id,
+            "requestKind": request.request_kind,
+            "status": request.status.as_str(),
+        })
+        .to_string(),
+        created_at: request.created_at,
+        updated_at: request.updated_at,
+    };
+    // These are UI references only. In particular do not insert turn_item,
+    // turn_event or turn input rows, which feed model replay and compaction.
+    if request.is_workflow_message() && request.status.is_terminal() {
+        let mut threads = vec![request.thread_id.as_str()];
+        if let Some(root) = request.native_thread_id.as_deref()
+            && root != request.thread_id
+        {
+            threads.push(root);
+        }
+        for thread in threads {
+            for (index, id) in request
+                .workflow_history_ids(thread, &block.block_id)
+                .into_iter()
+                .enumerate()
+            {
+                let mut row = block.clone();
+                row.thread_id = thread.into();
+                if thread != request.thread_id {
+                    row.turn_id = None;
+                }
+                row.block_id = id;
+                row.source_kind = Some("workflow_message".into());
+                if index == 1 {
+                    let at = request.resolved_at.unwrap_or(request.updated_at);
+                    row.started_at = Some(at);
+                    row.created_at = at;
+                    row.source_kind = Some("workflow_answer".into());
+                    row.sort_key = format!(
+                        "{:020}:{}:151:answer:{}",
+                        at.timestamp_millis().max(0),
+                        turn_id,
+                        request.request_id
+                    )
+                    .max(format!("{}:answer", block.sort_key));
+                }
+                timeline_repository::upsert_thread_timeline_block(db, row).await?;
+            }
+        }
+    } else {
+        timeline_repository::upsert_thread_timeline_block(db, block).await?;
+    }
 
     refresh_turn_work_summary(db, &thread_model, &turn_model, 0, request.updated_at).await
 }
@@ -279,7 +323,7 @@ fn approval_block_sort_key(
 ) -> String {
     format!(
         "{:020}:{}:150:approval:{}",
-        request.created_at.timestamp_millis().max(0),
+        request.workflow_message_time_ms().max(0),
         turn_model.id,
         request.request_id
     )

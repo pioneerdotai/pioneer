@@ -645,6 +645,14 @@ impl Fork {
                 return Err(Issue::new("invalid_resume_data","overrides.resumeData","Only input steps accept data answers. Approvals require a fresh human decision.").into());
             };
             ensure!(
+                !question.message(),
+                Issue::new(
+                    "invalid_resume_data",
+                    "overrides.resumeData",
+                    "A timeline message requires a fresh human reply."
+                )
+            );
+            ensure!(
                 !question.expired(),
                 Issue::new(
                     "suspension_expired",

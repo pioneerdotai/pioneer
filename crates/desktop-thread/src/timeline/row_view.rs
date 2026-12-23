@@ -1,5 +1,10 @@
 //! Retained row rendering. Screen handles are used only to dispatch user actions.
-use super::{layout_store::RowMeasurementKey, row_registry::TimelineRowSlotView, *};
+use super::{
+    layout_store::RowMeasurementKey,
+    model::{TimelineRow, TimelineRowKind},
+    row_registry::TimelineRowSlotView,
+    *,
+};
 use crate::screen::TimelineView;
 use gpui_kit::{prelude::*, *};
 use pioneer_client::timeline::types::TurnAuthorSnapshot;
@@ -851,6 +856,19 @@ impl RowActivityInput {
                         TurnItem::WebSearch { .. } => Some(Source::WebSearch),
                         TurnItem::WebFetch { .. } => Some(Source::WebFetch),
                         TurnItem::Download { .. } => Some(Source::Download),
+                        TurnItem::SystemEvent {
+                            code: Some(code),
+                            details: Some(details),
+                            ..
+                        } if code == "workflow_run" && details["status"] == "running" => {
+                            activity.dino = true;
+                            // The run timestamp is stable across progress updates and reloads.
+                            activity.started_at = details["createdAt"]
+                                .as_i64()
+                                .filter(|time| *time > 0)
+                                .or(item.started_at_unix_ms);
+                            None
+                        }
                         TurnItem::Task { item: task } => {
                             activity.dino = true;
                             activity.started_at = task
@@ -1540,7 +1558,10 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| {
             timeline.update(cx, |view, cx| {
-                super::super::controller::DesktopTimelineController::viewport(view, window, cx);
+                let bounds = view.thread_timeline_view_state.viewport;
+                super::super::controller::DesktopTimelineController::viewport(
+                    view, bounds, window, cx,
+                );
                 cx.notify();
             });
             window.draw(cx).clear(cx);
@@ -2485,8 +2506,7 @@ mod tests {
                 assert_eq!(
                     prepared.list_width,
                     view.thread_timeline_view_state
-                        .scroll_handle
-                        .bounds()
+                        .viewport
                         .size
                         .width
                         .max(px(280.))

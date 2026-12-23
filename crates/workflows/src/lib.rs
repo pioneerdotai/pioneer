@@ -26,6 +26,7 @@ mod issue;
 mod script;
 pub use issue::Issue;
 pub use service::WorkflowService;
+pub use service::workflow_snapshot;
 mod service;
 pub mod task;
 mod tools;
@@ -305,6 +306,13 @@ struct Run {
     waits: Vec<suspension::Suspension>,
     #[serde(default)]
     closed_forms: BTreeSet<String>,
+    // Outbox until the pending request and both timeline rows are committed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    message_answers: BTreeMap<String, Value>,
+    // Set before the first task starts. A live delta can be the source of a
+    // future report, even before that report has a suspension ID.
+    #[serde(default)]
+    message_workflow: bool,
     #[serde(default)]
     authority: Value,
     #[serde(default)]
@@ -462,9 +470,11 @@ impl Run {
         }
         if !actions.contains(&"resume")
             && self.can_answer()
-            && self
-                .all_runs()
-                .any(|r| r.waits.iter().any(|w| w.pending() && !w.approval()))
+            && self.all_runs().any(|r| {
+                r.waits
+                    .iter()
+                    .any(|w| w.pending() && !w.approval() && !w.message())
+            })
         {
             actions.push("resume");
         }
@@ -645,7 +655,7 @@ impl Run {
             event,
         ))
     }
-    fn bind(&mut self, id: &str, binding: Binding) {
+    fn clear_dispatch(&mut self) {
         self.dispatching = false;
         self.sending = None;
         if let Some(status) = self.reconcile_to.take() {
@@ -657,6 +667,10 @@ impl Run {
             }
             self.error = None;
         }
+    }
+
+    fn bind(&mut self, id: &str, binding: Binding) {
+        self.clear_dispatch();
         self.transition_at(id, Status::Running, None);
         self.bindings.insert(id.to_owned(), binding);
         if let Some((_, code)) = self.first_failure() {
@@ -782,6 +796,7 @@ impl Plan {
             if needed.contains(&key) && run.authority.is_null() {
                 run.authority = template.authority.clone();
             }
+            run.message_workflow |= template.message_workflow;
             run.batch.templates.insert(key, template);
         }
         Ok(run)
@@ -894,6 +909,10 @@ impl Plan {
             fork,
             waits: vec![],
             closed_forms: Default::default(),
+            message_answers: Default::default(),
+            message_workflow: self
+                .executables()
+                .any(|s| matches!(&s.op,Op::Input(p) if p.message())),
             authority,
             programs: Default::default(),
             decisions: Default::default(),

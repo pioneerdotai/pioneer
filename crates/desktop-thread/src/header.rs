@@ -1,12 +1,12 @@
 use crate::{
     assets::PioneerIconName,
-    buttons::small_outline_button,
+    buttons::header_button,
     ports::{ThreadFileOpenerChoice, ThreadFileOpenerPresentation, ThreadPresentationOperation},
 };
 use gpui_kit::{
     component::{
         button::*,
-        menu::{DropdownMenu, PopupMenuItem},
+        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
         theme::ActiveTheme,
         *,
     },
@@ -60,8 +60,8 @@ impl ThreadHeader {
         let choices = self.file_openers.choices().to_vec();
         let operation = self.operation.clone();
         let action_region = self.action_region.clone();
-        small_outline_button("thread-file-opener-trigger")
-            .compact()
+        header_button("thread-file-opener-trigger")
+            .px_3()
             .child(
                 h_flex()
                     .w_full()
@@ -78,15 +78,14 @@ impl ThreadHeader {
                 let workspace_operation = operation.clone();
                 let workspace_label: SharedString =
                     t!("thread.file_opener.use_workspace").to_string().into();
-                let mut menu = menu
-                    .min_w(px(220.))
-                    .scrollable(true)
+                let mut menu = header_picker_menu(menu)
                     .item(
-                        PopupMenuItem::element(move |_, cx| {
-                            file_opener_menu_row(
-                                &workspace,
+                        PopupMenuItem::element(move |window, cx| {
+                            header_picker_row(
+                                Some(file_opener_icon(&workspace)),
                                 workspace_label.clone(),
                                 workspace_selected,
+                                window,
                                 cx,
                             )
                         })
@@ -111,11 +110,12 @@ impl ThreadHeader {
                     let opener = choice.id().to_owned();
                     let operation = operation.clone();
                     menu = menu.item(
-                        PopupMenuItem::element(move |_, cx| {
-                            file_opener_menu_row(
-                                &choice,
+                        PopupMenuItem::element(move |window, cx| {
+                            header_picker_row(
+                                Some(file_opener_icon(&choice)),
                                 choice.label().to_owned().into(),
                                 selected,
+                                window,
                                 cx,
                             )
                         })
@@ -164,10 +164,9 @@ impl ThreadHeader {
             || !matches!(self.pending, ThreadScopePendingAction::Idle);
         let operation = self.operation.clone();
         let action_region = self.action_region.clone();
-        Button::new("thread-title-menu")
-            .small()
-            .ghost()
-            .compact()
+        header_button("thread-title-menu")
+            .w_7()
+            .p_0()
             .child(Icon::new(IconName::Ellipsis).size_4().opacity(0.65))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let mut menu = menu.min_w(px(180.));
@@ -254,8 +253,8 @@ impl RenderOnce for ThreadHeader {
                     row.child(div().text_xs().child(t!("thread.call.missed").to_string()))
                 })
                 .child(
-                    small_outline_button("thread-start-call")
-                        .compact()
+                    header_button("thread-start-call")
+                        .px_3()
                         .label(label)
                         .on_click(move |_, window, cx| {
                             action_region.dispatch_action(
@@ -343,29 +342,37 @@ fn file_opener_icon(opener: &ThreadFileOpenerChoice) -> AnyElement {
         Icon::new(IconName::Folder).size_3p5().into_any_element()
     }
 }
-fn file_opener_menu_row(
-    opener: &ThreadFileOpenerChoice,
+
+pub(crate) fn header_picker_menu(menu: PopupMenu) -> PopupMenu {
+    menu.min_w(px(220.)).scrollable(true)
+}
+
+pub(crate) fn header_picker_row(
+    icon: Option<AnyElement>,
     label: SharedString,
     selected: bool,
+    window: &Window,
     cx: &App,
 ) -> AnyElement {
-    let hover_background = cx.theme().accent;
-    let selected_background = cx.theme().popover.blend(hover_background.opacity(0.88));
     h_flex()
         .flex_1()
-        .h(px(26.))
+        .h(rems(1.625))
         .mx_neg_2()
         .px_2()
-        .rounded(cx.theme().radius.min(px(8.)))
         .items_center()
         .gap_2()
         .text_sm()
         .when(selected, |row| {
-            row.bg(selected_background)
+            // Match PopupMenu's hover surface inside its p_1 inset.
+            let inset = rems(0.25).to_pixels(window.rem_size());
+            let radius = (cx.theme().radius - inset).max(px(0.));
+            let accent = cx.theme().accent;
+            row.rounded(radius)
+                .bg(cx.theme().popover.blend(accent.opacity(0.88)))
                 .text_color(cx.theme().accent_foreground)
-                .hover(move |row| row.bg(hover_background))
+                .hover(move |row| row.bg(accent))
         })
-        .child(file_opener_icon(opener))
+        .children(icon)
         .child(label)
         .into_any_element()
 }

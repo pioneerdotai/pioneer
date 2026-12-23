@@ -257,7 +257,7 @@ impl Repository<'_> {
                 }
                 Entity::delete_many()
                     .filter(scope.filter())
-                    .filter(Column::Kind.eq("event"))
+                    .filter(Column::Kind.is_in(["event", "message_version"]))
                     .filter(Column::WorkflowId.eq(&row.id))
                     .exec(tx)
                     .await?;
@@ -293,7 +293,10 @@ impl Repository<'_> {
             // update itself is the version check. Immutable rows are insert-only.
             let applied = if let Some(version) = expected {
                 ensure!(
-                    matches!(row.kind.as_str(), "workflow" | "run" | "trigger"),
+                    matches!(
+                        row.kind.as_str(),
+                        "workflow" | "run" | "trigger" | "message_anchor"
+                    ),
                     "immutable workflow record"
                 );
                 ensure!(

@@ -8,6 +8,7 @@ mod system_event;
 mod user_message;
 mod web_fetch;
 mod web_search;
+mod workflow;
 
 use super::TimelineRowTopSpacing;
 use super::layout::TIMELINE_CONTENT_HORIZONTAL_PADDING;
@@ -244,6 +245,14 @@ impl RowPresentation {
                 expanded,
                 cx,
             ),
+            TurnItem::SystemEvent {
+                code: Some(code),
+                details: Some(details),
+                ..
+            } if matches!(code.as_str(), "workflow_run" | "workflow_created") => {
+                let card = self.render_workflow_card(entry, details, cx);
+                self.render_item_row(top_spacing, is_last_row, content_width, card)
+            }
             TurnItem::SystemEvent { .. } => self.render_item_system_event(
                 entry,
                 item_view,

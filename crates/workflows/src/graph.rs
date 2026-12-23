@@ -94,6 +94,11 @@ fn compile_launch(raw: &Value, path: &str, id: &str) -> Result<Box<AgentToolLaun
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum Node {
+    #[serde(rename = "readMessage")]
+    ReadMessage {
+        #[serde(rename = "messageKey")]
+        key: String,
+    },
     Bail {
         predicate: Value,
         output: Option<Source>,
@@ -171,6 +176,18 @@ enum Node {
         #[serde(rename = "suspendSchema")]
         suspend_schema: Option<Schema>,
         question: String,
+        #[serde(rename = "messagePath")]
+        message_path: Option<String>,
+        #[serde(rename = "updatePolicy")]
+        update_policy: Option<crate::suspension::messages::Policy>,
+        #[serde(rename = "messageKey")]
+        message_key: Option<String>,
+        #[serde(rename = "notifyOnUpdate")]
+        notify_on_update: Option<bool>,
+        #[serde(rename = "notifyPath")]
+        notify_path: Option<String>,
+        #[serde(default)]
+        actions: Vec<crate::suspension::MessageAction>,
         #[serde(default)]
         control: Option<String>,
         #[serde(rename = "resumeSchema")]
@@ -345,6 +362,7 @@ impl Timer {
 }
 #[derive(Debug)]
 pub enum Op {
+    ReadMessage(String),
     Bail(Value, Option<Mapping>),
     Tripwire(Value, Value),
     Classifier(Value),
@@ -398,8 +416,8 @@ pub struct Plan {
     pub pins: crate::bundle::Pins,
     // Flat registry of immutable dependencies, populated only on the root.
     pub children: BTreeMap<String, Plan>,
-    outputs: BTreeMap<String, Value>,
-    connections: Vec<Value>,
+    pub(crate) outputs: BTreeMap<String, Value>,
+    pub(crate) connections: Vec<Value>,
 }
 fn source(id: Option<&str>, path: &Value, via: &str) -> Value {
     json!({"kind":if id.is_some(){"step"}else{"input"},"stepId":id,"path":path,"via":via})
@@ -693,6 +711,7 @@ impl Compiler {
             matches!(
                 ty,
                 "input"
+                    | "readMessage"
                     | "bail"
                     | "tripwire"
                     | "sleep"
@@ -1015,6 +1034,14 @@ impl Compiler {
                 self.connections.push(json!({"target":{"stepId":id,"path":""},"kind":"classifier","sources":[source(previous,&json!(""),"inputData")]}));
                 (Op::Classifier(config), output)
             }
+            Node::ReadMessage { key } => (
+                Op::ReadMessage(key),
+                json!({
+                    "type":"object","required":["open","suspensionId","version","markdown"],
+                    "properties":{"open":{"type":"boolean"},"suspensionId":{"type":"string"},
+                        "version":{"type":"integer"},"markdown":{"type":"string"}}
+                }),
+            ),
             Node::State {
                 action, path: key, ..
             } => {
@@ -1205,10 +1232,23 @@ impl Compiler {
                 suspend_data,
                 suspend_schema,
                 question,
+                message_path,
+                update_policy,
+                message_key,
+                notify_on_update,
+                notify_path,
+                actions,
                 control,
                 schema,
                 expires,
             } => {
+                let message = control.as_deref() == Some("message");
+                ensure!(if message {
+                    schema.is_none() && crate::suspension::valid_message(&actions, message_path.as_deref())
+                } else {
+                    actions.is_empty() && message_path.is_none()
+                }, Issue::new("invalid-control",format!("{path}.control"),
+                    "Use control=message with unique action IDs and an optional JSON pointer messagePath. Its response schema is fixed.").step(&id));
                 let mut prompt = crate::suspension::Prompt::new(
                     question,
                     raw["description"].as_str(),
@@ -1241,6 +1281,28 @@ impl Compiler {
                         .step(&id)
                     );
                 }
+                // Both pointers address the incoming value, including the empty
+                // pointer (the entire value). A static description has no source.
+                for (field, pointer) in
+                    [("messagePath", &message_path), ("notifyPath", &notify_path)]
+                {
+                    if let Some(pointer) = pointer {
+                        self.connections.push(json!({
+                            "target":{"stepId":id,"path":field},"kind":"inputData",
+                            "sources":[source(previous, &json!(pointer), "inputData")]
+                        }));
+                    }
+                }
+                prompt.configure_updates(
+                    update_policy,
+                    message_key,
+                    notify_on_update,
+                    notify_path,
+                    &path,
+                    &id,
+                )?;
+                prompt.actions = actions;
+                prompt.message_path = message_path;
                 prompt.suspend_data = suspend_data;
                 prompt.resume_label = label;
                 let shape = prompt.schema.0.clone();
@@ -1500,6 +1562,47 @@ impl Plan {
             steps.push(step);
         }
         Issue::check(errors)?;
+        let mut keys = BTreeSet::new();
+        for step in &steps {
+            if let Op::Input(prompt) = &step.op
+                && let Some(key) = prompt.message_key()
+            {
+                ensure!(
+                    keys.insert(key),
+                    Issue::new(
+                        "duplicate-message-key",
+                        &step.path,
+                        "Use a different messageKey for each review step."
+                    )
+                    .step(&step.id)
+                );
+                ensure!(doc.output_schema.check(&crate::suspension::messages::update_result()).is_ok(),
+                    Issue::new("invalid-message-output", "outputSchema",
+                        "Allow the early result with kind=message_updated for runs that refresh an open message.").step(&step.id));
+            }
+        }
+        let mut reads = BTreeSet::new();
+        for step in &steps {
+            match &step.op {
+                Op::ReadMessage(key) => {
+                    ensure!(
+                        keys.contains(key.as_str()) && reads.insert(key.as_str()),
+                        Issue::new(
+                            "invalid-message-read",
+                            &step.path,
+                            "Read a key once, before the matching editable message step."
+                        )
+                        .step(&step.id)
+                    );
+                }
+                Op::Input(prompt) => {
+                    if let Some(key) = prompt.message_key() {
+                        keys.remove(key);
+                    }
+                }
+                _ => {}
+            }
+        }
         compatible(&doc.output_schema.0, &shape, "outputSchema", None)?;
         let last = steps.last().map(|s| s.id.as_str());
         let mut keys = doc.output_schema.0["properties"]
@@ -1534,6 +1637,7 @@ impl Plan {
         self.steps.iter().flat_map(|step| match &step.op {
             Op::Parallel(children) => children.as_slice(),
             Op::Classifier(_)
+            | Op::ReadMessage(_)
             | Op::State { .. }
             | Op::Bail(..)
             | Op::Tripwire(..)
@@ -1642,6 +1746,7 @@ impl Plan {
             .executables()
             .filter_map(|s| match &s.op {
                 Op::Classifier(c)=>Some(json!({"stepId":s.id,"effect":"decision","classifierId":c["classifierId"],"revision":c["revision"],"model":c["model"]})),
+                Op::ReadMessage(key)=>Some(json!({"stepId":s.id,"effect":"readMessage","messageKey":key})),
                 Op::State{action,path}=>Some(json!({"stepId":s.id,"effect":"state","action":action,"path":path})),
                 Op::Workflow(pin)=>Some(json!({"stepId":s.id,"workflowId":pin.workflow_id,"revision":pin.revision,"effect":"workflow"})),
                 Op::Input(p)=>Some(json!({"stepId":s.id,"effect":"input","resumeSchema":p.schema,"resumeLabel":p.resume_label})),
@@ -1826,6 +1931,7 @@ impl Plan {
                 Op::Map(map) if map.contextual() => return Ok(()),
                 Op::Map(map) => outputs.push(evaluate(step, map, input, &outputs, None)?),
                 Op::Classifier(_)
+                | Op::ReadMessage(_)
                 | Op::State { .. }
                 | Op::Bail(..)
                 | Op::Tripwire(..)
@@ -2013,6 +2119,7 @@ impl Step {
             Op::Input(_) => "input",
             Op::Map(_) => "mapping",
             Op::Classifier(_) => "classifier",
+            Op::ReadMessage(_) => "readMessage",
             Op::State { .. } => "state",
             Op::Agent { .. } => "agent",
             Op::Tool(_) => "tool",

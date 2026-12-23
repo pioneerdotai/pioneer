@@ -39,6 +39,14 @@ const COMPOSER_REPLY_PREVIEW_MAX_CHARS: usize = 160;
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ComposerReplyTarget {
+    // Workflow replies address a pending request, never a turn. An explicit
+    // quote instead carries the selected text into a normal agent turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_message_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_quote: Option<String>,
     pub turn_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_display_name: Option<String>,
@@ -176,6 +184,16 @@ impl Default for ComposerModePolicy {
 }
 
 impl ComposerDomainState {
+    pub fn workflow_answer(&self) -> Option<&str> {
+        self.reply_target.as_ref()?.workflow_request_id.as_deref()
+    }
+
+    pub fn has_workflow_target(&self) -> bool {
+        self.reply_target.as_ref().is_some_and(|target| {
+            target.workflow_request_id.is_some() || target.workflow_quote.is_some()
+        })
+    }
+
     pub fn has_unsupported_attachments(&self) -> bool {
         (self.selected_mode == ThreadMode::Speech && !self.attachments.is_empty())
             || self.selected_mode.is_media()
@@ -185,7 +203,17 @@ impl ComposerDomainState {
     }
 
     pub fn mode_policy(&self) -> ComposerModePolicy {
-        ComposerModePolicy::for_mode(self.selected_mode)
+        let mut policy = ComposerModePolicy::for_mode(if self.workflow_answer().is_some() {
+            ThreadMode::Message
+        } else {
+            self.selected_mode
+        });
+        // Answers resume the waiting workflow and quotes start a new agent turn.
+        // Neither can be sent as an instruction to an already running turn.
+        if self.has_workflow_target() {
+            policy.allows_steering = false;
+        }
+        policy
     }
 
     pub fn model_selection_state(&self) -> ComposerModelSelectionState {
@@ -455,7 +483,16 @@ pub fn reduce_composer_domain_state(
         }
         ComposerDomainAction::SetReplyTarget { target } => {
             let target = normalize_reply_target(target);
-            if target.is_some() && next.selected_mode != ThreadMode::Message {
+            if target
+                .as_ref()
+                .is_some_and(|t| t.workflow_request_id.is_some())
+            {
+                // Keep model preferences intact when leaving this destination.
+                next.selected_mentions.clear();
+            } else if target.as_ref().is_some_and(|t| t.workflow_quote.is_some()) {
+                next.selected_mode = ThreadMode::Agent;
+                next.mode_manually_selected = true;
+            } else if target.is_some() && next.selected_mode != ThreadMode::Message {
                 next.selected_mode = ThreadMode::Message;
                 next.mode_manually_selected = true;
                 clear_execution_only_state(&mut next);
@@ -734,6 +771,9 @@ pub fn composer_reply_target_from_visible_message(
         .then(|| bounded_text(visible_text, COMPOSER_REPLY_PREVIEW_MAX_CHARS))
         .flatten();
     Some(ComposerReplyTarget {
+        workflow_request_id: None,
+        workflow_message_version: None,
+        workflow_quote: None,
         turn_id,
         author_display_name,
         preview,
@@ -767,6 +807,9 @@ fn mention_selection_from_candidate(
 
 fn normalize_reply_target(target: ComposerReplyTarget) -> Option<ComposerReplyTarget> {
     Some(ComposerReplyTarget {
+        workflow_request_id: target.workflow_request_id,
+        workflow_message_version: target.workflow_message_version,
+        workflow_quote: target.workflow_quote,
         turn_id: non_empty_text(target.turn_id.as_str())?,
         author_display_name: target
             .author_display_name
@@ -1320,6 +1363,9 @@ mod tests {
             selected_mode: ThreadMode::Chat,
             mode_manually_selected: true,
             reply_target: Some(ComposerReplyTarget {
+                workflow_request_id: None,
+                workflow_message_version: None,
+                workflow_quote: None,
                 turn_id: "turn-parent".to_owned(),
                 author_display_name: Some("Alice".to_owned()),
                 preview: Some("Earlier".to_owned()),
@@ -1346,6 +1392,96 @@ mod tests {
         assert!(transition.state.reply_target.is_none());
         assert!(transition.state.selected_mentions.is_empty());
         assert_eq!(initial.selected_mode, ThreadMode::Chat);
+    }
+
+    #[test]
+    fn workflow_answer_keeps_the_destination_and_quote_is_explicit() {
+        let state = ComposerDomainState {
+            attachments: vec![ComposerAttachment {
+                path: "/tmp/trace.txt".into(),
+                file_name: "trace.txt".into(),
+                kind: super::super::attachments::ComposerAttachmentKind::File,
+                upload_state: super::super::attachments::ComposerAttachmentUploadState::Local,
+            }],
+            selected_mode: ThreadMode::Agent,
+            selected_model: Some("model".into()),
+            ..Default::default()
+        };
+        let target = ComposerReplyTarget {
+            turn_id: "request".into(),
+            workflow_request_id: Some("request".into()),
+            workflow_message_version: Some(3),
+            workflow_quote: None,
+            author_display_name: Some("Review".into()),
+            preview: Some("Question".into()),
+        };
+        let reply = reduce_composer_domain_state(
+            &state,
+            ComposerDomainAction::SetReplyTarget {
+                target: target.clone(),
+            },
+        )
+        .state;
+        assert!(!reply.mode_policy().uses_model);
+        assert!(!reply.mode_policy().allows_steering);
+        let restored: ComposerDomainState =
+            serde_json::from_value(serde_json::to_value(&reply).unwrap()).unwrap();
+        assert_eq!(restored.workflow_answer(), Some("request"));
+        assert_eq!(
+            restored
+                .reply_target
+                .as_ref()
+                .unwrap()
+                .workflow_message_version,
+            Some(3)
+        );
+        let failed =
+            reduce_composer_domain_state(&restored, ComposerDomainAction::SendFailed).state;
+        assert_eq!(failed, restored);
+        let refreshed = reduce_composer_domain_state(
+            &failed,
+            ComposerDomainAction::SetReplyTarget {
+                target: ComposerReplyTarget {
+                    workflow_message_version: Some(4),
+                    ..target.clone()
+                },
+            },
+        )
+        .state;
+        assert_eq!(refreshed.attachments, state.attachments);
+        assert_eq!(
+            refreshed
+                .reply_target
+                .as_ref()
+                .unwrap()
+                .workflow_message_version,
+            Some(4)
+        );
+        let cleared =
+            reduce_composer_domain_state(&restored, ComposerDomainAction::ClearReplyTarget).state;
+        assert_eq!(cleared.selected_model, state.selected_model);
+        assert!(cleared.mode_policy().uses_model);
+        assert!(cleared.mode_policy().allows_steering);
+        let quoted = reduce_composer_domain_state(
+            &restored,
+            ComposerDomainAction::SetReplyTarget {
+                target: ComposerReplyTarget {
+                    workflow_request_id: None,
+                    workflow_message_version: None,
+                    workflow_quote: Some("Full report".into()),
+                    ..target
+                },
+            },
+        )
+        .state;
+        assert!(quoted.workflow_answer().is_none());
+        assert_eq!(quoted.selected_mode, ThreadMode::Agent);
+        assert!(quoted.mode_policy().uses_model);
+        assert!(!quoted.mode_policy().allows_steering);
+        assert_eq!(
+            quoted.reply_target.unwrap().workflow_quote.as_deref(),
+            Some("Full report")
+        );
     }
 
     #[test]

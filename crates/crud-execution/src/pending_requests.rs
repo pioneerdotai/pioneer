@@ -88,6 +88,61 @@ pub struct CliRuntimePendingRequestRecord {
     pub resolved_at: Option<DateTimeWithTimeZone>,
 }
 
+impl CliRuntimePendingRequestRecord {
+    pub fn is_workflow_message(&self) -> bool {
+        self.runtime_id == pioneer_protocol::constants::runtime_ids::WORKFLOW
+            && self.request_kind == "workflow_message"
+    }
+
+    /// The report's last content change. The record's updated_at also
+    /// advances on delivery, response and cancellation.
+    pub fn workflow_message_time_ms(&self) -> i64 {
+        let created = self.created_at.timestamp_millis();
+        if !self.is_workflow_message() {
+            return created;
+        }
+        // Skip the report body and the pre-parsed Markdown tree.
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            payload: Report,
+        }
+        #[derive(serde::Deserialize)]
+        struct Report {
+            questions: [Clock; 1],
+        }
+        #[derive(serde::Deserialize)]
+        struct Clock {
+            #[serde(rename = "updatedAtMs")]
+            updated_at: Option<i64>,
+        }
+        let updated = serde_json::from_str::<Envelope>(&self.payload_json)
+            .ok()
+            .and_then(|v| v.payload.questions[0].updated_at)
+            .unwrap_or(created);
+        std::cmp::max(created, updated)
+    }
+
+    // The source thread replaces its live request. A collaboration root
+    // replaces the temporary descendant proxy with its own paginated history.
+    pub fn workflow_history_ids(&self, thread: &str, live_id: &str) -> Vec<String> {
+        if !self.is_workflow_message() || !self.status.is_terminal() {
+            return vec![];
+        }
+        let id = if thread == self.thread_id {
+            live_id.to_owned()
+        } else if Some(thread) == self.native_thread_id.as_deref() {
+            format!("{live_id}:root")
+        } else {
+            return vec![];
+        };
+        if self.status == CliRuntimePendingRequestStatus::Answered {
+            vec![id.clone(), format!("{id}:answer")]
+        } else {
+            vec![id]
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliRuntimeRequestAuthorizationBinding {
     pub initiating_principal_id: String,
@@ -180,10 +235,19 @@ pub async fn create_pending_request<C: ConnectionTrait>(
     db: &C,
     request: NewCliRuntimePendingRequest,
 ) -> Result<CliRuntimePendingRequestRecord> {
-    if let Some(existing) = find_pending_request(db, &request.request_id).await?
-        && existing.status != CliRuntimePendingRequestStatus::Pending
-    {
-        return Ok(existing);
+    if let Some(existing) = find_pending_request(db, &request.request_id).await? {
+        if existing.status != CliRuntimePendingRequestStatus::Pending {
+            return Ok(existing);
+        }
+        // Authorized writes hold the turn's transaction lock. A delayed
+        // projection must not replace a newer review with stale buttons.
+        if existing.is_workflow_message() && request.request_kind == "workflow_message" {
+            let old: serde_json::Value = serde_json::from_str(&existing.payload_json)?;
+            let new: serde_json::Value = serde_json::from_str(&request.payload_json)?;
+            if old["payload"]["sequence"].as_i64() > new["payload"]["sequence"].as_i64() {
+                return Ok(existing);
+            }
+        }
     }
 
     use cli_runtime_pending_request::Column;

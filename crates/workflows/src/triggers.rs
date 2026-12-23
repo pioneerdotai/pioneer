@@ -4,6 +4,7 @@
 use super::*;
 use anyhow::{Context, bail, ensure};
 use pioneer_crud::{CrudStore, WORKFLOW_PAGE};
+use pioneer_protocol::{WorkflowOverlapPolicy as OverlapPolicy, WorkflowSchedule, WorkflowTimer};
 use pioneer_triggers::{CatchUpPolicy, Schedule, Scheduler, TriggerSpec};
 use service::{load, string};
 use std::sync::Mutex;
@@ -119,6 +120,12 @@ impl Spec {
             Self::External { .. } => None,
         }
     }
+    fn recurring(&self) -> bool {
+        matches!(
+            self.timer(),
+            Some(TriggerSpec::Interval { .. } | TriggerSpec::Cron { .. })
+        )
+    }
     fn timer_context(&self) -> Option<Value> {
         // Event subscriptions can have their own independent calendar.
         match self.timer()? {
@@ -196,9 +203,24 @@ enum State {
     Finished,
     Deleted,
 }
+
+#[derive(Deserialize)]
+struct CalendarRun {
+    status: Status,
+    trigger: Option<Value>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Trigger {
     spec: Spec,
+    #[serde(default)]
+    overlap_policy: OverlapPolicy,
+    // At most one under a guarded policy. Switching from allow may inherit
+    // several unfinished runs. Manual starts never replace their IDs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    calendar_runs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    queued_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     metadata: Option<serde_json::Map<String, Value>>,
     state: State,
@@ -210,6 +232,40 @@ struct Trigger {
     key: Option<String>,
     last: Option<Value>,
     count: u64,
+}
+
+// Only needed on an explicit transition from allow. The latest occurrence
+// alone is insufficient: an older run may still be waiting for an answer.
+// A concurrent admission changes the trigger version, fencing the edit.
+async fn unfinished_calendar_runs(
+    store: &CrudStore,
+    scope: &Scope,
+    wf: &str,
+    schedule: &str,
+) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let page = store
+            .workflow_history(scope, "run", Some(wf), &cursor)
+            .await?;
+        let more = page.len() == WORKFLOW_PAGE as usize;
+        for row in page {
+            let run: CalendarRun = serde_json::from_str(&row.body)?;
+            cursor = row.id;
+            if !run.status.terminal()
+                && run.trigger.is_some_and(|origin| {
+                    origin["kind"] == "schedule" && origin["scheduleId"] == schedule
+                })
+            {
+                ids.push(cursor.clone());
+            }
+        }
+        if !more {
+            return Ok(ids);
+        }
+        tokio::task::yield_now().await;
+    }
 }
 
 fn now() -> i64 {
@@ -226,12 +282,22 @@ impl Trigger {
             .is_some_and(|(next, end)| next > end)
         {
             self.next = None;
+        }
+        // endAt bounds scheduled times. An eligible slot may still be
+        // waiting for its predecessor after the last calendar deadline.
+        if self.state == State::Active
+            && self.next.is_none()
+            && self.queued_at.is_none()
+            && !self.spec.events()
+            && !self.spec.webhook()
+        {
             self.state = State::Finished;
         }
     }
     fn view(&self, row: &Record) -> Value {
         json!({"scheduleId":row.id,"workflowId":row.workflow_id,"revision":self.template.revision,
             "generation":self.generation,"state":self.state,"trigger":self.spec,"metadata":self.metadata,
+            "overlapPolicy":self.overlap_policy,"queuedAt":self.queued_at,
             "nextFireAt":self.next,"lastOccurrence":self.last,"runCount":self.count})
     }
     fn row(&self, scope: &Scope, id: &str, wf: &str, version: i64) -> Result<Record> {
@@ -343,6 +409,75 @@ async fn binding_page(
         }
     }
 }
+/// Project the calendar only. Never return the trigger view or the run template.
+pub(super) async fn viewer_schedules(
+    store: &CrudStore,
+    scope: &Scope,
+    workflow: &str,
+    revision: i64,
+) -> Result<Vec<WorkflowSchedule>> {
+    let mut schedules = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let (page, next) = binding_page(store, scope, Some(workflow), &cursor).await?;
+        for (_, binding) in page {
+            if binding.template.revision != revision {
+                continue;
+            }
+            let overlap = binding.overlap_policy;
+            let timer = match binding.spec.timer() {
+                Some(TriggerSpec::ScheduledAt {
+                    scheduled_at,
+                    timezone,
+                    ..
+                }) => WorkflowTimer::ScheduledAt {
+                    at: scheduled_at,
+                    timezone,
+                },
+                Some(TriggerSpec::Interval {
+                    interval_seconds, ..
+                }) => WorkflowTimer::Interval {
+                    seconds: interval_seconds,
+                    overlap,
+                },
+                Some(TriggerSpec::Cron {
+                    cron_expr,
+                    timezone,
+                    ..
+                }) => WorkflowTimer::Cron {
+                    expression: cron_expr,
+                    timezone,
+                    overlap,
+                },
+                _ => continue,
+            };
+            let state = match binding.state {
+                State::Active => "active",
+                State::Paused => "paused",
+                State::Finished => "finished",
+                State::Deleted => continue,
+            };
+            let title = binding.metadata.as_ref().and_then(|m| {
+                ["title", "name"].into_iter().find_map(|k| {
+                    m.get(k)?
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+            });
+            schedules.push(WorkflowSchedule {
+                title,
+                state: state.into(),
+                timer,
+            });
+        }
+        let Some(next) = next else { break };
+        cursor = next;
+    }
+    Ok(schedules)
+}
+
 impl WorkflowService {
     // URLs are issued only for explicit management/detail, never stored in
     // receipts, cards, graph revisions or the schedule collection.
@@ -527,6 +662,18 @@ impl WorkflowService {
                     prior.as_ref().context("invalid_trigger")?.spec.clone()
                 };
                 spec.validate()?;
+                let overlap_policy = match args.get("overlapPolicy") {
+                    Some(value) => {
+                        ensure!(spec.recurring(), "invalid_trigger");
+                        serde_json::from_value(value.clone())
+                            .map_err(|_| anyhow::anyhow!("invalid_trigger"))?
+                    }
+                    None if spec.recurring() => prior
+                        .as_ref()
+                        .filter(|old| old.spec.recurring())
+                        .map_or(OverlapPolicy::Skip, |old| old.overlap_policy),
+                    None => OverlapPolicy::Allow,
+                };
                 let input = args
                     .get("inputData")
                     .cloned()
@@ -569,6 +716,9 @@ impl WorkflowService {
                 };
                 let mut t = Trigger {
                     spec,
+                    overlap_policy,
+                    calendar_runs: Vec::new(),
+                    queued_at: None,
                     metadata: args["metadata"]
                         .as_object()
                         .cloned()
@@ -585,10 +735,31 @@ impl WorkflowService {
                 };
                 t.reset(self, scope).await?;
                 if let Some(old) = prior.as_ref() {
+                    if overlap_policy != OverlapPolicy::Allow {
+                        t.calendar_runs =
+                            if old.overlap_policy == OverlapPolicy::Allow && old.count > 0 {
+                                unfinished_calendar_runs(&self.store, scope, wf, &id).await?
+                            } else {
+                                old.calendar_runs.clone()
+                            };
+                    }
+                    // Never replay an old slot against a replacement graph or input.
+                    if overlap_policy == OverlapPolicy::QueueLatest
+                        && old.spec.timer() == t.spec.timer()
+                        && old.spec.end_at() == t.spec.end_at()
+                        && old.template.revision == rev
+                        && old.template.input == t.template.input
+                        && old.template.data.request == t.template.data.request
+                        && old.template.data.initial == t.template.data.initial
+                    {
+                        t.queued_at = old.queued_at;
+                    }
                     // Editing only the input or pinned revision must not discard
                     // pending events or move an interval's anchor to edit time.
                     if old.state == State::Active {
-                        if old.spec.timer() == t.spec.timer() {
+                        if old.spec.timer() == t.spec.timer()
+                            && (old.next.is_some() || old.spec.end_at() == t.spec.end_at())
+                        {
                             t.next = old.next;
                         }
                         if std::mem::discriminant(&old.spec) == std::mem::discriminant(&t.spec) {
@@ -628,10 +799,12 @@ impl WorkflowService {
                     }
                     "finish" => {
                         t.state = State::Finished;
+                        t.queued_at = None;
                         t.next = None;
                     }
                     "delete" => {
                         t.state = State::Deleted;
+                        t.queued_at = None;
                         t.key = None;
                         t.next = None;
                     }
@@ -715,6 +888,35 @@ struct Fire {
 }
 
 impl Trigger {
+    // A parked run can have active=false. Only a terminal status releases
+    // the slot. History cleanup may already have removed a terminal run.
+    async fn calendar_busy(&mut self, store: &CrudStore, scope: &Scope) -> Result<bool> {
+        while let Some(id) = self.calendar_runs.last() {
+            if let Some(record) = store.workflow_record(scope, id).await? {
+                let run: CalendarRun = serde_json::from_str(&record.body)?;
+                if !run.status.terminal() {
+                    return Ok(true);
+                }
+            }
+            self.calendar_runs.pop();
+        }
+        Ok(false)
+    }
+
+    fn defer_slot(&mut self, row: &Record, at: i64, writes: &mut Writes) {
+        let mut origin = json!({"kind":"schedule","scheduledAt":at,"scheduleId":row.id,
+            "generation":self.generation,"reason":"overlap","blockingRunId":self.calendar_runs.last()});
+        let outcome = if self.overlap_policy == OverlapPolicy::QueueLatest {
+            if let Some(previous) = self.queued_at.replace(at) {
+                origin["replacesScheduledAt"] = json!(previous);
+            }
+            "queued"
+        } else {
+            "skipped"
+        };
+        self.log(row, origin, outcome, None, writes);
+    }
+
     // Read only committed source events, never reconstruct a missed firing
     // from the latest status. Advance the cursor even over unmatched events.
     async fn collect(
@@ -842,6 +1044,18 @@ impl Trigger {
                 None
             };
             for mut fire in fires {
+                // A recovery batch can contain several slots. The first
+                // successful admission also fences later slots in this CAS.
+                if fire.origin["kind"] == "schedule" && !self.calendar_runs.is_empty() {
+                    self.defer_slot(
+                        row,
+                        fire.origin["scheduledAt"]
+                            .as_i64()
+                            .context("missing slot")?,
+                        &mut writes,
+                    );
+                    continue;
+                }
                 fire.origin["scheduleId"] = json!(row.id);
                 fire.origin["generation"] = json!(self.generation);
                 let mut run = self.template.clone();
@@ -905,6 +1119,10 @@ impl Trigger {
                 }
                 let result = service::add_run(&scope, wf, run, &mut writes)?;
                 let rid = string(&result, "runId")?;
+                if fire.origin["kind"] == "schedule" && self.overlap_policy != OverlapPolicy::Allow
+                {
+                    self.calendar_runs.push(rid.to_owned());
+                }
                 self.count += 1;
                 self.log(row, fire.origin, "published", Some(rid), &mut writes);
                 run_ids.push(rid.to_owned());
@@ -925,6 +1143,7 @@ impl Trigger {
                 None,
             ));
         }
+        self.enforce_end();
         let mut changed = self.row(&scope, &row.id, wf, row.version + 1)?;
         changed.pending_card = visible || row.pending_card;
         writes.push((changed, Some(row.version)));
@@ -942,11 +1161,23 @@ pub(super) async fn advance(
     clocks: &Clocks,
     deadline: &mut Option<u64>,
 ) -> Result<()> {
+    advance_at(store, host, row, clocks, deadline, now()).await
+}
+
+pub(super) async fn advance_at(
+    store: &CrudStore,
+    host: &dyn Host,
+    row: &Record,
+    clocks: &Clocks,
+    deadline: &mut Option<u64>,
+    now: i64,
+) -> Result<()> {
     let mut t: Trigger = serde_json::from_str(&row.body)?;
     if t.state != State::Active || t.spec.webhook() {
         return Ok(());
     }
-    let now = now();
+    let scope = Scope::of(row);
+    let mut slots = vec![];
     let mut fires = vec![];
     let mut writes = vec![];
     let armed = clocks.armed(row, &t, now);
@@ -965,9 +1196,6 @@ pub(super) async fn advance(
                 t.spec.end_at(),
             )?;
             t.next = due.next_fire_at;
-            if due.exhausted && !t.spec.events() {
-                t.state = State::Finished;
-            }
             if due.fire_times.first().copied() != Some(at) {
                 let mut skipped = json!({"kind":"schedule","scheduledAt":at,"scheduleId":row.id,"generation":t.generation});
                 if let Some(next) = due.fire_times.first() {
@@ -977,16 +1205,37 @@ pub(super) async fn advance(
                 }
                 t.log(row, skipped, "skipped", None, &mut writes);
             }
-            for ts in due.fire_times {
+            slots = due.fire_times;
+        }
+    }
+    if !slots.is_empty() || t.queued_at.is_some() {
+        let busy = t.calendar_busy(store, &scope).await?;
+        if busy || t.queued_at.is_some() {
+            for at in slots {
+                t.defer_slot(row, at, &mut writes);
+            }
+            // Finish coalescing any paged catch-up backlog before release.
+            // No write or timer is needed while parked: the terminal run
+            // commit wakes the same workflow worker, including after restart.
+            if !busy
+                && t.next.is_none_or(|next| next > now)
+                && let Some(at) = t.queued_at.take()
+            {
                 fires.push(Fire {
-                    origin: json!({"kind":"schedule","scheduledAt":ts}),
+                    origin: json!({"kind":"schedule","scheduledAt":at,"fromQueue":true}),
                     via: vec![],
                     data: None,
                 });
             }
+        } else {
+            fires.extend(slots.into_iter().map(|at| Fire {
+                origin: json!({"kind":"schedule","scheduledAt":at}),
+                via: vec![],
+                data: None,
+            }));
         }
     }
-    let moved = t.collect(store, &Scope::of(row), &mut fires).await?;
+    let moved = t.collect(store, &scope, &mut fires).await?;
     if moved || !fires.is_empty() || !writes.is_empty() {
         t.dispatch(store, host, row, fires, writes, None).await?;
     }
@@ -1056,8 +1305,11 @@ pub(super) async fn summary(store: &CrudStore, scope: &Scope, wf: &str) -> Resul
         let mut item = json!({"scheduleId":row.id,"generation":trigger.generation,
             "revision":trigger.template.revision,"kind":json!(trigger.spec)["kind"],
             "state":trigger.state,"nextFireAt":trigger.next,"runCount":trigger.count,
+            "overlapPolicy":trigger.overlap_policy,"queuedAt":trigger.queued_at,
             "lastOccurrence":trigger.last});
-        if let Some(id) = item["lastOccurrence"]["runId"].as_str()
+        if let Some(id) = item["lastOccurrence"]["runId"]
+            .as_str()
+            .or_else(|| item["lastOccurrence"]["blockingRunId"].as_str())
             && let Some(record) = store.workflow_record(scope, id).await?
         {
             let run: Run = serde_json::from_str(&record.body)?;

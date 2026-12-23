@@ -93,7 +93,8 @@ impl TimelineView {
             })
             .collect::<Vec<_>>();
 
-        let viewport_top = -self.thread_timeline_view_state.scroll_handle.offset().y;
+        let state = &self.thread_timeline_view_state;
+        let viewport_top = layout.viewport_origin(state.viewport_top, state.viewport.size.height);
         let viewport_bottom = viewport_top + self.thread_timeline_view_state.viewport.size.height;
         let groups = layout.grouping().avatar_groups();
         let first_group = groups.partition_point(|group| {
@@ -162,7 +163,6 @@ impl TimelineView {
     pub(super) fn render_timeline_avatar_rail(
         &mut self,
         layout: Rc<TimelineLayoutIndex>,
-        scroll_handle: gpui_kit::component::VirtualListScrollHandle,
         content_width: Pixels,
         _rendered_list_width: Pixels,
         cx: &mut Context<Self>,
@@ -212,6 +212,7 @@ impl TimelineView {
                 .collect::<Vec<_>>(),
         );
 
+        let scroller = self.thread_timeline_view_state.scroller.clone();
         canvas(
             move |bounds, window, cx| {
                 // Rows are centered by GPUI against the current list bounds. Resolve the
@@ -219,7 +220,8 @@ impl TimelineView {
                 // cannot leave the rail one layout frame behind the message content.
                 let content_left = px(((bounds.size.width - content_width).as_f32() / 2.).max(0.))
                     + TIMELINE_CONTENT_HORIZONTAL_PADDING;
-                let viewport_top = px(0.) - scroll_handle.offset().y;
+                let viewport_top = layout
+                    .viewport_origin(scroller.read(cx).logical_scroll_top(), bounds.size.height);
                 let viewport_bottom = viewport_top + bounds.size.height;
                 let groups = layout.grouping().avatar_groups();
                 let first_group = groups.partition_point(|group| {

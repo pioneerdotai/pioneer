@@ -280,6 +280,9 @@ impl ComposerPublication {
                 return None;
             }
             let plan = operation.plan.as_ref()?;
+            if plan.draft.domain.workflow_answer().is_some() {
+                return None;
+            }
             Some(ComposerPreparingSend {
                 identity: operation.identity.clone(),
                 text: plan.draft.text.clone(),
@@ -653,7 +656,8 @@ impl ClientCore {
             .filter(|p| p.draft_id() == draft)?
             .clone();
         // A direct link can mount the composer before the thread metadata arrives.
-        let needs_agent = current.domain().selected_mode == pioneer_protocol::ThreadMode::Message
+        let needs_agent = current.domain().workflow_answer().is_none()
+            && current.domain().selected_mode == pioneer_protocol::ThreadMode::Message
             && coordinator
                 .thread()
                 .is_some_and(|t| t.origin_kind == pioneer_protocol::ThreadOriginKind::Pioneer);
@@ -1177,7 +1181,15 @@ impl ClientCore {
                     ComposerDomainAction::SetModeFromUser {
                         mode: pioneer_protocol::ThreadMode::Message,
                     }
-                    | ComposerDomainAction::SetReplyTarget { .. }
+                    | ComposerDomainAction::SetReplyTarget {
+                        target:
+                            super::state_machine::ComposerReplyTarget {
+                                workflow_request_id: None,
+                                workflow_message_version: None,
+                                workflow_quote: None,
+                                ..
+                            },
+                    }
                     | ComposerDomainAction::SelectMention { .. },
                 ..
             } if self.is_pioneer_thread(composer_target_thread(thread_id)) => {
@@ -1722,6 +1734,11 @@ impl ClientCore {
                         if store.suspended.contains(&next.thread_id) {
                             return self.reject_intent();
                         }
+                        if operation == ComposerOperationKind::Voice
+                            && next.draft.domain.has_workflow_target()
+                        {
+                            return self.reject_intent();
+                        }
                         if operation == ComposerOperationKind::Steer
                             && (!next.draft.domain.mode_policy().allows_steering
                                 || steer_target.is_none()
@@ -1772,8 +1789,9 @@ impl ClientCore {
                             draft: next.draft.clone(),
                         };
                         if operation == ComposerOperationKind::Send {
-                            if next.draft.domain.selected_mode
-                                != pioneer_protocol::ThreadMode::Message
+                            if next.draft.domain.workflow_answer().is_none()
+                                && next.draft.domain.selected_mode
+                                    != pioneer_protocol::ThreadMode::Message
                             {
                                 pioneer_observability::turn_startup::begin(
                                     &identity.startup_observation_key(),

@@ -1337,6 +1337,23 @@ impl ClientCore {
             }
         }
         let mut drafts = Vec::new();
+        // Keep alerts independent of the mounted timeline. Do not copy
+        // report contents, user replies or even a title into shell state.
+        if let Some(principal) = registry.current_principal_id.as_deref()
+            && after
+                .iter()
+                .any(|request| request.should_alert_workflow_review(principal, &before))
+        {
+            let scope = ClientScope::WorkflowReviewAlert;
+            let version = self
+                .snapshot(&scope)
+                .map_or(1, |p| p.revisions().scoped().get() + 1);
+            drafts.push(ClientMutationAuthority { _private: () }.publication(
+                scope,
+                revisions(version),
+                Arc::new(version),
+            ));
+        }
         for (workspace, thread) in scopes {
             if let Some(id) = &thread {
                 if registry
@@ -14946,6 +14963,112 @@ mod tests {
             core.thread_snapshot("a").unwrap().timeline_revision()
         );
         assert_eq!(next.rows()[0].item().unwrap().partial_text, "latest");
+    }
+
+    #[test]
+    fn live_workflow_reports_follow_edits_while_forms_stay_at_the_bottom() {
+        let core = core();
+        core.upsert_thread(thread("a", "ws"));
+        let mut page = presentation_page(&[("a", "before"), ("b", "between"), ("c", "after")]);
+        for (block, ms) in page.blocks.iter_mut().zip([10, 30, 50]) {
+            block.sort_key = format!("{ms:020}:user");
+            block.started_at_unix_ms = Some(ms);
+        }
+        core.apply_thread_timeline_page(
+            page,
+            crate::timeline::semantic::TopLevelPageMergeMode::Reset,
+        );
+        let open = |id: &str, control: &str, sequence: i64, time: i64| {
+            let request: PendingRequest = serde_json::from_value(serde_json::json!({
+                "workspace_id":"ws","thread_id":"a","turn_id":"turn","request_id":id,"kind":"user_input",
+                "origin":{"origin":"cli_runtime","runtime_id":"__workflow__"},
+                "payload":{"source":"cli_runtime","request":{"kind":"user_input","payload":{
+                    "runId":"run","sequence":sequence,"postedAtMs":20,
+                    "questions":[{"id":id,"control":control,"question":"Proceed?", "messageVersion":sequence,"updatedAtMs":time}]
+                }}}
+            })).unwrap();
+            core.apply_pending_requests(PendingRequestsReduction::Opened(request));
+        };
+        open("report", "message", 1, 20);
+        open("form", "input", 1, 20);
+        let _subscription = core.subscribe(
+            ClientScope::Timeline {
+                thread_id: "a".into(),
+            },
+            NonZeroUsize::new(8).unwrap(),
+        );
+        for (seq, ms, expected) in [(1, 20, 1), (2, 40, 2), (3, 40, 2)] {
+            open("report", "message", seq, ms);
+            core.materialize_demanded_timelines();
+            let timeline = core.thread_presentation_snapshot("a").unwrap().timeline();
+            assert_eq!(timeline.rows().len(), 5);
+            assert_eq!(
+                timeline.rows()[expected].id().as_str(),
+                "timeline-pending-request::report"
+            );
+            assert_eq!(
+                timeline.rows().last().unwrap().id().as_str(),
+                "timeline-pending-request::form"
+            );
+        }
+    }
+
+    #[test]
+    fn closed_workflow_report_and_answer_recover_their_separate_positions() {
+        use pioneer_protocol::{CLIRuntimePendingRequestStatus, CLIRuntimeRequestKind};
+
+        let core = core();
+        core.upsert_thread(thread("a", "ws"));
+        let mut page =
+            presentation_page(&[("a", "before edit"), ("b", "before answer"), ("c", "after")]);
+        for (block, ms) in page.blocks.iter_mut().zip([10, 30, 50]) {
+            block.sort_key = format!("{ms:020}:user");
+            block.started_at_unix_ms = Some(ms);
+        }
+        // An older stored report can still have the original sort key.
+        // Closing it updates both records, but moves only the reply.
+        for (id, ms) in [("report", 5), ("answer", 40)] {
+            let mut question = serde_json::json!({"control":"message","id":"s","question":"Review","updatedAtMs":20});
+            if id == "answer" {
+                question["answer"] = serde_json::json!({"text":"OK"});
+            }
+            page.blocks.push(TimelineBlock {
+                workspace_id: "ws".into(), thread_id: "a".into(),
+                block_id: id.into(), turn_id: None, sort_key: format!("{ms:020}:{id}"),
+                started_at_unix_ms: Some(ms), updated_at_unix_ms: Some(40),
+                kind: TimelineBlockKind::PendingRequest {
+                    runtime_id: pioneer_protocol::constants::runtime_ids::WORKFLOW.into(),
+                    request_id: "report".into(), item_id: None, author: None,
+                    status: CLIRuntimePendingRequestStatus::Answered,
+                    request: pioneer_protocol::CLIRuntimePendingRequest {
+                        kind: CLIRuntimeRequestKind::UserInput,
+                        title: None, message: None, native_request_id: None,
+                        payload: Some(serde_json::json!({"closed":true,"answered":true,"questions":[question]})),
+                    },
+                },
+            });
+        }
+        page.blocks.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+        core.apply_thread_timeline_page(
+            page,
+            crate::timeline::semantic::TopLevelPageMergeMode::Reset,
+        );
+        let _subscription = core.subscribe(
+            ClientScope::Timeline {
+                thread_id: "a".into(),
+            },
+            NonZeroUsize::new(8).unwrap(),
+        );
+        let timeline = core.thread_presentation_snapshot("a").unwrap().timeline();
+        assert_eq!(timeline.rows().len(), 5);
+        assert_eq!(
+            timeline.rows()[1].id().as_str(),
+            "timeline-pending-request::report"
+        );
+        assert_eq!(
+            timeline.rows()[3].id().as_str(),
+            "timeline-pending-request::report:answer"
+        );
     }
 
     #[test]

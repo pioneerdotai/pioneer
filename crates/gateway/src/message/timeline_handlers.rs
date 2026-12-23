@@ -105,6 +105,50 @@ struct AssistantMessageTimelineBatch {
     authors: HashMap<String, pioneer_protocol::TurnAuthorSnapshot>,
 }
 
+// A collaboration root owns the history block, but its source turn belongs
+// to the child thread. Use that ID only for the batched author lookup.
+fn workflow_report_turn_hint(row: &thread_timeline_block::Model) -> Option<String> {
+    if row.block_kind != BLOCK_KIND_APPROVAL
+        || row.turn_id.is_some()
+        || row.source_kind.as_deref() != Some("workflow_message")
+    {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct Origin {
+        #[serde(rename = "turnId")]
+        turn_id: String,
+    }
+    serde_json::from_str::<Origin>(&row.metadata_json)
+        .ok()
+        .map(|origin| origin.turn_id)
+}
+
+fn approval_author_turn_id<'a>(
+    row: &'a thread_timeline_block::Model,
+    record: Option<&'a CliRuntimePendingRequestRecord>,
+) -> Option<&'a str> {
+    if row.source_kind.as_deref() == Some("workflow_answer") {
+        return None;
+    }
+    if let Some(id) = row.turn_id.as_deref() {
+        return Some(id);
+    }
+    // Metadata only primes the batch. The authorized request determines
+    // which child turn actually authored a report in this root.
+    let record = record?;
+    if row.source_kind.as_deref() == Some("workflow_message")
+        && record.is_workflow_message()
+        && record.status.is_terminal()
+        && row.source_key.as_deref() == Some(record.request_id.as_str())
+        && record.workspace_id == row.workspace_id
+        && record.native_thread_id.as_deref() == Some(row.thread_id.as_str())
+    {
+        return record.turn_id.as_deref();
+    }
+    None
+}
+
 fn exact_agent_turn_input_author(turn: &Turn) -> Option<pioneer_protocol::TurnAuthorSnapshot> {
     let author = turn.author.as_ref()?;
     let pioneer_protocol::PersistedActorRef::AgentExecution(execution_id) = &author.actor else {
@@ -1804,8 +1848,17 @@ impl MessageProcessor {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
+        let report_turn_ids = rows
+            .iter()
+            .filter_map(workflow_report_turn_hint)
+            .collect::<HashSet<_>>();
         if turn_ids.is_empty() {
-            return Ok(AssistantMessageTimelineBatch::default());
+            let mut batch = AssistantMessageTimelineBatch::default();
+            if !report_turn_ids.is_empty() {
+                let ids = report_turn_ids.into_iter().collect::<Vec<_>>();
+                batch.authors = self.timeline_row_authors(&HashMap::new(), &ids).await?;
+            }
+            return Ok(batch);
         }
         let thread_id = rows
             .first()
@@ -1864,9 +1917,13 @@ impl MessageProcessor {
             .html_publications_for_agent_responses(&rows[0].workspace_id, thread_id, &html_targets)
             .await?;
 
-        let authors = self
-            .timeline_row_authors(&turns, turn_ids.as_slice())
-            .await?;
+        let mut author_ids = turn_ids;
+        author_ids.extend(
+            report_turn_ids
+                .into_iter()
+                .filter(|id| !turns.contains_key(id)),
+        );
+        let authors = self.timeline_row_authors(&turns, &author_ids).await?;
         Ok(AssistantMessageTimelineBatch {
             outputs,
             statuses,
@@ -2089,13 +2146,8 @@ impl MessageProcessor {
                 route: action_projection.and_then(|projection| projection.route.clone()),
             },
             BLOCK_KIND_APPROVAL => {
-                let author = row
-                    .turn_id
-                    .as_deref()
-                    .and_then(|turn_id| assistant_messages.authors.get(turn_id))
-                    .cloned();
                 let Some(kind) = self
-                    .approval_timeline_block_kind(&row, approval_scope, author)
+                    .approval_timeline_block_kind(&row, approval_scope, &assistant_messages.authors)
                     .await?
                 else {
                     return Ok(None);
@@ -2134,7 +2186,7 @@ impl MessageProcessor {
         &self,
         row: &thread_timeline_block::Model,
         approval_scope: Option<&ThreadTimelineApprovalScope>,
-        author: Option<pioneer_protocol::TurnAuthorSnapshot>,
+        authors: &HashMap<String, pioneer_protocol::TurnAuthorSnapshot>,
     ) -> Result<Option<TimelineBlockKind>> {
         let request_id = row
             .source_key
@@ -2156,7 +2208,9 @@ impl MessageProcessor {
                 request_id: request_id.to_owned(),
                 status: CLIRuntimePendingRequestStatus::Expired,
                 item_id: None,
-                author,
+                author: approval_author_turn_id(row, None)
+                    .and_then(|id| authors.get(id))
+                    .cloned(),
                 request: CLIRuntimePendingRequest {
                     kind: CLIRuntimeRequestKind::Other,
                     title: None,
@@ -2169,7 +2223,17 @@ impl MessageProcessor {
         if !cli_runtime_pending_request_visible_to_scope(&record, approval_scope) {
             return Ok(None);
         }
-        let request =
+        let author = match approval_author_turn_id(row, Some(&record)) {
+            Some(turn_id) if row.turn_id.is_none() && !authors.contains_key(turn_id) => {
+                // Older projections may lack the hint. Task turns can also
+                // carry the agent presentation directly on the child turn.
+                self.timeline_agent_author_for_turn(&record.thread_id, turn_id)
+                    .await?
+            }
+            Some(turn_id) => authors.get(turn_id).cloned(),
+            None => None,
+        };
+        let mut request =
             serde_json::from_str::<CLIRuntimePendingRequest>(record.payload_json.as_str())
                 .with_context(|| {
                     format!(
@@ -2178,6 +2242,53 @@ impl MessageProcessor {
                     )
                 })?;
 
+        if record.is_workflow_message() && record.status.is_terminal() {
+            let data = request
+                .payload
+                .as_mut()
+                .context("missing workflow message")?;
+            data["closed"] = true.into();
+            data["answered"] =
+                (record.status == pioneer_crud::CliRuntimePendingRequestStatus::Answered).into();
+            data["questions"][0]["actions"] = serde_json::Value::Null;
+        }
+        if row.source_kind.as_deref() == Some("workflow_answer") {
+            anyhow::ensure!(
+                record.is_workflow_message()
+                    && record.status == pioneer_crud::CliRuntimePendingRequestStatus::Answered,
+                "invalid workflow answer"
+            );
+            let pioneer_protocol::CLIRuntimeRequestResolution::Answered {
+                response: Some(answer),
+            } = serde_json::from_str(
+                record
+                    .response_json
+                    .as_deref()
+                    .context("missing workflow answer")?,
+            )?
+            else {
+                anyhow::bail!("missing workflow answer")
+            };
+            let payload = request
+                .payload
+                .as_mut()
+                .context("missing workflow message")?;
+            // Only a bounded citation travels with the answer, not the report.
+            payload["markdown"] = serde_json::to_value(markdown::parse_markdown_document(
+                answer["text"].as_str().unwrap_or_default(),
+            ))?;
+            let question = &mut payload["questions"][0];
+            let preview = question["question"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(120)
+                .collect::<String>();
+            question["question"] = preview.into();
+            question["description"] = serde_json::Value::Null;
+            question["actions"] = serde_json::Value::Null;
+            question["answer"] = answer;
+        }
         Ok(Some(TimelineBlockKind::PendingRequest {
             runtime_id: record.runtime_id,
             request_id: record.request_id,
@@ -2676,16 +2787,11 @@ fn bounded_timeline_reply_text(text: &str) -> Option<String> {
 }
 
 fn user_message_text_and_attachments(input: &[UserInput]) -> (String, Vec<UserMessageAttachment>) {
-    let mut text_parts = Vec::new();
     let mut attachments = Vec::new();
 
     for value in input {
         match value {
-            UserInput::Text { text, .. } => {
-                if !text.trim().is_empty() {
-                    text_parts.push(text.clone());
-                }
-            }
+            UserInput::Text { .. } | UserInput::Mention { .. } => {}
             UserInput::Image { url } => {
                 attachments.push(UserMessageAttachment::Image { url: url.clone() });
             }
@@ -2717,13 +2823,10 @@ fn user_message_text_and_attachments(input: &[UserInput]) -> (String, Vec<UserMe
                 });
             }
             UserInput::SpeechVoice { .. } => {}
-            UserInput::Mention { name, .. } => {
-                text_parts.push(format!("mention: {name}"));
-            }
         }
     }
 
-    (text_parts.join("\n"), attachments)
+    (timeline_user_message_text(input), attachments)
 }
 
 fn merge_user_message_attachments(
@@ -2892,7 +2995,7 @@ fn pending_request_proxy_sort_key(
 ) -> String {
     format!(
         "{:020}:{}:150:approval:{}",
-        record.created_at.timestamp_millis().max(0),
+        record.workflow_message_time_ms().max(0),
         turn_id,
         record.request_id
     )
@@ -3026,6 +3129,79 @@ mod timeline_handler_unit_tests {
                 preview,
             },
         }
+    }
+
+    #[test]
+    fn closed_workflow_report_keeps_its_child_author_in_root_history() {
+        let mut request = pending_request_for("owner", "session");
+        request.runtime_id = pioneer_protocol::constants::runtime_ids::WORKFLOW.into();
+        request.request_kind = "workflow_message".into();
+        request.native_thread_id = Some("root".into());
+        let mut row = thread_timeline_block::Model {
+            block_id: "report".into(),
+            workspace_id: request.workspace_id.clone(),
+            thread_id: "root".into(),
+            turn_id: None,
+            block_kind: BLOCK_KIND_APPROVAL.into(),
+            sort_key: "report".into(),
+            source_kind: Some("workflow_message".into()),
+            source_key: Some(request.request_id.clone()),
+            started_at: Some(request.created_at),
+            completed_at: Some(request.updated_at),
+            metadata_json: r#"{"turnId":"turn"}"#.into(),
+            created_at: request.created_at,
+            updated_at: request.updated_at,
+        };
+        let turn = agent_authored_turn();
+        assert_eq!(
+            workflow_report_turn_hint(&row).as_deref(),
+            Some(turn.id.as_str())
+        );
+        let authors = HashMap::from([(turn.id, turn.author.unwrap())]);
+        for status in [
+            StoredCliRuntimePendingRequestStatus::Answered,
+            StoredCliRuntimePendingRequestStatus::Cancelled,
+            StoredCliRuntimePendingRequestStatus::Expired,
+        ] {
+            request.status = status;
+            let id = approval_author_turn_id(&row, Some(&request)).unwrap();
+            let author = &authors[id];
+            assert_eq!(author.display_name, "Codex CLI");
+            assert_eq!(author.nickname, "codex");
+            assert_eq!(author.avatar_revision.as_deref(), Some("agent-avatar"));
+        }
+
+        row.metadata_json = "{}".into();
+        assert_eq!(workflow_report_turn_hint(&row), None);
+        assert_eq!(approval_author_turn_id(&row, Some(&request)), Some("turn"));
+        row.thread_id = "other-root".into();
+        assert_eq!(approval_author_turn_id(&row, Some(&request)), None);
+        row.thread_id = "root".into();
+        request.status = StoredCliRuntimePendingRequestStatus::Answered;
+        row.source_kind = Some("workflow_answer".into());
+        assert_eq!(approval_author_turn_id(&row, Some(&request)), None);
+        row.thread_id = request.thread_id.clone();
+        row.turn_id = request.turn_id.clone();
+        assert_eq!(approval_author_turn_id(&row, Some(&request)), None);
+    }
+
+    #[test]
+    fn report_position_advances_only_when_its_content_changes() {
+        let mut request = pending_request_for("owner", "session");
+        request.runtime_id = pioneer_protocol::constants::runtime_ids::WORKFLOW.into();
+        request.request_kind = "workflow_message".into();
+        let initial = pending_request_proxy_sort_key(&request, "turn");
+        request.updated_at = request.created_at + chrono::Duration::minutes(1);
+        assert_eq!(pending_request_proxy_sort_key(&request, "turn"), initial);
+        let edit = request.updated_at.timestamp_millis();
+        request.payload_json =
+            serde_json::json!({"payload":{"questions":[{"updatedAtMs":edit}]}}).to_string();
+        let revised = pending_request_proxy_sort_key(&request, "turn");
+        assert!(revised > initial);
+        request.status = StoredCliRuntimePendingRequestStatus::Answered;
+        request.updated_at += chrono::Duration::minutes(2);
+        request.resolved_at = Some(request.updated_at);
+        assert_eq!(pending_request_proxy_sort_key(&request, "turn"), revised);
     }
 
     fn pending_request_for(principal_id: &str, session_id: &str) -> CliRuntimePendingRequestRecord {

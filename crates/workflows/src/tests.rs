@@ -8,6 +8,24 @@ fn review() -> Value {
 }
 
 #[test]
+fn long_utf8_agent_instructions_do_not_overflow_the_task_title() {
+    let instructions = "Проверь выбранные ошибки и составь план. ".repeat(12);
+    let params = task::template(&instructions, "plan", &json!({}), "nonce", 0).unwrap();
+    assert_eq!(params["agentRole"], instructions);
+    assert_eq!(params["title"], "Workflow · plan");
+    assert!(!task::oversized_title(&json!({"params":params})));
+    let short = task::template("reviewer", "check", &json!({}), "nonce", 0).unwrap();
+    assert_eq!(short["title"], "reviewer · check");
+    assert!(task::step_title(&"界".repeat(300)).len() <= pioneer_tasks::MAX_TASK_TITLE_BYTES);
+    assert!(task::oversized_title(
+        &json!({"params":{"title":"я".repeat(257)}})
+    ));
+    assert!(!task::oversized_title(
+        &json!({"params":{"title":"я".repeat(256)}})
+    ));
+}
+
+#[test]
 fn task_prompt_shows_the_complete_response_for_each_catalog_check() {
     let product = parse_json(include_bytes!("../examples/product.json")).unwrap();
     let checks = product["graph"]
@@ -423,6 +441,50 @@ fn rejects_incompatible_or_malformed_launch_fields_before_dispatch() {
 }
 
 #[tokio::test]
+async fn a_definitive_task_rejection_releases_a_cancelled_dispatch() {
+    for cancel in [false, true] {
+        let mut run = Plan::parse(review())
+            .unwrap()
+            .prepare(
+                &Fake::default(),
+                &origin(),
+                1,
+                "review".into(),
+                json!({"brief":"abc"}),
+                &mut vec![],
+            )
+            .await
+            .unwrap();
+        run.checkpoint(json!({"prompt":"abc"}));
+        run.start_step("analyze");
+        run.dispatching = true;
+        run.sending = Some("analyze".into());
+        run.reconcile_to = Some(Status::Running);
+        run.status = Status::Blocked;
+        run.error = Some("outcome_unknown".into());
+        if cancel {
+            run.control("workflow_run_cancel", None).unwrap();
+        }
+        run.reject_dispatch("analyze", Status::Failed, "task_title_too_long");
+        assert!(!run.accepted());
+        assert_eq!(run.dispatch_id(), None);
+        assert!(run.reconcile_to.is_none());
+        assert_eq!(
+            run.status,
+            if cancel {
+                Status::Cancelled
+            } else {
+                Status::Failed
+            }
+        );
+        assert_eq!(
+            run.error.as_deref(),
+            (!cancel).then_some("task_title_too_long")
+        );
+    }
+}
+
+#[tokio::test]
 async fn pause_only_after_accepted_work_and_cancel_is_terminal() {
     let mut run = Plan::parse(review())
         .unwrap()
@@ -745,7 +807,7 @@ async fn withdrawn_access_blocks_the_next_task() {
 #[test]
 fn published_commands_and_examples_describe_the_same_language() {
     let specs = specs();
-    assert_eq!(specs.len(), 16);
+    assert_eq!(specs.len(), 17);
     let commands = specs
         .iter()
         .map(|spec| spec.spec.name.as_str())
@@ -754,6 +816,7 @@ fn published_commands_and_examples_describe_the_same_language() {
     assert!(commands.contains("workflow_run_cancel"));
     assert!(commands.contains("workflow_run_fork"));
     assert!(commands.contains("workflow_schedule_set"));
+    assert!(commands.contains("workflow_message_update"));
     assert!(commands.contains("workflow_schedule_list"));
     let wait = &specs
         .iter()
@@ -1110,6 +1173,29 @@ async fn edit_one_mapping_across_clients_without_losing_an_old_revision() {
     edit["requestId"] = json!("edit");
     let saved = user.command("workflow_update", &edit).await.unwrap();
     assert_eq!(saved["revision"], 2);
+    let mut scope = user
+        .host
+        .authorize(&user.origin, "workflow_get")
+        .await
+        .unwrap();
+    let workflow_id = head["workflowId"].as_str().unwrap();
+    let snapshot = workflow_snapshot(&store, &scope, workflow_id, 1)
+        .await
+        .unwrap();
+    assert_eq!((snapshot.revision, snapshot.head_revision), (1, 2));
+    assert_eq!(snapshot.definition, original["definition"]);
+    assert_eq!(json!(snapshot.connections), original["connections"]);
+    assert!(
+        workflow_snapshot(&store, &scope, workflow_id, 3)
+            .await
+            .is_err()
+    );
+    scope.owner = "other".into();
+    assert!(
+        workflow_snapshot(&store, &scope, workflow_id, 1)
+            .await
+            .is_err()
+    );
     assert_eq!(user.command("workflow_update", &edit).await.unwrap(), saved);
     edit["requestId"] = json!("stale");
     assert_eq!(
@@ -2471,6 +2557,19 @@ async fn approval_requires_a_matching_human_response_and_expires_independently()
     let id = form.questions[0]["id"].as_str().unwrap();
     let hash = form.questions[0]["actionHash"].as_str().unwrap();
     assert!(run.answer(id, Reply::Data(json!(true)), None).is_err());
+    assert!(
+        run.answer(
+            id,
+            Reply::Message {
+                version: None,
+                action: Some("approve".into()),
+                text: String::new(),
+                attachments: vec![]
+            },
+            Some(&form.request_id)
+        )
+        .is_err()
+    );
     assert!(run.answer(id, Reply::Approve(hash.into()), None).is_err());
     assert!(
         run.answer(id, Reply::Approve("stale".into()), Some(&form.request_id))
@@ -3927,6 +4026,67 @@ async fn webhook_deliveries_keep_the_original_body_and_do_not_share_a_run_or_pub
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn viewer_only_shows_calendar_details_for_the_requested_revision() {
+    use pioneer_protocol::{WorkflowOverlapPolicy as Policy, WorkflowTimer};
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let step = json!({"type":"sleep","id":"wait","duration":0});
+    let wf = timer_workflow(&h, "calendar-view", step).await;
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_schedule_set")
+        .await
+        .unwrap();
+    let mut args = json!({"workflowId":wf, "revision":1, "requestId":"every", "action":"create",
+        "trigger":{"kind":"interval","intervalSeconds":1800},
+        "inputData":{"private":"hidden-input"}, "metadata":{"title":"Scan","note":"hidden-note"}});
+    let first = h.command("workflow_schedule_set", &args).await.unwrap();
+    args["requestId"] = json!("daily");
+    args["trigger"] = json!({"kind":"cron","cronExpr":"0 2 * * *","timezone":"Europe/Moscow"});
+    args["overlapPolicy"] = json!("queue_latest");
+    args["metadata"] = json!({});
+    h.command("workflow_schedule_set", &args).await.unwrap();
+    h.command("workflow_update",&json!({"workflowId":wf,"formatVersion":1,"requestId":"edit","expectedRevision":1,
+        "definition":{"id":"calendar-view","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},
+        "graph":[{"type":"sleep","id":"wait","duration":100}]}})).await.unwrap();
+    let latest = service::workflow_snapshot(&store, &scope, &wf, 2)
+        .await
+        .unwrap();
+    assert!(latest.schedules.is_empty());
+    let old = service::workflow_snapshot(&store, &scope, &wf, 1)
+        .await
+        .unwrap();
+    assert_eq!(old.schedules.len(), 2);
+    assert!(!serde_json::to_string(&old).unwrap().contains("hidden-"));
+    assert!(
+        old.schedules
+            .iter()
+            .any(|s| s.title.as_deref() == Some("Scan")
+                && matches!(
+                    &s.timer,
+                    WorkflowTimer::Interval {
+                        seconds: 1800,
+                        overlap: Policy::Skip
+                    }
+                ))
+    );
+    assert!(old.schedules.iter().any(|s| matches!(&s.timer, WorkflowTimer::Cron{
+        expression,timezone,overlap:Policy::QueueLatest} if timezone=="Europe/Moscow" && expression=="0 2 * * *")));
+    h.command(
+        "workflow_schedule_set",
+        &json!({"action":"delete","requestId":"remove",
+        "workflowId":wf,"scheduleId":first["scheduleId"],"expectedGeneration":1}),
+    )
+    .await
+    .unwrap();
+    let remaining = triggers::viewer_schedules(&store, &scope, &wf, 1)
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining[0].title.is_none());
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn schedule_cas_survives_restart_and_keeps_the_pinned_revision_and_absolute_deadline() {
     let store = fixture_store().await;
     let h = client(&store, Fake::default());
@@ -5272,4 +5432,850 @@ async fn schedule_keys_are_insert_only_within_the_selected_workflow() {
         .await
         .unwrap();
     assert_ne!(a["scheduleId"], b["scheduleId"]);
+}
+
+// Use the real dispatcher and durable snapshots with a fresh clock on every
+// observation, so an overnight review needs neither wall-clock sleeps nor a
+// long-lived worker.
+async fn calendar_tick(h: &WorkflowService, scope: &Scope, sid: &str, at: i64) -> Value {
+    let row = service::load(&h.store, scope, sid, "trigger")
+        .await
+        .unwrap();
+    triggers::advance_at(&h.store, &*h.host, &row, &Default::default(), &mut None, at)
+        .await
+        .unwrap();
+    h.command("workflow_schedule_list", &json!({"scheduleId":sid}))
+        .await
+        .unwrap()
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn overnight_review_keeps_one_durable_slot_and_releases_it_once_after_the_reply() {
+    let store = fixture_store().await;
+    let mut h = client(&store, Fake::default());
+    h.origin = origin();
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_schedule_set")
+        .await
+        .unwrap();
+    let wf = timer_workflow(
+        &h,
+        "triage",
+        json!({
+            "type":"input","control":"message","id":"review","question":"Which issues should I fix?"
+        }),
+    )
+    .await;
+    let start = (execution::now_ms() / 1000) as i64 + 3600;
+    let end = start + 16 * 1800;
+    let args = json!({"workflowId":wf,"requestId":"night","revision":1,"action":"create",
+        "overlapPolicy":"queue_latest","trigger":{"kind":"interval","intervalSeconds":1800,
+        "intervalAnchorAt":start,"endAt":end}});
+    let schedule = h.command("workflow_schedule_set", &args).await.unwrap();
+    let sid = schedule["scheduleId"].as_str().unwrap();
+    let initial = calendar_tick(&h, &scope, sid, start).await;
+    let id = initial["lastOccurrence"]["runId"].as_str().unwrap();
+    let parked = drive_until_parked(&h, id).await;
+    assert_eq!(parked["status"], "suspended");
+    assert_eq!(parked["suspensions"][0]["kind"], "message");
+    for i in 1..=16 {
+        let at = start + i * 1800;
+        let view = calendar_tick(&h, &scope, sid, at).await;
+        assert_eq!(view["runCount"], 1);
+        assert_eq!(view["queuedAt"], at);
+        assert_eq!(view["lastOccurrence"]["outcome"], "queued");
+        assert_eq!(view["lastOccurrence"]["blockingRunId"], id);
+        if i > 1 {
+            assert_eq!(view["lastOccurrence"]["replacesScheduledAt"], at - 1800);
+        }
+    }
+    let pending = service::load(&store, &scope, sid, "trigger").await.unwrap();
+    assert!(pending.active);
+    let waiting = calendar_tick(&h, &scope, sid, end + 1).await;
+    assert!(waiting["nextFireAt"].is_null());
+    assert_eq!(
+        service::load(&store, &scope, sid, "trigger")
+            .await
+            .unwrap()
+            .version,
+        pending.version
+    );
+
+    let row = service::load(&store, &scope, id, "run").await.unwrap();
+    let form = serde_json::from_str::<Run>(&row.body)
+        .unwrap()
+        .forms(row.version)
+        .pop()
+        .unwrap();
+    let reply = json!({"decision":"message", "suspensionId":form.questions[0]["id"],
+        "text":"Fix issue 3","attachments":[]});
+    respond_to_questionnaire(
+        &store,
+        &scope,
+        id,
+        "thread",
+        "turn",
+        &form.request_id,
+        &reply,
+    )
+    .await
+    .unwrap();
+    // Answering resumes the first run. Its work must finish before release.
+    assert_eq!(calendar_tick(&h, &scope, sid, end + 2).await["runCount"], 1);
+    assert_eq!(drive_until_parked(&h, id).await["status"], "succeeded");
+    let released = calendar_tick(&h, &scope, sid, end + 2).await;
+    assert_eq!(released["runCount"], 2);
+    assert_eq!(released["state"], "finished");
+    assert!(released["queuedAt"].is_null());
+    assert_eq!(released["lastOccurrence"]["scheduledAt"], end);
+    assert_eq!(released["lastOccurrence"]["fromQueue"], true);
+    assert_ne!(released["lastOccurrence"]["runId"], id);
+    // A second dispatcher using the stale pending snapshot loses the CAS.
+    triggers::advance_at(
+        &store,
+        &*h.host,
+        &pending,
+        &Default::default(),
+        &mut None,
+        end + 3,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store
+            .workflow_history(&scope, "run", Some(&wf), "")
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(calendar_tick(&h, &scope, sid, end + 4).await, released);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn calendar_overlap_is_per_schedule_and_allow_to_skip_inherits_older_runs() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_schedule_set")
+        .await
+        .unwrap();
+    let wf = timer_workflow(
+        &h,
+        "overlap",
+        json!({"type":"sleep","id":"wait","duration":0}),
+    )
+    .await;
+    let start = (execution::now_ms() / 1000) as i64 + 3600;
+    let mut args = json!({"workflowId":wf,"revision":1,"requestId":"default","action":"create",
+        "trigger":{"kind":"interval","intervalSeconds":60,"intervalAnchorAt":start,
+            "catchUpPolicy":{"mode":"run_all_missed"}}});
+    let guarded = h.command("workflow_schedule_set", &args).await.unwrap();
+    let sid = guarded["scheduleId"].as_str().unwrap();
+    assert_eq!(guarded["overlapPolicy"], "skip");
+    let skipped = calendar_tick(&h, &scope, sid, start + 120).await;
+    assert_eq!(skipped["runCount"], 1);
+    assert_eq!(skipped["lastOccurrence"]["outcome"], "skipped");
+    assert_eq!(skipped["lastOccurrence"]["reason"], "overlap");
+    assert!(skipped["queuedAt"].is_null());
+    assert_eq!(skipped["nextFireAt"], start + 180);
+    let first = skipped["lastOccurrence"]["blockingRunId"].as_str().unwrap();
+    let manual = h
+        .command(
+            "workflow_schedule_set",
+            &json!({"action":"run_now","workflowId":wf,
+        "scheduleId":sid,"requestId":"extra"}),
+        )
+        .await
+        .unwrap();
+    assert_ne!(manual["runId"], first);
+    assert_eq!(
+        calendar_tick(&h, &scope, sid, start + 180).await["lastOccurrence"]["blockingRunId"],
+        first
+    );
+    assert_eq!(drive_until_parked(&h, first).await["status"], "succeeded");
+    assert_eq!(
+        calendar_tick(&h, &scope, sid, start + 181).await["runCount"],
+        2
+    );
+    assert_eq!(
+        calendar_tick(&h, &scope, sid, start + 240).await["runCount"],
+        3
+    );
+
+    args["requestId"] = json!("concurrent");
+    args["overlapPolicy"] = json!("allow");
+    let concurrent = h.command("workflow_schedule_set", &args).await.unwrap();
+    let other = concurrent["scheduleId"].as_str().unwrap();
+    assert_eq!(concurrent["overlapPolicy"], "allow");
+    // Process a snapshot written before the overlap field existed.
+    let mut legacy = service::load(&store, &scope, other, "trigger")
+        .await
+        .unwrap();
+    let mut body: Value = serde_json::from_str(&legacy.body).unwrap();
+    body.as_object_mut()
+        .unwrap()
+        .remove("overlap_policy")
+        .unwrap();
+    legacy.body = body.to_string();
+    triggers::advance_at(
+        &store,
+        &*h.host,
+        &legacy,
+        &Default::default(),
+        &mut None,
+        start + 60,
+    )
+    .await
+    .unwrap();
+    let two = h
+        .command("workflow_schedule_list", &json!({"scheduleId":other}))
+        .await
+        .unwrap();
+    assert_eq!(two["overlapPolicy"], "allow");
+    assert_eq!(two["runCount"], 2);
+    let latest = two["lastOccurrence"]["runId"].as_str().unwrap();
+    assert_eq!(drive_until_parked(&h, latest).await["status"], "succeeded");
+    let edited = h
+        .command(
+            "workflow_schedule_set",
+            &json!({"action":"update","requestId":"restrict",
+        "workflowId":wf,"scheduleId":other,"overlapPolicy":"skip"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited["nextFireAt"], start + 120);
+    let waiting = calendar_tick(&h, &scope, other, start + 120).await;
+    assert_eq!(waiting["runCount"], 2);
+    let older = waiting["lastOccurrence"]["blockingRunId"].as_str().unwrap();
+    assert_ne!(older, latest);
+    assert_eq!(drive_until_parked(&h, older).await["status"], "succeeded");
+    assert_eq!(
+        calendar_tick(&h, &scope, other, start + 180).await["runCount"],
+        3
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn paused_calendar_keeps_the_latest_tick_and_rechecks_authority_before_release() {
+    let store = fixture_store().await;
+    let h = client(&store, Fake::default());
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_schedule_set")
+        .await
+        .unwrap();
+    let wf = timer_workflow(
+        &h,
+        "weekly",
+        json!({"type":"sleep","id":"copy","duration":0}),
+    )
+    .await;
+    let args = json!({"workflowId":wf,"revision":1,"requestId":"schedule-weekly","action":"create",
+        "overlapPolicy":"queue_latest","trigger":{"kind":"cron","cronExpr":"0 9 * * MON","timezone":"UTC"}});
+    let schedule = h.command("workflow_schedule_set", &args).await.unwrap();
+    let sid = schedule["scheduleId"].as_str().unwrap();
+    let start = schedule["nextFireAt"].as_i64().unwrap();
+    let next = start + 7 * 86400;
+    let admitted = calendar_tick(&h, &scope, sid, start).await;
+    assert_eq!(calendar_tick(&h, &scope, sid, next).await["queuedAt"], next);
+    let command =
+        |action: &str| json!({"workflowId":wf,"scheduleId":sid,"action":action,"requestId":action});
+    let paused = h
+        .command("workflow_schedule_set", &command("pause"))
+        .await
+        .unwrap();
+    let run = admitted["lastOccurrence"]["runId"].as_str().unwrap();
+    assert_eq!(drive_until_parked(&h, run).await["status"], "succeeded");
+    assert_eq!(calendar_tick(&h, &scope, sid, next + 1).await, paused);
+    let resumed = h
+        .command("workflow_schedule_set", &command("resume"))
+        .await
+        .unwrap();
+    assert_eq!(resumed["queuedAt"], next);
+    let denied = client(
+        &store,
+        Fake {
+            hide_tasks: true,
+            ..Default::default()
+        },
+    );
+    let view = calendar_tick(&denied, &scope, sid, next + 1).await;
+    assert_eq!(view["runCount"], 1);
+    assert!(view["queuedAt"].is_null());
+    assert_eq!(view["lastOccurrence"]["outcome"], "access_denied");
+}
+
+#[test]
+fn overlap_policy_is_a_schedule_setting() {
+    let mut args = json!({"workflowId":"w","scheduleId":"s","action":"update",
+        "requestId":"edit","overlapPolicy":"queue_latest"});
+    assert!(contract::validate("workflow_schedule_set", &args).is_ok());
+    args["overlapPolicy"] = json!("queue_all");
+    assert!(contract::validate("workflow_schedule_set", &args).is_err());
+    args["overlapPolicy"] = json!("skip");
+    args["action"] = json!("run_now");
+    assert!(contract::validate("workflow_schedule_set", &args).is_err());
+}
+
+#[test]
+fn message_controls_have_an_unambiguous_fixed_reply_contract() {
+    let source = parse_json(include_bytes!("../examples/message.json")).unwrap();
+    Plan::parse(source.clone()).unwrap();
+    for (field, value) in [
+        (
+            "actions",
+            json!([{"id":"a","label":"A"},{"id":"a","label":"B"}]),
+        ),
+        ("actions", json!([{"id":"a","label":" "} ])),
+        ("messagePath", json!("text")),
+        ("control", json!("textarea")),
+        ("resumeSchema", json!({"type":"string"})),
+    ] {
+        let mut bad = source.clone();
+        bad["graph"][0][field] = value;
+        assert!(Plan::parse(bad).is_err(), "{field}");
+    }
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn timeline_feedback_is_private_durable_and_requires_a_fresh_human_reply() {
+    let mut doc = parse_json(include_bytes!("../examples/message.json")).unwrap();
+    doc["graph"].as_array_mut().unwrap().push(json!({
+        "type":"input","control":"message","id":"second","question":"Private second review",
+        "actions":[{"id":"fix","label":"Fix everything"}]
+    }));
+    let report = format!(
+        "# private report\n\n{}End of report",
+        "## Crash\n\nDetails\n\n".repeat(4096)
+    );
+    let (h, host, id) = setup_run(doc, json!({"text":report}), &[]).await;
+    host.stream
+        .emit(&id, "review", 1, 1, json!({"data":"private live content"}));
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_run_get")
+        .await
+        .unwrap();
+    let load = || async {
+        let row = service::load(&h.store, &scope, &id, "run").await.unwrap();
+        serde_json::from_str::<Run>(&row.body).unwrap()
+    };
+    let view = drive_until_parked(&h, &id).await;
+    assert_eq!(view["status"], "suspended");
+    assert_eq!(view["suspensions"][0]["kind"], "message");
+    assert!(!view.to_string().contains("private report"));
+    assert!(!view.to_string().contains("Fix all"));
+    let first = load().await.forms(2).pop().unwrap();
+    let q = &first.questions[0];
+    assert_eq!(q["description"].as_str(), Some(report.as_str()));
+    assert!(q.get("messageVersion").is_none());
+    let locked = json!({"runId":id,"suspensionId":q["id"],"expectedVersion":1,"markdown":"changed","requestId":"locked"});
+    assert_eq!(
+        h.command("workflow_message_update", &locked)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "message_locked"
+    );
+    let error = h
+        .command(
+            "workflow_run_resume",
+            &json!({
+                "runId":id,"requestId":"bypass","suspensionId":q["id"],
+                "resumeData":{"kind":"action","action":"fix","text":"Fix all","attachments":[]}
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(public_failure(&error.to_string()), "human_reply_required");
+    for bad in [
+        json!({"decision":"approve","actionHash":"x"}),
+        json!({"decision":"message","action":"unknown","text":"","attachments":[]}),
+        json!({"decision":"message","text":"  ","attachments":[]}),
+        json!({"decision":"message","text":"also change this","action":"fix","attachments":[]}),
+    ] {
+        let mut data = bad;
+        data["suspensionId"] = q["id"].clone();
+        assert!(
+            respond_to_questionnaire(
+                &h.store,
+                &scope,
+                &id,
+                "thread",
+                "turn",
+                &first.request_id,
+                &data
+            )
+            .await
+            .is_err()
+        );
+    }
+    let reply = json!({"suspensionId":q["id"],"decision":"message","text":"private instructions",
+        "attachments":[{"artifactId":"file","versionId":"private-version","displayName":"issue.png"}]});
+    respond_to_questionnaire(
+        &h.store,
+        &scope,
+        &id,
+        "thread",
+        "turn",
+        &first.request_id,
+        &reply,
+    )
+    .await
+    .unwrap();
+    let saved = load().await;
+    let closed = saved.forms(3).pop().unwrap();
+    assert!(closed.questions.is_empty());
+    assert_eq!(closed.answer.unwrap()["attachments"], reply["attachments"]);
+    let second_view = drive_until_parked(&h, &id).await;
+    assert_eq!(second_view["status"], "suspended");
+    let second = load().await.forms(4).pop().unwrap();
+    assert_ne!(first.request_id, second.request_id);
+    assert!(
+        respond_to_questionnaire(
+            &h.store,
+            &scope,
+            &id,
+            "thread",
+            "turn",
+            &first.request_id,
+            &reply
+        )
+        .await
+        .is_err()
+    );
+    let action = json!({"suspensionId":second.questions[0]["id"],"decision":"message","action":"fix","text":"","attachments":[]});
+    respond_to_questionnaire(
+        &h.store,
+        &scope,
+        &id,
+        "thread",
+        "turn",
+        &second.request_id,
+        &action,
+    )
+    .await
+    .unwrap();
+    assert_eq!(drive_until_parked(&h, &id).await["status"], "succeeded");
+    let streamed = h
+        .command(
+            "workflow_run_wait",
+            &json!({"runId":id,"mode":"stream","afterSequence":0}),
+        )
+        .await
+        .unwrap();
+    assert!(streamed.get("result").is_none());
+    for view in [second_view, streamed] {
+        for marker in [
+            "private-version",
+            "private live content",
+            "private instructions",
+            "private report",
+            "Private second review",
+            "Fix everything",
+        ] {
+            assert!(!view.to_string().contains(marker), "{marker}");
+        }
+    }
+    let result = h
+        .command("workflow_run_result", &json!({"runId":id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        result["result"],
+        json!({"kind":"action","action":"fix","text":"Fix everything","attachments":[]})
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn message_and_form_can_wait_in_parallel_without_cross_delivery() {
+    let mut doc = parse_json(include_bytes!("../examples/input.json")).unwrap();
+    doc["outputSchema"] = json!(true);
+    doc["graph"][0]["steps"][1]["control"] = json!("message");
+    doc["graph"][0]["steps"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("resumeSchema");
+    let (h, _, id) = setup_run(doc, json!({}), &[]).await;
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_run_get")
+        .await
+        .unwrap();
+    assert_eq!(drive_until_parked(&h, &id).await["status"], "suspended");
+    let row = service::load(&h.store, &scope, &id, "run").await.unwrap();
+    let run: Run = serde_json::from_str(&row.body).unwrap();
+    let forms = run.forms(row.version);
+    assert_eq!(forms.len(), 2);
+    assert_eq!(forms[0].questions.len(), 2);
+    assert_eq!(forms[1].questions[0]["control"], "message");
+    let response = json!({"suspensionId":forms[1].questions[0]["id"],"decision":"message","text":"notes","attachments":[]});
+    assert!(
+        respond_to_questionnaire(
+            &h.store,
+            &scope,
+            &id,
+            "thread",
+            "turn",
+            &forms[0].request_id,
+            &response
+        )
+        .await
+        .is_err()
+    );
+    respond_to_questionnaire(
+        &h.store,
+        &scope,
+        &id,
+        "thread",
+        "turn",
+        &forms[1].request_id,
+        &response,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        drive_until_parked(&h, &id).await["suspensions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+fn live_review() -> Value {
+    parse_json(include_bytes!("../examples/live-review.json")).unwrap()
+}
+
+#[test]
+fn message_sources_keep_their_pointers_and_never_infer_a_static_dependency() {
+    let mut doc = live_review();
+    let mut input = doc["graph"][0].clone();
+    input.as_object_mut().unwrap().remove("notifyOnUpdate");
+    input["notifyPath"] = json!("/urgent");
+    doc["graph"] =
+        json!([{"id":"scan","type":"mapping","source":{"initData":true,"path":""}},input]);
+    let plan = Plan::parse(doc).unwrap();
+    let links: Vec<_> = plan
+        .connections
+        .iter()
+        .filter(|c| c["target"]["stepId"] == "review")
+        .collect();
+    assert_eq!(links.len(), 2);
+    for (field, pointer) in [("messagePath", "/report"), ("notifyPath", "/urgent")] {
+        assert!(links.iter().any(|c| c["target"]["path"] == field
+            && c["sources"][0]["stepId"] == "scan"
+            && c["sources"][0]["path"] == pointer));
+    }
+    let mut doc = live_review();
+    doc["graph"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("messagePath");
+    doc["graph"][0]["description"] = json!("Static report");
+    let plan = Plan::parse(doc).unwrap();
+    assert!(
+        plan.connections
+            .iter()
+            .all(|c| c["target"]["stepId"] != "review")
+    );
+}
+
+#[test]
+fn editable_reports_are_opt_in_and_keys_are_unambiguous() {
+    Plan::parse(live_review()).unwrap();
+    for (field, invalid) in [
+        ("messageKey", json!(" ")),
+        ("updatePolicy", json!("invalid")),
+        ("updatePolicy", json!("locked")),
+        ("notifyPath", json!("/urgent")),
+        ("control", json!("textarea")),
+    ] {
+        let mut doc = live_review();
+        doc["graph"][0][field] = invalid;
+        assert!(Plan::parse(doc).is_err(), "{field}");
+    }
+    let mut doc = live_review();
+    let mut duplicate = doc["graph"][0].clone();
+    duplicate["id"] = json!("duplicate");
+    doc["graph"].as_array_mut().unwrap().push(duplicate);
+    assert!(Plan::parse(doc).is_err());
+    let mut bad = live_review();
+    bad["graph"][0] = json!({"type":"input","control":"input","id":"review","question":"Name?","updatePolicy":"append"});
+    assert!(Plan::parse(bad).is_err());
+    let mut read = live_review();
+    read["graph"].as_array_mut().unwrap().insert(
+        0,
+        json!({"type":"readMessage","id":"read","messageKey":"different"}),
+    );
+    assert!(Plan::parse(read).is_err());
+    for args in [
+        json!({"runId":"r","view":"message"}),
+        json!({"runId":"r","messageVersion":1}),
+        json!({"runId":"r","view":"message","messageVersion":0,"suspensionId":"id"}),
+    ] {
+        assert!(contract::validate("workflow_run_get", &args).is_err());
+    }
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn recurring_review_has_one_owner_and_only_a_current_human_decision_continues() {
+    let mut doc = live_review();
+    let graph = doc["graph"].as_array_mut().unwrap();
+    graph[0].as_object_mut().unwrap().remove("notifyOnUpdate");
+    graph[0]["notifyPath"] = json!("/urgent");
+    graph.insert(
+        0,
+        json!({"type":"readMessage","id":"previous","messageKey":"sentry-review"}),
+    );
+    graph.insert(
+        1,
+        json!({"type":"mapping","id":"scan","source":{"initData":true,"path":""}}),
+    );
+    // A producer must never continue into a second question.
+    graph.push(json!({"type":"input","id":"after","question":"Next?","control":"input","resumeSchema":{"type":"object"}}));
+    let (h, _, id) = setup_run(doc, json!({"report":"private one","urgent":false}), &[]).await;
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_run_get")
+        .await
+        .unwrap();
+    let first = drive_until_parked(&h, &id).await;
+    assert_eq!(first["status"], "suspended");
+    let row = service::load(&h.store, &scope, &id, "run").await.unwrap();
+    let owner: Run = serde_json::from_str(&row.body).unwrap();
+    let form = owner.forms(row.version).pop().unwrap();
+    let sid = &form.questions[0]["id"];
+    assert_eq!(form.questions[0]["messageVersion"], 1);
+    assert_eq!(owner.outputs[0]["open"], false);
+    let start = |key: &str, text: &str| {
+        json!({"workflowId":row.workflow_id,"revision":1,"requestId":key,
+        "inputData":{"report":text,"urgent":true}})
+    };
+    for key in ["second", "repeat"] {
+        let next = h
+            .command("workflow_run", &start(key, "private two"))
+            .await
+            .unwrap();
+        let other = next["runId"].as_str().unwrap();
+        let done = drive_until_parked(&h, other).await;
+        assert_eq!(done["status"], "succeeded");
+        let result = h
+            .command("workflow_run_result", &json!({"runId":other}))
+            .await
+            .unwrap();
+        assert_eq!(result["result"], json!({"kind":"message_updated"}));
+        let stored = service::load(&h.store, &scope, other, "run").await.unwrap();
+        let producer: Run = serde_json::from_str(&stored.body).unwrap();
+        assert_eq!(
+            producer.outputs[0]["markdown"],
+            if key == "second" {
+                "private one"
+            } else {
+                "private two"
+            }
+        );
+        let current = drive_until_parked(&h, &id).await;
+        assert_eq!(current["suspensions"][0]["messageVersion"], 2);
+        assert!(!current.to_string().contains("private"));
+    }
+    let row2 = service::load(&h.store, &scope, &id, "run").await.unwrap();
+    let current: Run = serde_json::from_str(&row2.body).unwrap();
+    let updated = current.forms(row2.version).pop().unwrap();
+    assert_eq!(updated.request_id, form.request_id);
+    assert_eq!(updated.questions[0]["id"], *sid);
+    assert_eq!(updated.questions[0]["notify"], true);
+    assert!(updated.questions[0]["updatedAtMs"].is_number());
+    for version in [Value::Null, json!(1), json!(2)] {
+        let click = json!({"suspensionId":sid,"decision":"message","messageVersion":version,
+            "action":"fix","text":"","attachments":[]});
+        let answer = respond_to_questionnaire(
+            &h.store,
+            &scope,
+            &id,
+            "thread",
+            "turn",
+            &form.request_id,
+            &click,
+        )
+        .await;
+        if version == 2 {
+            answer.unwrap()
+        } else {
+            assert_eq!(answer.unwrap_err().to_string(), "message_version_conflict");
+        }
+    }
+    // The worker clears the pending answer after publishing the closed form.
+    let pending = service::load(&h.store, &scope, &id, "run").await.unwrap();
+    let answered: Run = serde_json::from_str(&pending.body).unwrap();
+    let closed = answered
+        .forms(pending.version)
+        .into_iter()
+        .find(|item| item.request_id == form.request_id)
+        .expect("the answered report must be ready for publication");
+    assert!(closed.questions.is_empty());
+    let answer = closed.answer.expect("missing timeline answer");
+    assert_eq!(answer["kind"], "action");
+    assert_eq!(answer["action"], "fix");
+    assert!(answer.get("reviewedMessage").is_none());
+    let after = drive_until_parked(&h, &id).await;
+    assert_eq!(after["suspensions"][0]["kind"], "input");
+    let saved = service::load(&h.store, &scope, &id, "run").await.unwrap();
+    let run: Run = serde_json::from_str(&saved.body).unwrap();
+    assert_eq!(run.outputs[2]["reviewedMessage"]["markdown"], "private two");
+    assert_eq!(run.outputs[2]["reviewedMessage"]["version"], 2);
+    assert!(!run.message_answers.contains_key(&form.request_id));
+    let edit = json!({"runId":id,"suspensionId":sid,"requestId":"late","expectedVersion":2,"markdown":"too late"});
+    assert_eq!(
+        h.command("workflow_message_update", &edit)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "message_closed"
+    );
+    let next = h
+        .command("workflow_run", &start("third", "next batch"))
+        .await
+        .unwrap();
+    let fresh = drive_until_parked(&h, next["runId"].as_str().unwrap()).await;
+    assert_eq!(fresh["suspensions"][0]["messageVersion"], 1);
+    assert_ne!(&fresh["suspensions"][0]["suspensionId"], sid);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn append_is_idempotent_versioned_and_private() {
+    let mut doc = live_review();
+    doc["graph"][0]["updatePolicy"] = json!("append");
+    let (h, _, id) = setup_run(doc, json!({"report":"private original"}), &[]).await;
+    let view = drive_until_parked(&h, &id).await;
+    let sid = &view["suspensions"][0]["suspensionId"];
+    let mut edit = json!({"runId":id,"suspensionId":sid,"expectedVersion":1,"markdown":"private extra","requestId":"append"});
+    let receipt = h.command("workflow_message_update", &edit).await.unwrap();
+    assert_eq!(receipt["messageVersion"], 2);
+    assert_eq!(
+        h.command("workflow_message_update", &edit).await.unwrap(),
+        receipt
+    );
+    edit["requestId"] = json!("different");
+    assert_eq!(
+        h.command("workflow_message_update", &edit)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "message_version_conflict"
+    );
+    for (v, body) in [
+        (1, "private original"),
+        (2, "private original\n\nprivate extra"),
+    ] {
+        let read = json!({"runId":id,"suspensionId":sid,"view":"message","messageVersion":v});
+        let snapshot = h.command("workflow_run_get", &read).await.unwrap();
+        assert_eq!(snapshot["message"]["markdown"], body);
+    }
+    for mode in ["steps", "events", "diagnostics"] {
+        let v = h
+            .command("workflow_run_get", &json!({"runId":id,"view":mode}))
+            .await
+            .unwrap();
+        assert!(
+            !v.to_string().contains("private original") && !v.to_string().contains("private extra")
+        );
+    }
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_run_get")
+        .await
+        .unwrap();
+    let row = service::load(&h.store, &scope, &id, "run").await.unwrap();
+    let form = serde_json::from_str::<Run>(&row.body)
+        .unwrap()
+        .forms(row.version)
+        .pop()
+        .unwrap();
+    assert_eq!(form.questions[0]["notify"], false);
+    let mut reply = json!({"decision":"message","suspensionId":sid,"messageVersion":1,"text":"private reply",
+        "attachments":[{"artifactId":"file","versionId":"v1","displayName":"evidence.png"}]});
+    assert!(
+        respond_to_questionnaire(
+            &h.store,
+            &scope,
+            &id,
+            "thread",
+            "turn",
+            &form.request_id,
+            &reply
+        )
+        .await
+        .is_err()
+    );
+    reply["messageVersion"] = json!(2);
+    respond_to_questionnaire(
+        &h.store,
+        &scope,
+        &id,
+        "thread",
+        "turn",
+        &form.request_id,
+        &reply,
+    )
+    .await
+    .unwrap();
+    let done = drive_until_parked(&h, &id).await;
+    assert_eq!(done["status"], "succeeded");
+    assert!(!done.to_string().contains("private reply"));
+    let result = h
+        .command("workflow_run_result", &json!({"runId":id}))
+        .await
+        .unwrap();
+    assert_eq!(result["result"]["attachments"], reply["attachments"]);
+    assert_eq!(result["result"]["reviewedMessage"]["version"], 2);
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn a_reply_and_an_edit_cannot_both_win_the_same_version() {
+    let (h, _, id) = setup_run(live_review(), json!({"report":"one"}), &[]).await;
+    let scope = h
+        .host
+        .authorize(&h.origin, "workflow_run_get")
+        .await
+        .unwrap();
+    drive_until_parked(&h, &id).await;
+    let row = service::load(&h.store, &scope, &id, "run").await.unwrap();
+    let form = serde_json::from_str::<Run>(&row.body)
+        .unwrap()
+        .forms(row.version)
+        .pop()
+        .unwrap();
+    let sid = &form.questions[0]["id"];
+    let edit = json!({"runId":id,"suspensionId":sid,"expectedVersion":1,"markdown":"two","requestId":"race"});
+    let click = json!({"suspensionId":sid,"decision":"message","messageVersion":1,"action":"fix","text":"","attachments":[]});
+    let (write, answer) = tokio::join!(
+        h.command("workflow_message_update", &edit),
+        respond_to_questionnaire(
+            &h.store,
+            &scope,
+            &id,
+            "thread",
+            "turn",
+            &form.request_id,
+            &click
+        )
+    );
+    assert_ne!(write.is_ok(), answer.is_ok());
+    let current = drive_until_parked(&h, &id).await;
+    if write.is_ok() {
+        assert_eq!(current["suspensions"][0]["messageVersion"], 2);
+        assert_eq!(current["status"], "suspended");
+    } else {
+        assert_eq!(current["status"], "succeeded");
+        let result = h
+            .command("workflow_run_result", &json!({"runId":id}))
+            .await
+            .unwrap();
+        assert_eq!(result["result"]["reviewedMessage"]["markdown"], "one");
+        assert_eq!(result["result"]["reviewedMessage"]["version"], 1);
+    }
 }

@@ -11,7 +11,7 @@ type Plans = BTreeMap<(String, i64), Arc<Plan>>;
 /// One dispatcher per Gateway database. A durable claim fences command races.
 /// Only this owner dispatches, and it never retries an ambiguous launch.
 pub struct Worker {
-    store: CrudStore,
+    pub(super) store: CrudStore,
     host: Arc<dyn Host>,
     jobs: program::Jobs,
     clocks: triggers::Clocks,
@@ -215,6 +215,7 @@ impl Worker {
         }
         if !retry_card {
             run.closed_forms.clear();
+            run.message_answers.clear();
         }
         if row.active && !matches!(run.status, Status::Suspended | Status::Paused) {
             let key = (row.workflow_id.clone(), run.revision);
@@ -340,7 +341,12 @@ use batch::Tick;
 use graph::Step;
 
 impl Worker {
-    async fn save_tick(&self, scope: &Scope, tick: &mut Tick<'_>, run: &mut Run) -> Result<bool> {
+    pub(super) async fn save_tick(
+        &self,
+        scope: &Scope,
+        tick: &mut Tick<'_>,
+        run: &mut Run,
+    ) -> Result<bool> {
         let (next, event) = tick.snapshot(scope, run)?;
         self.store
             .workflow_commit(scope, None, triggers::transition(next, event)?)
@@ -808,7 +814,8 @@ impl Worker {
                     .as_ref()
                     .is_some_and(|m| m.labels.contains(&marker))
         });
-        if let (Some(task), None) = (found.next(), found.next()) {
+        let matches = (found.next(), found.next());
+        if let (Some(task), None) = matches {
             run.bind(
                 id,
                 Binding {
@@ -816,6 +823,11 @@ impl Worker {
                     run: None,
                 },
             );
+        } else if matches.0.is_none() && task::oversized_title(&launch.ticket) {
+            // Legacy workers passed this exact title to admission, which
+            // rejected it before any write. Only that proven no-op can be
+            // retired without a binding. Never retry an ambiguous dispatch.
+            run.reject_dispatch(id, Status::Failed, "task_title_too_long");
         } else if run.reconcile_to.is_none() {
             run.reconcile_to = Some(run.status);
             run.transition_at(id, Status::Blocked, Some("outcome_unknown"));
@@ -1063,6 +1075,18 @@ impl Worker {
             self.save_tick(scope, row, run).await?;
             return Ok(());
         }
+        if let Op::ReadMessage(key) = &step.op {
+            if row.local.is_some() {
+                run.reject(id, Status::Failed, "invalid_message_scope");
+            } else {
+                let snapshot = self
+                    .read_review(scope, &row.workflow_id, run.revision, key)
+                    .await?;
+                finish_invocation(run, plan, step, snapshot);
+            }
+            self.save_tick(scope, row, run).await?;
+            return Ok(());
+        }
         if let Op::Bail(predicate, _) | Op::Tripwire(predicate, _) = &step.op {
             let input = value.clone();
             let extra = run.data.lookup(id);
@@ -1087,23 +1111,7 @@ impl Worker {
                     self.save_tick(scope, row, run).await?;
                     return Ok(());
                 }
-                run.checkpoint(result);
-                run.status = Status::Succeeded;
-                run.step_boundary = false;
-                run.early_exit = Some("bail".into());
-                let tail = plan
-                    .steps
-                    .iter()
-                    .skip(run.outputs.len())
-                    .flat_map(|s| {
-                        let branches = match &s.op {
-                            Op::Parallel(children) => children.as_slice(),
-                            _ => &[],
-                        };
-                        std::iter::once(s.id.clone()).chain(branches.iter().map(|b| b.id.clone()))
-                    })
-                    .collect();
-                run.decisions.insert(id.clone(), tail);
+                run.finish_early(plan, id, "bail", result);
             }
             self.save_tick(scope, row, run).await?;
             return Ok(());
@@ -1140,6 +1148,7 @@ impl Worker {
             use suspension::{Prompt, Reply};
             let mut value = value.clone();
             let reply = if let Op::Input(prompt) = &step.op
+                && !prompt.message()
                 && run.feedback(id).is_none()
                 && let Some(data) = run.override_for(id, "resumeData").cloned()
             {
@@ -1204,11 +1213,21 @@ impl Worker {
             match reply {
                 None => {
                     let prompt = match &step.op {
-                        Op::Input(p) => p.clone(),
+                        Op::Input(p) => {
+                            let Some(prompt) = p.render(&value) else {
+                                run.reject(id, Status::Failed, "invalid_message_path");
+                                self.save_tick(scope, row, run).await?;
+                                return Ok(());
+                            };
+                            prompt
+                        }
                         _ => {
                             Prompt::for_action(step.approval.as_ref().context("missing approval")?)
                         }
                     };
+                    if prompt.edit.is_some() {
+                        return self.publish_review(scope, row, run, id, prompt).await;
+                    }
                     run.suspend(id, prompt, action);
                 }
 
@@ -1256,9 +1275,14 @@ impl Worker {
         };
         let launch = run
             .launches
-            .iter()
+            .iter_mut()
             .find(|l| l.step == *id)
             .context("missing ticket")?;
+        // Persist the corrected title with the claim, including for old
+        // schedules and runs that were already awaiting user input.
+        if task::oversized_title(&launch.ticket) {
+            launch.ticket["params"]["title"] = json!(task::step_title(id));
+        }
         let ticket = launch.ticket.clone();
         let nonce = launch.nonce.clone();
         let marker = record(
@@ -1312,16 +1336,13 @@ impl Worker {
             match &result {
                 Ok(binding) => current.bind(id, binding.clone()),
                 Err(err) if err.is::<pioneer_crud::ExecutionAdmissionQuotaExhausted>() => {
-                    current.dispatching = false;
-                    current.sending = None;
-                    current.reconcile_to = None;
-                    current.reject(id, Status::Failed, "quota_exhausted");
+                    current.reject_dispatch(id, Status::Failed, "quota_exhausted");
+                }
+                Err(err) if err.is::<pioneer_tasks::TaskContractLimit>() => {
+                    current.reject_dispatch(id, Status::Failed, "task_contract_too_large");
                 }
                 Err(err) if err.is::<LaunchDenied>() => {
-                    current.dispatching = false;
-                    current.sending = None;
-                    current.reconcile_to = None;
-                    current.reject(id, Status::Blocked, "access_denied");
+                    current.reject_dispatch(id, Status::Blocked, "access_denied");
                 }
                 Err(_) => {
                     tracing::warn!(run_id=%row.id,"Task launch outcome unknown, reconciling the existing claim");
@@ -1342,6 +1363,41 @@ impl Run {
             || self.status == Status::Cancelling
             || self.reconcile_to == Some(Status::Cancelling)
     }
+    pub(super) fn finish_early(&mut self, plan: &Plan, id: &str, reason: &str, result: Value) {
+        self.checkpoint(result);
+        self.status = Status::Succeeded;
+        self.step_boundary = false;
+        self.early_exit = Some(reason.into());
+        let tail = plan
+            .steps
+            .iter()
+            .skip(self.outputs.len())
+            .flat_map(|s| {
+                let branches = match &s.op {
+                    Op::Parallel(children) => children.as_slice(),
+                    _ => &[],
+                };
+                std::iter::once(s.id.clone()).chain(branches.iter().map(|b| b.id.clone()))
+            })
+            .collect();
+        self.decisions.insert(id.to_owned(), tail);
+    }
+
+    pub(super) fn reject_dispatch(&mut self, id: &str, status: Status, code: &str) {
+        let cancelling = self.cancelling();
+        self.clear_dispatch();
+        if cancelling {
+            self.transition_at(id, Status::Cancelled, Some("cancelled_by_request"));
+            if !self.accepted() {
+                self.transition(Status::Cancelled, Some("cancelled_by_request"));
+                self.status = Status::Cancelled;
+                self.error = None;
+            }
+        } else {
+            self.reject(id, status, code);
+        }
+    }
+
     pub(super) fn reject(&mut self, id: &str, status: Status, code: &str) {
         if self.branches().is_none() {
             fail(self, status, code);

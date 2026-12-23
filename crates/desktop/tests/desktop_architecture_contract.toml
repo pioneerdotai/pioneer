@@ -19,7 +19,10 @@ ui_cases = [
 ]
 # No optional scene cache has accepted external benefit evidence.
 scene_caches = []
-custom_elements = ["desktop-thread/src/timeline/markdown.rs:MarkdownLinkText"]
+custom_elements = [
+ "desktop-thread/src/timeline/markdown.rs:MarkdownLinkText",
+ "desktop-thread/src/workflow_viewer/nodes.rs:ZoomedCard",
+]
 # CatalogBinding: MCP / Skills / Plugins scoped wakeups. PackageUploadView:
 # Skills / Plugins retained delivery presentation; domain decisions stay Client.
 # Catalog presentation: native MCP / Plugins headers and sidebar slots.
@@ -143,7 +146,7 @@ edges = ["pioneer-client", "pioneer-desktop-foundation"]
 "TUI-15" = { kind = "RenderOnce", owner = "ThreadView", symbol = "ThreadHeader", file = "desktop-thread/src/header.rs" }
 "TUI-16" = { kind = "Entity", owner = "ThreadView", symbol = "TimelineView", file = "desktop-thread/src/screen.rs" }
 "TUI-17" = { kind = "Entity", owner = "TimelineView", symbol = "TimelineRowView", file = "desktop-thread/src/timeline/row_view.rs" }
-"TUI-18" = { kind = "Behavior", owner = "TimelineView", symbol = "Button", file = "desktop-thread/src/timeline/view.rs" }
+"TUI-18" = { kind = "Behavior", owner = "TimelineView", symbol = "MessageScroller", file = "desktop-thread/src/timeline/view.rs" }
 "TUI-19" = { kind = "RenderOnce", owner = "TimelineRowView", symbol = "MarkdownDocumentSurface", file = "desktop-thread/src/timeline/markdown.rs" }
 "TUI-20" = { kind = "Element", owner = "TimelineRowView", symbol = "MarkdownLinkText", file = "desktop-thread/src/timeline/markdown.rs" }
 "TUI-21" = { kind = "Entity", owner = "TimelineRowView", symbol = "MarkdownHighlightController", file = "desktop-thread/src/timeline/code_highlighting.rs" }
@@ -243,6 +246,8 @@ artifact_preview = { owner = "Client ArtifactRegistry", source = "client/src/art
 "desktop-thread:ThreadPanelControlsView" = ["Render", "ThreadView", "TUI-31"]
 "desktop-thread:ThreadSidePanelHostView" = ["Render", "ThreadView", "TUI-31"]
 "desktop-thread:MessageRevisionContent" = ["Render", "ThreadView", "TUI-18"]
+"desktop-thread:Viewer" = ["Render", "TimelineView", "TUI-16"]
+"desktop-thread:ZoomedCard" = ["Element", "Viewer", "TUI-16"]
 "desktop-thread:ComposerModelPickerView" = ["Render", "ComposerView", "TUI-29"]
 "desktop-thread:SelectorPopoverTrigger" = ["RenderOnce", "ComposerView", "TUI-29"]
 "desktop-thread:PendingRequestView" = ["Render", "ThreadView", "TUI-26"]

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str) {
     match name {
         "workflow_catalog" => (
-            "Use kind=decisions with provider for supported Decision models or kind=classifiers for shared resources. Discover roles, tools, questions, mappings and predicates. Use kind=triggers for schedules, webhooks and event subscriptions. Use kind=code for Python and Node.js availability, inputs and outputs. Use kind=tools for authorized tool schemas. Use kind=schema for the JSON schema or kind=example with query timers, input, product, manifest, classify, recheck, batch, group-issues or github for a sample graph.",
+            "Use kind=decisions with provider for supported Decision models or kind=classifiers for shared resources. Discover roles, tools, questions, mappings and predicates. Use kind=example with query=input for a form or query=message for Markdown review, quick replies and files. Use query=live-review for an editable message shared across runs. Use kind=triggers for schedules, webhooks and event subscriptions. Use kind=code for Python and Node.js availability, inputs and outputs. Use kind=tools for authorized tool schemas. Use kind=schema for the JSON schema. Other examples include timers, product, manifest, classify, recheck, batch, group-issues and github.",
             "",
             "kind query ids cursor provider",
         ),
@@ -39,14 +39,14 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "requestContext initialState perStep resourceId startPaused",
         ),
         "workflow_schedule_list" => (
-            "List triggers, optionally by workflowId. Pass scheduleId for detail including a private webhook URL when authorized. With scheduleId and view=history read paginated occurrences. Published means admitted, inspect runId for final status.",
+            "List triggers, optionally by workflowId. Pass scheduleId for detail including a private webhook URL when authorized. With scheduleId and view=history read paginated occurrences. Check queuedAt for the single pending calendar slot. Published means admitted, inspect runId for final status.",
             "",
             "workflowId scheduleId view cursor",
         ),
         "workflow_schedule_set" => (
-            "Manage one independent trigger. Create with workflowId, revision, trigger and optional inputData and stable scheduleKey. Other actions require scheduleId. Update preserves omitted fields and pins the selected revision. run_now starts an active timer once without changing nextFireAt. Pause/finish/delete leave admitted runs intact. Times are Unix seconds. See workflow_catalog kind=triggers.",
+            "Manage one independent trigger. Create with workflowId, revision, trigger and optional inputData and stable scheduleKey. Other actions require scheduleId. Update preserves omitted fields and pins the selected revision. Set overlapPolicy for recurring timers. run_now bypasses overlap checks without changing nextFireAt. Pause/finish/delete leave admitted runs intact. Times are Unix seconds. See workflow_catalog kind=triggers.",
             "workflowId action requestId",
-            "revision trigger inputData scheduleId scheduleKey expectedGeneration requestContext initialState metadata",
+            "revision trigger inputData scheduleId scheduleKey expectedGeneration requestContext initialState metadata overlapPolicy",
         ),
         "workflow_run_fork" => (
             "Continue from a step on the same or a compatible revision. Get beforeCheckpointId from workflow_run_get view=steps and pass it as checkpointId. For nested replay supply childRunId, its local targetPath and checkpointId, and the source root revision. For a foreach target, pass itemIndex to retain other completed items. Preview first with preview=true (no writes). Review reusedSteps, repeatedSteps, approvals and issues. Omit preview and send requestId and the returned previewHash to create a linked run.",
@@ -54,12 +54,12 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "preview previewHash overrides itemIndex childRunId perStep",
         ),
         "workflow_run_get" => (
-            "Read status, progress and available actions. Use view=steps for execution outcomes and checkpoints or view=events for changes after a sequence. Both accept pageSize and nextCursor as cursor. Use view=diagnostics for timing and errors. includeUsage adds provider totals. fields selects response keys, withNestedWorkflows adds child summaries, stateKeys filters included state.",
+            "Read status, progress and available actions. Use view=steps for execution outcomes and checkpoints or view=events for changes after a sequence. Both accept pageSize and nextCursor as cursor. Use view=diagnostics for timing and errors. includeUsage adds provider totals. fields selects response keys, withNestedWorkflows adds child summaries, stateKeys filters included state. To read one private review revision explicitly use view=message, suspensionId and messageVersion.",
             "runId",
-            "view afterSequence cursor pageSize includeState includeUsage fields stateKeys withNestedWorkflows",
+            "view afterSequence cursor pageSize includeState includeUsage fields stateKeys withNestedWorkflows suspensionId messageVersion",
         ),
         "workflow_run_wait" => (
-            "Call once with runId to wait until the run finishes, suspends for input, pauses or becomes blocked. No default timeout. For the next change only, set mode=progress and pass afterSequence. For live agent and code parts use mode=stream with afterSequence and continue with throughSequence and streamCursor. For durable events use mode=events with afterSequence, then continue from throughSequence. timeoutMs ends only this wait.",
+            "Call once with runId to wait for completion, suspension, pause or a blocked run. On suspension inspect kind. Messages await the user in the timeline. No default timeout. For the next change only, set mode=progress and pass afterSequence. For live parts use mode=stream with afterSequence and continue with throughSequence and streamCursor. Runs with messages omit live text, custom parts and the final result from the stream. For durable events use mode=events with afterSequence, then continue from throughSequence. timeoutMs ends only this wait.",
             "runId",
             "mode afterSequence timeoutMs pageSize streamCursor includeUsage",
         ),
@@ -73,8 +73,13 @@ pub(crate) fn operation(name: &str) -> (&'static str, &'static str, &'static str
             "runId requestId",
             "",
         ),
+        "workflow_message_update" => (
+            "Update the Markdown of a pending editable workflow message at expectedVersion. For append send only new text. For replace send the entire revised report. Set notify=true for urgent updates. Returns the new version. Never submits a reply.",
+            "runId suspensionId expectedVersion markdown requestId",
+            "notify",
+        ),
         "workflow_run_resume" => (
-            "Resume a pause by runId. To recheck active work without replay use recover=true with runId or a workflowId and optional cursor. Pass expectedSequence for conditional resume, required in per-step mode. With expectedSequence, perStep=true advances one stage and pauses again, false continues automatically. To answer one data question add either suspensionId or a unique resumeLabel, plus resumeData matching its schema. Only the user can approve a protected action.",
+            "Resume a pause by runId. To recheck active work without replay use recover=true with runId or a workflowId and optional cursor. Pass expectedSequence for conditional resume, required in per-step mode. With expectedSequence, perStep=true advances one stage and pauses again, false continues automatically. Only for a form (kind=input), relay the user's answer with suspensionId or a unique resumeLabel and schema-valid resumeData. Messages require a human reply in the timeline. Protected actions require human approval.",
             "requestId",
             "runId suspensionId resumeLabel resumeData expectedSequence perStep recover workflowId cursor",
         ),
@@ -101,13 +106,15 @@ pub(crate) fn schema(name: &str) -> Value {
                 json!({"type":"integer","minimum":1,"maximum":100,"default":50})
             }
             "view" if name == "workflow_list" => json!({"type":"string","enum":["runs","stats"]}),
-            "pageSize" | "otherRevision" | "expectedSequence" => {
+            "pageSize" | "otherRevision" | "expectedSequence" | "messageVersion"
+            | "expectedVersion" => {
                 json!({"type":"integer","minimum":1})
             }
             "includeUsage" => {
                 json!({"type":"boolean","description":"Read current provider totals by step and purpose. Background work can add charges after completion. Report externalUsage.samples separately as non-additive CLI counters."})
             }
-            "recover"
+            "notify"
+            | "recover"
             | "withNestedWorkflows"
             | "startPaused"
             | "includeInput"
@@ -127,7 +134,7 @@ pub(crate) fn schema(name: &str) -> Value {
                 "requestContext":{},"initialState":{},
                 "initData":{"description":"Replacement initial workflow input."},
                 "inputData":{"description":"Replacement input for the selected step only."},
-                "resumeData":{"description":"Data answer for a selected input step. Cannot grant approval."}
+                "resumeData":{"description":"User-supplied form answer only. Cannot answer a timeline message or grant approval."}
             },"additionalProperties":false}),
             "formatVersion" => json!({"type":"integer","enum":[1]}),
             "trigger" => {
@@ -139,6 +146,8 @@ pub(crate) fn schema(name: &str) -> Value {
                 "workflowIds":{"type":"array","items":{"type":"string"}},"events":{"type":"array","items":{"type":"string"}},"schedule":{"type":"object"}
             },"additionalProperties":false})
             }
+            "overlapPolicy" => json!({"type":"string","enum":["allow","skip","queue_latest"],
+                "description":"Recurring timers only. With a previous scheduled run unfinished (including waiting for input), skip drops ticks (default for new timers), queue_latest keeps just the newest tick until completion, allow starts each tick independently."}),
             "metadata" => json!({"type":"object"}),
             "action" => {
                 json!({"type":"string","enum":["create","update","pause","resume","finish","delete","run_now"]})
@@ -156,7 +165,7 @@ pub(crate) fn schema(name: &str) -> Value {
                 json!({"type":"integer","minimum":0,"description":"Optional observation window in milliseconds. Omit to keep waiting. Zero returns immediately."})
             }
             "definition" => {
-                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of bail, tripwire, sleep, sleepUntil, input, agent, classifier, state, mapping, tool, Python or Node.js code, parallel, conditional, loop, foreach and pinned workflow steps with optional retryConfig. See workflow_catalog."})
+                json!({"type":"object","description":"Mastra id, inputSchema, outputSchema and graph of bail, tripwire, sleep, sleepUntil, input, readMessage, agent, classifier, state, mapping, tool, Python or Node.js code, parallel, conditional, loop, foreach and pinned workflow steps with optional retryConfig. See workflow_catalog."})
             }
             "bundle" => {
                 json!({"type":"object","required":["root","workflows"],"additionalProperties":false,"properties":{
@@ -191,6 +200,13 @@ pub(crate) fn schema(name: &str) -> Value {
         shape["if"] = json!({"required":["stateKeys"]});
         shape["then"] =
             json!({"required":["includeState"],"properties":{"includeState":{"const":true}}});
+    }
+    if name == "workflow_run_get" {
+        shape["allOf"] = json!([{
+            "if":{"anyOf":[{"required":["suspensionId"]},{"required":["messageVersion"]},
+                {"required":["view"],"properties":{"view":{"const":"message"}}}]},
+            "then":{"required":["view","suspensionId","messageVersion"],"properties":{"view":{"const":"message"}},"maxProperties":4}
+        }]);
     }
     if name == "workflow_run_resume" {
         shape["dependentRequired"] = json!({"suspensionId":["resumeData"],"resumeLabel":["resumeData"],"perStep":["expectedSequence"]});
@@ -244,6 +260,19 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
         }
         if args.get(key).is_none() {
             return Err(InvalidArguments(format!("missing {key}")));
+        }
+    }
+    if name == "workflow_run_get" {
+        let message = args.get("view").and_then(Value::as_str) == Some("message");
+        if (message || args.contains_key("messageVersion") || args.contains_key("suspensionId"))
+            && !(message
+                && args.contains_key("messageVersion")
+                && args.contains_key("suspensionId")
+                && args.len() == 4)
+        {
+            return Err(invalid(
+                "Use runId, view=message, suspensionId and messageVersion together",
+            ));
         }
     }
     if name == "workflow_run_resume" {
@@ -324,6 +353,7 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
             "initialState",
             "revision",
             "metadata",
+            "overlapPolicy",
         ]
         .iter()
         .any(|k| args.contains_key(*k))
@@ -331,6 +361,11 @@ pub fn validate(name: &str, args: &Value) -> Result<(), InvalidArguments> {
             return Err(invalid(
                 "only create and update accept schedule configuration",
             ));
+        }
+        if let Some(policy) = args.get("overlapPolicy")
+            && !matches!(policy.as_str(), Some("allow" | "skip" | "queue_latest"))
+        {
+            return Err(invalid("overlapPolicy must be allow, skip or queue_latest"));
         }
         match args.get("action").and_then(Value::as_str) {
             Some("create")

@@ -1,0 +1,24 @@
+{
+  "id": "triage-review",
+  "description": "Sentry Triage & Fix",
+  "inputSchema": {
+    "type": "object",
+    "required": ["text"],
+    "properties": {"text": {"type": "string", "minLength": 1}}
+  },
+  "outputSchema": {"type": "object"},
+  "graph": [
+    {
+      "type": "input",
+      "id": "review",
+      "control": "message",
+      "question": "Which issues should I work on?",
+      "messagePath": "/text",
+      "actions": [
+        {"id": "fix", "label": "Fix all"},
+        {"id": "issues", "label": "Create issues"},
+        {"id": "skip", "label": "Skip"}
+      ]
+    }
+  ]
+}

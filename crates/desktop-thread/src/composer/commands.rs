@@ -142,9 +142,17 @@ impl ComposerView {
         };
         self.composer_upload_error = None;
         let identity = plan.identity.clone();
-        let app_context = self
-            .active_pending_app_context()
-            .and_then(|context| context.reserve(identity.clone()));
+        let app_context = if plan.draft.domain.workflow_answer().is_some() {
+            None
+        } else {
+            // Navigate once on Send. A later upload completion must never
+            // interrupt someone who scrolled back into the conversation.
+            let _ = self
+                .screen
+                .update(cx, |screen, cx| screen.jump_to_latest(cx));
+            self.active_pending_app_context()
+                .and_then(|context| context.reserve(identity.clone()))
+        };
         self.send_carries_app_context = app_context.is_some();
         let mount = self.mount;
         let send = cx.background_spawn(async move {

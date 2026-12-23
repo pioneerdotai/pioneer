@@ -6,7 +6,7 @@ Use `foreach` to run one step per array item. Supply an `agent`, `tool`, `code`,
 
 For multi-step bodies, call a saved workflow. Find accessible revisions with `workflow_catalog` and `kind=workflows`. Request the `batch` example for a bundle.
 
-Use the root run for waiting, answering, pausing and cancelling. Inspect `workflow_run_get` with `view=steps` and follow `call.items[].childRunId` with `workflow_run_get` or `workflow_run_result`. To continue one item, preview a fork at the foreach step with its zero-based `itemIndex`. Review `reusedItems` and `repeatedItems` before continuing.
+Use the root run for waiting, relaying form answers, pausing and cancelling. Inspect `workflow_run_get` with `view=steps` and follow `call.items[].childRunId` with `workflow_run_get` or `workflow_run_result`. To continue one item, preview a fork at the foreach step with its zero-based `itemIndex`. Review `reusedItems` and `repeatedItems` before continuing.
 
 A single operation can process an array directly. For example, each input is an object with a prompt for the reviewer.
 
@@ -21,7 +21,7 @@ For several operations per item, request `workflow_catalog` with `{"kind":"examp
 
 Supply the same bundle to `workflow_create` with a fresh `requestId` and optional `start`. The receipt lists saved IDs and revisions. For `workflow_update`, provide the root ID and expected revision. A child entry can be a fresh definition or `{"workflowId":"wf_…","expectedRevision":1,"definition":{…}}` to replace an existing child. Each definition, reference and revision must be valid for the entire package to commit. Cycles fail validation. Call an existing workflow with `{"type":"workflow","id":"route","workflowId":"wf_…","revision":2}`. A new call without a revision resolves at publication. When validating an edit include the root `workflowId` and `expectedRevision`. An unchanged call keeps its pin unless you update that child in the bundle or choose another revision. Use the same step form in a branch or as a loop body. Each call consumes its input and returns the child's final result.
 
-The run summary includes `calls` with progress and concurrency. Step views include `call.items` in input order, the zero-based index, child run ID, status and pinned address. Use the child run ID for inspecting the child's steps, journal or result. To rerun a failed item, add `itemIndex` to both the fork preview and the continuation at the outer step ID. A changed body or child version requires a new calculation. An unstarted or unsuccessful sibling also needs execution. Use the original root run ID and the individual suspension ID to answer a question.
+The run summary includes `calls` with progress and concurrency. Step views include `call.items` in input order, the zero-based index, child run ID, status and pinned address. Use the child run ID for inspecting the child's steps, journal or result. To rerun a failed item, add `itemIndex` to both the fork preview and the continuation at the outer step ID. A changed body or child version requires a new calculation. An unstarted or unsuccessful sibling also needs execution. Use the original root run ID and the individual suspension ID to relay a form answer. Each timeline message waits for its own human reply.
 
 ## Loops and retries
 

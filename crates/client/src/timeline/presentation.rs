@@ -30,6 +30,9 @@ impl RowId {
 #[cfg_attr(any(feature = "schema", test), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimelinePendingRequestRow {
+    #[serde(skip)]
+    #[cfg_attr(any(feature = "schema", test), schemars(skip))]
+    pub markdown: Option<Arc<super::markdown::MarkdownPresentation>>,
     pub key: String,
     pub request: PendingRequest,
     pub author: Option<pioneer_protocol::TurnAuthorSnapshot>,
@@ -335,7 +338,7 @@ pub(crate) fn project(
                 && block.turn_id.as_deref().and_then(&turn_mode).is_some_and(|mode| mode.is_media())
         )
     });
-    let model = render_semantic_timeline_rows(&semantic_rows.rows, projection);
+    let mut model = render_semantic_timeline_rows(&semantic_rows.rows, projection);
     let mut projection = model.projection;
     projection.revision = revision;
     let mut render_rows: Vec<_> = model
@@ -384,7 +387,13 @@ pub(crate) fn project(
         else {
             return None;
         };
-        status.is_open().then(|| {
+        (status.is_open()
+            || (runtime_id == pioneer_protocol::constants::runtime_ids::WORKFLOW
+                && request
+                    .payload
+                    .as_ref()
+                    .is_some_and(|p| p["questions"][0]["control"] == "message")))
+        .then(|| {
             (
                 CLIRuntimePendingRequestEntry {
                     workspace_id: block.workspace_id.clone(),
@@ -398,6 +407,7 @@ pub(crate) fn project(
                 }
                 .into_pending_request(),
                 row.author.clone(),
+                Some((block, &row.id)),
             )
         })
     });
@@ -406,8 +416,122 @@ pub(crate) fn project(
             .pending()
             .iter()
             .cloned()
-            .map(|request| (request, None)),
+            .map(|request| (request, None, None)),
     );
+    let mut seen = HashSet::new();
+    // A report follows its last text update even before the semantic page
+    // catches up. Ordinary approvals keep their composer-adjacent placement.
+    let mut positioned = Vec::new();
+    let mut floating = Vec::new();
+    let mut questionnaires = Vec::new();
+    for (mut request, author, position_source) in pending {
+        // The text, time and buttons must all belong to the same revision.
+        if position_source.is_some()
+            && let Some(message) = request.workflow_message()
+            && !message["answer"].is_object()
+            && request
+                .workflow_form()
+                .is_some_and(|form| form["closed"] != true)
+            && let Some(live) = source
+                .pending()
+                .iter()
+                .find(|p| p.request_id == request.request_id)
+            && let Some(newer) = live.workflow_message()
+            && newer["messageVersion"].as_u64() > message["messageVersion"].as_u64()
+        {
+            request = live.clone();
+        }
+        let message = request.workflow_message();
+        let suffix = if message.is_some_and(|q| q["answer"].is_object()) {
+            ":answer"
+        } else {
+            ""
+        };
+        let key = format!("timeline-pending-request::{}{suffix}", request.request_id);
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let position = message.map(|question| {
+            let block = position_source.map(|(block, semantic_id)| {
+                model
+                    .semantic_row_ids
+                    .insert(key.clone(), semantic_id.clone());
+                block
+            });
+            let original = block.and_then(|b| model.pending_positions.get(&b.block_id).copied());
+            let created = request
+                .workflow_form()
+                .and_then(|data| data["postedAtMs"].as_i64())
+                .or_else(|| block.and_then(|b| b.started_at_unix_ms));
+            let at = if question["answer"].is_object() {
+                block.and_then(|b| b.started_at_unix_ms)
+            } else {
+                question["updatedAtMs"].as_i64().max(created)
+            };
+            let index = match at {
+                Some(ms) => {
+                    let boundaries = &model.block_positions;
+                    let next = boundaries.partition_point(|(time, _)| *time <= ms);
+                    boundaries.get(next).map(|(_, index)| *index)
+                }
+                None => original,
+            }
+            .unwrap_or(render_rows.len());
+            (index, at)
+        });
+        let markdown = message.and_then(|_| {
+            let data = request.workflow_form()?.get("markdown")?;
+            let old = previous_by_id
+                .get(key.as_str())
+                .and_then(|old| match &old.value {
+                    TimelineRenderRow::PendingRequest(row)
+                        if row.request.workflow_message()?["messageVersion"]
+                            == request.workflow_message()?["messageVersion"] =>
+                    {
+                        row.markdown.as_ref()
+                    }
+                    _ => None,
+                });
+            // A revision changes the Markdown, never the identity of the row.
+            if let Some(old) = old {
+                return Some(old.clone());
+            }
+            let doc = serde_json::from_value(data.clone()).ok()?;
+            Some(Arc::new(super::markdown::MarkdownPresentation::project(
+                &format!("{}:{}:{}", id.len(), id, key),
+                &doc,
+                None,
+                revision,
+            )))
+        });
+        let questionnaire = message.is_none() && request.workflow_form().is_some();
+        let row = TimelineRenderRow::PendingRequest(TimelinePendingRequestRow {
+            key,
+            request,
+            author,
+            markdown,
+        });
+        if let Some(index) = position {
+            positioned.push((index, row));
+        } else if questionnaire {
+            questionnaires.push(row);
+        } else {
+            floating.push(row);
+        }
+    }
+    if !positioned.is_empty() {
+        positioned.sort_by_key(|(position, _)| *position);
+        let mut merged = Vec::with_capacity(render_rows.len() + positioned.len());
+        let mut rows = render_rows.into_iter();
+        let mut previous = 0;
+        for ((index, _), row) in positioned {
+            merged.extend(rows.by_ref().take(index - previous));
+            previous = index;
+            merged.push(row);
+        }
+        merged.extend(rows);
+        render_rows = merged;
+    }
     let running_ix = render_rows
         .iter()
         .position(|row| {
@@ -420,21 +544,8 @@ pub(crate) fn project(
             )
         })
         .unwrap_or(render_rows.len());
-    let mut seen = HashSet::new();
-    let pending = pending
-        .filter_map(|(request, author)| {
-            let key = format!("timeline-pending-request::{}", request.request_id);
-            seen.insert(key.clone())
-                .then_some(TimelineRenderRow::PendingRequest(
-                    TimelinePendingRequestRow {
-                        key,
-                        request,
-                        author,
-                    },
-                ))
-        })
-        .collect::<Vec<_>>();
-    render_rows.splice(running_ix..running_ix, pending);
+    render_rows.splice(running_ix..running_ix, floating);
+    render_rows.extend(questionnaires);
 
     let mut inserted = Vec::new();
     let mut replaced = Vec::new();
@@ -723,6 +834,19 @@ pub fn project_timeline_groups(
                     _ => None,
                 });
                 (value.author.clone(), implicit || matches!(value.kind, TimelineRowKind::UserMessage { .. }), implicit || matches!(value.kind, TimelineRowKind::UserMessage { .. }) && value.author.as_ref().is_some_and(|author| matches!(&author.actor, pioneer_protocol::PersistedActorRef::Principal(principal) if Some(principal.as_str()) == current_principal_id)), matches!(value.kind, TimelineRowKind::RunningTurn(_)), turn_id)
+            }
+            TimelineRenderRow::PendingRequest(value)
+                if value
+                    .request
+                    .workflow_message()
+                    .is_some_and(|q| q["answer"].is_object()) =>
+            {
+                let mine = value
+                    .request
+                    .workflow_form()
+                    .and_then(|data| data["owner"].as_str())
+                    .is_some_and(|owner| Some(owner) == current_principal_id);
+                (None, true, mine, false, None)
             }
             TimelineRenderRow::PendingRequest(value) => (
                 value.author.clone(),

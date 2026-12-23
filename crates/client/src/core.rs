@@ -141,6 +141,7 @@ pub enum ClientScope {
     TaskInbox {
         workspace_id: String,
     },
+    WorkflowReviewAlert,
     Task {
         task_id: Option<String>,
     },

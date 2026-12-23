@@ -4,9 +4,8 @@ use super::TimelinePresentationContext;
 use super::TimelineRenderModel;
 use super::markdown::timeline_message_text_bottom_inset;
 use crate::screen::TimelineView;
-use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::v_flex;
-use gpui_kit::component::v_virtual_list;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -69,34 +68,27 @@ impl TimelineView {
             }
         }
 
-        let thread_id = self.thread_id.clone();
-        let active_thread_id = Some(thread_id.as_str());
         let projection = model.projection.clone();
-
-        // First composition mounts the same stock list to obtain its actual
-        // pane width. Window width includes sidebars and is not a row constraint.
-        if self
-            .thread_timeline_view_state
-            .scroll_handle
-            .bounds()
-            .size
-            .width
-            <= px(1.)
-        {
+        let rows = model.rows.clone();
+        // Measure against the conversation pane, excluding sidebars.
+        let width = self.thread_timeline_view_state.viewport.size.width;
+        if width <= px(1.) {
             return;
         }
-        let list_width = self.timeline_content_width(window);
+        let list_width = width.max(px(280.));
         let content_width = self.timeline_entry_content_width(list_width);
-
-        let rows = model.rows.clone();
-
-        let should_follow_bottom =
-            self.sync_timeline_scroll(active_thread_id, projection.as_ref(), rows.as_ref());
-        // Coalescing layout inputs must retain an already requested follow until
-        // commit. A user scroll event can cancel it while measurement is pending.
-        self.thread_timeline_view_state
-            .borrow_mut()
-            .pending_follow_bottom |= should_follow_bottom;
+        // An empty loading frame has no row identities to reconcile yet.
+        if !rows.is_empty() && !self.thread_timeline_view_state.expanded.is_empty() {
+            let live = projection
+                .timeline
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .chain(rows.iter().filter_map(Self::timeline_render_row_toggle_key))
+                .collect::<std::collections::HashSet<_>>();
+            self.thread_timeline_view_state
+                .expanded
+                .retain(|id| live.contains(id.as_str()));
+        }
         let presentation_context = TimelinePresentationContext {
             task_child_thread: self.active_task_thread_navigation().is_some(),
         };
@@ -134,7 +126,7 @@ impl TimelineView {
         if measurement.entries.is_empty() {
             measure.finish(pioneer_observability::updates::Fact::Accepted);
             self.measurement_coordinator.accept(ticket);
-            let item_sizes = self.layout_store.commit(order, Vec::new());
+            let item_sizes = self.commit_message_rows(order, Vec::new(), cx);
             let layout_index =
                 TimelineLayoutIndex::from_store(grouping.clone(), self.layout_store.index.clone());
             self.commit_timeline_layout(
@@ -198,7 +190,7 @@ impl TimelineView {
                         view.measurement_coordinator.accept(ticket);
                         view.measurement_coordinator.draw = None;
                         view.layout_store.body_heights.extend(bodies);
-                        let item_sizes = view.layout_store.commit(order, measured);
+                        let item_sizes = view.commit_message_rows(order, measured, cx);
                         let layout_index = TimelineLayoutIndex::from_store(
                             grouping.clone(),
                             view.layout_store.index.clone(),
@@ -216,8 +208,7 @@ impl TimelineView {
                             },
                             cx,
                         );
-                        super::controller::DesktopTimelineController::schedule(view, window, cx);
-                        cx.notify();
+                        super::controller::DesktopTimelineController::schedule(view, cx);
                     });
                 });
             }),
@@ -359,33 +350,21 @@ impl TimelineView {
         }
         self.retained_context = Some(context);
 
-        let should_follow_bottom = {
-            let mut state = self.thread_timeline_view_state.borrow_mut();
-            let follow = state.pending_follow_bottom && !state.autoscroll_paused_by_user;
-            state.pending_follow_bottom = false;
-            follow
-        };
-        self.thread_timeline_view_state
-            .borrow_mut()
-            .reconcile_scroll(
-                Some(&self.thread_id),
-                prepared.model.rows.clone(),
-                prepared.item_sizes.clone(),
-                &self.thread_timeline_view_state.scroll_handle,
-                should_follow_bottom,
-            );
         self.thread_timeline_view_state.prepared = Some(prepared);
     }
 
     fn timeline_measurement_pass(&self, cx: &Context<Self>) -> AnyElement {
         let measurement = self.measurement_coordinator.draw.clone();
-        let scroll = self.thread_timeline_view_state.scroll_handle.clone();
-        let bounds = self.thread_timeline_view_state.viewport;
-        let offset = self.thread_timeline_view_state.viewport_offset;
-        let rem = self.thread_timeline_view_state.layout_rem;
-        let text_style = self.thread_timeline_view_state.layout_text_style.clone();
-        let locale = self.thread_timeline_view_state.layout_locale.clone();
-        let visible = self.thread_timeline_view_state.visible;
+        let state = &self.thread_timeline_view_state;
+        let scroller = state.scroller.clone();
+        let bounds = state.viewport;
+        let top = state.viewport_top;
+        let pending = state.reconciliation_pending;
+        let measuring = measurement.is_some();
+        let rem = state.layout_rem;
+        let text_style = state.layout_text_style.clone();
+        let locale = state.layout_locale.clone();
+        let visible = state.visible;
         let entity = cx.weak_entity();
         canvas(
             move |_, window, cx| {
@@ -397,12 +376,14 @@ impl TimelineView {
                     measure(window, cx);
                 }
             },
-            move |_, _, window, cx| {
-                // The stock handle is committed by paint. Deliver only changed
-                // geometry; no viewport mutation or notify occurs during layout.
+            move |pane, _, window, cx| {
+                // The list has finished laying out its rows. Read its logical
+                // position for visibility and prefetch, never to drive scrolling.
                 if visible
-                    && (scroll.bounds() != bounds
-                        || scroll.offset() != offset
+                    && !measuring
+                    && (pending
+                        || pane != bounds
+                        || scroller.read(cx).logical_scroll_top() != top
                         || window.rem_size() != rem
                         || window.text_style() != text_style
                         || rust_i18n::locale().as_bytes() != locale.as_bytes())
@@ -421,7 +402,7 @@ impl TimelineView {
                                     view.reconcile_timeline(window, cx);
                                 }
                                 super::controller::DesktopTimelineController::viewport(
-                                    view, window, cx,
+                                    view, pane, window, cx,
                                 );
                             }
                         });
@@ -450,18 +431,6 @@ impl TimelineView {
                 .debug_selector(|| "thread-empty-timeline".into())
                 .relative()
                 .size_full()
-                .child(
-                    v_virtual_list(
-                        cx.entity(),
-                        "thread-timeline-virtual-list",
-                        std::rc::Rc::new(Vec::new()),
-                        |_, _, _, _| Vec::<AnyElement>::new(),
-                    )
-                    .gap_0()
-                    .p_0()
-                    .with_sizing_behavior(ListSizingBehavior::Auto)
-                    .track_scroll(&self.thread_timeline_view_state.scroll_handle),
-                )
                 .when(empty, |this| {
                     this.child(
                         v_flex()
@@ -522,67 +491,45 @@ impl TimelineView {
             content_width,
             list_width,
         } = prepared;
-        let render_sizes = item_sizes.clone();
-        let timeline_avatar_rail = self.render_timeline_avatar_rail(
-            layout_index,
-            self.thread_timeline_view_state.scroll_handle.clone(),
-            content_width,
-            list_width,
-            cx,
-        );
+        let timeline_avatar_rail =
+            self.render_timeline_avatar_rail(layout_index, content_width, list_width, cx);
 
         let element = div()
             .w_full()
             .h_full()
             .relative()
             .overflow_hidden()
-            .on_scroll(cx.listener(|view, event: &ScrollEvent, window, cx| {
-                super::controller::DesktopTimelineController::dispatch(view, &super::controller::TimelineAction::Scroll { delta_y: event.delta.pixel_delta(window.line_height()).y }, window, cx);
-            }))
-            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, cx| { if event.pressed_button == Some(MouseButton::Left) { super::controller::DesktopTimelineController::schedule(view, window, cx); } }))
             .child(
-                v_virtual_list(
-                    cx.entity(),
-                    "thread-timeline-virtual-list",
-                    item_sizes,
-                    move |_, visible_range, _, cx| {
-                        let visible_indices = visible_range.collect::<Vec<_>>();
+                MessageScroller::new(
+                    "thread-timeline-messages",
+                    self.thread_timeline_view_state.scroller.clone(),
+                    move |ix, _, _| {
                         pioneer_client::timeline::diagnostics::record_qualification_diagnostic!(record_timeline(
                             pioneer_client::timeline::diagnostics::TimelineStage::VisibleRowTraversal,
                             pioneer_client::timeline::diagnostics::DiagnosticAction::Executed,
-                            u64::try_from(visible_indices.len()).unwrap_or(u64::MAX),
+                            1,
                         ));
-                        let elements = visible_indices
-                            .into_iter()
-                            .map(|ix| slots[ix].render(render_sizes[ix].height, cx))
-                            .collect::<Vec<_>>();
+                        let element = slots[ix].render(item_sizes[ix].height);
                         pioneer_client::timeline::diagnostics::record_qualification_diagnostic!(record_timeline(
                             pioneer_client::timeline::diagnostics::TimelineStage::VisibleRowElementBuild,
                             pioneer_client::timeline::diagnostics::DiagnosticAction::Completed,
-                            u64::try_from(elements.len()).unwrap_or(u64::MAX),
+                            1,
                         ));
-                        elements
+                        element
                     },
                 )
-                .gap_0()
-                .p_0()
-                .with_sizing_behavior(ListSizingBehavior::Auto)
-                .track_scroll(&self.thread_timeline_view_state.scroll_handle),
+                .with_jump_button_label(t!("timeline.jump_to_latest").to_string())
+                // Keep the row beneath the button clickable only outside its hitbox.
+                .with_jump_button_renderer(|button| button.block_mouse_except_scroll())
+                // Timeline rows already include all message spacing.
+                .with_list_style(StyleRefinement::default().p_0())
+                .with_row_style(StyleRefinement::default().p_0()),
             )
             .child(timeline_avatar_rail)
             .child(self.timeline_measurement_pass(cx))
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .child(Scrollbar::vertical(&self.thread_timeline_view_state.scroll_handle)),
-            )
             .into_any_element();
         let state = &self.thread_timeline_view_state;
-        let bounds = state.scroll_handle.bounds();
+        let bounds = state.viewport;
         if state.visible
             && window.is_visible()
             && bounds.size.width > px(0.)
@@ -595,8 +542,8 @@ impl TimelineView {
                         && current.revision() == snapshot.revision()
                 })
             }) {
-                // Exactly this accepted membership/order was supplied to the
-                // virtual list. This does not confirm offscreen row content.
+                // The scroller received this exact row order. Offscreen row
+                // content still needs its own render observation.
                 model.update.observe_row(
                     snapshot.thread_id(),
                     snapshot.generation(),

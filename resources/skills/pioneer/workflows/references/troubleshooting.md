@@ -2,7 +2,9 @@
 
 ## A request failed
 
-- For `ambiguous_resume_label`, read the root run and select one pending `suspensionId` by step and child address. Send only that selector with the authorized data answer.
+- For `ambiguous_resume_label`, select one pending form field (`kind=input`) by step and child address on the root run. Send its `suspensionId` with the user's answer.
+- For `human_reply_required` on a message, leave the question in the timeline. Never retry with another label, a guessed answer or a fork override.
+- For `invalid_message_path`, check that the preceding output at `messagePath` is a nonempty string. Use `/text` for the default agent output or omit the path for a fixed description.
 - For `invalid-template`, replace double braces with `${inputData.field}`. A mapping with a step array reads the first available non-null result before resolving the requested path.
 - A `tripwire` is a deliberate stop. Check `tripwire.reason`, `stepId` and `metadata`. The retry flag is informational.
 

@@ -13033,6 +13033,33 @@ async fn generic_non_shell_tool_progress_delta_is_live_only() {
 }
 
 #[test]
+fn timeline_user_message_preserves_lines_indentation_and_input_order() {
+    use pioneer_protocol::UserInput;
+    let text = |value: &str| UserInput::Text {
+        text: value.into(),
+        text_elements: Vec::new(),
+    };
+    let message = "Plan\n\n    first  step\n\tsecond step\n\n3\n4\n5";
+    assert_eq!(super::timeline_user_message_text(&[text(message)]), message);
+    let inputs = [
+        text(message),
+        UserInput::Image {
+            url: "image".into(),
+        },
+        text(" \n "),
+        UserInput::Mention {
+            name: "Alex".into(),
+            path: "alex".into(),
+        },
+        text("  end\n"),
+    ];
+    assert_eq!(
+        super::timeline_user_message_text(&inputs),
+        format!("{message}\nmention: Alex\n  end\n")
+    );
+}
+
+#[test]
 fn fallback_title_from_first_user_text_truncates_to_six_words() {
     let title = super::fallback_title_from_first_user_text("один два три четыре пять шесть семь")
         .expect("fallback title should be generated");

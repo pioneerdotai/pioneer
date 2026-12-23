@@ -156,6 +156,11 @@ impl TimelineView {
         self.row_registry = Default::default();
         self.avatar_activities = RefCell::new(TimelineAvatarActivities::new(cx));
         self.layout_store = Default::default();
+        self.thread_timeline_view_state.return_anchor = None;
+        self.thread_timeline_view_state.expanded.clear();
+        self.thread_timeline_view_state
+            .scroller
+            .update(cx, |state, cx| state.reset(0, cx));
         self.markdown_highlights.borrow_mut().clear();
         self.thread_timeline_terminal_item.borrow_mut().clear();
     }
@@ -178,6 +183,11 @@ impl TimelineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !visible {
+            for view in self.pending_request_views.values() {
+                view.update(cx, |view, cx| view.save_workflow_draft(window, cx));
+            }
+        }
         self.set_viewport_visible(visible, cx);
         self.thread_bindings.set_active(visible);
         if visible {
@@ -616,7 +626,7 @@ impl TimelineView {
                 workspace_input: None,
                 avatar_http: None,
                 member_avatar_state,
-                thread_timeline_view_state: Default::default(),
+                thread_timeline_view_state: crate::timeline::state::TimelineViewState::new(cx),
                 timeline_access_revoked: false,
                 retained_context: None,
                 row_registry: Default::default(),
@@ -630,16 +640,12 @@ impl TimelineView {
                 message_deletion_view: None,
                 native_generation: Cell::new(0),
                 _binding_task: binding_task,
-                _bounds: cx.observe_window_bounds(window, |view, window, cx| {
-                    crate::timeline::controller::DesktopTimelineController::schedule(
-                        view, window, cx,
-                    )
+                _bounds: cx.observe_window_bounds(window, |view, _, cx| {
+                    crate::timeline::controller::DesktopTimelineController::schedule(view, cx)
                 }),
                 _activation: cx.observe_window_activation(window, |view, window, cx| {
                     if window.is_window_active() {
-                        crate::timeline::controller::DesktopTimelineController::schedule(
-                            view, window, cx,
-                        );
+                        crate::timeline::controller::DesktopTimelineController::schedule(view, cx);
                     } else {
                         crate::timeline::controller::DesktopTimelineController::exit(view);
                     }
@@ -1057,6 +1063,117 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn parent_and_child_keep_independent_positions_when_the_composer_resizes(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{ListOffset, Pixels, VisualTestContext, px};
+        struct Pair {
+            parent: Entity<TimelineView>,
+            child: Entity<TimelineView>,
+            height: Pixels,
+        }
+        impl Render for Pair {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(500.))
+                    .flex()
+                    .flex_col()
+                    .child(div().h(self.height).child(self.parent.clone()))
+                    .child(div().h(self.height).child(self.child.clone()))
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let client = Arc::new(ClientCore::new());
+        for id in ["parent", "child"] {
+            crate::test_support::install_thread_timeline(
+                &client,
+                id,
+                "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight",
+            );
+        }
+        let (registrar, deliver) = crate::test_support::binding_router(client.clone());
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let mut mount = |id: &str, mount| {
+                TimelineView::new(
+                    client.clone(),
+                    id.into(),
+                    ThreadBindings::new(registrar.clone(), id, vec![]),
+                    Arc::new(crate::test_support::ThreadPorts),
+                    Arc::new(crate::test_support::ThreadPorts),
+                    mount,
+                    window,
+                    cx,
+                )
+            };
+            let parent = mount("parent", 1);
+            let child = mount("child", 2);
+            let pair = cx.new(|_| Pair {
+                parent,
+                child,
+                height: px(80.),
+            });
+            Root::new(pair, window, cx)
+        });
+        deliver();
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        };
+        draw(cx);
+        let pair = root.read_with(cx, |root, _| {
+            root.view().clone().downcast::<Pair>().unwrap()
+        });
+        let (parent, child) =
+            pair.read_with(cx, |pair, _| (pair.parent.clone(), pair.child.clone()));
+        let assert_latest = |view: &Entity<TimelineView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                let state = &view.thread_timeline_view_state;
+                let scroller = state.scroller.read(cx);
+                let row_height = state.prepared.as_ref().unwrap().item_sizes[0].height;
+                assert!(scroller.is_following_tail());
+                assert_eq!(scroller.item_count(), 1);
+                assert!(row_height > state.viewport.size.height);
+                let top = scroller.logical_scroll_top();
+                assert_eq!(top.item_ix, 0);
+                assert!(
+                    (top.offset_in_item + state.viewport.size.height - row_height).abs() <= px(1.)
+                );
+            });
+        };
+        assert_latest(&parent, cx);
+        assert_latest(&child, cx);
+        let saved = ListOffset {
+            item_ix: 0,
+            offset_in_item: px(8.),
+        };
+        parent.update(cx, |view, cx| {
+            view.thread_timeline_view_state
+                .scroller
+                .update(cx, |state, cx| {
+                    assert!(state.scroll_to_offset(saved, cx));
+                });
+        });
+        draw(cx);
+        pair.update(cx, |pair, cx| {
+            pair.height = px(112.);
+            cx.notify();
+        });
+        draw(cx);
+        assert_latest(&child, cx);
+        parent.read_with(cx, |view, cx| {
+            let state = &view.thread_timeline_view_state;
+            assert_eq!(state.viewport.size.height, px(112.));
+            assert_eq!(state.scroller.read(cx).logical_scroll_top(), saved);
+            assert!(!state.scroller.read(cx).is_following_tail());
+        });
+        parent.update(cx, |view, cx| view.jump_to_latest(cx));
+        draw(cx);
+        assert_latest(&parent, cx);
+    }
+
+    #[gpui_kit::test]
     fn mounted_screen_uses_client_rows_and_unmount_releases_the_stock_viewport(
         cx: &mut TestAppContext,
     ) {
@@ -1108,9 +1225,9 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        // Redrawing the host can drop the last screen handle. Flush the next
-        // GPUI effect cycle so TimelineView::drop runs before we publish again.
-        cx.update(|_, _| {});
+        // The last frame can retain the screen until the empty host is drawn.
+        // Let GPUI release the entity and its subscriptions before redelivery.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
         weak.assert_released();
         deliver();
         assert!(

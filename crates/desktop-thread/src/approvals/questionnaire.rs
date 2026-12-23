@@ -6,6 +6,31 @@ use pioneer_client::cli_runtime::approvals::{PendingRequestOrigin, save_secrets}
 
 use serde_json::{Value, json};
 
+// Only workflow questionnaire values survive navigation. Editors, observers,
+// native permissions and credential requests remain owned by the mounted view.
+struct SavedForm {
+    client: std::sync::Weak<ClientCore>,
+    auth: (u64, Option<u64>),
+    current: Option<String>,
+    fields: std::collections::BTreeMap<String, (Value, QuestionnaireAnswer, Option<String>)>,
+}
+type FormKey = (WindowId, String, String, String, String);
+struct WindowForms {
+    drafts: std::collections::HashMap<FormKey, SavedForm>,
+    _closed: Subscription,
+}
+impl Global for WindowForms {}
+
+fn form_key(window: &Window, thread: &str, request: &PendingRequest) -> Option<FormKey> {
+    Some((
+        window.window_handle().window_id(),
+        request.workspace_id.clone(),
+        thread.to_owned(),
+        request.request_id.clone(),
+        request.workflow_form()?["runId"].as_str()?.to_owned(),
+    ))
+}
+
 #[derive(Default)]
 pub(super) struct WorkflowDrafts {
     current: Option<String>,
@@ -94,7 +119,7 @@ fn workflow_item(
 const DECISION: &str = "decision";
 
 pub(super) fn uses_questionnaire(request: &PendingRequest) -> bool {
-    request.workflow_form().is_some()
+    (request.workflow_form().is_some() && request.workflow_message().is_none())
         || matches!(request.origin, PendingRequestOrigin::NativePermissionGate)
         || matches!(
             request.kind,
@@ -275,6 +300,112 @@ impl ApprovalForm {
 }
 
 impl PendingRequestView {
+    pub(crate) fn save_workflow_draft(&self, window: &Window, cx: &mut App) {
+        if self.workflow.fields.is_empty() {
+            return;
+        }
+        let input = self.binding.input.borrow();
+        let Some(request) = input
+            .as_ref()
+            .filter(|p| p.can_respond)
+            .and_then(|p| p.request.as_ref())
+        else {
+            return;
+        };
+        let Some(key) = form_key(window, &self.thread_id, request) else {
+            return;
+        };
+        let Some(questions) = request
+            .workflow_form()
+            .and_then(|f| f["questions"].as_array())
+        else {
+            return;
+        };
+        let fields = self
+            .workflow
+            .fields
+            .iter()
+            .filter_map(|(id, field)| {
+                let question = questions.iter().find(|q| q["id"] == id.as_str())?;
+                let answer = field.state.read(cx).answer(id)?;
+                let text = field
+                    .textarea
+                    .as_ref()
+                    .map(|area| area.read(cx).value().to_string());
+                Some((id.clone(), (question.clone(), answer, text)))
+            })
+            .collect();
+        if !cx.has_global::<WindowForms>() {
+            let closed = cx.on_window_closed(|cx, id| {
+                cx.update_global::<WindowForms, _>(|store, _| {
+                    store.drafts.retain(|key, _| key.0 != id);
+                });
+            });
+            cx.set_global(WindowForms {
+                drafts: Default::default(),
+                _closed: closed,
+            });
+        }
+        let saved = SavedForm {
+            client: Arc::downgrade(&self.client),
+            auth: self.client.current_auth_ticket(),
+            current: self.workflow.current.clone(),
+            fields,
+        };
+        let pending = self.client.pending_request_snapshot();
+        cx.update_global::<WindowForms, _>(|store, _| {
+            store.drafts.retain(|k, old| {
+                k.0 != key.0
+                    || (old.client.ptr_eq(&saved.client)
+                        && old.auth == saved.auth
+                        && pending
+                            .iter()
+                            .any(|r| r.workspace_id == k.1 && r.request_id == k.3))
+            });
+            store.drafts.insert(key, saved);
+        });
+    }
+
+    fn restore_workflow_draft(
+        &mut self,
+        request: &PendingRequest,
+        questions: &[Value],
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workflow.fields.is_empty() || !cx.has_global::<WindowForms>() {
+            return;
+        }
+        let Some(key) = form_key(window, &self.thread_id, request) else {
+            return;
+        };
+        let Some(saved) = cx.update_global::<WindowForms, _>(|store, _| store.drafts.remove(&key))
+        else {
+            return;
+        };
+        if !saved.client.ptr_eq(&Arc::downgrade(&self.client))
+            || saved.auth != self.client.current_auth_ticket()
+        {
+            return;
+        }
+        for (id, (question, answer, text)) in saved.fields {
+            if !questions.contains(&question) {
+                continue;
+            }
+            let form = ApprovalForm::new(request, generation, Some(&question), window, cx);
+            if let (Some(area), Some(text)) = (&form.textarea, text) {
+                area.update(cx, |s, cx| s.set_value(text, window, cx));
+            } else {
+                form.state.update(cx, |state, cx| {
+                    let _ = state.set_answer(&id, answer, window, cx);
+                });
+            }
+            self.workflow.fields.insert(id, form);
+        }
+        self.workflow.current = saved.current;
+    }
+
     fn form_active(&self, generation: u64) -> bool {
         self.binding.input.borrow().as_ref().is_some_and(|p| {
             p.can_respond
@@ -436,6 +567,7 @@ impl PendingRequestView {
                 .as_array()
                 .map(Vec::as_slice)
                 .unwrap_or_default();
+            self.restore_workflow_draft(request, questions, generation, window, cx);
             // Independent waits can arrive or finish while the user is typing.
             // Keep editors by suspension ID and create one only when selected.
             self.workflow
@@ -900,7 +1032,23 @@ mod tests {
                 assert_eq!(retained.read(cx).value().to_string(), "First\nSecond");
             });
         });
-        show(cx, 10, json!([title]));
+        // A thread switch drops the editors. A fresh mount restores the
+        // live question and its value, even after a generation change.
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.save_workflow_draft(window, cx);
+                v.workflow = Default::default();
+            })
+        });
+        show(cx, 10, json!([title, notes]));
+        cx.update(|_, cx| {
+            let draft = &view.read(cx).workflow;
+            assert_eq!(draft.current.as_deref(), Some("notes"));
+            let restored = draft.fields["notes"].textarea.as_ref().unwrap();
+            assert_ne!(restored.entity_id(), editor.entity_id());
+            assert_eq!(restored.read(cx).value().to_string(), "First\nSecond");
+        });
+        show(cx, 11, json!([title]));
         cx.update(|_, cx| {
             let draft = &view.read(cx).workflow;
             assert_eq!(draft.current.as_deref(), Some("title"));

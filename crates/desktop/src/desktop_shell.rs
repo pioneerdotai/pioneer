@@ -1,6 +1,7 @@
 //! Window composition through retained capability roots.
 use crate::app_context::MainAppContexts;
 use crate::desktop_navigation::*;
+use crate::thread_positions::MainThreadPositions;
 use crate::{desktop_navigation::DesktopNavigationStore, shell_state::ShellStateStore};
 use crate::{settings::WindowThemePreference, window};
 use gpui_kit::component::{
@@ -21,6 +22,20 @@ use pioneer_desktop_apps::{AppPlacement, AppThreadRequest};
 use std::sync::Arc;
 
 struct DesktopUpdateApplyFailedNotification;
+
+struct ReviewAlerts(tokio::sync::watch::Sender<u64>);
+impl pioneer_desktop_foundation::ClientPublicationSink for ReviewAlerts {
+    fn publish(&self, publication: pioneer_client::core::ClientPublicationReference) {
+        let sequence = publication.snapshot().sequence().get();
+        self.0.send_if_modified(|previous| {
+            if sequence <= *previous {
+                return false;
+            }
+            *previous = sequence;
+            true
+        });
+    }
+}
 
 pub(crate) fn new_desktop_update_banner(
     cx: &mut App,
@@ -90,6 +105,7 @@ fn thread_view_target(
 
 pub(crate) struct DesktopShellView {
     thread: Option<(String, Entity<pioneer_desktop_thread::ThreadView>)>,
+    parent_positions: MainThreadPositions,
     thread_events: Option<Subscription>,
     file_viewer: Option<crate::file_viewer::FileViewer>,
     main_app_contexts: MainAppContexts,
@@ -127,6 +143,7 @@ pub(crate) struct DesktopShellView {
     _layout_subscription: Subscription,
     _activation_subscription: Subscription,
     route_task: Option<Task<()>>,
+    _review_alerts: Task<()>,
     close_task: Option<Task<()>>,
     mounted_route: Arc<DesktopRouteSnapshot>,
 }
@@ -656,6 +673,33 @@ impl DesktopShellView {
             view.sync_sidebar_width(cx);
             cx.notify();
         });
+        let scope = pioneer_client::core::ClientScope::WorkflowReviewAlert;
+        let initial = client
+            .snapshot(&scope)
+            .map_or(0, |p| p.snapshot().sequence().get());
+        let (sender, mut alerts) = tokio::sync::watch::channel(initial);
+        let sink: Arc<dyn pioneer_desktop_foundation::ClientPublicationSink> =
+            Arc::new(ReviewAlerts(sender));
+        let registration = registrar.register(scope, Arc::downgrade(&sink));
+        let review_alerts = cx.spawn_in(window, async move |view, cx| {
+            let _binding = (registration, sink);
+            while alerts.changed().await.is_ok() {
+                if view
+                    .update_in(cx, |view, window, cx| {
+                        if view.can_notify && !view.setup_required {
+                            window.push_notification(
+                                gpui_kit::component::notification::Notification::new()
+                                    .title(t!("timeline.workflow.attention").to_string()),
+                                cx,
+                            );
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let mut changes = navigation.watch();
         let route_task = cx.spawn_in(window, async move |view, cx| {
             while changes.changed().await.is_ok() {
@@ -717,7 +761,9 @@ impl DesktopShellView {
         });
         let mut view = Self {
             thread: None,
+            parent_positions: MainThreadPositions::default(),
             thread_events: None,
+            _review_alerts: review_alerts,
             file_viewer: None,
             main_app_contexts: MainAppContexts::default(),
             floating_chats: Vec::new(),
@@ -825,6 +871,12 @@ impl DesktopShellView {
         };
         self.main_app_contexts.retain_current(&client);
         let target = thread_view_target(&self.navigation, &client, window.is_window_active());
+        self.parent_positions.reconcile(
+            target.as_deref(),
+            self.navigation.snapshot().navigation().lineage(),
+            self.thread.as_ref(),
+            cx,
+        );
         if self.thread.as_ref().map(|(id, _)| id) == target.as_ref() {
             if let Some((_, thread)) = &self.thread
                 && thread.read(cx).is_visible() != visible
@@ -840,7 +892,9 @@ impl DesktopShellView {
         let Some(config) = thread_view_config(client, registrar, thread_id.clone()) else {
             return;
         };
-        let config = config.with_pending_app_context(self.main_app_contexts.for_mount(&thread_id));
+        let config = config
+            .with_pending_app_context(self.main_app_contexts.for_mount(&thread_id))
+            .with_reading_position(self.parent_positions.take(&thread_id));
         let thread = pioneer_desktop_thread::ThreadView::new(config, window, cx);
         self.thread_events = Some(cx.subscribe_in(
             &thread,
@@ -1251,6 +1305,7 @@ impl DesktopShellView {
             .update(cx, |layout, cx| layout.persist(window, cx));
         self.route_task.take();
         self.retire_thread(window, cx);
+        self.parent_positions.clear();
         self.main_app_contexts.clear();
         self.identity_task.take();
         self.identity.take();

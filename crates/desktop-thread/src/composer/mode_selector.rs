@@ -170,9 +170,28 @@ impl ComposerView {
             .as_deref()
             .map(str::to_owned)
             .unwrap_or_else(|| t!("timeline.message.unknown_author").to_string());
-        let preview = target
-            .preview
-            .unwrap_or_else(|| t!("timeline.message.reply_unavailable").to_string());
+        let label = if target.workflow_request_id.is_some() {
+            t!("timeline.workflow.answer_to", title = label).to_string()
+        } else if target.workflow_quote.is_some() {
+            t!("timeline.workflow.quote_from", title = label).to_string()
+        } else {
+            label
+        };
+        let changed = target.workflow_request_id.as_deref().is_some_and(|id| {
+            self.client
+                .approval_action_snapshot(&self.thread_id, id)
+                .is_some_and(|p| {
+                    p.request.is_some()
+                        && p.workflow_message_version() != target.workflow_message_version
+                })
+        });
+        let preview = if changed {
+            t!("timeline.workflow.changed").to_string()
+        } else {
+            target
+                .preview
+                .unwrap_or_else(|| t!("timeline.message.reply_unavailable").to_string())
+        };
 
         h_flex()
             .id(SharedString::from(format!(

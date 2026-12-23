@@ -5609,18 +5609,13 @@ impl MessageProcessor {
         item_id: &str,
         input: &[pioneer_protocol::UserInput],
     ) -> anyhow::Result<Option<(String, Vec<pioneer_protocol::UserMessageAttachment>)>> {
-        let mut text_parts = Vec::new();
         let mut attachments = Vec::new();
         let mut bound_artifact_ids = Vec::new();
 
         for (index, value) in input.iter().enumerate() {
             match value {
-                pioneer_protocol::UserInput::Text { text, .. } => {
-                    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if !normalized.is_empty() {
-                        text_parts.push(normalized);
-                    }
-                }
+                pioneer_protocol::UserInput::Text { .. }
+                | pioneer_protocol::UserInput::Mention { .. } => {}
                 pioneer_protocol::UserInput::Image { url } => {
                     attachments
                         .push(pioneer_protocol::UserMessageAttachment::Image { url: url.clone() });
@@ -5663,9 +5658,6 @@ impl MessageProcessor {
                     });
                 }
                 pioneer_protocol::UserInput::SpeechVoice { .. } => {}
-                pioneer_protocol::UserInput::Mention { name, .. } => {
-                    text_parts.push(format!("mention: {name}"));
-                }
                 pioneer_protocol::UserInput::Artifact {
                     artifact_id,
                     version_id,
@@ -5721,13 +5713,32 @@ impl MessageProcessor {
             .await;
         }
 
-        let text = text_parts.join("\n");
+        let text = timeline_user_message_text(input);
         if text.is_empty() && attachments.is_empty() {
             Ok(None)
         } else {
             Ok(Some((text, attachments)))
         }
     }
+}
+
+/// Live item events and subsequent history pages must show the same authored
+/// text. Only a title or a preview may collapse whitespace.
+fn timeline_user_message_text(input: &[pioneer_protocol::UserInput]) -> String {
+    use pioneer_protocol::UserInput;
+    use std::borrow::Cow;
+
+    input
+        .iter()
+        .filter_map(|part| match part {
+            UserInput::Text { text, .. } if !text.trim().is_empty() => {
+                Some(Cow::Borrowed(text.as_str()))
+            }
+            UserInput::Mention { name, .. } => Some(Cow::Owned(format!("mention: {name}"))),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn user_message_item_id(turn_id: &str) -> String {

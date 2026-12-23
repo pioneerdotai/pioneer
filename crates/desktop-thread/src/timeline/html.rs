@@ -22,6 +22,38 @@ use std::{
 };
 use tokio::sync::watch;
 
+impl TimelineView {
+    // Native webviews consume wheel events outside GPUI. Translate their pixel
+    // deltas into the same row coordinates the scroller uses for navigation.
+    fn scroll_from_html(&self, delta: Pixels, cx: &mut Context<Self>) {
+        let state = &self.thread_timeline_view_state;
+        let Some(prepared) = &state.prepared else {
+            return;
+        };
+        let height = state.viewport.size.height;
+        let top = state.scroller.read(cx).logical_scroll_top();
+        let target = (prepared.layout_index.viewport_origin(top, height) + delta).max(px(0.));
+        let index = self.layout_store.index.borrow();
+        let end = index.origin(index.len()).unwrap_or_default();
+        state.scroller.update(cx, |scroller, cx| {
+            if target + height >= end {
+                scroller.scroll_to_end(cx);
+            } else {
+                let item_ix = index.lower_bound(target);
+                if let Some(origin) = index.origin(item_ix) {
+                    scroller.scroll_to_offset(
+                        ListOffset {
+                            item_ix,
+                            offset_in_item: target - origin,
+                        },
+                        cx,
+                    );
+                }
+            }
+        });
+    }
+}
+
 fn html_download_operation_id(identity: &ArtifactActionIdentity) -> String {
     format!("html-{}", identity.generation)
 }
@@ -454,8 +486,7 @@ impl HtmlView {
                 }
                 view.layout_store.invalidate_row(&id);
                 view.reconcile_timeline(window, cx);
-                DesktopTimelineController::schedule(view, window, cx);
-                cx.notify();
+                DesktopTimelineController::schedule(view, cx);
             });
         });
     }
@@ -534,20 +565,8 @@ impl HtmlView {
                                                 if !owner.thread_timeline_view_state.visible {
                                                     return;
                                                 }
-                                                let scroll = owner
-                                                    .thread_timeline_view_state
-                                                    .scroll_handle
-                                                    .clone();
-                                                let mut offset = scroll.offset();
                                                 let delta = px(delta.clamp(-10000., 10000.) as f32);
-                                                owner.on_timeline_scroll_delta(-delta, cx);
-                                                offset.y = (offset.y - delta)
-                                                    .clamp(-scroll.max_offset().y, px(0.));
-                                                scroll.set_offset(offset);
-                                                DesktopTimelineController::schedule(
-                                                    owner, window, cx,
-                                                );
-                                                cx.notify();
+                                                owner.scroll_from_html(delta, cx);
                                             });
                                         }
                                     }
@@ -594,14 +613,15 @@ impl HtmlView {
             {
                 return None;
             }
-            let scroll = &owner.thread_timeline_view_state.scroll_handle;
-            let viewport = scroll.bounds();
+            let state = &owner.thread_timeline_view_state;
+            let viewport = state.viewport;
+            let offset = state.prepared.as_ref()?.layout_index.viewport_origin(
+                state.scroller.read(cx).logical_scroll_top(),
+                viewport.size.height,
+            );
             let index = owner.layout_store.index.borrow();
             let top = index.origin(index.rank(&self.key.id)?)?;
-            Some((
-                viewport,
-                viewport.origin + point(px(0.), top + scroll.offset().y),
-            ))
+            Some((viewport, viewport.origin + point(px(0.), top - offset)))
         });
         let Some((viewport, row_origin)) = position else {
             let had_instance = self.webview.is_some() || self.download.is_some();

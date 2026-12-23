@@ -14062,6 +14062,17 @@ fn cli_runtime_request_opened_notification_from_record(
     record: &CliRuntimePendingRequestRecord,
     visible_thread_ids: Vec<String>,
 ) -> CLIRuntimeRequestOpenedNotification {
+    let mut request = cli_runtime_pending_request_from_record(record);
+    // A live request can arrive before its timeline block. Use the same
+    // publication time when replaying pending reports after reconnect.
+    if record.is_workflow_message()
+        && let Some(data) = request.payload.as_mut().and_then(JsonValue::as_object_mut)
+    {
+        data.insert(
+            "postedAtMs".into(),
+            record.created_at.timestamp_millis().into(),
+        );
+    }
     CLIRuntimeRequestOpenedNotification {
         workspace_id: record.workspace_id.clone(),
         runtime_id: record.runtime_id.clone(),
@@ -14070,7 +14081,7 @@ fn cli_runtime_request_opened_notification_from_record(
         turn_id: record.turn_id.clone(),
         item_id: record.native_item_id.clone(),
         visible_thread_ids,
-        request: cli_runtime_pending_request_from_record(record),
+        request,
     }
 }
 
@@ -14094,6 +14105,17 @@ fn cli_runtime_request_resolved_notification_from_record(
 fn cli_runtime_replay_resolution(
     record: &CliRuntimePendingRequestRecord,
 ) -> CLIRuntimeRequestResolution {
+    // Match the live acknowledgement. The answer is read only through the
+    // access-checked timeline projection, including during reconnect races.
+    if record.is_workflow_message()
+        && matches!(
+            record.status,
+            StoredCliRuntimePendingRequestStatus::Answered
+                | StoredCliRuntimePendingRequestStatus::Resolved
+        )
+    {
+        return CLIRuntimeRequestResolution::Answered { response: None };
+    }
     if let Some(response_json) = record.response_json.as_deref()
         && let Ok(resolution) = pioneer_crud::deserialize_cli_runtime_json(response_json)
     {

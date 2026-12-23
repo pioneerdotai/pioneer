@@ -1999,6 +1999,18 @@
           "properties": {
             "kind": {
               "type": "string",
+              "const": "workflow_review_alert"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
               "const": "task"
             },
             "task_id": {
@@ -5157,6 +5169,26 @@
         },
         "turn_id": {
           "type": "string"
+        },
+        "workflow_message_version": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "workflow_quote": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workflow_request_id": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false,

@@ -20,7 +20,7 @@ use pioneer_desktop_agents_doc::{AgentsDocumentConfig, AgentsDocumentEditor};
 use pioneer_desktop_foundation::{
     ClientBindingRegistrar, ClientBindingRegistration, ClientPublicationSink,
 };
-use pioneer_desktop_thread::{ThreadNavigationEvent, ThreadView};
+use pioneer_desktop_thread::{ThreadNavigationEvent, ThreadReadingPosition, ThreadView};
 use pioneer_desktop_workspaces::{WorkspaceNavigationEvent, WorkspaceNavigationView};
 use std::sync::Arc;
 use std::time::Instant;
@@ -173,6 +173,7 @@ impl ClientPublicationSink for Changes {
 
 struct ParentSelection {
     entry: TaskThreadLineage,
+    position: ThreadReadingPosition,
     removal: tokio::sync::watch::Receiver<bool>,
     listed: bool,
 }
@@ -610,7 +611,7 @@ impl FloatingChat {
             return;
         };
         let selection = self.client.watch_thread_selection(workspace, &id);
-        self.mount_thread(id, selection, false, window, cx);
+        self.mount_thread(id, selection, false, None, window, cx);
     }
 
     fn mount_thread(
@@ -618,6 +619,7 @@ impl FloatingChat {
         id: String,
         selection: tokio::sync::watch::Receiver<bool>,
         previously_listed: bool,
+        position: Option<ThreadReadingPosition>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -652,6 +654,7 @@ impl FloatingChat {
         self.selected_in_tree = previously_listed || selected_in_tree;
         let config = config
             .with_composer_surface(self.surface)
+            .with_reading_position(position)
             .with_pending_app_context(self.pending_app_context.clone())
             .with_footer_start(self.footer_start.clone().into())
             .with_task_lineage(self.lineage.last().map(|parent| parent.entry.clone()));
@@ -694,6 +697,7 @@ impl FloatingChat {
                                 .is_some_and(|(id, _)| id == parent_thread_id)
                         {
                             view.lineage.push(ParentSelection {
+                                position: thread.read(cx).reading_position(cx),
                                 entry: TaskThreadLineage::new(
                                     parent_thread_id.clone(),
                                     child_thread_id.clone(),
@@ -749,7 +753,14 @@ impl FloatingChat {
             if *parent.removal.borrow() || excluded {
                 self.clear_thread_selection(window, cx);
             } else {
-                self.mount_thread(id.to_owned(), parent.removal, parent.listed, window, cx);
+                self.mount_thread(
+                    id.to_owned(),
+                    parent.removal,
+                    parent.listed,
+                    Some(parent.position),
+                    window,
+                    cx,
+                );
             }
         } else if self.document.is_some() {
             self.clear_selection(window, cx);

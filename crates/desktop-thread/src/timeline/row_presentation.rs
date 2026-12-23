@@ -184,14 +184,16 @@ impl RowPresentation {
                 cx,
             ),
             TimelineRenderRow::PendingRequest(row) => {
-                let content = self
-                    .current_active_thread_id()
-                    .and_then(|thread| {
-                        self.pending_request_views
-                            .get(&(thread.to_owned(), row.request.request_id.clone()))
-                    })
-                    .map(|view| view.clone().into_any_element())
-                    .unwrap_or_else(|| div().into_any_element());
+                let view = self.current_active_thread_id().and_then(|thread| {
+                    self.pending_request_views
+                        .get(&(thread.to_owned(), row.request.request_id.clone()))
+                });
+                let content = if row.request.workflow_message().is_some() {
+                    self.render_workflow_message(row, view, cx)
+                } else {
+                    view.map(|view| view.clone().into_any_element())
+                        .unwrap_or_else(|| div().into_any_element())
+                };
                 self.render_item_row(top_spacing, is_last_row, content_width, content)
             }
         }

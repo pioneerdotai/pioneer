@@ -12,6 +12,7 @@ use pioneer_client::conversation::reducer::TimelineEntry;
 use pioneer_client::conversation::reducer::TimelineEntryStatus;
 use pioneer_client::timeline::labels::command_execution_display_command;
 use pioneer_client::timeline::labels::command_execution_terminal_text;
+use pioneer_client::timeline::labels::timeline_entry_text;
 use pioneer_client::timeline::types::TurnItem;
 use std::hash::Hash;
 use std::hash::Hasher;
@@ -260,7 +261,7 @@ impl crate::screen::TimelineView {
     ) -> TerminalPresentation {
         let item = &item_view.item;
         let terminal_text =
-            command_execution_terminal_text(item, Self::timeline_entry_text(item_view), |output| {
+            command_execution_terminal_text(item, timeline_entry_text(item_view), |output| {
                 Self::truncate_for_card(output, 24_000)
             });
 

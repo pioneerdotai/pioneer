@@ -38,6 +38,24 @@ impl ComposerView {
     }
 
     pub(crate) fn can_submit_message(&self, cx: &Context<Self>) -> bool {
+        if let Some(id) = self.composer_domain().workflow_answer() {
+            return desktop_composer_transport_ready(self.connection_state)
+                && !self.composer_upload_in_progress()
+                && self
+                    .client
+                    .approval_action_snapshot(&self.thread_id, id)
+                    .is_some_and(|p| {
+                        p.can_answer_workflow_message()
+                            && p.workflow_message_version()
+                                == self
+                                    .composer_domain()
+                                    .reply_target
+                                    .as_ref()
+                                    .and_then(|t| t.workflow_message_version)
+                    })
+                && (!self.composer_state.read(cx).value().trim().is_empty()
+                    || !self.composer_domain().attachments.is_empty());
+        }
         let app_context = self.app_context_state();
         if app_context.blocks_send()
             || self.ask_runtime_unavailable()

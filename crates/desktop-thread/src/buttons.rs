@@ -12,6 +12,15 @@ pub fn default_outline_button(id: impl Into<gpui_kit::ElementId>) -> Button {
     Button::new(id).small().outline().h_8().px_4()
 }
 
-pub fn small_outline_button(id: impl Into<gpui_kit::ElementId>) -> Button {
-    Button::new(id).small().outline().h_7().px_3()
+pub(crate) fn workflow_reply_button(id: impl Into<gpui_kit::ElementId>) -> Button {
+    Button::new(id).small().ghost().rounded_full().h_8().px_4()
+}
+
+pub(crate) fn header_button(id: &'static str) -> Button {
+    Button::new(id)
+        .small()
+        .ghost()
+        .compact()
+        .rounded_full()
+        .h_7()
 }

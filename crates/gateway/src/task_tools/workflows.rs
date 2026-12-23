@@ -19,7 +19,9 @@ pub(crate) fn action(name: &str) -> ResourceAction {
         | "workflow_update"
         | "workflow_schedule_set" => ResourceAction::TaskCreate,
         "workflow_run_cancel" => ResourceAction::TaskCancel,
-        "workflow_run_pause" | "workflow_run_resume" => ResourceAction::TaskScheduleManage,
+        "workflow_run_pause" | "workflow_message_update" | "workflow_run_resume" => {
+            ResourceAction::TaskScheduleManage
+        }
         _ => ResourceAction::TaskRead,
     }
 }
@@ -28,7 +30,9 @@ pub(crate) fn visible(name: &str, caps: &BTreeSet<AgentToolCapability>) -> bool 
     if !name.starts_with("workflow_") {
         return true;
     }
-    if name == "workflow_run_fork" && !caps.contains(&ResultRead) {
+    if matches!(name, "workflow_run_fork" | "workflow_message_update")
+        && !caps.contains(&ResultRead)
+    {
         return false;
     }
     match action(name) {
@@ -52,8 +56,10 @@ pub(super) fn bundle(
         .filter(|spec| {
             let name = &spec.spec.name;
             let permission = action(name);
-            (name != "workflow_run_fork"
-                || auth.granted_actions.contains(&ResourceAction::TaskRead))
+            (!matches!(
+                name.as_str(),
+                "workflow_run_fork" | "workflow_message_update"
+            ) || auth.granted_actions.contains(&ResourceAction::TaskRead))
                 && auth.granted_actions.contains(&permission)
                 && visible(name, caps)
                 && (permission != ResourceAction::TaskCreate
@@ -769,6 +775,15 @@ mod tests {
         ));
         caps.insert(TaskControl);
         assert!(visible("workflow_run_pause", &caps));
+        assert!(visible("workflow_message_update", &caps));
+        assert!(!visible(
+            "workflow_message_update",
+            &BTreeSet::from([TaskControl])
+        ));
+        assert!(!visible(
+            "workflow_message_update",
+            &BTreeSet::from([ResultRead])
+        ));
         assert!(visible("workflow_run_cancel", &caps));
     }
 

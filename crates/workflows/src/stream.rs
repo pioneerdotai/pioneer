@@ -255,6 +255,12 @@ impl LiveStream {
                 }
                 break;
             }
+            // Task text, custom output and tool progress can contain either side
+            // of a workflow conversation. Advance past them even on reconnect.
+            if tree.message_workflow && part.data["kind"] != "toolCall" {
+                position = part.sequence;
+                continue;
+            }
             parts.push(part.data.clone());
             position = part.sequence;
             if parts.len() == limit {

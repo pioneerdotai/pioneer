@@ -37,16 +37,15 @@ impl TimelineRowSlotView {
         }
     }
 
-    pub(crate) fn render(
-        &self,
-        _height: gpui_kit::Pixels,
-        _cx: &gpui_kit::App,
-    ) -> gpui_kit::AnyElement {
+    pub(crate) fn render(&self, height: gpui_kit::Pixels) -> gpui_kit::AnyElement {
         use gpui_kit::{prelude::*, *};
-        let Some(view) = &self.view else {
-            return div().into_any_element();
-        };
-        view.clone().into_any_element()
+        // Row spacing and the measurement guard are part of the committed
+        // height used by both the scroller and the separate avatar rail.
+        div()
+            .w_full()
+            .h(height)
+            .children(self.view.clone())
+            .into_any_element()
     }
 
     fn replacing(snapshot: Arc<TimelineRowSnapshot>, previous: Option<&Arc<Self>>) -> Self {

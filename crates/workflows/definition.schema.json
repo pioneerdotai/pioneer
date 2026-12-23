@@ -22,6 +22,7 @@
       "type": "array", "minItems": 1,
       "items": {
         "oneOf": [
+          { "$ref": "#/$defs/readMessage" },
           { "$ref": "#/$defs/guard" },
           { "$ref": "#/$defs/branch" },
           { "$ref": "#/$defs/mapping" },
@@ -124,14 +125,36 @@
         "inputMapping": { "$ref": "#/$defs/mapping" }
       }
     },
+    "readMessage": {
+      "type": "object", "additionalProperties": false,
+      "required": ["type", "id", "messageKey"],
+      "properties": {
+        "type": { "const": "readMessage" }, "id": { "$ref": "#/$defs/id" },
+        "messageKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "description": { "type": "string" }, "metadata": { "type": "object" }
+      }
+    },
     "input": {
       "dependentRequired": { "suspendSchema": ["suspendData"] },
+      "if": { "required": ["control"], "properties": { "control": { "const": "message" } } },
+      "then": {
+        "not": { "anyOf": [{ "required": ["resumeSchema"] }, { "required": ["notifyOnUpdate", "notifyPath"] }] },
+        "if": { "anyOf": [{ "required": ["messageKey"] }, { "required": ["notifyPath"] }, { "required": ["notifyOnUpdate"] }] },
+        "then": { "required": ["updatePolicy"], "properties": { "updatePolicy": { "enum": ["append","replace"] } } }
+      },
+      "else": { "not": { "anyOf": [{ "required": ["actions"] }, { "required": ["messagePath"] }, { "required": ["messageKey"] }, { "required": ["updatePolicy"] }, { "required": ["notifyPath"] }, { "required": ["notifyOnUpdate"] }] } },
       "type": "object", "additionalProperties": false, "required": ["type", "id", "question"],
       "properties": {
         "stateSchema": { "$ref": "#/$defs/schema" }, "requestContextSchema": { "$ref": "#/$defs/schema" },
         "type": { "const": "input" }, "id": { "$ref": "#/$defs/id" },
         "question": { "$ref": "#/$defs/id" }, "description": { "type": "string" }, "metadata": { "type": "object" },
-        "control": { "enum": ["input", "textarea", "select"] },
+        "control": { "enum": ["input", "textarea", "select", "message"] },
+        "updatePolicy": { "enum":["locked","append","replace"], "default":"locked" },
+        "messageKey": { "type":"string","minLength":1,"maxLength":128,"description":"Share a pending review across runs of this workflow. Use on a sequential message step." },
+        "notifyOnUpdate": { "type":"boolean","default":false },
+        "notifyPath": { "type":"string","pattern":"^/", "description":"JSON pointer to a boolean in the step input for urgent updates." },
+        "messagePath": { "type":"string","pattern":"^($|/)", "description":"JSON pointer to Markdown in the previous output. Empty selects the entire string." },
+        "actions": { "type":"array", "maxItems":12, "items":{"type":"object","additionalProperties":false,"required":["id","label"],"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"label":{"type":"string","minLength":1,"maxLength":80}}} },
         "suspendData": { "not": {"type":"null"} }, "suspendSchema": { "$ref": "#/$defs/schema" },
         "resumeLabel": { "$ref": "#/$defs/id" },
         "resumeSchema": { "$ref": "#/$defs/schema", "description": "Schema of the answer and step output. Defaults to a string. An enum supplies choices." },
