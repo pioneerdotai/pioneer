@@ -1,7 +1,5 @@
-use crate::screen::SettingsScreenView;
-use gpui_kit::component::{
-    avatar::Avatar, button::*, scroll::ScrollableElement, theme::ActiveTheme, *,
-};
+use crate::{buttons::settings_add_button, screen::SettingsScreenView};
+use gpui_kit::component::{avatar::Avatar, scroll::ScrollableElement, theme::ActiveTheme, *};
 use gpui_kit::{prelude::*, *};
 use pioneer_client::authorization::{CurrentPrincipalPresentation, current_principal_presentation};
 
@@ -83,46 +81,19 @@ impl SettingsScreenView {
                                 )
                                 .child(
                                     div().pt_1p5().child(
-                                        Button::new("devices-create-activation")
-                                            .ghost()
-                                            .justify_start()
-                                            .px_2()
-                                            .group("new-device-btn")
-                                            .child(
-                                                div()
-                                                    .flex_none()
-                                                    .text_sm()
-                                                    .line_height(relative(1.))
-                                                    .child(
-                                                        t!("settings.devices.activate_device")
-                                                            .to_string(),
-                                                    ),
-                                            )
-                                            .child({
-                                                let icon_bg = cx.theme().foreground.opacity(0.075);
-                                                let icon_bg_hover =
-                                                    cx.theme().foreground.opacity(0.1);
-                                                div()
-                                                    .id("new-device-icon")
-                                                    .size_6()
-                                                    .rounded_full()
-                                                    .bg(icon_bg)
-                                                    .group_hover("new-device-btn", move |style| {
-                                                        style.bg(icon_bg_hover)
-                                                    })
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(Icon::new(IconName::Plus).size_4())
-                                            })
-                                            .on_click({
-                                                let desktop = desktop.clone();
-                                                move |_, window, cx| {
-                                                    let _ = desktop.update(cx, |view, cx| {
-                                                        view.create_desktop_activation(window, cx)
-                                                    });
-                                                }
-                                            }),
+                                        settings_add_button(
+                                            "devices-create-activation",
+                                            t!("settings.devices.activate_device").to_string(),
+                                            cx,
+                                        )
+                                        .on_click({
+                                            let desktop = desktop.clone();
+                                            move |_, window, cx| {
+                                                let _ = desktop.update(cx, |view, cx| {
+                                                    view.create_desktop_activation(window, cx)
+                                                });
+                                            }
+                                        }),
                                     ),
                                 ),
                         )

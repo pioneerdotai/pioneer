@@ -1,5 +1,5 @@
 use super::*;
-use crate::view::SETTINGS_CONTENT_MAX_WIDTH_PX;
+use crate::{buttons::settings_add_button, view::SETTINGS_CONTENT_MAX_WIDTH_PX};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use pioneer_desktop_foundation::{settings_divider, settings_group};
 use pioneer_protocol::gateway_links::RouteState;
@@ -384,10 +384,7 @@ impl LinksPage {
                 h_flex()
                     .gap_2()
                     .child(value_row("id", peer_id.clone(), cx))
-                    .child(
-                        icon_button("copy-peer-id", IconName::Copy, "copy")
-                            .on_click(move |_, _, cx| copy(peer_id.clone(), cx)),
-                    ),
+                    .child(copy_button("copy-peer-id", peer_id)),
             )
             .child(settings_divider(cx))
             .child(value_row(
@@ -522,7 +519,7 @@ impl LinksPage {
                             },
                         )))
                     })
-                    .child(ghost("add-route", "add").icon(IconName::Plus).on_click(
+                    .child(settings_add_button("add-route", tr("add"), cx).on_click(
                         cx.listener(|p, _, w, cx| p.open(Step::Form, Purpose::Add, w, cx)),
                     ));
         }

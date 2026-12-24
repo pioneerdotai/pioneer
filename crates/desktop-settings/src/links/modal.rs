@@ -1,4 +1,9 @@
 use super::*;
+use crate::one_time_code::one_time_code_field;
+use gpui_kit::component::{
+    input::{InputGroup, InputGroupAddon, InputGroupAddonAlignment},
+    menu::{DropdownMenu, PopupMenuItem},
+};
 
 struct Body {
     page: Entity<LinksPage>,
@@ -44,10 +49,12 @@ impl LinksPage {
         self.form = Form::default();
         self.pending = None;
         self.purpose = purpose;
-        self.inputs = Inputs::new(window, cx);
-        if let Some(key) = self.data.as_ref().and_then(|d| d.ssh_keys.first()) {
-            self.form.key = key.clone()
-        }
+        let keys = self
+            .data
+            .as_ref()
+            .map(|d| d.ssh_keys.as_slice())
+            .unwrap_or_default();
+        self.inputs = Inputs::new(keys, window, cx);
         if let Purpose::Edit(i) | Purpose::Test(i) = purpose
             && let Some(l) = self.link().cloned()
             && let Some(route) = l.routes.get(i)
@@ -55,7 +62,10 @@ impl LinksPage {
             Inputs::set(&self.inputs.address, &route.address, window, cx);
             if let Some(spec) = &route.ssh {
                 self.form.ssh = true;
-                self.form.key = spec.key.clone();
+                // Never substitute the first available identity for a route's saved key.
+                self.inputs.key.update(cx, |select, cx| {
+                    select.set_selected_value(&spec.key, window, cx);
+                });
                 Inputs::set(&self.inputs.server, &spec.server, window, cx);
                 Inputs::set(&self.inputs.port, &spec.port.to_string(), window, cx);
             }
@@ -97,7 +107,7 @@ impl LinksPage {
         self.dialog = None;
         self.step = None;
         self.form = Form::default();
-        self.inputs = Inputs::new(window, cx);
+        self.inputs = Inputs::new(&[], window, cx);
         self.error = None;
         self.pending = None;
         cx.notify();
@@ -112,8 +122,6 @@ impl LinksPage {
     fn switch(&mut self, ssh: bool, window: &mut Window, cx: &mut Context<Self>) {
         if ssh != self.form.ssh {
             self.form.ssh = ssh;
-            self.form.saved = false;
-            self.form.keys = false;
             self.form.fingerprint.clear();
             self.error = None;
             Inputs::set(
@@ -150,7 +158,7 @@ impl LinksPage {
                 .chars()
                 .filter(|c| !matches!(c, '-' | '–' | ' '))
                 .count()
-                != 12
+                != LINK_CODE_SYMBOLS
         {
             self.error = Some(Problem::InvalidCode);
             cx.notify();
@@ -164,7 +172,14 @@ impl LinksPage {
             } else {
                 port.parse::<u16>().unwrap_or_default()
             };
-            if self.form.key.is_empty() || server.is_empty() || port == 0 {
+            let key = self
+                .inputs
+                .key
+                .read(cx)
+                .selected_value()
+                .cloned()
+                .unwrap_or_default();
+            if key.is_empty() || server.is_empty() || port == 0 {
                 self.error = Some(Problem::Ssh);
                 cx.notify();
                 return;
@@ -176,7 +191,7 @@ impl LinksPage {
             Some(Ssh {
                 server,
                 port,
-                key: self.form.key.clone(),
+                key,
                 fingerprint: self.form.fingerprint.clone(),
             })
         } else {
@@ -231,7 +246,9 @@ impl LinksPage {
                 if let Some((address, code, expires)) = &self.form.invite
                     && time_left(*expires) > 0
                 {
-                    copy(format!("pioneer://link/#{code}/{address}"), cx);
+                    cx.write_to_clipboard(ClipboardItem::new_string(format!(
+                        "pioneer://link/#{code}/{address}"
+                    )));
                     self.form.copied = true;
                     cx.notify()
                 } else {
@@ -360,8 +377,6 @@ impl LinksPage {
             Step::Invite => {
                 if let Some((base, code, expires)) = &self.form.invite {
                     let time = time_left(*expires);
-                    let c = code.clone();
-                    let url = base.clone();
                     body = body
                         .child(div().child(tr("invite_hint")))
                         .child(
@@ -377,48 +392,23 @@ impl LinksPage {
                                     cx,
                                 )),
                         )
-                        .child(
-                            h_flex()
-                                .rounded_lg()
-                                .bg(cx.theme().muted)
-                                .px_3()
-                                .h_16()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_center()
-                                        .font_semibold()
-                                        .text_xl()
-                                        .child(if time > 0 {
-                                            code.clone()
-                                        } else {
-                                            "•••• – •••• – ••••".into()
-                                        }),
-                                )
-                                .when(time > 0, |v| {
-                                    v.child(
-                                        icon_button("copy-code", IconName::Copy, "copy")
-                                            .on_click(move |_, _, cx| copy(c.clone(), cx)),
-                                    )
-                                }),
-                        )
+                        .child(one_time_code_field(
+                            "copy-code",
+                            (time > 0).then(|| code.clone().into()),
+                            LINK_CODE_SYMBOLS,
+                            cx,
+                        ))
                         .child(
                             v_flex()
                                 .gap_2()
                                 .child(div().font_medium().child(tr("address")))
                                 .child(
-                                    h_flex()
-                                        .px_3()
+                                    Input::new(&self.inputs.address)
+                                        .aria_label(tr("address"))
+                                        .w_full()
                                         .h_9()
-                                        .gap_2()
-                                        .border_1()
-                                        .border_color(cx.theme().border)
-                                        .rounded_md()
-                                        .child(div().truncate().flex_1().child(base.clone()))
-                                        .child(
-                                            icon_button("copy-url", IconName::Copy, "copy")
-                                                .on_click(move |_, _, cx| copy(url.clone(), cx)),
-                                        ),
+                                        .readonly(true)
+                                        .suffix(copy_button("copy-url", base.clone())),
                                 ),
                         )
                         .child(note(
@@ -440,10 +430,7 @@ impl LinksPage {
                         .rounded_lg()
                         .bg(cx.theme().muted)
                         .child(div().flex_1().text_xs().font_medium().child(fp.clone()))
-                        .child(
-                            icon_button("copy-fp", IconName::Copy, "copy")
-                                .on_click(move |_, _, cx| copy(fp.clone(), cx)),
-                        ),
+                        .child(copy_button("copy-fp", fp)),
                 );
             }
             Step::Confirm | Step::Done => {
@@ -482,13 +469,11 @@ impl LinksPage {
                     if step == Step::Confirm
                         && let Some(route) = &self.form.route
                     {
-                        let id = peer.id.clone();
                         for (key, value) in [
                             ("route", route_name(route)),
                             ("address", address(route)),
-                            ("id", id.clone()),
+                            ("id", peer.id.clone()),
                         ] {
-                            let id = id.clone();
                             body = body.child(
                                 h_flex()
                                     .justify_between()
@@ -506,10 +491,7 @@ impl LinksPage {
                                             .child(value),
                                     )
                                     .when(key == "id", |v| {
-                                        v.child(
-                                            icon_button("copy-dialog-id", IconName::Copy, "copy")
-                                                .on_click(move |_, _, cx| copy(id.clone(), cx)),
-                                        )
+                                        v.child(copy_button("copy-dialog-id", peer.id.clone()))
                                     }),
                             )
                         }
@@ -597,6 +579,46 @@ impl LinksPage {
         )
         .into_any_element()
     }
+    fn address_input(&self, cx: &Context<Self>) -> InputGroup {
+        let field = InputGroup::new("link-address")
+            .h_9()
+            .input(Input::new(&self.inputs.address).aria_label(tr("enter")));
+        if self.saved.is_empty() {
+            return field;
+        }
+        let page = cx.weak_entity();
+        let dropdown = Button::new("saved-links")
+            .ghost()
+            .xsmall()
+            .icon(IconName::ChevronDown)
+            .accessibility_label(tr("saved"))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                let Some(page) = page.upgrade() else {
+                    return menu;
+                };
+                let page = page.read(cx);
+                let input = &page.inputs.address;
+                let current = input.read(cx).value();
+                let mut menu = menu.scrollable(true).max_h(px(280.)).max_w(px(440.));
+                for saved in &page.saved {
+                    let input = input.clone();
+                    let url = saved.address.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("{}  ·  {}", saved.name, url))
+                            .checked(current.trim() == url)
+                            .on_click(move |_, window, cx| {
+                                Inputs::set(&input, &url, window, cx);
+                            }),
+                    );
+                }
+                menu
+            });
+        field.addon(
+            InputGroupAddon::new("saved-addresses")
+                .align(InputGroupAddonAlignment::InlineEnd)
+                .child(dropdown),
+        )
+    }
     fn form_fields(&self, cx: &mut Context<Self>) -> Div {
         let ssh = self.form.ssh;
         let mut form =
@@ -616,6 +638,10 @@ impl LinksPage {
                     }),
                 ));
         if ssh {
+            let no_keys = self
+                .data
+                .as_ref()
+                .is_none_or(|data| data.ssh_keys.is_empty());
             form = form
                 .child(
                     h_flex()
@@ -632,88 +658,24 @@ impl LinksPage {
                         .gap_2()
                         .child(div().font_medium().child(tr("key")))
                         .child(
-                            h_flex()
-                                .px_3()
+                            Select::new(&self.inputs.key)
+                                .id("ssh-keys")
+                                .accessibility_label(tr("key"))
+                                .w_full()
                                 .h_9()
-                                .gap_2()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .child(Icon::new(IconName::KeyRound).size_4())
-                                .child(div().flex_1().truncate().child(self.form.key.clone()))
-                                .child(
-                                    icon_button("ssh-keys", IconName::ChevronDown, "key").on_click(
-                                        cx.listener(|p, _, _, cx| {
-                                            p.form.keys = !p.form.keys;
-                                            cx.notify()
-                                        }),
-                                    ),
-                                ),
-                        ),
-                );
-            if self.form.key.is_empty() {
-                form = form.child(note(tr("no_key"), cx))
-            }
-            if self.form.keys
-                && let Some(data) = &self.data
-            {
-                form = form.children(data.ssh_keys.iter().enumerate().map(|(i, key)| {
-                    let value = key.clone();
-                    Button::new(("key", i))
-                        .rounded_full()
-                        .ghost()
-                        .small()
-                        .label(value.clone())
-                        .on_click(cx.listener(move |p, _, _, cx| {
-                            p.form.key = value.clone();
-                            p.form.keys = false;
-                            cx.notify()
-                        }))
-                }))
-            }
-            form = form.child(field("destination", &self.inputs.address))
+                                .disabled(no_keys),
+                        )
+                        .when(no_keys, |field| field.child(note(tr("no_key"), cx))),
+                )
+                .child(field("destination", &self.inputs.address));
         } else {
             form = form.child(
                 v_flex()
                     .gap_2()
                     .child(div().font_medium().child(tr("enter")))
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.inputs.address).h_9().w_full()),
-                            )
-                            .when(!self.saved.is_empty(), |v| {
-                                v.child(
-                                    icon_button("saved-links", IconName::ChevronDown, "saved")
-                                        .on_click(cx.listener(|p, _, _, cx| {
-                                            p.form.saved = !p.form.saved;
-                                            cx.notify()
-                                        })),
-                                )
-                            }),
-                    )
+                    .child(self.address_input(cx))
                     .child(hint(tr("url_hint"), cx)),
             );
-            if self.form.saved {
-                form = form.children(self.saved.iter().enumerate().map(|(i, s)| {
-                    let url = s.address.clone();
-                    Button::new(("saved", i))
-                        .rounded_full()
-                        .small()
-                        .ghost()
-                        .justify_start()
-                        .label(format!("{}  ·  {}", s.name, url))
-                        .on_click(cx.listener(move |p, _, w, cx| {
-                            Inputs::set(&p.inputs.address, &url, w, cx);
-                            p.form.saved = false;
-                            cx.notify()
-                        }))
-                }));
-            }
         }
         if self.purpose == Purpose::Pair {
             form = form

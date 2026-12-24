@@ -1,3 +1,4 @@
+use crate::one_time_code::one_time_code_field;
 use gpui_kit::component::{StyledExt, clipboard::Clipboard, h_flex, theme::ActiveTheme, v_flex};
 use gpui_kit::{prelude::*, *};
 use pioneer_client::gateway::device_activation::DeviceActivationQrPresentation;
@@ -151,33 +152,12 @@ impl RenderOnce for CredentialPresentationForm {
                                         .opacity(0.6)
                                         .child(t!("settings.devices.code_label").to_string()),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .w_full()
-                                        .min_w_0()
-                                        .p_4()
-                                        .rounded_2xl()
-                                        .justify_center()
-                                        .bg(cx.theme().muted)
-                                        .text_xl()
-                                        .font_semibold()
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .whitespace_normal()
-                                                .text_center()
-                                                .child(code.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .top_1p5()
-                                                .right_1p5()
-                                                .child(Clipboard::new(copy_code_id).value(code)),
-                                        ),
-                                ),
+                                .child(one_time_code_field(
+                                    copy_code_id,
+                                    Some(code),
+                                    pioneer_protocol::DEVICE_ACTIVATION_CODE_SYMBOLS,
+                                    cx,
+                                )),
                         )
                     })
                     .child(

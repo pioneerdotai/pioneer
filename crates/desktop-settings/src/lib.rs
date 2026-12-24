@@ -7,6 +7,7 @@ mod binding;
 mod buttons;
 mod links;
 mod model_selector;
+mod one_time_code;
 mod platform;
 mod profile_presentation;
 mod progress;

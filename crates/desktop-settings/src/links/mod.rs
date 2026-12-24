@@ -7,8 +7,11 @@ use crate::{binding::SettingsBinding, screen::SettingsConfig};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::*,
+    clipboard::Clipboard,
     input::{Input, InputState},
     scroll::ScrollableElement,
+    searchable_list::SearchableListItem,
+    select::{Select, SelectState},
     theme::ActiveTheme,
     *,
 };
@@ -151,8 +154,38 @@ fn device(m: &Machine) -> IconName {
         IconName::Laptop
     }
 }
-fn copy(value: String, cx: &mut App) {
-    cx.write_to_clipboard(ClipboardItem::new_string(value))
+fn copy_button(id: &'static str, value: impl Into<SharedString>) -> Clipboard {
+    Clipboard::new(id)
+        .value(value)
+        .tooltip(tr("copy"))
+        .accessibility_label(tr("copy"))
+}
+
+const LINK_CODE_SYMBOLS: usize = 12;
+
+#[derive(Clone)]
+struct SshKey(String);
+
+impl SearchableListItem for SshKey {
+    type Value = String;
+
+    fn value(&self) -> &String {
+        &self.0
+    }
+
+    fn title(&self) -> SharedString {
+        self.0.clone().into()
+    }
+
+    fn display_title(&self) -> Option<AnyElement> {
+        Some(
+            h_flex()
+                .gap_2()
+                .child(Icon::new(IconName::KeyRound).size_4())
+                .child(div().flex_1().min_w_0().truncate().child(self.title()))
+                .into_any_element(),
+        )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,9 +211,6 @@ enum Purpose {
 struct Form {
     ssh: bool,
     fingerprint: String,
-    key: String,
-    saved: bool,
-    keys: bool,
     copied: bool,
     invite: Option<(String, String, u64)>,
     route: Option<Route>,
@@ -192,15 +222,25 @@ struct Inputs {
     code: Entity<InputState>,
     server: Entity<InputState>,
     port: Entity<InputState>,
+    key: Entity<SelectState<Vec<SshKey>>>,
 }
 impl Inputs {
-    fn new(window: &mut Window, cx: &mut App) -> Self {
+    fn new(keys: &[String], window: &mut Window, cx: &mut App) -> Self {
         let mut field = |s: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(s));
         Self {
             address: field("https://…"),
             code: field("XXXX–XXXX–XXXX"),
             server: field("user@server"),
             port: field("22"),
+            key: cx.new(|cx| {
+                let first = (!keys.is_empty()).then(|| IndexPath::new(0));
+                SelectState::new(
+                    keys.iter().cloned().map(SshKey).collect::<Vec<_>>(),
+                    first,
+                    window,
+                    cx,
+                )
+            }),
         }
     }
     fn set(input: &Entity<InputState>, v: &str, window: &mut Window, cx: &mut App) {
@@ -268,7 +308,7 @@ impl LinksPage {
                 step: None,
                 dialog: None,
                 form: Form::default(),
-                inputs: Inputs::new(window, cx),
+                inputs: Inputs::new(&[], window, cx),
                 purpose: Purpose::Pair,
                 epoch,
                 was_allowed: false,
@@ -461,7 +501,11 @@ impl LinksPage {
                 address,
                 code,
                 expires,
-            } => self.form.invite = Some((address, code, expires)),
+            } => {
+                Inputs::set(&self.inputs.address, &address, window, cx);
+                self.form.copied = false;
+                self.form.invite = Some((address, code, expires));
+            }
             Reply::Fingerprint { fingerprint } => {
                 self.form.fingerprint = fingerprint;
                 self.step = Some(Step::Trust)
@@ -512,12 +556,13 @@ mod tests {
         }
     }
 
-    #[gpui_kit::test]
-    fn link_access_returns_one_level_and_preserves_other_choices_on_failure(
+    fn links_window(
         cx: &mut TestAppContext,
+    ) -> (
+        Arc<pioneer_client::core::ClientCore>,
+        Entity<LinksPage>,
+        &mut gpui_kit::VisualTestContext,
     ) {
-        use super::access::Screen;
-        use pioneer_protocol::gateway_links::*;
         cx.update(gpui_kit::init);
         let client = pioneer_client::catalog_test_support::settings_client();
         let config = SettingsConfig {
@@ -533,34 +578,196 @@ mod tests {
         });
         let view: Entity<LinksPage> =
             root.read_with(cx, |root, _| root.view().clone().downcast().unwrap());
-        view.update_in(cx, |page, _, cx| {
-            let local = Machine {
-                id: "a".into(),
-                name: "Mac".into(),
-                os: "macos".into(),
-            };
-            let peer = Machine {
-                id: "b".into(),
-                name: "Server".into(),
-                os: "linux".into(),
-            };
-            let link = Link {
-                peer,
-                routes: vec![],
-                created: 1,
-                last_seen: None,
-                status: Status::Online,
-                active_route: None,
-                route_states: vec![],
-                error: None,
-                paused: false,
-                revision: "r1".into(),
-            };
+        (client, view, cx)
+    }
+
+    #[gpui_kit::test]
+    fn link_dropdowns_commit_the_choice_without_moving_the_dialog(cx: &mut TestAppContext) {
+        use gpui_kit::test::{TestQueryExt, TestWindowExt};
+        use pioneer_protocol::gateway_links::{Machine, Overview};
+
+        let (client, view, cx) = links_window(cx);
+        let url = "https://office.example/";
+        view.update_in(cx, |page, window, cx| {
             page.data = Some(Overview {
-                local,
-                links: vec![link],
-                ssh_keys: vec![],
+                local: Machine {
+                    id: "a".into(),
+                    name: "Local".into(),
+                    os: "macos".into(),
+                },
+                links: vec![],
+                ssh_keys: vec!["id_rsa".into(), "id_ed25519".into()],
             });
+            page.saved = vec![super::SavedAddress {
+                name: "Office".into(),
+                address: url.into(),
+            }];
+            page.open(Step::Form, Purpose::Add, window, cx);
+        });
+        let saved = cx.update(|window, cx| {
+            window.render_frame(cx);
+            let before = window.find("confirm-link").bounds();
+            window.click("saved-links", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("confirm-link").bounds(), before);
+            window
+                .find_by_label(&format!("Office  ·  {url}"))
+                .bounds()
+                .center()
+        });
+        cx.simulate_click(saved, Default::default());
+        view.read_with(cx, |page, cx| {
+            assert_eq!(page.inputs.address.read(cx).value().as_str(), url)
+        });
+        cx.update(|window, cx| window.click("tab-ssh", cx));
+        let second = cx.update(|window, cx| {
+            window.render_frame(cx);
+            let before = window.find("confirm-link").bounds();
+            assert_eq!(window.find("ssh-keys").value(), Some("id_rsa"));
+            window.click("ssh-keys", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("confirm-link").bounds(), before);
+            window.find_by_label("id_ed25519").bounds().center()
+        });
+        cx.simulate_click(second, Default::default());
+        view.update_in(cx, |page, window, cx| {
+            assert_eq!(
+                page.inputs
+                    .key
+                    .read(cx)
+                    .selected_value()
+                    .map(String::as_str),
+                Some("id_ed25519")
+            );
+            page.close(window, cx);
+        });
+        client.shutdown();
+    }
+
+    #[gpui_kit::test]
+    fn link_invite_copies_full_values_and_hides_expired_code(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+        let (client, view, cx) = links_window(cx);
+        let url = format!("https://{}.example/", "x".repeat(60));
+        let code = "ABCD-EFGH-JKLM";
+        view.update_in(cx, |page, window, cx| {
+            page.open(Step::Form, Purpose::Pair, window, cx);
+            page.step = Some(Step::Invite);
+            page.form.invite = Some((url.clone(), code.into(), u64::MAX));
+            Inputs::set(&page.inputs.address, &url, window, cx);
+        });
+        cx.update(|window, cx| {
+            for (id, expected) in [("copy-url", url.as_str()), ("copy-code", code)] {
+                window.click(id, cx);
+                assert_eq!(
+                    cx.read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .as_deref(),
+                    Some(expected)
+                );
+            }
+        });
+        view.update(cx, |page, cx| {
+            page.form.invite.as_mut().unwrap().2 = 0;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("copy-code").is_none());
+            assert!(window.find("copy-url").visible());
+        });
+        view.update_in(cx, |page, window, cx| page.close(window, cx));
+        client.shutdown();
+    }
+
+    fn overview() -> super::Overview {
+        use pioneer_protocol::gateway_links::{Link, Machine, Overview, Status};
+        let local = Machine {
+            id: "a".into(),
+            name: "Mac".into(),
+            os: "macos".into(),
+        };
+        let peer = Machine {
+            id: "b".into(),
+            name: "Server".into(),
+            os: "linux".into(),
+        };
+        let link = Link {
+            peer,
+            routes: vec![],
+            created: 1,
+            last_seen: None,
+            status: Status::Online,
+            active_route: None,
+            route_states: vec![],
+            error: None,
+            paused: false,
+            revision: "r1".into(),
+        };
+        Overview {
+            local,
+            links: vec![link],
+            ssh_keys: vec![],
+        }
+    }
+
+    #[gpui_kit::test]
+    fn link_details_copy_peer_id_and_keep_the_saved_ssh_identity(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+
+        let (client, view, cx) = links_window(cx);
+        view.update(cx, |page, cx| {
+            let mut data = overview();
+            data.ssh_keys = vec!["id_rsa".into(), "id_ed25519".into()];
+            data.links[0].routes.push(Route {
+                address: "127.0.0.1:17878".into(),
+                ssh: Some(super::Ssh {
+                    server: "user@server".into(),
+                    port: 22,
+                    key: "id_ed25519".into(),
+                    fingerprint: String::new(),
+                }),
+            });
+            page.data = Some(data);
+            page.select(Some("b".into()), cx);
+        });
+        cx.update(|window, cx| {
+            window.click("copy-peer-id", cx);
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("b")
+            );
+        });
+        view.update_in(cx, |page, window, cx| {
+            page.open(Step::Form, Purpose::Edit(0), window, cx);
+            assert_eq!(
+                page.inputs
+                    .key
+                    .read(cx)
+                    .selected_value()
+                    .map(String::as_str),
+                Some("id_ed25519")
+            );
+            page.close(window, cx);
+            page.data.as_mut().unwrap().ssh_keys.pop();
+            page.open(Step::Form, Purpose::Edit(0), window, cx);
+            assert!(page.inputs.key.read(cx).selected_value().is_none());
+            page.close(window, cx);
+        });
+        client.shutdown();
+    }
+
+    #[gpui_kit::test]
+    fn link_access_returns_one_level_and_preserves_other_choices_on_failure(
+        cx: &mut TestAppContext,
+    ) {
+        use super::access::Screen;
+        use pioneer_protocol::gateway_links::*;
+        let (client, view, cx) = links_window(cx);
+        view.update_in(cx, |page, _, cx| {
+            page.data = Some(overview());
             page.select(Some("b".into()), cx);
             assert_eq!(page.access_title(page.link().unwrap()).0, tr("details"));
             let remote = Space {
@@ -621,21 +828,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn switching_windows_preserves_the_link_dialog_and_draft(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let client = pioneer_client::catalog_test_support::settings_client();
-        let config = SettingsConfig {
-            client: client.clone(),
-            bindings: Arc::new(Registrar(Arc::default())),
-            platform: Rc::new(Native),
-            avatars: Rc::new(Native),
-            photos: Rc::new(Native),
-        };
-        let (root, cx) = cx.add_window_view(|window, cx| {
-            let view = LinksPage::new(config, window, cx);
-            gpui_kit::component::Root::new(view, window, cx)
-        });
-        let view: Entity<LinksPage> =
-            root.read_with(cx, |root, _| root.view().clone().downcast().unwrap());
+        let (client, view, cx) = links_window(cx);
         view.update_in(cx, |page, window, cx| {
             page.set_active(true, cx);
             page.open(Step::Form, Purpose::Pair, window, cx);
