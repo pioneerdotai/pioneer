@@ -41,7 +41,7 @@ impl LinksPage {
             None => (tr("details"), "link-detail"),
             Some(Screen::Home) => (tr("access"), "link-access-home"),
             Some(Screen::Published) => (
-                format!("{} {}", tr("access_for"), link.peer.name),
+                t!("links.access_for", peer = link.peer.name.as_str()).to_string(),
                 "link-publish",
             ),
             Some(Screen::Consumers(space)) => (
@@ -320,9 +320,9 @@ impl LinksPage {
         };
         let data = self.access.data.as_ref();
         if matches!(self.access.screen, Some(Screen::Home)) {
-            let mut own = section(format!("{} {peer}", tr("access_for")), publish, cx);
+            let mut own = section(t!("links.access_for", peer = peer).to_string(), publish, cx);
             let mut other = section(
-                format!("{} {peer}", tr("access_to")),
+                t!("links.access_to", peer = peer).to_string(),
                 t!("links.access_remote", peer = peer, local = local).to_string(),
                 cx,
             );

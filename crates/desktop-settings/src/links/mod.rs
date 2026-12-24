@@ -993,7 +993,7 @@ mod tests {
             page.access.screen = Some(Screen::Published);
             assert_eq!(
                 page.access_title(page.link().unwrap()).0,
-                format!("{} Server", tr("access_for"))
+                t!("links.access_for", peer = "Server").to_string()
             );
             page.access_back(cx);
             assert!(matches!(page.access.screen, Some(Screen::Home)));

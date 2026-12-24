@@ -2630,6 +2630,48 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn linked_gateway_translations_cover_every_settings_language_without_fallback() {
+        fn placeholders(value: &str) -> Vec<&str> {
+            let mut names: Vec<_> = value
+                .split("%{")
+                .skip(1)
+                .map(|part| part.split_once('}').expect("unclosed placeholder").0)
+                .collect();
+            names.sort_unstable();
+            names
+        }
+
+        let keys = include_str!("../locales/en.toml")
+            .split_once("[links]")
+            .expect("missing links section")
+            .1
+            .lines()
+            .take_while(|line| !line.starts_with('['))
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, _)| format!("links.{}", key.trim()))
+            .collect::<Vec<_>>();
+        assert!(!keys.is_empty());
+        // Look up the compiled strings directly so the English fallback cannot mask omissions.
+        let backend = crate::_rust_i18n_backend();
+        for locale in super::LANGUAGE_OPTIONS
+            .iter()
+            .filter_map(|l| l.explicit_locale())
+        {
+            for key in &keys {
+                let value = backend
+                    .translate(locale, key)
+                    .unwrap_or_else(|| panic!("missing {locale} translation for {key}"));
+                assert!(
+                    !value.trim().is_empty(),
+                    "empty {locale} translation for {key}"
+                );
+                let en = backend.translate("en", key).unwrap();
+                assert_eq!(placeholders(&value), placeholders(&en), "{locale} {key}");
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
     fn settings_telemetry_locales_have_complete_key_parity() {
         let locales = [
             ("de", include_str!("../locales/de.toml")),
