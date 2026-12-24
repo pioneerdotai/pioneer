@@ -83,6 +83,40 @@ def inputs(root, retained=False):
 
 
 class MacosNotaryTests(unittest.TestCase):
+    def test_recovery_follows_producer_artifacts_across_packaging_attempts(self):
+        role = "notary-gateway-aarch64-apple-darwin"
+        # Catalog, compiled Gateway, CUA, Postgres, KiviDB and LiveKit.
+        ids = ["100", "101", "102", "103", "104", "105"]
+        with patch.dict(os.environ, MACOS_DESKTOP_SIGN_IDENTITY="Developer ID Application: Fixture",
+                        GITHUB_RUN_ATTEMPT="6"):
+            original = NOTARY["recovery_role"](role, ids)
+            os.environ["GITHUB_RUN_ATTEMPT"] = "15"
+            self.assertEqual(NOTARY["recovery_role"](role, ids), original)
+            for i in range(len(ids)):
+                with self.subTest(input_index=i):
+                    rebuilt = ids.copy()
+                    rebuilt[i] = "200"
+                    self.assertNotEqual(NOTARY["recovery_role"](role, rebuilt), original)
+            self.assertNotEqual(NOTARY["recovery_role"](role.replace("aarch64", "x86_64"), ids), original)
+            self.assertNotIn(os.environ["MACOS_DESKTOP_SIGN_IDENTITY"], original)
+
+    def test_desktop_recovery_tracks_embedded_gateway_and_signing_settings(self):
+        role = "notary-desktop-aarch64-apple-darwin"
+        ids = ["100", "201", "301"]
+        settings = dict(MACOS_DESKTOP_SIGN_IDENTITY="app", MACOS_DMG_SIGN_IDENTITY="dmg",
+                        PIONEER_APP_URL_SCHEME="pioneer")
+        with patch.dict(os.environ, settings):
+            original = NOTARY["recovery_role"](role, ids)
+            self.assertNotEqual(NOTARY["recovery_role"](role, ["100", "201", "302"]), original)
+            for name in settings:
+                with self.subTest(setting=name), patch.dict(os.environ, {name: "changed"}):
+                    self.assertNotEqual(NOTARY["recovery_role"](role, ids), original)
+
+    def test_recovery_rejects_missing_or_invalid_input_ids(self):
+        for ids in ([], ["1", "", "3"], ["0"], ["1", "unknown"]):
+            with self.subTest(ids=ids), self.assertRaisesRegex(ValueError, "artifact IDs"):
+                NOTARY["recovery_role"]("notary-gateway-aarch64-apple-darwin", ids)
+
     def test_default_gateway_delivers_exact_signed_notarized_archive(self):
         identity = "Developer ID Application: Fixture"
         expected_code = {

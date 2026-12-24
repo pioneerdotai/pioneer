@@ -10,9 +10,23 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
+
+
+def recovery_role(role, artifact_ids):
+    """Keep the same checkpoint on a packaging retry, but isolate rebuilt inputs."""
+    if not artifact_ids or any(not re.fullmatch(r"[1-9][0-9]*", value) for value in artifact_ids):
+        raise ValueError("Notarization recovery requires all release input artifact IDs")
+    # A retry can use producers from several attempts of the same run.
+    # Keep the consumer attempt out of the key and signing names out of artifact names.
+    inputs = dict(artifacts=artifact_ids, signing_identity=os.environ["MACOS_DESKTOP_SIGN_IDENTITY"],
+                  dmg_identity=os.environ.get("MACOS_DMG_SIGN_IDENTITY"),
+                  url_scheme=os.environ.get("PIONEER_APP_URL_SCHEME"))
+    key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    return f"{role}-inputs-{key}"
 
 
 def digest(path):

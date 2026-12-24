@@ -317,34 +317,44 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.x'
-      - uses: ./.github/actions/download-release-input
+      - id: catalog
+        uses: ./.github/actions/download-release-input
         with:
           role: pioneer-release-model-catalog
           path: release-model-catalog
-      - uses: ./.github/actions/download-release-input
+      - id: gateway
+        uses: ./.github/actions/download-release-input
         with:
           role: compiled-gateway-${{ fromJSON(inputs.platform).target }}-default
           path: gateway-inputs
-      - uses: ./.github/actions/download-release-input
-        if: runner.os == 'macOS'
-        with:
-          role: notary-gateway-default-${{ fromJSON(inputs.platform).target }}
-          path: notary-logs
-          optional: 'true'
       - uses: ./.github/actions/macos-signing
         if: runner.os == 'macOS'
-      - uses: ./.github/actions/download-release-input
+      - id: postgres
+        uses: ./.github/actions/download-release-input
         with:
           role: postgres-runtime-${{ fromJSON(inputs.platform).target }}
           path: postgres-runtime
-      - uses: ./.github/actions/download-release-input
+      - id: kividb
+        uses: ./.github/actions/download-release-input
         with:
           role: kividb-runtime-${{ fromJSON(inputs.platform).target }}
           path: kividb-runtime
-      - uses: ./.github/actions/download-release-input
+      - id: livekit
+        uses: ./.github/actions/download-release-input
         with:
           role: livekit-runtime-${{ fromJSON(inputs.platform).target }}
           path: livekit-runtime
+      - id: notary
+        if: runner.os == 'macOS'
+        uses: ./.github/actions/restore-macos-notary
+        with:
+          role: notary-gateway-default-${{ fromJSON(inputs.platform).target }}
+          artifact-ids: |
+            ${{ steps.catalog.outputs.artifact-id }}
+            ${{ steps.gateway.outputs.artifact-id }}
+            ${{ steps.postgres.outputs.artifact-id }}
+            ${{ steps.kividb.outputs.artifact-id }}
+            ${{ steps.livekit.outputs.artifact-id }}
       - name: package-ready-gateway
         run: >-
           python scripts/packaging/package-gateway.py --target "${{ fromJSON(inputs.platform).target }}"
@@ -364,10 +374,10 @@ jobs:
           retention-days: 7
           if-no-files-found: error
       - name: retain-notarization-reports
-        if: always() && runner.os == 'macOS'
+        if: always() && steps.notary.outcome == 'success'
         uses: actions/upload-artifact@v6
         with:
-          name: notary-gateway-default-${{ fromJSON(inputs.platform).target }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          name: ${{ steps.notary.outputs.artifact-name }}
           path: notary-logs/
           retention-days: 7
           if-no-files-found: ignore
@@ -400,56 +410,50 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.x'
-      - uses: ./.github/actions/download-release-input
+      - id: catalog
+        uses: ./.github/actions/download-release-input
         with:
           role: pioneer-release-model-catalog
           path: release-model-catalog
-      - uses: ./.github/actions/download-release-input
+      - id: gateway
+        uses: ./.github/actions/download-release-input
         with:
           role: compiled-gateway-${{ fromJSON(inputs.platform).target }}-computer-use
           path: gateway-inputs
-      - uses: ./.github/actions/download-release-input
+      - id: cua
+        uses: ./.github/actions/download-release-input
         with:
           role: prepared-cua-${{ fromJSON(inputs.platform).target }}
           path: cua-prepared
-      - uses: ./.github/actions/download-release-input
-        if: runner.os == 'macOS'
-        with:
-          role: notary-gateway-${{ fromJSON(inputs.platform).target }}
-          path: notary-logs
-          optional: 'true'
-      - name: restore-retained-Mach-O-executable-modes
-        if: runner.os == 'macOS'
-        run: |
-          python - <<'PYMODES'
-          from pathlib import Path
-
-          # Actions artifact transfer preserves bytes, but resets file modes.
-          # Signed composition contains regular files only; restore Mach-O modes
-          # before checking/reusing that composition or producing app.zip.
-          magic = {b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'}
-          for path in Path('notary-logs').rglob('*'):
-              if path.is_symlink():
-                  raise ValueError('Retained notarization composition must not contain links')
-              if path.is_file():
-                  with path.open('rb') as source:
-                      if source.read(4) in magic:
-                          path.chmod(0o755)
-          PYMODES
       - uses: ./.github/actions/macos-signing
         if: runner.os == 'macOS'
-      - uses: ./.github/actions/download-release-input
+      - id: postgres
+        uses: ./.github/actions/download-release-input
         with:
           role: postgres-runtime-${{ fromJSON(inputs.platform).target }}
           path: postgres-runtime
-      - uses: ./.github/actions/download-release-input
+      - id: kividb
+        uses: ./.github/actions/download-release-input
         with:
           role: kividb-runtime-${{ fromJSON(inputs.platform).target }}
           path: kividb-runtime
-      - uses: ./.github/actions/download-release-input
+      - id: livekit
+        uses: ./.github/actions/download-release-input
         with:
           role: livekit-runtime-${{ fromJSON(inputs.platform).target }}
           path: livekit-runtime
+      - id: notary
+        if: runner.os == 'macOS'
+        uses: ./.github/actions/restore-macos-notary
+        with:
+          role: notary-gateway-${{ fromJSON(inputs.platform).target }}
+          artifact-ids: |
+            ${{ steps.catalog.outputs.artifact-id }}
+            ${{ steps.gateway.outputs.artifact-id }}
+            ${{ steps.cua.outputs.artifact-id }}
+            ${{ steps.postgres.outputs.artifact-id }}
+            ${{ steps.kividb.outputs.artifact-id }}
+            ${{ steps.livekit.outputs.artifact-id }}
       - name: package-ready-gateway
         run: >-
           python scripts/packaging/package-gateway.py --target "${{ fromJSON(inputs.platform).target }}"
@@ -476,10 +480,10 @@ jobs:
           if-no-files-found: error
           compression-level: 0
       - name: retain-notarization-reports
-        if: always() && runner.os == 'macOS'
+        if: always() && steps.notary.outcome == 'success'
         uses: actions/upload-artifact@v6
         with:
-          name: notary-gateway-${{ fromJSON(inputs.platform).target }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          name: ${{ steps.notary.outputs.artifact-name }}
           path: notary-logs/
           retention-days: 7
           if-no-files-found: warn
@@ -521,15 +525,18 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.x'
-      - uses: ./.github/actions/download-release-input
+      - id: catalog
+        uses: ./.github/actions/download-release-input
         with:
           role: pioneer-release-model-catalog
           path: release-model-catalog
-      - uses: ./.github/actions/download-release-input
+      - id: desktop
+        uses: ./.github/actions/download-release-input
         with:
           role: compiled-desktop-${{ fromJSON(inputs.platform).target }}
           path: desktop-runtime
-      - uses: ./.github/actions/download-release-input
+      - id: gateway
+        uses: ./.github/actions/download-release-input
         with:
           role: gateway-runtime-${{ fromJSON(inputs.platform).target }}
           path: gateway-runtime
@@ -540,30 +547,15 @@ jobs:
         run: >-
           python scripts/packaging/release-inputs.py --target "${{ fromJSON(inputs.platform).target }}"
           --inputs desktop-runtime --gateway gateway-runtime
-      - uses: ./.github/actions/download-release-input
+      - id: notary
         if: runner.os == 'macOS'
+        uses: ./.github/actions/restore-macos-notary
         with:
           role: notary-desktop-${{ fromJSON(inputs.platform).target }}
-          path: notary-logs
-          optional: 'true'
-      - name: restore-retained-Mach-O-executable-modes
-        if: runner.os == 'macOS'
-        run: |
-          python - <<'PYMODES'
-          from pathlib import Path
-
-          # Actions artifact transfer preserves bytes, but resets file modes.
-          # Signed composition contains regular files only; restore Mach-O modes
-          # before checking/reusing that composition or producing app.zip.
-          magic = {b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'}
-          for path in Path('notary-logs').rglob('*'):
-              if path.is_symlink():
-                  raise ValueError('Retained notarization composition must not contain links')
-              if path.is_file():
-                  with path.open('rb') as source:
-                      if source.read(4) in magic:
-                          path.chmod(0o755)
-          PYMODES
+          artifact-ids: |
+            ${{ steps.catalog.outputs.artifact-id }}
+            ${{ steps.desktop.outputs.artifact-id }}
+            ${{ steps.gateway.outputs.artifact-id }}
       - name: install-linux-packaging-dependencies
         if: runner.os == 'Linux'
         run: |
@@ -640,10 +632,10 @@ jobs:
           retention-days: 7
           if-no-files-found: error
       - name: retain-notarization-reports
-        if: always() && runner.os == 'macOS'
+        if: always() && steps.notary.outcome == 'success'
         uses: actions/upload-artifact@v6
         with:
-          name: notary-desktop-${{ fromJSON(inputs.platform).target }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          name: ${{ steps.notary.outputs.artifact-name }}
           path: notary-logs/
           retention-days: 7
           if-no-files-found: warn

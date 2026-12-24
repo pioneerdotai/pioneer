@@ -1,0 +1,52 @@
+name: Restore macOS notarization
+description: Resume signing and notarization only for the same immutable release inputs.
+inputs:
+  role:
+    description: Notarization role including the package variant and target.
+    required: true
+  artifact-ids:
+    description: One selected release input artifact ID per line.
+    required: true
+outputs:
+  artifact-name:
+    description: Save this attempt under the same input key used for restoration.
+    value: ${{ steps.key.outputs.role }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      env:
+        NOTARY_ROLE: ${{ inputs.role }}
+        ARTIFACT_IDS: ${{ inputs.artifact-ids }}
+      run: |
+        python - <<'PY' >> "$GITHUB_OUTPUT"
+        import os
+        import runpy
+
+        notary = runpy.run_path("scripts/packaging/macos-notary.py")
+        role = notary["recovery_role"](os.environ["NOTARY_ROLE"], os.environ["ARTIFACT_IDS"].splitlines())
+        print(f"role={role}")
+        PY
+    - id: restore
+      uses: ./.github/actions/download-release-input
+      with:
+        role: ${{ steps.key.outputs.role }}
+        path: notary-logs
+        optional: 'true'
+    - name: restore-retained-Mach-O-executable-modes
+      if: steps.restore.outputs.artifact-id != ''
+      shell: bash
+      run: |
+        python - <<'PY'
+        from pathlib import Path
+        import runpy
+
+        # Artifact transfer resets executable bits on the signed app and its helpers.
+        root = Path("notary-logs")
+        if any(path.is_symlink() for path in root.rglob("*")):
+            raise ValueError("Retained notarization composition must not contain links")
+        notary = runpy.run_path("scripts/packaging/macos-notary.py")
+        for path in notary["mach_o_files"](root):
+            path.chmod(0o755)
+        PY
