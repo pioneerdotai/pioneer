@@ -1,6 +1,7 @@
 //! The Settings page only owns presentation. Both shells dispatch the same
 //! connection-bound commands through the shared client's settings worker.
 mod access;
+mod address;
 mod modal;
 mod page;
 use crate::{binding::SettingsBinding, screen::SettingsConfig};
@@ -9,6 +10,7 @@ use gpui_kit::component::{
     button::*,
     clipboard::Clipboard,
     input::{Input, InputState},
+    list::ListState,
     scroll::ScrollableElement,
     searchable_list::SearchableListItem,
     select::{Select, SelectState},
@@ -161,6 +163,32 @@ fn copy_button(id: &'static str, value: impl Into<SharedString>) -> Clipboard {
         .accessibility_label(tr("copy"))
 }
 
+fn gateway_id_value(value: String, copy_id: &'static str) -> Div {
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .justify_end()
+        .gap_1()
+        .child(
+            div()
+                .min_w_0()
+                .text_sm()
+                .font_medium()
+                .truncate()
+                .child(value.clone()),
+        )
+        .child(
+            // Align the glyph with the text, accounting for the clipboard
+            // button's 20px hit target around its 12px icon.
+            div()
+                .flex_none()
+                .relative()
+                .top(px(1.))
+                .mr(rems(-0.25))
+                .child(copy_button(copy_id, value)),
+        )
+}
+
 const LINK_CODE_SYMBOLS: usize = 12;
 
 #[derive(Clone)]
@@ -219,19 +247,25 @@ struct Form {
 }
 struct Inputs {
     address: Entity<InputState>,
+    suggestions: Option<Entity<ListState<address::AddressSuggestions>>>,
     code: Entity<InputState>,
     server: Entity<InputState>,
     port: Entity<InputState>,
     key: Entity<SelectState<Vec<SshKey>>>,
 }
 impl Inputs {
-    fn new(keys: &[String], window: &mut Window, cx: &mut App) -> Self {
+    fn new(keys: &[String], saved: &[SavedAddress], window: &mut Window, cx: &mut App) -> Self {
         let mut field = |s: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(s));
+        let address = field("https://…");
         Self {
-            address: field("https://…"),
             code: field("XXXX–XXXX–XXXX"),
             server: field("user@server"),
             port: field("22"),
+            suggestions: (!saved.is_empty()).then(|| {
+                let delegate = address::AddressSuggestions::new(address.clone(), saved);
+                cx.new(|cx| ListState::new(delegate, window, cx))
+            }),
+            address,
             key: cx.new(|cx| {
                 let first = (!keys.is_empty()).then(|| IndexPath::new(0));
                 SelectState::new(
@@ -308,7 +342,7 @@ impl LinksPage {
                 step: None,
                 dialog: None,
                 form: Form::default(),
-                inputs: Inputs::new(&[], window, cx),
+                inputs: Inputs::new(&[], &[], window, cx),
                 purpose: Purpose::Pair,
                 epoch,
                 was_allowed: false,
@@ -604,12 +638,18 @@ mod tests {
             }];
             page.open(Step::Form, Purpose::Add, window, cx);
         });
+        let before = cx.update(|window, cx| {
+            window.render_frame(cx);
+            let field = view.read(cx).inputs.address.clone();
+            field.update(cx, |input, cx| input.focus(window, cx));
+            window.find("confirm-link").bounds()
+        });
+        cx.simulate_input("OFF");
+        cx.run_until_parked();
         let saved = cx.update(|window, cx| {
             window.render_frame(cx);
-            let before = window.find("confirm-link").bounds();
-            window.click("saved-links", cx);
-            window.render_frame(cx);
             assert_eq!(window.find("confirm-link").bounds(), before);
+            assert_eq!(window.find_by_label(&tr("enter")).expanded(), Some(true));
             window
                 .find_by_label(&format!("Office  ·  {url}"))
                 .bounds()
@@ -641,6 +681,60 @@ mod tests {
             );
             page.close(window, cx);
         });
+        client.shutdown();
+    }
+
+    #[gpui_kit::test]
+    fn saved_addresses_filter_by_name_and_url_without_restricting_the_field(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::test::{TestQueryExt, TestWindowExt};
+        let (client, view, cx) = links_window(cx);
+        let field = view.update_in(cx, |page, window, cx| {
+            page.saved = vec![
+                super::SavedAddress {
+                    name: "Office".into(),
+                    address: "https://one.example/".into(),
+                },
+                super::SavedAddress {
+                    name: "Home".into(),
+                    address: "https://two.example/".into(),
+                },
+            ];
+            page.open(Step::Form, Purpose::Pair, window, cx);
+            page.inputs.address.clone()
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            field.update(cx, |input, cx| input.focus(window, cx));
+        });
+        for (query, expected) in [
+            ("hOm", "https://two.example/"),
+            ("one.", "https://one.example/"),
+        ] {
+            cx.simulate_input(query);
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.find_all_by_role(gpui_kit::Role::ListItem).len(), 1);
+            });
+            cx.simulate_keystrokes("down enter");
+            cx.run_until_parked();
+            assert_eq!(
+                field.read_with(cx, |input, _| input.value()).as_str(),
+                expected
+            );
+            cx.update(|window, cx| Inputs::set(&field, "", window, cx));
+        }
+        let invitation = "pioneer://link/#ABCD-EFGH-JKLM/https://other.example/";
+        cx.simulate_input(invitation);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find_by_label(&tr("enter")).expanded(), Some(false));
+            assert_eq!(field.read(cx).value().as_str(), invitation);
+        });
+        view.update_in(cx, |page, window, cx| page.close(window, cx));
         client.shutdown();
     }
 

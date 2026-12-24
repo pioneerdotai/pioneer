@@ -1,9 +1,5 @@
 use super::*;
 use crate::one_time_code::one_time_code_field;
-use gpui_kit::component::{
-    input::{InputGroup, InputGroupAddon, InputGroupAddonAlignment},
-    menu::{DropdownMenu, PopupMenuItem},
-};
 
 struct Body {
     page: Entity<LinksPage>,
@@ -54,7 +50,12 @@ impl LinksPage {
             .as_ref()
             .map(|d| d.ssh_keys.as_slice())
             .unwrap_or_default();
-        self.inputs = Inputs::new(keys, window, cx);
+        let saved = if step == Step::Form {
+            self.saved.as_slice()
+        } else {
+            &[]
+        };
+        self.inputs = Inputs::new(keys, saved, window, cx);
         if let Purpose::Edit(i) | Purpose::Test(i) = purpose
             && let Some(l) = self.link().cloned()
             && let Some(route) = l.routes.get(i)
@@ -107,7 +108,7 @@ impl LinksPage {
         self.dialog = None;
         self.step = None;
         self.form = Form::default();
-        self.inputs = Inputs::new(&[], window, cx);
+        self.inputs = Inputs::new(&[], &[], window, cx);
         self.error = None;
         self.pending = None;
         cx.notify();
@@ -480,7 +481,9 @@ impl LinksPage {
                                     .gap_3()
                                     .w_full()
                                     .child(hint(tr(key), cx).flex_shrink_0())
-                                    .child(
+                                    .child(if key == "id" {
+                                        gateway_id_value(value, "copy-dialog-id")
+                                    } else {
                                         div()
                                             .min_w_0()
                                             .flex_1()
@@ -488,10 +491,7 @@ impl LinksPage {
                                             .truncate()
                                             .text_sm()
                                             .font_medium()
-                                            .child(value),
-                                    )
-                                    .when(key == "id", |v| {
-                                        v.child(copy_button("copy-dialog-id", peer.id.clone()))
+                                            .child(value)
                                     }),
                             )
                         }
@@ -579,46 +579,6 @@ impl LinksPage {
         )
         .into_any_element()
     }
-    fn address_input(&self, cx: &Context<Self>) -> InputGroup {
-        let field = InputGroup::new("link-address")
-            .h_9()
-            .input(Input::new(&self.inputs.address).aria_label(tr("enter")));
-        if self.saved.is_empty() {
-            return field;
-        }
-        let page = cx.weak_entity();
-        let dropdown = Button::new("saved-links")
-            .ghost()
-            .xsmall()
-            .icon(IconName::ChevronDown)
-            .accessibility_label(tr("saved"))
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
-                let Some(page) = page.upgrade() else {
-                    return menu;
-                };
-                let page = page.read(cx);
-                let input = &page.inputs.address;
-                let current = input.read(cx).value();
-                let mut menu = menu.scrollable(true).max_h(px(280.)).max_w(px(440.));
-                for saved in &page.saved {
-                    let input = input.clone();
-                    let url = saved.address.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(format!("{}  ·  {}", saved.name, url))
-                            .checked(current.trim() == url)
-                            .on_click(move |_, window, cx| {
-                                Inputs::set(&input, &url, window, cx);
-                            }),
-                    );
-                }
-                menu
-            });
-        field.addon(
-            InputGroupAddon::new("saved-addresses")
-                .align(InputGroupAddonAlignment::InlineEnd)
-                .child(dropdown),
-        )
-    }
     fn form_fields(&self, cx: &mut Context<Self>) -> Div {
         let ssh = self.form.ssh;
         let mut form =
@@ -673,7 +633,15 @@ impl LinksPage {
                 v_flex()
                     .gap_2()
                     .child(div().font_medium().child(tr("enter")))
-                    .child(self.address_input(cx))
+                    .child(
+                        Input::new(&self.inputs.address)
+                            .w_full()
+                            .h_9()
+                            .aria_label(tr("enter"))
+                            .when_some(self.inputs.suggestions.as_ref(), |input, list| {
+                                input.list(list)
+                            }),
+                    )
                     .child(hint(tr("url_hint"), cx)),
             );
         }

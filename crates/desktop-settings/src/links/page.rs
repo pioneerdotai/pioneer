@@ -18,8 +18,17 @@ fn value_row(key: &str, value: String, cx: &App) -> Div {
         .gap_4()
         .py_3()
         .text_sm()
-        .child(div().text_color(cx.theme().muted_foreground).child(tr(key)))
-        .child(div().font_medium().truncate().child(value))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(cx.theme().muted_foreground)
+                .child(tr(key)),
+        )
+        .child(if key == "id" {
+            gateway_id_value(value, "copy-peer-id")
+        } else {
+            div().font_medium().truncate().child(value)
+        })
 }
 fn stamp(unix: u64) -> String {
     chrono::DateTime::from_timestamp(unix as i64, 0)
@@ -380,12 +389,7 @@ impl LinksPage {
                 }),
         );
         let mut info = settings_group(cx)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(value_row("id", peer_id.clone(), cx))
-                    .child(copy_button("copy-peer-id", peer_id)),
-            )
+            .child(value_row("id", peer_id, cx))
             .child(settings_divider(cx))
             .child(value_row(
                 "direction",
