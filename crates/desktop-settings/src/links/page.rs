@@ -465,7 +465,16 @@ impl LinksPage {
                 )
                 .child(
                     action_button("unlink", if revoked { "remove" } else { "unlink" })
-                        .danger()
+                        // Keep the transparent Ghost surface and its pressed state.
+                        // Only the hover colors come from the Danger variant.
+                        .custom(
+                            ButtonCustomVariant::new(cx)
+                                .foreground(cx.theme().danger)
+                                .hover(cx.theme().button_danger_hover)
+                                .hover_foreground(cx.theme().button_danger_foreground)
+                                .active(cx.theme().button_active),
+                        )
+                        .active(|style| style.text_color(cx.theme().secondary_foreground))
                         .on_click(
                             cx.listener(|p, _, w, cx| p.open(Step::Unlink, Purpose::Pair, w, cx)),
                         ),

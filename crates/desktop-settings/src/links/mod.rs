@@ -9,7 +9,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::*,
     clipboard::Clipboard,
-    input::{Input, InputState},
+    input::{Input, InputState, OtpState},
     list::ListState,
     scroll::ScrollableElement,
     searchable_list::SearchableListItem,
@@ -186,6 +186,23 @@ fn gateway_id_value(value: String, copy_id: &'static str) -> Div {
 
 const LINK_CODE_SYMBOLS: usize = 12;
 
+/// Match the link invite alphabet. Device activation uses different aliases
+/// (notably L → 1) that would corrupt a valid gateway link code.
+fn link_code_input(text: &str) -> Option<String> {
+    let mut code = String::with_capacity(LINK_CODE_SYMBOLS);
+    for c in text.chars() {
+        if matches!(c, '-' | '–' | ' ') {
+            continue;
+        }
+        let c = c.to_ascii_uppercase();
+        if code.len() == LINK_CODE_SYMBOLS || !"ABCDEFGHJKLMNPQRSTUVWXYZ23456789".contains(c) {
+            return None;
+        }
+        code.push(c);
+    }
+    Some(code)
+}
+
 #[derive(Clone)]
 struct SshKey(String);
 
@@ -243,7 +260,7 @@ struct Form {
 struct Inputs {
     address: Entity<InputState>,
     suggestions: Option<Entity<ListState<address::AddressSuggestions>>>,
-    code: Entity<InputState>,
+    code: Entity<OtpState>,
     server: Entity<InputState>,
     port: Entity<InputState>,
     key: Entity<SelectState<Vec<SshKey>>>,
@@ -253,9 +270,9 @@ impl Inputs {
         let mut field = |s: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(s));
         let address = field("https://…");
         Self {
-            code: field("XXXX–XXXX–XXXX"),
             server: field("user@server"),
             port: field("22"),
+            code: cx.new(|cx| OtpState::new(LINK_CODE_SYMBOLS, window, cx)),
             suggestions: (!saved.is_empty()).then(|| {
                 let delegate = address::AddressSuggestions::new(address.clone(), saved);
                 cx.new(|cx| ListState::new(delegate, window, cx))
@@ -730,6 +747,84 @@ mod tests {
             assert_eq!(field.read(cx).value().as_str(), invitation);
         });
         view.update_in(cx, |page, window, cx| page.close(window, cx));
+        client.shutdown();
+    }
+
+    #[gpui_kit::test]
+    fn pairing_code_uses_all_twelve_cells_and_survives_switching_to_ssh(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+        let (client, view, cx) = links_window(cx);
+        let code = view.update_in(cx, |page, window, cx| {
+            page.open(Step::Form, Purpose::Pair, window, cx);
+            page.inputs.code.clone()
+        });
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("paste-code").is_none());
+        });
+        let bounds = cx.debug_bounds("gateway-code-input").unwrap();
+        cx.simulate_click(bounds.center(), Default::default());
+        cx.simulate_keystrokes("a 2 0 i o 1 l u b c d 8 k 9 v 7 z");
+        let value =
+            |cx: &gpui_kit::VisualTestContext| code.read_with(cx, |s, _| s.value().to_string());
+        assert_eq!(value(cx), "A2LUBCD8K9V7");
+        cx.simulate_keystrokes("backspace 5");
+        assert_eq!(value(cx), "A2LUBCD8K9V5");
+        cx.update(|window, cx| {
+            window.click("tab-ssh", cx);
+            window.render_frame(cx);
+        });
+        assert_eq!(value(cx), "A2LUBCD8K9V5");
+        let ssh_bounds = cx.debug_bounds("gateway-code-input").unwrap();
+        assert_eq!(bounds.size, ssh_bounds.size);
+        cx.simulate_click(ssh_bounds.center(), Default::default());
+        let paste = cx.update(|_, cx| {
+            if cx.platform_info().is_mac() {
+                "cmd-v"
+            } else {
+                "ctrl-v"
+            }
+        });
+        for text in [" vhle-ye67-224y\n", "VHLE–YE67 224Y", "VHLEYE67224Y"] {
+            cx.update(|_, cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.into()))
+            });
+            cx.simulate_keystrokes(paste);
+            assert_eq!(value(cx), "VHLEYE67224Y");
+            cx.simulate_keystrokes("backspace");
+        }
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |page, _| {
+            assert_eq!(page.error, Some(super::Problem::InvalidCode));
+            assert!(page.pending.is_none());
+        });
+        view.update_in(cx, |page, window, cx| page.close(window, cx));
+        client.shutdown();
+    }
+
+    #[gpui_kit::test]
+    fn pairing_invitation_in_address_fills_the_code_and_preserves_the_url(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+        let (client, view, cx) = links_window(cx);
+        view.update_in(cx, |page, window, cx| {
+            page.open(Step::Form, Purpose::Pair, window, cx);
+            Inputs::set(
+                &page.inputs.address,
+                "pioneer://link/#abcd-efgh-jklm/https://other.example/",
+                window,
+                cx,
+            );
+        });
+        cx.update(|window, cx| window.click("confirm-link", cx));
+        view.update_in(cx, |page, window, cx| {
+            assert_eq!(
+                page.inputs.address.read(cx).value().as_str(),
+                "https://other.example/"
+            );
+            assert_eq!(page.inputs.code.read(cx).value().as_str(), "ABCDEFGHJKLM");
+            assert_eq!(page.form.code, "ABCDEFGHJKLM");
+            page.close(window, cx);
+        });
         client.shutdown();
     }
 

@@ -1,13 +1,14 @@
 use super::*;
 use crate::one_time_code::one_time_code_field;
+use pioneer_desktop_foundation::gateway_code_input;
 
 struct Body {
     page: Entity<LinksPage>,
     _observe: Subscription,
 }
 impl Render for Body {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.page.update(cx, |p, cx| p.body(cx))
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.page.update(cx, |p, cx| p.body(window, cx))
     }
 }
 fn field(key: &str, input: &Entity<InputState>) -> Div {
@@ -136,32 +137,32 @@ impl LinksPage {
     }
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut address = self.inputs.address.read(cx).value().trim().to_owned();
-        let mut code = self.inputs.code.read(cx).value().trim().to_owned();
-        let invitation = if code.starts_with("pioneer://link/#") {
-            &code
-        } else {
-            &address
-        };
-        if let Some((c, base)) = invitation
+        let mut code = self.inputs.code.read(cx).value().to_string();
+        if let Some((raw, base)) = address
             .strip_prefix("pioneer://link/#")
             .and_then(|v| v.split_once('/'))
         {
-            let pasted_code = c.to_owned();
-            if !self.form.ssh || address.is_empty() || address.starts_with("pioneer://link/#") {
-                address = base.to_owned();
+            if self.purpose == Purpose::Pair {
+                let Some(parsed) =
+                    link_code_input(raw).filter(|code| code.len() == LINK_CODE_SYMBOLS)
+                else {
+                    self.error = Some(Problem::InvalidCode);
+                    cx.notify();
+                    return;
+                };
+                code = parsed;
+                self.inputs
+                    .code
+                    .update(cx, |input, cx| input.set_value(code.clone(), window, cx));
             }
-            code = pasted_code;
+            address = base.to_owned();
             Inputs::set(&self.inputs.address, &address, window, cx);
-            Inputs::set(&self.inputs.code, &code, window, cx);
         }
-        if self.purpose == Purpose::Pair
-            && code
-                .chars()
-                .filter(|c| !matches!(c, '-' | '–' | ' '))
-                .count()
-                != LINK_CODE_SYMBOLS
-        {
+        if self.purpose == Purpose::Pair && code.len() != LINK_CODE_SYMBOLS {
             self.error = Some(Problem::InvalidCode);
+            self.inputs
+                .code
+                .update(cx, |input, cx| input.focus(window, cx));
             cx.notify();
             return;
         }
@@ -292,7 +293,7 @@ impl LinksPage {
             }
         }
     }
-    fn body(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn body(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(step) = self.step else {
             return div().into_any_element();
         };
@@ -422,7 +423,7 @@ impl LinksPage {
                         ))
                 }
             }
-            Step::Form => body = body.child(self.form_fields(cx)),
+            Step::Form => body = body.child(self.form_fields(window, cx)),
             Step::Trust => {
                 let fp = self.form.fingerprint.clone();
                 body = body.child(div().child(tr("verify_key"))).child(
@@ -579,7 +580,7 @@ impl LinksPage {
         )
         .into_any_element()
     }
-    fn form_fields(&self, cx: &mut Context<Self>) -> Div {
+    fn form_fields(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let ssh = self.form.ssh;
         let mut form =
             v_flex()
@@ -652,25 +653,23 @@ impl LinksPage {
                         .gap_2()
                         .child(div().font_medium().child(tr("code")))
                         .child(
-                            h_flex()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(&self.inputs.code).w_full().h_9()),
-                                )
-                                .child(
-                                    icon_button("paste-code", IconName::ClipboardPaste, "paste")
-                                        .on_click(cx.listener(|p, _, w, cx| {
-                                            if let Some(s) = cx
-                                                .read_from_clipboard()
-                                                .and_then(|item| item.text())
-                                            {
-                                                Inputs::set(&p.inputs.code, &s, w, cx)
-                                            }
-                                        })),
-                                ),
+                            gateway_code_input(
+                                &self.inputs.code,
+                                tr("code"),
+                                false,
+                                link_code_input,
+                                window,
+                                cx,
+                            )
+                            .on_key_down(cx.listener(
+                                |page, event: &KeyDownEvent, window, cx| {
+                                    if event.keystroke.key == "enter" {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                        page.submit(window, cx);
+                                    }
+                                },
+                            )),
                         ),
                 )
                 .child(note(tr("code_hint"), cx))
