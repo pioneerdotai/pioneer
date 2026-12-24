@@ -297,10 +297,49 @@ impl NativeToolFamily {
             ],
             _ => [None, None, None],
         };
+        // Keep pinned pre-catalog CLI turns callable with the exact schema and
+        // description recorded when they started, across all three families.
+        static PRE_LINKS: std::sync::OnceLock<Vec<ToolSpec>> = std::sync::OnceLock::new();
+        let prior = if self.is_launch_catalog(name) {
+            PRE_LINKS
+                .get_or_init(|| {
+                    [
+                        ("threads_start_options", "threads_identity_models_list"),
+                        (TASK_START_OPTIONS_TOOL, TASK_IDENTITY_MODELS_LIST_TOOL),
+                        (
+                            WORKFLOW_START_OPTIONS_TOOL,
+                            WORKFLOW_IDENTITY_MODELS_LIST_TOOL,
+                        ),
+                    ]
+                    .into_iter()
+                    .flat_map(|(options, models)| launch_catalog_specs(options, models))
+                    .map(|configured| {
+                        let mut spec = configured.spec;
+                        if let Some(props) = spec.parameters["properties"].as_object_mut() {
+                            props.remove("gatewayId");
+                            props.remove("publicationId");
+                        }
+                        if let Some(start) = spec
+                            .description
+                            .find("List permitted identity,")
+                            .or_else(|| spec.description.find("List the admitted executors"))
+                        {
+                            spec.description = spec.description[start..].to_owned();
+                        }
+                        spec
+                    })
+                    .collect()
+                })
+                .iter()
+                .find(|s| s.name == name)
+        } else {
+            None
+        };
         definitions
             .into_iter()
             .flatten()
             .chain(legacy_modes.into_iter().flatten())
+            .chain(prior)
     }
 
     pub(crate) fn timeout_ms(self, name: &str) -> u64 {

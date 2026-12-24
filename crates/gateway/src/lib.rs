@@ -886,6 +886,7 @@ async fn run_gateway_until_shutdown_inner(
         }
     }
     let message_processor = Arc::new(message_processor);
+    message_processor.attach_link_catalog();
     let _cancel_calls_runner = message_processor
         .calls()
         .map(|calls| calls.shutdown.clone().drop_guard());

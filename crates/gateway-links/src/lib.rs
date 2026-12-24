@@ -1,5 +1,7 @@
 //! Gateway-owned, bidirectional links. Only addresses and credentials are
 //! durable. Network availability is always established by a fresh handshake.
+mod catalog;
+pub use catalog::{Catalog, CatalogSource, Peer, Query, RemoteAgent};
 mod session;
 mod ssh;
 #[cfg(test)]
@@ -59,6 +61,8 @@ fn code(input: &str) -> Result<Zeroizing<String>> {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
+    #[serde(default)]
+    pairing: String,
     link: Link,
     token: String,
     key: Zeroizing<[u8; 32]>,
@@ -74,6 +78,7 @@ impl Record {
         provisional: bool,
     ) -> Self {
         Self {
+            pairing: random(32),
             token,
             key: Zeroizing::new(key),
             removed: None,
@@ -142,6 +147,7 @@ struct Invitation {
 }
 #[derive(Default)]
 struct Presence {
+    catalogs: HashMap<u64, tokio::sync::mpsc::Sender<catalog::Call>>,
     connections: HashMap<u64, Option<usize>>,
     seen: Option<u64>,
     error: Option<Problem>,
@@ -154,6 +160,9 @@ struct State {
     live: HashMap<String, Presence>,
 }
 pub struct Links {
+    source: std::sync::OnceLock<Arc<dyn CatalogSource>>,
+    catalog_slots: Arc<Semaphore>,
+    catalog_budget: Arc<Semaphore>,
     local: Machine,
     vault: Arc<dyn Vault>,
     state: Mutex<State>,
@@ -181,12 +190,27 @@ impl Links {
             if let Some(raw) = store.load()? {
                 let raw = Zeroizing::new(raw);
                 book = serde_json::from_str(&raw).map_err(|_| Problem::Storage)?;
+                // Upgrade v1 locally. Neither peer-supplied IDs nor mutable route
+                // revisions can identify a particular lifetime of a pairing.
+                if book.records.iter().any(|r| r.pairing.is_empty()) {
+                    for r in &mut book.records {
+                        if r.pairing.is_empty() {
+                            r.pairing = random(32);
+                        }
+                    }
+                    store.save(&Zeroizing::new(
+                        serde_json::to_string(&book).map_err(|_| Problem::Storage)?,
+                    ))?;
+                }
             }
             Ok(book)
         })
         .await
         .map_err(|_| Problem::Storage)??;
         let links = Arc::new(Self {
+            source: Default::default(),
+            catalog_slots: Arc::new(Semaphore::new(32)),
+            catalog_budget: Arc::new(Semaphore::new(128 * 1024 * 1024)),
             local,
             vault,
             state: Mutex::new(State {
@@ -332,12 +356,19 @@ impl Links {
         Ok(())
     }
     async fn identify(&self, ch: &mut Channel) -> Result<Machine> {
-        ch.send(Frame::Identify(self.local.clone())).await?;
+        ch.send(Frame::Identify(wire::LinkIdentity {
+            machine: self.local.clone(),
+            catalog: 1,
+            catalog_pages: true,
+        }))
+        .await?;
         let Frame::Identify(peer) = ch.read().await? else {
             return Err(Problem::Incompatible);
         };
-        self.validate_peer(&peer)?;
-        Ok(peer)
+        ch.catalog = peer.catalog == 1;
+        ch.catalog_pages = ch.catalog && peer.catalog_pages;
+        self.validate_peer(&peer.machine)?;
+        Ok(peer.machine)
     }
     async fn begin(&self, route: &Route, input: &str) -> Result<(Channel, Machine)> {
         let _permit = self.reserve().ok_or(Problem::Busy)?;
@@ -361,6 +392,10 @@ impl Links {
     async fn run(self: &Arc<Self>, cmd: Command, address: String) -> Result<Reply> {
         match cmd {
             Command::List => {}
+            // The authenticated Gateway, not the transport, owns access decisions.
+            Command::Access { .. } | Command::ToggleAccess { .. } => {
+                return Err(Problem::Forbidden);
+            }
             Command::Invite => {
                 let raw = random(12);
                 let expires = now() + 600;

@@ -489,3 +489,190 @@ async fn failed_storage_does_not_publish_link_or_consume_invitation() {
     b.shutdown();
     server.abort();
 }
+
+struct CatalogFixture(char);
+impl CatalogSource for CatalogFixture {
+    fn read(
+        &self,
+        _: String,
+        query: Query,
+    ) -> futures_util::future::BoxFuture<'static, Result<Catalog>> {
+        let id = self.0;
+        Box::pin(async move {
+            match query {
+                Query::Spaces => Ok(Catalog::Spaces(
+                    (0..350)
+                        .map(|n| Space {
+                            id: n.to_string(),
+                            name: format!("{id} · Проект {n}"),
+                        })
+                        .collect(),
+                )),
+                Query::Models { publication, .. } if publication == "large" => {
+                    Ok(Catalog::Models(vec![
+                        pioneer_protocol::AgentToolExecutorModels {
+                            provider_id: "large".into(),
+                            display_name: "Many models".into(),
+                            backend: pioneer_protocol::AgentToolBackendKind::Api,
+                            default_model_id: Some("model-0".into()),
+                            unavailable_reason: None,
+                            models: (0..4096)
+                                .map(|i| pioneer_protocol::AgentToolModelOption {
+                                    id: format!("model-{i}"),
+                                    display_name: "М".repeat(1024),
+                                    reasoning: None,
+                                })
+                                .collect(),
+                        },
+                    ]))
+                }
+                Query::Agents { publication } if publication == "slow" => {
+                    sleep(Duration::from_millis(300)).await;
+                    Ok(Catalog::Agents(vec![]))
+                }
+                _ => Err(Problem::Forbidden),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn catalog_both_ways_fragmentation_concurrency_pause_and_pairing_lifetime() {
+    let vault = Arc::new(Memory::default());
+    let a = service('A', vault.clone()).await;
+    let b = service('B', Arc::default()).await;
+    a.attach_catalog(Arc::new(CatalogFixture('A')));
+    b.attach_catalog(Arc::new(CatalogFixture('B')));
+    let (route, server) = serve(&b).await;
+    pair(&a, &b, &route).await;
+    let ab = a.peers().await.pop().unwrap();
+    let ba = b.peers().await.pop().unwrap();
+    assert!(ab.compatible && ba.compatible);
+    let (from_b, from_a, denied) = tokio::join!(
+        a.read_catalog(&ab, Query::Spaces),
+        b.read_catalog(&ba, Query::Spaces),
+        a.read_catalog(
+            &ab,
+            Query::Agents {
+                publication: "hidden".into()
+            }
+        )
+    );
+    assert_eq!(denied.err(), Some(Problem::Forbidden));
+    for (result, name) in [(from_b, "B"), (from_a, "A")] {
+        let Catalog::Spaces(spaces) = result.unwrap() else {
+            panic!()
+        };
+        assert_eq!(spaces.len(), 350);
+        assert_eq!(spaces[349].name, format!("{name} · Проект 349"));
+    }
+    let (late, paused) = tokio::join!(
+        a.read_catalog(
+            &ab,
+            Query::Agents {
+                publication: "slow".into()
+            }
+        ),
+        async {
+            sleep(Duration::from_millis(30)).await;
+            a.run(
+                Command::Pause {
+                    revision: ab.revision.clone(),
+                    paused: true,
+                },
+                String::new(),
+            )
+            .await
+        }
+    );
+    assert!(paused.is_ok() && late.is_err());
+    let paused = a.peers().await.pop().unwrap();
+    assert_eq!(paused.pairing, ab.pairing);
+    assert!(a.read_catalog(&paused, Query::Spaces).await.is_err());
+    wait_for(&b, Status::Paused).await;
+    a.shutdown();
+    let a = service('A', vault).await;
+    assert_eq!(a.peers().await[0].pairing, ab.pairing);
+    a.run(
+        Command::Unlink {
+            revision: paused.revision,
+        },
+        String::new(),
+    )
+    .await
+    .unwrap();
+    let revoked = wait_for(&b, Status::Revoked).await;
+    b.run(
+        Command::Unlink {
+            revision: revoked.revision,
+        },
+        String::new(),
+    )
+    .await
+    .unwrap();
+    assert!(a.peers().await.is_empty());
+    pair(&a, &b, &route).await;
+    assert_ne!(a.peers().await[0].pairing, ab.pairing);
+    assert_ne!(b.peers().await[0].pairing, ba.pairing);
+    a.shutdown();
+    b.shutdown();
+    server.abort();
+}
+
+#[test]
+fn catalog_capability_is_optional_for_v1_peers() {
+    let old = machine('B');
+    let v1 = serde_json::json!({"identify":old});
+    let Frame::Identify(peer) = serde_json::from_value(v1).unwrap() else {
+        panic!()
+    };
+    assert_eq!(peer.catalog, 0);
+    assert!(!peer.catalog_pages);
+    let frame = serde_json::to_value(Frame::Identify(wire::LinkIdentity {
+        machine: old.clone(),
+        catalog: 1,
+        catalog_pages: true,
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::from_value::<Machine>(frame["identify"].clone()).unwrap(),
+        old
+    );
+}
+
+#[tokio::test]
+async fn catalog_pages_preserve_nested_models_and_queue_more_than_four_requests() {
+    let a = service('A', Arc::default()).await;
+    let b = service('B', Arc::default()).await;
+    b.attach_catalog(Arc::new(CatalogFixture('B')));
+    let (route, server) = serve(&b).await;
+    pair(&a, &b, &route).await;
+    let peer = a.peers().await.pop().unwrap();
+    let queue =
+        futures_util::future::join_all((0..16).map(|_| a.read_catalog(&peer, Query::Spaces)));
+    let big = a.read_catalog(
+        &peer,
+        Query::Models {
+            publication: "large".into(),
+            identity: pioneer_protocol::AgentIdentityId::new("A12345678901234567890").unwrap(),
+        },
+    );
+    let (models, spaces) = tokio::join!(big, queue);
+    for result in spaces {
+        assert!(matches!(result,Ok(Catalog::Spaces(items)) if items.len()==350));
+    }
+    let Catalog::Models(providers) = models.unwrap() else {
+        panic!()
+    };
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0].models.len(), 4096);
+    assert_eq!(providers[0].default_model_id.as_deref(), Some("model-0"));
+    for (i, model) in providers[0].models.iter().enumerate() {
+        assert_eq!(model.id, format!("model-{i}"));
+        assert_eq!(model.display_name, "М".repeat(1024));
+    }
+    assert_eq!(a.catalog_budget.available_permits(), 128 * 1024 * 1024);
+    a.shutdown();
+    b.shutdown();
+    server.abort();
+}

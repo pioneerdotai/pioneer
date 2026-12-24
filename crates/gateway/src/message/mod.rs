@@ -4,6 +4,7 @@ mod agent_route_handlers;
 mod agent_runtime;
 mod apps;
 mod ask;
+mod linked_catalog;
 mod turn_outputs;
 pub(crate) use apps::idle::{AppActivityHold, AppIdleSettings};
 mod artifact_finalization_diagnostics;

@@ -7531,3 +7531,114 @@ async fn terminal_detached_admission_outbox_preserves_outcome_and_acks_even_afte
         );
     }
 }
+
+#[pioneer_postgres_test::postgres_test]
+async fn linked_catalog_is_scoped_revocable_and_uses_the_live_provider() {
+    use pioneer_gateway_links::{Catalog, Query};
+    use pioneer_protocol::gateway_links::Problem;
+    let (processor, context, tools) = fixture().await;
+    let ws = &context.workspace_id;
+    let pair = "test-pair";
+    let publication = "first-publication";
+    let agents = || Query::Agents {
+        publication: publication.into(),
+    };
+    let Catalog::Spaces(empty) = processor
+        .published_catalog(pair, Query::Spaces)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(empty.is_empty());
+    assert!(
+        processor
+            .crud_store
+            .change_link_grant(pair, ws, None, None, publication)
+            .await
+            .unwrap()
+    );
+    let Catalog::Spaces(spaces) = processor
+        .published_catalog(pair, Query::Spaces)
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(spaces.len(), 1);
+    assert_eq!(spaces[0].id, publication);
+    assert_ne!(&spaces[0].id, ws);
+    assert_eq!(
+        processor
+            .published_catalog("other-pair", agents())
+            .await
+            .err(),
+        Some(Problem::Forbidden)
+    );
+    let Catalog::Agents(remote) = processor.published_catalog(pair, agents()).await.unwrap() else {
+        panic!()
+    };
+    let agent = remote
+        .iter()
+        .find(|a| a.source_kind == pioneer_protocol::AgentIdentitySourceKind::NativeAgent)
+        .unwrap();
+    let models = || Query::Models {
+        publication: publication.into(),
+        identity: agent.identity_id.clone(),
+    };
+    let Catalog::Models(executors) = processor.published_catalog(pair, models()).await.unwrap()
+    else {
+        panic!()
+    };
+    let executor = executors
+        .iter()
+        .find(|e| e.provider_id == "openai")
+        .unwrap();
+    let model = executor
+        .models
+        .iter()
+        .find(|m| m.id == "gpt-5.4-catalog-other")
+        .unwrap();
+    assert!(
+        model
+            .reasoning
+            .as_ref()
+            .unwrap()
+            .effort_options
+            .contains(&"high".into())
+    );
+    assert!(
+        !serde_json::to_string(&executors)
+            .unwrap()
+            .contains("fixture-secret")
+    );
+    assert!(
+        processor
+            .crud_store
+            .change_link_grant(pair, ws, None, Some(publication), "unused")
+            .await
+            .unwrap()
+    );
+    assert!(
+        processor
+            .crud_store
+            .change_link_grant(pair, ws, None, None, "second-publication")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        processor.published_catalog(pair, models()).await.err(),
+        Some(Problem::Forbidden)
+    );
+    for name in [
+        "threads_start_options",
+        "task_start_options",
+        "workflow_start_options",
+    ] {
+        assert!(
+            invoke_with_mutation(&tools, name, name, json!({"gatewayId":"unknown"}), None)
+                .await
+                .is_err()
+        );
+    }
+}

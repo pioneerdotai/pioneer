@@ -725,6 +725,34 @@ async fn identity_models_catalog(
     authority: &crate::authorization::ExecutionAuthorizationContext,
     selectable_only: bool,
 ) -> anyhow::Result<Vec<pioneer_protocol::AgentToolExecutorModels>> {
+    models_for_reader(
+        processor,
+        identity,
+        source_id,
+        CatalogReader::Execution(workspace_id, authority, selectable_only),
+    )
+    .await
+}
+
+pub(super) enum CatalogReader<'a> {
+    Execution(
+        &'a str,
+        &'a crate::authorization::ExecutionAuthorizationContext,
+        bool,
+    ),
+    Published(&'a super::linked_catalog::PublishedSpace),
+}
+
+pub(super) async fn models_for_reader(
+    processor: &MessageProcessor,
+    identity: &pioneer_protocol::AgentIdentityProjection,
+    source_id: &str,
+    reader: CatalogReader<'_>,
+) -> anyhow::Result<Vec<pioneer_protocol::AgentToolExecutorModels>> {
+    let (workspace_id, authority, selectable_only) = match reader {
+        CatalogReader::Execution(id, authority, selectable) => (id, Some(authority), selectable),
+        CatalogReader::Published(space) => (space.id(), None, true),
+    };
     use pioneer_protocol::{
         AgentIdentitySourceKind, AgentToolBackendKind, AgentToolExecutorModels,
         AgentToolModelOption,
@@ -732,14 +760,17 @@ async fn identity_models_catalog(
     let mut executors = Vec::new();
     match identity.source_kind {
         AgentIdentitySourceKind::NativeAgent | AgentIdentitySourceKind::Ephemeral => {
-            if !authority.grants_action(crate::authorization::ResourceAction::ProviderUse) {
+            if authority.is_some_and(|a| {
+                !a.grants_action(crate::authorization::ResourceAction::ProviderUse)
+            }) {
                 return Ok(executors);
             }
             for definition in pioneer_provider::provider_definitions() {
                 // The built-in local adapter only provides embeddings and
                 // transcription, so it cannot be a chat launch candidate.
                 if definition.name == "local"
-                    || !authority.child_launch_executor_allowed(definition.name, false)
+                    || authority
+                        .is_some_and(|a| !a.child_launch_executor_allowed(definition.name, false))
                     || !processor.member_provider_is_configured(workspace_id, definition.name)
                 {
                     continue;
@@ -773,11 +804,13 @@ async fn identity_models_catalog(
                             .into_iter()
                             .filter(|model| {
                                 model.active != Some(false)
-                                    && authority.child_launch_model_allowed(
-                                        definition.name,
-                                        &model.id,
-                                        false,
-                                    )
+                                    && authority.is_none_or(|a| {
+                                        a.child_launch_model_allowed(
+                                            definition.name,
+                                            &model.id,
+                                            false,
+                                        )
+                                    })
                             })
                             .map(|model| AgentToolModelOption {
                                 display_name: model
@@ -800,7 +833,7 @@ async fn identity_models_catalog(
             }
         }
         AgentIdentitySourceKind::CliRuntimeInstance => {
-            if !authority.child_launch_executor_allowed(source_id, true) {
+            if authority.is_some_and(|a| !a.child_launch_executor_allowed(source_id, true)) {
                 return Ok(executors);
             }
             let provider_id = format!("cli_runtime:{source_id}");
@@ -815,7 +848,7 @@ async fn identity_models_catalog(
             match processor.cli_launch_models_catalog(workspace_id, source_id, None).await {
                 Ok(models) => executor.models = models.into_iter()
                     .filter(|model| model.active != Some(false)
-                        && authority.child_launch_model_allowed(source_id, &model.id, true))
+                        && authority.is_none_or(|a|a.child_launch_model_allowed(source_id, &model.id, true)))
                     .map(|model| {
                         let model = super::turn_handlers::provider_model_from_runtime_model_for_reasoning_lookup(&provider_id, model);
                         AgentToolModelOption { display_name: model.name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| model.id.clone()), id: model.id,
@@ -863,22 +896,14 @@ fn apply_launch_model_metadata(
         .unwrap_or_default();
 }
 
-/// Project live identity sources and the already selected profile without model discovery.
-pub(crate) async fn current_workspace_launch_options(
+pub(super) async fn workspace_identities(
     processor: &MessageProcessor,
     workspace_id: &str,
-    parent_identity: &pioneer_protocol::AgentIdentityProjection,
-    parent_profile: &pioneer_protocol::AgentExecutionProfileProjection,
-    _authority: &crate::authorization::ExecutionAuthorizationContext,
-) -> anyhow::Result<(
-    Vec<pioneer_protocol::AgentIdentityProjection>,
-    Vec<pioneer_protocol::AgentExecutionProfileProjection>,
-)> {
+) -> anyhow::Result<Vec<pioneer_protocol::AgentIdentityProjection>> {
     let database = processor.crud_store.database_connection();
     let cli_runtimes = processor.load_cli_runtime_instances()?;
     let cli_identity_catalog = cli_identity_catalog(processor, cli_runtimes.as_slice())?;
     let mut projected_identities = Vec::new();
-    let mut projected_profiles = Vec::<pioneer_protocol::AgentExecutionProfileProjection>::new();
 
     let mut identity_after = None;
     loop {
@@ -961,6 +986,22 @@ pub(crate) async fn current_workspace_launch_options(
         }
     }
 
+    Ok(projected_identities)
+}
+
+/// Project live identity sources and the already selected profile without model discovery.
+pub(crate) async fn current_workspace_launch_options(
+    processor: &MessageProcessor,
+    workspace_id: &str,
+    parent_identity: &pioneer_protocol::AgentIdentityProjection,
+    parent_profile: &pioneer_protocol::AgentExecutionProfileProjection,
+    _authority: &crate::authorization::ExecutionAuthorizationContext,
+) -> anyhow::Result<(
+    Vec<pioneer_protocol::AgentIdentityProjection>,
+    Vec<pioneer_protocol::AgentExecutionProfileProjection>,
+)> {
+    let mut projected_identities = workspace_identities(processor, workspace_id).await?;
+    let mut projected_profiles = Vec::<pioneer_protocol::AgentExecutionProfileProjection>::new();
     if parent_identity.source_kind == pioneer_protocol::AgentIdentitySourceKind::Ephemeral {
         projected_identities.push(parent_identity.clone());
     }
@@ -4628,6 +4669,58 @@ impl AgentActionToolHandler {
         Ok(targets)
     }
 
+    async fn linked_catalog_page(
+        &self,
+        processor: &MessageProcessor,
+        gateway: &str,
+        publication: Option<&str>,
+        identity: Option<pioneer_protocol::AgentIdentityId>,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<Box<dyn ToolOutput>, ToolError> {
+        use pioneer_protocol::gateway_links::Problem;
+        let denied = || ToolError::execution_failed("linked_catalog_access_denied");
+        processor
+            .revalidate_tool_execution_authorization(
+                &self.context.workspace_id,
+                &self.context.thread_id,
+                &self.context.turn_id,
+                None,
+                crate::authorization::ResourceAction::ThreadRead,
+            )
+            .await
+            .map_err(|_| denied())?;
+        let authority = processor
+            .load_turn_execution_authorization_context(&self.context.turn_id)
+            .await
+            .map_err(|_| denied())?;
+        if authority.workspace_id() != self.context.workspace_id {
+            return Err(denied());
+        }
+        let scope = serde_json::json!([gateway, publication, identity]).to_string();
+        let value = processor
+            .linked_resources(&authority, gateway, publication, identity)
+            .await
+            .map_err(|problem| match problem {
+                Problem::Forbidden => denied(),
+                Problem::Incompatible => {
+                    ToolError::execution_failed("linked_catalog_requires_compatible_gateway")
+                }
+                Problem::Conflict => {
+                    ToolError::execution_failed("linked_catalog_changed_refresh_options")
+                }
+                _ => ToolError::execution_failed("linked_catalog_unavailable"),
+            })?;
+        let page = self
+            .launch_catalog_page(processor, value, limit, cursor, Some(&scope))
+            .await?;
+        Ok(Box::new(FunctionToolOutput::with_payload(
+            "Linked resources (read only)",
+            true,
+            page,
+        )))
+    }
+
     async fn launch_catalog_page(
         &self,
         processor: &MessageProcessor,
@@ -4697,6 +4790,25 @@ impl ToolHandler for AgentActionToolHandler {
                         _ => return Err(ToolError::invalid_arguments("agent_invalid_arguments")),
                     }
                     .map_err(|_| ToolError::invalid_arguments("agent_invalid_arguments"))?;
+                if let (Some(gateway), Some(publication)) =
+                    (&input.gateway_id, &input.publication_id)
+                {
+                    return self
+                        .linked_catalog_page(
+                            &processor,
+                            gateway,
+                            Some(publication),
+                            Some(input.identity_id),
+                            input.limit,
+                            input.cursor.as_deref(),
+                        )
+                        .await;
+                }
+                if input.gateway_id.is_some() || input.publication_id.is_some() {
+                    return Err(ToolError::invalid_arguments(
+                        "gatewayId and publicationId are required together",
+                    ));
+                }
                 let identity = options
                     .identities
                     .iter()
@@ -4825,9 +4937,32 @@ impl ToolHandler for AgentActionToolHandler {
                     }
                 }
                 .map_err(|_| ToolError::invalid_arguments("agent_invalid_arguments"))?;
-                let payload = serde_json::to_value(&options).map_err(|error| {
+                if let Some(gateway) = &input.gateway_id {
+                    return self
+                        .linked_catalog_page(
+                            &processor,
+                            gateway,
+                            input.publication_id.as_deref(),
+                            None,
+                            input.limit,
+                            input.cursor.as_deref(),
+                        )
+                        .await;
+                }
+                if input.publication_id.is_some() {
+                    return Err(ToolError::invalid_arguments("missing gatewayId"));
+                }
+                let mut payload = serde_json::to_value(&options).map_err(|error| {
                     ToolError::internal(format!("failed to encode options: {error}"))
                 })?;
+                // Local options stay usable when the link store is unavailable.
+                match processor.linked_machines(&self.context.workspace_id).await {
+                    Ok(peers) if !peers.is_empty() => {
+                        payload["linkedGateways"] = serde_json::Value::Array(peers)
+                    }
+                    Ok(_) => {}
+                    Err(_) => payload["linkedCatalogUnavailable"] = true.into(),
+                }
                 let payload = self
                     .launch_catalog_page(
                         &processor,

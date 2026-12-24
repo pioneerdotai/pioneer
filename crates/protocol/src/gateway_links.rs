@@ -101,6 +101,17 @@ impl std::fmt::Debug for Command {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     List,
+    Access {
+        revision: String,
+    },
+    // A missing grant means "insert if absent". Removing requires the
+    // version observed for this specific checkbox, not the entire page.
+    ToggleAccess {
+        revision: String,
+        workspace: String,
+        remote: Option<String>,
+        grant: Option<String>,
+    },
     Invite,
     Fingerprint {
         server: String,
@@ -153,7 +164,54 @@ pub enum Reply {
         peer: Machine,
     },
     Checked,
+    Access {
+        access: Access,
+    },
+    AccessChanged {
+        grant: Option<String>,
+    },
     Failed {
         problem: Problem,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Access {
+    pub local: Vec<Space>,
+    pub remote: Vec<Space>,
+    pub grants: Vec<Grant>,
+    pub problem: Option<Problem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Space {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Grant {
+    pub workspace: String,
+    pub remote: Option<String>,
+    pub id: String,
+}
+
+impl Access {
+    pub fn grant(&self, workspace: &str, remote: Option<&str>) -> Option<&str> {
+        self.grants
+            .iter()
+            .find(|g| g.workspace == workspace && g.remote.as_deref() == remote)
+            .map(|g| g.id.as_str())
+    }
+    pub fn update(&mut self, workspace: String, remote: Option<String>, grant: Option<String>) {
+        self.grants
+            .retain(|g| g.workspace != workspace || g.remote != remote);
+        if let Some(id) = grant {
+            self.grants.push(Grant {
+                workspace,
+                remote,
+                id,
+            });
+        }
+    }
 }

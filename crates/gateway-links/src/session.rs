@@ -339,6 +339,7 @@ impl Links {
         index: Option<usize>,
     ) -> Result<()> {
         let id = rand::random::<u64>();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
         {
             let mut state = self.state.lock().await;
             let current = state.book.token(&r.token)?;
@@ -354,6 +355,9 @@ impl Links {
                 return Err(Problem::Busy);
             }
             live.connections.insert(id, index);
+            if ch.catalog {
+                live.catalogs.insert(id, tx.clone());
+            }
             live.seen = Some(now());
             if let Some(index) = index {
                 live.checking = None;
@@ -361,34 +365,7 @@ impl Links {
             }
             live.error = None;
         }
-        let flow = async {
-            loop {
-                let heartbeat = async {
-                    if index.is_some() {
-                        tokio::select! {
-                            _=sleep(Duration::from_secs(8)) => {},
-                            message=ch.read()=>{ message?;return Err(Problem::Incompatible); }
-                        }
-                        ch.send(Frame::Ping).await?;
-                        if !matches!(ch.read().await?, Frame::Pong) {
-                            return Err(Problem::Incompatible);
-                        }
-                    } else {
-                        if !matches!(ch.read().await?, Frame::Ping) {
-                            return Err(Problem::Incompatible);
-                        }
-                        ch.send(Frame::Pong).await?;
-                    }
-                    Ok(())
-                };
-                timeout(Duration::from_secs(24), heartbeat)
-                    .await
-                    .map_err(|_| Problem::Unreachable)??;
-                if let Some(live) = self.state.lock().await.live.get_mut(&r.token) {
-                    live.seen = Some(now())
-                }
-            }
-        };
+        let flow = self.exchange(r, &mut ch, index.is_some(), rx);
         let result: Result<()> = tokio::select! {
             _=self.changed(r)=>Ok(()),
             result=flow=>result
@@ -396,6 +373,7 @@ impl Links {
         let (reason, seen) = {
             let mut state = self.state.lock().await;
             let seen = state.live.get_mut(&r.token).and_then(|live| {
+                live.catalogs.remove(&id);
                 live.connections.remove(&id)?;
                 if let Err(p) = result {
                     live.error = Some(p)

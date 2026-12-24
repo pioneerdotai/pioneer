@@ -91,6 +91,40 @@
     {
       "type": "object",
       "properties": {
+        "access": {
+          "$ref": "#/$defs/Access"
+        },
+        "kind": {
+          "type": "string",
+          "const": "access"
+        }
+      },
+      "required": [
+        "kind",
+        "access"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "grant": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": "string",
+          "const": "access_changed"
+        }
+      },
+      "required": [
+        "kind"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
         "kind": {
           "type": "string",
           "const": "failed"
@@ -106,6 +140,65 @@
     }
   ],
   "$defs": {
+    "Access": {
+      "type": "object",
+      "properties": {
+        "grants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Grant"
+          }
+        },
+        "local": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Space"
+          }
+        },
+        "problem": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Problem"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "remote": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Space"
+          }
+        }
+      },
+      "required": [
+        "local",
+        "remote",
+        "grants"
+      ]
+    },
+    "Grant": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "remote": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspace",
+        "id"
+      ]
+    },
     "Link": {
       "type": "object",
       "properties": {
@@ -272,6 +365,21 @@
         "checking",
         "active",
         "unavailable"
+      ]
+    },
+    "Space": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
       ]
     },
     "Ssh": {

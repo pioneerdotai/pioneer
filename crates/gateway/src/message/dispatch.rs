@@ -3589,7 +3589,7 @@ impl MessageProcessor {
                 } else {
                     String::new()
                 };
-                service.execute(command, address).await
+                self.execute_link_command(service, command, address).await
             } else {
                 Reply::Failed {
                     problem: Problem::Storage,

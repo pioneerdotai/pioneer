@@ -26,7 +26,19 @@ enum Socket {
     Client(Box<Ws>, Option<ssh::Tunnel>),
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct LinkIdentity {
+    #[serde(flatten)]
+    pub machine: Machine,
+    #[serde(default)]
+    pub catalog: u8,
+    #[serde(default)]
+    pub catalog_pages: bool,
+}
+
 pub struct Channel {
+    pub catalog: bool,
+    pub catalog_pages: bool,
     socket: Socket,
     cipher: snow::TransportState,
 }
@@ -34,8 +46,25 @@ pub struct Channel {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Frame {
-    Identify(Machine),
-    Commit { token: String, key: [u8; 32] },
+    Identify(LinkIdentity),
+    Catalog {
+        id: u64,
+        query: crate::Query,
+    },
+    Part {
+        id: u64,
+        offset: usize,
+        last: bool,
+        data: String,
+    },
+    Failed {
+        id: u64,
+        problem: Problem,
+    },
+    Commit {
+        token: String,
+        key: [u8; 32],
+    },
     Accepted,
     Reject(Problem),
     Preview,
@@ -253,6 +282,8 @@ impl Channel {
         }
         Ok(Self {
             socket,
+            catalog: false,
+            catalog_pages: false,
             cipher: state.into_transport_mode().map_err(err)?,
         })
     }

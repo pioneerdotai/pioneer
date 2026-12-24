@@ -3,8 +3,8 @@
 This crate manages a persistent relationship between two Pioneer installations.
 Both endpoints run inside the Gateway daemon. Closing Desktop or Mobile does
 not interrupt an established connection. The daemon and machine must stay up
-to maintain it. Stage 1 supplies pairing and authenticated presence only.
-Linking grants no workspace, file, thread, agent, task or shell permissions.
+to maintain it. Pairing alone grants no workspace access. Administrators
+can share a read-only catalog of agents and models for specific workspaces.
 
 ## Connect two machines
 
@@ -23,6 +23,13 @@ Linking grants no workspace, file, thread, agent, task or shell permissions.
    Only the side that paused can resume. Unlink revokes the local relationship.
    A new invitation is required for a new relationship.
 
+For a headless Gateway B, first connect your existing Desktop or Mobile
+client to B as an administrator. A code from `pioneer device create` pairs
+that client with B. In B’s **Linked Gateways**, create a separate
+12-character invitation (`XXXX-XXXX-XXXX`). Switch back to A in the same
+client and use the invitation in **Link Gateway**. Selecting a Gateway in
+the client and linking the daemons are independent operations.
+
 Direct routes use the same base URL syntax as the Pioneer client. LAN,
 Tailscale and public Relay addresses must be reachable from the dialing
 Gateway. A reverse proxy must forward WebSocket upgrades on
@@ -34,6 +41,36 @@ in its own `~/.ssh`. Check the displayed Ed25519 host fingerprint against a
 trusted source before confirming. Only the selected key name is sent by the
 UI. OpenSSH uses pinned host verification and stdio forwarding.
 
+## Give a workspace access to another machine's catalog
+
+1. On B, open **Settings → Linked Gateways → A → Resource access**. Under
+   **Access for A**, open **Workspaces on B** and check the workspaces to publish.
+2. On A, open the corresponding settings for B. Under **Access to B**, open
+   a published workspace and check the local workspaces that may read its
+   catalog. Changes save individually. After a conflict, refresh the list
+   to see the other administrator’s change.
+3. Ask an agent in one of the selected workspaces on A which machines,
+   workspaces, agents and models it can see. For access from B to A, repeat
+   the steps with A and B reversed.
+
+The settings list on A shows B’s publications so the administrator can assign
+them. An agent on A sees only the intersection of B’s publications and its
+current workspace’s grants. A renamed workspace keeps its grants. Removing a
+publication invalidates all of its references. Publishing it again issues a
+fresh ID and requires new assignments. Pairing again also starts with no grants.
+Disconnecting or pausing leaves the rules intact. Live reads require both
+daemons to support catalog discovery.
+
+The existing Threads, Tasks and Workflows tools share the same catalog flow.
+Read `linkedGateways` in the ordinary `*_start_options` result, then use that
+tool with `gatewayId` to get workspaces. Pass the same ID and the chosen
+`publicationId` to list agents. Pass both IDs and an `identityId` to the
+matching `*_identity_models_list` for models and reasoning options. Follow
+`nextCursor` using the same arguments until `eof`. Restart pagination when
+the catalog changes. A failed provider reports an availability reason.
+Linked results never authorize a launch, workspace switch, file transfer or
+access to messages.
+
 ## Interfaces and lifecycle
 
 - The existing authenticated Gateway RPC `gateway/links` requires
@@ -43,6 +80,21 @@ UI. OpenSSH uses pinned host verification and stdio forwarding.
   `invite`, `fingerprint`, `preview` and `pair` drive enrollment.
   `check`, `routes`, `retry`, `pause` and `unlink` take the revision
   returned by `list`. Refresh on a conflict. A preview creates no link.
+  `access` returns local workspaces, peer publications and the current grants.
+  `toggle_access` creates one grant or removes the specified grant ID. The
+  optional remote publication ID distinguishes a consumer from a publisher.
+  The PostgreSQL table binds each grant to a private pairing ID and a local
+  workspace ID. The peer only receives the publication ID and display name.
+- The identify exchange advertises catalog support. Both sides can request
+  catalogs on the same authenticated connection, including on a link with
+  a single dialer. Older peers continue exchanging heartbeats. The request
+  vocabulary covers only workspaces, agents and models. When both peers
+  advertise catalog pages, the sender streams records in bounded frames.
+  Provider headers and models travel separately. The 8 MiB limit applies
+  to one record, or to the full reply with a legacy catalog peer. Pending
+  reads share a 128 MiB budget across peers. Each connection accepts four
+  active reads and queues the rest. A read expires after 90 seconds without
+  progress. The heartbeat has its own deadline.
 - Peers use a separate binary WebSocket. The v1 handshake uses SPAKE2 for
   enrollment and Noise NNpsk0 for the channel. The invitation stays in
   daemon memory. Reconnects use a per-link random key. A public lookup
