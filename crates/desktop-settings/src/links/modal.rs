@@ -128,14 +128,33 @@ impl LinksPage {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut address = self.inputs.address.read(cx).value().trim().to_owned();
         let mut code = self.inputs.code.read(cx).value().trim().to_owned();
-        if let Some((c, base)) = address
+        let invitation = if code.starts_with("pioneer://link/#") {
+            &code
+        } else {
+            &address
+        };
+        if let Some((c, base)) = invitation
             .strip_prefix("pioneer://link/#")
             .and_then(|v| v.split_once('/'))
         {
-            code = c.to_owned();
-            address = base.to_owned();
+            let pasted_code = c.to_owned();
+            if !self.form.ssh || address.is_empty() || address.starts_with("pioneer://link/#") {
+                address = base.to_owned();
+            }
+            code = pasted_code;
             Inputs::set(&self.inputs.address, &address, window, cx);
             Inputs::set(&self.inputs.code, &code, window, cx);
+        }
+        if self.purpose == Purpose::Pair
+            && code
+                .chars()
+                .filter(|c| !matches!(c, '-' | '–' | ' '))
+                .count()
+                != 12
+        {
+            self.error = Some(Problem::InvalidCode);
+            cx.notify();
+            return;
         }
         let ssh = if self.form.ssh {
             let server = self.inputs.server.read(cx).value().trim().to_owned();
@@ -281,7 +300,11 @@ impl LinksPage {
                     Purpose::Add => "add_route",
                     _ => "edit_route",
                 },
-                "next",
+                if self.purpose == Purpose::Pair {
+                    "next"
+                } else {
+                    "check"
+                },
             ),
             Step::Trust => ("fingerprint", "trust"),
             Step::Confirm => ("pair_title", "pair"),
@@ -714,22 +737,14 @@ impl LinksPage {
                                                 .read_from_clipboard()
                                                 .and_then(|item| item.text())
                                             {
-                                                Inputs::set(
-                                                    if s.starts_with("pioneer://link/") {
-                                                        &p.inputs.address
-                                                    } else {
-                                                        &p.inputs.code
-                                                    },
-                                                    &s,
-                                                    w,
-                                                    cx,
-                                                )
+                                                Inputs::set(&p.inputs.code, &s, w, cx)
                                             }
                                         })),
                                 ),
                         ),
                 )
-                .child(note(tr(if ssh { "headless" } else { "code_hint" }), cx));
+                .child(note(tr("code_hint"), cx))
+                .when(ssh, |form| form.child(note(tr("headless"), cx)));
         }
         form
     }

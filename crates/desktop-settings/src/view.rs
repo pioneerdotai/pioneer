@@ -29,7 +29,7 @@ use pioneer_client::settings::types::{
 };
 use std::rc::Rc;
 
-const SETTINGS_CONTENT_MAX_WIDTH_PX: f32 = 860.0;
+pub(crate) const SETTINGS_CONTENT_MAX_WIDTH_PX: f32 = 860.0;
 
 #[derive(Clone, Debug, PartialEq)]
 struct VoiceInputDownloadPresentation {

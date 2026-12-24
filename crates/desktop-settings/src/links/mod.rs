@@ -1,5 +1,6 @@
 //! The Settings page only owns presentation. Both shells dispatch the same
 //! connection-bound commands through the shared client's settings worker.
+mod access;
 mod modal;
 mod page;
 use crate::{binding::SettingsBinding, screen::SettingsConfig};
@@ -211,6 +212,7 @@ pub(crate) struct LinksPage {
     _binding: Arc<SettingsBinding>,
     _task: Task<()>,
     timer: Option<Task<()>>,
+    access: access::State,
     data: Option<Overview>,
     saved: Vec<SavedAddress>,
     selected: Option<String>,
@@ -256,6 +258,7 @@ impl LinksPage {
                 _binding: binding,
                 _task: task,
                 timer: None,
+                access: Default::default(),
                 data: None,
                 saved: vec![],
                 selected: None,
@@ -282,7 +285,11 @@ impl LinksPage {
             self.timer = None;
             return;
         }
-        if self.step.is_none() && self.order.is_none() && self.pending.is_none() {
+        if self.step.is_none()
+            && self.order.is_none()
+            && self.pending.is_none()
+            && self.access.screen.is_none()
+        {
             self.send(Command::List, cx);
         }
         self.timer = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
@@ -300,8 +307,9 @@ impl LinksPage {
                             .as_ref()
                             .is_some_and(|(_, _, t)| t.elapsed() > Duration::from_secs(32))
                         {
-                            page.pending = None;
-                            page.error = Some(Problem::Unreachable);
+                            if let Some((_, cmd, _)) = page.pending.take() {
+                                page.access_failure(cmd, Problem::Unreachable, cx);
+                            }
                             cx.notify();
                         }
                         if ticks % 5 == 0
@@ -310,7 +318,11 @@ impl LinksPage {
                             && page.pending.is_none()
                             && page.error.is_none()
                         {
-                            page.send(Command::List, cx)
+                            if page.access.screen.is_none() {
+                                page.send(Command::List, cx)
+                            } else if page.access.needs_reconnect() {
+                                page.reload_access(cx)
+                            }
                         }
                     })
                     .is_err()
@@ -361,6 +373,7 @@ impl LinksPage {
             if self.step.is_some() {
                 self.close(window, cx)
             }
+            self.access = Default::default();
             self.data = None;
             self.saved.clear();
             self.pending = None;
@@ -398,8 +411,38 @@ impl LinksPage {
             return;
         };
         match reply.reply.clone() {
+            Reply::Access { access } => {
+                if matches!(&cmd,Command::Access{revision} if self.link().is_some_and(|l| &l.revision==revision))
+                {
+                    self.access.data = Some(access);
+                } else if self.access.screen.is_some() {
+                    self.reload_access(cx);
+                }
+            }
+            Reply::AccessChanged { grant } => {
+                if let Command::ToggleAccess {
+                    workspace,
+                    remote,
+                    revision,
+                    ..
+                } = cmd
+                    && self.link().is_some_and(|l| l.revision == revision)
+                    && let Some(data) = &mut self.access.data
+                {
+                    let unpublished = remote.is_none() && grant.is_none();
+                    data.update(workspace, remote, grant);
+                    if unpublished && !data.grants.iter().any(|g| g.remote.is_none()) {
+                        self.access.closed = true;
+                    }
+                }
+                self.next_edit(cx);
+            }
             Reply::Overview { overview } => {
+                let previous = self.link().map(|l| l.revision.clone());
                 self.data = Some(overview);
+                if self.link().map(|l| &l.revision) != previous.as_ref() {
+                    self.access = Default::default();
+                }
                 self.saved = reply.saved.clone();
                 if self.link().is_none() {
                     self.selected = None
@@ -429,7 +472,7 @@ impl LinksPage {
             }
             Reply::Checked => self.step = Some(Step::Check),
             Reply::Failed { problem } => {
-                self.error = Some(problem);
+                self.access_failure(cmd.clone(), problem, cx);
                 if matches!(cmd, Command::Pair { .. } | Command::Preview { .. }) {
                     self.step = Some(Step::Form)
                 }
@@ -441,7 +484,7 @@ impl LinksPage {
 
 #[cfg(test)]
 mod tests {
-    use super::{Inputs, LinksPage, Purpose, Route, SettingsConfig, Step, kind};
+    use super::{Inputs, LinksPage, Purpose, Route, SettingsConfig, Step, kind, tr};
     use crate::account::{Native, Registrar};
     use gpui_kit::{Entity, TestAppContext};
     use std::{rc::Rc, sync::Arc};
@@ -467,6 +510,113 @@ mod tests {
                 "{address}"
             );
         }
+    }
+
+    #[gpui_kit::test]
+    fn link_access_returns_one_level_and_preserves_other_choices_on_failure(
+        cx: &mut TestAppContext,
+    ) {
+        use super::access::Screen;
+        use pioneer_protocol::gateway_links::*;
+        cx.update(gpui_kit::init);
+        let client = pioneer_client::catalog_test_support::settings_client();
+        let config = SettingsConfig {
+            client: client.clone(),
+            bindings: Arc::new(Registrar(Arc::default())),
+            platform: Rc::new(Native),
+            avatars: Rc::new(Native),
+            photos: Rc::new(Native),
+        };
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let view = LinksPage::new(config, window, cx);
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let view: Entity<LinksPage> =
+            root.read_with(cx, |root, _| root.view().clone().downcast().unwrap());
+        view.update_in(cx, |page, _, cx| {
+            let local = Machine {
+                id: "a".into(),
+                name: "Mac".into(),
+                os: "macos".into(),
+            };
+            let peer = Machine {
+                id: "b".into(),
+                name: "Server".into(),
+                os: "linux".into(),
+            };
+            let link = Link {
+                peer,
+                routes: vec![],
+                created: 1,
+                last_seen: None,
+                status: Status::Online,
+                active_route: None,
+                route_states: vec![],
+                error: None,
+                paused: false,
+                revision: "r1".into(),
+            };
+            page.data = Some(Overview {
+                local,
+                links: vec![link],
+                ssh_keys: vec![],
+            });
+            page.select(Some("b".into()), cx);
+            assert_eq!(page.access_title(page.link().unwrap()).0, tr("details"));
+            let remote = Space {
+                id: "p".into(),
+                name: "Team".into(),
+            };
+            let mut data = Access {
+                local: (0..25)
+                    .map(|i| Space {
+                        id: i.to_string(),
+                        name: format!("Team {i}"),
+                    })
+                    .collect(),
+                remote: vec![remote.clone()],
+                grants: vec![],
+                problem: None,
+            };
+            data.update("0".into(), None, Some("saved".into()));
+            data.update("24".into(), Some("p".into()), Some(String::new()));
+            page.access.data = Some(data);
+            page.access.screen = Some(Screen::Consumers(remote));
+            assert_eq!(page.access_title(page.link().unwrap()).0, "Team · Server");
+            page.access_failure(
+                Command::ToggleAccess {
+                    revision: "r1".into(),
+                    workspace: "24".into(),
+                    remote: Some("p".into()),
+                    grant: None,
+                },
+                Problem::Conflict,
+                cx,
+            );
+            assert_eq!(page.access.error, Some(Problem::Conflict));
+            let data = page.access.data.as_ref().unwrap();
+            assert_eq!(data.grant("24", Some("p")), None);
+            assert_eq!(data.grant("0", None), Some("saved"));
+            page.access_back(cx);
+            assert!(matches!(page.access.screen, Some(Screen::Home)));
+            page.access.screen = Some(Screen::Published);
+            assert_eq!(
+                page.access_title(page.link().unwrap()).0,
+                format!("{} Server", tr("access_for"))
+            );
+            page.access_back(cx);
+            assert!(matches!(page.access.screen, Some(Screen::Home)));
+            page.access.error = None;
+            page.access.data.as_mut().unwrap().problem = Some(Problem::Unreachable);
+            assert!(page.access.needs_reconnect());
+            page.access.data.as_mut().unwrap().problem = Some(Problem::Incompatible);
+            assert!(!page.access.needs_reconnect());
+            page.access_back(cx);
+            assert!(page.access.screen.is_none() && page.link().is_some());
+            page.access_back(cx);
+            assert!(page.link().is_none() && page.access.data.is_none());
+        });
+        client.shutdown();
     }
 
     #[gpui_kit::test]

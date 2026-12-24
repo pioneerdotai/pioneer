@@ -1,15 +1,15 @@
 use super::*;
+use crate::view::SETTINGS_CONTENT_MAX_WIDTH_PX;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use pioneer_desktop_foundation::{settings_divider, settings_group};
 use pioneer_protocol::gateway_links::RouteState;
 
-fn heading(title: String, body: String, cx: &App) -> Div {
+fn heading(title: String, body: String) -> Div {
     v_flex()
         .min_w_0()
         .flex_1()
-        .gap_1()
         .child(div().text_xl().font_semibold().child(title))
-        .child(hint(body, cx))
+        .child(div().text_sm().opacity(0.6).whitespace_normal().child(body))
 }
 fn value_row(key: &str, value: String, cx: &App) -> Div {
     h_flex()
@@ -71,16 +71,26 @@ fn node(machine: &Machine, sub: String, status: Status, local: bool, cx: &App) -
 }
 
 impl LinksPage {
-    fn select(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+    pub(super) fn select(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.selected = id;
+        self.access.screen = None;
+        self.access.data = None;
+        self.access.error = None;
         self.order = None;
         self.error = None;
         cx.notify()
     }
     fn map(&self, overview: &Overview, cx: &mut Context<Self>) -> Div {
-        // Four peers per row of the map. The list below always includes all peers.
+        // The diagram previews four peers. The list below always includes every peer.
         let count = overview.links.len().min(4);
         let stroke = cx.theme().border;
+        let connected = cx.theme().success.opacity(0.65);
+        let online: Vec<_> = overview
+            .links
+            .iter()
+            .take(count)
+            .map(|l| l.status == Status::Online)
+            .collect();
         let background = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -102,7 +112,7 @@ impl LinksPage {
                 if let Ok(path) = grid.build() {
                     window.paint_path(path, stroke.opacity(0.65))
                 }
-                for i in 0..count {
+                for (i, is_online) in online.iter().enumerate() {
                     let side = if i % 2 == 0 { 0.15 } else { 0.85 };
                     let dest = if count > i % 2 + 2 {
                         if i < 2 { 0.2667 } else { 0.7333 }
@@ -118,7 +128,7 @@ impl LinksPage {
                         point(mid, y + h * dest),
                     );
                     if let Ok(path) = path.build() {
-                        window.paint_path(path, stroke)
+                        window.paint_path(path, if *is_online { connected } else { stroke })
                     }
                 }
             },
@@ -140,7 +150,17 @@ impl LinksPage {
                                 .id(("link-map", i))
                                 .w_full()
                                 .cursor_pointer()
-                                .child(node(&l.peer, status_name(l.status), l.status, false, cx))
+                                .child(node(
+                                    &l.peer,
+                                    l.active_route
+                                        .and_then(|idx| l.routes.get(idx))
+                                        .or(l.routes.first())
+                                        .map(route_name)
+                                        .unwrap_or_else(|| tr("incoming")),
+                                    l.status,
+                                    false,
+                                    cx,
+                                ))
                                 .on_click(cx.listener(move |page, _, _, cx| {
                                     page.select(Some(id.clone()), cx)
                                 }))
@@ -173,7 +193,16 @@ impl LinksPage {
                 .w_full()
                 .flex_wrap()
                 .gap_2()
-                .child(heading(tr("title"), tr("intro"), cx))
+                .child(heading(
+                    tr("title"),
+                    self.data
+                        .as_ref()
+                        .map(|overview| {
+                            t!("links.intro_local", local = overview.local.name.as_str())
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| tr("intro")),
+                ))
                 .child(
                     ghost("create-link-code", "invite")
                         .icon(IconName::KeyRound)
@@ -215,7 +244,7 @@ impl LinksPage {
                 .active_route
                 .and_then(|idx| link.routes.get(idx))
                 .or(link.routes.first())
-                .map(address)
+                .map(|route| format!("{}  ·  {}", route_name(route), address(route)))
                 .unwrap_or_else(|| tr("incoming"));
             if i > 0 {
                 group = group.child(settings_divider(cx))
@@ -227,7 +256,15 @@ impl LinksPage {
                     .py_3()
                     .gap_4()
                     .cursor_pointer()
-                    .child(Icon::new(device(&link.peer)).size_5())
+                    .child(
+                        h_flex()
+                            .size_10()
+                            .flex_none()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(cx.theme().muted)
+                            .child(Icon::new(device(&link.peer)).size_5()),
+                    )
                     .child(
                         v_flex()
                             .flex_1()
@@ -252,7 +289,30 @@ impl LinksPage {
                     .on_click(cx.listener(move |p, _, _, cx| p.select(Some(id.clone()), cx))),
             );
         }
-        page.child(group)
+        let connected = data
+            .links
+            .iter()
+            .filter(|link| link.status == Status::Online)
+            .count();
+        page.child(
+            v_flex()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(div().font_semibold().text_base().child(tr("all_peers")))
+                        .child(hint(
+                            t!(
+                                "links.connected_count",
+                                selected = connected,
+                                total = data.links.len()
+                            )
+                            .to_string(),
+                            cx,
+                        )),
+                )
+                .child(group),
+        )
     }
 
     fn details(&self, link: &Link, cx: &mut Context<Self>) -> Div {
@@ -260,73 +320,65 @@ impl LinksPage {
         let rev = link.revision.clone();
         let paused = link.paused;
         let revoked = link.status == Status::Revoked;
-        let mut page = v_flex()
-            .gap_6()
-            .w_full()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        icon_button("links-back", IconName::ChevronLeft, "back")
-                            .on_click(cx.listener(|p, _, _, cx| p.select(None, cx))),
-                    )
-                    .child(div().text_xl().font_semibold().child(tr("title"))),
-            )
-            .child(
-                h_flex()
-                    .rounded_lg()
-                    .p_4()
-                    .gap_4()
-                    .bg(cx.theme().muted)
-                    .child(
-                        h_flex()
-                            .size_12()
-                            .rounded_full()
-                            .bg(cx.theme().background)
-                            .justify_center()
-                            .child(Icon::new(device(&link.peer)).size_6()),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .gap_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_semibold()
-                                    .truncate()
-                                    .child(link.peer.name.clone()),
-                            )
-                            .child(h_flex().gap_2().child(dot(link.status, cx)).child(hint(
-                                if !paused && link.status == Status::Paused {
-                                    tr("peer_paused")
-                                } else {
-                                    status_name(link.status)
-                                },
-                                cx,
-                            ))),
-                    )
-                    .when(!revoked, |head| {
-                        head.child(
-                            ghost("pause-link", if paused { "resume" } else { "pause" }).on_click(
-                                cx.listener(move |p, _, w, cx| {
-                                    if paused {
-                                        p.send(
-                                            Command::Pause {
-                                                revision: rev.clone(),
-                                                paused: false,
-                                            },
-                                            cx,
-                                        )
-                                    } else {
-                                        p.open(Step::Pause, Purpose::Pair, w, cx)
-                                    }
-                                }),
-                            ),
+        let mut page = v_flex().gap_6().w_full().child(
+            h_flex()
+                .rounded_lg()
+                .p_4()
+                .gap_4()
+                .bg(cx.theme().muted)
+                .child(
+                    h_flex()
+                        .size_12()
+                        .rounded_full()
+                        .bg(cx.theme().background)
+                        .justify_center()
+                        .child(Icon::new(device(&link.peer)).size_6()),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .gap_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_semibold()
+                                .truncate()
+                                .child(link.peer.name.clone()),
                         )
-                    }),
-            );
+                        .child(h_flex().gap_2().child(dot(link.status, cx)).child(hint(
+                            if !paused && link.status == Status::Paused {
+                                tr("peer_paused")
+                            } else {
+                                let status = status_name(link.status);
+                                link.active_route
+                                    .and_then(|i| link.routes.get(i))
+                                    .map(|route| format!("{status}  ·  {}", route_name(route)))
+                                    .unwrap_or(status)
+                            },
+                            cx,
+                        ))),
+                )
+                .when(!revoked, |head| {
+                    head.child(
+                        ghost("pause-link", if paused { "resume" } else { "pause" }).on_click(
+                            cx.listener(move |p, _, w, cx| {
+                                if paused {
+                                    p.send(
+                                        Command::Pause {
+                                            revision: rev.clone(),
+                                            paused: false,
+                                        },
+                                        cx,
+                                    )
+                                } else {
+                                    p.open(Step::Pause, Purpose::Pair, w, cx)
+                                }
+                            }),
+                        ),
+                    )
+                }),
+        );
         let mut info = settings_group(cx)
             .child(
                 h_flex()
@@ -341,9 +393,9 @@ impl LinksPage {
             .child(value_row(
                 "direction",
                 if link.status == Status::Online && link.active_route.is_none() {
-                    tr("incoming")
+                    t!("links.incoming_from", peer = link.peer.name.as_str()).to_string()
                 } else if link.active_route.is_some() {
-                    tr("outgoing")
+                    t!("links.outgoing_from", local = self.local_name()).to_string()
                 } else {
                     "—".to_owned()
                 },
@@ -360,6 +412,13 @@ impl LinksPage {
         }
         page = page.child(info);
         if !revoked {
+            page = page.child(settings_group(cx).child(self.access_entry(
+                "link-access",
+                tr("access"),
+                tr("access_caption"),
+                access::Screen::Home,
+                cx,
+            )));
             page = page.child(self.routes(link, cx));
             if link.status == Status::Offline {
                 let revision = link.revision.clone();
@@ -600,7 +659,11 @@ impl Render for Drag {
 impl Render for LinksPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut content = if let Some(link) = self.link() {
-            self.details(link, cx)
+            if self.access.screen.is_some() {
+                self.access_body(link, cx)
+            } else {
+                self.details(link, cx)
+            }
         } else {
             self.list(cx)
         };
@@ -620,9 +683,33 @@ impl Render for LinksPage {
                             .child(problem(error)),
                     )
                     .child(
-                        ghost("reload", "retry")
-                            .on_click(cx.listener(|p, _, _, cx| p.send(Command::List, cx))),
+                        ghost("reload", "retry").on_click(cx.listener(|p, _, _, cx| {
+                            if p.access.screen.is_some() {
+                                p.reload_access(cx)
+                            } else {
+                                p.send(Command::List, cx)
+                            }
+                        })),
                     ),
+            );
+        }
+        if let Some(link) = self.link() {
+            let (title, scroll) = self.access_title(link);
+            let header = crate::profile_presentation::settings_detail_header(
+                title,
+                "links-back",
+                false,
+                cx.listener(|p, _, _, cx| p.access_back(cx)),
+                None,
+                cx,
+            );
+            return crate::profile_presentation::settings_detail_page(
+                scroll,
+                header,
+                content.into_any_element(),
+                None,
+                SETTINGS_CONTENT_MAX_WIDTH_PX,
+                cx,
             );
         }
         v_flex()
@@ -636,7 +723,8 @@ impl Render for LinksPage {
                 h_flex()
                     .w_full()
                     .justify_center()
-                    .child(content.max_w(px(860.))),
+                    .child(content.max_w(px(SETTINGS_CONTENT_MAX_WIDTH_PX))),
             )
+            .into_any_element()
     }
 }

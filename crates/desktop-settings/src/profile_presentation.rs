@@ -192,6 +192,36 @@ pub fn profile_editor_header(
     on_done: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &mut App,
 ) -> AnyElement {
+    let done = default_primary_button(done_button_id)
+        .debug_selector(|| "profile-editor-done".into())
+        .w(px(76.))
+        .px_0()
+        .rounded_full()
+        .disabled(saving || !can_complete)
+        .child(if saving {
+            gpui_kit::component::spinner::Spinner::new()
+                .small()
+                .into_any_element()
+        } else {
+            div()
+                .text_sm()
+                .font_medium()
+                .child(done_label)
+                .into_any_element()
+        })
+        .on_click(on_done)
+        .into_any_element();
+    settings_detail_header(title, back_button_id, saving, on_back, Some(done), cx)
+}
+
+pub(crate) fn settings_detail_header(
+    title: String,
+    back_button_id: impl Into<ElementId>,
+    saving: bool,
+    on_back: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    action: Option<AnyElement>,
+    cx: &mut App,
+) -> AnyElement {
     h_flex()
         .w_full()
         .h(px(56.))
@@ -224,26 +254,7 @@ pub fn profile_editor_header(
                 .w(px(PROFILE_HEADER_SIDE_WIDTH_PX))
                 .flex_none()
                 .justify_end()
-                .child(
-                    default_primary_button(done_button_id)
-                        .debug_selector(|| "profile-editor-done".into())
-                        .w(px(76.))
-                        .px_0()
-                        .rounded_full()
-                        .disabled(saving || !can_complete)
-                        .child(if saving {
-                            gpui_kit::component::spinner::Spinner::new()
-                                .small()
-                                .into_any_element()
-                        } else {
-                            div()
-                                .text_sm()
-                                .font_medium()
-                                .child(done_label)
-                                .into_any_element()
-                        })
-                        .on_click(on_done),
-                ),
+                .children(action),
         )
         .into_any_element()
 }
@@ -253,6 +264,24 @@ pub fn profile_editor_page(
     header: AnyElement,
     content: AnyElement,
     error: Option<String>,
+    cx: &mut App,
+) -> AnyElement {
+    settings_detail_page(
+        scroll_id,
+        header,
+        content,
+        error,
+        PROFILE_EDITOR_MAX_WIDTH_PX,
+        cx,
+    )
+}
+
+pub(crate) fn settings_detail_page(
+    scroll_id: impl Into<ElementId>,
+    header: AnyElement,
+    content: AnyElement,
+    error: Option<String>,
+    max_width: f32,
     cx: &mut App,
 ) -> AnyElement {
     v_flex()
@@ -270,7 +299,7 @@ pub fn profile_editor_page(
                     h_flex().w_full().justify_center().child(
                         v_flex()
                             .w_full()
-                            .max_w(px(PROFILE_EDITOR_MAX_WIDTH_PX))
+                            .max_w(px(max_width))
                             .gap_6()
                             .child(content)
                             .when_some(error, |body, error| {
