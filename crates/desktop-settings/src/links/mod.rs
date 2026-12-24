@@ -101,25 +101,20 @@ fn address(route: &Route) -> String {
         .map(|ssh| format!("{}:{} → {}", ssh.server, ssh.port, route.address))
         .unwrap_or_else(|| route.address.clone())
 }
-fn ghost(id: impl Into<ElementId>, key: &str) -> Button {
+fn action_button(id: impl Into<ElementId>, key: &str) -> Button {
     Button::new(id)
         .small()
-        .ghost()
         .rounded_full()
         .h_8()
         .px_4()
         .gap_2()
         .label(tr(key))
 }
+fn ghost(id: impl Into<ElementId>, key: &str) -> Button {
+    action_button(id, key).ghost()
+}
 fn primary(id: impl Into<ElementId>, key: &str) -> Button {
-    Button::new(id)
-        .small()
-        .primary()
-        .rounded_full()
-        .h_8()
-        .px_4()
-        .gap_2()
-        .label(tr(key))
+    action_button(id, key).primary()
 }
 fn icon_button(id: impl Into<ElementId>, icon: IconName, key: &str) -> Button {
     Button::new(id)

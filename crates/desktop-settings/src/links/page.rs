@@ -197,6 +197,11 @@ impl LinksPage {
             .child(column(1, cx))
     }
     fn list(&self, cx: &mut Context<Self>) -> Div {
+        // In the same small button slot KeyRound spans 13pt and Plus 9pt.
+        // Scale about the center to match both the glyph and its label gap.
+        const KEY_SCALE: f32 = 9. / 13.;
+        let key_icon = Icon::new(IconName::KeyRound)
+            .transform(Transformation::scale(size(KEY_SCALE, KEY_SCALE)));
         let mut page = v_flex().w_full().gap_6().child(
             h_flex()
                 .w_full()
@@ -212,13 +217,9 @@ impl LinksPage {
                         })
                         .unwrap_or_else(|| tr("intro")),
                 ))
-                .child(
-                    ghost("create-link-code", "invite")
-                        .icon(IconName::KeyRound)
-                        .on_click(
-                            cx.listener(|p, _, w, cx| p.open(Step::Invite, Purpose::Pair, w, cx)),
-                        ),
-                )
+                .child(ghost("create-link-code", "invite").icon(key_icon).on_click(
+                    cx.listener(|p, _, w, cx| p.open(Step::Invite, Purpose::Pair, w, cx)),
+                ))
                 .child(
                     primary("link-gateway", "link")
                         .icon(IconName::Plus)
@@ -463,8 +464,8 @@ impl LinksPage {
                         .child(hint(tr("relink_hint"), cx)),
                 )
                 .child(
-                    ghost("unlink", if revoked { "remove" } else { "unlink" })
-                        .text_color(cx.theme().danger)
+                    action_button("unlink", if revoked { "remove" } else { "unlink" })
+                        .danger()
                         .on_click(
                             cx.listener(|p, _, w, cx| p.open(Step::Unlink, Purpose::Pair, w, cx)),
                         ),
