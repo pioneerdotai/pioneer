@@ -7533,6 +7533,164 @@ async fn terminal_detached_admission_outbox_preserves_outcome_and_acks_even_afte
 }
 
 #[pioneer_postgres_test::postgres_test]
+async fn linked_native_task_finalizes_without_a_local_root_and_honors_revocation() {
+    use pioneer_agent::{TaskToolProvider, TaskTurnContext};
+    use pioneer_gateway_links::{Catalog, Query, TaskSource};
+    use pioneer_protocol::linked_tasks::{
+        TaskAddress, TaskLaunch, TaskOperation, TaskReply, TaskRequest,
+    };
+
+    let (processor, context, _) = fixture().await;
+    let store = &processor.crud_store;
+    let pair = "native-pair";
+    let publication = "native-publication";
+    let ws = &context.workspace_id;
+    store
+        .change_link_grant(pair, ws, None, None, publication)
+        .await
+        .unwrap();
+    let Catalog::Agents(agents) = processor
+        .published_catalog(
+            pair,
+            Query::Agents {
+                publication: publication.into(),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected published agents")
+    };
+    let native = agents
+        .into_iter()
+        .find(|a| a.source_kind == pioneer_protocol::AgentIdentitySourceKind::NativeAgent)
+        .unwrap();
+    let mut params = test_task_create_params("", "", "", "Answer briefly", 3);
+    params.owner_kind = TaskOwnerKind::Workspace;
+    params.owner_id = None;
+    params.created_by_thread_id = None;
+    params.created_by_turn_id = None;
+    params.delivery_policy = None;
+    params.lifecycle_policy = Some(pioneer_tasks::default_lifecycle_policy_for_trigger(
+        &params.trigger.spec,
+        false,
+    ));
+    params.launch = Some(
+        AgentToolLaunchSelection {
+            identity: pioneer_protocol::AgentToolIdentityChoice::Exact {
+                id: native.identity_id,
+            },
+            profile: AgentToolProfileChoice::Model {
+                provider_id: Some("openai".into()),
+                model_id: "gpt-5.4".into(),
+            },
+            ..Default::default()
+        }
+        .into_server_selection(),
+    );
+    let authority = processor
+        .load_turn_execution_authorization_context(&context.turn_id)
+        .await
+        .unwrap();
+    let binding = processor
+        .agent_action_binding(&context.turn_id)
+        .await
+        .unwrap();
+    let launch = {
+        let adapter = binding.adapter.lock().await;
+        TaskLaunch {
+            creator: adapter.presentation_snapshot(),
+            creator_graph_root: adapter.work_graph_root_execution_id().clone(),
+            initiator: authority.initiating_principal_id().clone(),
+            source_session: authority.initiating_session_id().clone(),
+            source_root: "C00000000000000000099".into(),
+            actions: authority.granted_action_names().to_vec(),
+            source_depth: 0,
+            context: vec![],
+            source_permissions: default_test_permission_profile(),
+            params,
+            backend: None,
+        }
+    };
+    processor.bind_context_compaction().await;
+    processor.bind_task_bridge().await;
+    processor.start_task_event_listener().await;
+    let source = crate::message::linked_tasks::Source(Arc::downgrade(&processor));
+    let TaskReply::Accepted(state) = source
+        .request(
+            pair.into(),
+            TaskRequest {
+                address: TaskAddress {
+                    publication: publication.into(),
+                    grant_id: "grant".into(),
+                    scope_id: "scope".into(),
+                    request_id: "native-run".into(),
+                },
+                operation: TaskOperation::Create(Box::new(launch)),
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected a linked task receipt")
+    };
+    processor
+        .task_runtime
+        .process_due_once(now_timestamp_secs())
+        .await
+        .unwrap();
+    assert_eq!(
+        wait_for_task_status(store.clone(), &state.task_id, TaskStatus::Completed).await,
+        TaskStatus::Completed
+    );
+    let saved = store.get_task(&state.task_id).await.unwrap().unwrap();
+    let turns = store.list_task_run_turns(&saved.runs[0].id).await.unwrap();
+    let turn = TaskTurnContext {
+        workspace_id: ws.clone(),
+        thread_id: turns[0].thread_id.clone(),
+        turn_id: turns[0].turn_id.clone(),
+    };
+    let provider = crate::task_tools::GatewayTaskToolProvider::new(Arc::downgrade(&processor));
+    assert!(
+        provider
+            .materialize_task_tools(turn.clone())
+            .await
+            .unwrap()
+            .bundles
+            .is_empty()
+    );
+    let snapshot = provider
+        .attached_task_finalization_snapshot(turn.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot.revision,
+        store
+            .task_finalization_revision(&turn.thread_id, &turn.turn_id)
+            .await
+            .unwrap()
+            .token
+    );
+    assert!(
+        snapshot.pending.is_empty()
+            && snapshot.review_required.is_empty()
+            && snapshot.terminal.is_empty()
+    );
+    assert!(
+        store
+            .change_link_grant(pair, ws, None, Some(publication), "unused")
+            .await
+            .unwrap()
+    );
+    assert!(
+        provider
+            .attached_task_finalization_snapshot(turn)
+            .await
+            .is_err()
+    );
+}
+
+#[pioneer_postgres_test::postgres_test]
 async fn linked_catalog_is_scoped_revocable_and_uses_the_live_provider() {
     use pioneer_gateway_links::{Catalog, Query};
     use pioneer_protocol::gateway_links::Problem;

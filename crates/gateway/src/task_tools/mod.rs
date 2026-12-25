@@ -158,12 +158,15 @@ impl GatewayTaskToolProvider {
                 "__cli_agent_catalog_before_task_proof__",
             )
             .await;
-        let authorization = resolve_task_tool_action_scope_proof(
+        let Some(authorization) = resolve_task_tool_action_scope_proof(
             processor.as_ref(),
             &context,
             crate::authorization::ResourceAction::AgentTurnStart,
         )
-        .await?;
+        .await?
+        else {
+            return Ok(TaskToolMaterialization::default());
+        };
         let can_create = authorization
             .authorize_root_action_proof(
                 processor.crud_store.as_ref(),
@@ -246,9 +249,13 @@ impl TaskToolProvider for GatewayTaskToolProvider {
         context: TaskTurnContext,
     ) -> Result<TaskToolMaterialization, String> {
         let processor = self.processor()?;
-        let authorization = resolve_task_tool_authorization_scope(processor.as_ref(), &context)
-            .await
-            .map_err(|error| error.to_string())?;
+        let Some(authorization) =
+            resolve_task_tool_authorization_scope(processor.as_ref(), &context)
+                .await
+                .map_err(|error| error.to_string())?
+        else {
+            return Ok(TaskToolMaterialization::default());
+        };
         let can_create = authorization
             .authorize_root_action(
                 processor.crud_store.as_ref(),
@@ -265,7 +272,7 @@ impl TaskToolProvider for GatewayTaskToolProvider {
         context: TaskTurnContext,
     ) -> Result<TaskFinalizationSnapshot, String> {
         let processor = self.processor()?;
-        resolve_task_tool_authorization_scope(processor.as_ref(), &context)
+        let authorization = resolve_task_tool_authorization_scope(processor.as_ref(), &context)
             .await
             .map_err(|error| error.to_string())?;
 
@@ -282,25 +289,8 @@ impl TaskToolProvider for GatewayTaskToolProvider {
         // Resolve creator identity in SQL before any limit, then ask Task
         // Service for one zero-timeout wait snapshot rather than three
         // independently changing queries.
-        let tasks = processor
-            .crud_store
-            .list_tasks_created_by_turn(
-                context.workspace_id.as_str(),
-                context.thread_id.as_str(),
-                context.turn_id.as_str(),
-            )
-            .await
-            .map_err(|error| format!("{error:#}"))?;
-        let mut task_ids = tasks
-            .iter()
-            .filter(|task| {
-                task.lifecycle_policy
-                    .as_ref()
-                    .map(|policy| policy.attachment == TaskAttachmentMode::Attached)
-                    .unwrap_or(false)
-            })
-            .map(|task| task.id.clone())
-            .collect::<Vec<_>>();
+        let tasks = authorized_attached_tasks(&processor, &context, authorization.as_ref()).await?;
+        let mut task_ids = tasks.into_iter().map(|task| task.id).collect::<Vec<_>>();
         task_ids.sort();
         task_ids.dedup();
 
@@ -482,29 +472,14 @@ impl TaskToolProvider for GatewayTaskToolProvider {
         let authorization = resolve_task_tool_authorization_scope(processor.as_ref(), &context)
             .await
             .map_err(|error| error.to_string())?;
-        let tasks = processor
-            .crud_store
-            .list_tasks_created_by_turn(
-                context.workspace_id.as_str(),
-                context.thread_id.as_str(),
-                context.turn_id.as_str(),
-            )
-            .await
-            .map_err(|error| format!("{error:#}"))?;
-        let mut task_ids = tasks
-            .into_iter()
-            .filter(|task| {
-                task.lifecycle_policy
-                    .as_ref()
-                    .map(|policy| policy.attachment == TaskAttachmentMode::Attached)
-                    .unwrap_or(false)
-            })
-            .map(|task| task.id)
-            .collect::<Vec<_>>();
+        let tasks = authorized_attached_tasks(&processor, &context, authorization.as_ref()).await?;
+        let mut task_ids = tasks.into_iter().map(|task| task.id).collect::<Vec<_>>();
         task_ids.sort();
         task_ids.dedup();
 
         if timeout_ms > 0 && !task_ids.is_empty() {
+            let authorization =
+                authorization.ok_or_else(|| task_tool_authorization_error().to_string())?;
             processor
                 .task_runtime
                 .service()
@@ -531,12 +506,10 @@ impl TaskToolProvider for GatewayTaskToolProvider {
         context: TaskTurnContext,
     ) -> Result<Vec<PendingAttachedTask>, String> {
         let processor = self.processor()?;
-        resolve_task_tool_authorization_scope(processor.as_ref(), &context)
+        let authorization = resolve_task_tool_authorization_scope(processor.as_ref(), &context)
             .await
             .map_err(|error| error.to_string())?;
-        let tasks = attached_tasks_for_turn(&processor, &context)
-            .await
-            .map_err(|error| format!("{error:#}"))?;
+        let tasks = authorized_attached_tasks(&processor, &context, authorization.as_ref()).await?;
         let mut pending = Vec::new();
         for task in tasks {
             if task.status.is_terminal() || task.status == TaskStatus::WaitingReview {
@@ -563,12 +536,10 @@ impl TaskToolProvider for GatewayTaskToolProvider {
         context: TaskTurnContext,
     ) -> Result<Vec<ReviewRequiredTaskObservation>, String> {
         let processor = self.processor()?;
-        resolve_task_tool_authorization_scope(processor.as_ref(), &context)
+        let authorization = resolve_task_tool_authorization_scope(processor.as_ref(), &context)
             .await
             .map_err(|error| error.to_string())?;
-        let tasks = attached_tasks_for_turn(&processor, &context)
-            .await
-            .map_err(|error| format!("{error:#}"))?;
+        let tasks = authorized_attached_tasks(&processor, &context, authorization.as_ref()).await?;
         let task_ids = tasks
             .iter()
             .filter(|task| !task.status.is_terminal())
@@ -613,13 +584,11 @@ impl TaskToolProvider for GatewayTaskToolProvider {
         context: TaskTurnContext,
     ) -> Result<Vec<TerminalTaskObservation>, String> {
         let processor = self.processor()?;
-        resolve_task_tool_authorization_scope(processor.as_ref(), &context)
+        let authorization = resolve_task_tool_authorization_scope(processor.as_ref(), &context)
             .await
             .map_err(|error| error.to_string())?;
+        let tasks = authorized_attached_tasks(&processor, &context, authorization.as_ref()).await?;
         let observed = observed_terminal_task_outcomes(&processor, &context)
-            .await
-            .map_err(|error| format!("{error:#}"))?;
-        let tasks = attached_tasks_for_turn(&processor, &context)
             .await
             .map_err(|error| format!("{error:#}"))?;
         let mut observations = Vec::new();
@@ -1357,13 +1326,16 @@ pub(crate) fn task_tool_resource_action(
 async fn resolve_task_tool_authorization_scope(
     processor: &MessageProcessor,
     context: &TaskTurnContext,
-) -> Result<TaskToolAuthorizationScope, ToolError> {
-    resolve_task_tool_action_scope(
-        processor,
-        context,
-        crate::authorization::ResourceAction::AgentTurnStart,
-    )
-    .await
+) -> Result<Option<TaskToolAuthorizationScope>, ToolError> {
+    let action = crate::authorization::ResourceAction::AgentTurnStart;
+    resolve_task_tool_action_scope_proof(processor, context, action)
+        .await
+        .map_err(|_| task_scope_unavailable(action))
+}
+
+fn task_scope_unavailable(action: crate::authorization::ResourceAction) -> ToolError {
+    crate::authorization::record_authorization_unavailable(action.safe_name(), "thread", "tool");
+    task_tool_authorization_error()
 }
 
 async fn resolve_task_tool_action_scope(
@@ -1373,21 +1345,17 @@ async fn resolve_task_tool_action_scope(
 ) -> Result<TaskToolAuthorizationScope, ToolError> {
     resolve_task_tool_action_scope_proof(processor, context, action)
         .await
-        .map_err(|_| {
-            crate::authorization::record_authorization_unavailable(
-                action.safe_name(),
-                "thread",
-                "tool",
-            );
-            task_tool_authorization_error()
-        })
+        .map_err(|_| task_scope_unavailable(action))?
+        .ok_or_else(|| task_scope_unavailable(action))
 }
 
+// None means a revalidated linked execution with no local task tools.
+// Failed authorization (including a revoked link) always remains an error.
 async fn resolve_task_tool_action_scope_proof(
     processor: &MessageProcessor,
     context: &TaskTurnContext,
     action: crate::authorization::ResourceAction,
-) -> anyhow::Result<TaskToolAuthorizationScope> {
+) -> anyhow::Result<Option<TaskToolAuthorizationScope>> {
     let current = processor
         .revalidate_tool_execution_authorization(
             context.workspace_id.as_str(),
@@ -1397,15 +1365,14 @@ async fn resolve_task_tool_action_scope_proof(
             action,
         )
         .await?;
-    if current.resource_boundary()
-        != crate::authorization::ExecutionResourceBoundary::RootThreadCapsule
-    {
-        anyhow::bail!("task tools require their admitted root capsule");
+    match current.resource_boundary() {
+        crate::authorization::ExecutionResourceBoundary::LinkedTask => return Ok(None),
+        crate::authorization::ExecutionResourceBoundary::RootThreadCapsule => {}
     }
     let admission = processor
         .load_turn_execution_authorization_context(&context.turn_id)
         .await?;
-    Ok(TaskToolAuthorizationScope {
+    Ok(Some(TaskToolAuthorizationScope {
         granted_actions: admission
             .granted_action_names()
             .iter()
@@ -1417,7 +1384,7 @@ async fn resolve_task_tool_action_scope_proof(
             .authorization()?
             .collaboration_root_thread_id()
             .to_owned(),
-    })
+    }))
 }
 
 #[derive(Default)]
@@ -6245,6 +6212,22 @@ async fn inherited_max_depth(
         .last()
         .map(|spec| spec.max_depth)
         .unwrap_or(DEFAULT_ROOT_MAX_DEPTH))
+}
+
+async fn authorized_attached_tasks(
+    processor: &Arc<MessageProcessor>,
+    context: &TaskTurnContext,
+    root: Option<&TaskToolAuthorizationScope>,
+) -> Result<Vec<Task>, String> {
+    let tasks = attached_tasks_for_turn(processor, context)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    // A linked Turn can finalize its own empty aggregate. Only a root
+    // capsule admits observing or managing attached children.
+    if root.is_none() && !tasks.is_empty() {
+        return Err(task_tool_authorization_error().to_string());
+    }
+    Ok(tasks)
 }
 
 async fn attached_tasks_for_turn(
