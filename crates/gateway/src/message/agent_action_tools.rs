@@ -181,11 +181,40 @@ impl AgentActionRuntimeBinding {
             .ok_or_else(|| {
                 anyhow::anyhow!("AgentExecution is missing while projecting launch options")
             })?;
-        let ceiling =
-            load_execution_child_launch_ceiling(&database, facts.execution_id.as_str()).await?;
         let authority = processor
             .load_turn_execution_authorization_context(turn_id)
             .await?;
+        if let Some(task_id) = authority.linked_task_id() {
+            // A delegated execution has a local work graph but no local
+            // collaboration from which to enumerate targets or start agents.
+            let (owner, thread) = processor
+                .crud_store
+                .linked_task_turn(turn_id)
+                .await?
+                .context("missing delegated Turn binding")?;
+            anyhow::ensure!(
+                owner == task_id
+                    && execution.linked_task_id.as_deref() == Some(task_id)
+                    && execution.parent_task_id.as_deref() == Some(task_id)
+                    && execution.home_root_thread_id.is_none()
+                    && authority.workspace_id() == execution.workspace_id,
+                "launch catalog belongs to a different Task"
+            );
+            authority
+                .verify_turn_scope(
+                    &processor.crud_store,
+                    &execution.workspace_id,
+                    &thread,
+                    turn_id,
+                )
+                .await?;
+            self.capabilities.clear();
+            self.options.target_options.clear();
+            self.options.thread_creation_options.clear();
+            return Ok(());
+        }
+        let ceiling =
+            load_execution_child_launch_ceiling(&database, facts.execution_id.as_str()).await?;
         let (current_identities, current_profiles) = current_workspace_launch_options(
             processor,
             &execution.workspace_id,
@@ -214,7 +243,7 @@ impl AgentActionRuntimeBinding {
             || graph_root.workspace_id != execution.workspace_id
             // A routed child has its own destination capsule while retaining
             // the parent's work graph for resource accounting.
-            || authority.root_thread_id() != execution.home_root_thread_id
+            || Some(authority.root_thread_id()) != execution.home_root_thread_id.as_deref()
         {
             anyhow::bail!("launch catalog authority differs from its AgentExecution");
         }
@@ -263,7 +292,9 @@ impl AgentActionRuntimeBinding {
             None
         };
         let mut target_titles = std::collections::BTreeMap::new();
-        for thread_id in [&current_thread_id, &execution.home_root_thread_id] {
+        for thread_id in
+            std::iter::once(&current_thread_id).chain(execution.home_root_thread_id.iter())
+        {
             if let Some(read_authority) = read_authority.as_ref()
                 && processor
                     .thread_source_readable(read_authority, thread_id)
@@ -281,14 +312,17 @@ impl AgentActionRuntimeBinding {
                 let page = processor
                     .crud_store
                     .list_task_thread_lineage_by_root_thread_page(
-                        execution.home_root_thread_id.as_str(),
+                        execution
+                            .home_root_thread_id
+                            .as_deref()
+                            .ok_or_else(|| anyhow::anyhow!("local thread target required"))?,
                         lineage_after.as_deref(),
                     )
                     .await?;
                 let done = page.len() < 200;
                 lineage_after = page.last().map(|edge| edge.child_thread_id.clone());
                 for lineage in page {
-                    if lineage.root_thread_id != execution.home_root_thread_id {
+                    if Some(&lineage.root_thread_id) != execution.home_root_thread_id.as_ref() {
                         continue;
                     }
                     let Some(thread) = processor
@@ -371,7 +405,7 @@ impl AgentActionRuntimeBinding {
                 || projection.destination_workspace_id != execution.workspace_id
                 || projection.source_gateway_id != gateway.id.as_str()
                 || projection.destination_gateway_id != gateway.id.as_str()
-                || projection.source_capsule_id != execution.home_root_thread_id
+                || Some(&projection.source_capsule_id) != execution.home_root_thread_id.as_ref()
                 || projection.source_policy_generation != route_policy_generation
                 || projection.destination_policy_generation != route_policy_generation
                 || (projection.kind != pioneer_protocol::AgentRouteKind::CapsuleBound
@@ -2472,7 +2506,10 @@ async fn restore_persisted_agent_action_binding(
     let (adapter, options, capabilities) =
         crate::authorization::materialize_persisted_task_agent_action_binding(
             execution_id.clone(),
-            execution.home_root_thread_id.as_str(),
+            execution
+                .home_root_thread_id
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("local thread target required"))?,
             typed_root,
             identity,
             profile,
@@ -3111,7 +3148,8 @@ pub(crate) async fn prepare_root_agent_execution_admission(
             parent_execution_id: None,
             parent_task_id: None,
             parent_thread_id: Some(context.thread_id.clone()),
-            home_root_thread_id: home_root_thread_id.clone(),
+            home_root_thread_id: Some(home_root_thread_id.clone()),
+            linked_task_id: None,
             work_graph_root_execution_id: execution_id_value.clone(),
             requested_identity_selection_json: serde_json::to_string(&selection.agent)?,
             requested_profile_selection_json: serde_json::to_string(&selection.execution)?,
@@ -3132,7 +3170,8 @@ pub(crate) async fn prepare_root_agent_execution_admission(
             parent_execution_id: None,
             parent_task_id: None,
             parent_thread_id: Some(context.thread_id.clone()),
-            home_root_thread_id: home_root_thread_id.clone(),
+            home_root_thread_id: Some(home_root_thread_id.clone()),
+            linked_task_id: None,
             work_graph_root_execution_id: execution_id_value.clone(),
             requested_identity_selection_json: serde_json::to_string(&selection.agent)?,
             requested_profile_selection_json: serde_json::to_string(&selection.execution)?,
@@ -3263,6 +3302,9 @@ pub(crate) async fn materialize_with_proof(
     // Target options are required by message as well as launch actions. The
     // catalog still capability-filters threads_start_options/threads_turn_start, while
     // every projected mutation receives the same immutable opaque targets.
+    if binding.capabilities.is_empty() {
+        return Ok(pioneer_agent::TurnToolMaterialization::default());
+    }
     let options = Some(binding.options.clone());
     let initiating_thread_id = Some(
         binding
@@ -4173,7 +4215,7 @@ async fn dispatch_agent_action_outbox_row_inner(
         || execution.resolved_profile_id.as_deref() != Some(dispatch.profile.id.as_str())
         || execution.resolved_profile_fingerprint.as_deref()
             != Some(dispatch.profile.fingerprint.as_str())
-        || execution.home_root_thread_id != dispatch.home_root_thread_id
+        || execution.home_root_thread_id.as_ref() != Some(&dispatch.home_root_thread_id)
         || execution.work_graph_root_execution_id != dispatch.work_graph_root_execution_id.as_str()
         || execution.execution_generation != dispatch.execution_generation
     {
@@ -4230,7 +4272,7 @@ async fn dispatch_agent_action_outbox_row_inner(
     }
     let independent_root = execution.parent_execution_id.is_none()
         && execution.id == execution.work_graph_root_execution_id
-        && execution.home_root_thread_id == dispatch.thread_id;
+        && execution.home_root_thread_id.as_ref() == Some(&dispatch.thread_id);
     if independent_root {
         let authority = processor
             .load_turn_execution_authorization_context(&dispatch.turn_id)
@@ -4436,7 +4478,7 @@ async fn dispatch_agent_action_outbox_row_inner(
         .await
         .map_err(|error| agent_start_proof_error(error, Failure::AuthorityDenied))?;
     if authority.workspace_id() != execution.workspace_id
-        || authority.root_thread_id() != execution.home_root_thread_id
+        || Some(authority.root_thread_id()) != execution.home_root_thread_id.as_deref()
         || authority.authorization_fingerprint()? != execution.authorization_context_fingerprint
     {
         return Err(Failure::InvalidStart.into());
@@ -4715,7 +4757,7 @@ impl AgentActionToolHandler {
             .launch_catalog_page(processor, value, limit, cursor, Some(&scope))
             .await?;
         Ok(Box::new(FunctionToolOutput::with_payload(
-            "Linked resources (read only)",
+            "Linked gateway resources",
             true,
             page,
         )))
@@ -5975,7 +6017,8 @@ impl AgentActionToolHandler {
                     .then(|| parent_facts.execution_id.as_str().to_owned()),
                 parent_task_id: None,
                 parent_thread_id: Some(thread_id.clone()),
-                home_root_thread_id: child.grant.home_root_thread_id.clone(),
+                home_root_thread_id: Some(child.grant.home_root_thread_id.clone()),
+                linked_task_id: None,
                 work_graph_root_execution_id: child.grant.root_execution_id.as_str().to_owned(),
                 requested_identity_selection_json: serde_json::to_string(&start.launch.agent)
                     .map_err(|error| {

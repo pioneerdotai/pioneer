@@ -44,6 +44,7 @@ pub async fn webhook_fixture<B: TaskOutputBinder + Clone>(
             execution_route_receipt_json: None,
             execution_route_expires_at_millis: None,
             delivery: TaskDeliveryActorContract {
+                linked_request_id: None,
                 enabled: false,
                 destination_thread_id: None,
                 destination_user_id: None,

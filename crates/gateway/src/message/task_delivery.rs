@@ -404,6 +404,11 @@ impl MessageProcessor {
             result?;
         }
         match delivery.mode {
+            TaskDeliveryMode::LinkedGateway => {
+                self.send_linked_task_result(&delivery).await?;
+                self.complete_delivery(delivery, attempt, None, None, None, None)
+                    .await
+            }
             TaskDeliveryMode::None => {
                 self.complete_delivery(delivery, attempt, None, None, None, None)
                     .await
@@ -475,6 +480,20 @@ impl MessageProcessor {
             bail!("task delivery root task is unavailable");
         };
         let task = task_response.task;
+        if delivery.mode == TaskDeliveryMode::LinkedGateway {
+            let origin = self.active_linked_origin(&delivery.task_id).await?;
+            let actor = self
+                .crud_store
+                .get_task_actor_contract(&delivery.task_id)
+                .await?
+                .context("missing linked task actor")?;
+            anyhow::ensure!(
+                origin.workspace_id == task.workspace_id
+                    && actor.delivery.linked_request_id.as_ref() == Some(&origin.request_id),
+                "wrong linked task destination"
+            );
+            return Ok(());
+        }
         if task.executor_kind == pioneer_protocol::TaskExecutorKind::System {
             return ensure_system_task_delivery_boundary(&task, delivery);
         }
@@ -517,6 +536,9 @@ impl MessageProcessor {
             .map_err(|error| anyhow!("Agent Task delivery actor contract is invalid: {error:?}"))?;
 
         match delivery.mode {
+            TaskDeliveryMode::LinkedGateway => {
+                bail!("linked return cannot use local delivery authority")
+            }
             TaskDeliveryMode::None => {}
             TaskDeliveryMode::UserNotification => {
                 if delivery.target_user_id.as_deref()
@@ -554,8 +576,8 @@ impl MessageProcessor {
                 }
                 let action = crate::authorization::ResourceAction::MessageCreate;
                 let gate = crate::authorization::AuthorizationService::new().authorize_action(
-                    current.principal().kind,
-                    current.principal().role_key.as_ref(),
+                    current.principal()?.kind,
+                    current.principal()?.role_key.as_ref(),
                     action,
                 );
                 let resolver = crate::authorization::AuthorizationResolver::new(
@@ -563,7 +585,7 @@ impl MessageProcessor {
                 );
                 let mut resolution = resolver
                     .authorize_thread(
-                        current.principal(),
+                        current.principal()?,
                         &gate,
                         action,
                         target_thread_id,
@@ -579,7 +601,7 @@ impl MessageProcessor {
                 ) {
                     resolution = resolver
                         .authorize_internal_thread_via_root(
-                            current.principal(),
+                            current.principal()?,
                             &gate,
                             action,
                             target_thread_id,
@@ -601,7 +623,7 @@ impl MessageProcessor {
         Ok(())
     }
 
-    async fn complete_delivery(
+    pub(super) async fn complete_delivery(
         &self,
         delivery: TaskDelivery,
         attempt: TaskDeliveryAttempt,
@@ -773,7 +795,10 @@ impl MessageProcessor {
             &agent_spec,
             execution_id,
             delivery.run_id.as_str(),
-            execution.home_root_thread_id.as_str(),
+            execution
+                .home_root_thread_id
+                .as_deref()
+                .context("delivery requires a local root")?,
             policy_generation,
         )
         .await
@@ -792,7 +817,9 @@ impl MessageProcessor {
                     target_thread_id == Some(projection.destination_thread_id.as_str())
                 }
                 TaskDeliveryMode::UserNotification => target_thread_id.is_none(),
-                TaskDeliveryMode::None | TaskDeliveryMode::Webhook => false,
+                TaskDeliveryMode::LinkedGateway
+                | TaskDeliveryMode::None
+                | TaskDeliveryMode::Webhook => false,
             };
             if !exact_surface_target {
                 bail!("Task delivery route target differs from the immutable destination");
@@ -805,9 +832,13 @@ impl MessageProcessor {
                 thread_id: projection.destination_thread_id,
             }
         } else {
-            let target_thread_id =
-                target_thread_id.unwrap_or(execution.home_root_thread_id.as_str());
-            if target_thread_id == execution.home_root_thread_id {
+            let target_thread_id = target_thread_id.unwrap_or(
+                execution
+                    .home_root_thread_id
+                    .as_deref()
+                    .context("delivery requires a local root")?,
+            );
+            if Some(target_thread_id) == execution.home_root_thread_id.as_deref() {
                 pioneer_protocol::AgentStartTarget::SameCapsuleThread {
                     thread_id: target_thread_id.to_owned(),
                 }
@@ -1036,7 +1067,7 @@ impl MessageProcessor {
         Ok(None)
     }
 
-    async fn deliver_to_thread(
+    pub(super) async fn deliver_to_thread(
         &self,
         delivery: &TaskDelivery,
         completion: Option<pioneer_protocol::TaskEventPayload>,
@@ -1045,9 +1076,12 @@ impl MessageProcessor {
             .target_thread_id
             .as_deref()
             .ok_or_else(|| anyhow!("thread delivery has no target_thread_id"))?;
-        let agent_action = self
-            .prepare_task_delivery_agent_action(delivery, Some(thread_id))
-            .await?;
+        let agent_action = if delivery.mode == TaskDeliveryMode::LinkedGateway {
+            None
+        } else {
+            self.prepare_task_delivery_agent_action(delivery, Some(thread_id))
+                .await?
+        };
         self.ensure_thread_loaded(thread_id, delivery.workspace_id.as_str())
             .await?;
         let turn_id =
@@ -1679,6 +1713,9 @@ fn ensure_system_task_delivery_boundary(
         bail!("System Task delivery thread target differs from its durable policy");
     }
     match delivery.mode {
+        TaskDeliveryMode::LinkedGateway => {
+            bail!("linked return cannot use local delivery authority")
+        }
         TaskDeliveryMode::None => {}
         TaskDeliveryMode::Thread => {
             if policy.thread_id.as_deref() != delivery.target_thread_id.as_deref() {

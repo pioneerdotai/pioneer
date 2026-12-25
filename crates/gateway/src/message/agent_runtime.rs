@@ -1498,6 +1498,29 @@ impl MessageProcessor {
             )
             .await;
         }
+        if authority.linked_task_id().is_some() {
+            authority
+                .verify_turn_scope(store, workspace, thread, turn)
+                .await?;
+            // Source context is already part of the accepted task prompt.
+            // Only this execution's own local messages can be continued here.
+            anyhow::ensure!(
+                store
+                    .compaction_child_history_parent(workspace, thread)
+                    .await?
+                    .is_none(),
+                "linked Task has an unexpected local conversation parent"
+            );
+            return crate::compaction::frozen::capture_execution_basis_prepared(
+                store,
+                workspace,
+                thread,
+                Some(turn),
+                excluded_turn,
+                None,
+            )
+            .await;
+        }
         if let Some(seed) = task_history {
             let continuation = matches!(&seed, TaskHistorySeed::Continuation(_));
             let (run, mut prepared) = match seed {
@@ -1534,7 +1557,7 @@ impl MessageProcessor {
         let prepared = self
             .capture_authorized_task_basis_prepared(
                 store,
-                current.principal(),
+                current.principal()?,
                 workspace,
                 thread,
                 Some(turn),
@@ -2754,27 +2777,8 @@ impl MessageProcessor {
             .load_turn_execution_authorization_context(turn_id)
             .await
             .context("failed to load execution authorization for skill projection")?;
-        let revalidated = self
-            .execution_leases
-            .revalidate_for_turn(
-                self.crud_store.as_ref(),
-                &context,
-                context.workspace_id(),
-                thread_id,
-                turn_id,
-                crate::authorization::ResourceAction::SkillUse,
-                self.current_authorization_revision()
-                    .await
-                    .context("agent continuation policy generation is unavailable")?,
-            )
-            .await
-            .context("current execution authorization no longer permits skill use")?;
-        self.revalidate_collaboration_skill_bindings(
-            revalidated.principal(),
-            context.workspace_id(),
-            bindings,
-        )
-        .await?;
+        self.revalidate_execution_skill_bindings(&context, thread_id, turn_id, bindings)
+            .await?;
         let workspace_id = context.workspace_id().to_owned();
         context
             .bind_revalidated_runtime_skill_projection(workspace_id.as_str(), bindings)
@@ -2808,17 +2812,42 @@ impl MessageProcessor {
         Ok(())
     }
 
-    async fn revalidate_collaboration_skill_bindings(
+    async fn revalidate_execution_skill_bindings(
         &self,
-        principal: &crate::auth::AuthenticatedSessionPrincipal,
-        workspace_id: &str,
+        context: &crate::authorization::ExecutionAuthorizationContext,
+        thread_id: &str,
+        turn_id: &str,
         bindings: &[pioneer_protocol::TurnSkillBinding],
     ) -> Result<()> {
-        let action_gate = crate::authorization::AuthorizationService::new().authorize_action(
-            principal.kind,
-            principal.role_key.as_ref(),
-            crate::authorization::ResourceAction::SkillUse,
-        );
+        use crate::authorization::{
+            AuthorizationService, ExecutionResourceBoundary, ResourceAction,
+        };
+        let workspace_id = context.workspace_id();
+        // Committing an empty projection still requires a live execution, but uses no skill.
+        let action = if bindings.is_empty() && context.linked_task_id().is_some() {
+            context.continuation_action()
+        } else {
+            ResourceAction::SkillUse
+        };
+        let proof = self
+            .execution_leases
+            .revalidate_for_turn(
+                self.crud_store.as_ref(),
+                context,
+                workspace_id,
+                thread_id,
+                turn_id,
+                action,
+                self.current_authorization_revision()
+                    .await
+                    .context("agent continuation policy generation is unavailable")?,
+            )
+            .await
+            .context("current execution authorization no longer permits skill projection")?;
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        let policy = AuthorizationService::new();
         let resolver =
             crate::authorization::AuthorizationResolver::new(self.crud_store.as_ref().clone());
         let (base_catalog, base_policy_set) = if bindings
@@ -2865,21 +2894,45 @@ impl MessageProcessor {
         let database = self.crud_store.database_connection();
 
         for binding in bindings {
-            let authorization = resolver
-                .authorize_persisted_capability(
-                    principal,
-                    &action_gate,
-                    crate::authorization::ResourceAction::SkillUse,
+            let allowed = if proof.resource_boundary() == ExecutionResourceBoundary::LinkedTask {
+                // The publication covers this workspace, never the remote user's private
+                // catalog. Only the destination's implicitly resolved base skills qualify.
+                let scope = pioneer_crud::resolve_persisted_capability_authorization_scope(
+                    &database,
+                    pioneer_crud::PersistedCapabilityScopeKind::Skill,
                     workspace_id,
-                    crate::authorization::CapabilityKind::Skill,
                     binding.skill_id.as_str(),
                 )
-                .await
-                .context("failed to resolve current workspace skill policy")?;
-            if !matches!(
-                authorization,
-                crate::authorization::ProofResolution::Authorized(_)
-            ) {
+                .await?;
+                binding.source_kind != "agent"
+                    && matches!(binding.resolved_reason.as_str(), "path_match" | "implicit")
+                    && scope.is_some_and(|s| {
+                        s.workspace_is_active
+                            && s.enabled
+                            && s.workspace_id == workspace_id
+                            && s.capability_id.as_str() == binding.skill_id.as_str()
+                    })
+                    && context.allows_runtime_skill(binding.skill_id.as_str())?
+            } else {
+                let principal = proof.principal()?;
+                let gate =
+                    policy.authorize_action(principal.kind, principal.role_key.as_ref(), action);
+                matches!(
+                    resolver
+                        .authorize_persisted_capability(
+                            principal,
+                            &gate,
+                            action,
+                            workspace_id,
+                            crate::authorization::CapabilityKind::Skill,
+                            binding.skill_id.as_str(),
+                        )
+                        .await
+                        .context("failed to resolve current workspace skill policy")?,
+                    crate::authorization::ProofResolution::Authorized(_)
+                )
+            };
+            if !allowed {
                 bail!(
                     "current workspace policy no longer permits skill `{}`",
                     binding.skill_id
@@ -2998,27 +3051,8 @@ impl MessageProcessor {
         context
             .verify_skill_projection(context.workspace_id(), bindings.as_slice())
             .context("persisted turn skill projection is stale or unbound")?;
-        let revalidated = self
-            .execution_leases
-            .revalidate_for_turn(
-                self.crud_store.as_ref(),
-                &context,
-                context.workspace_id(),
-                thread_id,
-                turn_id,
-                crate::authorization::ResourceAction::SkillUse,
-                self.current_authorization_revision()
-                    .await
-                    .context("agent continuation policy generation is unavailable")?,
-            )
-            .await
-            .context("current execution authorization no longer permits skill continuation")?;
-        self.revalidate_collaboration_skill_bindings(
-            revalidated.principal(),
-            context.workspace_id(),
-            bindings.as_slice(),
-        )
-        .await?;
+        self.revalidate_execution_skill_bindings(&context, thread_id, turn_id, bindings.as_slice())
+            .await?;
         Ok(())
     }
 

@@ -84,6 +84,7 @@ async fn postgres_store_with_workspace(
         is_current: Set(true),
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
+        recent_window_hours: sea_orm::NotSet,
     })
     .exec(&tx)
     .await

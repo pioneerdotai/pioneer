@@ -230,6 +230,7 @@
 "timeline.elapsed.hours_minutes" = "%{hours} Std. %{minutes} Min."
 "timeline.elapsed.minutes_seconds" = "%{minutes} Min. %{seconds} Sek."
 "timeline.elapsed.seconds" = "%{seconds} Sek."
+"timeline.empty.remote_task" = "Der Verlauf der Remote-Aufgabe ist derzeit nicht verfügbar."
 "timeline.empty.start_thread" = "Sende eine Nachricht, um diesen Thread zu starten"
 "timeline.jump_to_latest" = "Zu den neuesten Nachrichten"
 "timeline.file_change.blocked" = "Blockiert"

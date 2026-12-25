@@ -632,6 +632,7 @@ fn catalog_capability_is_optional_for_v1_peers() {
         machine: old.clone(),
         catalog: 1,
         catalog_pages: true,
+        tasks: 0,
     }))
     .unwrap();
     assert_eq!(
@@ -672,6 +673,81 @@ async fn catalog_pages_preserve_nested_models_and_queue_more_than_four_requests(
         assert_eq!(model.display_name, "М".repeat(1024));
     }
     assert_eq!(a.catalog_budget.available_permits(), 128 * 1024 * 1024);
+    a.shutdown();
+    b.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn linked_task_frames_use_the_receivers_pairing_and_preserve_request_boundaries() {
+    use futures_util::future::BoxFuture;
+    use pioneer_protocol::linked_tasks::{TaskAddress, TaskOperation, TaskReply, TaskRequest};
+
+    struct TaskFixture;
+    impl TaskSource for TaskFixture {
+        fn request(
+            &self,
+            pairing: String,
+            request: TaskRequest,
+        ) -> BoxFuture<'static, Result<TaskReply>> {
+            Box::pin(async move {
+                if request.address.grant_id != "granted" {
+                    return Err(Problem::Forbidden);
+                }
+                Ok(TaskReply::Run(format!(
+                    "{pairing}/{}",
+                    request.address.request_id
+                )))
+            })
+        }
+        fn availability(&self, _: &str, _: bool) {}
+        fn revoke(&self, _: String) -> BoxFuture<'static, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn pending_revocation(&self, _: String) -> BoxFuture<'static, Result<bool>> {
+            Box::pin(async { Ok(false) })
+        }
+    }
+    let a = service('A', Arc::default()).await;
+    let b = service('B', Arc::default()).await;
+    a.attach_tasks(Arc::new(TaskFixture));
+    b.attach_tasks(Arc::new(TaskFixture));
+    let (route, server) = serve(&b).await;
+    pair(&a, &b, &route).await;
+    let ab = a.peers().await.pop().unwrap();
+    let ba = b.peers().await.pop().unwrap();
+    let request = |id: &str, grant: &str| TaskRequest {
+        address: TaskAddress {
+            publication: "space".into(),
+            scope_id: "source".into(),
+            grant_id: grant.into(),
+            request_id: id.into(),
+        },
+        operation: TaskOperation::State,
+    };
+    let large = "Шлюз".repeat(1500);
+    let (forward, reverse, refused) = tokio::join!(
+        a.task(&ab.pairing, request(&large, "granted")),
+        b.task(&ba.pairing, request("reverse", "granted")),
+        a.task(&ab.pairing, request("other", "withdrawn")),
+    );
+    assert!(matches!(forward, Ok(TaskReply::Run(s)) if s == format!("{}/{large}", ba.pairing)));
+    assert!(matches!(reverse, Ok(TaskReply::Run(s)) if s == format!("{}/reverse", ab.pairing)));
+    assert_eq!(refused.err(), Some(Problem::Forbidden));
+    a.run(
+        Command::Pause {
+            revision: ab.revision,
+            paused: true,
+        },
+        String::new(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        a.task(&ab.pairing, request("paused", "granted"))
+            .await
+            .is_err()
+    );
     a.shutdown();
     b.shutdown();
     server.abort();

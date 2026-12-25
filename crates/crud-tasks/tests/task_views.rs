@@ -48,7 +48,7 @@ async fn agenda_filters_and_orders_before_applying_limit() -> Result<()> {
             }).await?;
         }
         let db = PostgresDatabase::new(fixture.connect_read_only().await?, writer.clone());
-        let access = TaskRootAccessFilter { allowed_root_thread_ids: vec!["visible".to_owned()] };
+        let access = TaskRootAccessFilter::Collaboration { allowed_root_thread_ids: vec!["visible".to_owned()] };
         let params = TaskAgendaParams {
             workspace_id: "ws".to_owned(),
             statuses: vec![TaskStatus::Scheduled],

@@ -1049,7 +1049,6 @@ impl PreparedHistory {
     }
 }
 
-#[cfg(test)]
 pub(crate) async fn capture_execution_basis_prepared(
     store: &CrudStore,
     workspace: &str,

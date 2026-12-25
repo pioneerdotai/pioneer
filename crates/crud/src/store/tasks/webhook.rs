@@ -55,12 +55,7 @@ impl CrudStore {
         events: Vec<TaskEventPayload>,
         action: Option<AgentCommitInput>,
     ) -> Result<Option<(String, Vec<AppendedTaskEvent>)>> {
-        let Some(action) = action.as_ref() else {
-            return Ok(self
-                .accept_task_webhook(expected_task, expected_trigger, run, occurrence, events)
-                .await?
-                .map(|events| (run.id.clone(), events)));
-        };
+        let action = action.as_ref();
         let change = TaskWorkChange::for_tasks(&self.connection, [expected_task.id.clone()]);
         let tasks = self.task_event_store();
         let result = async {
@@ -81,8 +76,17 @@ impl CrudStore {
                 let transaction = self.connection.begin().await?;
                 let outcome = async {
                     prepared.lock_task(&transaction).await?;
-                    if let Some(run_id) =
-                        replay_manual_run(&transaction, &expected_task.id, action).await?
+                    if action.is_none() {
+                        anyhow::ensure!(
+                            pioneer_crud_tasks::linked::origin(&transaction, &expected_task.id)
+                                .await?
+                                .is_some_and(|o| !o.revoked),
+                            "missing linked manual task origin"
+                        );
+                    }
+                    if let Some(action) = action
+                        && let Some(run_id) =
+                            replay_manual_run(&transaction, &expected_task.id, action).await?
                     {
                         return Ok(Some((run_id, Vec::new())));
                     }
@@ -92,11 +96,13 @@ impl CrudStore {
                     else {
                         return Ok(None);
                     };
-                    crate::store::execution::agent_transactions::commit_agent_action(
-                        &transaction,
-                        action,
-                    )
-                    .await?;
+                    if let Some(action) = action {
+                        crate::store::execution::agent_transactions::commit_agent_action(
+                            &transaction,
+                            action,
+                        )
+                        .await?;
+                    }
                     Ok(Some((run.id.clone(), events)))
                 }
                 .await;

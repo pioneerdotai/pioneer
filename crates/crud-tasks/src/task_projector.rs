@@ -364,7 +364,7 @@ impl TaskProjector {
                         })?,
                     )
                     .await?;
-                    if trigger.spec.subscription().is_some() {
+                    if trigger.spec.dependency().is_some() {
                         crate::subscriptions::project(db, trigger).await?;
                     }
                     Ok(())
@@ -794,7 +794,7 @@ impl TaskProjector {
                     }
                     let status = if trigger.next_fire_at.is_some() {
                         TaskStatus::Scheduled
-                    } else if trigger.spec.subscription().is_some()
+                    } else if trigger.spec.dependency().is_some()
                         || matches!(&trigger.spec, pioneer_protocol::TaskTriggerSpec::External { source, .. } if source == "webhook")
                     {
                         TaskStatus::Waiting
@@ -1595,6 +1595,16 @@ pub async fn prepare_delivery_authority_boundary<C: ConnectionTrait>(
                 })
         }
         (TaskDeliveryMode::Webhook, Some(plan)) => delivery.webhook_url == plan.policy.webhook_url,
+        (TaskDeliveryMode::LinkedGateway, _) => {
+            delivery.target_thread_id.is_none()
+                && delivery.target_user_id.is_none()
+                && delivery.webhook_url.is_none()
+                && crate::linked::origin(db, &delivery.task_id)
+                    .await?
+                    .is_some_and(|o| {
+                        contract.delivery.linked_request_id.as_ref() == Some(&o.request_id)
+                    })
+        }
         (TaskDeliveryMode::None, Some(_)) => false,
         (TaskDeliveryMode::Thread, None) => {
             delivery.target_thread_id == contract.delivery.destination_thread_id
@@ -1619,7 +1629,9 @@ pub async fn prepare_delivery_authority_boundary<C: ConnectionTrait>(
             TaskDeliveryMode::UserNotification => {
                 delivery.target_user_id != contract.delivery.destination_user_id
             }
-            TaskDeliveryMode::Webhook | TaskDeliveryMode::None => true,
+            TaskDeliveryMode::LinkedGateway
+            | TaskDeliveryMode::Webhook
+            | TaskDeliveryMode::None => true,
         }
     {
         anyhow::bail!("Task delivery attempts to reuse a route for another destination");

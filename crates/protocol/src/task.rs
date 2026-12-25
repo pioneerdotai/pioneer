@@ -220,6 +220,21 @@ pub enum TaskSubscriptionEvent {
     RunCancelled,
 }
 
+impl TaskDependencyTriggerPolicy {
+    pub fn source_events(&self) -> &[TaskSubscriptionEvent] {
+        use TaskSubscriptionEvent::*;
+        match self.mode {
+            TaskDependencyTriggerMode::TaskEvents => &self.events,
+            TaskDependencyTriggerMode::AllSucceeded | TaskDependencyTriggerMode::AnySucceeded => {
+                &[RunSucceeded]
+            }
+            TaskDependencyTriggerMode::AllTerminal => {
+                &[RunSucceeded, RunFailed, RunBlocked, RunCancelled]
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
 #[serde(
     tag = "kind",
@@ -334,6 +349,14 @@ pub enum TaskTriggerSpec {
 }
 
 impl TaskTriggerSpec {
+    /// Includes one-shot dependencies as well as recurring task-event subscriptions.
+    pub fn dependency(&self) -> Option<&TaskDependencyTriggerPolicy> {
+        match self {
+            Self::Dependency { policy } if !policy.depends_on_task_ids.is_empty() => Some(policy),
+            _ => None,
+        }
+    }
+
     pub fn subscription(&self) -> Option<&TaskDependencyTriggerPolicy> {
         match self {
             Self::Dependency { policy } if policy.mode == TaskDependencyTriggerMode::TaskEvents => {
@@ -475,6 +498,9 @@ pub enum TaskResultReviewerKind {
 pub enum TaskResultReviewerRef {
     Principal(crate::PrincipalId),
     AgentExecution(crate::AgentExecutionId),
+    /// The reviewer's execution lives on the originating Gateway. Keep its
+    /// immutable presentation for revision turns, including after recovery.
+    LinkedAgentExecution(Box<crate::AgentPresentationSnapshot>),
     RuntimePolicy,
 }
 
@@ -667,6 +693,7 @@ pub struct TaskLifecyclePolicy {
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskDeliveryMode {
+    LinkedGateway,
     None,
     Thread,
     UserNotification,
@@ -4210,6 +4237,8 @@ pub struct TaskRecoveredNotification {
 #[derive(Serialize, Deserialize, JsonSchema, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskTurnItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked: Option<crate::linked_tasks::LinkedTaskView>,
     pub id: String,
     pub task_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4437,6 +4466,7 @@ mod tests {
     #[test]
     fn task_turn_item_round_trips_with_camel_case_fields() {
         let item = TaskTurnItem {
+            linked: None,
             id: "item_1".to_owned(),
             task_id: "task_1".to_owned(),
             created_by_turn_id: Some("turn_creator".to_owned()),

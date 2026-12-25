@@ -90,7 +90,13 @@ async fn run_with_batch_size(store: &CrudStore, batch_size: u64) -> Result<Integ
         let page_len = records.len();
         scanned = scanned.saturating_add(u64::try_from(page_len).unwrap_or(u64::MAX));
         for record in records {
-            let validation = validate_task_record(&record);
+            let validation = if record.admission_workspace_id.is_none()
+                && let Some(origin) = store.linked_task_origin(&record.task_id).await?
+            {
+                validate_linked_task_record(store, &record, &origin).await
+            } else {
+                validate_task_record(&record)
+            };
             if validation.is_ok() {
                 continue;
             }
@@ -156,6 +162,48 @@ async fn validate_record(
     .await
     .map(|_| ())
     .context("active execution durable authority binding is invalid")
+}
+
+async fn validate_linked_task_record(
+    store: &CrudStore,
+    record: &pioneer_crud::ActiveTaskExecutionAuthorityRecord,
+    origin: &pioneer_crud::LinkedTaskOrigin,
+) -> Result<()> {
+    use pioneer_protocol::{TaskDeliveryMode, TaskOwnerKind, linked_tasks::TaskLaunch};
+    let launch: TaskLaunch =
+        serde_json::from_str(&origin.admission).context("corrupt linked Task admission")?;
+    let actor = store
+        .get_task_actor_contract(&record.task_id)
+        .await?
+        .context("missing linked Task actor")?;
+    actor
+        .validate()
+        .map_err(|_| anyhow::anyhow!("invalid linked Task actor"))?;
+    let published = store
+        .link_grants(&origin.pairing, Some(&origin.workspace_id))
+        .await?
+        .iter()
+        .any(|g| g.remote.is_none() && g.id == origin.publication);
+    anyhow::ensure!(
+        published
+            && !origin.revoked
+            && origin.workspace_id == record.task_workspace_id
+            && launch.params.workspace_id == origin.workspace_id
+            && launch.params.owner_kind == TaskOwnerKind::Workspace
+            && launch.params.owner_id.as_ref() == Some(&origin.workspace_id)
+            && launch.params.created_by_thread_id.is_none()
+            && launch.params.parent_task_id.is_none()
+            && launch
+                .params
+                .delivery_policy
+                .as_ref()
+                .is_some_and(|p| p.mode == TaskDeliveryMode::LinkedGateway)
+            && actor.workspace_id == origin.workspace_id
+            && actor.delivery.linked_request_id.as_ref() == Some(&origin.request_id)
+            && actor.launch == launch.params.launch,
+        "invalid linked Task authority"
+    );
+    Ok(())
 }
 
 fn validate_task_record(record: &pioneer_crud::ActiveTaskExecutionAuthorityRecord) -> Result<()> {
@@ -250,6 +298,7 @@ mod tests {
             is_current: Set(true),
             created_at: Set(now),
             updated_at: Set(now),
+            recent_window_hours: sea_orm::NotSet,
         })
         .exec(connection)
         .await

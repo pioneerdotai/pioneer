@@ -230,6 +230,7 @@
 "timeline.elapsed.hours_minutes" = "%{hours} h %{minutes} min"
 "timeline.elapsed.minutes_seconds" = "%{minutes} min %{seconds} s"
 "timeline.elapsed.seconds" = "%{seconds} s"
+"timeline.empty.remote_task" = "L’historique de la tâche distante est indisponible pour le moment."
 "timeline.empty.start_thread" = "Envoyez un message pour démarrer ce fil"
 "timeline.jump_to_latest" = "Aller aux derniers messages"
 "timeline.file_change.blocked" = "Bloqué"

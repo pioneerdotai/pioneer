@@ -17,6 +17,9 @@ pub use crate::store::tasks::terminal::{
     TaskTerminalConflict,
 };
 pub use crate::store::tasks::webhook::TaskWebhookAdmissionSnapshot;
+pub use pioneer_crud_tasks::linked::{
+    Origin as LinkedTaskOrigin, Reference as LinkedTaskReference, TaskAdmission,
+};
 
 pub use pioneer_crud_tasks::agent_execution_binding::{
     insert_agent_execution, reopen_agent_execution_for_retry,
@@ -102,3 +105,5 @@ pub use pioneer_crud_tasks::subscriptions::{
     SUBSCRIPTION_REMOVED_BEFORE_START, TASK_SUBSCRIPTION_PAGE_SIZE, TaskSubscriptionCatchUpCursor,
     source as task_subscription_source,
 };
+
+pub use pioneer_crud_tasks::linked::shared_scope as shared_linked_task_scope;

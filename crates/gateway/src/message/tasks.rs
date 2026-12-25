@@ -193,10 +193,10 @@ fn task_subscription_configuration(
         | TaskEventPayload::TaskUpdated {
             trigger: Some(trigger),
             ..
-        } => trigger.spec.subscription(),
+        } => trigger.spec.dependency(),
         TaskEventPayload::TaskResumed { triggers, .. } => triggers
             .iter()
-            .find_map(|trigger| trigger.spec.subscription()),
+            .find_map(|trigger| trigger.spec.dependency()),
         _ => None,
     }
 }
@@ -579,6 +579,13 @@ impl MessageProcessor {
         subscriber: &str,
         source: &str,
     ) -> Result<bool> {
+        if let Some(target) = self.crud_store.linked_task_origin(subscriber).await? {
+            let Some(producer) = self.crud_store.linked_task_origin(source).await? else {
+                return Ok(false);
+            };
+            return Ok(pioneer_crud::shared_linked_task_scope(&target, &producer)
+                && self.active_linked_origin(subscriber).await.is_ok());
+        }
         let Some(admission) = self
             .crud_store
             .get_task_execution_admission(subscriber)
@@ -624,7 +631,7 @@ impl MessageProcessor {
             Err(error) if subscription_authority_storage_failure(&error) => return Err(error),
             Err(_) => return Ok(false),
         };
-        let principal = current.principal();
+        let principal = current.principal()?;
         let gate = AuthorizationService::new().authorize_action(
             principal.kind,
             principal.role_key.as_ref(),
@@ -738,7 +745,7 @@ impl MessageProcessor {
                     .await?
                 {
                     let (sources, continuation) = store
-                        .task_subscription_catch_up(source_id, &policy.events, runs)
+                        .task_subscription_catch_up(source_id, policy.source_events(), runs)
                         .await?;
                     for mut source in sources {
                         store
@@ -814,6 +821,9 @@ impl MessageProcessor {
     }
 
     async fn emit_task_event_observed(&self, event: pioneer_crud::AppendedTaskEvent) -> Result<()> {
+        if self.linked_event(&event).await? {
+            return Ok(());
+        }
         let revision_retry_pending = match &event.payload {
             TaskEventPayload::RunBlocked { error, .. }
             | TaskEventPayload::TaskBlocked { error, .. } => error

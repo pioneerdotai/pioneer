@@ -273,6 +273,8 @@ impl TaskDerivedChildLaunchGrant {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskDeliveryActorContract {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_request_id: Option<String>,
     pub enabled: bool,
     pub destination_thread_id: Option<String>,
     pub destination_user_id: Option<String>,
@@ -289,7 +291,8 @@ pub struct TaskDeliveryActorContract {
 impl TaskDeliveryActorContract {
     pub fn validate(&self) -> Result<(), TaskActorContractError> {
         if !self.enabled {
-            if self.destination_thread_id.is_some()
+            if self.linked_request_id.is_some()
+                || self.destination_thread_id.is_some()
                 || self.destination_user_id.is_some()
                 || self.destination_webhook_url_fingerprint.is_some()
                 || self.route_id.is_some()
@@ -302,7 +305,15 @@ impl TaskDeliveryActorContract {
             }
             return Ok(());
         }
-        let destination_count = usize::from(self.destination_thread_id.is_some())
+        if self
+            .linked_request_id
+            .as_ref()
+            .is_some_and(|r| r.trim().is_empty() || self.route_id.is_some())
+        {
+            return Err(TaskActorContractError::InvalidDeliveryDestination);
+        }
+        let destination_count = usize::from(self.linked_request_id.is_some())
+            + usize::from(self.destination_thread_id.is_some())
             + usize::from(self.destination_user_id.is_some())
             + usize::from(self.destination_webhook_url_fingerprint.is_some());
         if destination_count == 0 {
@@ -600,7 +611,8 @@ impl TaskOccurrenceDeliveryPlan {
                     return Err(TaskActorContractError::InvalidDeliveryDestination);
                 }
             }
-            TaskDeliveryMode::None
+            TaskDeliveryMode::LinkedGateway
+            | TaskDeliveryMode::None
             | TaskDeliveryMode::UserNotification
             | TaskDeliveryMode::Webhook => {
                 if self.presentation_thread_id.is_some() {
@@ -777,6 +789,7 @@ mod tests {
             execution_route_receipt_json: None,
             execution_route_expires_at_millis: None,
             delivery: TaskDeliveryActorContract {
+                linked_request_id: None,
                 enabled: true,
                 destination_thread_id: Some("THREAD1234567890123".to_owned()),
                 destination_user_id: None,

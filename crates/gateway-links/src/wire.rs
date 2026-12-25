@@ -34,11 +34,14 @@ pub struct LinkIdentity {
     pub catalog: u8,
     #[serde(default)]
     pub catalog_pages: bool,
+    #[serde(default)]
+    pub tasks: u8,
 }
 
 pub struct Channel {
     pub catalog: bool,
     pub catalog_pages: bool,
+    pub tasks: bool,
     socket: Socket,
     cipher: snow::TransportState,
 }
@@ -47,6 +50,17 @@ pub struct Channel {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Frame {
     Identify(LinkIdentity),
+    TaskPart {
+        id: u64,
+        response: bool,
+        offset: usize,
+        last: bool,
+        data: String,
+    },
+    TaskFailed {
+        id: u64,
+        problem: Problem,
+    },
     Catalog {
         id: u64,
         query: crate::Query,
@@ -284,6 +298,7 @@ impl Channel {
             socket,
             catalog: false,
             catalog_pages: false,
+            tasks: false,
             cipher: state.into_transport_mode().map_err(err)?,
         })
     }

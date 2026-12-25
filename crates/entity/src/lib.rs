@@ -102,6 +102,8 @@ pub mod html_preview_io_work;
 pub mod invitation;
 pub mod invitation_workspace_grant;
 pub mod link_workspace_access;
+pub mod linked_task_origin;
+pub mod linked_task_reference;
 pub mod mcp_audit_event;
 pub mod mcp_server_catalog_snapshot;
 pub mod mcp_server_installation;

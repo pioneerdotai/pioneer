@@ -4,13 +4,14 @@ use crate::event_pipeline::{
 };
 use crate::event_store::TaskEventStore;
 use crate::execution_store::task_run_execution_from_db_model;
+use crate::linked::TaskAdmission;
 use crate::status::{
     task_run_execution_status_to_db, task_run_status_to_db, task_run_turn_status_to_db,
     task_status_from_db, task_status_to_db,
 };
 use crate::task as task_repository;
 use crate::task::task_from_db_model;
-use crate::task_execution_admission::{self, NewTaskExecutionAdmission};
+use crate::task_execution_admission;
 use crate::task_projector::TaskOutputBinder;
 use crate::task_run::task_run_from_db_model;
 use crate::task_run_turn::task_run_turn_from_db_model;
@@ -110,7 +111,7 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         thread_id: &str,
         turn_id: &str,
         automatic: bool,
-        admission: &NewTaskExecutionAdmission,
+        admission: &TaskAdmission,
         now_unix: i64,
         commit_action: impl for<'a> Fn(&'a DatabaseTransaction) -> BoxFuture<'a, Result<()>>
         + Send
@@ -141,7 +142,7 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         now_unix: i64,
         execution_owner_id: &str,
         execution_lease_until_unix: i64,
-        revision_retry: Option<(bool, &NewTaskExecutionAdmission)>,
+        revision_retry: Option<(bool, &TaskAdmission)>,
         commit_action: impl for<'a> Fn(&'a DatabaseTransaction) -> BoxFuture<'a, Result<()>>
         + Send
         + Sync,
@@ -553,6 +554,13 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
                         reason: "The previous revision execution is not safely settled".to_owned(),
                     }));
                 }
+                match admission{
+                TaskAdmission::Linked(origin)=>{
+                    let active=crate::linked::origin(&tx,&run.task_id).await?.context("missing admission")?;
+                    anyhow::ensure!(!active.revoked && &active==origin.as_ref() && active.workspace_id==task_model.workspace_id,"revision task origin mismatch");
+                    crate::linked::lock_grant(&tx,&active.pairing,&active.workspace_id,"",&active.publication).await?;
+                }
+                TaskAdmission::Collaboration(admission)=>{
                 anyhow::ensure!(
                     admission.task_id == run.task_id && admission.workspace_id == task_model.workspace_id,
                     "revision retry admission belongs to a different Task"
@@ -567,6 +575,8 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
                         Ok(quota) => Ok(Some(TaskOwnedTurnResumeOutcome::RevisionQuotaExhausted(quota))),
                         Err(error) => Err(error),
                     };
+                }
+                }
                 }
             }
 
@@ -1030,6 +1040,9 @@ impl<B: TaskOutputBinder + Clone> TaskEventStore<B> {
         if task_execution_admission::find_by_task(&self.connection, &task.id)
             .await?
             .is_none()
+            && !crate::linked::origin(&self.connection, &task.id)
+                .await?
+                .is_some_and(|o| !o.revoked)
         {
             return Ok(Some(Blocker::MissingTaskAdmission));
         }

@@ -155,6 +155,7 @@ impl MessageProcessor {
         thread_id: &str,
         turn_id: &str,
     ) {
+        self.forward_linked_turn(thread_id, turn_id).await;
         if self
             .notify_semantic_turn_work_state_changed_inner(workspace_id, thread_id, turn_id, true)
             .await
@@ -490,6 +491,10 @@ impl MessageProcessor {
             after_cursor: None,
             reason: TimelineChangeReason::LiveEvent,
         };
+        self.forward_linked_update(thread_id, || {
+            pioneer_protocol::linked_tasks::TaskUpdate::Blocks(payload.clone())
+        })
+        .await;
         self.send_notification_to_thread_subscribers(
             thread_id,
             events::THREAD_TIMELINE_BLOCKS_CHANGED,
@@ -532,6 +537,10 @@ impl MessageProcessor {
             after_cursor: None,
             reason: TimelineChangeReason::LiveEvent,
         };
+        self.forward_linked_update(thread_id, || {
+            pioneer_protocol::linked_tasks::TaskUpdate::Items(payload.clone())
+        })
+        .await;
         self.send_notification_to_thread_subscribers(
             thread_id,
             events::TURN_WORK_ITEMS_CHANGED,
@@ -689,6 +698,10 @@ impl MessageProcessor {
             work,
             reason: TimelineChangeReason::LiveEvent,
         };
+        self.forward_linked_update(thread_id, || {
+            pioneer_protocol::linked_tasks::TaskUpdate::Work(payload.clone())
+        })
+        .await;
         self.send_notification_to_thread_subscribers(
             thread_id,
             events::TURN_WORK_STATE_CHANGED,

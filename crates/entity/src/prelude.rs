@@ -100,6 +100,8 @@ pub use super::html_preview_io_work::Entity as HtmlPreviewIoWork;
 pub use super::invitation::Entity as Invitation;
 pub use super::invitation_workspace_grant::Entity as InvitationWorkspaceGrant;
 pub use super::link_workspace_access::Entity as LinkWorkspaceAccess;
+pub use super::linked_task_origin::Entity as LinkedTaskOrigin;
+pub use super::linked_task_reference::Entity as LinkedTaskReference;
 pub use super::mcp_audit_event::Entity as McpAuditEvent;
 pub use super::mcp_server_catalog_snapshot::Entity as McpServerCatalogSnapshot;
 pub use super::mcp_server_installation::Entity as McpServerInstallation;

@@ -170,6 +170,10 @@ impl Links {
     }
 
     async fn revoked(self: &Arc<Self>, token: &str) -> Result<()> {
+        if let Some(owner) = self.task_source.get() {
+            let pairing = self.state.lock().await.book.token(token)?.pairing.clone();
+            owner.revoke(pairing).await?;
+        }
         let token = token.to_owned();
         self.change(move |book, _| {
             let r = book
@@ -239,7 +243,14 @@ impl Links {
             if let Some(t) = r.removed {
                 // A tombstone can only send an authenticated revocation.
                 // Keep it for incoming reconnects when no return address exists.
-                if now() >= t + 7 * 86400 {
+                if now() >= t + 7 * 86400
+                    && match self.task_source.get() {
+                        Some(owner) => {
+                            matches!(owner.pending_revocation(r.pairing.clone()).await, Ok(false))
+                        }
+                        None => true,
+                    }
+                {
                     let _ = self.revoked(&r.token).await;
                     return;
                 }
@@ -323,7 +334,12 @@ impl Links {
                 live.error = Some(error);
             }
             let wait = if r.link.routes.is_empty() {
-                (r.removed.unwrap_or_default() + 7 * 86400).saturating_sub(now())
+                let remaining = (r.removed.unwrap_or_default() + 7 * 86400).saturating_sub(now());
+                if remaining == 0 {
+                    self.changed(&r).await;
+                    return;
+                }
+                remaining
             } else {
                 delay
             };
@@ -340,6 +356,7 @@ impl Links {
     ) -> Result<()> {
         let id = rand::random::<u64>();
         let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let (task_tx, task_rx) = tokio::sync::mpsc::channel(8);
         {
             let mut state = self.state.lock().await;
             let current = state.book.token(&r.token)?;
@@ -355,6 +372,9 @@ impl Links {
                 return Err(Problem::Busy);
             }
             live.connections.insert(id, index);
+            if ch.tasks {
+                live.tasks.insert(id, task_tx);
+            }
             if ch.catalog {
                 live.catalogs.insert(id, tx.clone());
             }
@@ -365,15 +385,21 @@ impl Links {
             }
             live.error = None;
         }
-        let flow = self.exchange(r, &mut ch, index.is_some(), rx);
+        if ch.tasks
+            && let Some(owner) = self.task_source.get()
+        {
+            owner.availability(&r.pairing, true);
+        }
+        let flow = self.exchange(r, &mut ch, index.is_some(), rx, task_rx);
         let result: Result<()> = tokio::select! {
             _=self.changed(r)=>Ok(()),
             result=flow=>result
         };
-        let (reason, seen) = {
+        let (reason, seen, last_task_route) = {
             let mut state = self.state.lock().await;
             let seen = state.live.get_mut(&r.token).and_then(|live| {
                 live.catalogs.remove(&id);
+                live.tasks.remove(&id);
                 live.connections.remove(&id)?;
                 if let Err(p) = result {
                     live.error = Some(p)
@@ -389,8 +415,18 @@ impl Links {
                     None
                 }
             });
-            (reason, seen)
+            let last_task_route = state
+                .live
+                .get(&r.token)
+                .is_none_or(|live| live.tasks.is_empty());
+            (reason, seen, last_task_route)
         };
+        if ch.tasks
+            && last_task_route
+            && let Some(owner) = self.task_source.get()
+        {
+            owner.availability(&r.pairing, false);
+        }
         if result == Err(Problem::Revoked) {
             self.acknowledge_revocation(r, ch).await?;
         } else if let Some(Frame::Revoke) = reason {

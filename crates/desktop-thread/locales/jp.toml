@@ -230,6 +230,7 @@
 "timeline.elapsed.hours_minutes" = "%{hours}時間 %{minutes}分"
 "timeline.elapsed.minutes_seconds" = "%{minutes}分 %{seconds}秒"
 "timeline.elapsed.seconds" = "%{seconds}秒"
+"timeline.empty.remote_task" = "現在、リモートタスクの履歴を表示できません。"
 "timeline.empty.start_thread" = "このスレッドを開始するにはメッセージを送信してください"
 "timeline.jump_to_latest" = "最新のメッセージへ"
 "timeline.file_change.blocked" = "ブロック済み"

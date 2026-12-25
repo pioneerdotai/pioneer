@@ -4019,8 +4019,8 @@ impl RecoveryCoordinator {
             == crate::authorization::ExecutionResourceBoundary::RootThreadCapsule
         {
             let action_gate = crate::authorization::AuthorizationService::new().authorize_action(
-                revalidated.principal().kind,
-                revalidated.principal().role_key.as_ref(),
+                revalidated.principal()?.kind,
+                revalidated.principal()?.role_key.as_ref(),
                 crate::authorization::ResourceAction::SkillUse,
             );
             let resolver =
@@ -4036,7 +4036,7 @@ impl RecoveryCoordinator {
             for binding in &bindings {
                 let authorization = resolver
                     .authorize_persisted_capability(
-                        revalidated.principal(),
+                        revalidated.principal()?,
                         &action_gate,
                         crate::authorization::ResourceAction::SkillUse,
                         workspace_id,

@@ -402,6 +402,7 @@ async fn seed_task_test_workspace(connection: &sea_orm::DatabaseConnection) {
         is_current: Set(true),
         created_at: Set(now.clone()),
         updated_at: Set(now),
+        recent_window_hours: sea_orm::NotSet,
     })
     .exec(connection)
     .await
@@ -788,7 +789,8 @@ async fn persist_test_agent_turn(
             parent_execution_id: parent_execution_id.map(str::to_owned),
             parent_task_id: None,
             parent_thread_id: parent_execution_id.map(|_| TEST_PARENT_THREAD_ID.to_owned()),
-            home_root_thread_id: TEST_PARENT_THREAD_ID.to_owned(),
+            home_root_thread_id: Some(TEST_PARENT_THREAD_ID.to_owned()),
+            linked_task_id: None,
             work_graph_root_execution_id: parent_execution_id.unwrap_or(execution_id).to_owned(),
             requested_identity_selection_json: serde_json::to_string(&launch.agent)
                 .expect("test identity selection should serialize"),
@@ -927,7 +929,8 @@ async fn persist_test_child_agent_execution(runtime: &TaskRuntime, execution_id:
             parent_execution_id: Some(TEST_PARENT_EXECUTION_ID.to_owned()),
             parent_task_id: None,
             parent_thread_id: Some(TEST_PARENT_THREAD_ID.to_owned()),
-            home_root_thread_id: TEST_PARENT_THREAD_ID.to_owned(),
+            home_root_thread_id: Some(TEST_PARENT_THREAD_ID.to_owned()),
+            linked_task_id: None,
             work_graph_root_execution_id: TEST_PARENT_EXECUTION_ID.to_owned(),
             requested_identity_selection_json: serde_json::to_string(&launch.agent)
                 .expect("test identity selection should serialize"),

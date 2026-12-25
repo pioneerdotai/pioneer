@@ -47,6 +47,7 @@ pub(crate) enum ExecutionContinuityPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ExecutionResourceBoundary {
+    LinkedTask,
     RootThreadCapsule,
 }
 
@@ -1160,6 +1161,10 @@ fn native_api_provider_requires_artifacts(request: &ExecutionAdmissionRequest) -
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ExecutionAuthorityEnvelope {
+    LinkedTask {
+        task_id: String,
+        fingerprint: String,
+    },
     PrincipalGrant {
         principal_id: PrincipalId,
         session_id: AuthSessionId,
@@ -1234,6 +1239,230 @@ pub(crate) struct ExecutionAuthorizationContext {
 }
 
 impl ExecutionAuthorizationContext {
+    pub(crate) fn linked_task_id(&self) -> Option<&str> {
+        match &self.authority {
+            ExecutionAuthorityEnvelope::LinkedTask { task_id, .. } => Some(task_id),
+            _ => None,
+        }
+    }
+
+    /// The source ids are audit facts on the sending Gateway. They never
+    /// resolve to a local session, collaboration, route or user on this peer.
+    pub(crate) fn linked_task(
+        origin: &pioneer_crud::LinkedTaskOrigin,
+        launch: &pioneer_protocol::linked_tasks::TaskLaunch,
+        policy_revision: u64,
+        provider_fingerprint: Option<String>,
+    ) -> Result<Self> {
+        let policy = AuthorizationService::new();
+        let kind = PrincipalKind::User;
+        let role = RoleKey::member();
+        let key = Some(&role);
+        let spec = launch
+            .params
+            .agent_spec
+            .as_ref()
+            .context("no incoming agent specification")?;
+        let model = spec.model.as_ref().context("no incoming model")?;
+        let provider = spec
+            .model_provider
+            .as_ref()
+            .context("no incoming executor")?;
+        let backend = launch.backend.as_ref();
+        let effective = crate::turn_security::linked_task_permission_profile(
+            &launch.source_permissions,
+            spec.security_cap
+                .as_ref()
+                .context("missing task security cap")?,
+        )?;
+        let cap = pioneer_protocol::task_permission_cap_from_snapshot(&effective);
+        let action_set = [
+            ResourceAction::TaskCreate,
+            ResourceAction::AgentTurnStart,
+            ResourceAction::AgentExecutionObserve,
+            ResourceAction::AgentExecutionCancel,
+            ResourceAction::AgentRequestObserve,
+            ResourceAction::AgentRequestRespond,
+            ResourceAction::ThreadRead,
+            ResourceAction::MessageCreate,
+            ResourceAction::ProviderUse,
+            ResourceAction::CliRuntimeUse,
+            ResourceAction::SkillUse,
+        ];
+        let actions = action_set
+            .into_iter()
+            .filter(|a| {
+                launch.actions.iter().any(|s| s == a.safe_name())
+                    && matches!(
+                        policy.authorize_action(kind, key, *a),
+                        super::ActionGateDecision::RequireResource { .. }
+                    )
+            })
+            .map(|a| a.safe_name().to_string())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let (api, cli) = match backend {
+            Some(AgentExecutionBackend::CLIAgentRuntime { runtime_id, .. })
+                if policy.cli_model_allowed(kind, key, runtime_id, model) =>
+            {
+                (
+                    None,
+                    Some(ExecutionCliGrant {
+                        runtime_id: runtime_id.clone(),
+                        model: model.clone(),
+                    }),
+                )
+            }
+            Some(AgentExecutionBackend::ApiProvider { provider: id })
+                if id == provider && policy.provider_model_allowed(kind, key, provider, model) =>
+            {
+                (
+                    Some(ExecutionProviderGrant {
+                        provider: id.clone(),
+                        model: model.clone(),
+                        authority_fingerprint: provider_fingerprint
+                            .context("provider unavailable")?,
+                    }),
+                    None,
+                )
+            }
+            _ => bail!("linked executor is not available under destination policy"),
+        };
+        let grant_manifest = ExecutionGrantManifest {
+            version: 1,
+            entry_point: ExecutionAdmissionEntryPoint::DetachedTask,
+            operational_projection_fingerprint: policy
+                .operational_projection(kind, key, &origin.workspace_id, policy_revision)
+                .context("projection missing")?
+                .fingerprint,
+            actions,
+            provider: api,
+            cli,
+            skills: vec![],
+            mcp_servers: vec![],
+            mcp_server_capability_ids: vec![],
+            artifacts: vec![],
+        };
+        grant_manifest.validate()?;
+        Ok(Self {
+            version: EXECUTION_AUTHORIZATION_CONTEXT_VERSION,
+            authority: ExecutionAuthorityEnvelope::LinkedTask {
+                task_id: origin.id.clone(),
+                fingerprint: origin.fingerprint.clone(),
+            },
+            initiating_principal_id: launch.initiator.clone(),
+            initiating_session_id: launch.source_session.clone(),
+            workspace_id: origin.workspace_id.clone(),
+            root_thread_id: launch.source_root.clone(),
+            policy_revision,
+            role_key: policy
+                .resolved_role_key(kind, key)
+                .context("missing role")?
+                .to_owned(),
+            policy_fingerprint: super::RoleDefinitionRegistry::new().policy_fingerprint(),
+            capability_projection_fingerprint: capability_projection_fingerprint(
+                &origin.workspace_id,
+                &origin.id,
+                provider,
+                model,
+                backend,
+                &[],
+                &cap,
+            )?,
+            permission_profile_cap: cap,
+            human_interaction_budget: policy
+                .human_interaction_budget(kind, key)
+                .context("missing interaction policy")?,
+            mcp_invocation_limits: policy
+                .mcp_invocation_resource_limits(kind, key)
+                .context("missing invocation policy")?,
+            native_event_budget: policy
+                .native_event_resource_budget(kind, key)
+                .context("missing event policy")?,
+            continuity_policy: ExecutionContinuityPolicy::StopOnAuthorityLoss,
+            resource_boundary: ExecutionResourceBoundary::LinkedTask,
+            grant_manifest,
+            root_route_grants: vec![],
+            mcp_projection: None,
+            skill_projection: None,
+            cli_runtime_projection: cli_runtime_projection(backend),
+        })
+    }
+
+    pub(crate) async fn revalidate_linked(
+        &self,
+        store: &CrudStore,
+        action: ResourceAction,
+        generation: u64,
+    ) -> Result<RevalidatedExecutionAuthorization> {
+        let ExecutionAuthorityEnvelope::LinkedTask {
+            task_id,
+            fingerprint,
+        } = &self.authority
+        else {
+            bail!("expected a linked origin")
+        };
+        let origin = store
+            .linked_task_origin(task_id)
+            .await?
+            .context("missing delegation")?;
+        if origin.workspace_id != self.workspace_id
+            || origin.revoked
+            || origin.fingerprint != *fingerprint
+            || !store
+                .link_grants(&origin.pairing, Some(&self.workspace_id))
+                .await?
+                .iter()
+                .any(|g| g.remote.is_none() && g.id == origin.publication)
+        {
+            bail!("delegation withdrawn");
+        }
+        let launch: pioneer_protocol::linked_tasks::TaskLaunch =
+            serde_json::from_str(&origin.admission)?;
+        let current = Self::linked_task(
+            &origin,
+            &launch,
+            generation,
+            self.grant_manifest
+                .provider
+                .as_ref()
+                .map(|g| g.authority_fingerprint.clone()),
+        )?;
+        if self.initiating_principal_id != launch.initiator
+            || self.initiating_session_id != launch.source_session
+            || self.root_thread_id != launch.source_root
+            || self.role_key != current.role_key
+            || !self.grants_action(action)
+            || !current.grants_action(action)
+            || self.grant_manifest.provider != current.grant_manifest.provider
+            || self.grant_manifest.cli != current.grant_manifest.cli
+            || self.resource_boundary != ExecutionResourceBoundary::LinkedTask
+            || !self.root_route_grants.is_empty()
+        {
+            bail!("linked execution no longer authorized");
+        }
+        let proof = RevalidatedExecutionAuthorization {
+            principal: None,
+            authorization: None,
+            resource_boundary: self.resource_boundary,
+            effective_permission_profile: pioneer_protocol::task_permission_cap_snapshot(
+                &current.permission_profile_cap,
+            ),
+            admitted_workspace_id: self.workspace_id.clone(),
+            admitted_root_thread_id: self.root_thread_id.clone(),
+            admitted_principal_id: self.initiating_principal_id.clone(),
+            admitted_session_id: self.initiating_session_id.clone(),
+            admitted_role_key: self.role_key.clone(),
+            admitted_policy_generation: self.policy_revision,
+            admitted_policy_fingerprint: self.policy_fingerprint.clone(),
+            validated_policy_generation: generation,
+            validated_policy_fingerprint: current.policy_fingerprint,
+        };
+        proof.verify_context(self)?;
+        Ok(proof)
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(
         principal: &AuthenticatedSessionPrincipal,
@@ -1380,6 +1609,9 @@ impl ExecutionAuthorizationContext {
                 if persisted_id != principal_id || persisted_kind != *principal_kind {
                     bail!("execution principal grant differs from its durable principal row");
                 }
+            }
+            ExecutionAuthorityEnvelope::LinkedTask { .. } => {
+                bail!("linked task authority is bound by TaskRunTurn")
             }
             ExecutionAuthorityEnvelope::SystemGrant { .. } => {
                 if initiator != Some(&pioneer_protocol::PersistedActorRef::System) {
@@ -1544,6 +1776,12 @@ impl ExecutionAuthorizationContext {
 
     pub(crate) fn role_key(&self) -> &str {
         self.role_key.as_str()
+    }
+
+    pub(crate) fn allows_runtime_skill(&self, skill: &str) -> Result<bool> {
+        let (kind, role) = self.registered_role_identity()?;
+        Ok(self.grants_action(ResourceAction::SkillUse)
+            && AuthorizationService::new().skill_allowed(kind, role.as_ref(), skill))
     }
 
     pub(crate) fn runtime_principal_policy(&self) -> Result<RuntimePrincipalPolicy> {
@@ -1743,12 +1981,14 @@ impl ExecutionAuthorizationContext {
                     &provider.provider,
                     &provider.model,
                 )
-                || !policy.provider_model_allowed(
-                    revalidated.principal.kind,
-                    revalidated.principal.role_key.as_ref(),
-                    &provider.provider,
-                    &provider.model,
-                )
+                || revalidated.principal.as_ref().is_some_and(|p| {
+                    !policy.provider_model_allowed(
+                        p.kind,
+                        p.role_key.as_ref(),
+                        &provider.provider,
+                        &provider.model,
+                    )
+                })
             {
                 bail!("saved Task provider/model is no longer granted");
             }
@@ -1789,6 +2029,18 @@ impl ExecutionAuthorizationContext {
         }
         validate_root_route_grants(&context)?;
         match &context.authority {
+            ExecutionAuthorityEnvelope::LinkedTask {
+                task_id,
+                fingerprint,
+            } => {
+                if task_id.is_empty()
+                    || fingerprint.len() != 64
+                    || context.resource_boundary != ExecutionResourceBoundary::LinkedTask
+                    || !context.root_route_grants.is_empty()
+                {
+                    bail!("invalid linked authority");
+                }
+            }
             ExecutionAuthorityEnvelope::PrincipalGrant {
                 principal_id,
                 session_id,
@@ -1958,6 +2210,18 @@ impl ExecutionAuthorizationContext {
         store: &CrudStore,
         turn_id: &str,
     ) -> Result<Option<String>> {
+        if let Some(task) = self.linked_task_id() {
+            let (id, thread) = store
+                .linked_task_turn(turn_id)
+                .await?
+                .context("missing linked task binding")?;
+            if task != id {
+                bail!("linked Task turn has another origin")
+            }
+            self.verify_turn_scope(store, &self.workspace_id, &thread, turn_id)
+                .await?;
+            return Ok(None);
+        }
         let scope = pioneer_crud::resolve_turn_authorization_scope(
             &store.database_connection(),
             turn_id,
@@ -2444,7 +2708,7 @@ impl ExecutionAuthorizationContext {
                 {
                     bail!("Task child execution differs from its durable run");
                 }
-                if child_execution.home_root_thread_id != self.root_thread_id {
+                if child_execution.home_root_thread_id.as_ref() != Some(&self.root_thread_id) {
                     bail!("Task child execution left its admitted capsule");
                 }
                 if child_execution.authorization_context_fingerprint
@@ -2525,7 +2789,7 @@ impl ExecutionAuthorizationContext {
                 .context("direct Agent child author execution is missing")?;
                 let independent_root = child_execution.parent_execution_id.is_none()
                     && child_execution.id == child_execution.work_graph_root_execution_id
-                    && child_execution.home_root_thread_id == scope.thread_id;
+                    && child_execution.home_root_thread_id.as_ref() == Some(&scope.thread_id);
                 if independent_root {
                     self.verify_independent_agent_start(
                         store,
@@ -2554,7 +2818,7 @@ impl ExecutionAuthorizationContext {
                             != Some(parent_execution.id.as_str()))
                     || child_execution.parent_task_id.is_some()
                     || child_execution.parent_thread_id.as_deref() != Some(scope.thread_id.as_str())
-                    || child_execution.home_root_thread_id != self.root_thread_id
+                    || child_execution.home_root_thread_id.as_ref() != Some(&self.root_thread_id)
                     || (!independent_root
                         && child_execution.work_graph_root_execution_id
                             != parent_execution.work_graph_root_execution_id)
@@ -2587,7 +2851,7 @@ impl ExecutionAuthorizationContext {
                 if execution.workspace_id != self.workspace_id
                     || execution.parent_execution_id.is_none()
                     || execution.parent_thread_id.as_deref() != Some(scope.thread_id.as_str())
-                    || execution.home_root_thread_id != self.root_thread_id
+                    || execution.home_root_thread_id.as_ref() != Some(&self.root_thread_id)
                     || execution.authorization_context_fingerprint != authorization_fingerprint
                     || execution.status == "finished"
                 {
@@ -2715,7 +2979,7 @@ impl ExecutionAuthorizationContext {
         if execution.parent_execution_id.is_some()
             || execution.id != execution.work_graph_root_execution_id
             || execution.workspace_id != self.workspace_id
-            || execution.home_root_thread_id != self.root_thread_id
+            || execution.home_root_thread_id.as_ref() != Some(&self.root_thread_id)
             || execution.authorization_context_fingerprint != self.authorization_fingerprint()?
             || grant
                 .get("source_execution_id")
@@ -3581,8 +3845,8 @@ impl ExecutionAuthorizationContext {
             );
         }
         Ok(RevalidatedExecutionAuthorization {
-            principal: principal.clone(),
-            authorization,
+            principal: Some(principal.clone()),
+            authorization: Some(authorization),
             resource_boundary: self.resource_boundary,
             effective_permission_profile,
             admitted_workspace_id: self.workspace_id.clone(),
@@ -3604,6 +3868,24 @@ impl ExecutionAuthorizationContext {
         thread_id: &str,
         turn_id: &str,
     ) -> Result<()> {
+        if let Some(id) = self.linked_task_id() {
+            let turn = store
+                .get_task_run_turn_by_turn(thread_id, turn_id)
+                .await?
+                .context("missing linked task turn")?;
+            let binding = store
+                .linked_task_origin(id)
+                .await?
+                .context("missing task origin")?;
+            if turn.task_id != id
+                || self.workspace_id != workspace_id
+                || binding.workspace_id != workspace_id
+                || binding.revoked
+            {
+                bail!("linked Task scope mismatch");
+            }
+            return Ok(());
+        }
         if self.workspace_id != workspace_id {
             bail!("turn workspace differs from its execution authorization context");
         }
@@ -3803,8 +4085,8 @@ fn cli_runtime_projection(
 
 #[derive(Debug)]
 pub(crate) struct RevalidatedExecutionAuthorization {
-    principal: AuthenticatedSessionPrincipal,
-    authorization: AuthorizedThread,
+    principal: Option<AuthenticatedSessionPrincipal>,
+    authorization: Option<AuthorizedThread>,
     resource_boundary: ExecutionResourceBoundary,
     effective_permission_profile: TurnPermissionProfileSnapshot,
     admitted_workspace_id: String,
@@ -3819,8 +4101,10 @@ pub(crate) struct RevalidatedExecutionAuthorization {
 }
 
 impl RevalidatedExecutionAuthorization {
-    pub(crate) fn principal(&self) -> &AuthenticatedSessionPrincipal {
-        &self.principal
+    pub(crate) fn principal(&self) -> Result<&AuthenticatedSessionPrincipal> {
+        self.principal
+            .as_ref()
+            .context("local collaborator required")
     }
 
     /// Read sources belong to the admitted initiating user, even when another
@@ -3829,11 +4113,14 @@ impl RevalidatedExecutionAuthorization {
         &self,
         store: &CrudStore,
     ) -> Result<AuthenticatedSessionPrincipal> {
+        self.principal()?;
         super::lease::collaboration_authority_principal(store, &self.admitted_principal_id).await
     }
 
-    pub(crate) fn authorization(&self) -> &AuthorizedThread {
-        &self.authorization
+    pub(crate) fn authorization(&self) -> Result<&AuthorizedThread> {
+        self.authorization
+            .as_ref()
+            .context("local collaboration required")
     }
 
     pub(crate) const fn resource_boundary(&self) -> ExecutionResourceBoundary {
@@ -3849,6 +4136,7 @@ impl RevalidatedExecutionAuthorization {
         &self,
         store: &CrudStore,
     ) -> Result<RuntimePrincipalPolicy> {
+        self.principal()?;
         let role_key = RoleKey::new(self.admitted_role_key.clone())?;
         let admitted_role = super::RoleDefinitionRegistry::new()
             .resolve_key(&role_key)
@@ -5012,8 +5300,8 @@ mod tests {
                     .to_owned();
                 let fingerprint = super::super::RoleDefinitionRegistry::new().policy_fingerprint();
                 let mut proof = RevalidatedExecutionAuthorization {
-                    principal: request.principal().clone(),
-                    authorization: authorized_thread(&request),
+                    principal: Some(request.principal().clone()),
+                    authorization: Some(authorized_thread(&request)),
                     resource_boundary: ExecutionResourceBoundary::RootThreadCapsule,
                     effective_permission_profile:
                         pioneer_protocol::default_turn_permission_profile_snapshot(),
@@ -5084,8 +5372,8 @@ mod tests {
         let current_policy_fingerprint =
             crate::authorization::RoleDefinitionRegistry::new().policy_fingerprint();
         let revalidated = RevalidatedExecutionAuthorization {
-            principal: request.principal().clone(),
-            authorization: authorized_thread(&request),
+            principal: Some(request.principal().clone()),
+            authorization: Some(authorized_thread(&request)),
             resource_boundary: context.resource_boundary,
             effective_permission_profile: effective.clone(),
             admitted_workspace_id: context.workspace_id.clone(),

@@ -104,25 +104,34 @@ impl TaskExecutionHandle {
 
     pub async fn link_child_thread_with_runtime(
         &self,
-        lineage: TaskThreadLineage,
+        lineage: impl Into<Option<TaskThreadLineage>>,
         binding: TaskRunThreadBinding,
         task_run_turn: TaskRunTurn,
         event_timestamp_secs: i64,
     ) -> TaskRuntimeResult<()> {
         self.ensure_execution_exists_for_child_runtime().await?;
-        self.append_and_publish(
-            vec![
-                TaskEventPayload::TaskThreadLineageCreated {
-                    task_id: binding.task_id.clone(),
-                    run_id: binding.run_id.clone(),
-                    lineage,
-                },
-                TaskEventPayload::TaskRunThreadBindingCreated { binding },
-                TaskEventPayload::TaskRunTurnStarted { task_run_turn },
-            ],
-            event_timestamp_secs,
-        )
-        .await
+        let mut events = Vec::with_capacity(3);
+        let lineage = lineage.into();
+        let linked = self.store.linked_task_origin(self.task_id()).await?;
+        anyhow::ensure!(
+            binding.task_id == self.task_id()
+                && task_run_turn.task_id == self.task_id()
+                && binding.run_id == task_run_turn.run_id
+                && binding.thread_id == task_run_turn.thread_id
+                && lineage.is_none() == linked.is_some()
+                && !linked.is_some_and(|o| o.revoked),
+            "Task execution ownership does not match its admission"
+        );
+        if let Some(lineage) = lineage {
+            events.push(TaskEventPayload::TaskThreadLineageCreated {
+                task_id: binding.task_id.clone(),
+                run_id: binding.run_id.clone(),
+                lineage,
+            });
+        }
+        events.push(TaskEventPayload::TaskRunThreadBindingCreated { binding });
+        events.push(TaskEventPayload::TaskRunTurnStarted { task_run_turn });
+        self.append_and_publish(events, event_timestamp_secs).await
     }
 
     pub async fn record_task_run_turn_failed(

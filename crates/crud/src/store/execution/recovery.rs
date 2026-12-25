@@ -728,7 +728,7 @@ impl CrudStore {
         thread_id: &str,
         turn_id: &str,
         automatic: bool,
-        admission: &crate::NewTaskExecutionAdmission,
+        admission: &crate::TaskAdmission,
         now_unix: i64,
         action: Option<&crate::AgentCommitInput>,
     ) -> Result<Option<TaskOwnedTurnResumeOutcome>> {

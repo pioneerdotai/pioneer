@@ -102,7 +102,8 @@ pub fn delivery_for_terminal_run(
         webhook_url: webhook_url.clone(),
         webhook_url_fingerprint: webhook_url.as_deref().map(delivery_target_fingerprint),
         status: TaskDeliveryStatus::Pending,
-        next_attempt_at: Some(event_timestamp_secs),
+        next_attempt_at: (policy.mode != TaskDeliveryMode::LinkedGateway)
+            .then_some(event_timestamp_secs),
         attempt_count: 0,
         // Every surface is an idempotent outbox delivery. A crash after the
         // destination commit but before acknowledgement must retry the same
@@ -136,6 +137,7 @@ pub fn task_delivery_result_snapshot(
 
 fn delivery_mode_key(mode: TaskDeliveryMode) -> &'static str {
     match mode {
+        TaskDeliveryMode::LinkedGateway => "linked_gateway",
         TaskDeliveryMode::None => "none",
         TaskDeliveryMode::Thread => "thread",
         TaskDeliveryMode::UserNotification => "user_notification",

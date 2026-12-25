@@ -440,7 +440,11 @@ impl TimelineView {
                             .items_center()
                             .text_sm()
                             .opacity(0.6)
-                            .child(t!("timeline.empty.start_thread").to_string()),
+                            .child(if self.thread_id.starts_with("linked/") {
+                                t!("timeline.empty.remote_task").to_string()
+                            } else {
+                                t!("timeline.empty.start_thread").to_string()
+                            }),
                     )
                 })
                 .child(self.timeline_measurement_pass(cx))

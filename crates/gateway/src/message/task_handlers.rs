@@ -326,7 +326,8 @@ impl MessageProcessor {
         match policy.mode {
             pioneer_protocol::TaskDeliveryMode::None
             | pioneer_protocol::TaskDeliveryMode::UserNotification => true,
-            pioneer_protocol::TaskDeliveryMode::Webhook => {
+            pioneer_protocol::TaskDeliveryMode::LinkedGateway
+            | pioneer_protocol::TaskDeliveryMode::Webhook => {
                 self.send_error(
                     request_context.connection_id(),
                     crate::authorization::AuthorizationExternalError::Forbidden
@@ -429,7 +430,21 @@ impl MessageProcessor {
         expected_action: ResourceAction,
     ) -> bool {
         if !Self::uses_scoped_task_policy(request_context) {
-            return true;
+            if matches!(
+                self.crud_store
+                    .includes_incoming_task(&[expected_task_id.to_owned()], &[])
+                    .await,
+                Ok(false)
+            ) {
+                return true;
+            }
+            self.send_error(
+                request_context.connection_id(),
+                crate::authorization::AuthorizationExternalError::NotFound
+                    .response(request_id.clone()),
+            )
+            .await;
+            return false;
         }
         if proof.is_some_and(|proof| {
             proof.task_id() == expected_task_id && proof.action() == expected_action
@@ -453,7 +468,21 @@ impl MessageProcessor {
         expected_action: ResourceAction,
     ) -> bool {
         if !Self::uses_scoped_task_policy(request_context) {
-            return true;
+            if matches!(
+                self.crud_store
+                    .includes_incoming_task(&params.task_ids, &params.run_ids)
+                    .await,
+                Ok(false)
+            ) {
+                return true;
+            }
+            self.send_error(
+                request_context.connection_id(),
+                crate::authorization::AuthorizationExternalError::NotFound
+                    .response(request_id.clone()),
+            )
+            .await;
+            return false;
         }
         let Some(proofs) = proofs else {
             self.send_error(
@@ -529,7 +558,7 @@ impl MessageProcessor {
         workspace_id: &str,
     ) -> anyhow::Result<Option<pioneer_crud::TaskRootAccessFilter>> {
         if !Self::uses_scoped_task_policy(request_context) {
-            return Ok(None);
+            return Ok(Some(pioneer_crud::TaskRootAccessFilter::Local));
         }
         let threads = pioneer_crud::list_accessible_threads_for_principal(
             &self.crud_store.database_connection(),
@@ -538,7 +567,7 @@ impl MessageProcessor {
             u64::MAX,
         )
         .await?;
-        Ok(Some(pioneer_crud::TaskRootAccessFilter {
+        Ok(Some(pioneer_crud::TaskRootAccessFilter::Collaboration {
             allowed_root_thread_ids: threads.into_iter().map(|thread| thread.id).collect(),
         }))
     }
@@ -783,7 +812,7 @@ impl MessageProcessor {
         let collaboration_root_thread_id = authorized_thread
             .map(|proof| proof.collaboration_root_thread_id())
             .or(current_thread_id);
-        if let Some(policy) = params.trigger.spec.subscription() {
+        if let Some(policy) = params.trigger.spec.dependency() {
             let allowed = if let Some(root) = collaboration_root_thread_id {
                 self.authorize_task_subscription_sources(
                     request_context.principal(),
@@ -2086,7 +2115,7 @@ impl MessageProcessor {
             return;
         }
         let connection_id = request_context.connection_id();
-        if let Some(policy) = params.trigger.spec.subscription() {
+        if let Some(policy) = params.trigger.spec.dependency() {
             let allowed = match self
                 .crud_store
                 .get_task_execution_admission(&params.task_id)

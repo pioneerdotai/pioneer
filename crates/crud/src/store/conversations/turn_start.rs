@@ -400,7 +400,7 @@ impl CrudStore {
                 .root_execution
                 .as_ref()
                 .is_some_and(|root| root.id == response_execution.id)
-            && response_execution.home_root_thread_id == thread_model.id;
+            && response_execution.home_root_thread_id.as_ref() == Some(&thread_model.id);
         let grant: serde_json::Value = serde_json::from_str(&execution_graph.grant.grant_json)?;
         let input_bound = if independent_root {
             grant

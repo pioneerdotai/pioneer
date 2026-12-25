@@ -367,7 +367,10 @@ impl RowPresentation {
             )
         });
         let child_thread_id = task_item.child_thread_id.clone();
-        let title = task_item.title.clone();
+        let title = task_item.linked.as_ref().map_or_else(
+            || task_item.title.clone(),
+            |link| format!("{} · {}", task_item.title, link.gateway_name),
+        );
         let mut row_id_hasher = std::collections::hash_map::DefaultHasher::new();
         task_item.id.hash(&mut row_id_hasher);
         let row_id = row_id_hasher.finish();
@@ -387,7 +390,7 @@ impl RowPresentation {
                                     .text_sm()
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .child(task_item.title.clone()),
+                                    .child(title.clone()),
                             )
                             .when(uses_card_shell, |this| {
                                 this.child(Icon::new(IconName::ChevronRight).size_4().opacity(0.6))

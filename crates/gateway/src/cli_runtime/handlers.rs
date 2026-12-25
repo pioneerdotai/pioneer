@@ -2293,8 +2293,6 @@ impl MessageProcessor {
         params: CLIRuntimeRequestRespondParams,
     ) {
         let connection_id = request_context.connection_id();
-        let mut resolution =
-            crate::human_interaction::EphemeralCliResolution::new(params.resolution);
         let Some(workspace_id) = self
             .validate_cli_runtime_workspace(
                 connection_id,
@@ -2307,6 +2305,45 @@ impl MessageProcessor {
             return;
         };
 
+        if workspace_id != authorization.workspace_id() {
+            self.send_error(
+                connection_id,
+                AuthorizationExternalError::NotFound.response(request_id),
+            )
+            .await;
+            return;
+        }
+        let actor = super::linked_tasks::ReplyScope::local(request_context, authorization);
+        match self
+            .apply_cli_runtime_request_respond(actor, request_id.clone(), params)
+            .await
+        {
+            Ok(response) => {
+                self.send_cli_runtime_response(
+                    request_context.connection_id(),
+                    request_id,
+                    methods::CLI_RUNTIME_REQUEST_RESPOND,
+                    &response,
+                )
+                .await;
+            }
+            Err(error) => {
+                self.send_error(request_context.connection_id(), error)
+                    .await
+            }
+        }
+    }
+
+    pub(super) async fn apply_cli_runtime_request_respond(
+        &self,
+        authorization: super::linked_tasks::ReplyScope<'_>,
+        request_id: RequestId,
+        params: CLIRuntimeRequestRespondParams,
+    ) -> std::result::Result<CLIRuntimeRequestRespondResponse, pioneer_protocol::JsonRpcErrorResponse>
+    {
+        let mut resolution =
+            crate::human_interaction::EphemeralCliResolution::new(params.resolution);
+        let workspace_id = authorization.workspace_id;
         let pending = match self
             .crud_store
             .get_cli_runtime_pending_request(params.request_id.as_str())
@@ -2314,28 +2351,24 @@ impl MessageProcessor {
         {
             Ok(Some(pending)) => pending,
             Ok(None) => {
-                self.send_stale_cli_runtime_request_error(
-                    connection_id,
-                    request_id,
-                    params.request_id.as_str(),
-                )
-                .await;
-                return;
+                return Err(cli_runtime_public_error(
+                    Some(request_id),
+                    INVALID_PARAMS_CODE,
+                    format!(
+                        "unknown or stale CLI runtime request {:?}",
+                        params.request_id.as_str()
+                    ),
+                ));
             }
             Err(error) => {
-                self.send_error(
-                    connection_id,
-                    cli_runtime_public_error(
-                        Some(request_id),
-                        INVALID_REQUEST_CODE,
-                        format!(
-                            "failed to load CLI runtime pending request `{}`: {error:#}",
-                            params.request_id
-                        ),
+                return Err(cli_runtime_public_error(
+                    Some(request_id),
+                    INVALID_REQUEST_CODE,
+                    format!(
+                        "failed to load CLI runtime pending request `{}`: {error:#}",
+                        params.request_id
                     ),
-                )
-                .await;
-                return;
+                ));
             }
         };
 
@@ -2346,94 +2379,72 @@ impl MessageProcessor {
         if pending.runtime_id == NATIVE_HUMAN_INTERACTION_RUNTIME_ID
             && pending.request_kind == NATIVE_HUMAN_INTERACTION_REQUEST_KIND
         {
-            self.send_error(
-                connection_id,
-                cli_runtime_public_error(
-                    Some(request_id),
-                    INVALID_PARAMS_CODE,
-                    format!(
-                        "native permission request `{}` must be answered with `{}`",
-                        pending.request_id,
-                        methods::TURN_PERMISSION_REQUEST_RESPOND
-                    ),
+            return Err(cli_runtime_public_error(
+                Some(request_id),
+                INVALID_PARAMS_CODE,
+                format!(
+                    "native permission request `{}` must be answered with `{}`",
+                    pending.request_id,
+                    methods::TURN_PERMISSION_REQUEST_RESPOND
                 ),
-            )
-            .await;
-            return;
+            ));
         }
 
         if pending.workspace_id != workspace_id {
-            self.send_error(
-                connection_id,
-                cli_runtime_public_error(
-                    Some(request_id),
-                    INVALID_PARAMS_CODE,
-                    format!(
-                        "CLI runtime request `{}` belongs to workspace `{}`",
-                        pending.request_id, pending.workspace_id
-                    ),
+            return Err(cli_runtime_public_error(
+                Some(request_id),
+                INVALID_PARAMS_CODE,
+                format!(
+                    "CLI runtime request `{}` belongs to workspace `{}`",
+                    pending.request_id, pending.workspace_id
                 ),
-            )
-            .await;
-            return;
+            ));
         }
         if pending.runtime_id != params.runtime_id {
-            self.send_error(
-                connection_id,
-                cli_runtime_public_error(
-                    Some(request_id),
-                    INVALID_PARAMS_CODE,
-                    format!(
-                        "CLI runtime request `{}` belongs to runtime `{}`",
-                        pending.request_id, pending.runtime_id
-                    ),
+            return Err(cli_runtime_public_error(
+                Some(request_id),
+                INVALID_PARAMS_CODE,
+                format!(
+                    "CLI runtime request `{}` belongs to runtime `{}`",
+                    pending.request_id, pending.runtime_id
                 ),
-            )
-            .await;
-            return;
+            ));
         }
         let retrying_delivery =
             pending.status == StoredCliRuntimePendingRequestStatus::DeliveryFailed;
         if pending.status != StoredCliRuntimePendingRequestStatus::Pending && !retrying_delivery {
-            self.send_error(
-                connection_id,
-                cli_runtime_public_error(
-                    Some(request_id),
-                    INVALID_PARAMS_CODE,
-                    format!(
-                        "CLI runtime request `{}` is already `{}`",
-                        pending.request_id,
-                        pending.status.as_str()
-                    ),
+            return Err(cli_runtime_public_error(
+                Some(request_id),
+                INVALID_PARAMS_CODE,
+                format!(
+                    "CLI runtime request `{}` is already `{}`",
+                    pending.request_id,
+                    pending.status.as_str()
                 ),
-            )
-            .await;
-            return;
+            ));
         }
 
-        if authorization.workspace_id() != pending.workspace_id
-            || authorization.thread_id() != pending.thread_id
+        if authorization.workspace_id != pending.workspace_id
+            || authorization.thread_id != pending.thread_id
             || pending
                 .turn_id
                 .as_deref()
-                .is_none_or(|turn_id| authorization.turn_id() != turn_id)
+                .is_none_or(|turn_id| authorization.turn_id != turn_id)
         {
-            self.send_error(
-                connection_id,
-                AuthorizationExternalError::NotFound.response(request_id),
-            )
-            .await;
-            return;
+            return Err(AuthorizationExternalError::NotFound.response(request_id));
         }
 
         if pending.runtime_id == pioneer_protocol::constants::runtime_ids::WORKFLOW {
+            if authorization.connection_id.is_none() {
+                return Err(AuthorizationExternalError::NotFound.response(request_id));
+            }
             let result = match &*resolution {
                 CLIRuntimeRequestResolution::Answered {
                     response: Some(data),
                 } => {
                     self.answer_workflow_question(
                         &pending,
-                        request_context.principal().principal_id.as_str(),
+                        authorization.principal_id.as_str(),
                         data,
                     )
                     .await
@@ -2441,109 +2452,55 @@ impl MessageProcessor {
                 _ => Err(anyhow::anyhow!("invalid_resume_data")),
             };
             if let Err(error) = result {
-                self.send_error(
-                    connection_id,
-                    cli_runtime_public_error(
-                        Some(request_id),
-                        INVALID_PARAMS_CODE,
-                        pioneer_workflows::public_failure(&error.to_string()),
-                    ),
-                )
-                .await;
-                return;
+                return Err(cli_runtime_public_error(
+                    Some(request_id),
+                    INVALID_PARAMS_CODE,
+                    pioneer_workflows::public_failure(&error.to_string()),
+                ));
             }
             // The worker alone publishes the next set or a terminal notification.
             // This acknowledgement must not echo the answer or remove siblings.
-            self.send_cli_runtime_response(
-                connection_id,
-                request_id,
-                methods::CLI_RUNTIME_REQUEST_RESPOND,
-                &CLIRuntimeRequestRespondResponse {
-                    workspace_id: pending.workspace_id,
-                    runtime_id: pending.runtime_id,
-                    request_id: pending.request_id,
-                    thread_id: Some(pending.thread_id),
-                    turn_id: pending.turn_id,
-                    item_id: pending.native_item_id,
-                    status: protocol_status_from_stored_status(pending.status),
-                    resolution: CLIRuntimeRequestResolution::Answered { response: None },
-                },
-            )
-            .await;
-            return;
+            return Ok(CLIRuntimeRequestRespondResponse {
+                workspace_id: pending.workspace_id,
+                runtime_id: pending.runtime_id,
+                request_id: pending.request_id,
+                thread_id: Some(pending.thread_id),
+                turn_id: pending.turn_id,
+                item_id: pending.native_item_id,
+                status: protocol_status_from_stored_status(pending.status),
+                resolution: CLIRuntimeRequestResolution::Answered { response: None },
+            });
         }
 
-        let (interaction_budget, current_permission_profile) =
-            if let Some(turn_id) = pending.turn_id.as_deref() {
-                let Some(binding) = pending.authorization_binding.as_ref() else {
-                    self.send_error(
-                        connection_id,
-                        AuthorizationExternalError::NotFound.response(request_id),
-                    )
-                    .await;
-                    return;
-                };
-                let (authorization_context, revalidated_authorization) = match self
-                    .revalidate_execution_authorization_projection_for_turn(
-                        pending.workspace_id.as_str(),
-                        pending.thread_id.as_str(),
-                        turn_id,
-                        crate::authorization::ResourceAction::AgentRequestRespond,
-                    )
-                    .await
+        let (interaction_budget, current_permission_profile) = if let Some(turn_id) =
+            pending.turn_id.as_deref()
+        {
+            let Some(binding) = pending.authorization_binding.as_ref() else {
+                return Err(AuthorizationExternalError::NotFound.response(request_id));
+            };
+            let (authorization_context, revalidated_authorization) = match self
+                .revalidate_execution_authorization_projection_for_turn(
+                    pending.workspace_id.as_str(),
+                    pending.thread_id.as_str(),
+                    turn_id,
+                    crate::authorization::ResourceAction::AgentRequestRespond,
+                )
+                .await
+            {
+                Ok((context, revalidated))
+                    if context.initiating_principal_id().as_str()
+                        == binding.initiating_principal_id
+                        && context.initiating_session_id().as_str()
+                            == binding.initiating_session_id
+                        && context
+                            .authorization_fingerprint()
+                            .is_ok_and(|fingerprint| {
+                                fingerprint == binding.authorization_context_fingerprint
+                            }) =>
                 {
-                    Ok((context, revalidated))
-                        if context.initiating_principal_id().as_str()
-                            == binding.initiating_principal_id
-                            && context.initiating_session_id().as_str()
-                                == binding.initiating_session_id
-                            && context
-                                .authorization_fingerprint()
-                                .is_ok_and(|fingerprint| {
-                                    fingerprint == binding.authorization_context_fingerprint
-                                }) =>
-                    {
-                        (context, revalidated)
-                    }
-                    Ok(_) | Err(_) => {
-                        if let Err(error) = self
-                            .expire_cli_runtime_pending_request_as_stale(&pending)
-                            .await
-                        {
-                            warn!(
-                                request_id = pending.request_id.as_str(),
-                                error = %format!("{error:#}"),
-                                "failed to expire CLI request after authorization loss"
-                            );
-                        }
-                        self.send_error(
-                            connection_id,
-                            AuthorizationExternalError::NotFound.response(request_id),
-                        )
-                        .await;
-                        return;
-                    }
-                };
-                let runtime_kind =
-                    cli_runtime_kind_config_from_stored_kind(pending.runtime_kind.as_str())
-                        .map(cli_runtime_kind_from_config);
-                let runtime_is_current = runtime_kind.is_some_and(|runtime_kind| {
-                    authorization_context
-                        .verify_cli_runtime_projection(
-                            pending.workspace_id.as_str(),
-                            pending.runtime_id.as_str(),
-                            runtime_kind,
-                        )
-                        .is_ok()
-                        && self.load_cli_runtime_instances().is_ok_and(|instances| {
-                            instances.into_iter().any(|instance| {
-                                instance.id == pending.runtime_id
-                                    && instance.enabled
-                                    && cli_runtime_kind_from_config(instance.kind) == runtime_kind
-                            })
-                        })
-                });
-                if !runtime_is_current {
+                    (context, revalidated)
+                }
+                Ok(_) | Err(_) => {
                     if let Err(error) = self
                         .expire_cli_runtime_pending_request_as_stale(&pending)
                         .await
@@ -2551,48 +2508,70 @@ impl MessageProcessor {
                         warn!(
                             request_id = pending.request_id.as_str(),
                             error = %format!("{error:#}"),
-                            "failed to expire CLI request after runtime projection changed"
+                            "failed to expire CLI request after authorization loss"
                         );
                     }
-                    self.send_error(
-                        connection_id,
-                        AuthorizationExternalError::NotFound.response(request_id),
-                    )
-                    .await;
-                    return;
+
+                    return Err(AuthorizationExternalError::NotFound.response(request_id));
                 }
-                (
-                    authorization_context.human_interaction_budget(),
-                    Some(
-                        revalidated_authorization
-                            .effective_permission_profile()
-                            .clone(),
-                    ),
-                )
-            } else {
-                let policy = crate::authorization::AuthorizationService::new();
-                if !policy.cli_management_details_allowed(
-                    request_context.principal().kind,
-                    request_context.principal().role_key.as_ref(),
-                    pending.runtime_id.as_str(),
-                ) {
-                    self.send_error(
-                        connection_id,
-                        AuthorizationExternalError::NotFound.response(request_id),
-                    )
-                    .await;
-                    return;
-                }
-                (
-                    policy
-                        .human_interaction_budget(
-                            request_context.principal().kind,
-                            request_context.principal().role_key.as_ref(),
-                        )
-                        .expect("authorized CLI management role has an interaction budget"),
-                    None,
-                )
             };
+            let runtime_kind =
+                cli_runtime_kind_config_from_stored_kind(pending.runtime_kind.as_str())
+                    .map(cli_runtime_kind_from_config);
+            let runtime_is_current = runtime_kind.is_some_and(|runtime_kind| {
+                authorization_context
+                    .verify_cli_runtime_projection(
+                        pending.workspace_id.as_str(),
+                        pending.runtime_id.as_str(),
+                        runtime_kind,
+                    )
+                    .is_ok()
+                    && self.load_cli_runtime_instances().is_ok_and(|instances| {
+                        instances.into_iter().any(|instance| {
+                            instance.id == pending.runtime_id
+                                && instance.enabled
+                                && cli_runtime_kind_from_config(instance.kind) == runtime_kind
+                        })
+                    })
+            });
+            if !runtime_is_current {
+                if let Err(error) = self
+                    .expire_cli_runtime_pending_request_as_stale(&pending)
+                    .await
+                {
+                    warn!(
+                        request_id = pending.request_id.as_str(),
+                        error = %format!("{error:#}"),
+                        "failed to expire CLI request after runtime projection changed"
+                    );
+                }
+
+                return Err(AuthorizationExternalError::NotFound.response(request_id));
+            }
+            (
+                authorization_context.human_interaction_budget(),
+                Some(
+                    revalidated_authorization
+                        .effective_permission_profile()
+                        .clone(),
+                ),
+            )
+        } else {
+            let policy = crate::authorization::AuthorizationService::new();
+            if !policy.cli_management_details_allowed(
+                authorization.kind,
+                authorization.role_key.as_ref(),
+                pending.runtime_id.as_str(),
+            ) {
+                return Err(AuthorizationExternalError::NotFound.response(request_id));
+            }
+            (
+                policy
+                    .human_interaction_budget(authorization.kind, authorization.role_key.as_ref())
+                    .expect("authorized CLI management role has an interaction budget"),
+                None,
+            )
+        };
 
         if let Err(error) = self
             .validate_cli_runtime_pending_request_active_turn(&pending)
@@ -2631,19 +2610,15 @@ impl MessageProcessor {
                     "failed to expire stale CLI runtime pending request"
                 );
             }
-            self.send_error(
-                connection_id,
-                cli_runtime_public_error(
-                    Some(request_id),
-                    INVALID_PARAMS_CODE,
-                    format!(
-                        "stale CLI runtime request `{}` cannot be answered: {error:#}",
-                        pending.request_id
-                    ),
+
+            return Err(cli_runtime_public_error(
+                Some(request_id),
+                INVALID_PARAMS_CODE,
+                format!(
+                    "stale CLI runtime request `{}` cannot be answered: {error:#}",
+                    pending.request_id
                 ),
-            )
-            .await;
-            return;
+            ));
         }
 
         if cli_runtime_pending_request_is_human_wait(pending.request_kind.as_str()) {
@@ -2655,68 +2630,49 @@ impl MessageProcessor {
                     .expire_cli_runtime_pending_request_as_stale(&pending)
                     .await
                 {
-                    self.send_error(
-                        connection_id,
-                        cli_runtime_public_error(
-                            Some(request_id),
-                            INVALID_REQUEST_CODE,
-                            format!(
-                                "failed to expire CLI runtime request `{}` after the human response deadline: {error:#}",
-                                pending.request_id
-                            ),
-                        ),
-                    )
-                    .await;
-                    return;
-                }
-                self.send_error(
-                    connection_id,
-                    cli_runtime_public_error(
+                    return Err(cli_runtime_public_error(
                         Some(request_id),
-                        INVALID_PARAMS_CODE,
+                        INVALID_REQUEST_CODE,
                         format!(
-                            "CLI runtime request `{}` expired before this response arrived",
+                            "failed to expire CLI runtime request `{}` after the human response deadline: {error:#}",
                             pending.request_id
                         ),
+                    ));
+                }
+
+                return Err(cli_runtime_public_error(
+                    Some(request_id),
+                    INVALID_PARAMS_CODE,
+                    format!(
+                        "CLI runtime request `{}` expired before this response arrived",
+                        pending.request_id
                     ),
-                )
-                .await;
-                return;
+                ));
             }
         }
 
         if let Err(error) = validate_cli_runtime_native_request_resolution(&pending, &resolution) {
-            self.send_error(
-                connection_id,
-                cli_runtime_public_error(
-                    Some(request_id),
-                    INVALID_PARAMS_CODE,
-                    format!(
-                        "invalid CLI runtime request `{}` resolution: {error:#}",
-                        pending.request_id
-                    ),
+            return Err(cli_runtime_public_error(
+                Some(request_id),
+                INVALID_PARAMS_CODE,
+                format!(
+                    "invalid CLI runtime request `{}` resolution: {error:#}",
+                    pending.request_id
                 ),
-            )
-            .await;
-            return;
+            ));
         }
         if let Err(error) = self
             .revalidate_codex_session_approval_authority(&pending, &resolution)
             .await
         {
-            self.send_error(
-                connection_id,
-                cli_runtime_public_error(
-                    Some(request_id),
-                    INVALID_PARAMS_CODE,
-                    format!(
-                        "CLI runtime request `{}` cannot install a provider session approval: {error:#}",
-                        pending.request_id
-                    ),
+            return Err(cli_runtime_public_error(
+                Some(request_id),
+                INVALID_PARAMS_CODE,
+                format!(
+                    "CLI runtime request `{}` cannot install a provider session approval: {error:#}",
+                    pending.request_id
                 ),
-            )
-            .await;
-            return;
+            ));
         }
         let permission_ceiling = match current_permission_profile.as_ref() {
             Some(permission_profile) => {
@@ -2736,19 +2692,14 @@ impl MessageProcessor {
             None => Ok(()),
         };
         if let Err(error) = permission_ceiling {
-            self.send_error(
-                connection_id,
-                cli_runtime_public_error(
-                    Some(request_id),
-                    INVALID_PARAMS_CODE,
-                    format!(
-                        "CLI runtime request `{}` resolution exceeds the current execution permission ceiling: {error:#}",
-                        pending.request_id
-                    ),
+            return Err(cli_runtime_public_error(
+                Some(request_id),
+                INVALID_PARAMS_CODE,
+                format!(
+                    "CLI runtime request `{}` resolution exceeds the current execution permission ceiling: {error:#}",
+                    pending.request_id
                 ),
-            )
-            .await;
-            return;
+            ));
         }
 
         let interaction = cli_runtime_pending_request_from_record(&pending);
@@ -2758,19 +2709,14 @@ impl MessageProcessor {
             match interaction_service.validate_client_resolution(&interaction, &resolution) {
                 Ok(validated) => validated,
                 Err(error) => {
-                    self.send_error(
-                        connection_id,
-                        cli_runtime_public_error(
-                            Some(request_id),
-                            INVALID_PARAMS_CODE,
-                            format!(
-                                "invalid CLI runtime request `{}` canonical response: {error:#}",
-                                pending.request_id
-                            ),
+                    return Err(cli_runtime_public_error(
+                        Some(request_id),
+                        INVALID_PARAMS_CODE,
+                        format!(
+                            "invalid CLI runtime request `{}` canonical response: {error:#}",
+                            pending.request_id
                         ),
-                    )
-                    .await;
-                    return;
+                    ));
                 }
             };
 
@@ -2794,19 +2740,15 @@ impl MessageProcessor {
                         "failed to expire CLI runtime pending request after missing runtime session"
                     );
                 }
-                self.send_error(
-                    connection_id,
-                    cli_runtime_public_error(
-                        Some(request_id),
-                        INVALID_REQUEST_CODE,
-                        format!(
-                            "CLI runtime request `{}` cannot be answered: {error:#}",
-                            pending.request_id
-                        ),
+
+                return Err(cli_runtime_public_error(
+                    Some(request_id),
+                    INVALID_REQUEST_CODE,
+                    format!(
+                        "CLI runtime request `{}` cannot be answered: {error:#}",
+                        pending.request_id
                     ),
-                )
-                .await;
-                return;
+                ));
             }
         };
 
@@ -2827,17 +2769,12 @@ impl MessageProcessor {
             {
                 Ok(guards) => guards,
                 Err(error) => {
-                    self.send_error(
-                        connection_id,
-                        cli_runtime_public_error(
-                            Some(request_id),
-                            INVALID_REQUEST_CODE,
-                            format!("CLI plugin interaction authority changed: {error:#}"),
-                        ),
-                    )
-                    .await;
                     interaction_service.zeroize_resolution(&mut resolution);
-                    return;
+                    return Err(cli_runtime_public_error(
+                        Some(request_id),
+                        INVALID_REQUEST_CODE,
+                        format!("CLI plugin interaction authority changed: {error:#}"),
+                    ));
                 }
             }
         } else {
@@ -2849,16 +2786,11 @@ impl MessageProcessor {
         let response_json = match pioneer_crud::serialize_cli_runtime_json(&durable_resolution) {
             Ok(payload) => Some(payload),
             Err(error) => {
-                self.send_error(
-                    connection_id,
-                    cli_runtime_public_error(
-                        Some(request_id),
-                        INVALID_REQUEST_CODE,
-                        format!("failed to encode CLI runtime request resolution: {error:#}"),
-                    ),
-                )
-                .await;
-                return;
+                return Err(cli_runtime_public_error(
+                    Some(request_id),
+                    INVALID_REQUEST_CODE,
+                    format!("failed to encode CLI runtime request resolution: {error:#}"),
+                ));
             }
         };
         let now = cli_runtime_request_timestamp();
@@ -2866,46 +2798,32 @@ impl MessageProcessor {
             Ok(revision) => match i64::try_from(revision) {
                 Ok(revision) => revision,
                 Err(_) => {
-                    self.send_error(
-                        connection_id,
-                        cli_runtime_public_error(
-                            Some(request_id),
-                            INVALID_REQUEST_CODE,
-                            "authorization revision exceeds the durable interaction range",
-                        ),
-                    )
-                    .await;
                     interaction_service.zeroize_resolution(&mut resolution);
-                    return;
+                    return Err(cli_runtime_public_error(
+                        Some(request_id),
+                        INVALID_REQUEST_CODE,
+                        "authorization revision exceeds the durable interaction range",
+                    ));
                 }
             },
             Err(error) => {
-                self.send_error(
-                    connection_id,
-                    cli_runtime_public_error(
-                        Some(request_id),
-                        INVALID_REQUEST_CODE,
-                        format!("failed to resolve interaction policy generation: {error:#}"),
-                    ),
-                )
-                .await;
                 interaction_service.zeroize_resolution(&mut resolution);
-                return;
+                return Err(cli_runtime_public_error(
+                    Some(request_id),
+                    INVALID_REQUEST_CODE,
+                    format!("failed to resolve interaction policy generation: {error:#}"),
+                ));
             }
         };
         let accepted = if retrying_delivery {
             if contains_secret || pending.response_json != response_json {
                 interaction_service.zeroize_resolution(&mut resolution);
-                self.send_error(
-                    connection_id,
-                    cli_runtime_public_error(
-                        Some(request_id),
-                        INVALID_PARAMS_CODE,
-                        "delivery retry must repeat the exact accepted non-secret response",
-                    ),
-                )
-                .await;
-                return;
+
+                return Err(cli_runtime_public_error(
+                    Some(request_id),
+                    INVALID_PARAMS_CODE,
+                    "delivery retry must repeat the exact accepted non-secret response",
+                ));
             }
             pending.clone()
         } else {
@@ -2915,11 +2833,8 @@ impl MessageProcessor {
                     pioneer_crud::AcceptCliRuntimePendingRequestResponse {
                         request_id: pending.request_id.clone(),
                         response_json,
-                        responding_principal_id: request_context
-                            .principal()
-                            .principal_id
-                            .to_string(),
-                        responding_session_id: request_context.principal().session_id.to_string(),
+                        responding_principal_id: authorization.principal_id.to_string(),
+                        responding_session_id: authorization.session_id.to_string(),
                         response_authorization_revision: response_revision,
                         response_contains_secret: contains_secret,
                         updated_at: now,
@@ -2930,29 +2845,27 @@ impl MessageProcessor {
                 Ok(Some(accepted)) => accepted,
                 Ok(None) => {
                     interaction_service.zeroize_resolution(&mut resolution);
-                    self.send_stale_cli_runtime_request_error(
-                        connection_id,
-                        request_id,
-                        pending.request_id.as_str(),
-                    )
-                    .await;
-                    return;
+
+                    return Err(cli_runtime_public_error(
+                        Some(request_id),
+                        INVALID_PARAMS_CODE,
+                        format!(
+                            "unknown or stale CLI runtime request {:?}",
+                            pending.request_id.as_str()
+                        ),
+                    ));
                 }
                 Err(error) => {
                     interaction_service.zeroize_resolution(&mut resolution);
-                    self.send_error(
-                        connection_id,
-                        cli_runtime_public_error(
-                            Some(request_id),
-                            INVALID_REQUEST_CODE,
-                            format!(
-                                "failed to accept CLI runtime request `{}`: {error:#}",
-                                pending.request_id
-                            ),
+
+                    return Err(cli_runtime_public_error(
+                        Some(request_id),
+                        INVALID_REQUEST_CODE,
+                        format!(
+                            "failed to accept CLI runtime request `{}`: {error:#}",
+                            pending.request_id
                         ),
-                    )
-                    .await;
-                    return;
+                    ));
                 }
             }
         };
@@ -2978,29 +2891,27 @@ impl MessageProcessor {
             Ok(Some(delivering)) => delivering,
             Ok(None) => {
                 interaction_service.zeroize_resolution(&mut resolution);
-                self.send_stale_cli_runtime_request_error(
-                    connection_id,
-                    request_id,
-                    accepted.request_id.as_str(),
-                )
-                .await;
-                return;
+
+                return Err(cli_runtime_public_error(
+                    Some(request_id),
+                    INVALID_PARAMS_CODE,
+                    format!(
+                        "unknown or stale CLI runtime request {:?}",
+                        accepted.request_id.as_str()
+                    ),
+                ));
             }
             Err(error) => {
                 interaction_service.zeroize_resolution(&mut resolution);
-                self.send_error(
-                    connection_id,
-                    cli_runtime_public_error(
-                        Some(request_id),
-                        INVALID_REQUEST_CODE,
-                        format!(
-                            "failed to begin native delivery for CLI runtime request `{}`: {error:#}",
-                            accepted.request_id
-                        ),
+
+                return Err(cli_runtime_public_error(
+                    Some(request_id),
+                    INVALID_REQUEST_CODE,
+                    format!(
+                        "failed to begin native delivery for CLI runtime request `{}`: {error:#}",
+                        accepted.request_id
                     ),
-                )
-                .await;
-                return;
+                ));
             }
         };
 
@@ -3031,19 +2942,15 @@ impl MessageProcessor {
                 )
                 .await;
             interaction_service.zeroize_resolution(&mut resolution);
-            self.send_error(
-                connection_id,
-                cli_runtime_public_error(
-                    Some(request_id),
-                    INVALID_REQUEST_CODE,
-                    format!(
-                        "failed to respond to native CLI runtime request `{}`: {error:#}",
-                        delivering.request_id
-                    ),
+
+            return Err(cli_runtime_public_error(
+                Some(request_id),
+                INVALID_REQUEST_CODE,
+                format!(
+                    "failed to respond to native CLI runtime request `{}`: {error:#}",
+                    delivering.request_id
                 ),
-            )
-            .await;
-            return;
+            ));
         }
 
         interaction_service.zeroize_resolution(&mut resolution);
@@ -3064,28 +2971,24 @@ impl MessageProcessor {
         {
             Ok(Some(resolved)) => resolved,
             Ok(None) => {
-                self.send_stale_cli_runtime_request_error(
-                    connection_id,
-                    request_id,
-                    delivering.request_id.as_str(),
-                )
-                .await;
-                return;
+                return Err(cli_runtime_public_error(
+                    Some(request_id),
+                    INVALID_PARAMS_CODE,
+                    format!(
+                        "unknown or stale CLI runtime request {:?}",
+                        delivering.request_id.as_str()
+                    ),
+                ));
             }
             Err(error) => {
-                self.send_error(
-                    connection_id,
-                    cli_runtime_public_error(
-                        Some(request_id),
-                        INVALID_REQUEST_CODE,
-                        format!(
-                            "native response was delivered but request `{}` could not be acknowledged durably: {error:#}",
-                            delivering.request_id
-                        ),
+                return Err(cli_runtime_public_error(
+                    Some(request_id),
+                    INVALID_REQUEST_CODE,
+                    format!(
+                        "native response was delivered but request `{}` could not be acknowledged durably: {error:#}",
+                        delivering.request_id
                     ),
-                )
-                .await;
-                return;
+                ));
             }
         };
 
@@ -3113,22 +3016,16 @@ impl MessageProcessor {
         self.emit_cli_runtime_request_resolved(resolved.clone(), durable_resolution.clone())
             .await;
 
-        self.send_cli_runtime_response(
-            connection_id,
-            request_id,
-            methods::CLI_RUNTIME_REQUEST_RESPOND,
-            &CLIRuntimeRequestRespondResponse {
-                workspace_id: resolved.workspace_id.clone(),
-                runtime_id: resolved.runtime_id.clone(),
-                request_id: resolved.request_id.clone(),
-                thread_id: Some(resolved.thread_id.clone()),
-                turn_id: resolved.turn_id.clone(),
-                item_id: resolved.native_item_id.clone(),
-                status: protocol_status_from_stored_status(resolved.status),
-                resolution: durable_resolution,
-            },
-        )
-        .await;
+        return Ok(CLIRuntimeRequestRespondResponse {
+            workspace_id: resolved.workspace_id.clone(),
+            runtime_id: resolved.runtime_id.clone(),
+            request_id: resolved.request_id.clone(),
+            thread_id: Some(resolved.thread_id.clone()),
+            turn_id: resolved.turn_id.clone(),
+            item_id: resolved.native_item_id.clone(),
+            status: protocol_status_from_stored_status(resolved.status),
+            resolution: durable_resolution,
+        });
     }
 
     #[allow(dead_code)]
@@ -12526,6 +12423,13 @@ impl MessageProcessor {
         method: &str,
         notification: &T,
     ) {
+        if let Some(turn) = request.turn_id.as_deref()
+            && self
+                .forward_linked_interaction(&request.thread_id, turn, method, notification)
+                .await
+        {
+            return;
+        }
         if request.authorization_binding.is_some() {
             let mut notification_thread_ids = Vec::with_capacity(visible_thread_ids.len() + 1);
             notification_thread_ids.push(request.thread_id.as_str());
@@ -13071,23 +12975,6 @@ impl MessageProcessor {
                 Some(request_id),
                 INVALID_PARAMS_CODE,
                 format!("unknown CLI runtime `{runtime_id}`"),
-            ),
-        )
-        .await;
-    }
-
-    async fn send_stale_cli_runtime_request_error(
-        &self,
-        connection_id: ConnectionId,
-        request_id: RequestId,
-        pending_request_id: &str,
-    ) {
-        self.send_error(
-            connection_id,
-            cli_runtime_public_error(
-                Some(request_id),
-                INVALID_PARAMS_CODE,
-                format!("unknown or stale CLI runtime request `{pending_request_id}`"),
             ),
         )
         .await;
@@ -14368,7 +14255,7 @@ fn cli_runtime_user_input_pending_request(
 }
 
 #[allow(dead_code)]
-fn cli_runtime_pending_request_from_record(
+pub(super) fn cli_runtime_pending_request_from_record(
     record: &CliRuntimePendingRequestRecord,
 ) -> CLIRuntimePendingRequest {
     let parsed_payload = serde_json::from_str::<JsonValue>(record.payload_json.as_str())

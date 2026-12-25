@@ -76,7 +76,7 @@ async fn parent_ticket<C: ConnectionTrait>(db: &C, id: &str, retry_settled: bool
     // rejects a changed visible header, unwinding the owning transaction.
     let run_status = task_run::Entity::find_by_id(id.to_owned())
         .select_only()
-        .column(task_run::Column::Status)
+        .columns([task_run::Column::Status, task_run::Column::TaskId])
         .column_as(
             pending_revision_retry_predicate(
                 Expr::col(task_run::Column::Status).into(),
@@ -85,7 +85,7 @@ async fn parent_ticket<C: ConnectionTrait>(db: &C, id: &str, retry_settled: bool
             "pending_revision_retry",
         )
         .lock_exclusive()
-        .into_tuple::<(String, bool)>()
+        .into_tuple::<(String, String, bool)>()
         .one(db)
         .await?;
     let parent = turn::Entity::find_by_id(id.to_owned())
@@ -95,7 +95,7 @@ async fn parent_ticket<C: ConnectionTrait>(db: &C, id: &str, retry_settled: bool
         .into_tuple::<(String, String)>()
         .one(db)
         .await?;
-    let terminal_status = run_status.as_ref().and_then(|(status, pending)| {
+    let terminal_status = run_status.as_ref().and_then(|(status, _, pending)| {
         if *pending {
             None
         } else {
@@ -108,7 +108,20 @@ async fn parent_ticket<C: ConnectionTrait>(db: &C, id: &str, retry_settled: bool
                 && terminal_status.is_some_and(|status| parent_status != turn_status_to_db(status))
         }
         // An absent counterpart can be invisible in a repeatable-read snapshot.
-        (true, None) => terminal_status.is_some(),
+        (true, None) => match &run_status {
+            // A linked Task owns an execution Turn only. There is no
+            // presentation Turn on this side to reconcile on completion.
+            Some((_, task_id, _)) if terminal_status.is_some() => {
+                pioneer_entity::linked_task_origin::Entity::find_by_id(task_id.clone())
+                    .select_only()
+                    .column(pioneer_entity::linked_task_origin::Column::Id)
+                    .into_tuple::<String>()
+                    .one(db)
+                    .await?
+                    .is_none()
+            }
+            _ => false,
+        },
         (false, Some((_, kind))) => kind == "task_run",
         (false, None) => false,
     };

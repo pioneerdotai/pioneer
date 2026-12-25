@@ -11278,6 +11278,7 @@ async fn service_items_cannot_gain_markdown_from_stream_or_payload() {
     }
     items.push(TurnItem::Task {
         item: TaskTurnItem {
+            linked: None,
             id: "denied_task".into(),
             task_id: "task_denied".into(),
             created_by_turn_id: None,
@@ -48112,6 +48113,7 @@ async fn thread_episodic_store_ingestor_indexes_visible_task_summaries_only() {
             turn_id,
             TurnItem::Task {
                 item: TaskTurnItem {
+                    linked: None,
                     id: "task_summary_item".to_owned(),
                     task_id: "task_1".to_owned(),
                     created_by_turn_id: None,
@@ -71297,6 +71299,7 @@ async fn historical_task_snapshot_does_not_refresh_terminal_work_summary() {
     let base = super::now_timestamp_secs();
     let task_item = |updated_at| TurnItem::Task {
         item: TaskTurnItem {
+            linked: None,
             id: "historical_task_anchor".to_owned(),
             task_id: "historical_task".to_owned(),
             created_by_turn_id: Some(harness.turn_id.clone()),
@@ -71509,6 +71512,7 @@ async fn detached_task_wrapper_diagnostics_do_not_persist_parent_work_group() {
                     turn_id: turn_id.to_owned(),
                     item: TurnItem::Task {
                         item: TaskTurnItem {
+                            linked: None,
                             id: "detached_task_anchor".to_owned(),
                             task_id: "detached_task".to_owned(),
                             created_by_turn_id: None,

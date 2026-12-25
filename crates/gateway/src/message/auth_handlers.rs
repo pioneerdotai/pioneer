@@ -56,6 +56,23 @@ impl MessageProcessor {
             .await;
             return;
         }
+        let mut params = params;
+        let linked = if let Some(thread) = params.thread_id.clone()
+            && let Some((id, _)) = super::linked_tasks::route(&thread)
+        {
+            let Ok((root, online)) = self
+                .linked_capability_scope(context, id, params.workspace_id.as_deref())
+                .await
+            else {
+                self.send_auth_error(context, request_id, "authorization_unavailable")
+                    .await;
+                return;
+            };
+            params.thread_id = Some(root);
+            Some((thread, online))
+        } else {
+            None
+        };
         let service = AuthorizationCapabilitySnapshotService::new(AuthorizationResolver::new(
             self.crud_store.as_ref().clone(),
         ));
@@ -94,7 +111,25 @@ impl MessageProcessor {
                 "authorization changed while capability snapshot was being built"
             ))
         }) {
-            Ok(response) => self.send_auth_result(context, request_id, &response).await,
+            Ok(mut response) => {
+                if let Some((thread, online)) = linked
+                    && let Some(scope) = response.thread.as_mut()
+                {
+                    scope.thread_id = thread;
+                    let c = &scope.capabilities;
+                    scope.capabilities = pioneer_protocol::AuthorizationThreadCapabilities {
+                        can_read: c.can_read,
+                        can_observe_agent_execution: c.can_observe_agent_execution,
+                        can_cancel_agent_execution: online
+                            && c.can_cancel_agent_execution
+                            && c.can_cancel_tasks,
+                        can_observe_agent_requests: c.can_observe_agent_requests,
+                        can_respond_to_agent_requests: online && c.can_respond_to_agent_requests,
+                        ..Default::default()
+                    };
+                }
+                self.send_auth_result(context, request_id, &response).await
+            }
             Err(error) => {
                 tracing::warn!(error = %format!("{error:#}"), "capability snapshot failed");
                 self.send_auth_error(context, request_id, "authorization_unavailable")

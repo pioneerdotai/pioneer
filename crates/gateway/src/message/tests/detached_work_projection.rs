@@ -139,6 +139,7 @@ async fn detached_parent_notifications_and_late_items_reads_preserve_authoritati
         },
         TurnItem::Task {
             item: TaskTurnItem {
+                linked: None,
                 id: "detached-task-anchor".into(),
                 task_id: "detached-task".into(),
                 created_by_turn_id: Some(harness.turn_id.clone()),

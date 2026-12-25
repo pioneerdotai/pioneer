@@ -3326,3 +3326,175 @@ mod timeline_handler_unit_tests {
         ));
     }
 }
+
+impl MessageProcessor {
+    pub(super) async fn linked_run_operation(
+        &self,
+        o: &pioneer_crud::LinkedTaskOrigin,
+        op: pioneer_protocol::linked_tasks::TaskOperation,
+    ) -> Result<pioneer_protocol::linked_tasks::TaskReply> {
+        use pioneer_protocol::linked_tasks::{TaskOperation as Op, TaskReply as Reply};
+        let (run, turn) = match &op {
+            Op::Timeline { run_id, .. }
+            | Op::Observe { run_id, .. }
+            | Op::Pending { run_id }
+            | Op::Permission { run_id, .. }
+            | Op::CliPermission { run_id, .. } => (run_id, None),
+            Op::ReadTurn { run_id, turn_id } | Op::StopTurn { run_id, turn_id } => {
+                (run_id, Some(turn_id))
+            }
+            Op::Work { run_id, page } => (run_id, Some(&page.turn_id)),
+            Op::Items { run_id, page } => (run_id, Some(&page.turn_id)),
+            _ => bail!("invalid run operation"),
+        };
+        let binding = self
+            .crud_store
+            .get_task_run_primary_thread_binding(run)
+            .await?
+            .context("unknown run")?;
+        anyhow::ensure!(
+            binding.task_id == o.id && &binding.run_id == run,
+            "run outside delegation"
+        );
+        let thread_id = binding.thread_id;
+        let workspace_id = o.workspace_id.clone();
+        if let Some(id) = turn {
+            let link = self
+                .crud_store
+                .get_task_run_turn_by_turn(&thread_id, id)
+                .await?
+                .context("unknown turn")?;
+            anyhow::ensure!(
+                link.task_id == o.id && link.run_id == binding.run_id,
+                "turn outside delegation"
+            );
+        }
+        let projection_version = SEMANTIC_TIMELINE_PROJECTION_VERSION;
+        match op {
+            Op::Observe { run_id, subscribe } => {
+                let thread = self
+                    .crud_store
+                    .get_thread_model(&thread_id)
+                    .await?
+                    .context("missing task thread")?;
+                anyhow::ensure!(
+                    thread.workspace_id == workspace_id
+                        && thread.origin_kind == pioneer_protocol::ThreadOriginKind::TaskRun,
+                    "invalid execution thread"
+                );
+                self.watch_linked_run(o, run_id, thread_id, subscribe).await;
+                Ok(Reply::Open(Box::new(thread)))
+            }
+            Op::ReadTurn { ref turn_id, .. } | Op::StopTurn { ref turn_id, .. } => {
+                if matches!(op, Op::StopTurn { .. }) {
+                    self.stop_linked_run(o, &binding.run_id, &thread_id, turn_id)
+                        .await?;
+                }
+                let (_, turn) = self
+                    .crud_store
+                    .get_turn(&thread_id, &turn_id)
+                    .await?
+                    .context("missing execution turn")?;
+                let mut turn = turn;
+                turn.prompt_manifest = None;
+                Ok(Reply::Turn(Box::new(turn)))
+            }
+            Op::Timeline { page: input, .. } => {
+                let limit =
+                    validate_timeline_limit(input.limit, TimelineLimitPolicy::thread_timeline())
+                        .map_err(|_| anyhow!("invalid page size"))?;
+                let anchor =
+                    resolve_thread_timeline_anchor(&input.anchor, &thread_id, projection_version)
+                        .map_err(|_| anyhow!("invalid cursor"))?;
+                let scope = ThreadTimelineApprovalScope {
+                    can_observe_agent_requests: true,
+                };
+                let rows = self
+                    .load_thread_timeline_rows(&thread_id, Some(&scope), anchor, limit)
+                    .await?;
+                let page = self.thread_timeline_page_info(
+                    &rows.rows,
+                    rows.has_more_before,
+                    rows.has_more_after,
+                )?;
+                let blocks = self
+                    .thread_timeline_blocks_from_rows(rows.rows, Some(&scope))
+                    .await?;
+                Ok(Reply::Timeline(Box::new(ThreadTimelinePageResponse {
+                    workspace_id,
+                    thread_id,
+                    projection_version,
+                    blocks,
+                    page,
+                })))
+            }
+            Op::Work { page: input, .. } => {
+                let turn_id = input.turn_id;
+                let limit = validate_timeline_limit(input.limit, TimelineLimitPolicy::turn_work())
+                    .map_err(|_| anyhow!("invalid page size"))?;
+                let anchor = resolve_turn_work_anchor(
+                    &input.anchor,
+                    &thread_id,
+                    &turn_id,
+                    projection_version,
+                )
+                .map_err(|_| anyhow!("invalid cursor"))?;
+                let (revision, work, items, page) = match self
+                    .load_scoped_turn_work_projection(&workspace_id, &thread_id, &turn_id)
+                    .await?
+                {
+                    TurnWorkProjectionRead::Present(projection) => {
+                        let snapshot = self
+                            .load_consistent_turn_work_page_snapshot(projection, anchor, limit)
+                            .await?;
+                        let rows = snapshot.rows_page;
+                        let page = turn_work_page_info(
+                            &rows.rows,
+                            rows.has_more_before,
+                            rows.has_more_after,
+                        )?;
+                        let revision = turn_work_projection_revision(&snapshot.projection);
+                        let work = self
+                            .turn_work_block_from_projection(snapshot.projection)
+                            .await?;
+                        (revision, Some(work), snapshot.items, page)
+                    }
+                    TurnWorkProjectionRead::DetachedAbsent { revision } => {
+                        (revision, None, vec![], TimelinePageInfo::default())
+                    }
+                    TurnWorkProjectionRead::Absent => {
+                        ((0, 0), None, vec![], TimelinePageInfo::default())
+                    }
+                };
+                Ok(Reply::Work(Box::new(TurnWorkPageResponse {
+                    workspace_id,
+                    thread_id,
+                    turn_id,
+                    projection_version,
+                    source_high_watermark: revision.0,
+                    projection_updated_at_unix_micros: revision.1,
+                    work,
+                    items,
+                    page,
+                })))
+            }
+            Op::Items { page, .. } => {
+                anyhow::ensure!(
+                    (1..=TURN_WORK_ITEMS_GET_MAX_IDS).contains(&page.work_item_ids.len())
+                        && page.work_item_ids.iter().all(|id| !id.trim().is_empty()),
+                    "invalid items"
+                );
+                Ok(Reply::Items(Box::new(
+                    self.load_turn_work_items_response(
+                        &workspace_id,
+                        &thread_id,
+                        &page.turn_id,
+                        page.work_item_ids,
+                    )
+                    .await?,
+                )))
+            }
+            _ => self.linked_interaction(o, &thread_id, op).await,
+        }
+    }
+}

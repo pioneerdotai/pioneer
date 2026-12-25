@@ -509,6 +509,9 @@ impl MessageProcessor {
                             )
                         });
                         let dispatch = async move {
+                            if self.dispatch_linked_view(&context, &request).await {
+                                return;
+                            }
                             let admission_span = pioneer_observability::turn_startup::current_stage(
                                 pioneer_observability::turn_startup::Stage::Admission,
                             );
@@ -8694,6 +8697,7 @@ impl MessageProcessor {
     }
 
     pub async fn connection_closed(&self, connection_id: ConnectionId) {
+        self.close_linked_views(connection_id).await;
         if let Some(views) = self.view_grant_service() {
             views.invalidate_app_connection(connection_id);
         }

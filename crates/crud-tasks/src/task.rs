@@ -40,8 +40,11 @@ pub fn prepare_task_error_json(error: Option<&TaskError>) -> Result<Option<Strin
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TaskRootAccessFilter {
-    pub allowed_root_thread_ids: Vec<String>,
+pub enum TaskRootAccessFilter {
+    Local,
+    Collaboration {
+        allowed_root_thread_ids: Vec<String>,
+    },
 }
 
 fn root_thread_condition(allowed_root_thread_ids: &[String]) -> Condition {
@@ -59,11 +62,31 @@ fn root_thread_condition(allowed_root_thread_ids: &[String]) -> Condition {
 }
 
 pub fn accessible_task_ids(filter: &TaskRootAccessFilter) -> SelectStatement {
+    let TaskRootAccessFilter::Collaboration {
+        allowed_root_thread_ids,
+    } = filter
+    else {
+        use pioneer_entity::linked_task_origin as incoming;
+        let delegated = Query::select()
+            .column(incoming::Column::Id)
+            .from(incoming::Entity)
+            .to_owned();
+        return Query::select()
+            .column(task::Column::Id)
+            .from(task::Entity)
+            .and_where(task::Column::Id.not_in_subquery(delegated.clone()))
+            .and_where(
+                task::Column::RootTaskId
+                    .is_null()
+                    .or(task::Column::RootTaskId.not_in_subquery(delegated)),
+            )
+            .to_owned();
+    };
     let accessible_root_ids = Query::select()
         .column(task::Column::Id)
         .from(task::Entity)
         .and_where(task::Column::RootTaskId.is_null())
-        .cond_where(root_thread_condition(&filter.allowed_root_thread_ids))
+        .cond_where(root_thread_condition(allowed_root_thread_ids))
         .to_owned();
 
     Query::select()
@@ -74,7 +97,7 @@ pub fn accessible_task_ids(filter: &TaskRootAccessFilter) -> SelectStatement {
                 .add(
                     Condition::all()
                         .add(task::Column::RootTaskId.is_null())
-                        .add(root_thread_condition(&filter.allowed_root_thread_ids)),
+                        .add(root_thread_condition(allowed_root_thread_ids)),
                 )
                 .add(task::Column::RootTaskId.in_subquery(accessible_root_ids)),
         )

@@ -276,7 +276,7 @@ impl MessageProcessor {
         self.session_manager
             .set_connection_workspace(connection_id, Some(workspace_id))
             .await;
-        self.finish_thread_start(connection_id, request_id, outcome, None)
+        self.finish_thread_start(request_context, request_id, outcome, None)
             .await;
     }
 
@@ -429,7 +429,7 @@ impl MessageProcessor {
         connection_workspace_stage.succeed();
 
         if self
-            .finish_thread_start(connection_id, request_id, outcome, Some(&trace))
+            .finish_thread_start(request_context, request_id, outcome, Some(&trace))
             .await
         {
             trace.finish_success();
@@ -452,7 +452,7 @@ impl MessageProcessor {
                         Some(access.workspace_id().to_owned()),
                     )
                     .await;
-                self.finish_thread_start(context.connection_id(), request_id, outcome, None)
+                self.finish_thread_start(context, request_id, outcome, None)
                     .await;
             }
             None => {
@@ -467,11 +467,13 @@ impl MessageProcessor {
 
     async fn finish_thread_start(
         &self,
-        connection_id: ConnectionId,
+        request_context: &RequestContext,
         request_id: RequestId,
         outcome: crate::thread::ThreadStartOutcome,
         trace: Option<&pioneer_observability::GatewayOperationTrace>,
     ) -> bool {
+        let connection_id = request_context.connection_id();
+        let replay_context = request_context.clone();
         let replay_workspace_id = outcome.response.thread.workspace_id.clone();
         let replay_thread_id = outcome.response.thread.id.clone();
 
@@ -646,6 +648,16 @@ impl MessageProcessor {
                                 &replay_thread_id,
                             )
                             .await;
+                        // A slow peer must not hold the local replay reservation.
+                        tokio::spawn(async move {
+                            let _ = processor
+                                .replay_linked_thread_requests(
+                                    &replay_context,
+                                    &replay_workspace_id,
+                                    &replay_thread_id,
+                                )
+                                .await;
+                        });
                         if let Some(observation) = &mut tail_observation {
                             observation.finish(OpeningResult::Returned);
                         }

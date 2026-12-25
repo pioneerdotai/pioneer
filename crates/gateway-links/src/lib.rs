@@ -2,6 +2,8 @@
 //! durable. Network availability is always established by a fresh handshake.
 mod catalog;
 pub use catalog::{Catalog, CatalogSource, Peer, Query, RemoteAgent};
+mod tasks;
+pub use tasks::TaskSource;
 mod session;
 mod ssh;
 #[cfg(test)]
@@ -147,6 +149,7 @@ struct Invitation {
 }
 #[derive(Default)]
 struct Presence {
+    tasks: HashMap<u64, tokio::sync::mpsc::Sender<tasks::Call>>,
     catalogs: HashMap<u64, tokio::sync::mpsc::Sender<catalog::Call>>,
     connections: HashMap<u64, Option<usize>>,
     seen: Option<u64>,
@@ -160,6 +163,7 @@ struct State {
     live: HashMap<String, Presence>,
 }
 pub struct Links {
+    task_source: std::sync::OnceLock<Arc<dyn TaskSource>>,
     source: std::sync::OnceLock<Arc<dyn CatalogSource>>,
     catalog_slots: Arc<Semaphore>,
     catalog_budget: Arc<Semaphore>,
@@ -208,6 +212,7 @@ impl Links {
         .await
         .map_err(|_| Problem::Storage)??;
         let links = Arc::new(Self {
+            task_source: Default::default(),
             source: Default::default(),
             catalog_slots: Arc::new(Semaphore::new(32)),
             catalog_budget: Arc::new(Semaphore::new(128 * 1024 * 1024)),
@@ -360,11 +365,13 @@ impl Links {
             machine: self.local.clone(),
             catalog: 1,
             catalog_pages: true,
+            tasks: u8::from(self.task_source.get().is_some()),
         }))
         .await?;
         let Frame::Identify(peer) = ch.read().await? else {
             return Err(Problem::Incompatible);
         };
+        ch.tasks = peer.tasks == 1 && self.task_source.get().is_some();
         ch.catalog = peer.catalog == 1;
         ch.catalog_pages = ch.catalog && peer.catalog_pages;
         self.validate_peer(&peer.machine)?;

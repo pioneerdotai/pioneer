@@ -290,13 +290,10 @@ async fn authorize_memory_execution(
             access.action(),
         )
         .await
+        .and_then(|current| Ok((current.authorization()?.decision().clone(), current)))
     {
-        Ok(current) => {
-            crate::authorization::record_tool_decision(
-                access.action(),
-                "memory",
-                current.authorization().decision(),
-            );
+        Ok((decision, current)) => {
+            crate::authorization::record_tool_decision(access.action(), "memory", &decision);
             Ok(MemoryExecutionBoundary {
                 scoped_collaboration: current
                     .memory_runtime_principal_policy(processor.crud_store.as_ref())
@@ -333,12 +330,13 @@ async fn authorize_post_turn_memory_execution(
             access.action(),
         )
         .await
+        .and_then(|current| Ok((current.authorization()?.decision().clone(), current)))
     {
-        Ok(current) => {
+        Ok((decision, current)) => {
             crate::authorization::record_tool_decision(
                 access.action(),
                 "memory.post_turn",
-                current.authorization().decision(),
+                &decision,
             );
             Ok(MemoryExecutionBoundary {
                 scoped_collaboration: current
@@ -376,12 +374,13 @@ async fn authorize_manifest_memory_execution(
             access.action(),
         )
         .await
+        .and_then(|current| Ok((current.authorization()?.decision().clone(), current)))
     {
-        Ok(current) => {
+        Ok((decision, current)) => {
             crate::authorization::record_tool_decision(
                 access.action(),
                 "memory.post_turn",
-                current.authorization().decision(),
+                &decision,
             );
             Ok(MemoryExecutionBoundary {
                 scoped_collaboration: current
@@ -780,12 +779,14 @@ impl AgentMemoryPostTurnExtractorProvider for GatewayMemoryProvider {
                     provider_model_metadata(provider_name, model, "authorization_revalidation"),
                 )
             })?;
-        if !crate::authorization::AuthorizationService::new().provider_model_allowed(
-            provider_authorization.principal().kind,
-            provider_authorization.principal().role_key.as_ref(),
-            provider_name,
-            model,
-        ) {
+        if !provider_authorization.principal().is_ok_and(|principal| {
+            crate::authorization::AuthorizationService::new().provider_model_allowed(
+                principal.kind,
+                principal.role_key.as_ref(),
+                provider_name,
+                model,
+            )
+        }) {
             tracing::warn!(
                 target: "pioneer::memory_post_turn_extractor",
                 stage = "authorization_projection",

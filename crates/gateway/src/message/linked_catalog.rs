@@ -55,6 +55,7 @@ async fn publications(links: &Links, peer: &Peer) -> Result<Vec<Space>> {
 impl MessageProcessor {
     pub(crate) fn attach_link_catalog(self: &Arc<Self>) {
         if let Some(links) = &self.gateway_links {
+            links.attach_tasks(Arc::new(super::linked_tasks::Source(Arc::downgrade(self))));
             links.attach_catalog(Arc::new(Source(Arc::downgrade(self))));
         }
     }
@@ -125,6 +126,11 @@ impl MessageProcessor {
                         return Err(Problem::Conflict);
                     }
                     links.peer(&revision).await?;
+                    if let Some(grant) = grant.as_deref() {
+                        self.withdraw_tasks(&peer.pairing, Some(grant))
+                            .await
+                            .map_err(|_| Problem::Storage)?;
+                    }
                     Ok(Reply::AccessChanged {
                         grant: grant.is_none().then_some(id),
                     })
@@ -135,6 +141,9 @@ impl MessageProcessor {
                     if matches!(reply, Reply::Overview { .. })
                         && let Some(pairing) = prior
                     {
+                        self.withdraw_tasks(&pairing, None)
+                            .await
+                            .map_err(|_| Problem::Storage)?;
                         // A removed pairing is unreachable even if cleanup fails.
                         if self.crud_store.forget_link_grants(&pairing).await.is_err() {
                             tracing::warn!("Could not remove obsolete link workspace grants");
@@ -149,14 +158,18 @@ impl MessageProcessor {
         result.unwrap_or_else(|problem| Reply::Failed { problem })
     }
 
-    async fn grants(&self, pairing: &str, local: Option<&str>) -> Result<Vec<Grant>> {
+    pub(super) async fn grants(&self, pairing: &str, local: Option<&str>) -> Result<Vec<Grant>> {
         self.crud_store
             .link_grants(pairing, local)
             .await
             .map_err(|_| Problem::Storage)
     }
 
-    async fn published_space(&self, pairing: &str, publication: &str) -> Result<PublishedSpace> {
+    pub(super) async fn published_space(
+        &self,
+        pairing: &str,
+        publication: &str,
+    ) -> Result<PublishedSpace> {
         self.grants(pairing, None)
             .await?
             .into_iter()
@@ -266,7 +279,7 @@ impl MessageProcessor {
             for peer in peers {
                 if visible.contains(&peer.pairing) {
                     machines.push(json!({"gatewayId":peer.machine.id,"name":peer.machine.name,"os":peer.machine.os,
-                        "status":peer.status,"catalogSupported":(peer.status==Status::Online).then_some(peer.compatible)}));
+                        "status":peer.status,"tasksSupported":peer.tasks,"catalogSupported":(peer.status==Status::Online).then_some(peer.compatible)}));
                 }
             }
         }
@@ -293,7 +306,7 @@ impl MessageProcessor {
             return Err(Problem::Forbidden);
         }
         let mut value =
-            json!({"gatewayId":gateway,"gatewayName":peer.machine.name,"readOnly":true});
+            json!({"gatewayId":gateway,"gatewayName":peer.machine.name,"readOnly":!peer.tasks});
         if let Some(publication) = publication {
             let grant = before
                 .iter()

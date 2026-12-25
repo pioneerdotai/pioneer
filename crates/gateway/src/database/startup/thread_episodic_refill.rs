@@ -5438,6 +5438,7 @@ mod tests {
             let preview = format!("Refill task preview {index}");
             let task = |status| TurnItem::Task {
                 item: TaskTurnItem {
+                    linked: None,
                     id: item_id.clone(),
                     task_id: format!("task_refill_{index}"),
                     created_by_turn_id: None,

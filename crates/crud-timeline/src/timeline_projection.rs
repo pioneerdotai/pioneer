@@ -836,6 +836,7 @@ mod tests {
     fn task_item(attachment: TaskAttachmentMode) -> TurnItem {
         TurnItem::Task {
             item: TaskTurnItem {
+                linked: None,
                 id: "item_1".to_owned(),
                 task_id: "task_1".to_owned(),
                 created_by_turn_id: None,

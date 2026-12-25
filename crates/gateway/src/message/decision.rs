@@ -45,7 +45,9 @@ impl MessageProcessor {
         model: Option<&str>,
     ) -> bool {
         let policy = AuthorizationService::new();
-        let principal = current.principal();
+        let Ok(principal) = current.principal() else {
+            return false;
+        };
         let (kind, role) = (principal.kind, principal.role_key.as_ref());
         if let Some(id) = provider.strip_prefix("cli_runtime:") {
             auth.child_launch_executor_allowed(id, true)

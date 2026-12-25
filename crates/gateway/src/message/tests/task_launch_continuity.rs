@@ -229,11 +229,12 @@ async fn task_fixture(
 
 fn parent() -> TaskParentRuntimeContext {
     TaskParentRuntimeContext {
-        parent_thread_id: "continuity-root".to_owned(),
+        linked: None,
+        parent_thread_id: Some("continuity-root".to_owned()),
         parent_turn_id: Some("continuity-parent".to_owned()),
-        presentation_thread_id: "continuity-root".to_owned(),
-        home_root_thread_id: "continuity-root".to_owned(),
-        root_thread_id: "continuity-root".to_owned(),
+        presentation_thread_id: Some("continuity-root".to_owned()),
+        home_root_thread_id: Some("continuity-root".to_owned()),
+        root_thread_id: Some("continuity-root".to_owned()),
     }
 }
 
@@ -1338,7 +1339,7 @@ impl HistoricalTaskFixture {
             let mut value: serde_json::Value = serde_json::from_str(&grant.grant_json).unwrap();
             let authorization = seed(
                 value["role_key"].as_str().unwrap(),
-                &row.home_root_thread_id,
+                row.home_root_thread_id.as_deref().unwrap(),
             );
             value["identity"] = serde_json::to_value(&identity).unwrap();
             value["profile"] = serde_json::to_value(&profile).unwrap();

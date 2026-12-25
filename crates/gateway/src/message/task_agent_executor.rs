@@ -191,6 +191,19 @@ async fn revision_turn_author(
         .await?
         .with_context(|| format!("revision review event `{review_event_id}` is missing"))?;
     match review_event.reviewer {
+        pioneer_protocol::TaskResultReviewerRef::LinkedAgentExecution(reviewer) => {
+            anyhow::ensure!(
+                review_event.task_id == task_run_turn.task_id
+                    && review_event.run_id == task_run_turn.run_id
+                    && processor
+                        .crud_store
+                        .linked_task_origin(&review_event.task_id)
+                        .await?
+                        .is_some(),
+                "revision reviewer does not belong to this linked Task"
+            );
+            Ok(reviewer.to_turn_author_snapshot())
+        }
         pioneer_protocol::TaskResultReviewerRef::AgentExecution(execution_id) => {
             exact_agent_execution_author(processor, execution_id.as_str()).await
         }
@@ -583,8 +596,12 @@ pub(super) async fn persist_task_agent_execution_graph(
                     identity_source_fingerprint: facts.identity_source_fingerprint.clone(),
                     parent_execution_id: None,
                     parent_task_id: Some(task.id.clone()),
-                    parent_thread_id: Some(parent.parent_thread_id.clone()),
-                    home_root_thread_id: root_home_thread_id.clone(),
+                    parent_thread_id: parent.parent_thread_id.clone(),
+                    home_root_thread_id: parent
+                        .linked
+                        .is_none()
+                        .then(|| root_home_thread_id.clone()),
+                    linked_task_id: parent.linked.as_ref().map(|o| o.id.clone()),
                     work_graph_root_execution_id: root_execution_id.clone(),
                     requested_identity_selection_json: requested_identity_json.clone(),
                     requested_profile_selection_json: requested_profile_json.clone(),
@@ -604,8 +621,9 @@ pub(super) async fn persist_task_agent_execution_graph(
                     identity_source_fingerprint: facts.identity_source_fingerprint.clone(),
                     parent_execution_id: parent_execution_id.clone(),
                     parent_task_id: Some(task.id.clone()),
-                    parent_thread_id: Some(parent.parent_thread_id.clone()),
-                    home_root_thread_id: root_home_thread_id,
+                    parent_thread_id: parent.parent_thread_id.clone(),
+                    home_root_thread_id: parent.linked.is_none().then(|| root_home_thread_id),
+                    linked_task_id: parent.linked.as_ref().map(|o| o.id.clone()),
                     work_graph_root_execution_id: root_execution_id.clone(),
                     requested_identity_selection_json: requested_identity_json,
                     requested_profile_selection_json: requested_profile_json,
@@ -844,8 +862,12 @@ async fn persist_task_reviewer_execution_graph(
                 identity_source_fingerprint: facts.identity_source_fingerprint.clone(),
                 parent_execution_id: Some(parent_execution_id.clone()),
                 parent_task_id: Some(task.id.clone()),
-                parent_thread_id: Some(parent.parent_thread_id.clone()),
-                home_root_thread_id: facts.home_root_thread_id.clone(),
+                parent_thread_id: parent.parent_thread_id.clone(),
+                home_root_thread_id: parent
+                    .linked
+                    .is_none()
+                    .then(|| facts.home_root_thread_id.clone()),
+                linked_task_id: parent.linked.as_ref().map(|o| o.id.clone()),
                 work_graph_root_execution_id: root_execution_id.clone(),
                 requested_identity_selection_json: serde_json::to_string(&requested_identity)
                     .context("failed to encode reviewer identity selection")?,
@@ -1055,7 +1077,7 @@ async fn restore_task_agent_action_binding(
             {
                 bail!("persisted Task execution binding is stale or belongs to another Task");
             }
-            if execution.home_root_thread_id != effective_home_root_thread_id {
+            if execution.home_root_thread_id.as_ref().or(execution.linked_task_id.as_ref()) != Some(&effective_home_root_thread_id) {
                 bail!("persisted Task execution left its admitted destination capsule");
             }
             let identity =
@@ -1502,9 +1524,19 @@ impl MessageProcessor {
                         self.subscription_admission_can_read_source(admission, &source.task_id)
                             .await?
                     } else {
-                        false
+                        self.subscriber_can_read_source(&run.task_id, &source.task_id)
+                            .await?
                     };
-                    Some((source, revision, admission, authorized))
+                    let workspace = if let Some(a) = admission.as_ref() {
+                        a.workspace_id.clone()
+                    } else {
+                        store
+                            .linked_task_origin(&run.task_id)
+                            .await?
+                            .context("missing subscription origin")?
+                            .workspace_id
+                    };
+                    Some((source, revision, admission, authorized, workspace))
                 } else {
                     None
                 };
@@ -1515,22 +1547,19 @@ impl MessageProcessor {
                         &tokio_util::sync::CancellationToken::new(),
                     )
                     .await;
-                let authority =
-                    proof
-                        .as_ref()
-                        .map(|(source, read_revision, admission, authorized)| {
-                            pioneer_crud::TaskSubscriptionRunAuthority {
-                                source,
-                                workspace_id: admission
-                                    .as_ref()
-                                    .map_or("", |row| row.workspace_id.as_str()),
-                                root_thread_id: admission
-                                    .as_ref()
-                                    .map_or("", |row| row.root_thread_id.as_str()),
-                                read_revision: *read_revision,
-                                authorized: *authorized,
-                            }
-                        });
+                let authority = proof.as_ref().map(
+                    |(source, read_revision, admission, authorized, workspace)| {
+                        pioneer_crud::TaskSubscriptionRunAuthority {
+                            source,
+                            workspace_id: workspace,
+                            root_thread_id: admission
+                                .as_ref()
+                                .map(|row| row.root_thread_id.as_str()),
+                            read_revision: *read_revision,
+                            authorized: *authorized,
+                        }
+                    },
+                );
                 let guard = Guard {
                     worker_id,
                     authority: authority.as_ref(),
@@ -1798,12 +1827,21 @@ impl TaskAgentExecutor {
         }
     }
 
-    async fn root_collaboration_still_has_task_authority(
+    async fn origin_still_has_task_authority(
         processor: &Arc<MessageProcessor>,
         task_response: &TaskGetResponse,
     ) -> Result<bool> {
         scope_current_stage(Stage::ChildAuthority, async {
             let task = &task_response.task;
+            if let Some(origin) = processor.crud_store.linked_task_origin(&task.id).await? {
+                return Ok(!origin.revoked
+                    && origin.workspace_id == task.workspace_id
+                    && processor
+                        .published_space(&origin.pairing, &origin.publication)
+                        .await
+                        .ok()
+                        .is_some_and(|w| w.id() == task.workspace_id));
+            }
             let admission = processor
                 .crud_store
                 .get_task_execution_admission(task.id.as_str())
@@ -1881,12 +1919,7 @@ impl TaskAgentExecutor {
                 startup_key.clone(),
                 pioneer_observability::turn_startup::Stage::ChildPrepare,
                 async {
-                    if !Self::root_collaboration_still_has_task_authority(
-                        &processor,
-                        &task_response,
-                    )
-                    .await?
-                    {
+                    if !Self::origin_still_has_task_authority(&processor, &task_response).await? {
                         return Ok(TaskExecutorStartOutcome::Rejected);
                     }
                     if task_response.task.status.is_terminal() || run.status.is_terminal() {
@@ -2126,16 +2159,12 @@ impl TaskAgentExecutor {
             });
         let task_run_turn =
             initial_task_run_turn_from_execution(task, run, &execution, now, reservation);
-        if processor
-            .workflow_stream
-            .register(
-                &processor.crud_store,
-                &parent.root_thread_id,
-                task,
-                &task_run_turn,
-            )
-            .await
-            .is_err()
+        if let Some(root) = parent.root_thread_id.as_deref()
+            && processor
+                .workflow_stream
+                .register(&processor.crud_store, root, task, &task_run_turn)
+                .await
+                .is_err()
         {
             tracing::warn!("workflow live stream registration unavailable");
         }
@@ -2173,7 +2202,7 @@ impl TaskAgentExecutor {
                 agent_spec,
                 execution.id.as_str(),
                 run.id.as_str(),
-                parent.root_thread_id.as_str(),
+                parent.scope(),
                 action_policy_generation,
                 false,
             )
@@ -2377,16 +2406,7 @@ impl TaskAgentExecutor {
             .map(|policy| policy.mode)
         {
             Some(mode) => mode,
-            None => processor
-                .crud_store
-                .get_thread_sandbox_mode(parent.parent_thread_id.as_str())
-                .await?
-                .with_context(|| {
-                    format!(
-                        "agent Task `{}` parent thread `{}` has no persisted sandbox policy",
-                        task.id, parent.parent_thread_id
-                    )
-                })?,
+            None => parent.sandbox(processor).await?,
         };
         let thread_params = pioneer_protocol::ThreadStartParams {
             thread_id: child_thread_id.clone(),
@@ -2704,7 +2724,7 @@ impl TaskAgentExecutor {
         if let Err(error) = processor
             .validate_turn_artifact_user_inputs(
                 context.workspace_id.as_str(),
-                parent.root_thread_id.as_str(),
+                parent.scope(),
                 turn_outcome.materialization.input.as_slice(),
             )
             .await
@@ -2911,11 +2931,11 @@ impl TaskAgentExecutor {
                 // conversation. Delegated Tasks own their hidden conversation:
                 // they may run while the invoking CLI turn waits for them.
                 let continuation_thread_id = if is_composer_service_turn {
-                    parent.parent_thread_id.clone()
+                    parent.local_parent()?.to_owned()
                 } else {
                     child_thread_id.clone()
                 };
-                let context_thread_id = parent.parent_thread_id.clone();
+                let context_thread_id = parent.parent_thread_id.clone().unwrap_or_else(||child_thread_id.clone());
                 let task_run_id = run.id.clone();
                 let execution_id = execution.id.clone();
                 let prepared: anyhow::Result<
@@ -3450,7 +3470,7 @@ impl TaskAgentExecutor {
             let authority_processor = Arc::clone(&revision_processor);
             let authority_task_response = task_response.clone();
             let root_still_has_authority = message_fresh_task(async move {
-                Self::root_collaboration_still_has_task_authority(
+                Self::origin_still_has_task_authority(
                     &authority_processor,
                     &authority_task_response,
                 )
@@ -3682,7 +3702,7 @@ impl TaskAgentExecutor {
                 agent_spec,
                 execution.id.as_str(),
                 run.id.as_str(),
-                parent.root_thread_id.as_str(),
+                parent.scope(),
                 action_policy_generation,
                 false,
             )
@@ -3828,7 +3848,7 @@ impl TaskAgentExecutor {
                             agent_spec,
                             &execution.id,
                             &run.id,
-                            &parent.root_thread_id,
+                            parent.scope(),
                             action_policy_generation,
                             false,
                         )
@@ -3852,7 +3872,10 @@ impl TaskAgentExecutor {
                 .await;
             let prepare_processor = Arc::clone(processor);
             let continuation_thread_id = child_thread_id.clone();
-            let context_thread_id = parent.parent_thread_id.clone();
+            let context_thread_id = parent
+                .parent_thread_id
+                .clone()
+                .unwrap_or_else(|| child_thread_id.clone());
             let task_run_id = run.id.clone();
             let execution_id = execution.id.clone();
             let prepare_params = TurnStartParams {
@@ -4020,7 +4043,7 @@ impl TaskAgentExecutor {
         if let Err(error) = processor
             .validate_turn_artifact_user_inputs(
                 task.workspace_id.as_str(),
-                parent.root_thread_id.as_str(),
+                parent.scope(),
                 turn_outcome.materialization.input.as_slice(),
             )
             .await
@@ -4624,7 +4647,7 @@ impl TaskAgentExecutor {
                         .and_then(|metadata| metadata.composer_work.as_ref())
                         .is_some();
                     let expected_continuation = if service_turn {
-                        parent.parent_thread_id.as_str()
+                        parent.local_parent()?
                     } else {
                         child_runtime.task_run_turn.thread_id.as_str()
                     };
@@ -4671,7 +4694,7 @@ impl TaskAgentExecutor {
                             agent_spec,
                             execution.id.as_str(),
                             run.id.as_str(),
-                            parent.root_thread_id.as_str(),
+                            parent.scope(),
                             action_policy_generation,
                             false,
                         )
@@ -4799,7 +4822,7 @@ impl TaskAgentExecutor {
                         agent_spec,
                         execution.id.as_str(),
                         run.id.as_str(),
-                        parent.root_thread_id.as_str(),
+                        parent.scope(),
                         action_policy_generation,
                         false,
                     )
@@ -4911,7 +4934,7 @@ impl TaskAgentExecutor {
                 agent_spec,
                 execution.id.as_str(),
                 run.id.as_str(),
-                parent.root_thread_id.as_str(),
+                parent.scope(),
                 action_policy_generation,
                 false,
             )
@@ -5000,7 +5023,7 @@ impl TaskAgentExecutor {
         processor
             .validate_turn_artifact_user_inputs(
                 task.workspace_id.as_str(),
-                parent.root_thread_id.as_str(),
+                parent.scope(),
                 turn_outcome.materialization.input.as_slice(),
             )
             .await
@@ -5540,25 +5563,36 @@ impl TaskAgentExecutor {
         {
             return Ok(Busy);
         }
-        let Some(original) = processor
+        let admission = if let Some(origin) = processor
             .crud_store
-            .get_task_execution_admission(&run.task_id)
+            .linked_task_origin(&run.task_id)
             .await?
-        else {
-            return Ok(Rejected(Blocker::MissingTaskAdmission));
-        };
-        let Ok(seed) =
-            crate::authorization::ExecutionAuthorizationContext::task_revision_admission_seed(
-                &original,
-            )
-        else {
-            return Ok(Rejected(Blocker::MissingTaskAdmission));
-        };
-        let admission = seed.for_task(&task.task, &task.triggers)?;
+        {
+            if processor.active_linked_origin(&origin.id).await.is_err() {
+                return Ok(Rejected(Blocker::MissingTaskAdmission));
+            }
+            pioneer_crud::TaskAdmission::Linked(Box::new(origin))
+        } else {
+            let Some(original) = processor
+                .crud_store
+                .get_task_execution_admission(&run.task_id)
+                .await?
+            else {
+                return Ok(Rejected(Blocker::MissingTaskAdmission));
+            };
+            let Ok(seed) =
+                crate::authorization::ExecutionAuthorizationContext::task_revision_admission_seed(
+                    &original,
+                )
+            else {
+                return Ok(Rejected(Blocker::MissingTaskAdmission));
+            };
+            pioneer_crud::TaskAdmission::Collaboration(seed.for_task(&task.task, &task.triggers)?)
 
-        // Ordinary terminal cleanup may only request shutdown if it ran in
-        // the provider callback. Here we must await the owned process drain
-        // before publishing the successor reservation.
+            // Ordinary terminal cleanup may only request shutdown if it ran in
+            // the provider callback. Here we must await the owned process drain
+            // before publishing the successor reservation.
+        };
         manager.close_session(&key).await?;
         let ticket = processor
             .task_runtime
@@ -6547,7 +6581,7 @@ impl TaskAgentExecutor {
                     &reviewer_agent_spec,
                     reviewer_execution_id.as_str(),
                     run.id.as_str(),
-                    parent.root_thread_id.as_str(),
+                    parent.scope(),
                     action_policy_generation,
                     existing_turn.is_some(),
                 )
@@ -6570,7 +6604,7 @@ impl TaskAgentExecutor {
                         agent_spec,
                         candidate_execution_id,
                         run.id.as_str(),
-                        parent.root_thread_id.as_str(),
+                        parent.scope(),
                         action_policy_generation,
                         false,
                     )
@@ -6623,7 +6657,10 @@ impl TaskAgentExecutor {
                 let candidate_adapter = catalog_binding.adapter.lock().await;
                 crate::authorization::materialize_selected_task_agent_action_binding(
                     execution_id,
-                    parent.home_root_thread_id.as_str(),
+                    parent
+                        .home_root_thread_id
+                        .as_deref()
+                        .unwrap_or_else(|| parent.scope()),
                     reviewer_root_execution_id,
                     reviewer_agent_spec.id.as_str(),
                     identity,
@@ -6868,16 +6905,7 @@ impl TaskAgentExecutor {
             reviewer_execution_id.as_str(),
         )
         .await?;
-        let parent_sandbox_mode = processor
-            .crud_store
-            .get_thread_sandbox_mode(parent.parent_thread_id.as_str())
-            .await?
-            .with_context(|| {
-                format!(
-                    "reviewer Task `{}` parent thread `{}` has no persisted sandbox policy",
-                    task.id, parent.parent_thread_id
-                )
-            })?;
+        let parent_sandbox_mode = parent.sandbox(processor).await?;
         let thread_params = pioneer_protocol::ThreadStartParams {
             thread_id: task_run_turn.thread_id.clone(),
             workspace_id: task.workspace_id.clone(),
@@ -6967,7 +6995,10 @@ impl TaskAgentExecutor {
                     reviewer_authorization_context,
                     reviewer_authorization_revalidation,
                     task_run_turn.thread_id.clone(),
-                    parent.parent_thread_id.clone(),
+                    parent
+                        .parent_thread_id
+                        .clone()
+                        .unwrap_or_else(|| task_run_turn.thread_id.clone()),
                     run.id.clone(),
                     // Queue liveness belongs to the primary TaskRunExecution;
                     // reviewer author/response still identify the reviewer actor.
@@ -7034,7 +7065,7 @@ impl TaskAgentExecutor {
         if let Err(error) = processor
             .validate_turn_artifact_user_inputs(
                 task.workspace_id.as_str(),
-                parent.root_thread_id.as_str(),
+                parent.scope(),
                 turn_outcome.materialization.input.as_slice(),
             )
             .await
@@ -7919,19 +7950,49 @@ impl TaskExecutor for TaskAgentExecutor {
 
 #[derive(Debug, Clone)]
 pub(super) struct TaskParentRuntimeContext {
+    pub(super) linked: Option<pioneer_crud::LinkedTaskOrigin>,
     /// Conversation/security parent used by Native and CLI execution.
-    pub(super) parent_thread_id: String,
+    pub(super) parent_thread_id: Option<String>,
     pub(super) parent_turn_id: Option<String>,
     /// Thread that owns the visible TaskRun occurrence card. This may differ
     /// from the execution parent when delivery is routed to another thread.
-    pub(super) presentation_thread_id: String,
+    pub(super) presentation_thread_id: Option<String>,
     /// Collaboration capsule that owns the occurrence conversation and local
     /// control. This differs from `root_thread_id` only for an explicitly
     /// routed Task; the latter remains the immutable source admission root.
-    pub(super) home_root_thread_id: String,
-    pub(super) root_thread_id: String,
+    pub(super) home_root_thread_id: Option<String>,
+    pub(super) root_thread_id: Option<String>,
 }
 
+impl TaskParentRuntimeContext {
+    fn scope(&self) -> &str {
+        match &self.linked {
+            Some(origin) => &origin.id,
+            None => self
+                .root_thread_id
+                .as_deref()
+                .expect("local Task admission has a root"),
+        }
+    }
+
+    fn local_parent(&self) -> Result<&str> {
+        self.parent_thread_id
+            .as_deref()
+            .context("linked execution has no local parent")
+    }
+    async fn sandbox(&self, processor: &MessageProcessor) -> Result<pioneer_protocol::SandboxMode> {
+        if self.linked.is_some() {
+            // Thread metadata has a single legacy variant. The actual sandbox
+            // is resolved per Turn by resolve_linked_task_security.
+            return Ok(pioneer_protocol::SandboxMode::FullAccess);
+        }
+        processor
+            .crud_store
+            .get_thread_sandbox_mode(self.local_parent()?)
+            .await?
+            .context("missing parent sandbox")
+    }
+}
 #[derive(Debug, Clone)]
 struct EffectiveAgentModel {
     model: String,
@@ -8086,6 +8147,27 @@ async fn resolve_parent_context(
     task: &Task,
 ) -> Result<TaskParentRuntimeContext> {
     scope_current_stage(Stage::ChildParent, async {
+        if let Some(origin) = processor.crud_store.linked_task_origin(&task.id).await? {
+            anyhow::ensure!(
+                origin.workspace_id == task.workspace_id
+                    && !origin.revoked
+                    && task.created_by_thread_id.is_none()
+                    && processor
+                        .published_space(&origin.pairing, &origin.publication)
+                        .await
+                        .ok()
+                        .is_some_and(|w| w.id() == task.workspace_id),
+                "incoming task admission is no longer active"
+            );
+            return Ok(TaskParentRuntimeContext {
+                linked: Some(origin),
+                parent_thread_id: None,
+                parent_turn_id: None,
+                presentation_thread_id: None,
+                home_root_thread_id: None,
+                root_thread_id: None,
+            });
+        }
         let admission = processor
             .crud_store
             .get_task_execution_admission(task.id.as_str())
@@ -8244,11 +8326,12 @@ async fn resolve_parent_context(
         }
 
         Ok(TaskParentRuntimeContext {
-            presentation_thread_id: parent_thread_id.clone(),
-            parent_thread_id,
+            linked: None,
+            presentation_thread_id: Some(parent_thread_id.clone()),
+            parent_thread_id: Some(parent_thread_id),
             parent_turn_id: task.created_by_turn_id.clone(),
-            home_root_thread_id,
-            root_thread_id,
+            home_root_thread_id: Some(home_root_thread_id),
+            root_thread_id: Some(root_thread_id),
         })
     })
     .await
@@ -8266,11 +8349,14 @@ fn task_hook_runtime_context(
     parent: &TaskParentRuntimeContext,
     task_run_turn_kind: TaskRunTurnKind,
 ) -> AgentTurnHookRuntimeContext {
+    let Some(id) = parent.parent_thread_id.as_deref() else {
+        return AgentTurnHookRuntimeContext::task(task.id.clone());
+    };
     AgentTurnHookRuntimeContext::for_task_turn(
         &task.id,
         task_attachment(task),
         task_run_turn_kind,
-        &parent.parent_thread_id,
+        id,
     )
 }
 
@@ -8362,8 +8448,11 @@ async fn restore_task_conversation_scope(
     let (context, history) =
         crate::turn_runtime_snapshot::restored_conversation_scope_from_snapshot(store, snapshot)
             .await?;
+    if parent.linked.is_some() {
+        return Ok((context, history));
+    }
     Ok((
-        task_cache_routing_context(store, task, &parent.parent_thread_id, context).await?,
+        task_cache_routing_context(store, task, parent.local_parent()?, context).await?,
         history,
     ))
 }
@@ -8393,6 +8482,15 @@ async fn load_task_execution_conversation_scope(
     Vec<pioneer_provider::ChatMessage>,
     Option<crate::compaction::frozen::PreparedHistory>,
 )> {
+    if parent.linked.is_some() {
+        // The delegated context is rendered once by the prompt compiler.
+        // It has no local conversation sources, checkpoints or replay state.
+        return Ok((
+            task_hook_runtime_context(task, parent, task_run_turn_kind),
+            Vec::new(),
+            None,
+        ));
+    }
     let prepare = || {
         scope_current_stage(Stage::TaskHistory, async {
             let history_store = ordinary_history_store(processor.crud_store.as_ref());
@@ -8434,7 +8532,7 @@ async fn load_task_execution_conversation_scope(
                 context = task_cache_routing_context(
                     &history_store,
                     task,
-                    &parent.parent_thread_id,
+                    parent.local_parent()?,
                     context,
                 )
                 .await?;
@@ -8443,7 +8541,7 @@ async fn load_task_execution_conversation_scope(
             let expected_hook_context = task_cache_routing_context(
                 &history_store,
                 task,
-                &parent.parent_thread_id,
+                parent.local_parent()?,
                 task_hook_runtime_context(task, parent, task_run_turn_kind),
             )
             .await?;
@@ -8508,7 +8606,7 @@ async fn load_task_execution_conversation_scope(
                             run_id: run.id.clone(),
                             task_id: task.id.clone(),
                             workspace_id: task.workspace_id.clone(),
-                            conversation_thread_id: parent.parent_thread_id.clone(),
+                            conversation_thread_id: parent.local_parent()?.to_owned(),
                             source_turn_id: source_turn_id.map(str::to_owned),
                             // Retain the accepted snapshot descriptor verbatim across
                             // retries; materialization must never create a new history.
@@ -8588,9 +8686,9 @@ async fn load_task_execution_conversation_scope(
             let prepared_history = processor
                 .capture_authorized_task_basis_prepared(
                     &history_store,
-                    current.principal(),
+                    current.principal()?,
                     task.workspace_id.as_str(),
-                    parent.parent_thread_id.as_str(),
+                    parent.local_parent()?,
                     source_turn_id,
                     composer.map(|work| work.launch.turn_id.as_str()),
                     composer.is_none().then(|| {
@@ -8614,7 +8712,7 @@ async fn load_task_execution_conversation_scope(
                 run.id.as_str(),
                 task.id.as_str(),
                 task.workspace_id.as_str(),
-                parent.parent_thread_id.as_str(),
+                parent.local_parent()?,
                 source_turn_id,
                 execution_thread_id,
                 prepared_history,
@@ -8851,11 +8949,12 @@ mod prepared_snapshot_tests {
         use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
         let store = fixture("legacy-affinity").await;
         let parent = TaskParentRuntimeContext {
-            parent_thread_id: "parent".into(),
+            linked: None,
+            parent_thread_id: Some("parent".into()),
             parent_turn_id: Some("own-turn".into()),
-            presentation_thread_id: "parent".into(),
-            home_root_thread_id: "parent".into(),
-            root_thread_id: "parent".into(),
+            presentation_thread_id: Some("parent".into()),
+            home_root_thread_id: Some("parent".into()),
+            root_thread_id: Some("parent".into()),
         };
         // Old runtime snapshots deliberately omit cache_task_group_id.
         async fn save_legacy(
@@ -8931,7 +9030,7 @@ mod prepared_snapshot_tests {
         let related = task_cache_routing_context(
             &store,
             &child,
-            &parent.parent_thread_id,
+            parent.local_parent().unwrap(),
             AgentTurnHookRuntimeContext::task(&child.id),
         )
         .await
@@ -8978,7 +9077,7 @@ mod prepared_snapshot_tests {
         let nested_context = task_cache_routing_context(
             &store,
             &nested,
-            &parent.parent_thread_id,
+            parent.local_parent().unwrap(),
             AgentTurnHookRuntimeContext::task(&nested.id),
         )
         .await
@@ -9015,11 +9114,12 @@ mod prepared_snapshot_tests {
         use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel, Set};
         let store = fixture("common-cache-recovery").await;
         let parent = TaskParentRuntimeContext {
-            parent_thread_id: "parent".into(),
+            linked: None,
+            parent_thread_id: Some("parent".into()),
             parent_turn_id: None,
-            presentation_thread_id: "parent".into(),
-            home_root_thread_id: "parent".into(),
-            root_thread_id: "parent".into(),
+            presentation_thread_id: Some("parent".into()),
+            home_root_thread_id: Some("parent".into()),
+            root_thread_id: Some("parent".into()),
         };
         let mut child = task_entity::Entity::find_by_id("own-task")
             .one(&store.database_connection())
@@ -10210,7 +10310,7 @@ async fn restore_task_run_conversation_snapshot(
             snapshot,
             &task.id,
             &task.workspace_id,
-            &parent.parent_thread_id,
+            parent.local_parent()?,
             source_turn_id,
             execution_thread_id,
         )
@@ -10293,6 +10393,9 @@ async fn ensure_task_run_occurrence_context(
     capture_native_context: bool,
 ) -> Result<TaskParentRuntimeContext> {
     scope_current_stage(Stage::ChildOccurrence, async {
+        if parent.linked.is_some() {
+            return Ok(parent);
+        }
         let Some(origin) = task_run_occurrence_origin(task_response, run) else {
             return Ok(parent);
         };
@@ -10305,8 +10408,9 @@ async fn ensure_task_run_occurrence_context(
             .delivery_plan
             .as_ref()
             .and_then(|plan| plan.presentation_thread_id.clone())
-            .unwrap_or_else(|| parent.parent_thread_id.clone());
-        if presentation_thread_id != parent.parent_thread_id {
+            .or_else(|| parent.parent_thread_id.clone())
+            .context("missing local presentation destination")?;
+        if Some(&presentation_thread_id) != parent.parent_thread_id.as_ref() {
             validate_task_occurrence_presentation_thread(
                 processor,
                 &task_response.task,
@@ -10325,7 +10429,7 @@ async fn ensure_task_run_occurrence_context(
             effective_model.model.as_str(),
             None,
             None,
-            parent.parent_thread_id.as_str(),
+            parent.local_parent()?,
             run.id.as_str(),
             capture_native_context,
         )
@@ -10366,7 +10470,7 @@ async fn ensure_task_run_occurrence_context(
             .await?;
         }
         parent.parent_turn_id = Some(run.id.clone());
-        parent.presentation_thread_id = presentation_thread_id;
+        parent.presentation_thread_id = Some(presentation_thread_id);
         Ok(parent)
     })
     .await
@@ -10777,7 +10881,7 @@ async fn recover_child_completion_replay(
 
 async fn mark_task_run_occurrence_turn_completed(
     processor: &Arc<MessageProcessor>,
-    lineage: &TaskThreadLineage,
+    lineage: &Option<TaskThreadLineage>,
 ) -> Result<()> {
     mark_task_run_occurrence_turn_terminal(
         processor,
@@ -10791,7 +10895,7 @@ async fn mark_task_run_occurrence_turn_completed(
 
 async fn mark_task_run_occurrence_turn_failed(
     processor: &Arc<MessageProcessor>,
-    lineage: &TaskThreadLineage,
+    lineage: &Option<TaskThreadLineage>,
     error_message: &str,
 ) -> Result<()> {
     mark_task_run_occurrence_turn_terminal(
@@ -10806,7 +10910,7 @@ async fn mark_task_run_occurrence_turn_failed(
 
 async fn mark_task_run_occurrence_turn_blocked(
     processor: &Arc<MessageProcessor>,
-    lineage: &TaskThreadLineage,
+    lineage: &Option<TaskThreadLineage>,
     reason: &str,
 ) -> Result<()> {
     mark_task_run_occurrence_turn_terminal(
@@ -10821,11 +10925,14 @@ async fn mark_task_run_occurrence_turn_blocked(
 
 async fn mark_task_run_occurrence_turn_terminal(
     processor: &Arc<MessageProcessor>,
-    lineage: &TaskThreadLineage,
+    lineage: &Option<TaskThreadLineage>,
     status: TurnStatus,
     error: Option<String>,
     completed_at: i64,
 ) -> Result<()> {
+    let Some(lineage) = lineage else {
+        return Ok(());
+    };
     let Some(parent_turn_id) = lineage.created_by_turn_id.as_deref() else {
         return Ok(());
     };
@@ -10929,7 +11036,7 @@ async fn mark_task_run_occurrence_turn_terminal(
 
 #[derive(Debug, Clone)]
 struct TaskRunChildRuntime {
-    lineage: TaskThreadLineage,
+    lineage: Option<TaskThreadLineage>,
     task_run_turn: TaskRunTurn,
 }
 
@@ -10999,7 +11106,25 @@ async fn load_child_runtime_from_task_run_turn(
 async fn load_required_task_thread_lineage(
     processor: &Arc<MessageProcessor>,
     task_run_turn: &TaskRunTurn,
-) -> Result<TaskThreadLineage> {
+) -> Result<Option<TaskThreadLineage>> {
+    if let Some(origin) = processor
+        .crud_store
+        .linked_task_origin(&task_run_turn.task_id)
+        .await?
+    {
+        let binding = processor
+            .crud_store
+            .get_task_run_primary_thread_binding(&task_run_turn.run_id)
+            .await?
+            .context("missing linked TaskRun binding")?;
+        anyhow::ensure!(
+            binding.task_id == origin.id
+                && (task_run_turn.kind == TaskRunTurnKind::Review
+                    || binding.thread_id == task_run_turn.thread_id),
+            "incorrect linked TaskRun binding"
+        );
+        return Ok(None);
+    }
     let lineage = processor
         .crud_store
         .get_task_thread_lineage(task_run_turn.thread_id.as_str())
@@ -11010,7 +11135,7 @@ async fn load_required_task_thread_lineage(
                 task_run_turn.id, task_run_turn.thread_id
             )
         })?;
-    validate_task_thread_lineage(task_run_turn, lineage)
+    validate_task_thread_lineage(task_run_turn, lineage).map(Some)
 }
 
 fn validate_task_thread_lineage(
@@ -11172,17 +11297,17 @@ fn lineage_from_task_run_turn(
     parent: &TaskParentRuntimeContext,
     task_run_turn: &TaskRunTurn,
     created_at: i64,
-) -> TaskThreadLineage {
-    TaskThreadLineage {
+) -> Option<TaskThreadLineage> {
+    Some(TaskThreadLineage {
         child_thread_id: task_run_turn.thread_id.clone(),
-        parent_thread_id: parent.parent_thread_id.clone(),
-        root_thread_id: parent.home_root_thread_id.clone(),
+        parent_thread_id: parent.parent_thread_id.clone()?,
+        root_thread_id: parent.home_root_thread_id.clone()?,
         depth: agent_spec.depth,
         origin_kind: Some("task_run".to_owned()),
-        created_by_thread_id: Some(parent.presentation_thread_id.clone()),
+        created_by_thread_id: parent.presentation_thread_id.clone(),
         created_by_turn_id: parent.parent_turn_id.clone(),
         created_at,
-    }
+    })
 }
 
 fn primary_task_run_thread_binding_id(run_id: &str) -> String {
@@ -11743,13 +11868,26 @@ async fn resolve_task_child_execution_security_snapshot(
                 agent_spec.id
             )
         })?;
-        let parent_turn_id = parent.parent_turn_id.as_deref().ok_or_else(|| {
+        let (mut snapshot, parent_snapshot) = if parent.linked.is_some() {
+            let security = crate::turn_security::resolve_linked_task_security(
+                workspace_id,
+                child_thread_id,
+                child_turn_id,
+                security_cap,
+                child_permission_profile,
+                crate::turn_security::TurnSecurityResolverExecutionBackend::NativeApiProvider {
+                    provider: effective_model_provider.to_owned(),
+                },
+            )?;
+            (security, None)
+        } else {
+            let parent_turn_id = parent.parent_turn_id.as_deref().ok_or_else(|| {
         anyhow!(
             "task agent spec `{}` cannot start child turn without parent turn security snapshot",
             agent_spec.id
         )
     })?;
-        let parent_snapshot = processor
+            let parent_snapshot = processor
         .crud_store
         .get_turn_execution_security_snapshot(parent_turn_id)
         .await?
@@ -11762,17 +11900,19 @@ async fn resolve_task_child_execution_security_snapshot(
         })?
         .snapshot;
 
-        let mut snapshot = crate::turn_security::resolve_task_child_execution_security(
-            workspace_id,
-            parent_turn_id,
-            &parent_snapshot,
-            security_cap,
-            child_permission_profile,
-            effective_model_provider.to_owned(),
-            child_thread_id.to_owned(),
-            child_turn_id.to_owned(),
-            now_timestamp_secs().saturating_mul(1000),
-        )?;
+            let snapshot = crate::turn_security::resolve_task_child_execution_security(
+                workspace_id,
+                parent_turn_id,
+                &parent_snapshot,
+                security_cap,
+                child_permission_profile,
+                effective_model_provider.to_owned(),
+                child_thread_id.to_owned(),
+                child_turn_id.to_owned(),
+                now_timestamp_secs().saturating_mul(1000),
+            )?;
+            (snapshot, Some(parent_snapshot))
+        };
         if capture_native_context {
             let provider = processor
                 .provider_registry
@@ -11805,12 +11945,19 @@ async fn resolve_task_child_execution_security_snapshot(
                     budget.instance == effective_model_provider && budget.model == effective_model
                 })
                 .or_else(|| {
-                    parent_snapshot.native_context.clone().filter(|budget| {
-                        budget.instance == effective_model_provider
-                            && budget.model == effective_model
-                    })
+                    parent_snapshot
+                        .as_ref()
+                        .and_then(|p| p.native_context.clone())
+                        .filter(|budget| {
+                            budget.instance == effective_model_provider
+                                && budget.model == effective_model
+                        })
                 });
-            let summary = summary.or_else(|| parent_snapshot.native_summary.clone());
+            let summary = summary.or_else(|| {
+                parent_snapshot
+                    .as_ref()
+                    .and_then(|p| p.native_summary.clone())
+            });
             snapshot.native_context = Some(match working {
                 Some(budget) => {
                     anyhow::ensure!(
@@ -11880,24 +12027,6 @@ async fn resolve_task_child_cli_execution_security_snapshot(
                 agent_spec.id
             )
         })?;
-        let parent_turn_id = parent.parent_turn_id.as_deref().ok_or_else(|| {
-        anyhow!(
-            "task agent spec `{}` cannot start child turn without parent turn security snapshot",
-            agent_spec.id
-        )
-    })?;
-        let parent_snapshot = processor
-        .crud_store
-        .get_turn_execution_security_snapshot(parent_turn_id)
-        .await?
-        .ok_or_else(|| {
-            anyhow!(
-                "parent turn `{}` is missing execution security snapshot for task agent spec `{}`",
-                parent_turn_id,
-                agent_spec.id
-            )
-        })?
-        .snapshot;
         let execution_backend = match runtime_kind {
             CLIAgentRuntimeKind::Codex => {
                 crate::turn_security::TurnSecurityResolverExecutionBackend::CodexCli {
@@ -11920,6 +12049,34 @@ async fn resolve_task_child_cli_execution_security_snapshot(
                 }
             }
         };
+        if parent.linked.is_some() {
+            return crate::turn_security::resolve_linked_task_security(
+                workspace_id,
+                child_thread_id,
+                child_turn_id,
+                security_cap,
+                child_permission_profile,
+                execution_backend,
+            );
+        }
+        let parent_turn_id = parent.parent_turn_id.as_deref().ok_or_else(|| {
+        anyhow!(
+            "task agent spec `{}` cannot start child turn without parent turn security snapshot",
+            agent_spec.id
+        )
+    })?;
+        let parent_snapshot = processor
+        .crud_store
+        .get_turn_execution_security_snapshot(parent_turn_id)
+        .await?
+        .ok_or_else(|| {
+            anyhow!(
+                "parent turn `{}` is missing execution security snapshot for task agent spec `{}`",
+                parent_turn_id,
+                agent_spec.id
+            )
+        })?
+        .snapshot;
         let mut snapshot = crate::turn_security::resolve_task_child_execution_security_for_backend(
             workspace_id,
             parent_turn_id,
@@ -11978,6 +12135,51 @@ async fn resolve_task_parent_execution_authorization_context(
     parent: &TaskParentRuntimeContext,
     execution_context: Option<crate::authorization::ExecutionAuthorizationContext>,
 ) -> Result<RevalidatedTaskExecutionAuthorizationContext> {
+    if let Some(origin) = parent.linked.as_ref() {
+        let launch: pioneer_protocol::linked_tasks::TaskLaunch =
+            serde_json::from_str(&origin.admission)?;
+        let revision = processor.current_authorization_revision().await?;
+        let context = if let Some(saved) = execution_context {
+            anyhow::ensure!(
+                saved.linked_task_id() == Some(task.id.as_str()),
+                "recovered Task origin changed"
+            );
+            saved
+        } else {
+            let fingerprint = if let Some(AgentExecutionBackend::ApiProvider { provider }) =
+                &launch.backend
+            {
+                Some(
+                    processor
+                        .provider_registry()
+                        .available_authority_fingerprint_for_workspace(&task.workspace_id, provider)
+                        .map_err(task_provider_authority_start_error)?
+                        .as_str()
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+            crate::authorization::ExecutionAuthorizationContext::linked_task(
+                origin,
+                &launch,
+                revision,
+                fingerprint,
+            )?
+        };
+        context.verify_current_provider_authority(processor.provider_registry().as_ref())?;
+        let revalidation = context
+            .revalidate_linked(
+                &processor.crud_store,
+                crate::authorization::ResourceAction::TaskCreate,
+                revision,
+            )
+            .await?;
+        return Ok(RevalidatedTaskExecutionAuthorizationContext {
+            context,
+            revalidation,
+        });
+    }
     let admission = processor
         .crud_store
         .get_task_execution_admission(task.id.as_str())
@@ -12000,7 +12202,7 @@ async fn resolve_task_parent_execution_authorization_context(
     let context = execution_context.unwrap_or(saved_context);
     if admission.workspace_id != task.workspace_id
         || admission.workspace_id != context.workspace_id()
-        || admission.root_thread_id != parent.root_thread_id
+        || Some(&admission.root_thread_id) != parent.root_thread_id.as_ref()
         || admission.root_thread_id != context.root_thread_id()
         || admission.initiating_principal_id != context.initiating_principal_id().as_str()
     {
@@ -12105,8 +12307,9 @@ pub(super) async fn resolve_task_child_execution_authorization_context(
                 },
             ),
         };
-        let mut agent_skill_overlay = if !composer_work_launch(task)?
-            .is_some_and(|work| work.mode.is_some_and(|mode| mode.is_tool_free()))
+        let mut agent_skill_overlay = if parent.linked.is_none()
+            && !composer_work_launch(task)?
+                .is_some_and(|work| work.mode.is_some_and(|mode| mode.is_tool_free()))
             && !matches!(
                 execution_backend,
                 Some(AgentExecutionBackend::CLIAgentRuntime { .. })
@@ -12681,14 +12884,38 @@ async fn render_context_policy(
     // history channel. Repeating it in the Task input would persist a second
     // transcript and make inherited work look like the child's new command.
     // Previously accepted legacy arrays retain their explicit compatibility path.
-    let history_is_separate = frozen_parent_history
-        .is_some_and(|history| history.iter().all(|message| message.provenance.is_some()));
+    let linked_history = if let Some(origin) = &parent.linked {
+        let launch: pioneer_protocol::linked_tasks::TaskLaunch =
+            serde_json::from_str(&origin.admission)?;
+        Some(
+            launch
+                .context
+                .into_iter()
+                .map(serde_json::from_value)
+                .collect::<serde_json::Result<Vec<_>>>()?,
+        )
+    } else {
+        None
+    };
+    // The source already selected whole turns. A single turn can contain
+    // several messages, so a second message-count limit would drop context.
+    let local_limit = |limit: Option<usize>| {
+        if linked_history.is_some() {
+            None
+        } else {
+            limit
+        }
+    };
+    let frozen_parent_history = linked_history.as_deref().or(frozen_parent_history);
+    let history_is_separate = linked_history.is_none()
+        && frozen_parent_history
+            .is_some_and(|history| history.iter().all(|message| message.provenance.is_some()));
     let Some(policy) = agent_spec.context_policy.as_ref() else {
         if history_is_separate {
             return Ok(None);
         }
         let rendered = match frozen_parent_history {
-            Some(history) => render_frozen_parent_history(history, Some(6), true),
+            Some(history) => render_frozen_parent_history(history, local_limit(Some(6)), true),
             None => render_parent_history(processor, parent, Some(6)).await?,
         };
         return Ok(rendered.map(frame_background_context));
@@ -12715,7 +12942,7 @@ async fn render_context_policy(
             match frozen_parent_history {
                 Some(history) => Ok(render_frozen_parent_history(
                     history,
-                    max_turns,
+                    local_limit(max_turns),
                     policy.include_parent_summary,
                 )),
                 None => render_parent_history(processor, parent, max_turns).await,
@@ -12726,7 +12953,7 @@ async fn render_context_policy(
             match frozen_parent_history {
                 Some(history) => Ok(render_frozen_parent_history(
                     history,
-                    max_turns,
+                    local_limit(max_turns),
                     policy.include_parent_summary,
                 )),
                 None => render_parent_history(processor, parent, max_turns).await,
@@ -12780,7 +13007,7 @@ fn render_frozen_parent_history(
         parts.push(summary);
     }
 
-    let max_messages = max_turns.unwrap_or(6).max(1).saturating_mul(2);
+    let max_messages = max_turns.map(|turns| turns.max(1).saturating_mul(2));
     let conversation = history
         .iter()
         .filter_map(|message| {
@@ -12793,7 +13020,7 @@ fn render_frozen_parent_history(
             (!content.is_empty()).then(|| format!("{label}: {content}"))
         })
         .collect::<Vec<_>>();
-    let start = conversation.len().saturating_sub(max_messages);
+    let start = max_messages.map_or(0, |limit| conversation.len().saturating_sub(limit));
     if start < conversation.len() {
         parts.push(format!(
             "Recent parent thread context:\n{}",
@@ -12816,11 +13043,10 @@ async fn render_parent_history(
     max_turns: Option<usize>,
 ) -> Result<Option<String>> {
     let mut parts = Vec::new();
-
     let max_turns = max_turns.unwrap_or(6).max(1);
     let parent_workspace_id = processor
         .crud_store
-        .get_thread_by_id(parent.parent_thread_id.as_str())
+        .get_thread_by_id(parent.local_parent()?)
         .await
         .ok()
         .flatten()
@@ -12830,7 +13056,7 @@ async fn render_parent_history(
             .crud_store
             .get_thread_causally_closed_conversation_history_with_artifacts(
                 workspace_id,
-                parent.parent_thread_id.as_str(),
+                parent.local_parent()?,
                 max_turns,
             )
             .await
@@ -12838,10 +13064,7 @@ async fn render_parent_history(
     } else {
         processor
             .crud_store
-            .get_thread_causally_closed_conversation_history(
-                parent.parent_thread_id.as_str(),
-                max_turns,
-            )
+            .get_thread_causally_closed_conversation_history(parent.local_parent()?, max_turns)
             .await
             .unwrap_or_default()
     };
@@ -12939,7 +13162,7 @@ impl TaskAgentResultExtractor {
     async fn extract_with_artifact_mode(
         processor: &Arc<MessageProcessor>,
         task_run_turn: &TaskRunTurn,
-        lineage: &TaskThreadLineage,
+        lineage: &Option<TaskThreadLineage>,
         artifact_mode: TaskAgentResultArtifactMode,
     ) -> Result<TaskAgentResultExtraction> {
         let task_response = match processor
@@ -13005,7 +13228,7 @@ impl TaskAgentResultExtractor {
         processor: &Arc<MessageProcessor>,
         task_response: &TaskGetResponse,
         task_run_turn: &TaskRunTurn,
-        lineage: &TaskThreadLineage,
+        lineage: &Option<TaskThreadLineage>,
         result: TaskResult,
         artifact_mode: TaskAgentResultArtifactMode,
     ) -> Result<TaskAgentResultExtraction> {
@@ -13023,6 +13246,11 @@ impl TaskAgentResultExtractor {
             &result,
         )
         .await?;
+        // Linked artifacts belong to the execution workspace. There is no
+        // parent artifact namespace or cross-Gateway artifact grant.
+        let Some(lineage) = lineage else {
+            return Ok(Ok(result));
+        };
         match artifact_mode {
             TaskAgentResultArtifactMode::FinalResult => {
                 task_artifacts::normalize_task_result_artifacts(
@@ -13960,11 +14188,12 @@ mod tests {
             completed_at: None,
         };
         let parent = TaskParentRuntimeContext {
-            parent_thread_id: "thread-parent".to_owned(),
+            linked: None,
+            parent_thread_id: Some("thread-parent".to_owned()),
             parent_turn_id: Some("turn-parent".to_owned()),
-            presentation_thread_id: "thread-parent".to_owned(),
-            home_root_thread_id: "thread-parent".to_owned(),
-            root_thread_id: "thread-parent".to_owned(),
+            presentation_thread_id: Some("thread-parent".to_owned()),
+            home_root_thread_id: Some("thread-parent".to_owned()),
+            root_thread_id: Some("thread-parent".to_owned()),
         };
 
         let detached = task_hook_runtime_context(
@@ -15287,14 +15516,17 @@ mod tests {
             &processor,
             task.workspace_id.as_str(),
             &TaskParentRuntimeContext {
-                presentation_thread_id: lineage
-                    .created_by_thread_id
-                    .clone()
-                    .unwrap_or_else(|| lineage.parent_thread_id.clone()),
-                parent_thread_id: lineage.parent_thread_id,
+                linked: None,
+                presentation_thread_id: Some(
+                    lineage
+                        .created_by_thread_id
+                        .clone()
+                        .unwrap_or_else(|| lineage.parent_thread_id.clone()),
+                ),
+                parent_thread_id: Some(lineage.parent_thread_id),
                 parent_turn_id: lineage.created_by_turn_id,
-                home_root_thread_id: lineage.root_thread_id.clone(),
-                root_thread_id: lineage.root_thread_id,
+                home_root_thread_id: Some(lineage.root_thread_id.clone()),
+                root_thread_id: Some(lineage.root_thread_id),
             },
         )
         .await

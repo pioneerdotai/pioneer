@@ -28,10 +28,14 @@ pub async fn validate_agent_thread_creation(
     if execution.workspace_id != input.thread.workspace_id {
         bail!("agent Thread creator execution belongs to another workspace");
     }
+    let home = execution
+        .home_root_thread_id
+        .as_deref()
+        .context("Internal Thread creation requires local collaboration")?;
     match (&input.lineage, &input.route) {
         (Some(lineage), None) => {
             if lineage.child_thread_id != input.thread.id
-                || lineage.root_thread_id != execution.home_root_thread_id
+                || lineage.root_thread_id != home
                 || lineage.created_by_turn_id.is_none()
                 || lineage.created_by_thread_id.as_deref()
                     != Some(lineage.parent_thread_id.as_str())
@@ -49,7 +53,7 @@ pub async fn validate_agent_thread_creation(
             if parent.workspace_id != execution.workspace_id {
                 bail!("agent internal Thread parent belongs to another workspace");
             }
-            if lineage.parent_thread_id == execution.home_root_thread_id {
+            if lineage.parent_thread_id == home {
                 if lineage.depth != 1 {
                     bail!("agent internal Thread root-child depth is invalid");
                 }
@@ -62,7 +66,7 @@ pub async fn validate_agent_thread_creation(
                     .await
                     .context("failed to validate agent internal Thread parent lineage")?
                     .context("agent internal Thread parent has no durable lineage")?;
-                if parent_lineage.root_thread_id != execution.home_root_thread_id
+                if parent_lineage.root_thread_id != home
                     || parent_lineage.depth.checked_add(1) != Some(lineage.depth)
                 {
                     bail!("agent internal Thread parent lineage is outside its capsule");
@@ -72,8 +76,7 @@ pub async fn validate_agent_thread_creation(
         (None, Some(route))
             if route.destination_thread_id == input.thread.id
                 && route.source_execution_id == execution.id
-                && route.source_capsule_id.as_deref()
-                    == Some(execution.home_root_thread_id.as_str())
+                && route.source_capsule_id.as_deref() == Some(home)
                 && route.destination_capsule_id.as_deref() == Some(input.thread.id.as_str()) => {}
         _ => bail!("agent Thread creation must persist exact internal lineage or a new-root route"),
     }

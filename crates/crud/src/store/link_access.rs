@@ -1,8 +1,90 @@
-use crate::CrudStore;
+use crate::{CrudStore, LinkedTaskOrigin, LinkedTaskReference};
 use anyhow::Result;
 use pioneer_crud_access::link_access;
+use pioneer_crud_tasks::linked;
 use pioneer_protocol::gateway_links::{Grant, Space};
+use sea_orm::TransactionTrait;
 impl CrudStore {
+    pub async fn reserve_linked_task(&self, r: LinkedTaskReference) -> Result<LinkedTaskReference> {
+        let tx = self.connection.begin().await?;
+        let reference = linked::reserve(&tx, r).await?;
+        tx.commit().await?;
+        Ok(reference)
+    }
+    pub async fn linked_task_turn(&self, id: &str) -> Result<Option<(String, String)>> {
+        linked::linked_turn(&self.connection, id).await
+    }
+    pub async fn includes_incoming_task(&self, tasks: &[String], runs: &[String]) -> Result<bool> {
+        linked::includes_incoming(&self.connection, tasks, runs).await
+    }
+    pub async fn linked_task_origin(&self, id: &str) -> Result<Option<LinkedTaskOrigin>> {
+        linked::origin(&self.connection, id).await
+    }
+    pub async fn incoming_linked_task(
+        &self,
+        pair: &str,
+        request: &str,
+    ) -> Result<Option<LinkedTaskOrigin>> {
+        linked::incoming(&self.connection, pair, request).await
+    }
+    pub async fn linked_task_by_request(
+        &self,
+        pair: &str,
+        request: &str,
+    ) -> Result<Option<LinkedTaskReference>> {
+        linked::by_request(&self.connection, pair, request).await
+    }
+    pub async fn linked_task_reference(&self, id: &str) -> Result<Option<LinkedTaskReference>> {
+        linked::reference(&self.connection, id).await
+    }
+    pub async fn remember_linked_task(
+        &self,
+        r: &LinkedTaskReference,
+        id: &str,
+        revision: i64,
+        anchor: String,
+    ) -> Result<bool> {
+        let tx = self.connection.begin().await?;
+        let changed = linked::remember(&tx, r, id, revision, anchor).await?;
+        tx.commit().await?;
+        Ok(changed)
+    }
+    pub async fn has_linked_tasks(&self, pair: &str) -> Result<bool> {
+        linked::has_linked_tasks(&self.connection, pair).await
+    }
+    pub async fn linked_thread_references(
+        &self,
+        workspace: &str,
+        thread: &str,
+        after: &str,
+    ) -> Result<Vec<LinkedTaskReference>> {
+        linked::thread_references(&self.connection, workspace, thread, after).await
+    }
+    pub async fn linked_task_references(
+        &self,
+        pair: &str,
+        after: &str,
+    ) -> Result<Vec<LinkedTaskReference>> {
+        linked::references(&self.connection, pair, after).await
+    }
+    pub async fn linked_task_origins(
+        &self,
+        pair: &str,
+        after: &str,
+    ) -> Result<Vec<LinkedTaskOrigin>> {
+        linked::origins(&self.connection, pair, after).await
+    }
+    pub async fn revoke_linked_task_reference(
+        &self,
+        id: &str,
+        pending: bool,
+        anchor: Option<String>,
+    ) -> Result<()> {
+        linked::revoke_reference(&self.connection, id, pending, anchor).await
+    }
+    pub async fn revoke_linked_task_origin(&self, id: &str) -> Result<()> {
+        linked::revoke_origin(&self.connection, id).await
+    }
     pub async fn link_spaces(&self) -> Result<Vec<Space>> {
         link_access::spaces(&self.connection).await
     }

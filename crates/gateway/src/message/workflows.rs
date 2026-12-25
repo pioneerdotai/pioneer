@@ -255,8 +255,8 @@ impl MessageProcessor {
                     )
                     .await?;
                 let gate = AuthorizationService::new().authorize_action(
-                    current.principal().kind,
-                    current.principal().role_key.as_ref(),
+                    current.principal()?.kind,
+                    current.principal()?.role_key.as_ref(),
                     action,
                 );
                 let resolver = AuthorizationResolver::new(self.crud_store.as_ref().clone());
@@ -265,7 +265,7 @@ impl MessageProcessor {
                     let version = file["versionId"].as_str().context("invalid_resume_data")?;
                     let proof = resolver
                         .authorize_artifact(
-                            current.principal(),
+                            current.principal()?,
                             &gate,
                             action,
                             id,

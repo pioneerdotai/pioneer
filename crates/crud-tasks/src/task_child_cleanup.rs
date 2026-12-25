@@ -40,7 +40,15 @@ const READY: &str = r#"
     )
     AND t.turn_kind = 'conversation'
     AND t.status IN ('completed', 'failed', 'interrupted')
-    AND EXISTS (
+    AND (EXISTS (
+        SELECT 1 FROM linked_task_origin origin
+        JOIN task_run_thread_binding binding ON binding.task_id=origin.id AND binding.run_id=r.id
+        JOIN thread child ON child.id=binding.thread_id AND child.workspace_id=origin.workspace_id
+        JOIN turn_event_projection_stream_state state ON state.turn_id=t.id AND state.thread_id=child.id
+        WHERE origin.id=r.task_id AND child.id=t.thread_id AND child.origin_kind='task_run'
+            AND state.status='healthy' AND state.accepted_terminal_sequence IS NOT NULL
+            AND state.projected_through_sequence>=state.accepted_terminal_sequence
+    ) OR EXISTS (
         SELECT 1 FROM thread_lineage l
         JOIN task owner_task ON owner_task.id = r.task_id
         JOIN "turn" parent ON parent.id = l.created_by_turn_id
@@ -103,7 +111,7 @@ const READY: &str = r#"
                             )
                     ))
             )
-    )
+    ))
 "#;
 
 /// None: the aggregate is still owned by ordinary child reconciliation.

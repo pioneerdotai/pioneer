@@ -37,6 +37,7 @@ mod cli_runtime;
 mod client_projection;
 mod gateway_endpoint;
 pub mod gateway_links;
+pub mod linked_tasks;
 mod webhook;
 pub use webhook::{WebhookEncoding, WebhookInput, WebhookTarget};
 mod id;

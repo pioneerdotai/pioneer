@@ -53,6 +53,7 @@ pub fn build_task_actor_contract(
     let delivery_policy = task.delivery_policy.as_ref();
     let enabled = delivery_policy.is_some_and(|policy| policy.mode != TaskDeliveryMode::None);
     let delivery = TaskDeliveryActorContract {
+        linked_request_id: context.linked_origin.as_ref().map(|o| o.request_id.clone()),
         enabled,
         destination_thread_id: delivery_policy.and_then(|policy| policy.thread_id.clone()),
         destination_user_id: delivery_policy

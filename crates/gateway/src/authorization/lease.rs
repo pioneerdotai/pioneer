@@ -58,7 +58,7 @@ pub(crate) struct ExecutionLeaseGuard {
     pub(crate) policy_generation: u64,
     pub(crate) actor_principal_id: PrincipalId,
     pub(crate) actor_session_id: pioneer_protocol::AuthSessionId,
-    pub(crate) authorizing_principal_id: PrincipalId,
+    pub(crate) authorizing_principal_id: Option<PrincipalId>,
     pub(crate) admitted_policy_generation: u64,
 }
 
@@ -106,6 +106,17 @@ impl ExecutionLeaseRegistry {
     ) -> Result<ExecutionLeaseGuard> {
         if execution_id.trim().is_empty() || execution_id != execution_id.trim() {
             bail!("execution lease requires an exact execution id");
+        }
+        if context.linked_task_id().is_some() {
+            return self
+                .linked_guard(
+                    store,
+                    execution_id,
+                    context,
+                    context.continuation_action(),
+                    policy_generation,
+                )
+                .await;
         }
         let continuation_action = context.continuation_action();
         let immutable_actions = context
@@ -160,7 +171,7 @@ impl ExecutionLeaseRegistry {
             policy_generation: projected.projected_policy_generation,
             actor_principal_id: projected.actor_principal_id.clone(),
             actor_session_id: projected.actor_session_id.clone(),
-            authorizing_principal_id: authorizing_principal.principal_id,
+            authorizing_principal_id: Some(authorizing_principal.principal_id),
             admitted_policy_generation: projected.admitted_policy_generation,
         };
         self.leases
@@ -170,6 +181,27 @@ impl ExecutionLeaseRegistry {
         Ok(guard)
     }
 
+    async fn linked_guard(
+        &self,
+        store: &CrudStore,
+        execution_id: &str,
+        context: &ExecutionAuthorizationContext,
+        action: ResourceAction,
+        generation: u64,
+    ) -> Result<ExecutionLeaseGuard> {
+        context.revalidate_linked(store, action, generation).await?;
+        if store.native_cancellation_was_accepted(execution_id).await? {
+            bail!("linked execution cancelled")
+        }
+        Ok(ExecutionLeaseGuard {
+            execution_id: execution_id.to_owned(),
+            policy_generation: generation,
+            actor_principal_id: context.initiating_principal_id().clone(),
+            actor_session_id: context.initiating_session_id().clone(),
+            authorizing_principal_id: None,
+            admitted_policy_generation: context.policy_revision(),
+        })
+    }
     pub(crate) async fn guard(
         &self,
         store: &CrudStore,
@@ -177,6 +209,20 @@ impl ExecutionLeaseRegistry {
         action: ResourceAction,
         current_policy_generation: u64,
     ) -> Result<ExecutionLeaseGuard> {
+        if !self.leases.read().await.contains_key(execution_id)
+            && store.linked_task_turn(execution_id).await?.is_some()
+        {
+            let context = ExecutionAuthorizationContext::load_for_turn(store, execution_id).await?;
+            return self
+                .linked_guard(
+                    store,
+                    execution_id,
+                    &context,
+                    action,
+                    current_policy_generation,
+                )
+                .await;
+        }
         let scope = pioneer_crud::resolve_turn_authorization_scope(
             &store.database_connection(),
             execution_id,
@@ -260,7 +306,7 @@ impl ExecutionLeaseRegistry {
             policy_generation: projected_policy_generation,
             actor_principal_id,
             actor_session_id,
-            authorizing_principal_id,
+            authorizing_principal_id: Some(authorizing_principal_id),
             admitted_policy_generation,
         })
     }
@@ -308,11 +354,25 @@ impl ExecutionLeaseRegistry {
         action: ResourceAction,
         current_policy_generation: u64,
     ) -> Result<RevalidatedExecutionAuthorization> {
+        if context.linked_task_id().is_some() {
+            context
+                .verify_turn_scope(store, workspace_id, thread_id, turn_id)
+                .await?;
+            return context
+                .revalidate_linked(store, action, current_policy_generation)
+                .await;
+        }
         let guard = self
             .guard(store, turn_id, action, current_policy_generation)
             .await?;
-        let principal =
-            collaboration_authority_principal(store, &guard.authorizing_principal_id).await?;
+        let principal = collaboration_authority_principal(
+            store,
+            guard
+                .authorizing_principal_id
+                .as_ref()
+                .context("local collaboration required")?,
+        )
+        .await?;
         context
             .revalidate_for_collaborator(
                 store,
@@ -333,6 +393,11 @@ impl ExecutionLeaseRegistry {
         action: ResourceAction,
         current_policy_generation: u64,
     ) -> Result<RevalidatedExecutionAuthorization> {
+        if context.linked_task_id().is_some() {
+            return context
+                .revalidate_linked(store, action, current_policy_generation)
+                .await;
+        }
         if !context.grants_action(action) {
             bail!(
                 "execution admission manifest does not grant action `{}`",
@@ -1375,7 +1440,7 @@ mod tests {
                     .revalidate_context(&store, &context, ResourceAction::TaskCreate, 2)
                     .await
                     .expect("remaining thread Member keeps shared Task authority");
-                assert_eq!(revalidated.principal().principal_id.as_str(), MEMBER_B_ID);
+                assert_eq!(revalidated.principal().unwrap().principal_id.as_str(), MEMBER_B_ID);
             }.await;
             Ok(())
         }).await.unwrap();

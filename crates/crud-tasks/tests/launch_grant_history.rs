@@ -56,6 +56,7 @@ async fn insert_task_actor_contract<C: ConnectionTrait>(
         },
     };
     let delivery = pioneer_protocol::TaskDeliveryActorContract {
+        linked_request_id: None,
         enabled: false,
         destination_thread_id: None,
         destination_user_id: None,

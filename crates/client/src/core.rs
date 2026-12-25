@@ -1638,7 +1638,22 @@ impl ClientCore {
             GatewayWsEvent::Notification {
                 notification: GatewayNotification::AuthorizationProjectionChanged(change),
                 ..
-            } => self.observe_policy_change(change),
+            } => {
+                // A linked view can lose its execution route without a policy revision.
+                if let pioneer_protocol::AuthorizationChangeScope::Thread { thread_id, .. } =
+                    &change.affected
+                    && thread_id.starts_with("linked/")
+                    && change.change == pioneer_protocol::AuthorizationChangeKind::ResourceSelector
+                {
+                    self.invalidate_thread_capabilities(Some(thread_id));
+                    self.thread_capability_intent(
+                        crate::threads::capabilities::ThreadCapabilityIntent::Observe {
+                            thread_id: thread_id.clone(),
+                        },
+                    );
+                }
+                self.observe_policy_change(change)
+            }
             _ => {}
         }
     }

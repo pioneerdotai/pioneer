@@ -11,10 +11,10 @@ use tokio::{
 };
 
 const DEADLINE: Duration = Duration::from_secs(24);
-const READ_IDLE: Duration = Duration::from_secs(90);
-const MAX_RECORD: usize = 8 * 1024 * 1024;
-const CHUNK: usize = 2800;
-const PARALLEL: usize = 4;
+pub(super) const READ_IDLE: Duration = Duration::from_secs(90);
+pub(super) const MAX_RECORD: usize = 8 * 1024 * 1024;
+pub(super) const CHUNK: usize = 2800;
+pub(super) const PARALLEL: usize = 4;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
@@ -56,6 +56,7 @@ pub struct Peer {
     pub machine: Machine,
     pub status: Status,
     pub compatible: bool,
+    pub tasks: bool,
 }
 
 pub(super) struct Call {
@@ -317,6 +318,7 @@ impl Links {
                     machine: r.link.peer.clone(),
                     revision: r.link.revision.clone(),
                     status,
+                    tasks: live.is_some_and(|p| !p.tasks.is_empty()),
                     compatible: live.is_some_and(|p| !p.catalogs.is_empty()),
                 }
             })
@@ -366,10 +368,12 @@ impl Links {
         ch: &mut Channel,
         dialer: bool,
         mut rx: mpsc::Receiver<Call>,
+        mut task_rx: mpsc::Receiver<tasks::Call>,
     ) -> Result<()> {
         let (writer, mut writes) = mpsc::channel::<Frame>(8);
         let mut jobs = FuturesUnordered::new();
         let mut waiting = HashMap::<u64, Pending>::new();
+        let mut tasks = tasks::Exchange::new(self, r, writer.clone());
         let mut seq = 0u64;
         let mut ping = false;
         let mut deadline = Instant::now() + DEADLINE;
@@ -381,7 +385,11 @@ impl Links {
                 .map(|p| p.expires)
                 .min()
                 .unwrap_or(deadline);
+            let task_deadline = tasks.expiry();
             let outgoing = tokio::select! {
+                _=sleep_until(task_deadline.unwrap_or(deadline)), if task_deadline.is_some()=>{ tasks.expire();continue; }
+                Some(())=tasks.jobs.next()=>continue,
+                Some(call)=task_rx.recv(), if tasks.available()=>{seq=seq.wrapping_add(1); tasks.start(seq,call)?;continue; }
                 _ = sleep_until(deadline) => return Err(Problem::Unreachable),
                 _ = sleep_until(expires), if !waiting.is_empty() => {
                     let now=Instant::now();
@@ -417,6 +425,11 @@ impl Links {
                         self.mark_seen(r).await;
                         continue;
                     }
+                    Frame::TaskPart{id,response,offset,last,data} if ch.tasks=>{
+                        tasks.receive(id,response,offset,last,data)?;
+                        continue;
+                    }
+                    Frame::TaskFailed{id,problem} if ch.tasks=>{tasks.fail(id,problem);continue;}
                     Frame::Catalog { id, query } if ch.catalog => {
                         if jobs.len() < PARALLEL
                             && let Some(source) = self.source.get()
