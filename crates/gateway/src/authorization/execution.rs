@@ -5338,8 +5338,9 @@ mod tests {
                 // admission that originally had only collaborative memory authority.
                 proof.admitted_principal_id = PrincipalId::new(owner).unwrap();
                 proof.admitted_role_key = "member".to_owned();
-                proof.principal.kind = PrincipalKind::Superuser;
-                proof.principal.role_key = None;
+                let principal = proof.principal.as_mut().expect("collaborator principal");
+                principal.kind = PrincipalKind::Superuser;
+                principal.role_key = None;
                 assert_eq!(
                     proof.memory_runtime_principal_policy(&store).await.unwrap(),
                     RuntimePrincipalPolicy::ScopedCollaboration,

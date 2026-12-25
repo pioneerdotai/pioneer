@@ -660,7 +660,7 @@ async fn delegated_root_route_survives_creator_completion_and_persisted_descenda
     let mut foreign = creator.into_active_model();
     let foreign_id = pioneer_crud::canonical_agent_id('E', "foreign-capsule");
     foreign.id = Set(foreign_id.clone());
-    foreign.home_root_thread_id = Set(route.destination_thread_id.clone());
+    foreign.home_root_thread_id = Set(Some(route.destination_thread_id.clone()));
     foreign.insert(&db).await.unwrap();
     assert!(
         pioneer_crud::list_agent_delegation_routes_for_source(
@@ -1260,7 +1260,10 @@ async fn inherited_configuration_survives_visible_thread_creation_message_and_st
         home_execution.work_graph_root_execution_id,
         facts.root_execution_id.as_str()
     );
-    assert_eq!(home_execution.home_root_thread_id, context.thread_id);
+    assert_eq!(
+        home_execution.home_root_thread_id.as_ref(),
+        Some(&context.thread_id)
+    );
     assert_eq!(
         u64::try_from(home_execution.execution_generation).unwrap(),
         facts.execution_generation + 1
@@ -3372,7 +3375,10 @@ async fn delegated_root_first_dispatch_replay_and_stop_have_an_independent_owner
             execution.work_graph_root_execution_id,
             source.root_execution_id.as_str()
         );
-        assert_eq!(execution.home_root_thread_id, params.thread_id);
+        assert_eq!(
+            execution.home_root_thread_id.as_ref(),
+            Some(&params.thread_id)
+        );
         assert!(
             processor
                 .crud_store

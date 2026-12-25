@@ -2478,15 +2478,15 @@ fn cli_foreground_child_turn_admits_the_selected_runtime_before_tool_projection(
                 crate::message::agent_action_tools::root_agent_execution_id_for_turn(&turn_id)
             );
             assert!(execution.parent_execution_id.is_none() && execution.parent_task_id.is_none());
+            let parent_binding = processor
+                .crud_store
+                .get_cli_runtime_turn_binding(&parent_turn_id)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 execution.home_root_thread_id,
-                processor
-                    .crud_store
-                    .get_cli_runtime_turn_binding(&parent_turn_id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .thread_id
+                Some(parent_binding.thread_id)
             );
             let presentation = pioneer_crud::load_current_agent_presentation_snapshot(
                 &database,
@@ -6946,7 +6946,10 @@ fn ordinary_cli_delegated_root_dispatch_uses_cli_attempt_and_replays_without_nat
                 .unwrap();
                 assert!(execution.parent_execution_id.is_none());
                 assert_eq!(execution.work_graph_root_execution_id, execution.id);
-                assert_eq!(execution.home_root_thread_id, params.thread_id);
+                assert_eq!(
+                    execution.home_root_thread_id.as_ref(),
+                    Some(&params.thread_id)
+                );
                 assert!(
                     processor
                         .crud_store

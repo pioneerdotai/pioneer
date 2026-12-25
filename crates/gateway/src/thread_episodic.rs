@@ -7383,6 +7383,7 @@ mod tests {
                 is_current: Set(false),
                 created_at: Set(now),
                 updated_at: Set(now),
+                recent_window_hours: sea_orm::NotSet,
             })
             .exec(&store.database_connection())
             .await
