@@ -243,15 +243,14 @@ fn desktop_foundation_is_narrow() {
         // Neither owns domain policy, transport or byte caching. Every other
         // module remains a value/registration seam; exceptions stay closed.
         if !["package_upload.rs", "image_views.rs"].contains(&name.as_str()) {
-            // The shared picker holds only GPUI search and popover state.
-            let picker_text;
-            let checked = if name == "model_picker.rs" {
-                picker_text = text
+            let checked = match name.as_str() {
+                // The shared picker holds only GPUI search and popover state.
+                "model_picker.rs" => text
                     .replace("Entity<InputState>", "InputState")
-                    .replace("Entity<PopoverState>", "PopoverState");
-                picker_text.as_str()
-            } else {
-                text
+                    .replace("Entity<PopoverState>", "PopoverState"),
+                // The shared editor borrows the form's GPUI Kit OTP input.
+                "gateway_code_input.rs" => text.replace("&Entity<OtpState>", "&OtpState"),
+                _ => text.to_owned(),
             };
             assert!(
                 !checked.contains("Entity<") && !checked.contains("ClientCore"),

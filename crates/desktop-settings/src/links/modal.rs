@@ -2,11 +2,11 @@ use super::*;
 use crate::one_time_code::one_time_code_field;
 use pioneer_desktop_foundation::gateway_code_input;
 
-struct Body {
+struct GatewayLinkDialogBody {
     page: Entity<LinksPage>,
     _observe: Subscription,
 }
-impl Render for Body {
+impl Render for GatewayLinkDialogBody {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.page.update(cx, |p, cx| p.body(window, cx))
     }
@@ -86,7 +86,7 @@ impl LinksPage {
             self.send(Command::Invite, cx)
         }
         let page = cx.entity();
-        let body = cx.new(|cx| Body {
+        let body = cx.new(|cx| GatewayLinkDialogBody {
             _observe: cx.observe(&page, |_, _, cx| cx.notify()),
             page: page.clone(),
         });

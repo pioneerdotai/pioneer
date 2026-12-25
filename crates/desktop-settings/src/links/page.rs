@@ -588,7 +588,7 @@ impl LinksPage {
                     )
                 });
             if editing {
-                let drag = Drag(i, address(r));
+                let drag = GatewayRouteDrag(i, address(r));
                 row = row.child(hint(format!("{:02}", i + 1), cx));
                 group = group.child(
                     div()
@@ -596,7 +596,7 @@ impl LinksPage {
                         .cursor_move()
                         .child(row)
                         .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
-                        .on_drop(cx.listener(move |p, drag: &Drag, _, cx| {
+                        .on_drop(cx.listener(move |p, drag: &GatewayRouteDrag, _, cx| {
                             if let Some(order) = &mut p.order
                                 && drag.0 < order.len()
                                 && i < order.len()
@@ -656,8 +656,8 @@ impl LinksPage {
     }
 }
 #[derive(Clone)]
-struct Drag(usize, String);
-impl Render for Drag {
+struct GatewayRouteDrag(usize, String);
+impl Render for GatewayRouteDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .rounded_lg()
