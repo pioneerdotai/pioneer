@@ -34,7 +34,8 @@ pub async fn task_finalization_revision_for_connection<C: ConnectionTrait>(
             .collect::<Result<Vec<_>>>()?;
     tasks.sort_by(|left, right| left.id.cmp(&right.id));
 
-    if tasks.is_empty() {
+    let links = crate::linked::attached_for_turn(db, thread_id, turn_id).await?;
+    if tasks.is_empty() && links.is_empty() {
         return Ok(TaskFinalizationRevision {
             token: "tasks:0".to_owned(),
             attached_task_count: 0,
@@ -82,9 +83,23 @@ pub async fn task_finalization_revision_for_connection<C: ConnectionTrait>(
         &candidates,
     ))
     .context("failed to encode attached-task finalization revision")?;
-    let digest = hex::encode(Sha256::digest(encoded));
+    // Keep the original token byte-for-byte when there are no remote
+    // dependencies. The card preview and transport frontier are not outcomes.
+    let mut hasher = Sha256::new();
+    hasher.update(encoded);
+    for r in &links {
+        hasher.update(serde_json::to_vec(&(
+            &r.id,
+            &r.remote_task_id,
+            &r.run_id,
+            r.revoked,
+            &r.observation,
+        ))?);
+    }
+    let digest = hex::encode(hasher.finalize());
+    let count = tasks.len() + links.len();
     Ok(TaskFinalizationRevision {
-        token: format!("tasks:{}:{digest}", tasks.len()),
-        attached_task_count: tasks.len(),
+        token: format!("tasks:{count}:{digest}"),
+        attached_task_count: count,
     })
 }

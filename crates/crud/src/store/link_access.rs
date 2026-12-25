@@ -7,9 +7,58 @@ use sea_orm::TransactionTrait;
 impl CrudStore {
     pub async fn reserve_linked_task(&self, r: LinkedTaskReference) -> Result<LinkedTaskReference> {
         let tx = self.connection.begin().await?;
+        if r.attached {
+            // Same lock as Turn finalization. Never dispatch on a closed Turn.
+            pioneer_crud_conversations::turn_event::lock_stream(&tx, &r.turn_id).await?;
+            let turn = pioneer_crud_conversations::turn_reads::find_turn_by_thread_and_id(
+                &tx,
+                &r.thread_id,
+                &r.turn_id,
+            )
+            .await?;
+            anyhow::ensure!(
+                turn.is_some_and(|t| t.status == "in_progress"),
+                "parent turn closed"
+            );
+        }
         let reference = linked::reserve(&tx, r).await?;
         tx.commit().await?;
         Ok(reference)
+    }
+    pub async fn resolve_linked_admission(
+        &self,
+        pair: &str,
+        workspace: &str,
+        address: &pioneer_protocol::linked_tasks::TaskAddress,
+    ) -> Result<Option<LinkedTaskOrigin>> {
+        let tx = self.connection.begin().await?;
+        let outcome = linked::resolve_admission(&tx, pair, workspace, address).await?;
+        tx.commit().await?;
+        Ok(outcome)
+    }
+    pub async fn linked_attached_for_turn(
+        &self,
+        thread: &str,
+        turn: &str,
+    ) -> Result<Vec<LinkedTaskReference>> {
+        linked::attached_for_turn(&self.connection, thread, turn).await
+    }
+    pub async fn linked_wait_references(&self, ids: &[String]) -> Result<Vec<LinkedTaskReference>> {
+        linked::wait_references(&self.connection, ids).await
+    }
+    pub async fn linked_reference_by_run(
+        &self,
+        workspace: &str,
+        root: &str,
+        run: &str,
+    ) -> Result<Option<LinkedTaskReference>> {
+        linked::by_run(&self.connection, workspace, root, run).await
+    }
+    pub async fn linked_parent_cleanup(&self, id: &str, pending: bool) -> Result<bool> {
+        linked::parent_cleanup(&self.connection, id, pending).await
+    }
+    pub async fn close_unadmitted_link(&self, id: &str) -> Result<()> {
+        linked::close_unadmitted(&self.connection, id).await
     }
     pub async fn linked_task_turn(&self, id: &str) -> Result<Option<(String, String)>> {
         linked::linked_turn(&self.connection, id).await
@@ -45,6 +94,9 @@ impl CrudStore {
         anchor: String,
     ) -> Result<bool> {
         let tx = self.connection.begin().await?;
+        if r.attached || r.run_id.is_some() || r.observation.is_some() {
+            pioneer_crud_conversations::turn_event::lock_stream(&tx, &r.turn_id).await?;
+        }
         let changed = linked::remember(&tx, r, id, revision, anchor).await?;
         tx.commit().await?;
         Ok(changed)

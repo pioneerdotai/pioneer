@@ -1812,7 +1812,10 @@
       "type": "object",
       "properties": {
         "runtime_id": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "turn_id": {
           "type": "string"
@@ -1823,7 +1826,6 @@
       },
       "required": [
         "workspace_id",
-        "runtime_id",
         "turn_id"
       ]
     },

@@ -9603,10 +9603,10 @@ impl MessageProcessor {
         timestamp: i64,
     ) -> Result<bool> {
         use pioneer_crud::CanonicalTurnEventPayload as Event;
-        let item_id = match &event {
-            Event::ItemCompleted(n) => n.item.item_id(),
-            Event::ItemUpdated(n) => n.item.item_id(),
-            Event::ItemTimeoutDetected(n) => n.item_id.as_str(),
+        let (item_id, task_anchor) = match &event {
+            Event::ItemCompleted(n) => (n.item.item_id(), matches!(n.item, TurnItem::Task { .. })),
+            Event::ItemUpdated(n) => (n.item.item_id(), matches!(n.item, TurnItem::Task { .. })),
+            Event::ItemTimeoutDetected(n) => (n.item_id.as_str(), false),
             _ => bail!("independent item lifecycle requires completion, update or timeout"),
         };
         let live = self
@@ -9616,32 +9616,43 @@ impl MessageProcessor {
                 .crud_store
                 .independent_item_uses_live_delivery(event.thread_id(), event.turn_id(), item_id)
                 .await?;
-        if live {
+        let publication = if live {
             // The unowned CRUD API preserves task/recovery authority after
             // parent Stop/replacement. Provider-owned append remains fenced.
             self.crud_store
                 .materialize_native_agent_turn_event(event, timestamp, None)
-                .await?;
-            self.kick_native_turn_event_deliveries();
+                .await
         } else {
             match event {
                 Event::ItemCompleted(n) => {
                     self.crud_store
                         .materialize_item_completed(n, timestamp)
-                        .await?
+                        .await
                 }
                 Event::ItemUpdated(n) => {
-                    self.crud_store
-                        .materialize_item_updated(n, timestamp)
-                        .await?
+                    self.crud_store.materialize_item_updated(n, timestamp).await
                 }
                 Event::ItemTimeoutDetected(n) => {
                     self.crud_store
                         .materialize_item_timeout_detected(n, timestamp)
-                        .await?
+                        .await
                 }
                 _ => unreachable!(),
             }
+        };
+        // The task card has already been appended. A pending predecessor
+        // defers projection, not the Task mutation. Preserve the original
+        // notification path: only live events have a delivery worker.
+        if let Err(error) = publication
+            && !(task_anchor
+                && error
+                    .downcast_ref::<pioneer_crud::TurnEventProjectionAfterAppendError>()
+                    .is_some_and(|projection| projection.is_pending()))
+        {
+            return Err(error);
+        }
+        if live {
+            self.kick_native_turn_event_deliveries();
         }
         Ok(live)
     }
@@ -10741,6 +10752,7 @@ impl MessageProcessor {
             .iter()
             .filter_map(|target| target.parent_task_id.clone())
             .collect::<std::collections::BTreeSet<_>>();
+        self.cancel_linked_children(thread_id, &turn.id).await?;
         // A Task becomes durably visible before its child AgentExecution is
         // admitted. Include Tasks created by this exact Turn so cancellation
         // also closes that legitimate pre-admission window instead of leaving
@@ -12898,6 +12910,60 @@ impl MessageProcessor {
         .await
     }
 
+    pub(super) async fn steer_native_parent(
+        &self,
+        params: pioneer_protocol::TurnSteerParams,
+    ) -> Result<()> {
+        let pioneer_protocol::TurnSteerParams {
+            workspace_id,
+            thread_id,
+            turn_id,
+            message,
+        } = params;
+        anyhow::ensure!(
+            !message.trim().is_empty() && message.len() <= 65536,
+            "invalid clarification"
+        );
+        let (workspace, turn) = self
+            .crud_store
+            .get_turn(&thread_id, &turn_id)
+            .await?
+            .context("missing parent")?;
+        anyhow::ensure!(
+            workspace == workspace_id
+                && turn.status == TurnStatus::InProgress
+                && self
+                    .crud_store
+                    .get_cli_runtime_turn_binding_control(&turn_id)
+                    .await?
+                    .is_none(),
+            "not an active native parent"
+        );
+        self.guard_execution_progress(&turn_id).await?;
+        let links = self
+            .crud_store
+            .linked_attached_for_turn(&thread_id, &turn_id)
+            .await?;
+        anyhow::ensure!(
+            links.iter().any(|r| !r.revoked
+                && r.workspace_id == workspace_id
+                && r.anchor
+                    .as_deref()
+                    .and_then(|a| serde_json::from_str::<pioneer_protocol::TaskTurnItem>(a).ok())
+                    .is_some_and(|a| !a.status.is_terminal())),
+            "no attached work"
+        );
+        let item = TurnItem::UserMessage {
+            id: format!("steer_{}", super::generate_id(20)),
+            text: message,
+            attachments: Vec::new(),
+        };
+        self.persist_user_message(&workspace_id, &thread_id, &turn_id, item, true)
+            .await?;
+        self.wake_linked_waits(&turn_id, true);
+        Ok(())
+    }
+
     pub(super) async fn emit_user_message_item_lifecycle_with_live_delivery(
         &self,
         workspace_id: &str,
@@ -13002,6 +13068,18 @@ impl MessageProcessor {
             attachments,
         };
 
+        self.persist_user_message(workspace_id, thread_id, turn_id, item, publish_live)
+            .await
+    }
+
+    async fn persist_user_message(
+        &self,
+        workspace_id: &str,
+        thread_id: &str,
+        turn_id: &str,
+        item: TurnItem,
+        publish_live: bool,
+    ) -> Result<()> {
         let started = pioneer_protocol::ItemStartedNotification {
             workspace_id: workspace_id.to_owned(),
             thread_id: thread_id.to_owned(),

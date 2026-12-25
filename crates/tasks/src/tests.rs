@@ -8216,6 +8216,26 @@ async fn detach_task_updates_attachment_without_cancelling() {
             .expect("detach should succeed");
 
         assert_eq!(detached.task.status, TaskStatus::Scheduled);
+        let again = runtime
+            .service()
+            .detach_task(
+                TaskMutationContext::default(),
+                TaskDetachParams {
+                    task_id: detached.task.id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(again.task.revision, detached.task.revision);
+        let lifecycle = again.task.lifecycle_policy.unwrap();
+        assert_eq!(
+            lifecycle.on_parent_cancel,
+            pioneer_protocol::TaskParentTerminalAction::KeepRunning
+        );
+        assert_eq!(
+            lifecycle.on_parent_failure,
+            pioneer_protocol::TaskParentTerminalAction::KeepRunning
+        );
         assert_eq!(
             detached.task.lifecycle_policy.unwrap().attachment,
             TaskAttachmentMode::Detached
@@ -10515,3 +10535,33 @@ async fn changing_trigger_preserves_explicit_review_and_the_current_run_snapshot
 
 #[path = "tests_subscriptions.rs"]
 mod subscriptions;
+
+#[test]
+fn linked_attachment_requires_an_immediate_agent_and_parent_cleanup() {
+    let mut params = create_params(TaskTriggerSpec::Immediate);
+    params.lifecycle_policy = Some(crate::default_lifecycle_policy_for_trigger(
+        &params.trigger.spec,
+        true,
+    ));
+    assert!(!crate::valid_linked_lifecycle(&params));
+    params.executor_kind = TaskExecutorKind::Agent;
+    assert!(crate::valid_linked_lifecycle(&params));
+    params.lifecycle_policy.as_mut().unwrap().on_parent_cancel =
+        pioneer_protocol::TaskParentTerminalAction::KeepRunning;
+    assert!(!crate::valid_linked_lifecycle(&params));
+    params.lifecycle_policy = Some(crate::default_lifecycle_policy_for_trigger(
+        &params.trigger.spec,
+        true,
+    ));
+    params.trigger.spec = TaskTriggerSpec::ScheduledAt {
+        scheduled_at: 4_000_000_000,
+        timezone: None,
+        catch_up_policy: None,
+    };
+    assert!(!crate::valid_linked_lifecycle(&params));
+    params.lifecycle_policy = Some(crate::default_lifecycle_policy_for_trigger(
+        &params.trigger.spec,
+        true,
+    ));
+    assert!(crate::valid_linked_lifecycle(&params));
+}

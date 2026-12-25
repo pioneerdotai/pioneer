@@ -29,6 +29,7 @@ mod m20261220_000024_pioneer_root_compaction;
 mod m20261221_000025_resume_message_publication;
 mod m20261224_000026_link_workspace_access;
 mod m20261224_000027_linked_tasks;
+mod m20261225_000028_attached_links;
 
 pub struct Migrator;
 
@@ -65,6 +66,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261221_000025_resume_message_publication::Migration),
             Box::new(m20261224_000026_link_workspace_access::Migration),
             Box::new(m20261224_000027_linked_tasks::Migration),
+            Box::new(m20261225_000028_attached_links::Migration),
         ]
     }
 }

@@ -545,6 +545,14 @@ pub trait TaskToolProvider: Send + Sync {
         context: TaskTurnContext,
     ) -> Result<TaskToolMaterialization, String>;
 
+    /// Clarifications accepted for this parent, in durable timeline order.
+    async fn attached_parent_input(
+        &self,
+        _context: TaskTurnContext,
+    ) -> Result<Vec<(String, String)>, String> {
+        Ok(Vec::new())
+    }
+
     /// Read the parent task gate as one logical snapshot.  The default is
     /// retained for lightweight providers and test doubles; the Gateway
     /// implementation overrides it with a single Task Service wait snapshot.

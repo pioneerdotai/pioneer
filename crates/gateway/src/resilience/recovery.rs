@@ -2210,6 +2210,62 @@ impl RecoveryCoordinator {
             // accepted outcome for that scan instead of synthesizing a restart.
             return Ok(());
         }
+        if matches!(
+            execution.executor_kind,
+            TurnExecutorKind::ApiProvider | TurnExecutorKind::NativeAgent
+        ) {
+            // A process takeover fences the previous observer, not the Tasks.
+            // Settle its interrupted wait before replaying provider history so
+            // the old attempt cannot time out a second time during recovery.
+            for attempt in self
+                .crud_store
+                .list_running_turn_item_attempts_for_turn(&execution.turn_id)
+                .await?
+            {
+                if attempt.execution_class != pioneer_protocol::TurnItemExecutionClass::DurableWait
+                {
+                    continue;
+                }
+                let Some(mut item) = self
+                    .crud_store
+                    .get_turn_item(&execution.turn_id, &attempt.item_id)
+                    .await?
+                else {
+                    continue;
+                };
+                if !matches!(
+                    &item,
+                    pioneer_protocol::TurnItem::DynamicToolCall {
+                        tool_name,
+                        status: pioneer_protocol::ToolCallStatus::InProgress,
+                        ..
+                    } if tool_name == "task_wait"
+                ) {
+                    continue;
+                }
+                pioneer_crud::terminalize_turn_item_payload(
+                    &mut item,
+                    pioneer_crud::TurnItemTerminalState::Cancelled {
+                        reason: Some("Task observation interrupted by Gateway replacement".into()),
+                    },
+                );
+                self.crud_store
+                    .materialize_native_agent_turn_event_owned(
+                        pioneer_crud::CanonicalTurnEventPayload::ItemCompleted(
+                            pioneer_protocol::ItemCompletedNotification {
+                                workspace_id: execution.workspace_id.clone(),
+                                thread_id: execution.thread_id.clone(),
+                                turn_id: execution.turn_id.clone(),
+                                item,
+                            },
+                        ),
+                        now_unix,
+                        None,
+                        self.turn_execution_owner_id.as_ref(),
+                    )
+                    .await?;
+            }
+        }
         if self
             .open_recovery_for_turn(execution.turn_id.as_str())
             .await?

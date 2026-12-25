@@ -1943,6 +1943,7 @@ pub fn protocol_schema_documents() -> Vec<SchemaDocument> {
             "cli_runtime_thread_compact_response.json",
             CLIRuntimeThreadCompactResponse
         ),
+        schema_doc!("turn_steer_params.json", crate::TurnSteerParams),
         schema_doc!(
             "cli_runtime_turn_steer_params.json",
             CLIRuntimeTurnSteerParams

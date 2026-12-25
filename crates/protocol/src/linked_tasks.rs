@@ -63,6 +63,14 @@ pub struct TaskRequest {
 pub enum TaskOperation {
     Create(Box<TaskLaunch>),
     State,
+    /// Resolve an ambiguous dispatch and close admission if it never committed.
+    ResolveAttached,
+    Detach,
+    CancelAttached,
+    Terminal {
+        delivery_id: String,
+        state: Box<TaskState>,
+    },
     RunNow {
         action_id: String,
     },
@@ -133,9 +141,37 @@ pub struct LinkedTaskResult {
     pub error: Option<TaskError>,
 }
 
+/// The public projection of one immediate Task. Result bodies are read via
+/// Review::Read. A review embeds its own item, never a second copy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AttachedObservation {
+    Item {
+        item: PublicTaskWaitItem,
+        accepted: Option<String>,
+    },
+    Review(Box<PublicTaskWaitReviewItem>),
+}
+
+impl AttachedObservation {
+    pub fn item(&self) -> &PublicTaskWaitItem {
+        match self {
+            Self::Item { item, .. } => item,
+            Self::Review(review) => &review.item,
+        }
+    }
+    pub fn candidate(&self) -> Option<&str> {
+        match self {
+            Self::Item { accepted, .. } => accepted.as_deref(),
+            Self::Review(review) => Some(&review.candidate.id),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<Box<AttachedObservation>>,
     pub run_status: Option<TaskStatus>,
     pub task_id: String,
     pub revision: i64,
@@ -169,6 +205,7 @@ pub enum ReviewOperation {
     deny_unknown_fields
 )]
 pub enum TaskReply {
+    AdmissionClosed,
     Accepted(Box<TaskState>),
     State(Box<TaskState>),
     Open(Box<Thread>),

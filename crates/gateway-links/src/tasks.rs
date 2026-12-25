@@ -47,10 +47,27 @@ impl Links {
             if live.connections.is_empty() {
                 return Err(Problem::Unreachable);
             }
+            use pioneer_protocol::{TaskAttachmentMode, linked_tasks::TaskOperation as Op};
+            let required = match &request.operation {
+                Op::Detach => 2,
+                Op::ResolveAttached | Op::CancelAttached | Op::Terminal { .. } => 1,
+                Op::Create(launch)
+                    if launch
+                        .params
+                        .lifecycle_policy
+                        .as_ref()
+                        .is_some_and(|p| p.attachment == TaskAttachmentMode::Attached) =>
+                {
+                    1
+                }
+                _ => 0,
+            };
             live.tasks
                 .values()
-                .next()
+                .filter(|(level, _)| *level >= required)
+                .max_by_key(|(level, _)| *level)
                 .ok_or(Problem::Incompatible)?
+                .1
                 .clone()
         };
         let bytes = serde_json::to_vec(&request).map_err(|_| Problem::Incompatible)?;

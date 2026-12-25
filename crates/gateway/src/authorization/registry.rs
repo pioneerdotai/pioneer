@@ -646,6 +646,7 @@ pub(crate) static NORMAL_METHOD_REGISTRY: &[MethodAuthorizationEntry] = &[
         NotFound,
         Execution,
     ),
+    method_entry(TURN_STEER, AgentExecutionSteer, Turn, NotFound, Execution),
     method_entry(
         CLI_RUNTIME_TURN_STEER,
         AgentExecutionSteer,

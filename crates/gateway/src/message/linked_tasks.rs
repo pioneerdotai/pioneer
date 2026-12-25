@@ -112,6 +112,24 @@ address!(Origin);
 address!(Reference);
 
 impl MessageProcessor {
+    pub(crate) fn linked_task_changes(&self, turn: &str) -> pioneer_tasks::TaskWaitChanges {
+        (
+            turn.to_owned(),
+            self.linked_views
+                .changes
+                .get_or_init(|| tokio::sync::broadcast::channel(256).0)
+                .subscribe(),
+        )
+    }
+    pub(crate) fn wake_linked_waits(&self, turn: &str, steered: bool) {
+        if let Some(tx) = self.linked_views.changes.get() {
+            let _ = tx.send((turn.to_owned(), steered));
+        }
+    }
+    pub(crate) async fn linked_dispatch_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        super::mutation_mutex(&self.linked_views.dispatches, id).await
+    }
+
     pub(super) async fn active_linked_origin(&self, id: &str) -> Result<Origin> {
         let o = self
             .crud_store
@@ -130,7 +148,7 @@ impl MessageProcessor {
         Ok(o)
     }
 
-    async fn check_reference(&self, r: &Reference) -> Result<()> {
+    pub(crate) async fn check_reference(&self, r: &Reference) -> Result<()> {
         ensure!(
             !r.revoked
                 && self
@@ -216,7 +234,24 @@ impl MessageProcessor {
             TaskOperation::Create(launch) => {
                 return self.accept_linked_task(&pairing, address, *launch).await;
             }
-            TaskOperation::Changed { .. }
+            TaskOperation::ResolveAttached => {
+                // A withdrawn publication cannot admit a delayed Create. Only
+                // a definitive absence closes the dependency, never a read error.
+                let space = match self.published_space(&pairing, &address.publication).await {
+                    Ok(space) => space,
+                    Err(Problem::Forbidden) => return Ok(TaskReply::AdmissionClosed),
+                    Err(problem) => bail!("failed to resolve publication: {problem:?}"),
+                };
+                return match store
+                    .resolve_linked_admission(&pairing, space.id(), &address)
+                    .await?
+                {
+                    Some(o) => Ok(TaskReply::State(Box::new(self.linked_state(&o).await?))),
+                    None => Ok(TaskReply::AdmissionClosed),
+                };
+            }
+            TaskOperation::Terminal { .. }
+            | TaskOperation::Changed { .. }
             | TaskOperation::Update { .. }
             | TaskOperation::Deliver(_) => {
                 let r = store
@@ -225,6 +260,18 @@ impl MessageProcessor {
                     .context("unknown dispatch")?;
                 ensure!(r.address() == address, "different assignment");
                 self.check_reference(&r).await?;
+                if let TaskOperation::Terminal { delivery_id, state } = operation {
+                    ensure!(
+                        !delivery_id.is_empty()
+                            && delivery_id.len() <= 128
+                            && state.anchor.status.is_terminal()
+                            && state.anchor.attachment == TaskAttachmentMode::Attached
+                            && state.observation.is_some(),
+                        "invalid terminal receipt"
+                    );
+                    self.record_linked_state(&r, *state).await?;
+                    return Ok(TaskReply::Delivered(delivery_id));
+                }
                 if let TaskOperation::Update { run_id, update } = operation {
                     self.consume_linked_update(&r, &run_id, *update).await?;
                     return Ok(TaskReply::Ack);
@@ -320,6 +367,57 @@ impl MessageProcessor {
                 }
                 Ok(TaskReply::State(Box::new(self.linked_state(&o).await?)))
             }
+            TaskOperation::Detach | TaskOperation::CancelAttached => {
+                // Both decisions come through this owner. Serialize the check
+                // with the transition, including retries on a second route.
+                let _control = super::mutation_mutex(&self.linked_views.controls, &o.id)
+                    .await
+                    .lock_owned()
+                    .await;
+                self.active_linked_origin(&o.id).await?;
+                let current = store.get_task(&o.id).await?.context("missing task")?;
+                if current
+                    .task
+                    .lifecycle_policy
+                    .as_ref()
+                    .is_some_and(|l| l.attachment == TaskAttachmentMode::Attached)
+                    && !current.task.status.is_terminal()
+                {
+                    if matches!(operation, TaskOperation::Detach) {
+                        let result = self
+                            .task_runtime
+                            .service()
+                            .detach_task(
+                                Default::default(),
+                                TaskDetachParams {
+                                    task_id: o.id.clone(),
+                                },
+                            )
+                            .await;
+                        if let Err(error) = result {
+                            let state = self.linked_state(&o).await?;
+                            if !state.anchor.status.is_terminal()
+                                && state.anchor.attachment != TaskAttachmentMode::Detached
+                            {
+                                return Err(error);
+                            }
+                        }
+                    } else {
+                        self.task_runtime
+                            .background_control_service()
+                            .cancel_task(
+                                Default::default(),
+                                TaskCancelParams {
+                                    task_id: o.id.clone(),
+                                    reason: Some("parent turn ended".into()),
+                                    scope: TaskCancelScope::AttachedSubtree,
+                                },
+                            )
+                            .await?;
+                    }
+                }
+                Ok(TaskReply::State(Box::new(self.linked_state(&o).await?)))
+            }
             TaskOperation::RunNow { action_id } => {
                 let receipt = self
                     .task_runtime
@@ -350,6 +448,20 @@ impl MessageProcessor {
     }
 
     async fn linked_state(&self, o: &Origin) -> Result<TaskState> {
+        // The anchor and wait projection are separate reads. Never combine
+        // different revisions even when review changes concurrently.
+        for _ in 0..4 {
+            let state = self.read_linked_state(o).await?;
+            if state.observation.is_none()
+                || state.revision == self.crud_store.task_event_frontier(&o.id).await?
+            {
+                return Ok(state);
+            }
+        }
+        bail!("linked task changed while reading")
+    }
+
+    async fn read_linked_state(&self, o: &Origin) -> Result<TaskState> {
         let revision = self.crud_store.task_event_frontier(&o.id).await?;
         let task = self
             .crud_store
@@ -392,7 +504,57 @@ impl MessageProcessor {
             .map(|c| c.id.clone());
         let mut output = serde_json::json!({});
         crate::task_tools::enrich_task_webhook_output(self, &task.triggers, &mut output).await?;
+        let observation = if anchor.attachment == TaskAttachmentMode::Attached {
+            let snapshot = self
+                .task_runtime
+                .service()
+                .get_wait_state_snapshot(TaskWaitParams {
+                    task_ids: vec![o.id.clone()],
+                    run_ids: Vec::new(),
+                    timeout_ms: Some(0),
+                    mode: TaskWaitMode::AllTerminalOrReviewRequired,
+                    return_completed: true,
+                    return_pending: true,
+                })
+                .await?;
+            let mut public = crate::task_projection::project_task_wait(&snapshot);
+            let mut observation = if let Some(mut review) = public.review_required.pop() {
+                review.review_content = None;
+                review.candidate.result = None;
+                review.candidate.summary = anchor.result_preview.clone();
+                AttachedObservation::Review(Box::new(review))
+            } else {
+                let item = public
+                    .completed
+                    .pop()
+                    .or_else(|| public.failed.pop())
+                    .or_else(|| public.blocked.pop())
+                    .or_else(|| public.cancelled.pop())
+                    .or_else(|| public.pending.pop())
+                    .context("missing task outcome")?;
+                AttachedObservation::Item {
+                    item,
+                    accepted: candidate_id.clone(),
+                }
+            };
+            let item = match &mut observation {
+                AttachedObservation::Item { item, .. } => item,
+                AttachedObservation::Review(r) => &mut r.item,
+            };
+            item.task.goal.clear();
+            item.task.finish_request = None;
+            item.task.result = None;
+            item.task.owner_id = None;
+            if let Some(run) = &mut item.run {
+                run.result = None;
+                run.task_event = None;
+            }
+            Some(Box::new(observation))
+        } else {
+            None
+        };
         Ok(TaskState {
+            observation,
             run_status,
             task_id: o.id.clone(),
             revision,
@@ -431,10 +593,7 @@ impl MessageProcessor {
         ensure!(
             params.executor_kind == TaskExecutorKind::Agent
                 && params.metadata.is_none()
-                && params
-                    .lifecycle_policy
-                    .as_ref()
-                    .is_some_and(|l| l.attachment == TaskAttachmentMode::Detached)
+                && pioneer_tasks::valid_linked_lifecycle(params)
                 && params.parent_task_id.is_none()
                 && params.created_by_thread_id.is_none()
                 && params.created_by_turn_id.is_none()
@@ -442,7 +601,7 @@ impl MessageProcessor {
                 && params.owner_kind == TaskOwnerKind::Workspace
                 && params.workspace_id.is_empty()
                 && params.delivery_policy.is_none(),
-            "only detached workspace tasks can be delegated"
+            "invalid delegated workspace task"
         );
         let spec = params
             .agent_spec
@@ -600,18 +759,112 @@ impl MessageProcessor {
             .lock_owned()
             .await;
         self.check_reference(r).await?;
-        let mut item = state.anchor;
+        let current = self
+            .crud_store
+            .linked_task_reference(&r.id)
+            .await?
+            .context("missing dispatch")?;
         ensure!(
-            item.task_id == state.task_id
-                && item.attachment == TaskAttachmentMode::Detached
-                && item.executor_kind == TaskExecutorKind::Agent,
+            !current.revoked
+                && current
+                    .remote_task_id
+                    .as_ref()
+                    .is_none_or(|id| id == &state.task_id),
+            "invalid dispatch"
+        );
+        let mut item = state.anchor;
+        let mut next = current.clone();
+        next.run_id = item.run_id.clone();
+        next.attached = item.attachment == TaskAttachmentMode::Attached;
+        ensure!(
+            next.attached == state.observation.is_some(),
+            "missing or unexpected attached state"
+        );
+        if let Some(mut obs) = state.observation {
+            if !current.attached && state.revision <= current.revision {
+                return Ok(serde_json::from_str(
+                    current
+                        .anchor
+                        .as_deref()
+                        .context("missing detached anchor")?,
+                )?);
+            }
+            ensure!(
+                current.attached && item.trigger_kind == TaskTriggerKind::Immediate,
+                "unexpected reattachment"
+            );
+            let scoped = match obs.as_mut() {
+                AttachedObservation::Item { item, accepted } => {
+                    if let Some(candidate) = accepted {
+                        *candidate = format!("linked/{}/{}", current.id, candidate);
+                    }
+                    item
+                }
+                AttachedObservation::Review(review) => {
+                    ensure!(
+                        review.candidate.task_id == state.task_id
+                            && Some(&review.candidate.run_id) == item.run_id.as_ref()
+                            && item.status == TaskStatus::WaitingReview,
+                        "invalid review"
+                    );
+                    review.review_content = None;
+                    review.candidate.result = None;
+                    review.candidate.task_id = current.id.clone();
+                    review.candidate.id = format!("linked/{}/{}", current.id, review.candidate.id);
+                    &mut review.item
+                }
+            };
+            ensure!(
+                scoped.task.id == state.task_id
+                    && crate::task_tools::linked_anchor_status(
+                        scoped.task.status,
+                        scoped.run.as_ref().map(|run| run.status)
+                    ) == item.status
+                    && scoped.run.as_ref().map(|v| &v.id) == item.run_id.as_ref(),
+                "inconsistent task projection"
+            );
+            scoped.task.id = current.id.clone();
+            scoped.task.goal.clear();
+            scoped.task.owner_id = None;
+            scoped.task.finish_request = None;
+            scoped.task.result = None;
+            scoped.task.root_task_id = None;
+            scoped.task.parent_task_id = None;
+            scoped.task.created_by_thread_id = None;
+            scoped.task.created_by_turn_id = None;
+            if let Some(run) = &mut scoped.run {
+                ensure!(run.task_id == state.task_id, "invalid task run");
+                run.task_id = current.id.clone();
+                run.result = None;
+                run.task_event = None;
+            }
+            next.observation = Some(serde_json::to_string(&obs)?);
+        } else {
+            next.observation = None;
+        }
+        if current.revision > state.revision {
+            return Ok(serde_json::from_str(
+                current.anchor.as_deref().context("missing anchor")?,
+            )?);
+        }
+        ensure!(
+            item.task_id == state.task_id && item.executor_kind == TaskExecutorKind::Agent,
             "invalid Task state"
         );
         Self::scope_linked_card(r, &mut item);
         let anchor = serde_json::to_string(&item)?;
+        let changed = current.attached != next.attached || current.observation != next.observation;
+        if current.revision == state.revision
+            && current.anchor.as_ref() == Some(&anchor)
+            && !changed
+        {
+            self.publish_linked_cards(r, item.clone(), state.run_status)
+                .await?;
+            return Ok(item);
+        }
         if !self
             .crud_store
-            .remember_linked_task(r, &state.task_id, state.revision, anchor)
+            .remember_linked_task(&next, &state.task_id, state.revision, anchor)
             .await?
         {
             let current = self
@@ -626,6 +879,9 @@ impl MessageProcessor {
             return Ok(serde_json::from_str(
                 current.anchor.as_deref().context("missing anchor")?,
             )?);
+        }
+        if changed {
+            self.wake_linked_waits(&r.turn_id, false);
         }
         self.publish_linked_cards(r, item.clone(), state.run_status)
             .await?;
@@ -724,12 +980,75 @@ impl MessageProcessor {
         Ok(())
     }
 
-    async fn refresh_linked_task(&self, r: &Reference) -> Result<()> {
-        let TaskReply::State(state) = self.forward_linked_task(r, TaskOperation::State).await?
-        else {
+    pub(crate) async fn refresh_linked_task(&self, r: &Reference) -> Result<()> {
+        let reply = self.forward_linked_task(r, TaskOperation::State).await?;
+        let TaskReply::State(state) = reply else {
             bail!("unexpected state")
         };
         self.record_linked_state(r, *state).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn resolve_linked_creation(&self, r: &Reference) -> Result<TaskTurnItem> {
+        match self
+            .forward_linked_task(r, TaskOperation::ResolveAttached)
+            .await?
+        {
+            TaskReply::State(state) => self.record_linked_state(r, *state).await,
+            TaskReply::AdmissionClosed => {
+                self.crud_store.close_unadmitted_link(&r.id).await?;
+                self.wake_linked_waits(&r.turn_id, false);
+                bail!("remote task was not admitted")
+            }
+            _ => bail!("unexpected admission response"),
+        }
+    }
+
+    pub(crate) async fn cancel_linked_children(&self, thread: &str, turn: &str) -> Result<()> {
+        let mut failure = None;
+        for r in self
+            .crud_store
+            .linked_attached_for_turn(thread, turn)
+            .await?
+        {
+            if r.revoked
+                || r.anchor
+                    .as_deref()
+                    .map(serde_json::from_str::<TaskTurnItem>)
+                    .transpose()?
+                    .is_some_and(|a| a.status.is_terminal())
+            {
+                continue;
+            }
+            if self.crud_store.linked_parent_cleanup(&r.id, true).await?
+                && let Err(error) = self.finish_linked_cleanup(&r).await
+            {
+                failure = Some(error);
+            }
+        }
+        // Reconnect will drain durable pending decisions even if the parent
+        // has already been terminalized and its effect is no longer running.
+        if failure.is_some() {
+            tracing::debug!("linked parent cleanup awaiting connection");
+        }
+        Ok(())
+    }
+    async fn finish_linked_cleanup(&self, r: &Reference) -> Result<()> {
+        if r.remote_task_id.is_none() {
+            self.resolve_linked_creation(r).await?;
+        }
+        let TaskReply::State(state) = self
+            .forward_linked_task(r, TaskOperation::CancelAttached)
+            .await?
+        else {
+            bail!("missing parent cleanup receipt")
+        };
+        let item = self.record_linked_state(r, *state).await?;
+        ensure!(
+            item.attachment == TaskAttachmentMode::Detached || item.status.is_terminal(),
+            "unresolved parent cleanup"
+        );
+        self.crud_store.linked_parent_cleanup(&r.id, false).await?;
         Ok(())
     }
 
@@ -817,6 +1136,9 @@ impl MessageProcessor {
         self.crud_store
             .revoke_linked_task_reference(&r.id, pending, anchor)
             .await?;
+        if r.attached {
+            self.wake_linked_waits(&r.turn_id, false);
+        }
         // Projected approvals may be open in the parent even when nobody
         // opened the run. Retire them through the regular thread lifecycle.
         if !current.revoked {
@@ -946,7 +1268,16 @@ impl MessageProcessor {
                     }
                     self.notify_withdrawal(&r).await?;
                 } else {
-                    let _ = self.refresh_linked_task(&r).await;
+                    if r.parent_cancel_pending {
+                        let _ = self.finish_linked_cleanup(&r).await;
+                    } else if r.attached && r.remote_task_id.is_none() {
+                        if let Ok(_guard) = self.linked_dispatch_lock(&r.id).await.try_lock_owned()
+                        {
+                            let _ = self.resolve_linked_creation(&r).await;
+                        }
+                    } else {
+                        let _ = self.refresh_linked_task(&r).await;
+                    }
                     let readers = self
                         .linked_views
                         .readers
@@ -1189,6 +1520,28 @@ impl MessageProcessor {
             result,
             error: d.error_snapshot.clone(),
         };
+        // The occurrence freezes the return address, not the attachment.
+        // A terminal Task can no longer be detached. Never publish a raw
+        // child answer into the collaboration when the parent owns it.
+        let operation = if task
+            .task
+            .lifecycle_policy
+            .as_ref()
+            .is_some_and(|l| l.attachment == TaskAttachmentMode::Attached)
+        {
+            let state = self.linked_state(&o).await?;
+            ensure!(
+                state.anchor.status.is_terminal()
+                    && state.anchor.run_id.as_ref() == Some(&d.run_id),
+                "attached delivery does not match a terminal run"
+            );
+            TaskOperation::Terminal {
+                delivery_id: d.id.clone(),
+                state: Box::new(state),
+            }
+        } else {
+            TaskOperation::Deliver(Box::new(result))
+        };
         let reply = self
             .gateway_links
             .as_ref()
@@ -1197,7 +1550,7 @@ impl MessageProcessor {
                 &o.pairing,
                 TaskRequest {
                     address: o.address(),
-                    operation: TaskOperation::Deliver(Box::new(result)),
+                    operation,
                 },
             )
             .await;
@@ -1213,8 +1566,19 @@ impl MessageProcessor {
         r: &Reference,
         mut result: LinkedTaskResult,
     ) -> Result<String> {
-        if r.remote_task_id.is_none() {
+        if r.remote_task_id.is_none() || r.attached {
             self.refresh_linked_task(r).await?;
+            let confirmed = self
+                .crud_store
+                .linked_task_reference(&r.id)
+                .await?
+                .context("missing dispatch")?;
+            ensure!(
+                !confirmed.revoked
+                    && !confirmed.attached
+                    && (!r.attached || confirmed.run_id.as_ref() == Some(&result.run_id)),
+                "not a background delivery"
+            );
         }
         ensure!(
             !result.delivery_id.is_empty()
@@ -1297,6 +1661,9 @@ impl MessageProcessor {
 #[derive(Default)]
 pub(super) struct Views {
     reconnected: tokio::sync::Notify,
+    changes: std::sync::OnceLock<tokio::sync::broadcast::Sender<(String, bool)>>,
+    dispatches: super::MutationLocks,
+    controls: super::MutationLocks,
     anchors: super::MutationLocks,
     // One active send per task, retaining only whether another snapshot or result is due.
     sending: tokio::sync::Mutex<std::collections::HashMap<String, Option<bool>>>,

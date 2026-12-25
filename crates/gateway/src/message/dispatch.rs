@@ -5884,6 +5884,20 @@ impl MessageProcessor {
                         }
                     }
                 }
+                methods::TURN_STEER => {
+                    match serde_json::from_value::<pioneer_protocol::TurnSteerParams>(request.params.unwrap_or_else(empty_object_value)) {
+                        Ok(params) => {
+                            if self.steer_native_parent(params).await.is_ok() {
+                                if let Ok(reply)=JsonRpcResponse::from_result(request.id,&true){
+                                    let _=self.send_json(connection_id,&reply).await;
+                                }
+                            }else{
+                                self.send_error(connection_id,crate::authorization::AuthorizationExternalError::NotFound.response(request.id)).await;
+                            }
+                        }
+                        Err(_)=>self.send_error(connection_id,JsonRpcErrorResponse::new(Some(request.id),INVALID_PARAMS_CODE,"invalid turn clarification".to_owned())).await,
+                    }
+                }
                 methods::CLI_RUNTIME_TURN_STEER => {
                     let params_value = request.params.unwrap_or_else(empty_object_value);
                     match serde_json::from_value::<CLIRuntimeTurnSteerParams>(params_value) {

@@ -23,6 +23,10 @@ fn reference() -> Reference {
         anchor: None,
         revision: 0,
         revoke_pending: false,
+        attached: false,
+        run_id: None,
+        observation: None,
+        parent_cancel_pending: false,
     }
 }
 
@@ -37,6 +41,54 @@ async fn linked_receipt_allows_replay_but_rejects_rebinding_and_stale_updates() 
         )
         .await?;
         let tx = db.begin().await?;
+        use pioneer_crud_tasks::finalization_revision::task_finalization_revision_for_connection as revision;
+        let baseline = revision(&tx, "child", "turn").await?;
+        let mut draft = reference();
+        draft.attached = true;
+        draft.id = "foreground".into();
+        draft.request_id = "foreground-request".into();
+        let mut pending = draft.clone();
+        pending.id = "unadmitted".into();
+        pending.request_id = "unadmitted-request".into();
+        linked::reserve(&tx, pending.clone()).await?;
+        assert_eq!(revision(&tx, "child", "turn").await?.attached_task_count, 1);
+        for _ in 0..2 {
+            linked::close_unadmitted(&tx, &pending.id).await?;
+        }
+        assert_eq!(revision(&tx, "child", "turn").await?, baseline);
+        assert!(!linked::remember(&tx, &pending, "late", 1, "{}".into()).await?);
+        let mut child = linked::reserve(&tx, draft).await?;
+        let admitted = revision(&tx, "child", "turn").await?;
+        assert_eq!(admitted.attached_task_count, 1);
+        assert_eq!(revision(&tx, "other", "turn").await?.attached_task_count, 0);
+        child.run_id = Some("run".into());
+        child.observation = Some("{}".into());
+        assert!(linked::remember(&tx, &child, "remote", 1, "{}".into()).await?);
+        linked::close_unadmitted(&tx, &child.id).await?;
+        let running = revision(&tx, "child", "turn").await?;
+        assert_eq!(running.attached_task_count, 1);
+        assert_ne!(running, admitted);
+        assert!(linked::parent_cleanup(&tx, &child.id, true).await?);
+        assert!(
+            linked::reference(&tx, &child.id)
+                .await?
+                .unwrap()
+                .parent_cancel_pending
+        );
+        linked::parent_cleanup(&tx, &child.id, false).await?;
+        assert_eq!(
+            linked::by_run(&tx, "ws", "root", "run").await?.unwrap().id,
+            child.id
+        );
+        assert!(linked::by_run(&tx, "ws", "other", "run").await?.is_none());
+        assert!(linked::by_run(&tx, "other", "root", "run").await?.is_none());
+        let mut detached = child.clone();
+        detached.attached = false;
+        detached.observation = None;
+        assert!(linked::remember(&tx, &detached, "remote", 2, "{}".into()).await?);
+        assert!(!linked::remember(&tx, &child, "remote", 2, "{}".into()).await?);
+        assert!(!linked::parent_cleanup(&tx, &child.id, true).await?);
+        assert_eq!(revision(&tx, "child", "turn").await?, baseline);
         let original = linked::reserve(&tx, reference()).await?;
         let mut replay = reference();
         replay.id = "retry".into();
@@ -96,7 +148,34 @@ async fn linked_incoming_task_requires_a_current_publication_and_no_local_parent
         };
         assert!(linked::admit(&tx, origin.clone()).await.is_err());
         origin.publication = "new".into();
+        let mut late = origin.clone();
+        late.request_id = "closed".into();
+        let mut address = pioneer_protocol::linked_tasks::TaskAddress {
+            request_id: late.request_id.clone(),
+            grant_id: late.grant_id.clone(),
+            publication: late.publication.clone(),
+            scope_id: late.scope_id.clone(),
+        };
+        for _ in 0..2 {
+            assert!(
+                linked::resolve_admission(&tx, "pair", "ws", &address)
+                    .await?
+                    .is_none()
+            );
+        }
+        assert!(linked::admit(&tx, late).await.is_err());
+        address.request_id = origin.request_id.clone();
         linked::admit(&tx, origin.clone()).await?;
+        assert_eq!(
+            linked::resolve_admission(&tx, "pair", "ws", &address).await?,
+            Some(origin.clone())
+        );
+        address.scope_id = "wrong".into();
+        assert!(
+            linked::resolve_admission(&tx, "pair", "ws", &address)
+                .await
+                .is_err()
+        );
         tx.commit().await?;
         assert!(linked::incoming(db, "other", "request").await?.is_none());
         assert_eq!(

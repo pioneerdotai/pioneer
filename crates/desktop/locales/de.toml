@@ -33,7 +33,7 @@ revisions_system = "System"
 [chat.composer]
 placeholder = "Nachricht schreiben"
 stop_reason = "Turn vom Benutzer abgebrochen"
-steer_cli_runtime = "An laufenden CLI-Turn senden"
+steer_cli_runtime = "An laufenden Turn senden"
 capabilities_removed_for_provider = "Einige Funktionen sind für diesen Anbieter nicht verfügbar und wurden entfernt."
 send_failed = "Nachricht wurde nicht gesendet. Prüfen und erneut versuchen."
 

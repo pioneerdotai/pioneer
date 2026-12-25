@@ -234,6 +234,17 @@ pub fn default_lifecycle_policy(
 
 /// Future-run defaults apply to the provisionable webhook spec, not to every
 /// reserved external source. Existing kind-only callers retain their defaults.
+/// Linked tasks have a foreign creator. Do not infer attachment from the
+/// absence of local parent FKs on the execution side.
+pub fn valid_linked_lifecycle(params: &pioneer_protocol::TaskCreateParams) -> bool {
+    params.executor_kind == pioneer_protocol::TaskExecutorKind::Agent
+        && params.lifecycle_policy.as_ref().is_some_and(|policy| {
+            policy.attachment == TaskAttachmentMode::Detached
+                || (params.trigger.spec.kind() == TaskTriggerKind::Immediate
+                    && *policy == default_lifecycle_policy(TaskTriggerKind::Immediate, true))
+        })
+}
+
 pub fn default_lifecycle_policy_for_trigger(
     trigger: &pioneer_protocol::TaskTriggerSpec,
     created_by_turn: bool,

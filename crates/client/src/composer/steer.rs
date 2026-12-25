@@ -11,7 +11,7 @@ use std::sync::{Arc, mpsc};
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ComposerSteerTarget {
     pub workspace_id: String,
-    pub runtime_id: String,
+    pub runtime_id: Option<String>,
     pub turn_id: String,
 }
 
@@ -42,7 +42,7 @@ impl Drop for ComposerSteerController {
 }
 
 impl ClientCore {
-    pub(super) fn composer_steer_target(&self, thread_id: &str) -> Option<ComposerSteerTarget> {
+    pub fn composer_steer_target(&self, thread_id: &str) -> Option<ComposerSteerTarget> {
         let capability =
             self.thread_capability_snapshot(super::store::composer_target_thread(thread_id))?;
         if capability.request != crate::threads::capabilities::ThreadCapabilityRequestState::Ready
@@ -58,10 +58,48 @@ impl ClientCore {
         }
         let source = self.thread_snapshot(super::store::composer_target_thread(thread_id))?;
         let thread = source.coordinator();
+        let turn_id = thread.conversation.in_flight_turn_id()?;
+        let runtime_id = source
+            .cli_binding()
+            .map(|binding| binding.runtime_id.clone());
+        // Task cards live in the turn's work range, including when the
+        // conversation has been resumed without its historical tool items.
+        let attached = source
+            .semantic()
+            .thread(super::store::composer_target_thread(thread_id))
+            .and_then(|timeline| timeline.work_range(turn_id))
+            .is_some_and(|range| {
+                range.items_by_id.values().any(|row| {
+                    matches!(&row.item, pioneer_protocol::TurnItem::Task { item }
+                    if item.linked.is_some()
+                        && item.attachment == pioneer_protocol::TaskAttachmentMode::Attached
+                        && !item.status.is_terminal())
+                })
+            });
+        if runtime_id.is_none() && !attached {
+            return None;
+        }
+        // A child execution can bind its CLI to a Turn without owning the
+        // conversation's persistent CLI session. Use its recorded provider,
+        // never the mutable model selected for the next message.
+        let runtime_id = runtime_id.or_else(|| {
+            crate::providers::list::runtime_id_from_cli_runtime_provider_key(
+                &thread.thread()?.model_provider,
+            )
+            .map(str::to_owned)
+        });
+        if let Some(id) = &runtime_id {
+            let providers = self.provider_runtime_snapshot(&thread.workspace_id)?;
+            if !providers.runtimes().iter().any(|row| {
+                row.runtime().runtime_id == *id && row.runtime().capabilities.supports_steer
+            }) {
+                return None;
+            }
+        }
         Some(ComposerSteerTarget {
             workspace_id: thread.workspace_id.clone(),
-            runtime_id: source.cli_binding()?.runtime_id.clone(),
-            turn_id: thread.conversation.in_flight_turn_id()?.to_owned(),
+            runtime_id,
+            turn_id: turn_id.to_owned(),
         })
     }
 
@@ -168,21 +206,37 @@ impl ClientCore {
                     let sender = core.transport_runtime().ws_command_sender();
                     drop(core);
                     let target = request.plan.steer_target.as_ref().unwrap();
-                    let params = crate::turns::steer::plan_cli_runtime_turn_steer(
-                        &target.workspace_id,
-                        &target.runtime_id,
-                        request.plan.identity.target_thread_id(),
-                        &target.turn_id,
-                        &request.plan.draft.text,
-                    );
-                    let result = params
-                        .ok_or_else(|| "invalid steer request".to_owned())
-                        .and_then(|params| {
-                            sender
-                                .cli_runtime_turn_steer(params)
-                                .map(|_| ())
-                                .map_err(|error| error.to_string())
-                        });
+                    let result = if let Some(runtime_id) = &target.runtime_id {
+                        let params = crate::turns::steer::plan_cli_runtime_turn_steer(
+                            &target.workspace_id,
+                            runtime_id,
+                            request.plan.identity.target_thread_id(),
+                            &target.turn_id,
+                            &request.plan.draft.text,
+                        );
+                        params
+                            .ok_or_else(|| "invalid steer request".to_owned())
+                            .and_then(|params| {
+                                sender
+                                    .cli_runtime_turn_steer(params)
+                                    .map(|_| ())
+                                    .map_err(|error| error.to_string())
+                            })
+                    } else {
+                        sender
+                            .turn_steer(pioneer_protocol::TurnSteerParams {
+                                workspace_id: target.workspace_id.clone(),
+                                turn_id: target.turn_id.clone(),
+                                thread_id: request.plan.identity.target_thread_id().to_owned(),
+                                message: request.plan.draft.text.clone(),
+                            })
+                            .map_err(|error| error.to_string())
+                            .and_then(|accepted| {
+                                accepted
+                                    .then_some(())
+                                    .ok_or_else(|| "clarification was not accepted".to_owned())
+                            })
+                    };
                     let Some(core) = weak.upgrade() else {
                         return;
                     };
@@ -293,7 +347,7 @@ mod tests {
         let target = request.plan.steer_target.as_ref().unwrap();
         assert_eq!(
             (&target.workspace_id, &target.runtime_id, &target.turn_id),
-            (&"ws".into(), &"runtime".into(), &"turn".into())
+            (&"ws".into(), &Some("runtime".into()), &"turn".into())
         );
         assert_eq!(request.plan.draft.text, "  keep going  ");
         let pending = core.composer_snapshot("a").unwrap();

@@ -33,7 +33,7 @@ revisions_system = "システム"
 [chat.composer]
 placeholder = "メッセージを書く"
 stop_reason = "ユーザーがターンをキャンセルしました"
-steer_cli_runtime = "実行中の CLI ターンへ送信"
+steer_cli_runtime = "実行中のターンへ送信"
 capabilities_removed_for_provider = "このプロバイダーで利用できない機能が削除されました。"
 send_failed = "メッセージを送信できませんでした。確認して再試行してください。"
 

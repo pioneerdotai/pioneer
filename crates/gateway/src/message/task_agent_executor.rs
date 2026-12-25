@@ -7979,7 +7979,7 @@ pub(super) struct TaskParentRuntimeContext {
 }
 
 impl TaskParentRuntimeContext {
-    fn scope(&self) -> &str {
+    pub(super) fn scope(&self) -> &str {
         match &self.linked {
             Some(origin) => &origin.id,
             None => self
@@ -8156,7 +8156,7 @@ fn effective_task_child_model(
     })
 }
 
-async fn resolve_parent_context(
+pub(super) async fn resolve_parent_context(
     processor: &Arc<MessageProcessor>,
     task: &Task,
 ) -> Result<TaskParentRuntimeContext> {

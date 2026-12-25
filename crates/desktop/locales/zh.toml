@@ -33,7 +33,7 @@ revisions_system = "系统"
 [chat.composer]
 placeholder = "编写消息"
 stop_reason = "用户取消了回合"
-steer_cli_runtime = "发送到正在运行的 CLI 回合"
+steer_cli_runtime = "发送到正在运行的回合"
 capabilities_removed_for_provider = "部分功能不适用于此提供商，已被移除。"
 send_failed = "消息未发送。请检查后重试。"
 

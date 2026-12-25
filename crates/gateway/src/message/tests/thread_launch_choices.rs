@@ -7543,6 +7543,7 @@ async fn start_linked_native_task(
     context: &TurnToolContext,
     pair: &str,
     publication: &str,
+    attached: bool,
 ) -> String {
     use pioneer_gateway_links::{Catalog, Query, TaskSource};
     use pioneer_protocol::linked_tasks::{
@@ -7579,7 +7580,7 @@ async fn start_linked_native_task(
     params.delivery_policy = None;
     params.lifecycle_policy = Some(pioneer_tasks::default_lifecycle_policy_for_trigger(
         &params.trigger.spec,
-        false,
+        attached,
     ));
     params.launch = Some(
         AgentToolLaunchSelection {
@@ -7640,12 +7641,90 @@ async fn start_linked_native_task(
     else {
         panic!("expected a linked task receipt")
     };
+    assert_eq!(state.observation.is_some(), attached);
+    if attached {
+        let address = TaskAddress {
+            publication: publication.into(),
+            grant_id: "grant".into(),
+            scope_id: "scope".into(),
+            request_id: "native-run".into(),
+        };
+        // Reconcile a lost reply before the run starts. A scope mismatch must
+        // neither leak the receipt nor close the original request.
+        let mut bad = address.clone();
+        bad.scope_id = "sibling".into();
+        assert!(
+            source
+                .request(
+                    pair.into(),
+                    TaskRequest {
+                        address: bad,
+                        operation: TaskOperation::ResolveAttached
+                    }
+                )
+                .await
+                .is_err()
+        );
+        let TaskReply::State(recovered) = source
+            .request(
+                pair.into(),
+                TaskRequest {
+                    address: address.clone(),
+                    operation: TaskOperation::ResolveAttached,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("missing admission")
+        };
+        assert_eq!(recovered.task_id, state.task_id);
+        for op in [
+            TaskOperation::Detach,
+            TaskOperation::Detach,
+            TaskOperation::CancelAttached,
+        ] {
+            let TaskReply::State(after) = source
+                .request(
+                    pair.into(),
+                    TaskRequest {
+                        address: address.clone(),
+                        operation: op,
+                    },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("missing control state")
+            };
+            assert_eq!(after.task_id, state.task_id);
+            assert_eq!(
+                after.anchor.attachment,
+                pioneer_protocol::TaskAttachmentMode::Detached
+            );
+            assert_ne!(after.anchor.status, TaskStatus::Cancelled);
+            assert!(after.observation.is_none());
+        }
+    }
     processor
         .task_runtime
         .process_due_once(now_timestamp_secs())
         .await
         .unwrap();
     state.task_id
+}
+
+#[pioneer_postgres_test::postgres_test]
+async fn linked_native_detach_survives_late_parent_cleanup() {
+    let (processor, context, _) = fixture().await;
+    let task = start_linked_native_task(&processor, &context, "pair", "publication", true).await;
+    assert_eq!(
+        wait_for_task_status(processor.crud_store.clone(), &task, TaskStatus::Completed).await,
+        TaskStatus::Completed
+    );
+    let saved = processor.crud_store.get_task(&task).await.unwrap().unwrap();
+    assert_eq!(saved.runs.len(), 1);
+    assert!(saved.task.created_by_turn_id.is_none() && saved.task.created_by_thread_id.is_none());
 }
 
 #[pioneer_postgres_test::postgres_test]
@@ -7657,7 +7736,7 @@ async fn linked_native_task_finalizes_without_a_local_root_and_honors_revocation
     let pair = "native-pair";
     let publication = "native-publication";
     let ws = &context.workspace_id;
-    let task_id = start_linked_native_task(&processor, &context, pair, publication).await;
+    let task_id = start_linked_native_task(&processor, &context, pair, publication, false).await;
     assert_eq!(
         wait_for_task_status(store.clone(), &task_id, TaskStatus::Completed).await,
         TaskStatus::Completed
@@ -7724,7 +7803,8 @@ async fn linked_native_task_recovers_its_execution_and_stops_on_permission_cance
         probe.clone(),
     )
     .await;
-    let task_id = start_linked_native_task(&processor, &context, "pair", "publication").await;
+    let task_id =
+        start_linked_native_task(&processor, &context, "pair", "publication", false).await;
     timeout(Duration::from_secs(10), probe.main_started.notified())
         .await
         .expect("linked provider did not start");

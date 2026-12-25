@@ -46,6 +46,12 @@ pub struct Model {
     pub anchor: Option<String>,
     pub revision: i64,
     pub revoke_pending: bool,
+    pub attached: bool,
+    pub parent_cancel_pending: bool,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub run_id: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub observation: Option<String>,
     #[sea_orm(
         belongs_to,
         from = "workspace_id",

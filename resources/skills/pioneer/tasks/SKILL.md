@@ -27,7 +27,7 @@ If a review revision loses its MCP session before execution starts, inspect
 
 For work on another machine, follow the linkedGateways entries in `task_start_options`. Pass the selected gatewayId to see published workspaces, then gatewayId and publicationId to see the agents. Use both IDs and the chosen identityId in `task_identity_models_list`. Use the exact published provider and model. If several workspaces match the request, ask which one to use.
 
-Supply gatewayId and publicationId alongside launch in `task_create`. Set background=true for an immediate run. Scheduled jobs use the same triggers as local jobs. Omit deliveryPolicy and targetOptionId. Use the returned taskId with `task_get`, `task_cancel` or `task_run_now`. Linked jobs are detached. Their results return to the conversation automatically. Leave files and artifacts on the executing machine.
+Supply gatewayId and publicationId alongside launch in `task_create`. Immediate linked subagents are attached to the current turn by default. Follow the subagent instructions for task_wait and review. Set background=true only for independent work. Scheduled jobs use the same triggers as local jobs. Omit deliveryPolicy and targetOptionId. Use the returned taskId with `task_get`, `task_cancel` or `task_run_now`. Detached results return to the conversation automatically. Use task_detach to release an active child and preserve its progress. Confirm the returned attachment before finishing. Leave files and artifacts on the executing machine.
 
 ## Product Model
 

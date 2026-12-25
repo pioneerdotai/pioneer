@@ -1844,7 +1844,7 @@ impl MessageProcessor {
             let key = match CLIAgentRuntimeSessionKey::new(
                 workspace_id.as_str(),
                 params.runtime_id.as_str(),
-                params.thread_id.as_str(),
+                turn_binding.continuation_thread_id.as_str(),
             ) {
                 Ok(key) => key,
                 Err(error) => {
@@ -1914,6 +1914,7 @@ impl MessageProcessor {
                 }
             };
 
+            self.wake_linked_waits(&params.turn_id, true);
             self.emit_cli_runtime_steer_accepted_timeline_event_fresh_task(
                 handle.instance().clone(),
                 workspace_id.clone(),

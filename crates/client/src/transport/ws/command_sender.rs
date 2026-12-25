@@ -1625,6 +1625,13 @@ where
     )
 }
 
+pub fn turn_steer<TTransport: JsonRpcRequestTransport + ?Sized>(
+    transport: &TTransport,
+    params: pioneer_protocol::TurnSteerParams,
+) -> Result<bool> {
+    send_json_rpc_request_typed(transport, methods::TURN_STEER, &params, RPC_REQUEST_TIMEOUT)
+}
+
 pub fn cli_runtime_turn_steer<TTransport>(
     transport: &TTransport,
     params: CLIRuntimeTurnSteerParams,

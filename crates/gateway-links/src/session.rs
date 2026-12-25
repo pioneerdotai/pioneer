@@ -373,7 +373,7 @@ impl Links {
             }
             live.connections.insert(id, index);
             if ch.tasks {
-                live.tasks.insert(id, task_tx);
+                live.tasks.insert(id, (ch.attached, task_tx));
             }
             if ch.catalog {
                 live.catalogs.insert(id, tx.clone());

@@ -5,8 +5,10 @@ use pioneer_agent::{
     TaskToolMaterialization, TaskToolProvider, TaskTurnContext, TerminalTaskObservation,
 };
 use pioneer_crud::CrudStore;
+use pioneer_crud::LinkedTaskReference;
 #[cfg(test)]
 use pioneer_protocol::PrincipalKind;
+use pioneer_protocol::linked_tasks::AttachedObservation;
 use pioneer_protocol::{
     AgentControlTaskToolInput, AgentModelToolName, AgentReviewDecision, AgentReviewTaskToolInput,
     AgentScheduleTaskToolInput, AgentTaskControl, AgentTaskToolInput, AgentToolCapability,
@@ -267,6 +269,29 @@ impl TaskToolProvider for GatewayTaskToolProvider {
             .await
     }
 
+    async fn attached_parent_input(
+        &self,
+        context: TaskTurnContext,
+    ) -> Result<Vec<(String, String)>, String> {
+        let p = self.processor()?;
+        let rows = p
+            .crud_store
+            .list_turn_items_by_type(&context.turn_id, "user_message")
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|item| match item {
+                pioneer_protocol::TurnItem::UserMessage { id, text, .. }
+                    if id.starts_with("steer_") =>
+                {
+                    Some((id, text))
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
     async fn attached_task_finalization_snapshot(
         &self,
         context: TaskTurnContext,
@@ -294,7 +319,8 @@ impl TaskToolProvider for GatewayTaskToolProvider {
         task_ids.sort();
         task_ids.dedup();
 
-        if task_ids.len() != revision_before.attached_task_count {
+        let links = authorized_attached_links(&processor, &context, authorization.as_ref()).await?;
+        if task_ids.len() + links.len() != revision_before.attached_task_count {
             return Err(
                 "attached-task aggregate changed while resolving creator identity".to_owned(),
             );
@@ -311,10 +337,12 @@ impl TaskToolProvider for GatewayTaskToolProvider {
                     revision_before.token, revision_after.token
                 ));
             }
-            return Ok(TaskFinalizationSnapshot {
+            let mut snapshot = TaskFinalizationSnapshot {
                 revision: revision_after.token,
-                ..TaskFinalizationSnapshot::default()
-            });
+                ..Default::default()
+            };
+            add_linked_outcomes(&mut snapshot, &links)?;
+            return Ok(snapshot);
         }
 
         let expected_task_ids = task_ids.clone();
@@ -368,7 +396,10 @@ impl TaskToolProvider for GatewayTaskToolProvider {
                     .map_err(|error| format!("{error:#}"))?
                 {
                     if candidate.task_id == item.task.id && candidate.run_id == run.id {
-                        accepted_candidates.insert(item.task.id.clone(), candidate.id);
+                        accepted_candidates.insert(
+                            item.task.id.clone(),
+                            (candidate.id, candidate.result.and_then(|v| v.summary)),
+                        );
                     }
                 }
             }
@@ -422,13 +453,19 @@ impl TaskToolProvider for GatewayTaskToolProvider {
                 TerminalTaskObservation {
                     task_id: item.task.id.clone(),
                     task_revision: item.task.revision,
-                    accepted_candidate_id: accepted_candidates.get(&item.task.id).cloned(),
+                    accepted_candidate_id: accepted_candidates
+                        .get(&item.task.id)
+                        .map(|v| v.0.clone()),
                     run_id: run.map(|run| run.id.clone()),
                     title: item.task.title.clone(),
                     status: task_status_label(item.task.status),
-                    summary: run
-                        .and_then(|run| run.result.as_ref())
-                        .and_then(|result| result.summary.clone())
+                    summary: accepted_candidates
+                        .get(&item.task.id)
+                        .and_then(|v| v.1.clone())
+                        .or_else(|| {
+                            run.and_then(|run| run.result.as_ref())
+                                .and_then(|result| result.summary.clone())
+                        })
                         .or_else(|| {
                             item.task
                                 .result
@@ -455,12 +492,14 @@ impl TaskToolProvider for GatewayTaskToolProvider {
             })
             .collect::<Vec<_>>();
 
-        Ok(TaskFinalizationSnapshot {
+        let mut snapshot = TaskFinalizationSnapshot {
             revision: revision_after.token,
             pending,
             review_required,
             terminal,
-        })
+        };
+        add_linked_outcomes(&mut snapshot, &links)?;
+        Ok(snapshot)
     }
 
     async fn wait_for_attached_task_finalization_snapshot(
@@ -477,13 +516,19 @@ impl TaskToolProvider for GatewayTaskToolProvider {
         task_ids.sort();
         task_ids.dedup();
 
-        if timeout_ms > 0 && !task_ids.is_empty() {
+        let changes = processor.linked_task_changes(&context.turn_id);
+        let links = authorized_attached_links(&processor, &context, authorization.as_ref())
+            .await?
+            .into_iter()
+            .filter(|r| !r.revoked && r.observation.is_some())
+            .collect::<Vec<_>>();
+        if timeout_ms > 0 && (!task_ids.is_empty() || !links.is_empty()) {
             let authorization =
                 authorization.ok_or_else(|| task_tool_authorization_error().to_string())?;
             processor
                 .task_runtime
                 .service()
-                .wait_tasks(
+                .wait_tasks_with_links(
                     authorization.wait_context(None),
                     TaskWaitParams {
                         task_ids,
@@ -493,6 +538,8 @@ impl TaskToolProvider for GatewayTaskToolProvider {
                         return_completed: true,
                         return_pending: true,
                     },
+                    &links,
+                    Some(changes),
                 )
                 .await
                 .map_err(|error| format!("{error:#}"))?;
@@ -505,78 +552,20 @@ impl TaskToolProvider for GatewayTaskToolProvider {
         &self,
         context: TaskTurnContext,
     ) -> Result<Vec<PendingAttachedTask>, String> {
-        let processor = self.processor()?;
-        let authorization = resolve_task_tool_authorization_scope(processor.as_ref(), &context)
-            .await
-            .map_err(|error| error.to_string())?;
-        let tasks = authorized_attached_tasks(&processor, &context, authorization.as_ref()).await?;
-        let mut pending = Vec::new();
-        for task in tasks {
-            if task.status.is_terminal() || task.status == TaskStatus::WaitingReview {
-                continue;
-            }
-            let run_id = processor
-                .crud_store
-                .get_task(task.id.as_str())
-                .await
-                .map_err(|error| format!("{error:#}"))?
-                .and_then(|response| response.runs.last().map(|run| run.id.clone()));
-            pending.push(PendingAttachedTask {
-                task_id: task.id,
-                run_id,
-                title: task.title,
-                status: task_status_label(task.status),
-            });
-        }
-        Ok(pending)
+        Ok(self
+            .attached_task_finalization_snapshot(context)
+            .await?
+            .pending)
     }
 
     async fn review_required_attached_task_observations(
         &self,
         context: TaskTurnContext,
     ) -> Result<Vec<ReviewRequiredTaskObservation>, String> {
-        let processor = self.processor()?;
-        let authorization = resolve_task_tool_authorization_scope(processor.as_ref(), &context)
-            .await
-            .map_err(|error| error.to_string())?;
-        let tasks = authorized_attached_tasks(&processor, &context, authorization.as_ref()).await?;
-        let task_ids = tasks
-            .iter()
-            .filter(|task| !task.status.is_terminal())
-            .map(|task| task.id.clone())
-            .collect::<Vec<_>>();
-        if task_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let task_service = processor.task_runtime.service();
-        let wait_state = task_tool_fresh_task(async move {
-            task_service
-                .get_wait_state_snapshot(TaskWaitParams {
-                    task_ids,
-                    run_ids: Vec::new(),
-                    timeout_ms: Some(0),
-                    mode: TaskWaitMode::AllTerminalOrReviewRequired,
-                    return_completed: false,
-                    return_pending: false,
-                })
-                .await
-        })
-        .await
-        .map_err(|error| format!("review-required task observation task failed: {error}"))?
-        .map_err(|error| format!("{error:#}"))?;
-        let mut observations = wait_state
-            .review_required
-            .iter()
-            .map(review_required_task_observation)
-            .collect::<Vec<_>>();
-        observations.sort_by(|left, right| {
-            left.task_id
-                .cmp(&right.task_id)
-                .then_with(|| left.run_id.cmp(&right.run_id))
-                .then_with(|| left.candidate_id.cmp(&right.candidate_id))
-        });
-        Ok(observations)
+        Ok(self
+            .attached_task_finalization_snapshot(context)
+            .await?
+            .review_required)
     }
 
     async fn terminal_attached_task_observations(
@@ -584,83 +573,16 @@ impl TaskToolProvider for GatewayTaskToolProvider {
         context: TaskTurnContext,
     ) -> Result<Vec<TerminalTaskObservation>, String> {
         let processor = self.processor()?;
-        let authorization = resolve_task_tool_authorization_scope(processor.as_ref(), &context)
-            .await
-            .map_err(|error| error.to_string())?;
-        let tasks = authorized_attached_tasks(&processor, &context, authorization.as_ref()).await?;
         let observed = observed_terminal_task_outcomes(&processor, &context)
             .await
-            .map_err(|error| format!("{error:#}"))?;
-        let mut observations = Vec::new();
-        for task in tasks {
-            if !task.status.is_terminal() {
-                continue;
-            }
-            let response = processor
-                .crud_store
-                .get_task(task.id.as_str())
-                .await
-                .map_err(|error| format!("{error:#}"))?
-                .ok_or_else(|| format!("task `{}` disappeared", task.id))?;
-            let run = response.runs.last();
-            let child_anchor = match run {
-                Some(run) => processor
-                    .crud_store
-                    .get_task_run_child_anchor(run.id.as_str())
-                    .await
-                    .map_err(|error| format!("{error:#}"))?,
-                None => Default::default(),
-            };
-            let accepted_result = run.and_then(|run| accepted_candidate_result(&response, run));
-            let observation = TerminalTaskObservation {
-                task_id: response.task.id.clone(),
-                task_revision: response.task.revision,
-                accepted_candidate_id: run
-                    .and_then(|run| {
-                        response.result_candidates.iter().find(|candidate| {
-                            candidate.run_id == run.id
-                                && candidate.status == TaskResultCandidateStatus::Accepted
-                        })
-                    })
-                    .map(|candidate| candidate.id.clone()),
-                run_id: run.map(|run| run.id.clone()),
-                title: response.task.title.clone(),
-                status: task_status_label(response.task.status),
-                summary: accepted_result
-                    .and_then(|result| result.summary.clone())
-                    .or_else(|| {
-                        run.and_then(|run| run.result.as_ref())
-                            .and_then(|result| result.summary.clone())
-                    })
-                    .or_else(|| {
-                        response
-                            .task
-                            .result
-                            .as_ref()
-                            .and_then(|result| result.summary.clone())
-                    }),
-                error_message: run
-                    .and_then(|run| run.error.as_ref())
-                    .map(|error| {
-                        error
-                            .recovery_public_message()
-                            .unwrap_or_else(|| error.message.clone())
-                    })
-                    .or_else(|| {
-                        response.task.error.as_ref().map(|error| {
-                            error
-                                .recovery_public_message()
-                                .unwrap_or_else(|| error.message.clone())
-                        })
-                    }),
-                child_thread_id: child_anchor.child_thread_id,
-                child_turn_id: child_anchor.child_turn_id,
-            };
-            if !observation.was_observed(&observed) {
-                observations.push(observation);
-            }
-        }
-        Ok(observations)
+            .map_err(|e| e.to_string())?;
+        Ok(self
+            .attached_task_finalization_snapshot(context)
+            .await?
+            .terminal
+            .into_iter()
+            .filter(|o| !o.was_observed(&observed))
+            .collect())
     }
 
     async fn cleanup_attached_tasks(
@@ -669,6 +591,10 @@ impl TaskToolProvider for GatewayTaskToolProvider {
         reason: String,
     ) -> Result<(), String> {
         let processor = self.processor()?;
+        processor
+            .cancel_linked_children(&context.thread_id, &context.turn_id)
+            .await
+            .map_err(|e| e.to_string())?;
         let tasks = attached_tasks_for_turn(&processor, &context)
             .await
             .map_err(|error| format!("{error:#}"))?;
@@ -730,20 +656,6 @@ pub(crate) fn agent_bound_task_tool_visible(
         }
         _ => false,
     }
-}
-
-fn accepted_candidate_result<'a>(
-    response: &'a TaskGetResponse,
-    run: &TaskRun,
-) -> Option<&'a TaskResult> {
-    response
-        .result_candidates
-        .iter()
-        .rev()
-        .find(|candidate| {
-            candidate.run_id == run.id && candidate.status == TaskResultCandidateStatus::Accepted
-        })
-        .and_then(|candidate| candidate.result.as_ref())
 }
 
 #[derive(Clone)]
@@ -1106,31 +1018,59 @@ impl TaskToolAuthorizationScope {
     async fn authorize_wait_targets(
         &self,
         store: &CrudStore,
-        params: &pioneer_protocol::TaskWaitParams,
-    ) -> Result<(), ToolError> {
-        for task_id in &params.task_ids {
-            self.authorize_task(
-                store,
-                task_id.as_str(),
-                crate::authorization::ResourceAction::TaskRead,
-            )
-            .await?;
-        }
-        for run_id in &params.run_ids {
-            let task_id = store
-                .get_task_run(run_id.as_str())
+        params: &mut TaskWaitParams,
+    ) -> Result<Vec<LinkedTaskReference>, ToolError> {
+        use crate::authorization::ResourceAction::TaskRead;
+        let mut links = BTreeMap::new();
+        for id in std::mem::take(&mut params.task_ids) {
+            if let Some(r) = store
+                .linked_task_reference(&id)
                 .await
-                .map_err(|_| task_tool_authorization_error())?
-                .map(|run| run.task_id)
-                .ok_or_else(task_tool_authorization_error)?;
-            self.authorize_task(
-                store,
-                task_id.as_str(),
-                crate::authorization::ResourceAction::TaskRead,
-            )
-            .await?;
+                .map_err(task_runtime_tool_error)?
+            {
+                links.insert(id, r);
+            } else {
+                self.authorize_task(store, &id, TaskRead).await?;
+                params.task_ids.push(id);
+            }
         }
-        Ok(())
+        for id in std::mem::take(&mut params.run_ids) {
+            let local = store
+                .get_task_run(&id)
+                .await
+                .map_err(task_runtime_tool_error)?;
+            let linked = store
+                .linked_reference_by_run(&self.workspace_id, &self.root_thread_id, &id)
+                .await
+                .map_err(task_runtime_tool_error)?;
+            match (local, linked) {
+                (Some(run), None) => {
+                    self.authorize_task(store, &run.task_id, TaskRead).await?;
+                    params.run_ids.push(id);
+                }
+                (None, Some(r)) => {
+                    links.insert(r.id.clone(), r);
+                }
+                _ => return Err(task_tool_authorization_error()),
+            }
+        }
+        if !links.is_empty() {
+            self.authorize_root_action(store, TaskRead).await?;
+        }
+        for r in links.values() {
+            if r.root_thread_id != self.root_thread_id
+                || r.workspace_id != self.workspace_id
+                || r.revoked
+            {
+                return Err(task_tool_authorization_error());
+            }
+            if !r.attached || r.observation.is_none() {
+                return Err(ToolError::invalid_arguments(
+                    "Use task_get for background or unconfirmed linked work",
+                ));
+            }
+        }
+        Ok(links.into_values().collect())
     }
 
     async fn authorize_delivery_policy(
@@ -1226,6 +1166,9 @@ fn task_tool_authorization_error() -> ToolError {
     ToolError::Rejected("task_access_denied: unavailable to this execution; this does not confirm absence or cancellation".to_owned())
 }
 
+const TASK_DETACH_REVIEW_PENDING: &str = "task_state_conflict: cannot detach while a candidate awaits review. Accept, revise or cancel it first.";
+const TASK_DETACH_UNCONFIRMED: &str = "task_detach_unconfirmed: the linked gateway did not confirm detachment. Check task_get before retrying.";
+
 const TASK_REVISION_QUOTA_FULL: &str =
     "task_quota_exhausted: Task execution quota is full. Retry when capacity is available.";
 
@@ -1254,6 +1197,7 @@ pub(crate) fn sanitize_task_tool_error(error: ToolError) -> ToolError {
         ToolError::Rejected(message)
             if message.starts_with("task_access_denied:")
                 || message == "task_state_conflict: reload the task before changing it"
+                || message == TASK_DETACH_REVIEW_PENDING
                 || message == TASK_REVISION_QUOTA_FULL =>
         {
             // Only server-authored constants enter these variants.
@@ -1280,6 +1224,9 @@ pub(crate) fn sanitize_task_tool_error(error: ToolError) -> ToolError {
             task_tool_authorization_error()
         }
         ToolError::Cancelled(_) => ToolError::cancelled("task_operation_cancelled"),
+        ToolError::ExecutionFailed(message) if message == TASK_DETACH_UNCONFIRMED => {
+            ToolError::execution_failed(TASK_DETACH_UNCONFIRMED)
+        }
         ToolError::ExecutionFailed(message)
             if message == "task is unavailable for the current execution" =>
         {
@@ -1954,6 +1901,7 @@ impl TaskToolHandler {
         if current.execution_id != reviewer.agent_execution_id.as_str() {
             return Err(task_tool_authorization_error());
         }
+        let accepting = matches!(&operation, ReviewOperation::Accept(_));
         let op = TaskOperation::Review {
             reviewer: Box::new(reviewer),
             thread_id: self.context.thread_id.clone(),
@@ -1977,7 +1925,21 @@ impl TaskToolHandler {
                     .record_linked_state(&r, *state)
                     .await
                     .map_err(task_runtime_tool_error)?;
-                Ok(json!({"taskId":id,"runId":item.run_id,"status":item.status}))
+                let mut result = json!({"taskId":id,"runId":item.run_id,"status":item.status,"taskTerminal":item.status.is_terminal()});
+                if accepting && item.status == TaskStatus::Completed {
+                    let current = store
+                        .linked_task_reference(id)
+                        .await
+                        .map_err(task_runtime_tool_error)?
+                        .filter(|v| !v.revoked)
+                        .ok_or_else(task_tool_authorization_error)?;
+                    if let Some(obs) =
+                        linked_observation(&current).map_err(task_runtime_tool_error)?
+                    {
+                        result["candidateId"] = json!(obs.candidate());
+                    }
+                }
+                Ok(result)
             }
             _ => Err(task_tool_authorization_error()),
         }
@@ -2033,13 +1995,26 @@ impl TaskToolHandler {
                 }
             }
             ResourceAction::TaskRead => Op::State,
+            ResourceAction::TaskDetach => {
+                if r.attached
+                    && (r.turn_id != self.context.turn_id || r.thread_id != self.context.thread_id)
+                {
+                    return Err(task_tool_authorization_error());
+                }
+                if r.attached { Op::Detach } else { Op::State }
+            }
             _ => return Err(task_tool_authorization_error()),
         };
-        let data = match p
-            .forward_linked_task(&r, op)
-            .await
-            .map_err(task_runtime_tool_error)?
-        {
+        let reply = match p.forward_linked_task(&r, op).await {
+            Err(_) if action == ResourceAction::TaskDetach => {
+                // A lost ACK is not evidence of a failed or successful detach.
+                p.forward_linked_task(&r, Op::State)
+                    .await
+                    .map_err(task_runtime_tool_error)?
+            }
+            reply => reply.map_err(task_runtime_tool_error)?,
+        };
+        let data = match reply {
             TaskReply::State(state) => {
                 let webhook = state.webhook_url.clone();
                 let candidate = state
@@ -2051,6 +2026,41 @@ impl TaskToolHandler {
                     .await
                     .map_err(task_runtime_tool_error)?;
                 let mut output = json!({"task":item,"taskId":id,"gatewayName":r.gateway_name,"runId":item.run_id,"candidateId":candidate});
+                if action == ResourceAction::TaskDetach
+                    && item.attachment == TaskAttachmentMode::Attached
+                    && !item.status.is_terminal()
+                {
+                    return Err(if item.status == TaskStatus::WaitingReview {
+                        ToolError::Rejected(TASK_DETACH_REVIEW_PENDING.to_owned())
+                    } else {
+                        ToolError::execution_failed(TASK_DETACH_UNCONFIRMED)
+                    });
+                }
+                if item.attachment == TaskAttachmentMode::Attached {
+                    let fresh = p
+                        .crud_store
+                        .linked_task_reference(id)
+                        .await
+                        .map_err(task_runtime_tool_error)?
+                        .filter(|v| !v.revoked)
+                        .ok_or_else(task_tool_authorization_error)?;
+                    if let Some(obs) =
+                        linked_observation(&fresh).map_err(task_runtime_tool_error)?
+                    {
+                        output["task"] = json!(obs.item().task);
+                        output["task"]["attachment"] = json!(item.attachment);
+                        output["candidateId"] = json!(obs.candidate());
+                        if let Some(run) = &obs.item().run {
+                            output["runs"] = json!([run]);
+                            output["runs"][0]["candidateId"] = json!(obs.candidate());
+                        }
+                        if let pioneer_protocol::linked_tasks::AttachedObservation::Review(review) =
+                            obs
+                        {
+                            output["reviewRequired"] = json!([review]);
+                        }
+                    }
+                }
                 if let Some(url) = webhook {
                     output["webhookUrl"] = json!(url);
                 }
@@ -2119,11 +2129,10 @@ impl TaskToolHandler {
         let lifecycle = params.lifecycle_policy.get_or_insert_with(|| {
             pioneer_tasks::default_lifecycle_policy_for_trigger(&params.trigger.spec, true)
         });
-        if lifecycle.attachment != TaskAttachmentMode::Detached
-            || params.executor_kind != TaskExecutorKind::Agent
-        {
+        let attached = lifecycle.attachment == TaskAttachmentMode::Attached;
+        if !pioneer_tasks::valid_linked_lifecycle(&params) {
             return Err(ToolError::invalid_arguments(
-                "Only detached agent tasks can run on a linked gateway. Use background=true for an immediate task.",
+                "Only immediate agent work can be attached to the current turn on a linked gateway.",
             ));
         }
         let p = &self.processor;
@@ -2155,7 +2164,7 @@ impl TaskToolHandler {
             if params.parent_task_id.is_some() {
                 actions.push(crate::authorization::ResourceAction::ChildTaskCreate);
             }
-            if immediate {
+            if immediate && !attached {
                 actions.push(crate::authorization::ResourceAction::TaskDetach);
             }
             let adapter = binding.adapter.lock().await;
@@ -2242,51 +2251,55 @@ impl TaskToolHandler {
         let fingerprint = hex::encode(Sha256::digest(
             serde_json::to_vec(&params).map_err(|_| ToolError::internal("Cannot encode task"))?,
         ));
-        // Offline calls with no previous receipt cannot have reached the peer.
-        if !peer.tasks
-            && store
-                .linked_task_by_request(&peer.pairing, &request_id)
-                .await
-                .map_err(task_runtime_tool_error)?
-                .is_none()
-        {
-            return Err(ToolError::execution_failed(
-                "Gateway is offline or does not support linked tasks",
-            ));
-        }
-        let reference = store
-            .reserve_linked_task(pioneer_crud::LinkedTaskReference {
-                id: pioneer_crud::canonical_agent_id('K', &request_id),
-                pairing: peer.pairing.clone(),
-                workspace_id: self.context.workspace_id.clone(),
-                scope_id,
-                request_id,
-                fingerprint,
-                gateway_id: target.gateway_id,
-                gateway_name: peer.machine.name,
-                publication: target.publication_id,
-                grant_id: grant.id,
-                thread_id: self.context.thread_id.clone(),
-                turn_id: self.context.turn_id.clone(),
-                root_thread_id: authorization.root_thread_id.clone(),
-                remote_task_id: None,
-                anchor: None,
-                revision: 0,
-                revoked: false,
-                revoke_pending: false,
-            })
+        let draft = pioneer_crud::LinkedTaskReference {
+            id: pioneer_crud::canonical_agent_id('K', &request_id),
+            pairing: peer.pairing.clone(),
+            workspace_id: self.context.workspace_id.clone(),
+            scope_id,
+            request_id,
+            fingerprint,
+            gateway_id: target.gateway_id,
+            gateway_name: peer.machine.name,
+            publication: target.publication_id,
+            grant_id: grant.id,
+            thread_id: self.context.thread_id.clone(),
+            turn_id: self.context.turn_id.clone(),
+            root_thread_id: authorization.root_thread_id.clone(),
+            remote_task_id: None,
+            anchor: None,
+            revision: 0,
+            revoked: false,
+            revoke_pending: false,
+            attached,
+            parent_cancel_pending: false,
+            run_id: None,
+            observation: None,
+        };
+        if let Some(previous) = store
+            .linked_task_by_request(&draft.pairing, &draft.request_id)
             .await
-            .map_err(task_runtime_tool_error)?;
-        if let Some(anchor) = &reference.anchor {
-            let item: TaskTurnItem =
-                serde_json::from_str(anchor).map_err(|_| ToolError::internal("Invalid receipt"))?;
-            return Ok(function_output(
-                json!({"taskId":reference.id,"status":item.status,"gatewayId":reference.gateway_id}),
-            ));
+            .map_err(task_runtime_tool_error)?
+        {
+            if previous.revoked
+                || previous.fingerprint != draft.fingerprint
+                || previous.turn_id != draft.turn_id
+                || previous.thread_id != draft.thread_id
+                || previous.grant_id != draft.grant_id
+                || previous.publication != draft.publication
+                || previous.scope_id != draft.scope_id
+                || previous.root_thread_id != draft.root_thread_id
+            {
+                return Err(task_tool_authorization_error());
+            }
+            if let Some(anchor) = &previous.anchor {
+                let item: TaskTurnItem = serde_json::from_str(anchor)
+                    .map_err(|_| ToolError::internal("Invalid receipt"))?;
+                return Ok(function_output(linked_create_output(&previous, &item)));
+            }
         }
-        if !peer.tasks {
+        if !peer.tasks || (attached && peer.attached == 0) {
             return Err(ToolError::execution_failed(
-                "Gateway is offline or does not support linked tasks",
+                "Gateway is offline or does not support the requested assignment mode",
             ));
         }
         let spec = params
@@ -2374,6 +2387,16 @@ impl TaskToolHandler {
             source_root: authorization.root_thread_id.clone(),
             actions: authority.granted_action_names().to_vec(),
         };
+        let _dispatch = p.linked_dispatch_lock(&draft.id).await.lock_owned().await;
+        let reference = store
+            .reserve_linked_task(draft)
+            .await
+            .map_err(task_runtime_tool_error)?;
+        if let Some(anchor) = &reference.anchor {
+            let item: TaskTurnItem =
+                serde_json::from_str(anchor).map_err(|_| ToolError::internal("Invalid receipt"))?;
+            return Ok(function_output(linked_create_output(&reference, &item)));
+        }
         // A lost reply can race the first progress notification. Reuse the
         // original dispatch id, then read the committed assignment if necessary.
         let accepted = match p
@@ -2393,6 +2416,12 @@ impl TaskToolHandler {
         }
         let (item, webhook) = match receipt {
             Some(receipt) => receipt,
+            None if attached => (
+                p.resolve_linked_creation(&reference)
+                    .await
+                    .map_err(task_runtime_tool_error)?,
+                None,
+            ),
             None => {
                 let TaskReply::State(state) = p
                     .forward_linked_task(&reference, TaskOperation::State)
@@ -2412,7 +2441,7 @@ impl TaskToolHandler {
                 )
             }
         };
-        let mut output = json!({"taskId":reference.id,"title":item.title,"status":item.status,"runId":item.run_id,"gatewayId":reference.gateway_id,"gatewayName":reference.gateway_name,"attachment":item.attachment});
+        let mut output = linked_create_output(&reference, &item);
         if let Some(url) = webhook {
             output["webhookUrl"] = json!(url);
         }
@@ -2948,14 +2977,20 @@ impl TaskToolHandler {
             params.return_completed = true;
             params.return_pending = true;
         }
-        authorization
-            .authorize_wait_targets(self.processor.crud_store.as_ref(), &params)
-            .await?;
-
         let signature = TaskWaitSignature::from_params(&params);
+        let changes = self.processor.linked_task_changes(&self.context.turn_id);
+        let links = authorization
+            .authorize_wait_targets(self.processor.crud_store.as_ref(), &mut params)
+            .await?;
+        for r in &links {
+            self.processor
+                .check_reference(r)
+                .await
+                .map_err(task_runtime_tool_error)?;
+        }
 
         if let Some(guard_output) = self
-            .non_waitable_scheduled_guard(&signature, &params)
+            .non_waitable_scheduled_guard(&signature, &params, &links)
             .await?
         {
             return Ok(function_output(guard_output));
@@ -2964,26 +2999,55 @@ impl TaskToolHandler {
         let confirmed_activity: pioneer_tasks::TaskWaitActivityObserver = Arc::new(move || {
             trace.emit_heartbeat(attempt_id);
         });
-        let response = self
+        let (response, extra) = self
             .processor
             .task_runtime
             .service()
-            .wait_tasks(authorization.wait_context(Some(confirmed_activity)), params)
+            .wait_tasks_with_links(
+                authorization.wait_context(Some(confirmed_activity)),
+                params,
+                &links,
+                Some(changes),
+            )
             .await
             .map_err(task_runtime_tool_error)?;
-        let review_content = self.wait_result_content(&response).await?;
-
-        Ok(function_output(task_wait_tool_output(
-            &response,
-            &signature,
-            &review_content,
-        )))
+        let mut review_content = self.wait_result_content(&response).await?;
+        // Inline at most one authorized page. Other candidates remain readable
+        // with task_result. A slow peer must not extend the observation deadline.
+        if let Some(candidate) = extra.iter().find_map(AttachedObservation::candidate)
+            && let Some((id, remote)) = candidate
+                .strip_prefix("linked/")
+                .and_then(|s| s.split_once('/'))
+            && let Ok(Ok(page)) = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                self.linked_review(
+                    authorization,
+                    id,
+                    pioneer_protocol::linked_tasks::ReviewOperation::Read {
+                        candidate_id: remote.to_owned(),
+                        cursor: None,
+                        max_bytes: crate::task_projection::DEFAULT_TASK_REVIEW_CONTENT_BYTES,
+                    },
+                ),
+            )
+            .await
+            && let Some(value) = page.get("reviewContent")
+            && let Ok(content) = serde_json::from_value::<PublicTaskReviewContent>(value.clone())
+        {
+            review_content.insert(candidate.to_owned(), content);
+        }
+        Ok(function_output(if extra.is_empty() {
+            task_wait_tool_output(&response, &signature, &review_content)
+        } else {
+            task_wait_output_with_links(&response, &signature, &review_content, &extra)
+        }))
     }
 
     async fn non_waitable_scheduled_guard(
         &self,
         signature: &TaskWaitSignature,
         params: &pioneer_protocol::TaskWaitParams,
+        links: &[LinkedTaskReference],
     ) -> Result<Option<JsonValue>, ToolError> {
         if params.task_ids.is_empty() {
             return Ok(None);
@@ -3013,6 +3077,7 @@ impl TaskToolHandler {
             .task_ids
             .iter()
             .filter(|task_id| !non_waitable_ids.contains(task_id.as_str()))
+            .chain(links.iter().map(|r| &r.id))
             .cloned()
             .collect::<Vec<_>>();
         let non_waitable = snapshot
@@ -3469,6 +3534,17 @@ impl TaskToolHandler {
     ) -> Result<Box<dyn ToolOutput>, ToolError> {
         let input: TaskIdToolInput = decode_tool_args(invocation.clone())?;
         let params = input.into_detach_params()?;
+        if let Some(output) = self
+            .linked_control(
+                authorization,
+                &params.task_id,
+                crate::authorization::ResourceAction::TaskDetach,
+                Some(&invocation),
+            )
+            .await?
+        {
+            return Ok(function_output(output));
+        }
         authorization
             .authorize_task(
                 self.processor.crud_store.as_ref(),
@@ -5405,7 +5481,7 @@ pub(crate) fn task_tool_specs() -> Vec<ConfiguredToolSpec> {
     vec![
         task_tool_spec(
             TASK_CREATE_TOOL,
-            "Create a durable task or attached subagent for delegation. threads_turn_start starts a thread turn without creating a task. Use task_start_options for an explicit identity, exact launch profile, or destination. To run on a linked machine, use linkedGateways and its publication, then task_identity_models_list. Pass gatewayId, publicationId and an explicit launch identity and model from that catalog. For immediate linked work set background=true. All linked tasks are detached and deliver to this conversation automatically. Omit deliveryPolicy and targetOptionId. Use task_identity_models_list for an explicit provider/model pair and its reasoning options. Inherited launch needs no lookup. Use existing fields: goal is the short objective, instructions is the self-contained future-run prompt, inputText/input is task data, and outputInstructions is the final result format. For ordinary immediate attached subagents omit trigger and background. The runtime carries the current Turn's selected Skills and MCP into immediate subagents in the same capsule, including background subagents; launch selections add to that set. When the user explicitly asks to run immediate work in the background, omit trigger and set background=true; this creates detached work, returns immediately without task_wait, keeps running after the parent turn, and defaults to automatic completion with origin_thread delivery. requireReview defaults to false for every task type and attachment. Set requireReview=true when each run result needs explicit acceptance or same-worker revision, including scheduled, interval, cron and webhook runs; enabled review has no timeout acceptance. Reviewed tasks can revise without a cap by default; maxRevisionRounds accepts a finite number or null for unlimited. An explicit site default can supply a cap when omitted. For reviewed background, the default delivery is none; an explicit permitted deliveryPolicy takes precedence. Review-required work remains observable through task_get/task_result; its delivery policy also governs terminal errors. For incoming HTTP POST requests, choose trigger kind external and source webhook; creation returns webhookUrl and webhookScope, waits without launching an agent, and each POST creates its own run. Use the full returned URL; authorized task_get retrieves its current address later. For scheduled, interval, cron, and webhook work, instructions and outputInstructions are required; instructions must tell the future agent to use currently available tools/skills/MCP/built-ins by capability and fail clearly if required capability or data is unavailable. For scheduled work use trigger directly, choose the trigger kind, and fill trigger leaf fields such as cronExpr and timezone. Do not wrap trigger in spec. Parent/root/depth context is derived by runtime and must not be supplied.",
+            "Create a durable task or attached subagent for delegation. threads_turn_start starts a thread turn without creating a task. Use task_start_options for an explicit identity, exact launch profile, or destination. To run on a linked machine, use linkedGateways and its publication, then task_identity_models_list. Pass gatewayId, publicationId and an explicit launch identity and model from that catalog. Immediate linked work is attached by default. Use task_wait and integrate the result before answering. Use background=true for independent work or task_detach to continue an active child in the background. Omit deliveryPolicy and targetOptionId. Use task_identity_models_list for an explicit provider/model pair and its reasoning options. Inherited launch needs no lookup. Use existing fields: goal is the short objective, instructions is the self-contained future-run prompt, inputText/input is task data, and outputInstructions is the final result format. For ordinary immediate attached subagents omit trigger and background. The runtime carries the current Turn's selected Skills and MCP into immediate subagents in the same capsule, including background subagents; launch selections add to that set. When the user explicitly asks to run immediate work in the background, omit trigger and set background=true; this creates detached work, returns immediately without task_wait, keeps running after the parent turn, and defaults to automatic completion with origin_thread delivery. requireReview defaults to false for every task type and attachment. Set requireReview=true when each run result needs explicit acceptance or same-worker revision, including scheduled, interval, cron and webhook runs; enabled review has no timeout acceptance. Reviewed tasks can revise without a cap by default; maxRevisionRounds accepts a finite number or null for unlimited. An explicit site default can supply a cap when omitted. For reviewed background, the default delivery is none; an explicit permitted deliveryPolicy takes precedence. Review-required work remains observable through task_get/task_result; its delivery policy also governs terminal errors. For incoming HTTP POST requests, choose trigger kind external and source webhook; creation returns webhookUrl and webhookScope, waits without launching an agent, and each POST creates its own run. Use the full returned URL; authorized task_get retrieves its current address later. For scheduled, interval, cron, and webhook work, instructions and outputInstructions are required; instructions must tell the future agent to use currently available tools/skills/MCP/built-ins by capability and fail clearly if required capability or data is unavailable. For scheduled work use trigger directly, choose the trigger kind, and fill trigger leaf fields such as cronExpr and timezone. Do not wrap trigger in spec. Parent/root/depth context is derived by runtime and must not be supplied.",
             task_create_schema(),
             ToolRecoveryMetadata {
                 retry_class: ToolRetryClass::Arguments,
@@ -6214,6 +6290,138 @@ async fn inherited_max_depth(
         .unwrap_or(DEFAULT_ROOT_MAX_DEPTH))
 }
 
+fn linked_observation(r: &LinkedTaskReference) -> anyhow::Result<Option<AttachedObservation>> {
+    let observation = r
+        .observation
+        .as_deref()
+        .map(serde_json::from_str::<AttachedObservation>)
+        .transpose()?;
+    if let Some(obs) = &observation {
+        anyhow::ensure!(
+            obs.item().task.id == r.id
+                && obs.item().run.as_ref().map(|run| &run.id) == r.run_id.as_ref(),
+            "invalid linked task receipt"
+        );
+    }
+    Ok(observation)
+}
+
+async fn authorized_attached_links(
+    processor: &MessageProcessor,
+    context: &TaskTurnContext,
+    root: Option<&TaskToolAuthorizationScope>,
+) -> Result<Vec<LinkedTaskReference>, String> {
+    let links = processor
+        .crud_store
+        .linked_attached_for_turn(&context.thread_id, &context.turn_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if links.iter().any(|r| {
+        r.workspace_id != context.workspace_id
+            || !root.is_some_and(|s| s.root_thread_id == r.root_thread_id)
+    }) {
+        return Err(task_tool_authorization_error().to_string());
+    }
+    Ok(links)
+}
+
+fn add_linked_outcomes(
+    snapshot: &mut TaskFinalizationSnapshot,
+    links: &[LinkedTaskReference],
+) -> Result<(), String> {
+    for r in links {
+        let card = r
+            .anchor
+            .as_deref()
+            .map(serde_json::from_str::<TaskTurnItem>)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let observation = linked_observation(r).map_err(|e| e.to_string())?;
+        let title = card
+            .as_ref()
+            .map(|a| a.title.clone())
+            .unwrap_or_else(|| r.gateway_name.clone());
+        let child_thread_id = card.as_ref().and_then(|c| c.child_thread_id.clone());
+        let child_turn_id = card.as_ref().and_then(|c| c.child_turn_id.clone());
+        if r.revoked {
+            snapshot.terminal.push(TerminalTaskObservation {
+                task_id: r.id.clone(),
+                task_revision: r.revision.saturating_add(1),
+                accepted_candidate_id: None,
+                run_id: r.run_id.clone(),
+                title,
+                status: "cancelled".into(),
+                summary: None,
+                error_message: None,
+                child_thread_id: None,
+                child_turn_id: None,
+            });
+            continue;
+        }
+        match observation {
+            Some(AttachedObservation::Review(review)) => {
+                let candidate = review.candidate;
+                snapshot
+                    .review_required
+                    .push(ReviewRequiredTaskObservation {
+                        task_id: r.id.clone(),
+                        run_id: candidate.run_id,
+                        candidate_id: candidate.id,
+                        title,
+                        status: task_status_label(review.item.task.status),
+                        candidate_status: candidate_status_label(candidate.status),
+                        round: candidate.round,
+                        summary: candidate.summary,
+                        result_preview: card.and_then(|c| c.result_preview),
+                        diagnostics: vec![],
+                        extraction_error_preview: None,
+                        child_thread_id,
+                        child_turn_id,
+                        max_revision_rounds: (!review.unlimited_revision_rounds)
+                            .then_some(review.max_revision_rounds),
+                        remaining_revision_rounds: (!review.unlimited_revision_rounds)
+                            .then_some(review.remaining_revision_rounds),
+                        allowed_actions: review
+                            .allowed_actions
+                            .into_iter()
+                            .map(wait_review_action_label)
+                            .map(str::to_owned)
+                            .collect(),
+                        revision_blocked_reason: review
+                            .revision_blocked_reason
+                            .map(wait_revision_blocked_reason_label)
+                            .map(str::to_owned),
+                    });
+            }
+            Some(AttachedObservation::Item { item, accepted })
+                if item.task.status.is_terminal() =>
+            {
+                snapshot.terminal.push(TerminalTaskObservation {
+                    task_id: r.id.clone(),
+                    task_revision: item.task.revision,
+                    accepted_candidate_id: accepted,
+                    run_id: r.run_id.clone(),
+                    title,
+                    status: task_status_label(item.task.status),
+                    summary: card.as_ref().and_then(|c| c.result_preview.clone()),
+                    error_message: card.and_then(|c| c.error_preview),
+                    child_thread_id,
+                    child_turn_id,
+                });
+            }
+            _ => snapshot.pending.push(PendingAttachedTask {
+                task_id: r.id.clone(),
+                run_id: r.run_id.clone(),
+                title,
+                status: card
+                    .map(|c| task_status_label(c.status))
+                    .unwrap_or_else(|| "queued".into()),
+            }),
+        }
+    }
+    Ok(())
+}
+
 async fn authorized_attached_tasks(
     processor: &Arc<MessageProcessor>,
     context: &TaskTurnContext,
@@ -6507,6 +6715,17 @@ pub(crate) async fn enrich_task_webhook_output(
         JsonValue::String(scope.to_owned()),
     );
     Ok(())
+}
+
+fn linked_create_output(r: &pioneer_crud::LinkedTaskReference, item: &TaskTurnItem) -> JsonValue {
+    let waitable = item.attachment == TaskAttachmentMode::Attached && !item.status.is_terminal();
+    let mut out = json!({"taskId":r.id,"title":item.title,"status":item.status,"runId":item.run_id,
+        "gatewayId":r.gateway_id,"gatewayName":r.gateway_name,"attachment":item.attachment,"waitable":waitable});
+    if waitable {
+        out["waitRecommendation"] =
+            json!("call_task_wait_for_active_attached_work_before_final_answer");
+    }
+    out
 }
 
 fn task_create_tool_output(response: &TaskCreateResponse, anchor: &TaskTurnItem) -> JsonValue {
@@ -6851,6 +7070,15 @@ fn task_wait_tool_output(
     signature: &TaskWaitSignature,
     review_content: &BTreeMap<String, PublicTaskReviewContent>,
 ) -> JsonValue {
+    task_wait_output_with_links(response, signature, review_content, &[])
+}
+
+fn task_wait_output_with_links(
+    response: &pioneer_protocol::TaskWaitResponse,
+    signature: &TaskWaitSignature,
+    review_content: &BTreeMap<String, PublicTaskReviewContent>,
+    links: &[AttachedObservation],
+) -> JsonValue {
     let projected =
         crate::task_projection::project_task_wait_with_review_content(response, review_content);
     let mut output = serde_json::to_value(projected).unwrap_or_else(|_| json!({}));
@@ -6870,6 +7098,41 @@ fn task_wait_tool_output(
         }
     }
 
+    for observation in links {
+        let (key, value) = match observation {
+            AttachedObservation::Review(review) => ("reviewRequired", json!(review)),
+            AttachedObservation::Item { item, accepted } => {
+                let key = match item.task.status {
+                    TaskStatus::Completed => "completed",
+                    TaskStatus::Failed => "failed",
+                    TaskStatus::Blocked => "blocked",
+                    TaskStatus::Cancelled => "cancelled",
+                    _ => "pending",
+                };
+                let mut value = json!(item);
+                if let Some(id) = accepted {
+                    value["run"]["candidateId"] = json!(id);
+                }
+                (key, value)
+            }
+        };
+        let mut value = value;
+        if let Some(content) = observation
+            .candidate()
+            .and_then(|id| review_content.get(id))
+        {
+            value["reviewContent"] = json!(content);
+            if pioneer_tools::thread_read_page_bytes(&output)
+                .saturating_add(pioneer_tools::thread_read_page_bytes(&value))
+                > pioneer_protocol::TOOL_RESPONSE_MAX_BYTES
+            {
+                value.as_object_mut().unwrap().remove("reviewContent");
+            }
+        }
+        if let Some(items) = output[key].as_array_mut() {
+            items.push(value);
+        }
+    }
     // Each inserted field increases both JSON envelopes by the same number of
     // bytes. Measure the larger envelope after adding all candidate references.
     if !response.completed.is_empty() && !review_content.is_empty() {
@@ -7260,6 +7523,15 @@ fn task_anchor_status(task: &Task, run: Option<&TaskRun>) -> TaskStatus {
         .unwrap_or_else(|| task.effective_status())
 }
 
+// A claim advances the Run to Starting before RunStarted advances the Task.
+// Use the same display status as a local card, retaining Task status for waits.
+pub(crate) fn linked_anchor_status(status: TaskStatus, run: Option<TaskRunStatus>) -> TaskStatus {
+    if status.is_terminal() {
+        return status;
+    }
+    run.map(task_run_anchor_status).unwrap_or(status)
+}
+
 fn task_run_anchor_status(status: TaskRunStatus) -> TaskStatus {
     match status {
         TaskRunStatus::Queued => TaskStatus::Queued,
@@ -7641,6 +7913,17 @@ mod tests {
         ));
         assert_eq!(raw.to_string(), "invalid arguments: task_invalid_arguments");
         for error in [
+            ToolError::Rejected(TASK_DETACH_REVIEW_PENDING.to_owned()),
+            ToolError::execution_failed(TASK_DETACH_UNCONFIRMED),
+        ] {
+            let expected = error.to_string();
+            assert_eq!(
+                sanitize_task_tool_error(sanitize_task_tool_error(error)).to_string(),
+                expected
+            );
+        }
+        for error in [
+            ToolError::execution_failed(format!("{TASK_DETACH_UNCONFIRMED} private task id")),
             ToolError::execution_failed("private SQL /host/path secret"),
             ToolError::execution_failed("agent_private_secret"),
             ToolError::internal("private database error"),
@@ -8523,6 +8806,58 @@ mod tests {
         ] {
             assert!(delivered_task_payload(&result).is_none());
         }
+    }
+
+    #[test]
+    fn remote_review_survives_join_with_local_partition_and_keeps_its_scoped_id() {
+        let mut response = sample_review_wait_response(
+            vec![pioneer_protocol::TaskWaitReviewAction::TaskAccept],
+            1,
+            None,
+            TaskResultCandidateStatus::PendingReview,
+        );
+        let mut projection = crate::task_projection::project_task_wait_with_review_content(
+            &response,
+            &BTreeMap::new(),
+        );
+        let mut review = projection.review_required.pop().unwrap();
+        review.candidate.id = "linked/ref/candidate".into();
+        review.item.task.id = "ref".into();
+        review.candidate.task_id = "ref".into();
+        let signature = TaskWaitSignature {
+            task_ids: vec!["ref".into()],
+            run_ids: vec![],
+            mode: TaskWaitMode::AnyTerminalOrReviewRequired,
+        };
+        response.review_required.clear();
+        let output = task_wait_output_with_links(
+            &response,
+            &signature,
+            &BTreeMap::new(),
+            &[AttachedObservation::Review(Box::new(review))],
+        );
+        assert_eq!(output["reviewRequiredCount"], 1);
+        assert_eq!(
+            output["reviewRequired"][0]["candidate"]["id"],
+            "linked/ref/candidate"
+        );
+        assert_eq!(output["reviewRequired"][0]["item"]["task"]["id"], "ref");
+    }
+
+    #[test]
+    fn linked_claim_is_a_running_card_while_task_is_queued() {
+        assert_eq!(
+            linked_anchor_status(TaskStatus::Queued, Some(TaskRunStatus::Starting)),
+            TaskStatus::Running
+        );
+        assert_eq!(
+            linked_anchor_status(TaskStatus::Queued, None),
+            TaskStatus::Queued
+        );
+        assert_eq!(
+            linked_anchor_status(TaskStatus::Cancelled, Some(TaskRunStatus::Starting)),
+            TaskStatus::Cancelled
+        );
     }
 
     #[test]

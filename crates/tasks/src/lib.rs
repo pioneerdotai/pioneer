@@ -13,6 +13,8 @@ mod reconciliation;
 mod review;
 mod scheduler;
 mod service;
+/// Wake the existing wait on a committed projection or accepted same-Turn input.
+pub type TaskWaitChanges = (String, tokio::sync::broadcast::Receiver<(String, bool)>);
 mod start_failure;
 mod task_boundary;
 mod trigger;
@@ -40,7 +42,7 @@ pub use policy::{
     LinkedReview, TaskAgentAuthorizationGrantSeed, TaskCreateContext, TaskExecutionAdmissionSeed,
     TaskMutationContext, TaskRunConversationSnapshotSeed, TaskWaitActivityObserver,
     TaskWaitContext, default_delivery_policy, default_delivery_policy_for_trigger,
-    default_lifecycle_policy, default_lifecycle_policy_for_trigger,
+    default_lifecycle_policy, default_lifecycle_policy_for_trigger, valid_linked_lifecycle,
 };
 pub use projector::TaskProjector;
 pub use reconciliation::{ReconciliationReport, TaskStartupReconciler};

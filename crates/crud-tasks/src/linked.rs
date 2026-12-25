@@ -2,6 +2,7 @@
 //! persisted in the reference. Pairing is a local key, never a wire parameter.
 use anyhow::{Context, Result, ensure};
 pub use origin::Model as Origin;
+use pioneer_entity::linked_task_closed_request as closed;
 use pioneer_entity::{
     link_workspace_access as grant, linked_task_origin as origin,
     linked_task_reference as reference, workspace,
@@ -59,11 +60,139 @@ pub async fn admit(db: &DatabaseTransaction, record: Origin) -> Result<()> {
         !record.revoked && !record.grant_id.is_empty() && !record.scope_id.is_empty(),
         "invalid incoming Task ownership"
     );
+    // The shared publication lock above also fences a concurrent negative
+    // receipt. Closing takes the same lock exclusively, then re-reads origin.
+    ensure!(
+        closed::Entity::find()
+            .filter(closed::Column::Pairing.eq(&record.pairing))
+            .filter(closed::Column::RequestId.eq(&record.request_id))
+            .one(db)
+            .await?
+            .is_none(),
+        "dispatch already closed"
+    );
     origin::Entity::insert(record.into_active_model())
         .exec(db)
         .await?;
     Ok(())
 }
+pub async fn resolve_admission(
+    db: &DatabaseTransaction,
+    pair: &str,
+    workspace: &str,
+    address: &pioneer_protocol::linked_tasks::TaskAddress,
+) -> Result<Option<Origin>> {
+    use grant::Column as C;
+    grant::Entity::find()
+        .filter(C::Pairing.eq(pair))
+        .filter(C::WorkspaceId.eq(workspace))
+        .filter(C::Remote.eq(""))
+        .filter(C::GrantId.eq(&address.publication))
+        .lock_exclusive()
+        .one(db)
+        .await?
+        .context("publication no longer active")?;
+    if let Some(origin) = incoming(db, pair, &address.request_id).await? {
+        ensure!(
+            origin.grant_id == address.grant_id
+                && origin.scope_id == address.scope_id
+                && origin.workspace_id == workspace
+                && origin.publication == address.publication
+                && !origin.revoked,
+            "wrong admission scope"
+        );
+        return Ok(Some(origin));
+    }
+    closed::Entity::insert(
+        closed::Model {
+            pairing: pair.into(),
+            request_id: address.request_id.clone(),
+        }
+        .into_active_model(),
+    )
+    .on_conflict(
+        OnConflict::columns([closed::Column::Pairing, closed::Column::RequestId])
+            .do_nothing()
+            .to_owned(),
+    )
+    .exec_without_returning(db)
+    .await?;
+    Ok(None)
+}
+
+pub async fn attached_for_turn(
+    db: &impl ConnectionTrait,
+    thread: &str,
+    turn: &str,
+) -> Result<Vec<Reference>> {
+    use reference::Column as C;
+    Ok(reference::Entity::find()
+        .filter(C::ThreadId.eq(thread))
+        .filter(C::TurnId.eq(turn))
+        .filter(C::Attached.eq(true))
+        .order_by_asc(C::Id)
+        .all(db)
+        .await?)
+}
+
+pub async fn wait_references(db: &impl ConnectionTrait, ids: &[String]) -> Result<Vec<Reference>> {
+    ensure!(ids.len() <= 64, "too many task references");
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(reference::Entity::find()
+        .filter(reference::Column::Id.is_in(ids.iter().cloned()))
+        .order_by_asc(reference::Column::Id)
+        .all(db)
+        .await?)
+}
+
+pub async fn by_run(
+    db: &impl ConnectionTrait,
+    workspace: &str,
+    root: &str,
+    run: &str,
+) -> Result<Option<Reference>> {
+    use reference::Column as C;
+    let mut refs = reference::Entity::find()
+        .filter(C::WorkspaceId.eq(workspace))
+        .filter(C::RootThreadId.eq(root))
+        .filter(C::RunId.eq(run))
+        .filter(C::Revoked.eq(false))
+        .limit(2)
+        .all(db)
+        .await?;
+    ensure!(refs.len() <= 1, "ambiguous run");
+    Ok(refs.pop())
+}
+
+pub async fn parent_cleanup(db: &impl ConnectionTrait, id: &str, pending: bool) -> Result<bool> {
+    use reference::Column as C;
+    let mut q = reference::Entity::update_many().filter(C::Id.eq(id));
+    if pending {
+        q = q.filter(C::Attached.eq(true)).filter(C::Revoked.eq(false));
+    }
+    Ok(q.col_expr(C::ParentCancelPending, Expr::value(pending))
+        .exec(db)
+        .await?
+        .rows_affected
+        == 1)
+}
+
+pub async fn close_unadmitted(db: &impl ConnectionTrait, id: &str) -> Result<()> {
+    use reference::Column as C;
+    reference::Entity::update_many()
+        .filter(C::Id.eq(id))
+        .filter(C::RemoteTaskId.is_null())
+        .filter(C::Attached.eq(true))
+        .col_expr(C::Attached, Expr::value(false))
+        .col_expr(C::ParentCancelPending, Expr::value(false))
+        .col_expr(C::Revoked, Expr::value(true))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 pub async fn reserve(db: &DatabaseTransaction, record: Reference) -> Result<Reference> {
     lock_grant(
         db,
@@ -160,7 +289,11 @@ pub async fn remember(
 ) -> Result<bool> {
     use reference::Column as C;
     lock_grant(db, &r.pairing, &r.workspace_id, &r.publication, &r.grant_id).await?;
-    Ok(reference::Entity::update_many()
+    let mut update = reference::Entity::update_many();
+    if r.attached {
+        update = update.filter(C::Attached.eq(true));
+    }
+    Ok(update
         .filter(C::Id.eq(&r.id))
         .filter(C::Revoked.eq(false))
         .filter(C::Revision.lte(revision))
@@ -172,6 +305,9 @@ pub async fn remember(
         .col_expr(C::RemoteTaskId, Expr::value(task_id.to_owned()))
         .col_expr(C::Revision, Expr::value(revision))
         .col_expr(C::Anchor, Expr::value(anchor))
+        .col_expr(C::Attached, Expr::value(r.attached))
+        .col_expr(C::RunId, Expr::value(r.run_id.clone()))
+        .col_expr(C::Observation, Expr::value(r.observation.clone()))
         .exec(db)
         .await?
         .rows_affected
@@ -257,6 +393,7 @@ pub async fn revoke_reference(
         update = update.col_expr(C::Anchor, Expr::value(anchor));
     }
     update
+        .col_expr(C::ParentCancelPending, Expr::value(false))
         .col_expr(C::RevokePending, Expr::value(pending))
         .col_expr(C::Revoked, Expr::value(true))
         .exec(db)

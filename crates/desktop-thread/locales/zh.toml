@@ -185,7 +185,7 @@
 "chat.composer.send_failed" = "发送时发生错误。重试前请检查对话。"
 "chat.composer.remove_app_context" = "移除应用上下文"
 "chat.composer.app_context_unconfirmed" = "尚未确认发送成功。请检查会话后再发送。"
-"chat.composer.steer_cli_runtime" = "发送到正在运行的 CLI 回合"
+"chat.composer.steer_cli_runtime" = "发送到正在运行的回合"
 "chat.composer.stop_reason" = "用户取消了回合"
 "chat.composer.voice.desktop_hold_prompt" = "在圆圈外松开以取消"
 "chat.composer.voice.no_speech" = "未检测到语音。请按住麦克风后重试。"

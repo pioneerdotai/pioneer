@@ -171,20 +171,11 @@ impl ComposerView {
         } else {
             self.can_submit_message(cx)
         };
-        let has_cli_runtime_steer_target = policy.allows_steering
+        let has_steer_target = policy.allows_steering
             && has_in_flight_turn
-            && self
-                .client
-                .thread_snapshot(&self.thread_id)
-                .is_some_and(|snapshot| snapshot.cli_binding().is_some())
-            && self
-                .composer_input
-                .as_ref()
-                .and_then(|p| p.runtime_selection())
-                .and_then(|p| p.active_runtime_supports_steer)
-                .unwrap_or(false);
-        let can_steer_cli_runtime_turn = !show_app_context
-            && has_cli_runtime_steer_target
+            && self.client.composer_steer_target(&self.thread_id).is_some();
+        let can_steer_turn = !show_app_context
+            && has_steer_target
             && gateway_connected
             && active_thread_snapshot
                 .thread_id
@@ -417,7 +408,7 @@ impl ComposerView {
                                                         )),
                                                 )
                                             })
-                                            .when(has_cli_runtime_steer_target, |this| {
+                                            .when(has_steer_target, |this| {
                                                 this.child(
                                                     Button::new("steer-running-cli-runtime-turn")
                                                         .small()
@@ -428,7 +419,7 @@ impl ComposerView {
                                                             t!("chat.composer.steer_cli_runtime")
                                                                 .to_string(),
                                                         )
-                                                        .disabled(!can_steer_cli_runtime_turn)
+                                                        .disabled(!can_steer_turn)
                                                         .on_click(cx.listener(
                                                             move |view, _, window, cx| {
                                                                 view.steer_active_cli_runtime_turn(

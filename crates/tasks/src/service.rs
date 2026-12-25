@@ -28,6 +28,7 @@ use pioneer_crud::{
     TaskDeliveryTransition, TaskDeliveryTransitionOutcome, TaskRootAccessFilter,
 };
 use pioneer_observability::closing::{Closing, Fact, Phase};
+use pioneer_protocol::linked_tasks::AttachedObservation;
 use pioneer_protocol::{
     ArtifactBindingDirection, ArtifactBindingKind, ArtifactRole, TASK_COMPOSER_WORK_VERSION, Task,
     TaskAcceptParams, TaskAcceptResponse, TaskAgendaParams, TaskAgendaResponse, TaskAgentPrompt,
@@ -2487,10 +2488,7 @@ impl TaskService {
                     && params.created_by_thread_id.is_none()
                     && params.created_by_turn_id.is_none()
                     && params.metadata.is_none()
-                    && params
-                        .lifecycle_policy
-                        .as_ref()
-                        .is_some_and(|p| p.attachment == TaskAttachmentMode::Detached)
+                    && crate::valid_linked_lifecycle(&params)
                     && context.creator_presentation_snapshot.is_some()
                     && context.conversation_snapshot.is_none(),
                 "invalid linked execution origin"
@@ -3236,13 +3234,34 @@ impl TaskService {
     pub async fn wait_tasks(
         &self,
         context: TaskWaitContext,
-        mut params: TaskWaitParams,
+        params: TaskWaitParams,
     ) -> TaskRuntimeResult<TaskWaitResponse> {
+        Ok(self
+            .wait_tasks_with_links(context, params, &[], None)
+            .await?
+            .0)
+    }
+
+    /// One plan, permit and observation deadline for all targets. The source
+    /// Gateway has already authorized each exact reference. Only committed
+    /// public observations participate here, never a second Task or remote I/O.
+    pub async fn wait_tasks_with_links(
+        &self,
+        context: TaskWaitContext,
+        mut params: TaskWaitParams,
+        links: &[pioneer_crud::LinkedTaskReference],
+        mut changes: Option<crate::TaskWaitChanges>,
+    ) -> TaskRuntimeResult<(TaskWaitResponse, Vec<AttachedObservation>)> {
+        let started = Instant::now();
         let budget = context.task_resource_budget.unwrap_or_default();
-        if params.task_ids.is_empty() && params.run_ids.is_empty() {
+        if links.is_empty() && params.task_ids.is_empty() && params.run_ids.is_empty() {
             bail!("`task_ids` or `run_ids` is required");
         }
-        let target_count = params.task_ids.len().saturating_add(params.run_ids.len());
+        let target_count = params
+            .task_ids
+            .len()
+            .saturating_add(params.run_ids.len())
+            .saturating_add(links.len());
         if target_count > budget.max_wait_targets {
             bail!(
                 "task wait has {target_count} targets; maximum is {}",
@@ -3259,28 +3278,94 @@ impl TaskService {
             params.return_pending = true;
         }
 
-        let scope = self.wait_scope_key(&context, &params).await?;
+        let scope = if let Some(first) = links.first() {
+            format!(
+                "{}:{}",
+                context.actor_id.as_deref().unwrap_or("internal"),
+                first.workspace_id
+            )
+        } else {
+            self.wait_scope_key(&context, &params).await?
+        };
         let governor = task_wait_governor(scope.as_str(), budget.max_concurrent_waits)?;
         let _wait_permit = timeout(Duration::from_secs(1), governor.acquire_owned())
             .await
             .map_err(|_| anyhow!("task wait concurrency budget is exhausted"))?
             .map_err(|_| anyhow!("task wait governor is closed"))?;
         let plan = self.build_wait_target_plan(&params).await?;
-        let initial = self.collect_wait_state_for_plan(&plan).await?;
-        if wait_condition_satisfied(&initial) {
+        let linked_ids = links.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        let collect = || async {
+            let mut response = self.collect_wait_state_for_plan(&plan).await?;
+            let mut extra = Vec::with_capacity(links.len());
+            if !links.is_empty() {
+                let rows = self.store.linked_wait_references(&linked_ids).await?;
+                anyhow::ensure!(rows.len() == links.len(), "linked target disappeared");
+                for r in rows {
+                    let expected = links
+                        .iter()
+                        .find(|l| l.id == r.id)
+                        .ok_or_else(|| anyhow!("invalid wait target"))?;
+                    anyhow::ensure!(
+                        r.scope_id == expected.scope_id
+                            && r.grant_id == expected.grant_id
+                            && r.root_thread_id == expected.root_thread_id
+                            && r.workspace_id == expected.workspace_id
+                            && r.remote_task_id == expected.remote_task_id
+                            && !r.revoked,
+                        "linked target withdrawn"
+                    );
+                    if !r.attached {
+                        continue;
+                    }
+                    let item: AttachedObservation = serde_json::from_str(
+                        r.observation
+                            .as_deref()
+                            .ok_or_else(|| anyhow!("missing linked observation"))?,
+                    )?;
+                    response.total_count += 1;
+                    let status = item.item().task.status;
+                    if matches!(item, AttachedObservation::Review(_)) {
+                        response.review_required_count += 1;
+                    } else if status.is_terminal() {
+                        response.terminal_count += 1;
+                        if status == TaskStatus::Blocked {
+                            response.blocked_count += 1;
+                        }
+                        if status == TaskStatus::Completed && !params.return_completed {
+                            continue;
+                        }
+                    } else {
+                        response.pending_count += 1;
+                        if !params.return_pending {
+                            continue;
+                        }
+                    }
+                    extra.push(item);
+                }
+            }
+            Ok::<_, anyhow::Error>((response, extra))
+        };
+        let initial = collect().await?;
+        if wait_condition_satisfied(&initial.0) {
             return Ok(initial);
         }
-        if !has_wait_targets(&plan.wait_params) {
+        if links.is_empty() && !has_wait_targets(&plan.wait_params) {
             return Ok(initial);
         }
 
         let mut subscription = self.event_bus.subscribe(TaskEventFilter {
-            task_ids: plan.wait_params.task_ids.clone(),
+            task_ids: plan
+                .wait_params
+                .task_ids
+                .iter()
+                .chain(linked_ids.iter())
+                .cloned()
+                .collect(),
             run_ids: plan.wait_params.run_ids.clone(),
             ..Default::default()
         });
-        let after_subscribe = self.collect_wait_state_for_plan(&plan).await?;
-        if wait_condition_satisfied(&after_subscribe) {
+        let after_subscribe = collect().await?;
+        if wait_condition_satisfied(&after_subscribe.0) {
             return Ok(after_subscribe);
         }
 
@@ -3302,6 +3387,7 @@ impl TaskService {
             rescan.set_missed_tick_behavior(MissedTickBehavior::Delay);
             rescan.tick().await;
             let mut activity_frontier = initial_frontier;
+            let mut last_linked = after_subscribe.1;
             let mut next_liveness_scan = Instant::now() + WAIT_LIVENESS_SCAN_INTERVAL;
             loop {
                 let mut durable_target_event = false;
@@ -3317,11 +3403,33 @@ impl TaskService {
                             }
                         }
                         _ = rescan.tick() => {}
+                        input = async {
+                            if let Some((turn,rx))=&mut changes {
+                                loop {
+                                    match rx.recv().await {
+                                        Ok((id,steered)) if &id==turn=>return steered,
+                                        Ok(_)=>continue,
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>return true,
+                                        Err(tokio::sync::broadcast::error::RecvError::Closed)=>break,
+                                    }
+                                }
+                            }
+                            std::future::pending::<bool>().await
+                        } => {
+                            // Yield a current snapshot without cancelling a child.
+                            if input {return collect().await;}
+                        }
                     };
                 }
 
-                let response = self.collect_wait_state_for_plan(&plan).await?;
-                if durable_target_event && let Some(observer) = confirmed_activity.as_ref() {
+                let response = collect().await?;
+                let progressed = last_linked != response.1;
+                if progressed {
+                    last_linked = response.1.clone();
+                }
+                if (durable_target_event || progressed)
+                    && let Some(observer) = confirmed_activity.as_ref()
+                {
                     observer();
                 }
                 if confirmed_activity.is_some() && Instant::now() >= next_liveness_scan {
@@ -3335,19 +3443,23 @@ impl TaskService {
                     activity_frontier = next_frontier;
                     next_liveness_scan = Instant::now() + WAIT_LIVENESS_SCAN_INTERVAL;
                 }
-                if wait_condition_satisfied(&response) {
+                if wait_condition_satisfied(&response.0) {
                     return Ok(response);
                 }
             }
         };
 
         match params.timeout_ms {
-            Some(timeout_ms) => match timeout(Duration::from_millis(timeout_ms), wait_future).await
+            Some(timeout_ms) => match tokio::time::timeout_at(
+                started + Duration::from_millis(timeout_ms),
+                wait_future,
+            )
+            .await
             {
                 Ok(response) => response,
                 Err(_) => {
-                    let mut response = self.collect_wait_state_for_plan(&plan).await?;
-                    response.timed_out = true;
+                    let mut response = collect().await?;
+                    response.0.timed_out = true;
                     Ok(response)
                 }
             },
@@ -3782,7 +3894,20 @@ impl TaskService {
                 task.created_by_turn_id.is_some(),
             )
         });
+        if lifecycle.attachment == pioneer_protocol::TaskAttachmentMode::Detached {
+            if context.agent_action_commit.is_some() {
+                self.append_events_with_optional_agent_action(
+                    Vec::new(),
+                    now_timestamp_secs(),
+                    context.agent_action_commit,
+                )
+                .await?;
+            }
+            return Ok(TaskDetachResponse { task });
+        }
         lifecycle.attachment = pioneer_protocol::TaskAttachmentMode::Detached;
+        lifecycle.on_parent_cancel = TaskParentTerminalAction::KeepRunning;
+        lifecycle.on_parent_failure = TaskParentTerminalAction::KeepRunning;
         task.lifecycle_policy = Some(lifecycle);
         task.revision = task.revision.saturating_add(1);
         task.updated_at = now_timestamp_secs();

@@ -149,7 +149,7 @@ struct Invitation {
 }
 #[derive(Default)]
 struct Presence {
-    tasks: HashMap<u64, tokio::sync::mpsc::Sender<tasks::Call>>,
+    tasks: HashMap<u64, (u8, tokio::sync::mpsc::Sender<tasks::Call>)>,
     catalogs: HashMap<u64, tokio::sync::mpsc::Sender<catalog::Call>>,
     connections: HashMap<u64, Option<usize>>,
     seen: Option<u64>,
@@ -366,12 +366,18 @@ impl Links {
             catalog: 1,
             catalog_pages: true,
             tasks: u8::from(self.task_source.get().is_some()),
+            attached: if self.task_source.get().is_some() {
+                2
+            } else {
+                0
+            },
         }))
         .await?;
         let Frame::Identify(peer) = ch.read().await? else {
             return Err(Problem::Incompatible);
         };
         ch.tasks = peer.tasks == 1 && self.task_source.get().is_some();
+        ch.attached = if ch.tasks { peer.attached.min(2) } else { 0 };
         ch.catalog = peer.catalog == 1;
         ch.catalog_pages = ch.catalog && peer.catalog_pages;
         self.validate_peer(&peer.machine)?;

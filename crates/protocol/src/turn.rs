@@ -9383,3 +9383,15 @@ mod tests {
         }
     }
 }
+
+/// Text-only clarification addressed to a specific live parent execution.
+#[derive(
+    Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema, PartialEq, Eq,
+)]
+#[serde(deny_unknown_fields)]
+pub struct TurnSteerParams {
+    pub workspace_id: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub message: String,
+}

@@ -4595,6 +4595,25 @@ fn review_required_final_answer_block_message() -> String {
     "Attached task result review is still required. Call task_accept, task_revise, or task_cancel for each pending review candidate before providing the final answer.".to_owned()
 }
 
+async fn append_parent_input(
+    provider: Option<&Arc<dyn TaskToolProvider>>,
+    context: &TaskTurnContext,
+    seen: &mut std::collections::HashSet<String>,
+    messages: &mut Vec<ChatMessage>,
+) -> Result<bool, String> {
+    let Some(provider) = provider else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    for (id, text) in provider.attached_parent_input(context.clone()).await? {
+        if seen.insert(id) {
+            messages.push(ChatMessage::user(text));
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 async fn attached_task_finalization_snapshot(
     provider: Option<&Arc<dyn TaskToolProvider>>,
     workspace_id: &str,
@@ -6171,6 +6190,8 @@ fn execute_agent_provider_response<'a>(
         let mut last_provider_reasoning_id: Option<String> = None;
         let mut consecutive_rejected_no_tool_rounds = 0usize;
         let mut task_gate_query_failures = 0usize;
+        let parent_context=TaskTurnContext{workspace_id:workspace_id.to_owned(),thread_id:thread_id.to_owned(),turn_id:turn_id.to_owned()};
+        let mut observed_parent_input=std::collections::HashSet::new();
 
         loop {
             if let Some(envelope) = pending_completed.take() {
@@ -6237,6 +6258,12 @@ fn execute_agent_provider_response<'a>(
                     continue;
                 }
             };
+
+            if task_gate_snapshot.as_ref().is_some_and(|snapshot| !snapshot.pending.is_empty() ||
+                !snapshot.review_required.is_empty() || !snapshot.terminal.is_empty()){
+                append_parent_input(task_tool_provider.as_ref(),&parent_context,&mut observed_parent_input,&mut messages)
+                    .await.map_err(|e|(ChatTurnError::Blocked(e),current_thinking_id.clone()))?;
+            }
 
             let review_observation = task_gate_snapshot
                 .as_ref()
@@ -7026,6 +7053,18 @@ fn execute_agent_provider_response<'a>(
                         continue;
                     }
                 };
+
+                if final_task_gate_snapshot.as_ref().is_some_and(|snapshot|!snapshot.pending.is_empty() ||
+                    !snapshot.review_required.is_empty() || !snapshot.terminal.is_empty()) &&
+                    append_parent_input(task_tool_provider.as_ref(),&parent_context,&mut observed_parent_input,&mut messages)
+                        .await.map_err(|e|(ChatTurnError::Blocked(e),current_thinking_id.clone()))? {
+                    send_reasoning_completed(workspace_id,thread_id,turn_id,current_thinking_id.as_str(),
+                        round.reasoning.as_str(),event_tx.as_ref()).await.map_err(|e|(e,current_thinking_id.clone()))?;
+                    current_thinking_id=start_reasoning_item(workspace_id,thread_id,turn_id,event_tx.as_ref())
+                        .await.map_err(|e|(e,current_thinking_id.clone()))?;
+                    consecutive_rejected_no_tool_rounds=0;
+                    continue;
+                }
 
                 if let Some(observation) = final_task_gate_snapshot
                     .as_ref()
