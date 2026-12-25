@@ -3468,6 +3468,11 @@ pub(super) fn select_task_history(
     }
     let mut keys = Vec::with_capacity(messages.len());
     let mut last_occurrence = BTreeMap::new();
+    let mut delivered = messages
+        .iter()
+        .filter_map(|m| m.provenance.as_ref()?.logical_turn_id.as_deref())
+        .collect::<BTreeSet<_>>();
+    let mut siblings = BTreeMap::<&str, Vec<String>>::new();
     for (index, message) in messages.iter().enumerate() {
         let origin = message.provenance.as_ref().ok_or_else(|| {
             anyhow::anyhow!("Task context selection requires canonical source identities")
@@ -3500,9 +3505,27 @@ pub(super) fn select_task_history(
             "Task message spans unrelated canonical turns"
         );
         let physical = turns.pop_first().expect("one source turn");
+        if origin.logical_turn_id.is_none() && delivered.remove(physical.as_str()) {
+            siblings
+                .entry(&origin.thread_id)
+                .or_default()
+                .push(physical.clone());
+        }
         let key = origin.logical_turn_id.clone().unwrap_or(physical);
         last_occurrence.insert(key.clone(), index);
         keys.push(Some(key));
+    }
+    // A late outcome keeps its exchange recent relative to unrelated work.
+    // Among sibling Tasks, spend those same history slots in command order:
+    // a slower first worker must not displace the newer command. Only selection
+    // changes, never the order of messages or their frozen source identities.
+    for commands in siblings.into_values().filter(|group| group.len() > 1) {
+        let mut slots = commands
+            .iter()
+            .map(|id| last_occurrence[id])
+            .collect::<Vec<_>>();
+        slots.sort_unstable();
+        last_occurrence.extend(commands.into_iter().zip(slots));
     }
     let selected = selected_task_turns(last_occurrence, policy);
     let mut index = 0;
@@ -8578,6 +8601,45 @@ mod policy_tests {
                 .collect::<Vec<_>>(),
             vec!["Task command", "Task outcome"]
         );
+    }
+
+    #[test]
+    fn sibling_task_history_uses_command_order_for_reversed_completions() {
+        let mut history = Vec::new();
+        for (turn, command) in [
+            ("a", None),
+            ("b", None),
+            ("unrelated", None),
+            ("result-b", Some("b")),
+            ("result-a", Some("a")),
+        ] {
+            let mut message = ordered_message(turn, "parent", turn);
+            let origin = message.provenance.as_mut().unwrap();
+            origin.sources[0].scope = format!("event:{turn}");
+            origin.logical_turn_id = command.map(str::to_owned);
+            history.push(message);
+        }
+        for (limit, expected) in [
+            (1, vec!["b", "result-b"]),
+            (2, vec!["a", "b", "result-b", "result-a"]),
+        ] {
+            let mut selected = history.clone();
+            select_task_history(
+                &mut selected,
+                &pioneer_protocol::TaskAgentContextPolicy {
+                    max_turns: Some(limit),
+                    ..default_task_context_policy()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                selected
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]

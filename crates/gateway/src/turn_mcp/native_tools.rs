@@ -204,8 +204,8 @@ impl NativeToolFamily {
 
     fn legacy_definitions(self, name: &str) -> impl Iterator<Item = &'static ToolSpec> {
         static TASK_OPTIONS: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
-        static TASK_CREATE_MODES: std::sync::OnceLock<[ToolSpec; 2]> = std::sync::OnceLock::new();
-        static TASK_UPDATE_MODES: std::sync::OnceLock<[ToolSpec; 2]> = std::sync::OnceLock::new();
+        static TASK_CREATE_MODES: std::sync::OnceLock<[ToolSpec; 3]> = std::sync::OnceLock::new();
+        static TASK_UPDATE_MODES: std::sync::OnceLock<[ToolSpec; 3]> = std::sync::OnceLock::new();
         static TASK_CREATE: std::sync::OnceLock<[ToolSpec; 3]> = std::sync::OnceLock::new();
         static TASK_UPDATE: std::sync::OnceLock<[ToolSpec; 2]> = std::sync::OnceLock::new();
         static TASK_RESCHEDULE: std::sync::OnceLock<ToolSpec> = std::sync::OnceLock::new();
@@ -227,7 +227,9 @@ impl NativeToolFamily {
         }
         .map(|slot| {
             slot.get_or_init(|| {
-                let mut pre_media = current_spec();
+                let mut pre_links = current_spec();
+                crate::task_tools::restore_pre_linked_task_catalog(&mut pre_links);
+                let mut pre_media = pre_links.clone();
                 // Chat has its own documented variant in the second branch.
                 pre_media.parameters["$defs"]["ThreadMode"]["oneOf"][0]["enum"] =
                     serde_json::json!(["Message", "Agent"]);
@@ -239,12 +241,12 @@ impl NativeToolFamily {
                 let mut pre_acp = pre_media.clone();
                 pre_acp.parameters["$defs"]["CLIAgentRuntimeKind"]["enum"] =
                     serde_json::json!(["codex", "claude", "opencode"]);
-                [pre_media, pre_acp]
+                [pre_links, pre_media, pre_acp]
             })
         });
         let pre_subscription_spec = || {
             let mut spec = legacy_modes
-                .map(|[_, pre_acp]| pre_acp.clone())
+                .map(|[_, _, pre_acp]| pre_acp.clone())
                 .unwrap_or_else(current_spec);
             crate::task_tools::restore_pre_subscription_catalog(&mut spec);
             spec
@@ -619,7 +621,26 @@ mod tests {
                 .find(|s| s.spec.name == name)
                 .unwrap()
                 .spec;
-            let mut previous = current.parameters.clone();
+            let mut pre_links = current.clone();
+            crate::task_tools::restore_pre_linked_task_catalog(&mut pre_links);
+            assert_eq!(
+                pre_links.parameters["$defs"]["TaskDeliveryMode"]["enum"],
+                json!(["none", "thread", "user_notification", "webhook"])
+            );
+            assert!(
+                pre_links.parameters["properties"]
+                    .get("gatewayId")
+                    .is_none()
+            );
+            assert!(
+                pre_links.parameters["properties"]
+                    .get("publicationId")
+                    .is_none()
+            );
+            assert!(family.legacy_definitions(name).any(|spec| {
+                spec.parameters == pre_links.parameters && spec.description == pre_links.description
+            }));
+            let mut previous = pre_links.parameters;
             let modes = previous["$defs"]["ThreadMode"]["oneOf"][0]["enum"]
                 .as_array_mut()
                 .unwrap();
@@ -641,7 +662,7 @@ mod tests {
             );
             assert!(
                 family.legacy_definitions(name).any(|spec| {
-                    spec.parameters == previous && spec.description == current.description
+                    spec.parameters == previous && spec.description == pre_links.description
                 }),
                 "missing pre-media binding for {name}"
             );

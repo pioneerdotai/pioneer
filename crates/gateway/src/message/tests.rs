@@ -61469,14 +61469,17 @@ async fn native_permission_request_replays_and_accepts_durable_response_after_re
                 .to_string(),
             )
             .await;
-        let response = recv_response_by_id(&mut replay_rx, response_id).await;
+        // Durable acceptance can broadcast the resolution before the RPC reply.
+        let (response, resolved) = recv_response_and_notification_by_id_method(
+            &mut replay_rx,
+            response_id,
+            events::TURN_PERMISSION_REQUEST_RESOLVED,
+        )
+        .await;
         assert_eq!(
             response.result["resolution"],
             serde_json::json!("allow_once")
         );
-        let resolved =
-            recv_notification_by_method(&mut replay_rx, events::TURN_PERMISSION_REQUEST_RESOLVED)
-                .await;
         assert_eq!(
             resolved.params.as_ref().expect("resolved params")["request_id"],
             serde_json::json!("perm-approval-restart-1")

@@ -5621,6 +5621,27 @@ fn safe_mutation_recovery() -> ToolRecoveryMetadata {
     }
 }
 
+/// Preserve the model-facing schemas installed before linked task dispatch.
+pub(crate) fn restore_pre_linked_task_catalog(spec: &mut ToolSpec) {
+    spec.parameters["$defs"]["TaskDeliveryMode"]["enum"]
+        .as_array_mut()
+        .expect("Task delivery modes")
+        .retain(|mode| mode != "linked_gateway");
+    if spec.name == TASK_CREATE_TOOL {
+        let properties = spec.parameters["properties"]
+            .as_object_mut()
+            .expect("Task creation properties");
+        properties.remove("gatewayId");
+        properties.remove("publicationId");
+        if let Some(start) = spec.description.find("To run on a linked machine,")
+            && let Some(end) =
+                spec.description[start..].find("Use task_identity_models_list for an explicit")
+        {
+            spec.description.replace_range(start..start + end, "");
+        }
+    }
+}
+
 /// Keep the trigger schema used by turns saved before worker subscriptions.
 pub(crate) fn restore_pre_subscription_catalog(spec: &mut ToolSpec) {
     let definitions = spec.parameters["$defs"]

@@ -589,6 +589,15 @@ async fn source_creation_order_keeps_child_tool_work_before_later_parent_input()
     // Standalone linked results can arrive in the middle of a tool round.
     // Reopening an older snapshot must retain the real user input in place
     // while keeping all assistant deliveries behind the tool response.
+    // The fixture seeds an unprojected raw event on "turn". Append these
+    // deliveries on their own turn so its projection starts at sequence one.
+    f.store
+        .database_connection()
+        .execute_unprepared(
+            "INSERT INTO turn(id,thread_id,status,turn_kind,origin,created_at,updated_at) VALUES ('delivery-turn','thread','in_progress','conversation','system',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+        )
+        .await
+        .unwrap();
     let mut notices = Vec::new();
     for (id, second) in [("first", 10), ("second", 50)] {
         let item_id = pioneer_protocol::task_delivery_result_item_id(id);
@@ -597,7 +606,7 @@ async fn source_creation_order_keeps_child_tool_work_before_later_parent_input()
                 pioneer_protocol::ItemCompletedNotification {
                     workspace_id: "ws".into(),
                     thread_id: "thread".into(),
-                    turn_id: "turn".into(),
+                    turn_id: "delivery-turn".into(),
                     item: pioneer_protocol::TurnItem::AgentMessage {
                         id: item_id.clone(),
                         text: id.into(),
@@ -615,7 +624,7 @@ async fn source_creation_order_keeps_child_tool_work_before_later_parent_input()
             .unwrap();
         let source = f
             .store
-            .compaction_source_metadata_page("ws", "thread", "turn", PagedSource::Event, 0)
+            .compaction_source_metadata_page("ws", "thread", "delivery-turn", PagedSource::Event, 0)
             .await
             .unwrap()
             .entries
